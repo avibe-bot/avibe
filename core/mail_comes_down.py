@@ -77,7 +77,7 @@ def states(conn, uid: str, facts: dict, stranger: str | None) -> list[dict]:
 def shown(conn, uid: str, body: str, enclosed: str | None, stranger: str | None) -> dict:
     """A letter that came, for whoever reads it: its text, the files that are here, and those that are not. ``without``: its end names files, and this Avibe
     could take none when it came."""
-    text, named = mail_enclosed.of("incoming", body, enclosed)
+    text, named = mail_enclosed.of(body, enclosed)
     if not named:
         return dict(text=body, **(dict(without=True) if mail_enclosed.apart(body)[1] else {}))
     facts = json.loads(enclosed)
@@ -87,14 +87,13 @@ def shown(conn, uid: str, body: str, enclosed: str | None, stranger: str | None)
 def on_page(conn, row, *, mine: bool) -> tuple[str, dict]:
     """The same for his pages: the text, and of a letter with files what `mail_quiet._facts` says of an ordinary mail. Of one of ours besides `up`: how much of
     them has gone, of how much, and what it rests for. ``row``: id, body, enclosed, stranger."""
-    text, named = mail_enclosed.of("outgoing" if mine else "incoming", row.body, row.enclosed)
+    text, named = mail_enclosed.of(row.body, row.enclosed)
     if not named:
         return row.body, {}
-    here = [dict(name=file.name, size=file.size, path=file.name) for file in named] if mine else json.loads(row.enclosed)["files"]
-    facts = dict(files=[mail_files.shown(row.id, n, file) for n, file in enumerate(here)], cut=False, missing=[], more_missing=0, later=[])
+    kept = json.loads(row.enclosed)
+    facts = dict(files=[mail_files.shown(row.id, n, file) for n, file in enumerate(kept["files"])], cut=False, missing=[], more_missing=0, later=[])
     if mine:
         return text, facts | mail_goes_up.standing(conn, row.id, sum(file.size for file in named))
-    kept = json.loads(row.enclosed)
     if later := states(conn, row.id, kept, row.stranger):
         facts.update(later=later, later_until=kept["later"]["until"])
     return text, facts
@@ -102,14 +101,12 @@ def on_page(conn, row, *, mine: bool) -> tuple[str, dict]:
 
 def way(conn, uid: str) -> dict:
     """`up` alone, for the line of a letter of ours in a list."""
-    body = conn.scalar(select(letters.c.body).where(letters.c.id == uid)) or ""
-    named = mail_enclosed.apart(body)[1]
-    return mail_goes_up.standing(conn, uid, sum(file.size for file in named)) if named else {}
+    return mail_goes_up.standing(conn, uid, sum(file["size"] for file in stored(conn.scalar(select(letters.c.enclosed).where(letters.c.id == uid)))))
 
 
-def stored(body: str, route: str, enclosed: str | None) -> list[dict]:
+def stored(enclosed: str | None) -> list[dict]:
     """The files that lie beside a letter, in the order in which a page names them."""
-    return [dict(name=file.name, size=file.size, path=file.name) for file in mail_enclosed.apart(body)[1]] if route == "outgoing" else json.loads(enclosed or "{}").get("files", [])
+    return json.loads(enclosed or "{}").get("files", [])
 
 
 class FromAvibes(LargeFiles):

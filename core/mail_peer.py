@@ -650,6 +650,7 @@ class PeerMailStore:
         queued = Queued(str(uuid4()), view, status.state)
         conn.execute(letters.insert().values(asdict(envelope) | dict(
             body=body, to_bot=qualified, peer_instance_id=peer.instance_id,
+            enclosed=mail_enclosed.ours([(name, source.size) for name, source in zip(parcel.names, parcel.sources)]) if parcel else None,
         )))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(outbox.insert().values(

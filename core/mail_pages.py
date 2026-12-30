@@ -13,7 +13,7 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_comes_down, mail_enclosed, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_sending, mail_threads
+from core import mail, mail_asks, mail_comes_down, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_sending, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
@@ -62,7 +62,7 @@ def _heads(conn, sources, keys, *, asked=None) -> dict[str, list]:
         case((c.route == "outgoing", stands), else_=False).label("ours"),
         case((c.route == "outgoing", asks), else_=False).label("asks"),
         (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)
-         + _count(came, "$.files") + _count(came, "$.later.files") + mail_enclosed.ours(c)).label("files"),
+         + _count(came, "$.files") + _count(came, "$.later.files")).label("files"),
     ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys), or_(c.id == asked, ~_replaced(c)),
             or_(*(query.where(letters.c.id == c.id).exists() for _, query in sources)))).all()
     threads = {}

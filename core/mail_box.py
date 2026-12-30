@@ -511,7 +511,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, o.stranger, numbers.c.ended_at,
                                   select(mail_sending.c.reason).where(mail_sending.c.row_id == c.id).scalar_subquery().label("why"))
     if words:
-        query = query.add_columns(case((c.read_at.is_not(None), mail_enclosed.words(c.body))).label("body") if incoming else mail_enclosed.words(c.body).label("body"))
+        query = query.add_columns(case((c.read_at.is_not(None), mail_enclosed.words(c))).label("body") if incoming else mail_enclosed.words(c).label("body"))
     debts = {}
     for row in conn.execute(query):
         reason = None
@@ -546,11 +546,11 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
     shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked", "junk")}
     owed.extend(debts[n] for n in shown if n in debts)
     if shown:
-        bodies = select(numbers.c.number, c.body, c.route, c.enclosed).join_from(numbers, letters, c.id == numbers.c.row_id)
+        bodies = select(numbers.c.number, c.body, c.enclosed).join_from(numbers, letters, c.id == numbers.c.row_id)
         if incoming:
             bodies = bodies.where(c.read_at.is_not(None))
-        for n, body, route, enclosed in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
-            if body := mail_enclosed.beginning(route, body, enclosed):
+        for n, body, enclosed in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
+            if body := mail_enclosed.beginning(body, enclosed):
                 shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
     return _ordered(result)
 

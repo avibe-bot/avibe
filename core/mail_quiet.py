@@ -297,7 +297,7 @@ def reported(conn, book, uid):
     who = dict(address=row.from_addr) if row.outside else dict(instance_id=row.peer_instance_id, name=name)
     # Our own number for it. The one it came with is its writer's, and could be words of his.
     return {"letter_id": uid, "received_at": row.date, "from": who, "subject": row.subject,
-            "text": mail_enclosed.of("incoming", row.body, row.enclosed)[0]}
+            "text": mail_enclosed.of(row.body, row.enclosed)[0]}
 
 
 def _hush(conn, scope, peer, who=None):

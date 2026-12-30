@@ -91,26 +91,25 @@ def facts(body: str, opened) -> str | None:
                for n, file in enumerate(files)])), ensure_ascii=False) if files else None
 
 
-def of(route: str, body: str, enclosed: str | None) -> tuple[str, list[Enclosed]]:
-    """The text of a letter and its files, for whoever shows it. Of a letter of ours the end is what we put there; of one that came only what stands beside it
-    makes files of it."""
-    return apart(body) if route == "outgoing" or enclosed else (body, [])
+def ours(files: list[tuple[str, int]]) -> str:
+    """The same beside a letter of ours: its files by name and size, and where each lies beside it. So no page has to read a letter to know that it has some."""
+    return json.dumps(dict(files=[dict(name=name, size=size, path=name) for name, size in files]), ensure_ascii=False)
 
 
-def beginning(route: str, start: str, enclosed: str | None) -> str:
+def of(body: str, enclosed: str | None) -> tuple[str, list[Enclosed]]:
+    """The text of a letter and its files, for whoever shows it. Only what stands beside a letter makes files of its end."""
+    return apart(body) if enclosed else (body, [])
+
+
+def beginning(start: str, enclosed: str | None) -> str:
     """For a line that shows how a letter begins. ``start``: some hundred signs of it. A letter of files alone begins with their names."""
-    if route != "outgoing" and not enclosed:
+    if not enclosed:
         return start
     text, _, rest = start.partition(_HEAD)
     return text.rstrip() or ", ".join(name for _, _, name in _LINE.findall(rest))
 
 
-def words(body):
-    """The column of a letter's text without that end, in SQL, for whoever looks for words: a sum is none."""
-    at = func.instr(body, _HEAD)
-    return case((at > 0, func.substr(body, 1, at - 1)), else_=body)
-
-
-def ours(c):
-    """In SQL, without reading the letter: one of ours to another Avibe that names files at its end."""
-    return case(((c.route == "outgoing") & (func.instr(func.coalesce(c.peer_instance_id, ""), "@") == 0), func.instr(c.body, _HEAD) > 0), else_=False)
+def words(c):
+    """The text of a letter without that end, in SQL, for whoever looks for words: a sum is none."""
+    at = func.instr(c.body, _HEAD)
+    return case((c.enclosed.is_not(None) & (at > 0), func.substr(c.body, 1, at - 1)), else_=c.body)

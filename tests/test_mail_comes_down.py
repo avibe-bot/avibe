@@ -36,7 +36,7 @@ def test_what_avibe_bot_has_and_what_the_letter_names_make_files(up, sent):
     facts, one = json.loads(row.enclosed), up.homes.relay.keys["One"]
     assert [(each["name"], each["size"]) for each in facts["later"]["files"]] == [("report.pdf", 200_000), ("notes.txt", 5)] and row.outside is None
     assert facts["later"]["letter"] == sent.letter_id and facts["later"]["key"] == up.homes.relay.keys["Two"].key_id and facts["later"]["sender"] == ["One", *one.keys()]
-    text, files = mail_enclosed.of(row.route, row.body, row.enclosed)
+    text, files = mail_enclosed.of(row.body, row.enclosed)
     assert text == "Here they are." and [each.name for each in files] == ["report.pdf", "notes.txt"]
 
 
@@ -44,7 +44,7 @@ def test_who_cannot_take_files_reads_the_whole_letter_as_text(up, sent, monkeypa
     monkeypatch.setattr(mail_goes_up, "OPEN", False)
     up.homes.tick("Two")
     row, = _came(up)
-    assert row.enclosed is None and mail_enclosed.of(row.route, row.body, row.enclosed) == (row.body, []) and "report.pdf" in row.body
+    assert row.enclosed is None and mail_enclosed.of(row.body, row.enclosed) == (row.body, []) and "report.pdf" in row.body
 
 
 def test_nobody_makes_files_appear_by_writing_them(up, small):

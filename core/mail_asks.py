@@ -146,9 +146,9 @@ def end(conn, scope: dict, uid: str, reason: str) -> None:
 
 def carding(conn, scope: dict, now: datetime) -> list:
     """The letters whose card is still owed, and those nobody has decided in time. Each stands due once for either."""
-    found = conn.execute(_held(scope).with_only_columns(outbox.c.row_id, work.c.payload_json, work.c.created_at, letters.c.from_bot, letters.c.to_addr, func.substr(letters.c.body, 1, 600).label("body")).join(
+    found = conn.execute(_held(scope).with_only_columns(outbox.c.row_id, work.c.payload_json, work.c.created_at, letters.c.from_bot, letters.c.to_addr, letters.c.enclosed, func.substr(letters.c.body, 1, 600).label("body")).join(
         letters, letters.c.id == outbox.c.row_id).where(work.c.due_at <= now.isoformat()).order_by(work.c.due_at).limit(20)).all()
-    return [_Card(row.row_id, _until(row).isoformat(), json.loads(row.payload_json)["topic"], row.from_bot, row.to_addr.removesuffix(mail._SUFFIX), _first_line(mail_enclosed.beginning("outgoing", row.body, None))) for row in found]
+    return [_Card(row.row_id, _until(row).isoformat(), json.loads(row.payload_json)["topic"], row.from_bot, row.to_addr.removesuffix(mail._SUFFIX), _first_line(mail_enclosed.beginning(row.body, row.enclosed))) for row in found]
 
 
 def _first_line(body: str) -> str:
