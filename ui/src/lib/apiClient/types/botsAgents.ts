@@ -298,6 +298,16 @@ export type BotCardAddress = {
   writes_from: boolean;
 };
 
+/** A wait of its own: for a matter (`of`) of another partner or Session (`who`), or for the user's answer to a message of it. */
+export type BotCardNext = {
+  name: string;
+  /** What it wrote to itself for then. */
+  message: string;
+  of?: string;
+  who?: { handle?: string; display_name?: string; title?: string };
+  answer?: { session_id: string; message_id: string };
+};
+
 export type BotCard = {
   handle: string;
   session_id: string;
@@ -317,6 +327,8 @@ export type BotCard = {
   rooms?: BotRooms | null;
   /** Up to 3 upcoming waits for this partner. Absent when not known or not permitted. */
   waits?: BotCardWait[];
+  /** What it waits for by name, the newest first. Absent when not known or not permitted. */
+  next?: BotCardNext[];
   /** Total active waits for this partner. Absent when not known or not permitted. */
   wait_count?: number;
   /** Currently running Sessions spawned by this partner; `null` when controller is unreachable;

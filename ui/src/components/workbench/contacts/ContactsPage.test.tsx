@@ -396,6 +396,49 @@ describe('ContactsPage', () => {
     expect(screen.getAllByRole('button', { name: /发版/ })).toHaveLength(2);
   });
 
+  it('says for whom it waits above its Tasks and Watches, and leads to the message he has to answer', () => {
+    const i18n = createI18n('zh');
+    const go = vi.fn();
+    const model = resolvePartnerCardModel({
+      partner: RELEASE_BOT,
+      card: {
+        handle: 'release', session_id: 'ses_release', waits: [], wait_count: 0,
+        next: [
+          { name: '最后一句', message: '他选了就写进去', answer: { session_id: 'top_1', message_id: 'msg_1' } },
+          { name: '签好就传', message: '传完核对大小', of: '签名', who: { handle: 'main', display_name: '' } },
+          { name: '看读数', message: 'x', of: '一周的数', who: { title: '' } },
+        ],
+      },
+      canEditSettings: true, canReadWaits: true, canReadRunning: true, t: i18n.t.bind(i18n), now: Date.now(),
+    });
+    render(<I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} onNavigate={go} /></MemoryRouter></I18nextProvider>);
+    const section = screen.getByRole('heading', { name: '在等什么' }).closest('section')!;
+    const rows = within(section).getAllByRole('button');
+    expect(rows.map((row) => row.textContent)).toEqual([
+      '最后一句等你回话', `签好就传等${i18n.t('bots.mainDefaultName')}的「签名」`, `看读数等${i18n.t('workbench.untitledSession')}的「一周的数」`,
+    ]);
+    expect(within(section).queryByText('传完核对大小')).toBeNull();
+    fireEvent.click(rows[1]);
+    expect(within(section).getByText('传完核对大小')).toBeTruthy();
+    expect(within(section).queryByRole('link')).toBeNull();
+    fireEvent.click(rows[0]);
+    fireEvent.click(within(section).getByRole('link', { name: '去看那条消息' }));
+    expect(go).toHaveBeenCalledWith('/chat/top_1?msg=msg_1');
+  });
+
+  it('shows nobody else what it waits for, and no empty section', () => {
+    const i18n = createI18n('zh');
+    const card = { handle: 'release', session_id: 'ses_release', waits: [], wait_count: 0, next: [{ name: 'a', message: 'b', of: 'c', who: {} }] };
+    const model = (canReadWaits: boolean, next = card.next) => resolvePartnerCardModel({
+      partner: RELEASE_BOT, card: { ...card, next }, canEditSettings: true, canReadWaits, canReadRunning: true, t: i18n.t.bind(i18n), now: Date.now(),
+    });
+    for (const each of [model(false), model(true, [])]) {
+      const { unmount } = render(<I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={each} /></MemoryRouter></I18nextProvider>);
+      expect(screen.queryByRole('heading', { name: '在等什么' })).toBeNull();
+      unmount();
+    }
+  });
+
   it('renders desktop two-column layout with partner lines, plain-text status, exact links, and standalone running sessions row', async () => {
     renderContacts({ initialEntries: ['/contacts/release'] });
 

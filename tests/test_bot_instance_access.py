@@ -257,6 +257,15 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
         assert [(matter["name"], matter["line"]) for matter in row["matters"]] == [("the quote", "signed"), ("rc48", "being built")]
         assert row["line"] == "the quote · rc48"
         assert row["line_set_at"] == stamp  # When it last said so, which can be later than any new word.
+    # What it waits for by name, to whoever may see its Tasks and Watches.
+    with create_sqlite_engine().begin() as conn:
+        matters.hold(conn, "ses_main", "none", {"signing": "x"}, now)
+        matters.wait(conn, "ses_visible", "upload", {"after": "main/signing", "message": "compare the sizes"}, now)
+    waiting = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
+    assert ("next" in waiting) == (role != "viewer")
+    if role != "viewer":
+        [row] = waiting["next"]
+        assert row.pop("since") and row == {"name": "upload", "message": "compare the sizes", "of": "signing", "who": {"handle": "main", "display_name": ""}}
     assert ("directory" in card) == (role != "viewer")
     assert ("waits" in card) == (role != "viewer")
     assert card.get("running_count") is None

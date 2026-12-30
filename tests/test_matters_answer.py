@@ -62,6 +62,24 @@ async def test_his_quote_brings_them_and_other_words_do_not(talk, here, turn):  
     assert (await takes(engine, wakes[-1], 'turn_more'))[0] == []
 
 
+@pytest.mark.parametrize('answers', ['with a quote', 'in plain words'])
+async def test_that_it_waits_for_him_stands_on_its_page_until_he_has_written(talk, here, turn, answers):  # noqa: F811
+    """In plain words the wait itself stands on, and the page would go on saying that it waits for him."""
+    engine, owner, _wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref, 'merge it, see #<ses2cy36p3y3m>')
+
+    def page_of():
+        with engine.connect() as conn:
+            return matters.waits_on_the_page(conn, PERSON)
+
+    [seen] = page_of()
+    assert seen.pop('since') and seen == {'name': 'cards', 'message': 'merge it, see', 'answer': {'session_id': here, 'message_id': row['id']}}
+    _say(owner, here, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if answers == 'with a quote' else {}))
+    await takes(engine, _wakes[-1], 'turn_yes')
+    assert page_of() == []
+
+
 async def test_his_press_brings_them_once(talk, here, turn):  # noqa: F811
     """A press quotes its message and answers it: two facts, one end."""
     engine, owner, wakes = talk
