@@ -1155,9 +1155,7 @@ fn apply_remote_access_health_observation(
     let focused = notifications::main_window_is_focused(app);
     let enabled = notifications::is_enabled(app);
     let action = {
-        let _guard = REMOTE_ACCESS_TRACKER_LOCK
-            .lock()
-            .expect("remote access tracker lock");
+        let _guard = REMOTE_ACCESS_TRACKER_LOCK.lock().expect("remote access tracker lock");
         let mut tracker = RemoteAccessNotificationTracker::load(&state_dir);
         tracker.observe(observation, focused, enabled)
     };
@@ -1169,9 +1167,7 @@ fn apply_remote_access_health_observation(
         } => {
             let rollback_dir = state_dir.clone();
             let on_refused = Box::new(move || {
-                let _guard = REMOTE_ACCESS_TRACKER_LOCK
-                    .lock()
-                    .expect("remote access tracker lock");
+                let _guard = REMOTE_ACCESS_TRACKER_LOCK.lock().expect("remote access tracker lock");
                 let mut tracker = RemoteAccessNotificationTracker::load(&rollback_dir);
                 tracker.revert_notified(&incident_key);
             });
@@ -1213,8 +1209,8 @@ fn spawn_remote_access_unlock(app: AppHandle, open_devices_first: bool) {
         let _guard = guard;
         use avibe_runtime_host::remote_access_health::{
             build_loopback_client, fetch_remote_access_health, poll_avault_authorization_until_settled,
-            AuthorizationOutcome, RemoteAccessCredentialState, RemoteAccessHealthObservation,
-            AUTHORIZATION_DEADLINE, AUTHORIZATION_POLL_INTERVAL,
+            AuthorizationOutcome, RemoteAccessCredentialState, RemoteAccessHealthObservation, AUTHORIZATION_DEADLINE,
+            AUTHORIZATION_POLL_INTERVAL,
         };
         let is_cancelled = || {
             activity.load(Ordering::SeqCst) != ACTIVITY_MONITOR

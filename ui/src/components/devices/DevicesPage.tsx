@@ -705,12 +705,15 @@ export function DevicesPage() {
     // Inside Avibe Desktop this computer is bound by the App's own account sign-in, not by a claim
     // from this page.
     // Binding is the owner's: anyone else is offered nothing on an instance that is not bound.
-    if ((!statusPaired || !host) && !owner) return { state: 'unknown' };
+    // A damaged binding reads as not bound, but it is not the ordinary off state: binding from here
+    // cannot recover it, so its own card comes first.
+    const unbound = !host || (!statusPaired && held !== 'damaged');
+    if (unbound && !owner) return { state: 'unknown' };
     // An Avibe this computer's own record calls an organization's is not bound by a person's claim,
     // from here or from the App: the page says so and offers nothing.
-    if ((!statusPaired || !host) && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
-    if ((!statusPaired || !host) && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
-    if (!statusPaired || !host) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
+    if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
+    if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
+    if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
     const heldWhileEnabled = Boolean(held && statusEnabled);
     const reconnectingAfterUnlock = Boolean(justUnlocked && !held && statusEnabled);
     if (statusRunning || statusPidState === 'unknown' || heldWhileEnabled || reconnectingAfterUnlock) {

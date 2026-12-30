@@ -218,13 +218,13 @@ fn content(copy: &NotificationCopy, extra: &Extra) -> Retained<UNMutableNotifica
         (QUESTION_KEY, &extra.question),
         (ACTION_KEY, &extra.action),
     ]
-        .into_iter()
-        .filter_map(|(key, value)| {
-            value
-                .as_ref()
-                .map(|value| (NSString::from_str(key), NSString::from_str(value)))
-        })
-        .collect::<Vec<_>>();
+    .into_iter()
+    .filter_map(|(key, value)| {
+        value
+            .as_ref()
+            .map(|value| (NSString::from_str(key), NSString::from_str(value)))
+    })
+    .collect::<Vec<_>>();
     if !entries.is_empty() {
         let keys = entries.iter().map(|(key, _)| &**key).collect::<Vec<_>>();
         let values = entries.iter().map(|(_, value)| &**value).collect::<Vec<_>>();

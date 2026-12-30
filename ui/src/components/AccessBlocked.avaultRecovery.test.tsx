@@ -60,6 +60,16 @@ describe('AccessBlocked · remote access avault 503 states', () => {
     expect(screen.getByText(en.accessBlocked.remoteCredentialsCorrupt.hint)).toBeTruthy();
   });
 
+  it.each([
+    ['remote_access_credentials_locked', false],
+    ['remote_access_outside_gui_session', false],
+    ['remote_access_credentials_corrupt', false],
+    ['remote_access_host_mismatch', true],
+  ])('shows the raw code only where the words do not give the reason: %s', (code, shown) => {
+    const { container } = render(<AccessBlocked code={code} />);
+    expect(container.textContent?.includes(code)).toBe(shown);
+  });
+
   it('auto-reprobes /api/session every 15s while visible for locked & outside_gui_session, and opens once healthy', async () => {
     vi.useFakeTimers();
     const onRecovered = vi.fn();

@@ -545,11 +545,12 @@ describe('Remote access avault recovery · Devices & Connection', () => {
     expect(await screen.findByText(zh.devices.reach.held.unlockingLead)).toBeTruthy();
   });
 
-  it('renders verbatim damaged copy on Devices card and navigates to Connection #rebind', async () => {
+  // A lost tunnel token reference reads as not paired; the damaged card still comes first.
+  it.each([true, false])('renders verbatim damaged copy on Devices card and navigates to Connection #rebind (paired=%s)', async (paired) => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
-      paired: true,
+      paired,
       running: false,
       pid_state: 'none',
       public_url: `https://${HOST}`,

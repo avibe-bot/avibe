@@ -20,6 +20,8 @@ const AUTO_REPROBE_CODES = new Set([
     'remote_access_credentials_locked',
     'remote_access_outside_gui_session',
 ]);
+// The page's own words give these reasons; the code goes to the console only.
+const CODES_SAID_IN_WORDS = new Set([...AUTO_REPROBE_CODES, 'remote_access_credentials_corrupt']);
 
 // ui/design: chrome/access-blocked, remote-access/avault-recovery/blocked*.
 // Shown when the server is up but refuses to open Avibe at this address: it names
@@ -119,7 +121,7 @@ export const AccessBlocked = ({
                 </CardHeader>
                 <CardContent className="space-y-4">
                     <p className="text-sm text-muted">{copy.hint}</p>
-                    {code ? (
+                    {code && !CODES_SAID_IN_WORDS.has(code) ? (
                         <p className="text-xs text-muted font-mono">{t('accessBlocked.code', { code })}</p>
                     ) : null}
                     <Button onClick={() => window.location.reload()}>{t('accessBlocked.retry')}</Button>

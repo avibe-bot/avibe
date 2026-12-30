@@ -99,7 +99,9 @@ pub enum NotificationAction {
         incident_key: String,
     },
     /// Withdraw any active pause notification now that `remote_access` is no longer waiting on approval.
-    Withdraw { identifier: String },
+    Withdraw {
+        identifier: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -137,11 +139,7 @@ impl RemoteAccessNotificationTracker {
     ) -> NotificationAction {
         match observation.state {
             RemoteAccessCredentialState::NeedsMacApproval => {
-                let incident_key = observation
-                    .since
-                    .as_deref()
-                    .unwrap_or("paused")
-                    .to_owned();
+                let incident_key = observation.since.as_deref().unwrap_or("paused").to_owned();
                 if self.state.notified_since.as_deref() == Some(incident_key.as_str()) {
                     return NotificationAction::None;
                 }
@@ -255,10 +253,7 @@ struct CsrfTokenResponse {
 /// When `expected_attempt_id` is `Some(id)` (subsequent GET polls for a started attempt),
 /// a missing or replaced attempt is treated as indeterminate (`Failed`) rather than
 /// letting `required: false` falsely confirm success for another attempt.
-pub fn parse_authorization_outcome(
-    bytes: &[u8],
-    expected_attempt_id: Option<&str>,
-) -> AuthorizationOutcome {
+pub fn parse_authorization_outcome(bytes: &[u8], expected_attempt_id: Option<&str>) -> AuthorizationOutcome {
     let Ok(parsed) = serde_json::from_slice::<AuthorizationResponse>(bytes) else {
         return AuthorizationOutcome::RequestFailed;
     };
@@ -270,9 +265,7 @@ pub fn parse_authorization_outcome(
             return AuthorizationOutcome::Failed(Some("attempt_replaced".to_owned()));
         }
         return match attempt.state.as_deref() {
-            Some("running") => AuthorizationOutcome::Started {
-                attempt_id: attempt.id,
-            },
+            Some("running") => AuthorizationOutcome::Started { attempt_id: attempt.id },
             Some("succeeded") => AuthorizationOutcome::Succeeded,
             Some("failed") => AuthorizationOutcome::Failed(attempt.reason),
             _ => AuthorizationOutcome::Failed(None),
@@ -282,9 +275,7 @@ pub fn parse_authorization_outcome(
     if let Some(attempt) = parsed.attempt {
         match attempt.state.as_deref() {
             Some("running") => {
-                return AuthorizationOutcome::Started {
-                    attempt_id: attempt.id,
-                };
+                return AuthorizationOutcome::Started { attempt_id: attempt.id };
             }
             Some("succeeded") => return AuthorizationOutcome::Succeeded,
             Some("failed") => return AuthorizationOutcome::Failed(attempt.reason),
@@ -350,10 +341,7 @@ pub async fn fetch_remote_access_health(
     parse_remote_access_health(&bytes)
 }
 
-pub async fn trigger_avault_authorization(
-    client: &reqwest::Client,
-    origin: &LoopbackOrigin,
-) -> AuthorizationOutcome {
+pub async fn trigger_avault_authorization(client: &reqwest::Client, origin: &LoopbackOrigin) -> AuthorizationOutcome {
     let csrf_url = format!("{}{}", origin.as_str(), CSRF_PATH);
     let csrf_response = match client.get(&csrf_url).send().await {
         Ok(res) if res.status().is_success() && !res.status().is_redirection() => res,
@@ -484,9 +472,7 @@ mod tests {
         );
         // Older Runtime without `remote_access` field is ignored gracefully as Ok.
         assert_eq!(
-            parse_remote_access_health(
-                br#"{"ok":true,"system_credentials":{"state":"ok","affected_platforms":[]}}"#
-            ),
+            parse_remote_access_health(br#"{"ok":true,"system_credentials":{"state":"ok","affected_platforms":[]}}"#),
             Some(RemoteAccessHealthObservation {
                 state: RemoteAccessCredentialState::Ok,
                 since: None,
@@ -619,10 +605,7 @@ mod tests {
     #[test]
     fn rejects_missing_or_replaced_attempt_id_even_when_required_is_false() {
         assert_eq!(
-            parse_authorization_outcome(
-                br#"{"ok":true,"required":false,"attempt":null}"#,
-                Some("att_1")
-            ),
+            parse_authorization_outcome(br#"{"ok":true,"required":false,"attempt":null}"#, Some("att_1")),
             AuthorizationOutcome::Failed(Some("attempt_missing".to_owned()))
         );
         assert_eq!(
@@ -665,13 +648,22 @@ mod tests {
                 } else if first_line.starts_with("POST /api/vault/avault-authorization ") {
                     assert!(req.to_ascii_lowercase().contains("x-vibe-csrf-token: tok123"));
                     assert!(req.to_ascii_lowercase().contains("cookie: vibe_csrf_token=tok123"));
-                    ("200 OK", r#"{"ok":true,"required":true,"attempt":{"id":"att_42","state":"running"}}"#)
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"required":true,"attempt":{"id":"att_42","state":"running"}}"#,
+                    )
                 } else if first_line.starts_with("GET /api/vault/avault-authorization ") {
                     auth_gets += 1;
                     if auth_gets == 1 {
-                        ("200 OK", r#"{"ok":true,"required":true,"attempt":{"id":"att_42","state":"running"}}"#)
+                        (
+                            "200 OK",
+                            r#"{"ok":true,"required":true,"attempt":{"id":"att_42","state":"running"}}"#,
+                        )
                     } else {
-                        ("200 OK", r#"{"ok":true,"required":false,"attempt":{"id":"att_42","state":"succeeded"}}"#)
+                        (
+                            "200 OK",
+                            r#"{"ok":true,"required":false,"attempt":{"id":"att_42","state":"succeeded"}}"#,
+                        )
                     }
                 } else {
                     ("404 Not Found", r#"{"error":"not_found"}"#)
@@ -780,7 +772,10 @@ mod tests {
                 let (status, body) = if first_line.starts_with("GET /api/csrf-token ") {
                     ("200 OK", r#"{"csrf_token":"tok"}"#)
                 } else if first_line.starts_with("POST /api/vault/avault-authorization ") {
-                    ("200 OK", r#"{"ok":true,"required":true,"attempt":{"id":"att_9","state":"running"}}"#)
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"required":true,"attempt":{"id":"att_9","state":"running"}}"#,
+                    )
                 } else {
                     ("403 Forbidden", r#"{"ok":false,"error":"instance_access_forbidden"}"#)
                 };
@@ -823,7 +818,10 @@ mod tests {
                 let (status, body) = if first_line.starts_with("GET /api/csrf-token ") {
                     ("200 OK", r#"{"csrf_token":"tok"}"#)
                 } else {
-                    ("200 OK", r#"{"ok":true,"required":true,"attempt":{"id":"att_d","state":"running"}}"#)
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"required":true,"attempt":{"id":"att_d","state":"running"}}"#,
+                    )
                 };
                 let reply = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
