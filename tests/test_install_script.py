@@ -1044,6 +1044,8 @@ def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case, monk
         "running",
         "running-old-path",
         "running-special-path",
+        "running-custom-home",
+        "running-custom-home-old-path",
         "running-with-launch",
         "fresh-with-launch",
         "running-paired",
@@ -1081,12 +1083,12 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
 
     if case == "running-special-path":
         _write_fake_uv(old_pip_bin / "uv", tmp_path / "uv.log")
-        _write_executable(old_pip_bin / "vibe", "#!/bin/sh\necho old-pip\n")
+        _write_executable(old_pip_bin / "vibe", "#!/bin/sh\necho old-pip\nexit 99\n")
         path_value = f"{old_pip_bin}:/usr/bin:/bin"
         expected_launcher = home / ".local" / "bin" / "vibe"
-    elif case == "running-old-path":
+    elif case in {"running-old-path", "running-custom-home-old-path"}:
         _write_fake_uv(tools / "uv", tmp_path / "uv.log")
-        _write_executable(old_pip_bin / "vibe", "#!/bin/sh\necho old-pip\n")
+        _write_executable(old_pip_bin / "vibe", "#!/bin/sh\necho old-pip\nexit 99\n")
         path_value = f"{old_pip_bin}:{tools}:/usr/bin:/bin"
         expected_launcher = tools / "vibe"
     else:
@@ -1094,7 +1096,10 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
         path_value = f"{tools}:/usr/bin:/bin"
         expected_launcher = tools / "vibe"
 
-    runtime_home = home / ".avibe"
+    custom_home_rel = "custom ' $x \\n home"
+    custom_home = tmp_path / custom_home_rel
+    custom_home_cases = {"running-custom-home", "running-custom-home-old-path"}
+    runtime_home = custom_home if case in custom_home_cases else home / ".avibe"
     other_home = tmp_path / "other-avibe-home"
     other_home.mkdir()
     env = dict(
@@ -1121,6 +1126,8 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
         "running",
         "running-old-path",
         "running-special-path",
+        "running-custom-home",
+        "running-custom-home-old-path",
         "running-with-launch",
         "running-paired",
     }
@@ -1154,7 +1161,11 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
                 encoding="utf-8",
             )
 
-        if case == "other-home":
+        if case in custom_home_cases:
+            # Pass a relative AVIBE_HOME containing spaces, quote, $x and literal \n
+            # so install.sh must normalize it to an absolute path in the restart hint.
+            env["AVIBE_HOME"] = custom_home_rel
+        elif case == "other-home":
             env["AVIBE_HOME"] = str(other_home)
         if case == "switched-launcher":
             env["VIBE_TEST_SWITCH_AFTER_ACTIVATION"] = str(old)
@@ -1179,25 +1190,47 @@ def test_install_script_running_service_restart_prompt(tmp_path, case):
     assert result.returncode == 0, combined
     assert "/secret/" not in combined
 
-    if case in {"running-old-path", "running-special-path"}:
-        quoted = "'" + str(expected_launcher).replace("'", "'\\''") + "' restart"
-        expected_notice = (
-            f"Avibe is still running. Run {quoted} to switch to the newly installed version; "
-            "work in progress will be interrupted."
-        )
-    else:
-        expected_notice = (
-            "Avibe is still running. Run 'vibe restart' to switch to the newly installed version; "
-            "work in progress will be interrupted."
-        )
+    prefix = "Avibe is still running. Run "
+    suffix = " to switch to the newly installed version; work in progress will be interrupted."
 
     if case in running_cases:
-        assert combined.count(expected_notice) == 1, combined
+        assert combined.count(prefix) == 1, combined
+        assert combined.count(suffix) == 1, combined
+        restart_cmd = combined.split(prefix, 1)[1].split(suffix, 1)[0]
+        assert "\n" not in restart_cmd, combined
         assert probe_log.read_text(encoding="utf-8").splitlines() == [
             f"probe|-I|-B|-c|{runtime_home}|||{expected_launcher}"
         ]
-        if case in {"running-old-path", "running-special-path"}:
+        if case in {"running", "running-with-launch", "running-paired"}:
+            assert restart_cmd == "'vibe restart'", combined
+        else:
+            # Verify the printed command is directly runnable in a fresh shell
+            # with AVIBE_HOME unset, a different cwd, and the original PATH,
+            # without depending on a single escaping format or running a real restart.
+            assert not (restart_cmd.startswith("'") and restart_cmd.endswith("'")), restart_cmd
             assert "Run 'vibe restart'" not in combined
+            recorder_log = tmp_path / "replay-restart.log"
+            expected_launcher.unlink()
+            _write_executable(
+                expected_launcher,
+                '#!/bin/sh\nprintf \'%s|%s|%s\\n\' "$0" "${AVIBE_HOME:-}" "$*" > "$VIBE_TEST_REPLAY_LOG"\n',
+            )
+            replay_env = {
+                "HOME": str(home),
+                "PATH": path_value,
+                "VIBE_TEST_REPLAY_LOG": str(recorder_log),
+                "x": "INJECTED",
+            }
+            replay = _run(restart_cmd, cwd=other_home, env=replay_env)
+            assert replay.returncode == 0, f"cmd={restart_cmd!r}\n{replay.stdout}\n{replay.stderr}"
+            recorded = recorder_log.read_text(encoding="utf-8").splitlines()
+            expected_home = str(runtime_home) if case in custom_home_cases else ""
+            assert recorded == [f"{expected_launcher}|{expected_home}|restart"], (restart_cmd, recorded)
+            assert "INJECTED" not in recorded[0]
+            if case == "running-custom-home":
+                assert restart_cmd.startswith("AVIBE_HOME=") and restart_cmd.endswith(" vibe restart"), restart_cmd
+            elif case == "running-custom-home-old-path":
+                assert restart_cmd.startswith("AVIBE_HOME=") and not restart_cmd.endswith(" vibe restart"), restart_cmd
         if case == "running-with-launch":
             assert calls.read_text(encoding="utf-8").splitlines() == ["launch"]
             assert "Finish setup in the browser" not in combined

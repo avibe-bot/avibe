@@ -2075,23 +2075,6 @@ uninstall_avibe() {
     return "$failed"
 }
 
-shell_single_quote() {
-    local text="$1" out="'"
-    while [ -n "$text" ]; do
-        case "$text" in
-            *"'"*)
-                out="${out}${text%%"'"*}'\\''"
-                text="${text#*"'"}"
-                ;;
-            *)
-                out="${out}${text}"
-                break
-                ;;
-        esac
-    done
-    printf '%s' "${out}'"
-}
-
 avibe_activated_launcher_matches() {
     local candidate="${VIBE_CANDIDATE_BIN_PATH:-}"
     local launcher="${VIBE_TOOL_BIN_DIR:+$VIBE_TOOL_BIN_DIR/vibe}"
@@ -2147,11 +2130,17 @@ print_next_steps() {
     echo -e "${GREEN}Installation complete!${NC}"
     if [ "$service_running" -eq 1 ]; then
         local restart_cmd="'vibe restart'"
+        local home_prefix=""
+        if [ -n "${AVIBE_HOME:-}" ]; then
+            home_prefix="AVIBE_HOME=$(LC_ALL=C printf '%q' "$AVIBE_RUNTIME_HOME") "
+        fi
         if ! is_vibe_immediately_available; then
-            restart_cmd="$(shell_single_quote "$VIBE_TOOL_BIN_DIR/vibe") restart"
+            restart_cmd="${home_prefix}$(LC_ALL=C printf '%q' "$VIBE_TOOL_BIN_DIR/vibe") restart"
+        elif [ -n "$home_prefix" ]; then
+            restart_cmd="${home_prefix}vibe restart"
         fi
         echo ""
-        # Print the message literally so backslashes in a quoted path are never
+        # Print the message literally so backslashes from printf '%q' are never
         # interpreted by echo -e.
         printf '%b%s\n' "${YELLOW}[WARN]${NC} " \
             "Avibe is still running. Run ${restart_cmd} to switch to the newly installed version; work in progress will be interrupted."
