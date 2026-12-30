@@ -2412,6 +2412,51 @@ describe('a hold the iOS App recognises', () => {
     expect(namedSurfaces()).toEqual([{ id, x: 0, y: 470, width: 300, height: 60 }]);
   });
 
+  it('re-names its native hold surface and adopts a new iOS hold once words have left for a slow server send', async () => {
+    let settleFirst!: (ok: boolean) => void;
+    send
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
+      .mockResolvedValueOnce(true);
+    const el = await mountFollowed();
+    const id = surfaceId();
+    down(el);
+    await elapse(200);
+    await say({ phase: 'recognised', take: 'n1', surface: id });
+    await elapse(0);
+    await flush();
+    await speak('第一句');
+    await elapse(600);
+    up(el);
+    expect(hold.phase).toBe('settling');
+    await elapse(20);
+    // Still finalizing transcription: native surface stays unregistered.
+    expect(namedSurfaces()).toEqual([]);
+
+    // Transcription completes and words leave for the server (POST /messages delayed 10 s).
+    await act(async () => pipeline.takes[0].resolve('第一句'));
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    await elapse(20);
+    expect(namedSurfaces()).toEqual([{ id, x: 0, y: 470, width: 300, height: 60 }]);
+
+    // 2 s later, finger presses again while n1's send is still in flight -> App adopts n2 cleanly.
+    await elapse(2_000);
+    down(el);
+    await elapse(200);
+    await say({ phase: 'recognised', take: 'n2', surface: id });
+    await elapse(0);
+    await flush();
+    expect(native.reject).not.toHaveBeenCalledWith('n2');
+    expect(pipeline.takes).toHaveLength(2);
+    expect(pipeline.takes[1].input.nativeCapture).toEqual({ adopt: 'n2' });
+    expect(hold.phase).toBe('listening');
+
+    await act(async () => settleFirst(true));
+    await flush();
+    expect(pipeline.takes[0].landed).toHaveBeenCalledOnce();
+    expect(hold.phase).toBe('listening');
+  });
+
   // The off switch (`audio_asr.app_hold`): with it off the page behaves as it did before the App
   // recognised holds, in the same App build.
   it('names nothing and holds as before while the instance has the App\'s recognition turned off', async () => {
@@ -6074,5 +6119,97 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
       firstPreviewMs: 420,
       stopToFinalMs: 680,
     });
+  });
+
+  it('accepts a new hold immediately while an earlier send awaits the server and isolates both outcomes', async () => {
+    let settleFirst!: (ok: boolean) => void;
+    let settleSecond!: (ok: boolean) => void;
+    send
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleSecond = resolve; }));
+
+    const el = await mount();
+    await holdFor(el);
+    await speak('第一句');
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('第一句完整'));
+    await flush();
+
+    // Words of take #1 have left for the server (POST /messages delayed 10 s); finalizing is done.
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('settling');
+
+    // 2 s later, user starts a second hold while take #1's send is still in flight.
+    await elapse(2_000);
+    await holdFor(el);
+    expect(pipeline.takes).toHaveLength(2);
+    expect(hold.phase).toBe('listening');
+    expect(hold.text).toBe('');
+
+    await speak('第二句');
+    expect(hold.phase).toBe('recording');
+    expect(hold.text).toBe('第二句');
+
+    // Take #1's slow send succeeds while take #2 is still recording: must land #1 without disturbing #2.
+    await act(async () => settleFirst(true));
+    await flush();
+    expect(pipeline.takes[0].landed).toHaveBeenCalledOnce();
+    expect(hold.phase).toBe('recording');
+    expect(hold.text).toBe('第二句');
+
+    // Release take #2 -> sends cleanly on its own.
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[1].resolve('第二句完整'));
+    await flush();
+    expect(send).toHaveBeenNthCalledWith(2, '第二句完整', { input: 'voice' });
+    await act(async () => settleSecond(true));
+    await flush();
+    expect(pipeline.takes[1].landed).toHaveBeenCalledOnce();
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('sent');
+  });
+
+  it('detaches a failed earlier send to pending voice messages without interrupting or bleeding into a new hold', async () => {
+    let settleFirst!: (ok: boolean) => void;
+    send
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
+      .mockResolvedValueOnce(true);
+
+    const el = await mount();
+    await holdFor(el);
+    await speak('第一句会失败');
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('第一句会失败'));
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    // Start take #2 while take #1's send is still pending.
+    await elapse(2_000);
+    await holdFor(el);
+    await speak('第二句继续');
+    expect(hold.phase).toBe('recording');
+    expect(hold.text).toBe('第二句继续');
+
+    // Take #1 fails on the server: its dictation detaches to pending voice messages, never interrupts #2.
+    await act(async () => settleFirst(false));
+    await flush();
+    expect(pipeline.takes[0].detach).toHaveBeenCalledOnce();
+    expect(pipeline.takes[0].landed).not.toHaveBeenCalled();
+    expect(hold.phase).toBe('recording');
+    expect(hold.interruptReason).toBeNull();
+    expect(hold.text).toBe('第二句继续');
+
+    // Take #2 completes and sends only its own words.
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[1].resolve('第二句继续'));
+    await flush();
+    expect(send).toHaveBeenNthCalledWith(2, '第二句继续', { input: 'voice' });
+    expect(pipeline.takes[1].landed).toHaveBeenCalledOnce();
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('sent');
   });
 });

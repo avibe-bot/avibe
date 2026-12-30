@@ -548,21 +548,54 @@ describe('one send at a time', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it('refuses a spoken send while another send is on its way', async () => {
+  it('refuses a spoken send while another send carrying staged files is on its way', async () => {
     let release!: (value: boolean) => void;
     const onSend = vi.fn(() => new Promise<boolean>((resolve) => { release = resolve; }));
-    renderComposer({ onSend });
+    const { container } = renderComposer({ onSend, stageMedia: true, sessionId: undefined });
     await asrAvailable();
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:staged');
+    globalThis.URL.revokeObjectURL = vi.fn();
+    fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, {
+      target: { files: [new File(['png'], 'staged.png', { type: 'image/png' })] },
+    });
+    await screen.findByText('staged.png');
     let first!: Promise<boolean>;
     act(() => {
       first = hookMock.options!.send('First', VOICE_MESSAGE_METADATA);
     });
+    expect(hookMock.options!.canHold?.('touch')).toBe(false);
     await expect(hookMock.options!.send('Second', VOICE_MESSAGE_METADATA)).resolves.toBe(false);
     await act(async () => {
       release(true);
       await first;
     });
     expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows a follow-up plain voice hold and send while an earlier attachment-less voice send awaits the server', async () => {
+    let releaseFirst!: (value: boolean) => void;
+    let releaseSecond!: (value: boolean) => void;
+    const onSend = vi.fn()
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { releaseFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { releaseSecond = resolve; }));
+    renderComposer({ onSend });
+    await asrAvailable();
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    act(() => {
+      first = hookMock.options!.send('First', VOICE_MESSAGE_METADATA);
+    });
+    expect(hookMock.options!.canHold?.('touch')).toBe(true);
+    act(() => {
+      second = hookMock.options!.send('Second', VOICE_MESSAGE_METADATA);
+    });
+    expect(onSend).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      releaseSecond(true);
+      await expect(second).resolves.toBe(true);
+      releaseFirst(true);
+      await expect(first).resolves.toBe(true);
+    });
   });
 });
 

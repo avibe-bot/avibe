@@ -1970,11 +1970,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const hold = useHoldToTalk({
     sendMetadata: readHeldRevisions ? readHoldSendMetadata : undefined,
     send: async (text: string, metadata: VoiceMessageMetadata) => {
-      // One send at a time, typed or spoken: the staged files go with exactly one message.
+      // Staged files go with at most one message; a plain voice send without staged files runs
+      // independently so a slow POST /messages never blocks the next hold-to-talk take.
       if (pendingRef.current) return false;
-      pendingRef.current = true;
       const sent = readyAttachments;
-      const sendGeneration = sessionId
+      const ownsPending = sent.length > 0;
+      if (ownsPending) pendingRef.current = true;
+      const sendGeneration = ownsPending && sessionId
         ? sessionDraftAttachmentsCache.clear(sessionId)
         : undefined;
       let started: boolean | void;
@@ -1982,14 +1984,14 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         const surface = inputSurfaceRef.current;
         started = await onSend(text, sent, undefined,
           surface ? { ...metadata, input_surface: surface } : metadata);
-        if (started !== false) setInputSurface(undefined);
+        if (started !== false && (ownsPending || !pendingRef.current)) setInputSurface(undefined);
       } catch {
         started = false;
       } finally {
-        pendingRef.current = false;
+        if (ownsPending) pendingRef.current = false;
       }
       if (started === false) {
-        if (sessionId && sendGeneration !== undefined) {
+        if (ownsPending && sessionId && sendGeneration !== undefined) {
           sessionDraftAttachmentsCache.writeIfGeneration(
             sessionId,
             sendGeneration,
@@ -2005,13 +2007,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         }
         return false;
       }
-      // The staged files went with the message.
-      const sentIds = new Set(sent.map((attachment) => attachment.localId));
-      for (const attachment of sent) {
-        attachmentFilesRef.current.delete(attachment.localId);
-        if (stagedUrlsRef.current.delete(attachment.url)) URL.revokeObjectURL(attachment.url);
+      if (ownsPending) {
+        // The staged files went with the message.
+        const sentIds = new Set(sent.map((attachment) => attachment.localId));
+        for (const attachment of sent) {
+          attachmentFilesRef.current.delete(attachment.localId);
+          if (stagedUrlsRef.current.delete(attachment.url)) URL.revokeObjectURL(attachment.url);
+        }
+        if (!unmountedRef.current) setAttachments((current) => current.filter((attachment) => !sentIds.has(attachment.localId)));
       }
-      if (!unmountedRef.current) setAttachments((current) => current.filter((attachment) => !sentIds.has(attachment.localId)));
       return true;
     },
     canHold: canHoldNow,
