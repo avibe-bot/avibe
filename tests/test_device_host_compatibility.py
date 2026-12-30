@@ -169,7 +169,7 @@ async def test_detached_bundled_listener_renegotiates_old_new_old_hosts(device_r
     async def unavailable_realtime(*args, **kwargs):
         raise ValueError("voice_unavailable")
 
-    async def local_audio(config, action, value):
+    async def local_audio(config, action, value, **_):
         if action == "transcribe":
             return {"text": "你好，请用一句话回答。"}
         assert action == "speech"
@@ -322,7 +322,7 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
     original_audio = device_voice.cloud_audio
     spoken = []
 
-    async def audio_provider(config, action, value):
+    async def audio_provider(config, action, value, **_):
         if action == "transcribe":
             if spoken:
                 return {"text": "Read the previous result."}
@@ -383,9 +383,16 @@ async def test_managed_stt_failure_reaches_plugin_without_changing_short_clip_po
         return web.Response(status=502, text="private provider failure body")
 
     async def speech(request):
-        spoken.append((await request.json())["text"])
+        spoken.append(await request.json())
         return web.Response(body=audio(), content_type="audio/wav")
 
+    # The cloud is asked for the voice of the partner the box talks with: the chosen one, else the default.
+    from core.bots import BotService
+
+    voice = "xunanchuan_v3.1" if status == 502 else "longanlingxin_v3.1"
+    if status == 502:
+        with BotService() as service:
+            service.update_bot("main", voice=voice)
     upstream = web.Application()
     upstream.router.add_post("/v1/audio/transcriptions", transcribe)
     upstream.router.add_post("/v1/audio/speech", speech)
@@ -418,7 +425,8 @@ async def test_managed_stt_failure_reaches_plugin_without_changing_short_clip_po
         turn = next(row for row in rows if row["action"] == "turn")
         if short:
             assert payload["ok"] and payload["outcome"] == "not_heard"
-            assert turn["outcome"] == "not_heard" and len(spoken) == 1
+            assert turn["outcome"] == "not_heard"
+            assert [(set(said), said["voice"]) for said in spoken] == [({"text", "voice"}, voice)]
         else:
             assert not payload["ok"] and payload["reason"] == "voice_upstream_unavailable"
             assert payload.get("failure_detail") == 502

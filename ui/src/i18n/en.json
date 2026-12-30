@@ -6615,6 +6615,28 @@
       "noBoundRooms": "None",
       "noChatAppsConnected": "No chat apps connected",
       "readFailed": "Unavailable right now"
+    },
+    "voice": {
+      "entry": "Voice",
+      "title": "{{partner}}'s voice",
+      "default": "Default",
+      "names": {
+        "huan": "Huan",
+        "lingxin": "Lingxin",
+        "fengyue": "Fengyue",
+        "nanchuan": "Nanchuan"
+      },
+      "words": {
+        "huan": "Female, cheerful",
+        "lingxin": "Female, gentle",
+        "fengyue": "Female, even and natural",
+        "nanchuan": "Male, warm and deep"
+      },
+      "where": "With voice hardware connected, it reads its answers in this voice.",
+      "whereOff": "No voice hardware is connected to this computer yet. Once one is, it reads its answers in this voice.",
+      "failed": "The sample did not play. Tap again.",
+      "speaking": "Speaking",
+      "unsaved": "It was not saved. Tap again."
     }
   },
   "editor": {

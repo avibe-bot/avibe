@@ -45,6 +45,9 @@ export type Bot = {
   builtin: boolean;
   /** "Hide details" in the Bot's conversation (`conversationDetails`); on unless turned off. */
   hide_details: boolean;
+  /** The voice it speaks with (`BOT_VOICES`), the default until one is chosen; for who manages Bots, and
+   *  absent from a server older than the voices. */
+  voice?: string;
   /** Optional initial Session `agent_status` included on non-owner roster rows; live events
    *  remain authoritative after load. */
   agent_status?: 'idle' | 'running' | 'failed';
@@ -347,6 +350,7 @@ export function parseBot(value: unknown): Bot | null {
     builtin: raw.builtin === true,
     // A server from before the switch sends none: details stay hidden, as there.
     hide_details: raw.hide_details !== false,
+    ...(typeof raw.voice === 'string' && raw.voice ? { voice: raw.voice } : {}),
     ...(status ? { agent_status: status } : {}),
     ...(typeof raw.created_at === 'string' ? { created_at: raw.created_at } : {}),
     ...(typeof raw.last_user_message_at === 'string' ? { last_user_message_at: raw.last_user_message_at } : {}),

@@ -325,7 +325,7 @@ async def test_pipeline_termination_cancels_model_and_synthesis_before_any_late_
 
     original_cloud = device_voice.cloud_audio
 
-    async def pending_tts(config, action, value):
+    async def pending_tts(config, action, value, **_):
         if action != "speech":
             return await original_cloud(config, action, value)
         try:

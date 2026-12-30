@@ -54,7 +54,7 @@ async def test_committed_quotes_reach_plugin_unchanged_and_settle(receipt_owner,
     output = h.complete(original, text)
     emitted, synthesized, wire = [], [], []
 
-    async def speech(_config, action, value):
+    async def speech(_config, action, value, **_):
         assert action == "speech"
         synthesized.append(value)
         return {"audio": base64.b64encode(b"fixture waveform").decode()}

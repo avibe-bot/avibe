@@ -48,6 +48,7 @@ from core.vibe_agents import (
     is_main_bot_agent,
     normalize_agent_name,
 )
+from core.bot_voices import BOT_VOICES, DEFAULT_BOT_VOICE, voice_in_force
 from core.inbox_events import publish_bots_changed, publish_definitions_updated, publish_mailboxes_updated
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
@@ -253,6 +254,8 @@ class Bot:
     #: When the user last sent this Bot a message (D13), read only for the display order (``list_bots_by_recent_use``).
     last_user_message_at: Optional[str] = None
     removal_counts: Optional[dict[str, int]] = None
+    #: The voice it speaks with (``core/bot_voices.py``): the one chosen, else the default.
+    voice: str = DEFAULT_BOT_VOICE
 
     @property
     def builtin(self) -> bool:
@@ -303,6 +306,7 @@ class Bot:
             "role": self.role,
             "agent_name": self.agent.name,
             "hide_details": self.hide_details,
+            "voice": self.voice,
             # The order Bots were added in, for a pick whose faces never move.
             "created_at": canonical_message_timestamp(self.agent.created_at),
             "last_user_message_at": self.last_user_message_at,
@@ -324,7 +328,16 @@ def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
         agent=agent,
         # Records written before the switch existed have no value: details stay hidden.
         hide_details=record.get("hide_details") is not False,
+        voice=voice_in_force(record.get("voice")),
     )
+
+
+def bot_voice(conn: Connection, handle: str) -> Optional[str]:
+    """The voice a Bot's words are read aloud in, wherever they are read; None when no such Bot is there."""
+    agent_id = visible_bot_session_agent_id(conn, bot_session_id(handle))
+    row = conn.execute(select(agents).where(agents.c.id == agent_id)).mappings().one_or_none() if agent_id else None
+    bot = bot_from_agent(VibeAgentStore._from_row(row)) if row else None
+    return bot.voice if bot else None
 
 
 def voice_target_refusal(agent: VibeAgent) -> Optional[str]:
@@ -856,6 +869,8 @@ class BotService:
             # Setting a removed Bot again reconnects its conversation as the user left it.
             if isinstance(previous.get("hide_details"), bool):
                 record["hide_details"] = previous["hide_details"]
+            if previous.get("voice"):
+                record["voice"] = previous["voice"]
             self._write_record(conn, agent, record)
             self._sync_session_title(conn, bot_session_id(handle), name)
             from storage.bot_removal import resume_removed_work
@@ -882,6 +897,7 @@ class BotService:
         display_name: Any = ...,
         avatar: Any = ...,
         hide_details: Any = ...,
+        voice: Any = ...,
         caller_session_id: str | None = None,
         authorization_context: Any = None,
     ) -> Bot:
@@ -907,6 +923,13 @@ class BotService:
                 if not isinstance(hide_details, bool):
                     raise BotError("bot_hide_details_invalid", "Hide details is on or off")
                 record["hide_details"] = hide_details
+            if voice is not ...:
+                if voice is None:
+                    record.pop("voice", None)  # As if never chosen: the default, whichever it is then.
+                elif isinstance(voice, str) and voice in BOT_VOICES:
+                    record["voice"] = voice
+                else:
+                    raise BotError("bot_voice_invalid", f"No such voice; choose one of {', '.join(BOT_VOICES)}")
             self._write_record(conn, bot.agent, record)
             if display_name is not ...:
                 self._sync_session_title(conn, bot.session_id, record["display_name"])

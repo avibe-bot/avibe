@@ -943,6 +943,9 @@ const NON_KEY_LITERALS = [
   'editorLineNumber.activeForeground',
   'editorLineNumber.foreground',
   'editorWidget.background',
+  'longanfengyue_v3.1',
+  'longanhuan_v3.1',
+  'longanlingxin_v3.1',
   'minimap.background',
 
   // Event-channel names. `ApiContext.tsx` publishes and subscribes by these.
@@ -1117,6 +1120,7 @@ const NON_KEY_LITERALS = [
   // true of this guard. Deleting product code is out of scope for this PR.
   'workbench.createDialog.kindTask',
   'workbench.createDialog.kindWatch',
+  'xunanchuan_v3.1',
 ];
 
 /** Every dotted literal the app carries, wherever it sits, sorted. */

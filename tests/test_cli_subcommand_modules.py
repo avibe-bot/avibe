@@ -416,7 +416,7 @@ def test_monkeypatch_seams_preserved_for_agent_bot_project_and_session(monkeypat
     # 4. cli_bot_project: cmd_bot_update error path -> cli._print_task_error
     bot_errors: list[Exception] = []
     monkeypatch.setattr(cli, "_print_task_error", lambda exc, **kw: bot_errors.append(exc))
-    assert cli.cmd_bot_update(SimpleNamespace(handle="main", name=None, emoji=None, hue=None, clear_avatar=False)) == 1
+    assert cli.cmd_bot_update(SimpleNamespace(handle="main", name=None, emoji=None, hue=None, clear_avatar=False, voice=None)) == 1
     assert getattr(bot_errors[-1], "code", None) == "no_bot_changes"
 
     # 6. cli_bot_project: cmd_project_list -> cli._projects_cli_engine seam
