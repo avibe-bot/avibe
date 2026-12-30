@@ -1634,7 +1634,9 @@ def _save_binding(path: Path, payload: dict, *, before_commit: bool = False) -> 
             write_atomic(target, content)
     except OSError:
         if before_commit:
-            raise
+            if os.path.lexists(target):
+                raise
+            return  # Behind a folder nobody can enter it is read no more than it can be removed: no reason to refuse a save.
         logger.warning("The saved Remote Access binding could not follow the settings file", exc_info=True)
 
 

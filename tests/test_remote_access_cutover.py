@@ -1,6 +1,7 @@
 """The cutover switched on, the return to a release where it is off, and what off means."""
 from contextlib import ExitStack
 import json
+import os
 import time
 
 import httpx
@@ -282,6 +283,33 @@ def test_an_older_binding_that_cannot_be_removed_refuses_the_save(ready, monkeyp
         remote.rotate_session_secret(V2Config.load())
     assert paths.get_config_path().read_bytes() == before
     _sealed()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX modes')
+@pytest.mark.parametrize('copy', [False, True])
+@pytest.mark.parametrize('refuses', ['vault', 'key folder', 'no folder'])
+def test_a_folder_that_refuses_does_not_refuse_a_save(ready, monkeypatch, refuses, copy):
+    """With the switch off, whatever became of the vault folder, any setting can be saved."""
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
+    key = paths.get_remote_access_key_dir()
+    key.mkdir(parents=True)
+    if copy and refuses == 'vault':
+        paths.get_remote_binding_path().write_text('{}')
+    if refuses == 'no folder':
+        key.rmdir()
+        key.parent.rmdir()
+        key.parent.write_text('a file')
+    folder = {'vault': key.parent, 'key folder': key}.get(refuses)
+    if folder:
+        folder.chmod(0 if refuses == 'vault' else 0o500)
+    try:
+        config = V2Config.load()
+        config.show_duration = not config.show_duration
+        config.save()
+        assert V2Config.load().show_duration is config.show_duration
+    finally:
+        if folder:
+            folder.chmod(0o700)
 
 
 @pytest.mark.parametrize('forward', [True, False])
