@@ -348,3 +348,41 @@ async def test_folder_report_alone_cannot_authorize_a_push(start, tmp_path, monk
             assert not attempts and not service.alerted
         finally:
             fm.bus.unsubscribe(sub)
+
+
+def test_folder_in_use_uses_live_turn_partial_indexes(tmp_path, monkeypatch):
+    from storage.db import create_sqlite_engine
+    from storage.models import metadata
+
+    db_path = tmp_path / 'vibe.sqlite'
+    engine = create_sqlite_engine(db_path)
+    metadata.create_all(engine)
+    try:
+        monkeypatch.setattr(fm, 'get_cached_sqlite_engine', lambda: engine)
+        plans = []
+        with engine.connect() as conn:
+            # Capture the exact SQL _in_use runs by intercepting exec_driver_sql
+            orig_connect = engine.connect
+
+            class _Wrap:
+                def __enter__(self):
+                    self._c = orig_connect()
+                    orig_exec = self._c.exec_driver_sql
+
+                    def _exec(sql, *args, **kwargs):
+                        plans.append([r[3] for r in orig_exec('EXPLAIN QUERY PLAN ' + sql, *args, **kwargs)])
+                        return orig_exec(sql, *args, **kwargs)
+
+                    self._c.exec_driver_sql = _exec
+                    return self._c
+
+                def __exit__(self, *exc):
+                    return self._c.__exit__(*exc)
+
+            monkeypatch.setattr(engine, 'connect', lambda: _Wrap())
+            assert fm._in_use() == set()
+        assert plans and any('uq_session_turns_live_session' in step for step in plans[0]), plans
+        assert any('uq_session_turns_waiting_successor' in step for step in plans[0]), plans
+        assert not any('ix_session_turns_vibey_interrupted' in step for step in plans[0]), plans
+    finally:
+        engine.dispose()
