@@ -138,9 +138,8 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   serve-on:
-    if: false  # run 52786542832
-    needs: wheel
-    name: ${{ matrix.old }} to the new one, ${{ matrix.line }}
+    if: false  # waits for the wheel
+    name: ${{ matrix.old }} to the candidate, ${{ matrix.line }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -148,10 +147,9 @@ jobs:
       matrix:
         include:
           - {old: "3.2.14", line: "5000"}
-          - {old: "3.2.14", line: fast}
-          - {old: "3.2.14", line: off900}
+          - {old: "3.2.14", line: off300}
           - {old: "3.3.0rc1", line: "1000"}
-          - {old: "3.3.0rc1", line: fast}
+          - {old: "3.3.0rc1", line: off300}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -162,7 +160,7 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
-      - name: The old version, and the wheel of avibe-bot/avibe#7189
+      - name: The old version, and the wheel of the candidate
         shell: bash
         run: |
           set -euo pipefail
@@ -172,11 +170,9 @@ jobs:
             echo "60baa8f7961ed1895dee3c61d48244918662c8c653eec2af8142f91c45881718  $W" | sha256sum -c -
             uv venv -q --python 3.12 "$RUNNER_TEMP/v331"; uv pip install -q --python "$RUNNER_TEMP/v331/bin/python" $W
           else halfb/wheel.sh v331; fi
-          gh run download ${{ github.run_id }} -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci
-          diag/first-starts/renumber.sh ci new
-          uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" new/*.whl
+          halfb/wheel.sh rc
       - name: Somebody goes on writing
-        run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/serve_on.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" "${{ matrix.line }}"
+        run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/rc/bin/python" diag/first-starts/serve_on.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/rc" "${{ matrix.line }}"
   old-engine:
     if: false  # run 52775963114
     name: rc4 with the engine of ${{ matrix.engine }}, ${{ matrix.part }}
@@ -303,7 +299,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   windows-command:
-    if: false  # run 52776799421
+    if: false  # waits for the wheel
     name: Windows, vibe upgrade from 3.2.14 (row 17b)
     runs-on: windows-latest
     timeout-minutes: 45
@@ -320,7 +316,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: e0ff37d4b6284072d7975fbad907cd0ff40e8b5b
+          ref: 833f613f00e51b2d2ce4b2c9a60c8bf159edbfc0
           path: m
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -329,6 +325,8 @@ jobs:
       - run: |
           set -eo pipefail
           (cd m && uv sync --python 3.12 --locked --no-install-project --no-dev)
-          gh run download 52768883782 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci
-          diag/first-starts/renumber.sh ci new
+          source row17/rc.env
+          gh run download "$RC_RUN" -R "$GITHUB_REPOSITORY" -n dry-run-release-dist-1 -D ci; mkdir new
+          find ci -name "avibe_os-$RC_VERSION-*.whl" -exec cp {} new/ \;
+          echo "$RC_SUM *$(ls new/*.whl)" | sha256sum -c -
           cd m && uv run --no-sync python ../row17/win_command.py . ../new/*.whl "$RUNNER_TEMP/w17"

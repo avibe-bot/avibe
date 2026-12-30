@@ -12,6 +12,7 @@ case $1 in
   rc49) RUN=52703598798 NAME=dry-run-release-dist-1 SUM=56e80341d063560c50722203434d925ae649d10b76bdaf8b06e4d6d7ee63c5aa LIKE='avibe_os-3.2.15rc49-*.whl' ;;  # the frozen commit be5adc4c142d
   rc50) RUN=52709702470 NAME=dry-run-release-dist-1 SUM=05266419ae235871fc466d2e3c0a42699855fa2ca10f1c2736c5b284183f329f LIKE='avibe_os-3.2.15rc50-*.whl' ;;  # the frozen commit 45d88075
   v331) RUN=52740654720 NAME=dry-run-release-dist-1 SUM=c734eb5103d432f5824cb6321b9e27309133a723bffe6e24c7a75e9e647b3f9e LIKE='avibe_os-3.3.0rc1-*.whl' ;;  # the frozen commit 880a8cf0
+  rc) source row17/rc.env; RUN=$RC_RUN NAME=dry-run-release-dist-1 SUM=$RC_SUM LIKE="avibe_os-$RC_VERSION-*.whl" ;;  # the candidate of the day
   old) RUN=52597668648 NAME=dry-run-release-dist-1 SUM=6e3a00716c6dd497ec58ff74ecbfbeca31fb6cb1769125ed2c80e6801b1c1eda LIKE='avibe_os-3.2.15rc44-*.whl' ;;
 esac
 gh run download $RUN --repo "$GITHUB_REPOSITORY" --name $NAME --dir "$1-all"

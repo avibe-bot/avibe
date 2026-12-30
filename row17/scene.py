@@ -144,7 +144,7 @@ def write_on(service, chat, must, look=None, seconds=600):
 
     def engine():
         try:
-            return service.call("models/runtime/status")["runtime"]["status"].get("running_release")
+            return service.call("models/runtime/status")["runtime"].get("running_release")
         except (OSError, RuntimeError):
             return None
 
