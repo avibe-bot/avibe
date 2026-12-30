@@ -875,6 +875,38 @@ def test_a_stalled_relay_wrapped_in_a_request_class_code_falls_back_and_cools_it
     ]
 
 
+_NAMED = 'Model "upstream-first" is not supported by any configured account in this group'
+
+
+@pytest.mark.parametrize(("status", "kind", "code", "text", "falls_back"), [
+    # The kind of a 404, as Anthropic and Google, vLLM and Moonshot spell it, about this very model.
+    (404, "not_found_error", None, _NAMED, True), (404, "not_found_error", None, "model: Upstream-First", True),
+    (404, "NotFoundError", None, _NAMED, True), (404, "resource_not_found_error", None, _NAMED, True),
+    # A code of the provider's own that names the model needs no text.
+    (400, "invalid_model", "1500", None, True), (503, "new_api_error", "model_not_available", None, True),
+    # The same kind for something else: a file, a thread the provider has dropped, an entity it does not name.
+    (404, "not_found_error", None, "File not found: file_011C", False),
+    (404, "not_found_error", None, "thread: cannot continue this thread. Send the full conversation in a new create request.", False),
+    (404, "not_found_error", None, "Requested entity was not found.", False), (404, "not_found_error", None, None, False),
+    # A code that says what it was, beside the generic kind.
+    (404, "not_found_error", "previous_response_not_found", _NAMED, False), (404, "not_found_error", "thread_not_found", None, False),
+    (404, "invalid_request_error", "not_found_error", _NAMED, False), (404, "invalid_request_error", None, _NAMED, False),
+    # A request that names the model can be a bad one all the same.
+    (400, "invalid_request_error", None, "upstream-first does not support this parameter", False),
+    (400, "not_found_error", None, _NAMED, False), (400, "invalid_model_output", None, None, False),
+])
+def test_a_missing_model_is_told_from_everything_else_that_is_not_found(status, kind, code, text, falls_back):
+    """MH-ROUTING-010: only a Source that does not serve the model is passed over; a bad request is not repeated elsewhere."""
+
+    decision = classify_outcome(RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR, http_status=status, error_type=kind, error_code=code, redacted_message=None,
+        stream_started=False, model_id="upstream-first", source_id="src_route041", upstream_detail=text,
+    ))
+    expected = ("fallback", "model_unavailable", None) if falls_back else ("surface", None, "upstream_request_invalid")
+    assert (decision.action, decision.reason, decision.error_code) == expected
+    assert decision.cooldown_seconds == 0
+
+
 @pytest.mark.parametrize("code", ["model_not_found", "unknown_model"])
 def test_typed_model_error_after_output_remains_terminal(code):
     outcome = RawCallOutcome(
