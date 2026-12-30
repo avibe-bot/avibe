@@ -11,11 +11,14 @@ from unittest.mock import AsyncMock
 import pytest
 
 from core import closing_slip, speech
+from core.agent_input import RETRY_HARNESS_SOURCE
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from storage import message_deliveries as store, turn_speech
+from core.show_session_events import SHOW_TRIGGER_KIND
 from tests.agent_core.fakes import assistant
-from tests.test_closing_slip import ASKED, FROM_A_TASK, ON_HIS_PAGE, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
+from tests.test_app_rooms import bind
+from tests.test_closing_slip import ASKED, FROM_A_TASK, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
 from tests.test_one_slip_for_all import world  # noqa: F401
 from tests.test_other_backends_speak import chat  # noqa: F401
 from tests.test_partner_topic_talk import create, end, send, start, talk  # noqa: F401
@@ -72,6 +75,34 @@ async def test_who_asked_is_shown_the_words_that_stand_there_a_second_time(engin
             assert word.number == new[0]['number'] and new[0]['author'] == 'agent'
             seq = conn.exec_driver_sql('SELECT call_seq FROM agent_messages WHERE number=?', (word.number,)).scalar()
             assert first in conn.exec_driver_sql('SELECT content_json FROM messages WHERE session_id=? AND context_seq=?', (SID, seq)).scalar().replace('\\n', '\n').replace('\\"', '"')
+
+
+def _command(words, to='main/3', end='MSG_END'):
+    return f"vibe send {to} <<'{end}'\n{words}\n{end}"
+
+
+GROK = '两卷一共 90 米，一顶要 12 米，能做 7 顶，还剩 6 米。'
+
+
+@pytest.mark.parametrize('first, again, seen', [
+    # Word for word what Grok 4.6 wrote, twice, when it was asked to use no tool (2026-12-30).
+    (_command(f'{GROK}\n---\n[再算一遍] | [剩料怎么用] | [换成别的尺寸]'), None, GROK),
+    (_command('It is 42.', 'main'), 'I have sent it.', 'It is 42.'), ('{}', _command('It is 42.\n\nSure.', end='EOF'), 'It is 42.\n\nSure.'),
+    (_command('It is 42.').replace("'", ''), None, 'It is 42.'), (f'```bash\n{_command("It is 42.")}\n```', None, 'It is 42.'),
+    (f'{_command("It is 42.")}\n{SLIP}', None, 'It is 42.'),
+    # Not for him, or not surely the whole of it: as it is.
+    *((text, None, text) for text in (
+        _command('He wants 42.', 'product'), _command('He wants 42.', 'main2/3'), _command('It is 42.', 'topk7m2x9qf4c/3'), _command('It is 42.', 'main/3 --todo x'),
+        f'So you write:\n{_command("It is 42.")}', f'{_command("It is 42.")}\nThat is all.', f'{_command("It is 42.")}\n{_command("He wants 42.", "product")}')),
+    # The command says nothing: neither does he read a message without a word.
+    *((text, None, None) for text in (_command(' '), "vibe send main/3 <<'MSG_END'\nMSG_END", f'```\n{_command("<silent>He knows.</silent>")}\n```')),
+    (_command(' '), 'It is 42.', 'It is 42.'), (_command(' '), _command('It is 42.'), 'It is 42.'),
+])
+async def test_a_command_it_wrote_as_its_text_is_shown_as_what_it_says(engine, slip, tmp_path, first, again, seen):  # noqa: F811
+    harness = await _ends(engine, tmp_path, first, first if again is None else again)
+    assert _shown(harness) == ([seen] if seen else []) and len(harness.provider.requests) == 2
+    buttons = [each for row in harness.rows('result') for each in json.loads(row['content_json']).get('quick_replies') or []]
+    assert buttons == (['再算一遍', '剩料怎么用', '换成别的尺寸'] if seen == GROK else [])
 
 
 async def test_where_the_first_had_no_words_the_later_ones_count(engine, slip, tmp_path):  # noqa: F811
@@ -146,15 +177,15 @@ async def test_a_letter_that_joined_his_question_takes_him_nothing(engine, slip,
     assert _shown(harness) == ['It is 42.']
 
 
-@pytest.mark.parametrize('dm', [True, False])
-async def test_what_he_asked_in_a_chat_app_goes_to_him_alone(engine, slip, tmp_path, monkeypatch, dm):  # noqa: F811
+@pytest.mark.parametrize('dm, says', [(True, 'It is 42.'), (True, "vibe send telegram::user::7/7 <<'MSG_END'\nIt is 42.\nMSG_END"), (False, 'It is 42.')])
+async def test_what_he_asked_in_a_chat_app_goes_to_him_alone(engine, slip, tmp_path, monkeypatch, dm, says):  # noqa: F811
     """To the direct chat in which he asked. In a group others would read what was written for nobody: there it comes to his own chat."""
     carried = AsyncMock(return_value={'ok': True})
     monkeypatch.setattr(speech, 'send_to_room', carried)
     monkeypatch.setattr('core.im_reply.answered', lambda *_: '7')
     monkeypatch.setattr('modules.agents.vibey.agent.has_bound_room', lambda *_: True)
     room = 'telegram::user::7' if dm else 'telegram::channel::-100123'
-    harness = await _ends(engine, tmp_path, 'It is 42.', 'Sent.', how=_in_a_room('admin', room))
+    harness = await _ends(engine, tmp_path, says, 'Sent.', how=_in_a_room('admin', room))
     assert _shown(harness) == ([] if dm else ['It is 42.'])
     if dm:
         [call] = carried.await_args_list
@@ -231,48 +262,82 @@ async def test_a_text_that_can_answer_two_rooms_stands_where_fewer_read(talk, pa
     assert history(engine, topic) == [('user', 'What do we pay Zebrafink?'), ('result', both)]
 
 
-async def test_a_topic_comes_before_the_direct_chat_of_an_administrator(talk, partner):  # noqa: F811
-    """He can be somebody else, and what stands in Telegram cannot be taken back."""
+@pytest.mark.parametrize('to', ['this topic', 'the main chat'])
+async def test_a_command_for_another_room_of_the_same_partner_stays_whole(talk, partner, tmp_path, to):  # noqa: F811
+    """It chose the main chat for it, and he asked here: he sees where it wanted to say it."""
+    from tests.test_partner_topic_talk import history, steer_main_into_topic
+
+    engine, owner, wakes = talk  # noqa: F811
+    topic = create(owner)
+    send(owner, topic, 'What is it?')
+    says = _command('It is 42.', topic if to == 'this topic' else partner[0].handle)
+    await steer_main_into_topic(engine, partner, tmp_path, wakes, assistant('', calls=(ToolCallBlock('c1', 'echo', {'text': 'x'}),)), says)
+    assert history(engine, topic) == [('user', 'What is it?'), ('result', 'It is 42.' if to == 'this topic' else says)]
+
+
+DIRECT, GROUP = 'telegram::user::7', 'telegram::channel::-100123'
+
+
+@pytest.mark.parametrize('asked, place', [
+    (['main'], 'main'), (['topic'], 'topic'), (['in a Project'], 'in a Project'), ([DIRECT], DIRECT),
+    # The narrowest place that asked, wherever he wrote last.
+    ([DIRECT, 'main'], DIRECT), (['main', DIRECT], DIRECT), ([DIRECT, 'topic'], DIRECT), ([DIRECT, GROUP], DIRECT),
+    (['topic', 'main'], 'topic'), (['in a Project', 'main'], 'in a Project'), (['topic', GROUP], 'topic'),
+    (['topic', 'in a Project'], 'topic'), (['in a Project', 'topic'], 'topic'), (['main', 'in a Project', 'topic', 'main'], 'topic'),
+    # Of two alike the one he wrote in last.
+    (['telegram::user::8', DIRECT], DIRECT), (['in a Project', 'in another'], 'in another'), (['topic', 'in a Project', 'another topic'], 'another topic'),
+    # In a group strangers read what cannot be taken back.
+    ([GROUP], 'main'), ([GROUP, 'main'], 'main'),
+    # An emoji asks nothing.
+    (['topic', 'an emoji in another topic'], 'topic'), (['main', 'an emoji in the direct chat'], 'main'),
+    # Whoever is no administrator any more reads the answer to his own question and to no other.
+    (['telegram::user::9'], 'telegram::user::9'), (['telegram::user::9', 'topic'], 'topic'), (['main', 'telegram::user::9'], 'main'), (['telegram::user::9', DIRECT], DIRECT),
+    # What the system wrote itself is no other place: a wait for the quota, a failure or a Retry it goes on from, the line. A comment is one.
+    *((['telegram::user::9', f'by {name}'], 'telegram::user::9') for name in ('quota_continuation', 'failure_continuation', RETRY_HARNESS_SOURCE, closing_slip.NET)),
+    (['telegram::user::9', f'by {next(iter(SHOW_TRIGGER_KIND.values()))}'], 'main'), (['telegram::user::9', 'by scheduled'], 'main'),
+])
+async def test_they_stand_in_the_narrowest_place_that_asked(talk, partner, management_http, tmp_path, asked, place):  # noqa: F811
+    from storage import projects_service
     from tests.two_rooms import begin, hear
 
     engine, owner, wakes = talk  # noqa: F811
     bot, _ = partner
-    topic = create(owner)
-    send(owner, topic, 'What do we pay Zebrafink?')
-    tid = await begin(engine, wakes[-1], 'turn_both')
-    his = _in_a_room('admin', 'telegram::user::7')
+    rooms = {'main': bot.session_id}
+    for user in '789':
+        bind(engine, f'telegram::user::{user}', handle=bot.handle)
     with engine.begin() as conn:
-        his = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, state='queued', priority='p1', dispatch_text='Lunch?', snapshot=store.message_snapshot(
-            scope_id=None, session_id=bot.session_id, platform='avibe', author='harness', source='harness', message_type='harness', text='Lunch?', metadata=his['metadata']))
-    await hear(engine, tid, his)
+        conn.exec_driver_sql("UPDATE scope_settings SET role=CASE scope_id WHEN 'telegram::user::9' THEN 'member' ELSE 'admin' END WHERE scope_id LIKE 'telegram::user::%'")
+
+    def room(name):
+        if name not in rooms:
+            (folder := tmp_path / name.replace(' ', '_')).mkdir()
+            with engine.begin() as conn:
+                project = projects_service.create_project(conn, str(folder), name)['id'] if name.startswith('in ') else None
+            rooms[name] = owner('POST', '/api/sessions', payload={'partner': bot.handle, 'project_id': project}).get_json()['id']
+        return rooms[name]
+
+    tid = None
+    for n, where in enumerate(asked):
+        emoji, where = where.startswith('an emoji'), where.removeprefix('an emoji in ').replace('the direct chat', DIRECT)
+        if '::' in where or where.startswith('by '):
+            how = _in_a_room('admin', where) if '::' in where else dict(author_name=where[3:], metadata={})
+            with engine.begin() as conn:
+                wake = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, state='queued', priority='p1', dispatch_text='And?', snapshot=store.message_snapshot(
+                    scope_id=None, session_id=bot.session_id, platform='avibe', author='harness', source='harness', message_type='harness', text='And?',
+                    author_name=how['author_name'], metadata={**how['metadata'], **({'reaction': True} if emoji else {})}))
+        else:
+            send(owner, room(where), f'What is it, {n}?', key=f'q{n}')
+            wake = wakes[-1]
+        if tid:
+            await hear(engine, tid, wake)
+        else:
+            tid = await begin(engine, wake, 'turn_all')
+        if emoji:
+            with engine.begin() as conn:
+                conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.reaction',json('true')) WHERE id=(SELECT message_id FROM message_deliveries WHERE id=?)", (wake['id'],))
     with engine.connect() as conn:
-        assert closing_slip._among_fewest(conn, bot.session_id, [tid], closing_slip._heard_last(conn, tid))[::2] == (topic, False)
-
-
-@pytest.mark.parametrize('first', ['on the page', 'in the direct chat', 'in another direct chat', 'only there', 'a comment on its page', 'an emoji'])
-async def test_a_direct_chat_has_them_only_where_all_was_asked_there(engine, slip, tmp_path, monkeypatch, first):  # noqa: F811
-    """It is one administrator's. Who asked on the page would see nothing, and that one the answer to another. An emoji asks nothing."""
-    carried = AsyncMock(return_value={'ok': True})
-    monkeypatch.setattr(speech, 'send_to_room', carried)
-    monkeypatch.setattr('core.im_reply.answered', lambda *_: '7')
-    monkeypatch.setattr('modules.agents.vibey.agent.has_bound_room', lambda *_: True)
-    direct = _in_a_room('admin', 'telegram::user::7')
-    working = _Held(Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),))))
-    harness = _Harness(engine, tmp_path, 'avibe', [working, [Done(assistant('You owe 4,000.'))], [Done(assistant('Said.'))]], session_id=SID)
-    begins = {'on the page': ASKED, 'in another direct chat': _in_a_room('admin', 'telegram::user::8'), 'a comment on its page': ON_HIS_PAGE,
-              'an emoji': {**ASKED, 'metadata': {'reaction': True}}}.get(first, direct)
-    request = harness.request('What do I owe?', **begins)
-    running = asyncio.create_task(harness.agent.handle_message(request))
-    await asyncio.wait_for(working.begun.wait(), 10)
-    later = ASKED if first == 'in the direct chat' else direct
-    await _joins(harness, request, 'And when?', **{key: value for key, value in later.items() if key != 'author_name'})
-    working.go.set()
-    await asyncio.wait_for(running, 20)
-    if first in ('only there', 'an emoji'):
-        [call] = carried.await_args_list
-        assert _shown(harness) == [] and call.args[4].to_key() == 'telegram::user::7'
-    else:
-        assert _shown(harness) == ['You owe 4,000.'] and not carried.await_count
+        address, _number, app = closing_slip._among_fewest(conn, bot.session_id, [tid], closing_slip._heard_last(conn, tid))
+    assert (address, app) == ((place, True) if '::' in place else (bot.handle if place == 'main' else rooms[place], False))
 
 
 async def test_a_chat_app_that_does_not_answer_holds_no_turn_up(engine, slip, tmp_path, monkeypatch, caplog):  # noqa: F811
@@ -302,10 +367,11 @@ def _on_the_page(world):  # noqa: F811
 @pytest.mark.parametrize('first, again, seen', [
     ('It is 42.', 'I have sent it.', ['It is 42.']), (f'It is 42.\n{SLIP}', f'Yes.\n{SLIP}', ['It is 42.']), (SLIP, 'It is 42.', ['It is 42.']),
     ('It is 42.', '{}', []), ('It is 42.', '', []), ('It is 42.', '<silent>x</silent>', []),
+    ("vibe send OWN/1 <<'MSG_END'\nIt is 42.\nMSG_END", 'I have sent it.', ['It is 42.']),
 ])
 async def test_the_other_programs_too(world, first, again, seen):  # noqa: F811
     """Claude Code, Codex, OpenCode and Antigravity: the line begins a Turn of its own, and that Turn knows of which it speaks."""
-    await world.ending(world.turn(told=False), first)
+    await world.ending(world.turn(told=False), first.replace('OWN', world.chat.sid))
     assert _on_the_page(world) == [] and len(world.lines()) == 1
     await _next_turn(world, again)
     assert _on_the_page(world) == seen and world.lines() == []
@@ -354,7 +420,9 @@ async def test_there_what_the_line_was_not_about_is_not_shown(world):  # noqa: F
     assert _on_the_page(world) == []
 
 
-async def test_there_a_second_question_in_the_same_turn_is_a_question(world):  # noqa: F811
+@pytest.mark.parametrize('first, again', [('{}', 'In the hall.'), ('In the hall.', 'I said so.')])
+async def test_there_a_second_question_in_the_same_turn_is_a_question(world, first, again):  # noqa: F811
+    """What it had said before he asked it does not answer it, whether the end has words or not."""
     from tests.test_other_backends_speak import joins
 
     context = world.turn(told=False)
@@ -362,8 +430,8 @@ async def test_there_a_second_question_in_the_same_turn_is_a_question(world):  #
         conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
                              " VALUES ('msg_first', ?, ?, 'room', 'room', 0, '2026-01-01T00:00:00Z', 'turn_one')", (world.chat.sid, world.chat.sid))
     joins(world.chat, 'turn_one', 'And where is it?')
-    await world.ending(context, '{}')
-    await _second(world, 'In the hall.')
+    await world.ending(context, first)
+    await _second(world, again)
     assert _on_the_page(world) == ['In the hall.']
 
 

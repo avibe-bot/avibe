@@ -251,7 +251,11 @@ export const RouteChainDialog: React.FC<{
   const restoring = restoreUndo.current !== null;
   const unresolvedPreview = restoring && preview === null;
   const dirty = manualDraft
-    ? savedOverride === null || !sameManualOverride(savedOverride, { hops: draft, cache_ttl: cacheTtlDraft })
+    ? savedOverride === null || !sameManualOverride(savedOverride, {
+        hops: draft,
+        cache_ttl: cacheTtlDraft,
+        ...(savedOverride.set_aside_source_ids?.length ? { set_aside_source_ids: savedOverride.set_aside_source_ids } : {}),
+      })
     : savedOverride !== null;
   const canDiscardDraft = (phase === "ready" || phase === "rejected") && (dirty || restoring);
   // A handoff leaves this dialog, so it is offered only on a settled, unedited
@@ -1280,7 +1284,15 @@ export const RouteChainDialog: React.FC<{
             </PointerSortableList>
           ) : (
             <div className="model-hub-route-empty text-xs text-muted">
-              <p>{t(manualDraft ? 'settings.models.routing.draftEmpty' : 'settings.models.routing.noDefaults')}</p>
+              <p>{t(
+                (manualDraft
+                  ? (chain?.route_reason === 'set_aside' || Boolean(savedOverride?.set_aside_source_ids?.length))
+                  : (preview ?? chain)?.route_reason === 'set_aside')
+                  ? 'settings.models.routing.setAside'
+                  : manualDraft
+                    ? 'settings.models.routing.draftEmpty'
+                    : 'settings.models.routing.noDefaults',
+              )}</p>
               {!manualDraft && onOpenDefaults && <Button variant="outline" onClick={onOpenDefaults}><ListOrdered aria-hidden />{t('settings.models.routing.configureDefaults')}</Button>}
             </div>
           )}
@@ -1391,7 +1403,7 @@ export const RouteChainDialog: React.FC<{
         {(pendingSwitch || restoring) && <div className="model-hub-route-pending flex items-center justify-between" role="status" data-origin={preview?.route_origin ?? undefined}>
           <span className="flex min-w-0 flex-col">
             {previewPending && <strong>{t('settings.models.routing.previewLoading')}</strong>}
-            {preview && <strong>{t(`settings.models.routing.preview.${preview.route_origin ?? 'unconfigured'}`, { defaultValue: `settings.models.routing.preview.${preview.route_origin ?? 'unconfigured'}` })}</strong>}
+            {preview && <strong>{t(`settings.models.routing.preview.${preview.route_reason === 'set_aside' ? 'set_aside' : (preview.route_origin ?? 'unconfigured')}`, { defaultValue: `settings.models.routing.preview.${preview.route_reason === 'set_aside' ? 'set_aside' : (preview.route_origin ?? 'unconfigured')}` })}</strong>}
             <span>{t(pendingSwitch === 'pin' ? 'settings.models.routing.manualPending' : 'settings.models.routing.restorePending')}</span>
           </span>
           <button ref={pendingUndoRef} type="button" disabled={phase !== 'ready'} onClick={undoSwitch} className="model-hub-route-pending-undo flex shrink-0 items-center font-semibold">

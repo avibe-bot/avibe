@@ -116,6 +116,52 @@ def test_a_slow_line_is_told_from_a_computer_that_slept(world, monkeypatch, cloc
     assert put(ADDRESS, SEALED, RelayStop()) == means
 
 
+def _gives(monkeypatch, server, status="200 OK", body=SEALED, *, length=None, wait=None):
+    def talk(raw):
+        try:
+            with server.context.wrap_socket(raw, server_side=True) as tls:
+                tls.settimeout(5)
+                got = b""
+                while b"\r\n\r\n" not in got:
+                    got += tls.recv(65_536)
+                server.heard.append(got)
+                tls.sendall(f"HTTP/1.1 {status}\r\nContent-Length: {len(body) if length is None else length}\r\n\r\n".encode() + body)
+                if wait:
+                    tls.recv(1)
+        except OSError:
+            pass
+
+    monkeypatch.setattr(server, "_answer", talk)
+
+
+def test_a_piece_comes_whole_or_not_at_all(world, monkeypatch):
+    server = world.serve(name=HOST)
+    _gives(monkeypatch, server)
+    assert mail_store.get(ADDRESS, len(SEALED), RelayStop()) == SEALED
+    line, *fields = server.heard[0].decode().split("\r\n")
+    assert line == f"GET {ADDRESS.partition(HOST)[2]} HTTP/1.1" and sorted(each for each in fields if each) == sorted([f"Host: {HOST}", "Accept-Encoding: identity", "Connection: close"])
+    for length in (len(SEALED) - 1, len(SEALED) + 1, 0):
+        assert mail_store.get(ADDRESS, length, RelayStop()) == (Answer.UNKNOWN, "a piece of another length")
+    _gives(monkeypatch, server, length=len(SEALED) + 9)  # Cut before its end.
+    assert mail_store.get(ADDRESS, len(SEALED) + 9, RelayStop()).answer == Answer.UNKNOWN
+
+
+@pytest.mark.parametrize("status, means", [("403 Forbidden", Answer.NOT_NOW), ("401 Unauthorized", Answer.NOT_NOW), ("404 Not Found", Answer.UNKNOWN), ("206 Partial Content", Answer.UNKNOWN),
+                                           ("302 Elsewhere\r\nLocation: https://evil.example/", Answer.UNKNOWN)])
+def test_whatever_else_the_store_gives_is_no_piece(world, monkeypatch, status, means):
+    server = world.serve(name=HOST)
+    _gives(monkeypatch, server, status)
+    assert mail_store.get(ADDRESS, len(SEALED), RelayStop()) == (means, f"the store says {status[:3]}") and len(server.heard) == 1
+
+
+def test_a_store_that_never_ends_is_left_in_time(world, monkeypatch):
+    monkeypatch.setattr(mail_store, "_STILL", .3)
+    server = world.serve(name=HOST)
+    _gives(monkeypatch, server, length=10 * len(SEALED), wait=True)
+    began = time.monotonic()
+    assert mail_store.get(ADDRESS, 10 * len(SEALED), RelayStop()).answer == Answer.UNKNOWN and time.monotonic() - began < 4
+
+
 @pytest.mark.parametrize("address", [
     ADDRESS.replace("https", "http"), ADDRESS.replace(HOST, HOST + ":8443"), ADDRESS.replace(HOST, "x@" + HOST), ADDRESS.replace(HOST, "evil.example"),
     ADDRESS.replace(HOST, HOST + ".evil.example"), ADDRESS.replace(HOST, "harbor.avibe.bot"), ADDRESS.replace(HOST, HOST[1:]), ADDRESS.replace("/3?", "/3 HTTP/1.1\r\nX: y\r\n?"),
@@ -234,7 +280,35 @@ def test_only_who_can_take_files_says_so_and_hears_it(relay, monkeypatch):
             relay.lookup_files(instance_id="Two")
 
 
+def test_the_addresses_to_fetch_by_and_the_word_that_it_is_here(relay):
+    _answers(relay, "files/get", 200, {"pieces": [{"piece": 3, "url": ADDRESS}]})
+    assert relay.get_files("k" * 43, "Two", relay.number, 0, [3]) == {3: ADDRESS}
+    _answers(relay, "files/done", 200, {"done": True})
+    assert relay.done_files("k" * 43, "Two", relay.number, 0) is None
+    _answers(relay, "files/get", 404, {"error": "gone"})
+    with pytest.raises(NoFiles, match="gone"):
+        relay.get_files("k" * 43, "Two", relay.number, 0, [3])
+    for wrong in ([{"piece": 2, "url": ADDRESS}], [{"piece": 3, "there": True}], []):
+        _answers(relay, "files/get", 200, {"pieces": wrong})
+        with pytest.raises(RelayError):
+            relay.get_files("k" * 43, "Two", relay.number, 0, [3])
+
+
 def test_the_longest_letter_fits_into_the_call(relay):
     _answers(relay, "files/begin", 200, {"places": [f"{n:032x}" for n in range(100)]})
     assert len(relay.begin_files("k" * 43, relay.server.keys["Two"], relay.number, [2_014_400_000] * 100)) == 100
     assert len(json.dumps([2_014_400_000] * 100)) < 4096
+
+
+def test_a_piece_on_a_slow_line_gives_a_sign_of_life_and_a_sign_breaks_nothing(monkeypatch):
+    now, told = [0.0], []
+    monkeypatch.setattr(mail_store.time, "monotonic", lambda: now[0])
+
+    def tell():
+        told.append(now[0])
+        raise OSError("the disk is full")
+
+    body = mail_store._Body(b"x" * 10 * mail_store._BLOCK, mail_store._Clock(), mail_store.signs(tell))
+    while body.read():
+        now[0] += 25
+    assert told == [75.0, 150.0, 225.0]

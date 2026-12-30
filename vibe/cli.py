@@ -2400,7 +2400,7 @@ def _remote_rebind_help_text() -> str:
           refused       The same. avibe.bot refusing the binding does not say whether the
                         Avibe was deleted or bound from another computer.
           not bound     Binds this computer: prints a link, waits for it to be approved
-                        on avibe.bot, then shows the account and the domain and asks
+                        on avibe.bot, then shows the account and the address and asks
                         you to accept them.
           unfinished    Continues the earlier attempt or reset. It never starts a
                         second one.

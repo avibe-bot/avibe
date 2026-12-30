@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from config import paths
 from config.atomic_io import write_atomic
+from storage.lock import MigrationFileLock, MigrationLockTimeout
 from vibe import remote_login, remote_rebind
 
 TEXT = {
@@ -127,25 +128,50 @@ def _read() -> dict:
     return saved if isinstance(saved, dict) else {}
 
 
+def _write(**facts) -> None:
+    write_atomic(_path(), json.dumps(facts))
+
+
+def _record():
+    return MigrationFileLock(paths.get_state_dir() / "remote-login.lock", timeout_seconds=5)
+
+
+def _turn(attempt: str | None, before: tuple[str, ...], **facts) -> bool:
+    """That attempt goes on to its next state, but only from one of ``before``. One hand at a time: a link that
+    was withdrawn is never written over by the half that shows it, nor an attempt by one that has ended."""
+    with _record():
+        now = _read()
+        if now.get("id") != attempt or now.get("state") not in before:
+            return False
+        _write(**{**now, **facts})
+        return True
+
+
 #: What the waiting half writes while it runs: a link is being asked for, waits, was withdrawn, or Avibe is being started.
 _RUNS = ("asking", "waiting", "withdrawn", "starting")
+#: Longer than one link and the start after it can take, in seconds.
+_AT_MOST = 20 * 60
 
 
 def _me() -> dict:
     from vibe import runtime
 
-    return {"pid": os.getpid(), "born": runtime.process_start_token(os.getpid())}
+    return {"pid": os.getpid(), "born": runtime.process_start_token(os.getpid()), "until": time.time() + _AT_MOST}
 
 
 def _lives(saved: dict) -> bool:
     """Whether the waiting half still runs. Its number alone does not tell: another program may have it by now.
-    Nor does the time it started: a server sets its clock while the link waits."""
+    Nor does the time it started: a server sets its clock while the link waits. Where the system gives no
+    token there is nothing to compare, and the record is believed only as long as a link can take."""
     from vibe import runtime
 
     pid = saved.get("pid")
     if saved.get("state") not in _RUNS or type(pid) is not int or not runtime.pid_alive(pid):
         return False
-    return runtime.process_start_token(pid) == saved.get("born")
+    if (born := saved.get("born")) is None:
+        until = saved.get("until")
+        return isinstance(until, (int, float)) and time.time() < until
+    return runtime.process_start_token(pid) == born
 
 
 def waiting() -> dict | None:
@@ -170,10 +196,9 @@ def end_waiting(seconds: float = 30) -> bool | None:
     if not _lives(saved):
         return None
     until = time.monotonic() + seconds
+    with suppress(MigrationLockTimeout, OSError):  # A stopped process holds the record: the link has not ended, and is said not to have.
+        _turn(saved.get("id"), ("asking", "waiting"), state="withdrawn")
     while _lives(saved):
-        now = _read()  # Each time: the waiting half may have written its link over our word.
-        if now.get("id") == saved.get("id") and now.get("state") in ("asking", "waiting"):
-            _write(**{**now, "state": "withdrawn"})
         if time.monotonic() >= until:
             return False
         time.sleep(0.2)
@@ -300,10 +325,9 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
         _write(state="asking", id=mine, account=wanted, **_me())
 
     def show(url: str) -> None:
-        if (now := _read()).get("id") == mine and now.get("state") == "withdrawn":
-            claim.cancel()  # While avibe.bot was asked for it. Nobody is shown this link.
+        if not _turn(mine, ("asking",), state="waiting", url=url, expires_at=claim.ticket.expiry, **_me()):
+            claim.cancel()  # Withdrawn while avibe.bot was asked for it. Nobody is shown this link.
             return
-        _write(state="waiting", id=mine, account=wanted, url=url, expires_at=claim.ticket.expiry, **_me())
         told.set()
         announce({"url": url})
 
@@ -344,22 +368,23 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
                "seconds": seconds if type(seconds) is int and seconds > 0 else 60}
         if not told.is_set():
             announce(end)
-        if _read().get("id") == mine:
-            _write(id=mine, **end)
+        _turn(mine, _RUNS, **end)
         return 1
     host, email = view["hostname"], view["account"]["email"]
     # From here on it is bound, also if it was withdrawn a moment too late.
-    _write(state="starting", id=mine, **_me())
+    facts = {"id": mine, "claim": claim_id, "host": host, "email": email,
+             "organization": view.get("organization") or "", "replaces": view.get("replaces") or ""}
+    starting = {"state": "starting", **facts, **_me()}
+    try:
+        with _record():  # Also if it was withdrawn a moment too late, or the record is gone. Nobody writes over this word.
+            _write(**starting)
+    except (MigrationLockTimeout, OSError):  # It is bound: no lock keeps Avibe from starting.
+        _write(**starting)
     started = remote_login.start_avibe(open_browser=False)
     if started:
         binding_notice.deliver_now()
-    _write(state="bound", id=mine, claim=claim_id, host=host, email=email, started=started,
-           organization=view.get("organization") or "", replaces=view.get("replaces") or "")
+    _write(state="bound", started=started, **facts)
     return 0 if started else 1
-
-
-def _write(**facts) -> None:
-    write_atomic(_path(), json.dumps(facts))
 
 
 def wait() -> int:
@@ -388,12 +413,14 @@ def wait() -> int:
     if now == "unpaired":
         return _refuse("nothing_waits")
     try:
-        ours = now == "bound" and state == "bound" and binding_from(saved.get("claim") or "")
+        ours = now == "bound" and state in ("starting", "bound") and binding_from(saved.get("claim") or "")
     except Exception:
         ours = None  # The binding's secret cannot be read just now.
     if ours:
-        return remote_login.say_standing(saved["host"], saved["email"], started=bool(saved.get("started")),
-                                         organization=str(saved.get("organization") or ""), replaces=str(saved.get("replaces") or ""))
+        remote_login.say_change(saved)
+        # One that died while it started Avibe wrote no more about that.
+        started = bool(saved.get("started")) if state == "bound" else remote_login._runs()
+        return remote_login.say_standing(saved["host"], saved["email"], started=started)
     return _standing() or 0
 
 
@@ -404,6 +431,7 @@ def cancel() -> int:
     if ended is False and now in ("unpaired", "unanswered"):
         return _refuse("not_ended")
     if now == "bound" and ended is not None:
+        remote_login.say_change(_read())
         return _refuse("too_late")
     if now not in ("unpaired", "unanswered"):
         return _standing() or 0

@@ -581,12 +581,14 @@ def scaled_avatar_png(data: bytes) -> bytes:
     """An uploaded image as a ``AVATAR_SIZE`` square PNG, center-cropped (D5)."""
     from PIL import Image, ImageOps, UnidentifiedImageError
 
+    from core.media_types import registered_image_formats
+
     if not data:
         raise BotError("bot_avatar_invalid", "The avatar upload is empty")
     if len(data) > AVATAR_MAX_UPLOAD_BYTES:
         raise BotError("bot_avatar_too_large", "The avatar upload is larger than 10 MB", status=413)
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        with Image.open(io.BytesIO(data), formats=registered_image_formats()) as image:
             image = ImageOps.exif_transpose(image)
             image = image.convert("RGBA")
             image = ImageOps.fit(image, (AVATAR_SIZE, AVATAR_SIZE), Image.Resampling.LANCZOS)

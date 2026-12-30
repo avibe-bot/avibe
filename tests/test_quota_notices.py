@@ -240,13 +240,12 @@ def test_retirement_without_materialization_clears_the_live_ending(managers, upd
 
 
 def test_pending_text_is_searchable_and_is_the_inbox_preview_until_stop(managers, updates, monkeypatch):
-    from storage import topic_list, topic_list_setting
+    from storage import topic_list
     from tests.test_topic_list import _event
     from vibe.authorization import instance_owner_context
 
     gate, _, engine, other, _ = managers
     monkeypatch.setattr('vibe.ui_server._projects_engine', lambda: other)
-    topic_list_setting.apply(other, {'enabled': True})
     turn, _ = asyncio.run(_activate(gate))
     original = _notice(engine, turn)
     _cut(gate, turn, reset_at="2033-07-07T03:05:00")

@@ -166,6 +166,9 @@ enum InstanceSiteDataCleaner {
     ) async -> Bool {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore
+        #if DEBUG
+        DebugLockdownMode.apply(to: configuration)
+        #endif
         if let rules = await blockEverything() {
             configuration.userContentController.add(rules)
         }

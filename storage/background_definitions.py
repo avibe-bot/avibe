@@ -8,10 +8,13 @@ monkeypatch seams on ``storage.background``.
 from __future__ import annotations
 
 from bisect import insort
+import threading
 from typing import TYPE_CHECKING, Any, Optional, Sequence
+import weakref
 
 from sqlalchemy import bindparam, case, func, insert, select, text, update
-from sqlalchemy.engine import Connection, CursorResult
+from sqlalchemy.engine import Connection, CursorResult, Engine
+from sqlalchemy.exc import OperationalError
 
 from core.read_attribution import count_logical, track_read_op
 from storage.agent_session_rows import reserve_write_lock
@@ -26,6 +29,103 @@ if TYPE_CHECKING:
     from storage.background import DefinitionWriteExpectation
 
 
+_EXPECTED_DEFINITION_REVISION_TRIGGERS = 5
+
+_DEFINITION_REVISION_FULL_SQL = (
+    "SELECT "
+    "(SELECT schema_version FROM pragma_schema_version), "
+    "(SELECT count(*) FROM main.sqlite_schema "
+    "WHERE type = 'trigger' AND tbl_name = 'run_definitions' AND name GLOB 'definition_revisions_*'), "
+    "coalesce((SELECT revision FROM main.definition_revisions WHERE definition_type = ?), 0)"
+)
+_DEFINITION_REVISION_FAST_SQL = (
+    "SELECT "
+    "(SELECT schema_version FROM pragma_schema_version), "
+    "coalesce((SELECT revision FROM main.definition_revisions WHERE definition_type = ?), 0)"
+)
+_DEFINITION_TRIGGER_COUNT_SQL = (
+    "SELECT count(*) FROM main.sqlite_schema "
+    "WHERE type = 'trigger' AND tbl_name = 'run_definitions' AND name GLOB 'definition_revisions_*'"
+)
+
+_VERIFIED_TRIGGER_SCHEMA_LOCK = threading.Lock()
+_VERIFIED_TRIGGER_SCHEMA: weakref.WeakKeyDictionary[Engine, int] = weakref.WeakKeyDictionary()
+
+
+def _cached_verified_schema_version(engine: Engine | None) -> int | None:
+    if engine is None:
+        return None
+    with _VERIFIED_TRIGGER_SCHEMA_LOCK:
+        try:
+            return _VERIFIED_TRIGGER_SCHEMA.get(engine)
+        except TypeError:
+            return None
+
+
+def _store_verified_schema_version(engine: Engine | None, schema_version: int | None) -> None:
+    if engine is None:
+        return
+    with _VERIFIED_TRIGGER_SCHEMA_LOCK:
+        try:
+            if schema_version is None:
+                _VERIFIED_TRIGGER_SCHEMA.pop(engine, None)
+            else:
+                _VERIFIED_TRIGGER_SCHEMA[engine] = schema_version
+        except TypeError:
+            pass
+
+
+def read_definition_revision(conn: Connection, kind: str, *, cache_schema: bool = True) -> int | None:
+    """Read the trigger-maintained resident revision for ``kind``, or ``None`` if unavailable.
+
+    Caches verified 5-trigger presence against ``PRAGMA main.schema_version`` per
+    ``Engine`` so steady-state checks read only the DB header page plus the 2-row
+    ``definition_revisions`` table instead of walking ``sqlite_schema`` on every poll.
+    Any DDL (including ``DROP TRIGGER``) increments ``schema_version`` and forces
+    re-verification in the same snapshot.
+    """
+    engine = getattr(conn, "engine", None)
+    cached_sv = _cached_verified_schema_version(engine)
+    try:
+        if cached_sv is None:
+            row = conn.exec_driver_sql(_DEFINITION_REVISION_FULL_SQL, (kind,)).first()
+            if row is None or int(row[1] or 0) != _EXPECTED_DEFINITION_REVISION_TRIGGERS:
+                return None
+            sv = int(row[0] or 0)
+            if cache_schema and sv > 0:
+                _store_verified_schema_version(engine, sv)
+            return int(row[2] or 0)
+
+        row = conn.exec_driver_sql(_DEFINITION_REVISION_FAST_SQL, (kind,)).first()
+        if row is None:
+            return None
+        sv = int(row[0] or 0)
+        if sv == cached_sv and sv > 0:
+            return int(row[1] or 0)
+
+        # Schema changed since last verification: re-check all 5 triggers in this snapshot.
+        trig_count = int(conn.exec_driver_sql(_DEFINITION_TRIGGER_COUNT_SQL).scalar() or 0)
+        if trig_count != _EXPECTED_DEFINITION_REVISION_TRIGGERS:
+            _store_verified_schema_version(engine, None)
+            return None
+        if cache_schema and sv > 0:
+            _store_verified_schema_version(engine, sv)
+        return int(row[1] or 0)
+    except OperationalError:
+        _store_verified_schema_version(engine, None)
+        return None
+
+
+class ResidentRows(list):
+    """Ordered resident ``run_definitions`` tuples with their snapshot revision token."""
+
+    __slots__ = ("revision",)
+
+    def __init__(self, items: Sequence[tuple] = (), *, revision: int | None = None) -> None:
+        super().__init__(items)
+        self.revision = revision
+
+
 class DefinitionReceipt:
     """One call's post-image. Consume only after a committed True return."""
 
@@ -33,6 +133,7 @@ class DefinitionReceipt:
         self.definition_id = definition_id
         self.kind = kind
         self.row = None
+        self.revision: int | None = None
         self.captured = False
 
     def capture(self, conn: Connection, definition_id: str) -> None:
@@ -43,20 +144,28 @@ class DefinitionReceipt:
             d.id == definition_id, d.definition_type == self.kind,
             d.retired_at.is_(None), d.deleted_at.is_(None),
         )).mappings().one_or_none()
+        self.revision = read_definition_revision(conn, self.kind, cache_schema=False)
         self.captured = True
 
-    def patch(self, baseline: list[tuple] | None) -> list[tuple] | None:
+    def patch(self, baseline: list[tuple] | None) -> ResidentRows | None:
         if baseline is None or not self.captured:
             return None
         # Never refresh other IDs from a new snapshot: another writer may have
         # committed before or after this write, including an exact ABA restore.
         columns = run_definitions.c.keys()
         ident, created = columns.index("id"), columns.index("created_at")
+        was_resident = any(row[ident] == self.definition_id for row in baseline)
         rows = [row for row in baseline if row[ident] != self.definition_id]
         if self.row is not None:
             insort(rows, tuple(self.row.values()), key=lambda row: (row[created], row[ident]))
+        patched_rev: int | None = None
+        baseline_rev = baseline.revision if isinstance(baseline, ResidentRows) else None
+        if baseline_rev is not None and self.revision is not None:
+            expected_delta = 1 if (was_resident or self.row is not None) else 0
+            if self.revision == baseline_rev + expected_delta:
+                patched_rev = self.revision
         count_logical("definition_compare", self_patched=1)
-        return rows
+        return ResidentRows(rows, revision=patched_rev)
 
 
 def _without_bot_pause(raw):
@@ -654,6 +763,7 @@ class _BackgroundDefinitionsMixin:
                 extra_predicates=extra_predicates,
             )
             if written:
+                after_upsert = writer.total_changes if changes is not None else None
                 if reset_clock:
                     if values["schedule_type"] == "cron" and values["enabled"]:
                         reset_cron_clock(conn, values["id"])
@@ -662,8 +772,10 @@ class _BackgroundDefinitionsMixin:
                 _reconcile_browser_successors(conn, values["id"])
                 if receipt is not None:
                     receipt.capture(conn, values["id"])
-                    if changes is not None:
-                        writer.note_definition_write(values["id"], changes)
+                    if changes is not None and after_upsert is not None:
+                        delta = after_upsert - changes
+                        if delta == 1 or (delta == 2 and receipt.revision is not None):
+                            writer.note_definition_write(values["id"], changes, expected_changes=after_upsert)
             return written
 
     def upsert_watch_with_queued_run(

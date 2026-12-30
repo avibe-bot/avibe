@@ -15,22 +15,25 @@
       "type": "object",
       "additionalProperties": { "type": "array", "minItems": 2, "uniqueItems": true, "items": { "type": "string" } }
     },
+    "route_reason": { "const": "set_aside" },
     "manual_override": {
-      "description": "Normalized nonempty manual override, or null for inherited routing. Valid empty saved values and preview inputs normalize to null without a read-time write. Preview reports normalized draft intent. Nonempty equality with generated hops never determines intent; there is no empty-disable state.",
+      "description": "Normalized manual override, or null for inherited routing. An override with only set-aside Sources has no visible hops but remains manual. Empty user input still resets the route.",
       "anyOf": [
         { "type": "null" },
         {
           "type": "object",
           "required": ["hops"],
           "additionalProperties": false,
+          "if": { "not": { "required": ["set_aside_source_ids"] } },
+          "then": { "properties": { "hops": { "minItems": 1 } } },
           "properties": {
+            "set_aside_source_ids": { "type": "array", "minItems": 1, "items": { "type": "string" } },
             "cache_ttl": {
               "enum": ["5m", "30m", "1h", "12h", null],
               "description": "Optional route-wide C-9 cache lifetime override; unset uses the built-in estimate. Confirmed official OpenAI Responses GPT-5.6+ routes may request 30m or 12h."
             },
             "hops": {
               "type": "array",
-              "minItems": 1,
               "items": {
                 "type": "object",
                 "required": ["source_id", "model_id"],
@@ -195,11 +198,19 @@
     },
     {
       "if": { "properties": { "manual_override": { "type": "object" } }, "required": ["manual_override"] },
-      "then": { "properties": { "chain": { "minItems": 1 }, "route_origin": { "const": "manual" } } }
+      "then": { "properties": { "route_origin": { "const": "manual" } } }
     },
     {
       "if": { "properties": { "chain": { "maxItems": 0 } }, "required": ["chain"] },
-      "then": { "properties": { "manual_override": { "type": "null" }, "route_origin": { "type": "null" }, "current": { "type": "null" } } },
+      "then": {
+        "properties": { "current": { "type": "null" } },
+        "if": { "properties": { "manual_override": { "type": "object" } } },
+        "then": {
+          "required": ["route_reason"],
+          "properties": { "manual_override": { "properties": { "hops": { "maxItems": 0 } } } }
+        },
+        "else": { "properties": { "route_origin": { "type": "null" } } }
+      },
       "else": {
         "properties": { "route_origin": { "enum": ["automatic", "manual", "passthrough"] } },
         "if": { "properties": { "manual_override": { "type": "object" } }, "required": ["manual_override"] },

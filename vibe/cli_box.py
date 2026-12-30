@@ -257,18 +257,35 @@ def _files(files: list[dict[str, Any]]) -> list[str]:
             *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_safe(str(f['path']))}" for f in files)] if files else []
 
 
-_LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no longer there"}
+_UNDER_WAY = ("coming", "no_room")  # One that waits for room comes by itself once there is some.
+_LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no longer there", "no_room": "no room on this computer",
+          "again": "cannot be opened here any more; its sender has to send it again", "program": "a program from somebody who is not in your user's contacts, so it is not brought here"}
+
+
+#: Why nothing moves, on either way: which of these it is, is not known here.
+_HELD_UP = "because avibe.bot cannot be reached, or other files {} first, or this computer asks your user for something on its screen"
+
+
+def _how(file: dict[str, Any]) -> str:
+    said = _LATER[file["state"]]
+    if file["state"] == "coming" and type(file.get("here")) is int and type(file.get("size")) is int and file["here"] > 0:
+        said = f"{said}, {min(99, 100 * file['here'] // max(1, file['size']))}%"
+    if file.get("rests") is True:
+        said += f"; nothing has come for some minutes, {_HELD_UP.format('come')}; after that it goes on by itself"
+    if file["state"] == "no_room":
+        return f"{said}: {_size(file.get('need'))} more have to be free, then it comes by itself. Tell your user"
+    return f"{said}; there was no room for it here in time" if file.get("no_room") is True else said
 
 
 def _later(later: list[dict[str, Any]], until: Any, number: int) -> list[str]:
-    """Files too large for the letter. Whether they come by themselves is not promised: the command is there either way."""
+    """Files that did not come in the letter. Whether they come by themselves is not promised: the command is there either way."""
     from vibe.mail_cli import _quote_subject
 
     if not later:
         return []
-    lines = ["larger files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_LATER[f['state']]}" for f in later)]
-    if any(f["state"] != "gone" for f in later):
-        lines.append(f"`vibe inbox fetch {number}` brings them here, until {_local_time(until)}.")
+    lines = ["files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_how(f)}" for f in later)]
+    if any(f["state"] in ("waits", "coming", "no_room") for f in later):
+        lines.append(f"`vibe inbox fetch {number}` brings what still waits, and shows how far the rest is. They can be had until {_local_time(until)}.")
     return lines
 
 
@@ -291,7 +308,57 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
     return lines
 
 
+#: Why the files of a letter rest just now. All of it passes without anybody's doing, but for a Keychain that asks, one of the cases of the last, and a store
+#: that this version does not know.
+_RESTS = {
+    "day_full": "what may go up in one day is used up",
+    "account_full": "your user's account has as much waiting at avibe.bot as it may",
+    "receiver_full": "as much already waits at avibe.bot for that Avibe as may",
+    "store_full": "avibe.bot has no room for files",
+    "too_many_letters": "too many letters with files are on their way at once",
+    "too_slow": "the connection is too slow",
+    "store_refuses": "the store at avibe.bot does not take them now",
+    "store_unknown": "this version of Avibe does not know the place where avibe.bot takes files now; an update may help. Tell your user",
+    "not_now": f"nothing has gone up for some minutes, {_HELD_UP.format('go')}",
+}
+
+
+_AFTER = {"not_now": "They go on by themselves after that.", "store_unknown": "The files go on by themselves after such an update."}
+
+
+def _going_up(up: dict[str, Any]) -> str:
+    """How far the files of a letter are, why they rest, and until when that may last."""
+    from vibe.mail_cli import _quote_subject
+
+    at, why = f"{min(99, 100 * up['gone'] // up['size']) if up['size'] else 0}% of {_size(up['size'])}", up.get("why")
+    if why == "no_such_file":
+        said = f"its files stopped at {at}: {_quote_subject(str(up.get('name') or ''))} is not where it was. Once it is back there, or its disk is connected, they go on by themselves."
+    elif why:
+        said = f"its files stopped at {at}{': ' + _RESTS[why] if why in _RESTS else ''}. {_AFTER.get(why, 'They go on by themselves, there is nothing to do.')}"
+    else:
+        said = f"its files go to avibe.bot first, {at} so far. Then the letter goes by itself."
+    return f"Not sent yet: {said}" + (f" If they are not all there by {_local_time(up['until'])}, it is not sent." if up.get("until") else "")
+
+
 def _letter_reason(item: dict[str, Any]) -> str | None:
+    from vibe.mail_cli import _quote_subject
+
+    up, names = item.get("up") or {}, [_quote_subject(str(name)) for name in item.get("unfetched") or ()]
+    if up and not up.get("ended"):
+        return _going_up(up)
+    if names and item.get("state") != "not_delivered":  # That it did not arrive is said, and says it of its files too.
+        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+        it = "it" if len(names) == 1 else "them"
+        # What avibe.bot knows is that nobody said "it is here". A line that broke at that very moment is no proof that it is not.
+        lost = (f"avibe.bot has not heard within seven days that {', '.join(names[:5])}{more} arrived, and has deleted {it} there. "
+                + ("The letter itself is not confirmed yet either. " if item.get("state") == "waiting" else "")
+                + f"Ask whether they have {it} before you send {it} again.")
+        return " ".join(filter(None, (_outcome_reason(item), lost)))
+    said = _outcome_reason(item)
+    return f"{said} The file: {_quote_subject(str(up['name']))}." if said and up.get("name") else said
+
+
+def _outcome_reason(item: dict[str, Any]) -> str | None:
     reason = item.get("reason")
     if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain", "waiting_for_your_user"} and reason != "complained":
         return None
@@ -388,7 +455,12 @@ def _render_read_block(item: dict[str, Any]) -> str:
             lines.append(QUIET.format(to_addr=addr))
         if isinstance(item.get("subject"), str) and item["subject"]:
             lines.append(f"subject: {_quote_subject(item['subject'])}")
-        lines.append(_quote_letter(item["text"]))
+        came = item.get("enclosed") or {}
+        if item["text"].strip() or not came:
+            lines.append(_quote_letter(item["text"]))
+        lines += [*_files(came.get("files") or []), *_later(came.get("later") or [], came.get("until"), _pos(item["number"]))]
+        if came.get("without") is True:
+            lines.append("[The files that it names did not come along: this Avibe could not take any when the letter came. Ask for them again.]")
         return "\n".join(lines) + "\n"
     header = f"[{_name(item.get('address'))}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
     lines = [header]
@@ -527,7 +599,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
             if response["exit_code"]:
                 return _refusal("inbox.fetch", response["payload"], args)
             seen, away = response["payload"], None
-            if not any(f["state"] == "coming" for f in seen["later"]):
+            if not any(f["state"] in _UNDER_WAY for f in seen["later"]):
                 lines = [*_files(seen["files"]), *_later(seen["later"], seen["until"], _pos(seen["number"]))]
                 sys.stdout.write("\n".join(lines or ["This letter has no files."]) + "\n")
                 return 0
@@ -538,7 +610,9 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         if time.monotonic() + _WAIT_STEP > until:
             if seen and not away:
                 sys.stdout.write("\n".join(_later(seen["later"], seen["until"], _pos(seen["number"]))) + "\n")
-            sys.stderr.write(f"{away or 'Not all of them yet.'}\n")
+            large = not away and sum(f["size"] for f in seen["later"] if f["state"] == "coming") > 50_000_000  # One without room comes only once somebody has made some.
+            hint = f" They keep coming without you. To be woken when they are here: vibe watch add -- vibe inbox fetch {args.address}" if large else ""
+            sys.stderr.write(f"{away or 'Not all of them yet.'}{hint}\n")
             return 75
         time.sleep(_WAIT_STEP)
 

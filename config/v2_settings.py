@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from config import paths
+from config.json_time import parse_iso_datetime
 from modules.agents.catalog import NATIVE_CLI_BACKENDS
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ def _parse_bind_code_expiry(bind_code: "BindCode") -> Optional[datetime]:
     if not bind_code.expires_at:
         return None
     try:
-        expires = datetime.fromisoformat(bind_code.expires_at)
+        expires = parse_iso_datetime(bind_code.expires_at)
     except (ValueError, TypeError):
         logger.warning("Bind code has unparseable expires_at: %s", bind_code.expires_at)
         return datetime.min.replace(tzinfo=timezone.utc)

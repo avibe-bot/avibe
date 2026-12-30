@@ -10,8 +10,6 @@ import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { PermissionsApiError } from './api';
 import en from '@/i18n/en.json';
-import topicsEn from '@/i18n/topicList/en.json';
-import topicsZh from '@/i18n/topicList/zh.json';
 import zh from '@/i18n/zh.json';
 import { PermissionsPage } from './PermissionsPage';
 import { requiresAccessNarrowing } from './policy';
@@ -306,8 +304,8 @@ describe('PermissionsPage state model', () => {
     );
     for (const help of [en.permissions.projects.modeHelp.restricted, en.permissions.projects.modeHelp.owner_only]) expect(help).toContain('Members');
     for (const help of [zh.permissions.projects.modeHelp.restricted, zh.permissions.projects.modeHelp.owner_only]) expect(help).toContain('管理者');
-    expect(topicsEn.permissions.projects.reads).toContain('every topic');
-    expect(topicsZh.permissions.projects.reads).toContain('所有话题');
+    expect(en.permissions.projects.reads).toContain('every topic');
+    expect(zh.permissions.projects.reads).toContain('所有话题');
   });
 
   it('says in the Project rule that earlier chats are read too', async () => {

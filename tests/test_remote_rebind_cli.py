@@ -142,7 +142,7 @@ def test_yes_resets_then_binds_only_after_the_account_and_domain_are_accepted(bo
     link = out.index("https://avibe.bot/connect/ABCD234567")
     account = out.index("Account: actual@fixture.test")
     assert question < out.index("no longer bound to any Avibe") < link < account < out.index("[y/N]")
-    assert out.index("Domain:  fixture.avibe.bot") > account
+    assert out.index("Address: fixture.avibe.bot") > account
     assert "Bound. This computer's Avibe is at https://fixture.avibe.bot, owned by actual@fixture.test." in out
     assert bound_terminal.peer.decisions == ["owner-id"] and _instance() == "inst_A"
     # Names: thirty days in general words, nothing promised, and never the margin.

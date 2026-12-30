@@ -151,10 +151,7 @@ export function createWorkbenchEventsController(
       if (
         shown
         && (!session.remote || (session.authenticated && session.authorization_state === 'current'))
-        && (
-          (session.revise_latest === true) !== shown.revise_latest
-          || (session.topic_list === true) !== shown.topic_list
-        )
+        && (session.revise_latest === true) !== shown.revise_latest
       ) {
         announceExperimentsChanged();
       }

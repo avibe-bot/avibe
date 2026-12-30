@@ -88,6 +88,14 @@ describe('collapsedModelRows', () => {
     expect(modelSupplyState(withEmptyRoutes(1), menu[0])).toBe('unconfigured');
   });
 
+  it('classifies a set-aside route separately from an unconfigured route', () => {
+    const setAside = {
+      ...withEmptyRoutes(0),
+      model_supply: [{ model_id: menu[0], route_origin: null, route_reason: 'set_aside' as const, chain_length: 0, has_runnable_hop: false }],
+    };
+    expect(modelSupplyState(setAside, menu[0])).toBe('set_aside');
+  });
+
   it('uses the same fixed row limit for direct projections', () => {
     const result = collapsedModelRows({ ...withEmptyRoutes(0), mode: 'direct', model_supply: null });
 

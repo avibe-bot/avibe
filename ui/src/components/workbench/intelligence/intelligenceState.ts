@@ -67,6 +67,7 @@ const KNOWN_RESOLUTION_REASONS: ReadonlySet<string> = new Set<ResolutionReason>(
   'no_enabled_source',
   'no_eligible_source',
   'route_unconfigured',
+  'set_aside',
   'source_missing',
   'model_unsupported',
 ]);

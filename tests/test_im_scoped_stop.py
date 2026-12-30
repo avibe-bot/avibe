@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from itertools import count
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,7 +12,9 @@ import pytest
 
 from config.v2_config import DiscordConfig, LarkConfig, SlackConfig, TelegramConfig
 from core.auth import AuthResult
+from core.controller import Controller
 from core.session_turns import SessionTurnManager
+from modules.im import MessageContext
 from modules.im.discord import DiscordBot
 from modules.im.feishu import FeishuBot
 from modules.im.slack import SlackBot
@@ -26,7 +29,7 @@ def _inbox(platform, monkeypatch):
         bot._bot_user_id, bot._bot_id, bot._bot_team_id = "UBOT", "B1", "T1"
         bot.send_slash_response = AsyncMock()
 
-        async def send(text, user=1, thread=10):
+        async def send(text, user=1, thread=10, chat="C1"):
             mid = str(next(ids))
             if thread is None and text.startswith("/"):
                 payload = dict(command=text, user_id=str(user), channel_id="C1", trigger_id=mid,
@@ -37,7 +40,7 @@ def _inbox(platform, monkeypatch):
                 socket.send_socket_mode_response.assert_awaited_once()
             else:
                 kind = "app_mention" if text.startswith("<@") else "message"
-                event = dict(type=kind, user=str(user), channel="C1", thread_ts=thread, ts=mid, text=text)
+                event = dict(type=kind, user=str(user), channel=chat, thread_ts=thread, ts=mid, text=text)
                 await bot._handle_event(dict(event=event, team_id="T1"))
     elif platform == "discord":
         bot = DiscordBot(DiscordConfig(require_mention=False))
@@ -53,10 +56,11 @@ def _inbox(platform, monkeypatch):
     elif platform == "lark":
         bot = FeishuBot(LarkConfig(require_mention=False))
 
-        async def send(text, user=1, thread=10):
+        async def send(text, user=1, thread=10, chat="group"):
+            mentions = [{"key": "@_user_1", "id": {"open_id": "ou_bot"}}] if text.startswith("@_user_1") else []
             await bot._async_handle_message({
                 "sender": {"sender_type": "user", "sender_id": {"open_id": str(user)}},
-                "message": {"chat_id": "C1", "chat_type": "group", "message_id": str(next(ids)),
+                "message": {"chat_id": "C1", "chat_type": chat, "message_id": str(next(ids)), "mentions": mentions,
                             "root_id": thread, "message_type": "text", "content": json.dumps({"text": text})},
             })
     else:
@@ -169,3 +173,203 @@ async def test_slack_stop_is_registered_during_identity_lookup_and_wait_is_bound
     finally:
         release.set()
         await stop
+
+
+@pytest.fixture
+def controller():
+    """What really stands between an adapter and the message handler, on a loop of its own. A message with "stop" in it is at
+    work until ``release``; ``seen`` is what the handler was done with, by the last word."""
+    owner, loop = Controller.__new__(Controller), asyncio.new_event_loop()
+    owner._loop, owner._delivery_recovery_complete = loop, asyncio.Event()
+    owner._delivery_recovery_complete.set()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    held = SimpleNamespace(entered=[], seen=[], release=threading.Event())
+
+    async def handle(ctx, text):
+        held.entered.append(text.split()[-1])
+        if "stop" in text:
+            await asyncio.to_thread(held.release.wait, 10)
+        held.seen.append(text.split()[-1])
+
+    async def over():
+        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+
+    held.on_message = owner._dispatch_im_message_to_controller_loop(handle, wait_for_owner_recovery=True)
+    yield held
+    held.release.set()
+    asyncio.run_coroutine_threadsafe(over(), loop).result(10)
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+    loop.close()
+
+
+async def _until(test):
+    async def look():
+        while not test():
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(look(), 5)
+
+
+@pytest.mark.parametrize("platform,stop,same", [
+    ("slack", "stop", {}), ("slack", "<@UBOT> stop", {}), ("discord", "stop", {}), ("discord", "<@7> stop", {}), ("lark", "stop", {}),
+    ("slack", "stop", dict(thread=None, chat="D1")), ("slack", "<@UBOT> stop", dict(thread=None)), ("slack", "stop", dict(thread=None)),
+    ("lark", "stop", dict(thread=None, chat="p2p")), ("lark", "@_user_1 stop", dict(thread=None)), ("lark", "stop", dict(thread=None)),
+])
+async def test_the_next_message_waits_until_the_controller_has_stopped(platform, stop, same, controller, monkeypatch):
+    """The adapter is rid of both at once. Somebody else, another thread, and a sentence with the word in it wait for nothing.
+    At the top of a channel or in a direct chat each message has its own id for a thread: a partner hears them all as one."""
+    bot, send = _inbox(platform, monkeypatch)
+    bot.register_callbacks(on_message=controller.on_message)
+    for words, more in ((stop, same), ("next", same), ("after", same), ("elsewhere", dict(thread=11)), ("somebody", dict(user=2)), ("please stop here", dict(user=3))):
+        await asyncio.wait_for(send(words, **more), 5)
+    await _until(lambda: len(controller.entered) == 4)
+    await asyncio.sleep(0.2)
+    assert controller.entered == ["stop", "elsewhere", "somebody", "here"] and controller.seen == ["elsewhere", "somebody"]
+    controller.release.set()
+    await _until(lambda: len(controller.seen) == 6)
+    assert controller.entered[4:] == ["next", "after"] and controller.seen.index("stop") < controller.seen.index("next")
+
+
+async def test_telegram_keeps_the_order_in_its_adapter(controller, monkeypatch):
+    bot, send = _inbox("telegram", monkeypatch)
+    bot.register_callbacks(on_message=controller.on_message)
+    for words in ("stop", "next"):
+        await send(words)
+    await _until(lambda: controller.entered)
+    await asyncio.sleep(0.2)
+    assert controller.entered == ["stop"]
+    controller.release.set()
+    await _until(lambda: controller.seen == ["stop", "next"])
+    await bot._drain_background_tasks()
+
+
+@pytest.mark.parametrize("platform", ["slack", "discord", "lark"])
+async def test_a_stop_that_hangs_in_the_controller_holds_the_next_message_not_for_long(platform, controller, monkeypatch):
+    """A second Stop does not wait for the first, and the message behind both goes on after the time there is."""
+    bot, send = _inbox(platform, monkeypatch)
+    monkeypatch.setattr(SessionTurnManager, "END_ANSWER_SECONDS", 0.3)
+    bot.register_callbacks(on_message=controller.on_message)
+    for words in ("stop", "stop", "next"):
+        await send(words)
+    await _until(lambda: controller.entered == ["stop", "stop", "next"])
+    assert controller.seen in ([], ["next"])
+
+
+@pytest.mark.parametrize("next_comes", ["before it is over", "in the step in which it ends"])
+async def test_a_stop_that_waits_for_the_start_of_the_service_is_not_passed(next_comes, monkeypatch):
+    """The next message can come just as the recovery ends, and find it done while the Stop is only being woken."""
+    owner, seen = Controller.__new__(Controller), []
+    owner._loop, owner._delivery_recovery_complete = None, asyncio.Event()
+    monkeypatch.setattr(SessionTurnManager, "END_ANSWER_SECONDS", 0.2)  # A recovery may take longer than a Stop is given.
+
+    async def handle(ctx, text):
+        await asyncio.sleep(0.05 if text == "stop" else 0)
+        seen.append(text)
+
+    on_message = owner._dispatch_im_message_to_controller_loop(handle, wait_for_owner_recovery=True)
+    context = MessageContext("U1", "C1", "slack", "10")
+    await on_message(context, "stop")
+    await asyncio.sleep(0.05)
+    assert not seen
+    await on_message(context, "next")
+    if next_comes == "before it is over":
+        await asyncio.sleep(0.4)
+        assert not seen
+    owner._delivery_recovery_complete.set()
+    await _until(lambda: len(seen) == 2)
+    assert seen == ["stop", "next"]
+
+
+async def test_a_message_before_the_stop_does_not_wait_for_it():
+    """Both come while the service is starting. Behind the Stop it would begin what he has just stopped."""
+    owner, seen = Controller.__new__(Controller), []
+    owner._loop, owner._delivery_recovery_complete = None, asyncio.Event()
+
+    async def handle(ctx, text):
+        seen.append(text)
+        await asyncio.sleep(0.05)
+
+    on_message = owner._dispatch_im_message_to_controller_loop(handle, wait_for_owner_recovery=True)
+    context = MessageContext("U1", "C1", "slack", "10")
+    for words in ("first", "stop", "next"):
+        await on_message(context, words)
+        await asyncio.sleep(0)
+    owner._delivery_recovery_complete.set()
+    await _until(lambda: len(seen) == 3)
+    assert seen == ["first", "stop", "next"]
+
+
+async def test_a_message_behind_two_stops_waits_for_both():
+    owner, seen, ends = Controller.__new__(Controller), [], {"1": asyncio.Event(), "2": asyncio.Event()}
+    owner._loop = None
+
+    async def handle(ctx, text):
+        if text == "stop":
+            await ends[ctx.message_id].wait()
+        seen.append(ctx.message_id)
+
+    on_message = owner._dispatch_im_message_to_controller_loop(handle)
+    for number, words in (("1", "stop"), ("2", "stop"), ("3", "next")):
+        await on_message(MessageContext("U1", "C1", "slack", "10", number), words)
+    for number, done in (("2", ["2"]), ("1", ["2", "1", "3"])):
+        ends[number].set()
+        await _until(lambda: len(seen) >= len(done))
+        await asyncio.sleep(0.05)
+        assert seen == done
+
+
+async def test_a_stop_that_fails_in_the_controller_lets_the_next_message_go():
+    owner, seen = Controller.__new__(Controller), []
+    owner._loop = None
+
+    async def handle(ctx, text):
+        seen.append(text)
+        if text == "stop":
+            await asyncio.sleep(0)
+            raise RuntimeError("failed to stop")
+
+    on_message = owner._dispatch_im_message_to_controller_loop(handle)
+    context = MessageContext("U1", "C1", "slack", "10")
+    await on_message(context, "stop")
+    await on_message(context, "next")
+    await _until(lambda: seen == ["stop", "next"])
+
+
+@pytest.mark.parametrize("platform", ["slack", "discord", "lark"])
+def test_a_stop_and_the_message_behind_it_outlive_the_connection(platform, controller, monkeypatch):
+    """The app has its receipts and sends neither again: the end of the connection's loop takes nothing along."""
+    async def connection():
+        bot, send = _inbox(platform, monkeypatch)
+        bot.register_callbacks(on_message=controller.on_message)
+        tasks = [asyncio.create_task(send(words)) for words in ("stop", "next")]
+        await _until(lambda: controller.entered)
+        await asyncio.wait(tasks, timeout=0.5)
+
+    asyncio.run(connection())  # Its end cancels whatever is left on that loop.
+    controller.release.set()
+    asyncio.run(_until(lambda: controller.seen == ["stop", "next"]))
+
+
+async def test_slack_closes_at_once_and_keeps_the_order(controller, monkeypatch):
+    """A hot removal gives it five seconds, and a Stop may take longer. What Slack itself still has to look up is waited for."""
+    bot, _ = _inbox("slack", monkeypatch)
+    known = asyncio.Event()
+
+    async def verify_team(*_):
+        return await known.wait()
+
+    bot._sender_team_matches = verify_team
+    bot.register_callbacks(on_message=controller.on_message)
+    for ts, words in (("11", "stop"), ("12", "next")):
+        event = dict(type="message", user="1", channel="C1", thread_ts="10", ts=ts, text=words)
+        bot._create_event_task(bot._handle_event(dict(event=event, team_id="T1")))
+    closing = asyncio.create_task(bot._drain_event_tasks())
+    await asyncio.sleep(0.05)
+    assert not closing.done()
+    known.set()
+    await asyncio.wait_for(closing, 2)
+    await _until(lambda: controller.entered)
+    assert controller.entered == ["stop"]
+    controller.release.set()
+    await _until(lambda: controller.seen == ["stop", "next"])

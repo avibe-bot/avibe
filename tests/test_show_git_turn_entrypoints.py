@@ -299,8 +299,10 @@ def test_all_turn_entrypoints_reach_checkpoint_subscriber(monkeypatch, tmp_path)
 
     monkeypatch.setattr(scheduled, "_build_context", _build_scheduled_context)
 
-    async def _build_dispatch_payload(payload) -> tuple[str, MessageContext]:
-        return "edit show page", contexts[payload["entrypoint"]]
+    def _build_dispatch_payload(payload, *, conn) -> tuple[str, MessageContext]:
+        context = contexts[payload["entrypoint"]]
+        context.platform_specific["delivery_id"] = payload["user_message_id"]
+        return "edit show page", context
 
     monkeypatch.setattr(internal_server, "_build_dispatch_payload", _build_dispatch_payload)
     app = internal_server.create_app(controller)

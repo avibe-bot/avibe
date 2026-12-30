@@ -144,38 +144,58 @@ def _projection_for_copy_variant(
         kwargs["unavailable_model"] = "missing-model"
         if variant == "attributed":
             kwargs["last_upstream_failure"] = TurnUpstreamFailure("Source", 400, "", model_id="missing-model")
-    elif variant in {"waiting", "interrupted", "unreadable"}:
+    elif variant in {"waiting", "interrupted", "interrupted_many", "unreadable"}:
         menu_model = fixed_model("claude")
-        supplied = source(
-            "src_copyvariant",
-            [menu_model],
-            status=("cooldown" if variant == "waiting" else "needs_action"),
-            retry_at=(
-                "2026-08-13T01:00:00+00:00" if variant == "waiting" else None
-            ),
-        )
-        if variant != "waiting":
-            supplied.state.detail_key = (
-                "models.source.needs_action.credential_revoked"
-                if variant == "interrupted" else "models.source.needs_action.credential_unreadable"
+        if variant == "interrupted_many":
+            from dataclasses import replace as dc_replace
+            from config.model_hub_archive import SetAsideSource
+
+            config = config_with_sources([], backend="claude", menu_model=menu_model)
+            config.set_aside_sources = (
+                SetAsideSource(id="src_future01", display_name="Future One"),
+                SetAsideSource(id="src_future02", display_name="Future Two"),
             )
-        config = config_with_sources(
-            [supplied],
-            backend="claude",
-            menu_model=menu_model,
-        )
-        resolution = resolve_model_hub_turn(
-            config,
-            "claude",
-            menu_model,
-            now=datetime(2026, 8, 13, tzinfo=timezone.utc),
-        )
-        kwargs.update(config=config, resolution=resolution)
-        if decision == "turn.streamed_fallback":
-            kwargs.update(
-                attempted_hop=("src_attempted", menu_model),
-                source_transition_persisted=True,
+            resolution = dc_replace(
+                resolve_model_hub_turn(
+                    config,
+                    "claude",
+                    menu_model,
+                    now=datetime(2026, 8, 13, tzinfo=timezone.utc),
+                ),
+                route_reason="set_aside",
             )
+            kwargs.update(config=config, resolution=resolution)
+        else:
+            supplied = source(
+                "src_copyvariant",
+                [menu_model],
+                status=("cooldown" if variant == "waiting" else "needs_action"),
+                retry_at=(
+                    "2026-08-13T01:00:00+00:00" if variant == "waiting" else None
+                ),
+            )
+            if variant != "waiting":
+                supplied.state.detail_key = (
+                    "models.source.needs_action.credential_revoked"
+                    if variant == "interrupted" else "models.source.needs_action.credential_unreadable"
+                )
+            config = config_with_sources(
+                [supplied],
+                backend="claude",
+                menu_model=menu_model,
+            )
+            resolution = resolve_model_hub_turn(
+                config,
+                "claude",
+                menu_model,
+                now=datetime(2026, 8, 13, tzinfo=timezone.utc),
+            )
+            kwargs.update(config=config, resolution=resolution)
+            if decision == "turn.streamed_fallback":
+                kwargs.update(
+                    attempted_hop=("src_attempted", menu_model),
+                    source_transition_persisted=True,
+                )
     elif variant == "waiting_without_retry":
         menu_model = fixed_model("claude")
         supplied = source("src_copyready", [menu_model])

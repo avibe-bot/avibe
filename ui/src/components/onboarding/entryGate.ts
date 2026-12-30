@@ -155,7 +155,7 @@ export const directModelRunnable = (agent: Pick<VibeAgentBrief, 'model'>): strin
 export const routeRunnable = (supply: AgentSupply | undefined, name: string): string | null => {
   if (!supply || supply.mode !== 'hub') return null;
   const row = supply.named_agents?.find((named) => named.name === name);
-  if (!row || row.route_reason === 'route_unconfigured') return null;
+  if (!row || row.route_reason === 'route_unconfigured' || row.route_reason === 'set_aside') return null;
   if (!row.effective_model_id || !row.supply_status || !RUNNABLE_SUPPLY.has(row.supply_status)) return null;
   return row.effective_model_id;
 };

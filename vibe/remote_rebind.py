@@ -165,7 +165,7 @@ TEXT = {
         "open its Avibe from your phone or another computer.\n"
         "\n"
         "You will get a link. Open it on any device, sign in and choose a name. Then come\n"
-        "back here: this terminal shows the account and the domain and asks you to confirm.\n"
+        "back here: this terminal shows the account and the address and asks you to confirm.\n"
         "Nothing is bound before that."
     ),
     "link_show": (
@@ -177,26 +177,27 @@ TEXT = {
     "link_confirm": (
         "avibe.bot reports that this request was approved by:\n"
         "  Account: {email}\n"
-        "  Domain:  {host}\n"
+        "  Address: {host}\n"
         "{more}"
         "This account becomes the owner of this computer's Avibe and can open\n"
-        "everything in it from anywhere. If the account or the domain is not what you\n"
+        "everything in it from anywhere. If the account or the address is not what you\n"
         "expect, answer no."
     ),
     "link_organization": (
         "  Organization: {organization}\n"
         "Administrators of the organization see this Avibe in the Console and can delete\n"
-        "it. They cannot open it.\n"
+        "it. They can open it only if you give access to them or to a group: they decide\n"
+        "who is in a group.\n"
     ),
     "link_replaces": (
-        "This Avibe is now on {computer}. That computer can no longer be opened from\n"
-        "elsewhere as soon as you answer yes. Its conversations and files stay on it.\n"
+        "This address opens {computer} now. Once this computer is bound, {computer}\n"
+        "can no longer be opened remotely. Its conversations and files stay on it.\n"
     ),
     "link_shared": (
-        "Other people already have access to this Avibe. They will be able to open this\n"
-        "computer too.\n"
+        "Other people can already open this Avibe. They will be able to open this computer\n"
+        "and see what is in it.\n"
     ),
-    "link_question": "Bind this computer to this account at this domain? [y/N] ",
+    "link_question": "Bind this computer to this account at this address? [y/N] ",
     "link_accepted": (
         "Binding this computer and starting the tunnel. The first time, this also\n"
         "downloads the tunnel program."

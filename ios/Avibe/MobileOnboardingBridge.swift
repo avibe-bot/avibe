@@ -218,6 +218,9 @@ enum MobileBridgeConfiguration {
     ) -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        #if DEBUG
+        DebugLockdownMode.apply(to: configuration)
+        #endif
         configuration.setURLSchemeHandler(
             schemeHandler,
             forURLScheme: MobileBundleSchemeHandler.scheme

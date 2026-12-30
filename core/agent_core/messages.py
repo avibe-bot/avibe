@@ -141,8 +141,9 @@ def _require_text(value: Any, what: str, *, optional: bool = False) -> None:
 
 @dataclass(frozen=True)
 class Citation:
-    """A source the provider attached to assistant text; presentation only, never replayed.
+    """A source the provider attached to assistant text. The citation itself is never replayed.
 
+    Portable web search history can use ``cited_text`` as a snippet for the same URL.
     ``start`` and ``end`` come together, as a half-open code-point range into the block's text.
     """
 

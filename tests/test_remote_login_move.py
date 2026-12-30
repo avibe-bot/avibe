@@ -45,7 +45,7 @@ def test_the_question_names_the_computer_it_leaves(claim_peer, terminal, capsys)
     assert cli.cmd_remote_login(SimpleNamespace()) == 1
 
     said = capsys.readouterr().out
-    assert "This Avibe is now on MacBook Pro." in said and "as soon as you answer yes" in said and not _bound()
+    assert "This address opens MacBook Pro now." in said and "Once this computer is bound, MacBook Pro\ncan no longer" in said and not _bound()
 
 
 @pytest.mark.parametrize("computer", ["", "x" * 121, "a\nThis Avibe is new", None, 7])
@@ -53,7 +53,7 @@ def test_a_name_that_cannot_be_shown_does_not_hide_the_other_computer(claim_peer
     _moves(claim_peer, computer)
     terminal.answers = ["n"]
 
-    assert cli.cmd_remote_login(SimpleNamespace()) == 1 and "now on another computer." in capsys.readouterr().out
+    assert cli.cmd_remote_login(SimpleNamespace()) == 1 and "This address opens another computer now." in capsys.readouterr().out
 
 
 def test_an_agent_reads_from_where_it_came(claim_peer, halves, monkeypatch, capsys):
@@ -62,7 +62,35 @@ def test_an_agent_reads_from_where_it_came(claim_peer, halves, monkeypatch, caps
     assert agent.start("actual@fixture.test") == 0 and halves.finish() == 0
     capsys.readouterr()
 
-    assert agent.wait() == 0 and "moved here from MacBook Pro" in capsys.readouterr().out
+    assert agent.wait() == 0 and "Its address opened MacBook Pro before." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("runs", [True, False])
+def test_an_agent_reads_it_also_when_the_waiting_half_died_while_it_started_avibe(claim_peer, halves, service, monkeypatch, capsys, runs):
+    monkeypatch.setattr(remote_access, "_json_request", lambda *_a, **_k: _response())
+    _moves(claim_peer)
+    assert agent.start("actual@fixture.test") == 0 and halves.finish() == 0
+    agent._write(**{**{k: v for k, v in agent._read().items() if k != "started"}, "state": "starting", "pid": 4242424, "born": "gone"})
+    service.running = runs
+    capsys.readouterr()
+
+    assert agent.wait() == (0 if runs else 1)
+
+    said = capsys.readouterr()
+    assert "Its address opened MacBook Pro before." in said.out and ("Ready." in said.out) is runs and ("not running yet" in said.err) is not runs
+
+
+def test_an_agent_that_cancels_too_late_reads_what_has_moved(claim_peer, halves, service, monkeypatch, capsys):
+    monkeypatch.setattr(remote_access, "_json_request", lambda *_a, **_k: _response())
+    _moves(claim_peer)
+    assert agent.start("actual@fixture.test") == 0
+    monkeypatch.setattr(agent, "end_waiting", lambda: halves.finish() == 0)
+    capsys.readouterr()
+
+    assert agent.cancel() == 1
+
+    said = capsys.readouterr()
+    assert "Its address opened MacBook Pro before." in said.out and "Too late to cancel" in said.err
 
 
 def test_the_way_back_is_the_same_command(left, service, capsys):
@@ -72,7 +100,7 @@ def test_the_way_back_is_the_same_command(left, service, capsys):
     assert cli.cmd_remote_login(SimpleNamespace()) == 0
 
     said = capsys.readouterr().out
-    assert "avibe.bot refuses this computer's binding" in said and "signed out" in said and "now on ubuntu-server" in said
+    assert "avibe.bot refuses this computer's binding" in said and "signed out" in said and "opens ubuntu-server now" in said
     assert "can no longer be bound" not in said and "Everyone you gave access" not in said  # Not true of an Avibe that comes back.
     assert _bound() == "inst_A" and remote_login.state() == "bound"
     # avibe.bot sees a computer it does not know: nothing about the Avibe it had is told to whoever signs in next.

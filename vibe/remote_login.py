@@ -22,7 +22,7 @@ TEXT = {
         "\n"
         "After binding, it starts Avibe if it is not running. On a computer that is already\n"
         "bound it changes nothing and starts nothing. Where avibe.bot refuses the old binding,\n"
-        "for example because its Avibe was moved to another computer, it asks before it clears\n"
+        "for example because its address opens another computer now, it asks before it clears\n"
         "what is left of it. The questions are for the person who will own this Avibe: an Agent\n"
         "does not answer them, but uses --account."
     ),
@@ -52,19 +52,19 @@ TEXT = {
     ),
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
     "belongs": "This Avibe belongs to the organization {organization}.",
-    "moved": "It was moved here from {computer}, which can no longer be opened from elsewhere.",
+    "moved": "Its address opened {computer} before. That computer can no longer be opened remotely.",
     "refused": (
         "avibe.bot refuses this computer's binding to {host}.\n"
-        "Its Avibe was moved to another computer, bound again from there, or deleted. This\n"
-        "computer cannot tell which.\n"
+        "The address opens another computer now, or the Avibe was bound again from there or\n"
+        "deleted. This computer cannot tell which.\n"
         "\n"
-        "You can bind it again: move that Avibe back if it still exists, or claim a new\n"
-        "address. What is left of the old binding on this computer is cleared first."
+        "You can bind it again: use that address on this computer if it still exists, or claim\n"
+        "a new one. What is left of the old binding on this computer is cleared first."
     ),
     "refused_unchanged": (
         "This does not change:\n"
         "  - The Avibe on avibe.bot, its address, the people with access, and the computer it\n"
-        "    is on now. That one goes on until you move the Avibe back in the next step."
+        "    opens now. That one goes on until you take the address back in the next step."
     ),
     "refused_question": "Type yes to clear the old binding and get a link. Press Enter to leave everything as it is: ",
     "tunnel_not_running": (
@@ -189,14 +189,16 @@ def _cleared() -> bool:
     return remote_rebind._offer_reset(context, disclose=disclose) == "reset"
 
 
-def say_standing(host: str, email: str, *, started: bool, organization: str = "", replaces: str = "") -> int:
-    from vibe import cli
-
-    # For an Agent, which was not asked. A person has read both in the question.
-    if organization:
+def say_change(attempt: dict) -> None:
+    """What came with the binding, for an Agent, which was not asked. A person has read both in the question."""
+    if organization := attempt.get("organization"):
         print(TEXT["belongs"].format(organization=organization))
-    if replaces:
+    if replaces := attempt.get("replaces"):
         print(TEXT["moved"].format(computer=replaces))
+
+
+def say_standing(host: str, email: str, *, started: bool) -> int:
+    from vibe import cli
 
     if not started:
         print(TEXT["start_failed"], file=sys.stderr)

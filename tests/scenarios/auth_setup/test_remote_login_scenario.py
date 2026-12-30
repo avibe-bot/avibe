@@ -144,7 +144,7 @@ def test_an_avibe_that_was_moved_away_comes_back_with_the_same_command(server):
         os.close(ours)
     assert command.wait(60) == 0 and not answers
     shown = said.decode().replace("\r\n", "\n")
-    assert shown.index("refuses this computer's binding") < shown.index("https://avibe.bot/connect/") < shown.index("now on ubuntu-server")
+    assert shown.index("refuses this computer's binding") < shown.index("https://avibe.bot/connect/") < shown.index("opens ubuntu-server now")
     assert server.bound() == "inst_A" and remote_login.state() == "bound" and local._installation_id() != first
     asked = [json.loads(line) for line in (server.stage / "asked.jsonl").read_text().splitlines()]
     assert asked[0]["installation"] == local._installation_id()

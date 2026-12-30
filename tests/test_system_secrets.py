@@ -190,6 +190,8 @@ def custody(tmp_path, monkeypatch):
 
     def seal(key, value, *, home=None):
         assert home == (system.remote_key_home() if key.startswith("sys.remote.") else None)
+        if home is not None:
+            home.mkdir(mode=0o700, parents=True, exist_ok=True)  # As avault does for a new key file.
         token = uuid.uuid4().hex
         values[home, key, token] = value
         return {"key": key, "domain": "system", "id": token}

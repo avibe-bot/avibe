@@ -11,6 +11,7 @@ export type Sufficiency =
   | { kind: 'covered' }
   | { kind: 'nothing_runnable' }
   | { kind: 'adopted_none' }
+  | { kind: 'set_aside' }
   | { kind: 'indeterminate' };
 
 /**
@@ -54,7 +55,11 @@ export function orderSufficiency(
   agent: Pick<AgentSupply, 'sources'>,
 ): Sufficiency {
   if (!orderIds) return { kind: 'indeterminate' };
-  if (orderIds.length === 0) return { kind: 'adopted_none' };
+  if (orderIds.length === 0) {
+    return (agent.sources?.set_aside_order?.length ?? 0) > 0
+      ? { kind: 'set_aside' }
+      : { kind: 'adopted_none' };
+  }
   if (!sources) return { kind: 'indeterminate' };
 
   const byId = new Map(sources.map((s) => [s.id, s]));
@@ -73,7 +78,7 @@ export function orderSufficiency(
 }
 
 /** Outcomes that own a warning string under `settings.models.supply.*`. */
-export const SUPPLY_WARNINGS = ['degraded', 'waiting', 'interrupted', 'noSources', 'nothingRunnable'] as const;
+export const SUPPLY_WARNINGS = ['degraded', 'waiting', 'interrupted', 'noSources', 'setAside', 'nothingRunnable'] as const;
 export type SupplyWarning = (typeof SUPPLY_WARNINGS)[number];
 
 /**
@@ -93,6 +98,7 @@ export function connectOutcome(agent: AgentSupply, sources: readonly Source[] | 
 
   const verdict = orderSufficiency(agent.sources?.order, sources, agent);
   // Its own remedy, and it outranks any grade — an empty order has nothing to grade.
+  if (verdict.kind === 'set_aside') return 'setAside';
   if (verdict.kind === 'adopted_none') return 'noSources';
 
   switch (agent.supply_status) {

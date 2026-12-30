@@ -2130,6 +2130,7 @@ def test_turn_manager_mail_lanes_keep_remote_access_and_custody_lazy():
 
     probe = (
         "import json, sys\n"
+        "from core.mail_comes_down import FromAvibes\n"
         "from core.mail_exchange_work import ExchangeWork\n"
         "from core.mail_fetch import LargeFiles\n"
         "from core.mail_goes_up_lane import GoesUp\n"
