@@ -63,7 +63,7 @@ _TODOS = (
 )
 
 #: Only a partner has a page that says what it has in hand (Contacts).
-_BY_NAME, _HE_READS_IT = "by name. It stands", "by name; your user reads this on your page. It stands"
+_BY_NAME, _HE_READS_IT = "by name. It stands", "by name; your user reads this and next on your page. It stands"
 
 #: The same for a Session that is no partner. It never names the Session's own id: thousands of Sessions share this
 #: prompt, and its cache. Behind an internal key.

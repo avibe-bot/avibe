@@ -201,7 +201,7 @@ async def test_who_has_not_read_the_words_yet_is_left_alone(engine, slip, tmp_pa
 def test_a_partner_reads_that_its_user_reads_what_it_has_in_hand(topics):
     """Any other Session has no page that says what it has in hand."""
     partner, other = (speaking_texts.speaking_section(handle, topics=topics, slip=True) for handle in ('product', None))
-    clause = '; your user reads this on your page'
+    clause = '; your user reads this and next on your page'
     assert partner.count(f'doing: each matter you have in hand, by name{clause}. It stands until') == 1
     assert clause not in other and 'doing: each matter you have in hand, by name. It stands until' in other
     assert clause not in speaking_texts.speaking_section('product', topics=topics)
