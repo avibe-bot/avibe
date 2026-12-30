@@ -50,6 +50,9 @@ def _cookie(cloud, secret):
 
 
 def test_the_move_signs_with_a_new_key_and_keeps_every_name(ready, monkeypatch):
+    from storage.importer import ensure_sqlite_state
+
+    ensure_sqlite_state()
     old = ready.remote_access.vibe_cloud.session_secret
     personal_claims.record_bound('claim', remote._pairing_identity_from_cloud(ready.remote_access.vibe_cloud))
     before = _evidence(ready)
