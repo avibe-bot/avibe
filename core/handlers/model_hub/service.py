@@ -9475,7 +9475,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         async def invoke_and_meter_bodyless() -> tuple[InvokeHandle, Optional[RawCallOutcome]]:
             nonlocal acquired_handle
             if wait is not None:
-                wait.watch_first_byte(source.id)
+                wait.select_hop(source.id)
             try:
                 handle = await self._invoke_admitted(
                     source=source,
@@ -9498,7 +9498,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise
             finally:
                 if wait is not None:
-                    wait.stop_watching()
+                    wait.waiting_for = "free_slot"
             acquired_handle = handle
             if handle.stream is not None:
                 # The body is the gateway's to forward, so the tokens in it are the

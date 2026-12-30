@@ -929,6 +929,8 @@ class EngineClient:
         try:
             startup_retried = False
             while True:
+                if wait is not None:
+                    wait.waiting_for = "connection"
                 request = session.post(
                     self._url(endpoint),
                     data=encoded,
@@ -943,6 +945,9 @@ class EngineClient:
                 response_correlation_ids = sanitize_response_correlation_ids(response.headers)
                 if response.status < 300:
                     break
+                # A local registration miss or retryable HTTP error is not the first stream byte.
+                if wait is not None:
+                    wait.waiting_for = "free_slot"
                 response_received_at = datetime.now(timezone.utc)
                 retry_after = _allowed_engine_header(response.headers, "Retry-After")
                 retry_after_ms = _retry_after_ms_value(response.headers)
@@ -956,8 +961,7 @@ class EngineClient:
                 display_spool = None
                 try:
                     await _await_engine_io(
-                        _read_response_into(response.content, error_body, max_bytes=bound,
-                                            on_first=wait.stop_watching if wait is not None else None),
+                        _read_response_into(response.content, error_body, max_bytes=bound),
                         timeout=self.timeout,
                     )
                     observed_payload = await _observe_buffered_protocol_response_async(
@@ -2365,12 +2369,9 @@ async def _read_response_into(
     target: _StreamPrelude,
     *,
     max_bytes: int | None = None,
-    on_first: Callable[[], None] | None = None,
 ) -> None:
     received = 0
     while chunk := await content.read(_STREAM_CHUNK_BYTES):
-        if not received and on_first is not None:
-            on_first()
         received += len(chunk)
         if max_bytes is not None and received > max_bytes:
             # Stop reading: what is past the bound is never written anywhere.

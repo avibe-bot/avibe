@@ -7373,6 +7373,7 @@ async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then
     ('headers_only', [300], 'answered'), ('always_silent', [300, 600], 'cut_again'),
     ('retry_error', [300], 'failed'), ('slow', [], 'answered'), ('ping', [], 'answered'),
     ('free_slot', [], 'answered'), ('connection', [], 'answered'), ('early_ping', [], 'answered'),
+    ('cold_engine', [], 'answered'), ('split', [], 'answered'),
     ('refused_403', [300], 'answered'), ('slow_then_403', [300], 'answered'),
     ('slow_then_dead', [300, 300], 'answered'), ('dead_then_slow', [300, 300, 600], 'answered'),
     ('cooling_peer', [300], 'answered'), ('fast_backup', [300], 'answered'),
@@ -7432,17 +7433,28 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
 
     monkeypatch.setattr(transport, '_read_content_chunk', observe_read)
 
+    # MH-RUNTIME-013: the warning belongs to the gateway request, not a successful HTTP attempt.
+    # Neither a local registration error nor a transient HTTP response is the first stream byte.
+    async def models(_request):
+        return web.json_response({'object': 'list', 'data': [{'id': f'{thinker}/shared-model'}]})
+
     async def respond(incoming):
         if len(calls) >= 4:
             run.cancel('unexpected retry storm')
             return web.Response(status=400)
-        prefix = (await incoming.json())['model'].split('/')[0]
+        model = (await incoming.json())['model']
+        prefix = model.split('/')[0]
         calls.append(prefix)
+        if shape == 'cold_engine' and len(calls) == 1:
+            from tests.test_model_hub_startup_route_retry import _cpa_unknown_provider
+            return web.json_response(_cpa_unknown_provider('openai_chat', model), status=400)
         if prefix != thinker and shape.endswith('403'):
             return web.json_response({'error': {'message': 'forbidden'}}, status=403)
-        index = len(calls) - int(shape == 'admitted')
+        index = len(calls) - int(shape in ('admitted', 'split'))
         if index == 0:
-            return web.Response(status=503)  # opens the 120 s recovery window before the first stall
+            if shape == 'split':
+                clock.advance(45)
+            return web.json_response({'error': {'message': 'busy'}}, status=503)
         if index == 2 and shape == 'retry_error':
             return web.json_response({'error': {'message': 'invalid request'}}, status=400)
         start = network_time()
@@ -7464,7 +7476,10 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
                 await response.write(b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n')
                 await response.write(b'data: {"error":{"type":"invalid_request_error","message":"failed"}}\n\n')
                 return response
-            if shape in ('slow', 'free_slot', 'connection'):
+            if shape == 'split':
+                clock.advance(16)  # 61s since admission, only 16s since the second hop started.
+                await asyncio.sleep(0.02)
+            elif shape in ('slow', 'free_slot', 'connection', 'cold_engine'):
                 clock.advance(290)
             elif (index == 1 and shape not in ('ping', 'early_ping')) or shape in ('always_silent', 'always_400') or shape in routes:
                 if shape == 'cooling_peer':
@@ -7489,8 +7504,11 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
             raise
 
     try:
-        async with loopback_engine(tmp_path, service, respond) as (adapter, client):
+        async with loopback_engine(tmp_path, service, respond, models=models) as (adapter, client):
             thinker = adapter.state_store.get_source(source.id).prefix
+            if shape == 'cold_engine':
+                from dataclasses import replace
+                client.connection = replace(client.connection, ready_at=network_time())
             if shape in ('free_slot', 'connection'):
                 # Delay before admission or after it but before the loopback POST. No real minute-long wait.
                 owner = adapter if shape == 'free_slot' else client
@@ -7512,9 +7530,9 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
     warnings = [r.getMessage() for r in caplog.records if 'waiting 60s for first byte' in r.getMessage()]
     if shape == 'early_ping':
         assert not warnings  # A heartbeat is a byte even when the first model output is late.
-    elif shape in ('admitted', 'free_slot', 'connection', 'always_silent', 'headers_only'):
+    elif shape in ('admitted', 'split', 'free_slot', 'connection', 'always_silent', 'headers_only', 'cold_engine'):
         phase = shape if shape in ('free_slot', 'connection') else 'provider_first_byte'
-        attempt = 2 if shape == 'admitted' else 1
+        attempt = 2 if shape in ('admitted', 'split') else 1
         assert warnings == [f'Vibey waiting 60s for first byte: source={source.id} attempt={attempt} waiting_for={phase}']
     if shape == 'cooling_peer':
         assert clock.delays == [1] and calls == [thinker, thinker]
@@ -7522,7 +7540,7 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         assert calls.count(thinker) == 2 and calls[-1] == thinker
         assert len(calls) == (4 if shape == 'dead_then_slow' else 3)
     else:
-        assert len(calls) == 1 + int(bool(stops)) + int(shape == 'admitted')
+        assert len(calls) == 1 + int(bool(stops)) + int(shape in ('admitted', 'split', 'cold_engine'))
     assert cancelled == stops
     assert (harness.controller.im_client.sent == ['answer']) == (ending == 'answered')
 
@@ -7573,9 +7591,10 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
     else:
         assert row['cuts'] == 0
         record, = (await harness.context_rows())[-1].payload['cache']['stream_requests']
-        hop, = record['hops']
-        assert hop['first_byte_ms'] == {'ping': 200000, 'early_ping': 1000}.get(shape, 290000)
-        assert hop['first_output_ms'] == {'ping': 400000, 'early_ping': 201000}.get(shape, 290000)
+        assert len(record['hops']) == (2 if shape == 'split' else 1)
+        hop = record['hops'][-1]
+        assert hop['first_byte_ms'] == {'ping': 200000, 'early_ping': 1000, 'split': 16000}.get(shape, 290000)
+        assert hop['first_output_ms'] == {'ping': 400000, 'early_ping': 201000, 'split': 16000}.get(shape, 290000)
 
 
 @pytest.mark.parametrize("protocol", ["openai_chat", "google"])

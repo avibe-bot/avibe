@@ -54,18 +54,18 @@ class VibeyStream:
     _source: str | None = None
     _attempt: int = 1
     _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
-    _reported: bool = False
 
     def watch_first_byte(self, source_id: str | None) -> None:
-        """Start at gateway admission, then follow the actual selected hop without resetting its clock."""
+        """One clock for the whole gateway POST, including engine startup and recovery waits."""
+        self._source = source_id
+        self._timer = asyncio.get_running_loop().call_later(60, self._warn)
+
+    def select_hop(self, source_id: str) -> None:
         self._source = source_id
         self._attempt = len(self.hops) + 1
         self.waiting_for = "free_slot"
-        if not self._reported and self._timer is None:
-            self._timer = asyncio.get_running_loop().call_later(60, self._warn)
 
     def _warn(self) -> None:
-        self._reported = True
         logging.getLogger(__name__).warning(
             "Vibey waiting 60s for first byte: source=%s attempt=%d waiting_for=%s",
             self._source or "unselected", self._attempt, self.waiting_for,
