@@ -11,7 +11,7 @@ from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import func, literal_column, select, text, tuple_, update
 from sqlalchemy.engine import Engine
 
-from config.json_time import json_loads
+from config.json_time import parse_iso_datetime, json_loads
 from storage.harness_delivery import TASK_IDLE_LIMIT
 from storage.models import agent_runs, session_turns, task_clock
 from storage.task_clock import CLOCK_KEY, SKIP_KEY, _optional_write
@@ -127,12 +127,12 @@ def covered_through(engine, key, generation, floor, before=None):
                     if point.tzinfo is None:
                         continue
                 elif row.run_type == 'scheduled' and facts is None:
-                    point = datetime.fromisoformat(row.created_at).replace(second=0, microsecond=0)
+                    point = parse_iso_datetime(row.created_at).replace(second=0, microsecond=0)
                 else:
                     continue
                 if point > floor and (before is None or point < before):
                     floor = point
-            if not kind or len(rows) < 64 or datetime.fromisoformat(rows[-1].updated_at) <= floor:
+            if not kind or len(rows) < 64 or parse_iso_datetime(rows[-1].updated_at) <= floor:
                 break
             page = runs.where(r.run_type == kind, tuple_(r.updated_at, r.id) < (rows[-1].updated_at, rows[-1].id)
                               ).order_by(r.updated_at.desc(), r.id.desc()).limit(64)

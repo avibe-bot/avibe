@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 from config import paths
 from config.atomic_io import read_snapshot
+from config.json_time import parse_iso_datetime
 from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
@@ -1574,7 +1575,7 @@ def _parse_cli_time_filter(value: str | None, *, field_name: str, help_command: 
         delta = timedelta(**{units[suffix]: int(amount)})
         return (datetime.now(timezone.utc) - delta).isoformat()
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = parse_iso_datetime(raw)
     except ValueError as exc:
         raise TaskCliError(
             f"{field_name} must be an ISO timestamp or a relative value like 30m, 6h, or 7d",
@@ -2873,7 +2874,7 @@ def _resolve_optional_message_input(
 
 
 def _normalize_run_at(value: str, timezone_name: str) -> str:
-    dt = datetime.fromisoformat(value)
+    dt = parse_iso_datetime(value)
     tz = ZoneInfo(timezone_name)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=tz)
