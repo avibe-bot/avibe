@@ -1728,14 +1728,17 @@ export const ChatPage: React.FC = () => {
     stripRows,
     undecidedRows: undecidedSendRows,
     pendingIds: pendingRowIds,
+    sendingIds: sendingRowIds,
     add: addPendingSend,
-    move: movePendingSend,
+    answer: answerPendingSend,
     settle: settlePendingSend,
   } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || steerSetting, waiting: standingRows });
   // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
   // come from the strip's rows, which already leave out what the transcript shows.
   const sendingRows = useMemo(() => stripRows.filter(isSendingRow), [stripRows]);
   const steerRows = useMemo(() => [...sendingRows, ...unconfirmedRows], [sendingRows, unconfirmedRows]);
+  // The eyes are on one message of the chat. When his last one waits in the strip, they are there.
+  const seenInStrip = useMemo(() => stripRows.reduce<string | null>((last, { seen_at: at }) => (at && (!last || at > last) ? at : last), null), [stripRows]);
   const [sentRowFollow, setSentRowFollow] = useState(0);
   // Sends the server queued, by client id. Each keeps its pending row until its
   // message is shown elsewhere: in the queue strip (a queue read begun after it
@@ -4010,9 +4013,10 @@ export const ChatPage: React.FC = () => {
           // into the Turn) stays in the transcript; only a genuinely queued or held
           // message goes to the strip. A message sent now is steering only when the
           // server admitted it as one, so its state decides, not this page's setting.
-          movePendingSend(
+          answerPendingSend(
             clientId,
             STEERING_STATES.has(String(body.state ?? '')) || body.state === 'reserved' || body.next_turn === true ? 'transcript' : 'queue',
+            body,
           );
           // Held until it can be handed over: nothing works on it yet, and its Turn says so when it starts.
           // A Turn that ran before it, or has started since, goes on.
@@ -4047,7 +4051,7 @@ export const ChatPage: React.FC = () => {
           await (latestWindow ?? (historicalWindowRef.current ? moveToLatest() : null));
           if (sessionId !== sessionIdRef.current) return;
           settledLater = true;
-          movePendingSend(clientId, 'transcript');
+          answerPendingSend(clientId, 'transcript', body);
           queuedSendsRef.current.set(clientId, {
             sessionId,
             deliveryId: String(body?.id ?? ''),
@@ -4088,7 +4092,7 @@ export const ChatPage: React.FC = () => {
       cancelPendingUnreadJump,
       appendMessage,
       addPendingSend,
-      movePendingSend,
+      answerPendingSend,
       settlePendingSend,
       botConversation,
       steerSetting,
@@ -6645,6 +6649,8 @@ export const ChatPage: React.FC = () => {
           fillHeld={Boolean(deepLinkMessageId) || Boolean(chatSnapshotView && offlineSessionId !== sessionId)}
           lastDetailAt={lastDetailAt}
           pendingIds={pendingRowIds}
+          sendingIds={sendingRowIds}
+          seenLater={seenInStrip}
           sentRowFollow={sentRowFollow}
           session={session}
           agentDisplayName={agentDisplayName}

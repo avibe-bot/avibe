@@ -18,6 +18,7 @@ import { Button } from '../ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { StatusPill } from '../visual';
 import { QueuedAttachmentGroup, QueuedAttachmentSheet } from './QueuedAttachments';
+import { RowSign } from './topics/RowSign';
 import { backendDisplayLabel } from '@/lib/agentBackends';
 
 const NO_PENDING_ROWS: ReadonlySet<string> = new Set();
@@ -179,6 +180,7 @@ export const QueueRow: React.FC<{
         )}
         {summary && <span className="text-muted">{summary}</span>}
       </div>
+      <RowSign count={0} seen={Boolean(item.seen_at && !item.seen_over)} />
       {/* A sibling of the text, never a child of it: a preview or a disclosure
           click cannot reach the expand/collapse handler above, so inspecting an
           attachment never also rewrites the row it is on. */}
@@ -498,7 +500,7 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   /** A Bot's conversation, by the Bot's name. The user's messages there are P1
    *  (docs/plans/bots.md D4): a row here is one still being steered in, or one
    *  the Bot's Turn refused, which reaches the Bot when that Turn ends. The strip
-   *  says so, as not delivered yet, and never calls it a queue. */
+   *  says so, as waiting for the Bot, and never calls it a queue. */
   botName?: string | null;
   /** Rows the reader just sent that the server has not queued yet. */
   pendingIds?: ReadonlySet<string>;
@@ -537,7 +539,7 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const title = retryRequired
     ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length || held.length })
     : botName
-      ? t(waiting ? 'bots.conversation.notDelivered' : 'bots.conversation.delivering', { count: rows.length })
+      ? t(waiting ? 'bots.conversation.notDelivered' : 'bots.conversation.delivering', { name: botName, count: rows.length })
       : t('chat.queue.title', { count: rows.length });
   return (
     <div className="motion-appear shrink-0 px-4 md:px-8">

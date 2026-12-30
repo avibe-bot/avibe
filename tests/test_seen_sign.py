@@ -292,7 +292,8 @@ def test_the_answer_to_his_send_and_the_queue_say_it(chats, management_http):  #
     assert sent["seen_at"] and sent["seen_waits"] is True and "seen_read" not in sent
     [row] = owner("GET", f"/api/sessions/{topic}/queue").get_json()["queued"]
     assert (row["text"], row["seen_at"], row["seen_waits"]) == ("Here you are", sent["seen_at"], True)
-    assert owner("GET", "/api/inbox").get_json()["seen_by_session"] == {topic: sent["seen_at"]}
+    inbox = owner("GET", "/api/inbox").get_json()
+    assert (inbox["seen_by_session"], inbox["seen_waiting"]) == ({topic: sent["seen_at"]}, [topic])
 
 
 @pytest.fixture
@@ -383,7 +384,7 @@ async def test_the_lists_are_told_where_the_eyes_stand_and_nobody_more_than_may_
 
     def told(**reader):
         with engine.connect() as conn:
-            return messages_service.seen_by_session(conn, topics=True, **reader)
+            return {chat: pointer["at"] for chat, pointer in messages_service.seen_by_session(conn, topics=True, **reader).items()}
 
     assert told() == {ANA: now, topic: now} == management_http()("GET", "/api/inbox").get_json()["seen_by_session"]
     assert told(hidden_session_ids=[ANA]) == {topic: now}

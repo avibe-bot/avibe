@@ -172,8 +172,8 @@ def _open(conn: Connection) -> list[tuple[str, dict]]:
     return [(chat, json.loads(raw)) for chat, raw in opened]
 
 
-def standing(conn: Connection) -> dict[str, str]:
-    """The chats whose eyes stand now, and since when: neither answered nor given an emoji, by an Agent that is at it. The
+def standing(conn: Connection) -> dict[str, dict]:
+    """The chats whose eyes stand now, with their pointers: neither answered nor given an emoji, by an Agent that is at it. The
     same as the page finds in an open chat, but for a message that waits where nobody works, and one that a crash took with
     it: beside his message the eyes stay, in a list they would say so for days. Few pointers are open at a time."""
     from storage.message_reactions import AGENT, held
@@ -185,7 +185,7 @@ def standing(conn: Connection) -> dict[str, str]:
             return pointer["at"] > lately or active_turn(conn, person_of(conn, chat) or chat) is not None
         return _runs(conn, chat, pointer["at"]) and not _answered(conn, chat, pointer["at"])
 
-    return {chat: pointer["at"] for chat, pointer in _open(conn)
+    return {chat: pointer for chat, pointer in _open(conn)
             if not held(conn, pointer["message_id"], AGENT).get("emoji") and stands(chat, pointer)}
 
 
