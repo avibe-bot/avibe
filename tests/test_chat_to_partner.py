@@ -1554,3 +1554,91 @@ def test_vibey_speaks_in_apps_and_targeted_unread_readers_for_promoted_partner(s
     assert vibey._session_app_flags(sid)[1] is False
 
 
+def test_promoted_history_redacts_inaccessible_project_scope_id_for_viewer(service, home):
+    """GPT security audit P2: historical restricted Project scope_id is redacted for unauthorized Viewers on HTTP & SSE."""
+    from storage import messages_service, project_access_service
+    from storage.models import messages as messages_table
+    from vibe import ui_server
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    owner = instance_owner_context()
+    allowed_viewer = AuthorizationContext(
+        instance_role="viewer",
+        is_remote=True,
+        subject="viewer-allowed",
+        email="allowed@example.com",
+    )
+    denied_viewer = AuthorizationContext(
+        instance_role="viewer",
+        is_remote=True,
+        subject="viewer-denied",
+        email="denied@example.com",
+    )
+    workdir = str(home / "proj-secret-scope")
+    (home / "proj-secret-scope").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-secret-scope", "Secret Scope", workdir)
+        project_id = project_access_service.project_id_from_scope_id(scope_id)
+        assert project_id is not None
+        applied = project_access_service.apply_project_access_intent(
+            conn,
+            {
+                "project_id": project_id,
+                "mode": "restricted",
+                "bindings": [
+                    {
+                        "principal_kind": "email",
+                        "principal_value": "allowed@example.com",
+                        "access_role": "viewer",
+                    }
+                ],
+                "revision": 1,
+            },
+        )
+        assert applied.outcome == "applied"
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Secret chat")["id"]
+        before_msg = messages_service.append(
+            conn, scope_id=scope_id, session_id=sid, platform="avibe", author="user", message_type="user",
+            text="Zbefore secret",
+        )
+
+    service.promote_chat(sid, display_name="SecretPartner", authorization_context=owner)
+
+    with service.engine.connect() as conn:
+        # Denied Viewer reads transcript while promoted: scope_id is redacted to None.
+        denied_rows = messages_service.list_session_messages(
+            conn, session_id=sid, authorization_context=denied_viewer, tail=True,
+        )["messages"]
+        assert [r["text"] for r in denied_rows] == ["Zbefore secret"]
+        assert denied_rows[0]["scope_id"] is None
+
+        # Allowed Project Viewer and Owner retain the scope_id.
+        allowed_rows = messages_service.list_session_messages(
+            conn, session_id=sid, authorization_context=allowed_viewer, tail=True,
+        )["messages"]
+        assert allowed_rows[0]["scope_id"] == scope_id
+        owner_rows = messages_service.list_session_messages(
+            conn, session_id=sid, authorization_context=owner, tail=True,
+        )["messages"]
+        assert owner_rows[0]["scope_id"] == scope_id
+
+        # Stored SQLite row is never mutated.
+        stored_scope = conn.execute(
+            select(messages_table.c.scope_id).where(messages_table.c.id == before_msg["id"])
+        ).scalar_one()
+        assert stored_scope == scope_id
+
+    # Reprojected SSE message.new frame also redacts scope_id for denied Viewer while keeping it for Owner/allowed Viewer.
+    raw_sse = json.dumps({"type": "message.new", "data": before_msg})
+    denied_sse = ui_server._workbench_payload_for_delivery(denied_viewer, "message.new", raw_sse)
+    assert denied_sse is not None
+    assert json.loads(denied_sse)["data"]["scope_id"] is None
+    allowed_sse = ui_server._workbench_payload_for_delivery(allowed_viewer, "message.new", raw_sse)
+    assert allowed_sse is not None
+    assert json.loads(allowed_sse)["data"]["scope_id"] == scope_id
+    owner_sse = ui_server._workbench_payload_for_delivery(owner, "message.new", raw_sse)
+    assert owner_sse is not None
+    assert json.loads(owner_sse)["data"]["scope_id"] == scope_id
+
+
+

@@ -17718,6 +17718,12 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
                 include_local_error_detail=_has_runtime_management_access(context),
             )
             changed = True
+        if context is not None and not manages(context) and isinstance(data.get("scope_id"), str) and data["scope_id"]:
+            from storage.messages_service import redact_inaccessible_message_scopes
+
+            with _projects_engine().connect() as conn:
+                if redact_inaccessible_message_scopes(conn, [data], context):
+                    changed = True
         text = data.get("text")
         author = str(data.get("author") or "").strip()
         content = data.get("content") if isinstance(data.get("content"), dict) else None

@@ -530,6 +530,38 @@ def project_triggers(conn, rows, context):
     return bool(ids)
 
 
+def redact_inaccessible_message_scopes(
+    conn: Connection,
+    rows: list[dict[str, Any]],
+    authorization_context: Any,
+) -> bool:
+    """Clear historical Project ``scope_id`` values a non-manager cannot read (e.g. promoted chat history)."""
+    if not rows or not isinstance(authorization_context, AuthorizationContext):
+        return False
+    from storage.project_access_service import can_read_project, manages, project_id_from_scope_id
+
+    if manages(authorization_context):
+        return False
+
+    cache: dict[str, bool] = {}
+    changed = False
+    for row in rows:
+        scope_id = row.get("scope_id")
+        if not isinstance(scope_id, str) or not scope_id:
+            continue
+        pid = project_id_from_scope_id(scope_id)
+        if not pid:
+            continue
+        allowed = cache.get(pid)
+        if allowed is None:
+            allowed = can_read_project(conn, authorization_context, pid)
+            cache[pid] = allowed
+        if not allowed:
+            row["scope_id"] = None
+            changed = True
+    return changed
+
+
 def _attach_transcript_identity(
     conn: Connection,
     payloads: list[dict[str, Any]],
@@ -557,6 +589,7 @@ def _attach_transcript_identity(
     message_quotes.project(conn, enriched, authorization_context)
     seen_messages.attach(conn, enriched)
     message_reactions.attach(conn, enriched, authorization_context)
+    redact_inaccessible_message_scopes(conn, enriched, authorization_context)
     return assistant_history.present_message_authors(conn, enriched)
 
 

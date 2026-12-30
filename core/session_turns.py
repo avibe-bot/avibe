@@ -11947,7 +11947,7 @@ class SessionTurnManager:
             return None
         materialized, has_pending_interrupt, has_pending_steer = committed
         if materialized:
-            self._publish_materialized_delivery(
+            self._publish_materialized_delivery_sync(
                 str(materialized[0].get("message_id") or materialized[0]["id"]), *materialized[0].get('_successors', ())
             )
         if has_pending_interrupt:
