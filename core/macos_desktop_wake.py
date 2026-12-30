@@ -125,7 +125,7 @@ class MacOsDesktopWakeWatchdog:
         self._owns_service = owns_service or runtime.current_process_owns_service_instance
         self._uid, self._pid = (os.getuid() if own_uid is None else own_uid), (os.getpid() if own_pid is None else own_pid)
         self._last_cpu: dict[tuple[int, tuple[int, int]], int] = {}
-        self._done: set[tuple[int, tuple[int, int]]] = set()
+        self._woken_cpu: dict[tuple[int, tuple[int, int]], int] = {}
 
     def _is_helper(self, exe: str) -> bool:
         return ".." not in Path(exe).parts and (exe.startswith(_WEBKIT) or (exe.startswith(self._contents_prefix) and not exe.startswith(self._runtime_prefix)))
@@ -139,13 +139,14 @@ class MacOsDesktopWakeWatchdog:
         pressure = self._probe.memory_pressure_level()
         if pressure != VM_PRESSURE_NORMAL:
             if pressure is not None:
-                self._done.clear()
+                self._woken_cpu.clear()
             self._last_cpu.clear()
             return []
         same_user = [s for p in self._probe.list_pids() if (s := self._probe.read_process_info(p)) is not None and s.pid != self._pid and s.uid == self._uid and s.ruid == self._uid and s.status != SZOMB and (s.flags & PROC_FLAG_INEXIT) == 0]
         if not same_user:
             return []
-        self._done.intersection_update({(s.pid, s.start_time) for s in same_user if (s.flags & PROC_FLAG_PA_SUSP) != 0})
+        live_pa = {(s.pid, s.start_time) for s in same_user if (s.flags & PROC_FLAG_PA_SUSP) != 0}
+        self._woken_cpu = {k: v for k, v in self._woken_cpu.items() if k in live_pa}
         apps = {s.pid: s for s in same_user if self._probe.read_process_path(s.pid) == self._exe}
         if not apps:
             self._last_cpu.clear()
@@ -161,19 +162,16 @@ class MacOsDesktopWakeWatchdog:
         targets.sort(key=lambda item: (item[0], item[1].pid))
         next_cpu, woken = {}, []
         for _, s, name in targets:
-            key = (s.pid, s.start_time)
-            if not self._eligible(s) or key in self._done:
+            if not self._eligible(s):
                 continue
+            key = (s.pid, s.start_time)
             prev = self._last_cpu.get(key)
             next_cpu[key] = s.cpu_time
-            if prev is None:
-                continue
-            if s.cpu_time != prev:
-                self._done.add(key)
+            if prev is None or s.cpu_time != prev or self._woken_cpu.get(key) == s.cpu_time:
                 continue
             fresh = self._probe.read_process_info(s.pid)
             if fresh is not None and fresh.start_time == s.start_time and self._eligible(fresh) and fresh.cpu_time == prev and self._probe.send_sigcont(s.pid):
-                self._done.add(key)
+                self._woken_cpu[key] = s.cpu_time
                 woken.append((s.pid, name))
         self._last_cpu = next_cpu
         if woken:

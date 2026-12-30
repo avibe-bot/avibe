@@ -154,13 +154,21 @@ def test_wakes_app_and_helpers_once_per_pressure_episode_without_log_spam(
     assert wd.check() == []
     assert probe.woken == [200, 201, 202]
 
-    # A new memory-pressure episode clears the in-memory woken set so a later suspension wakes once again.
+    # Once a recovered process advances CPU and later stalls again (even if the second pressure spike
+    # happened between 60s polls), recovery re-arms at the new CPU value.
+    probe.processes[200].snapshot = _snap(200, cpu_time=9000)
+    assert wd.check() == []
+    assert wd.check() == [200]
+    assert wd.check() == []
+    assert probe.woken == [200, 201, 202, 200]
+
+    # A new observed memory-pressure episode also clears _woken_cpu so a process stuck at the same CPU wakes again.
     probe.pressure = 4  # CRITICAL
     assert wd.check() == []
     probe.pressure = VM_PRESSURE_NORMAL
     assert wd.check() == []
     assert wd.check() == [200, 201, 202]
-    assert probe.woken == [200, 201, 202, 200, 201, 202]
+    assert probe.woken == [200, 201, 202, 200, 200, 201, 202]
 
 
 def test_excludes_manual_sstop_traced_other_apps_other_uid_and_agent_subprocesses(tmp_path: Path) -> None:
@@ -355,7 +363,7 @@ def test_macos_native_injected_pa_susp_on_non_sstop_child_delivers_sigcont_once(
         assert wd.check() == []
         assert wd.check() == [child.pid]
         assert _read_line_bounded(child.stdout) == "WOKEN"
-        assert wd.check() == []
+        # CPU advanced while handling SIGCONT, so the immediate next check does not send another signal.
         assert wd.check() == []
         assert sent == [child.pid]
     finally:
