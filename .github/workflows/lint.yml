@@ -1276,6 +1276,7 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/tmp-lifecycle"
           uv run --no-sync python -c 'import os; from vibe.model_hub_runtime.installer import EngineRuntimeManager; assert EngineRuntimeManager(offline=True).host_platform() == os.environ["AVIBE_EXPECT_ENGINE_PLATFORM"]'
           uv run --no-sync python -m pytest -q -ra \
+            tests/test_macos_desktop_wake.py \
             tests/test_model_hub_engine_lifecycle.py tests/test_model_hub_engine_admission.py \
             tests/test_model_hub_engine_consumers.py tests/test_model_hub_engine_processes.py \
             tests/test_model_hub_engine_owner_crashes.py tests/test_model_hub_engine_released_callers.py
