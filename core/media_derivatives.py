@@ -71,11 +71,12 @@ _SIPS_SANDBOX_PROFILE = """(version 1)
 (deny network*)
 (deny file-write*)
 (deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/folders") (subpath "/private/var/db")
-    (subpath "/private/var/root") (subpath "/private/tmp"))
+    (subpath "/private/var/root") (subpath "/private/tmp") (subpath "/private/var/tmp") (subpath "/private/var/log"))
 (allow file-read-metadata)
 (allow file-read* (literal (param "SRC")))
 (allow file-read* file-write* (subpath (param "WORK")) (literal "/dev/null"))
-(allow file-read* file-write* (regex (string-append "^" (regex-quote (param "TMP")) "/[.]?[0-9A-F-]+(-[A-Za-z0-9]+)?$")))
+(allow file-read* file-write* (regex (string-append "^" (regex-quote (param "TMP")) "/[.]?[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}(-[A-Za-z0-9]+)?$")))
+(deny file-write-create (vnode-type SYMLINK))
 (deny process-exec*)
 (allow process-exec* (literal "/usr/bin/sips"))
 (deny process-fork)
@@ -88,6 +89,7 @@ _SIPS_SANDBOX_PROFILE = """(version 1)
 (deny iokit-open)
 (allow iokit-open (iokit-user-client-class "IOSurfaceRootUserClient"))
 (deny ipc-posix-shm-write-create)
+(deny ipc-sysv*)
 """
 
 # Formats that browsers in Lockdown Mode (or Chrome/Firefox for HEIC) cannot
@@ -542,7 +544,8 @@ def _sniff_isobmff_image_kind(path: Path) -> str | None:
 def _darwin_user_temp_dir() -> str | None:
     """Return the real path of macOS's per-user temp directory (confstr 65537).
 
-    ``sips`` stages intermediate output there and ignores ``TMPDIR``.
+    ``sips`` may stage a UUID-named temporary file there even when ``TMPDIR``
+    points at the per-conversion work directory.
     """
     try:
         raw = os.confstr(65537)
@@ -575,7 +578,7 @@ def _sandboxed_sips_cmd(work_dir: str, user_tmp: str, source: str, *sips_args: s
 def _run_sips(cmd: list[str], *, work_dir: str, capture_stdout: bool = False) -> subprocess.CompletedProcess[bytes]:
     """Run sandboxed ``/usr/bin/sips`` with no shell, a hard timeout, and guaranteed kill on expiry.
 
-    Nothing of this process's environment goes along: it may hold keys. ``TMPDIR`` is where sips stages its output."""
+    Nothing of this process's environment goes along: it may hold keys. ``TMPDIR`` points at ``work_dir``."""
     proc = subprocess.Popen(
         cmd,
         env={"PATH": "/usr/bin:/bin", "HOME": work_dir, "TMPDIR": work_dir, "LC_ALL": "C.UTF-8"},
@@ -619,6 +622,30 @@ def _parse_sips_dimensions(output: bytes) -> tuple[int, int] | None:
     if width <= 0 or height <= 0:
         return None
     return width, height
+
+
+def _open_regular_file_nofollow(path: Path):
+    """Open ``path`` for reading without following symlinks or blocking on FIFOs.
+
+    Returns an open binary file object for a non-empty regular file, or ``None``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def _decode_with_sips_to_png(
@@ -695,7 +722,11 @@ def _decode_with_sips_to_png(
         if completed.returncode != 0:
             logger.debug("media_derivatives: sandboxed sips convert failed (rc=%s) for %s", completed.returncode, canonical)
             return None, None, True
-        if not sips_out.is_file() or sips_out.stat().st_size <= 0:
+        try:
+            out_st = os.lstat(sips_out)
+        except OSError:
+            return None, None, True
+        if not stat.S_ISREG(out_st.st_mode) or out_st.st_size <= 0:
             return None, None, True
         out_dir = work_dir
         work_dir = None
@@ -840,7 +871,11 @@ def get_or_create_image_thumbnail(
                     if cache_negatively:
                         _record_negative_cache(cache_key)
                     return None
-                with Image.open(sips_png_path) as decoded:
+                sips_handle = _open_regular_file_nofollow(sips_png_path)
+                if sips_handle is None:
+                    _record_negative_cache(cache_key)
+                    return None
+                with sips_handle, Image.open(sips_handle) as decoded:
                     width, height = decoded.size
                     if width <= 0 or height <= 0 or width * height > max_pixels:
                         _record_negative_cache(cache_key)

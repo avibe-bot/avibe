@@ -1842,9 +1842,10 @@ def test_real_mac_a_taken_over_decoder_reaches_nothing_but_its_picture(tmp_path)
     for folder in (work, tmp, elsewhere):
         folder.mkdir()
     source, secret, of_others = elsewhere / "a.heic", elsewhere / "secret.txt", tmp / "of-another-app.txt"
-    for path in (source, secret, of_others, work / "own.txt"):
+    short_hex_names = [tmp / name for name in ("A", ".A-secret", "--secret", "DEAD-BEEF-foo")]
+    for path in (source, secret, of_others, work / "own.txt", *short_hex_names):
         path.write_text("x")
-    tools = "/bin/cat", "/usr/bin/touch", "/usr/bin/nc"
+    tools = "/bin/cat", "/bin/ls", "/bin/ln", "/usr/bin/touch", "/usr/bin/nc"
     profile = media_derivatives._SIPS_SANDBOX_PROFILE + "(allow process-exec* " + " ".join(f'(literal "{each}")' for each in tools) + ")"
     inside = media_derivatives._sandboxed_sips_cmd(str(work), str(tmp), str(source))
     inside = [profile if each == media_derivatives._SIPS_SANDBOX_PROFILE else each for each in inside[:-1]]
@@ -1856,8 +1857,88 @@ def test_real_mac_a_taken_over_decoder_reaches_nothing_but_its_picture(tmp_path)
         port = server.getsockname()[1]
         assert goes("/bin/cat", source) == goes("/bin/cat", work / "own.txt") == goes("/usr/bin/touch", work / "new") == (True, True)
         assert goes("/bin/cat", secret) == goes("/bin/cat", of_others) == (True, False)
+        assert all(goes("/bin/cat", p) == (True, False) for p in short_hex_names)
+        assert all(
+            (
+                subprocess.run(["/usr/bin/touch", str(tmp / f"ctrl-{n}")], capture_output=True).returncode == 0,
+                subprocess.run([*inside, "/usr/bin/touch", str(tmp / f"jailed-{n}")], capture_output=True).returncode == 0,
+            ) == (True, False)
+            and not (tmp / f"jailed-{n}").exists()
+            for n in ("A", ".A-secret", "--secret", "DEAD-BEEF-foo")
+        )
         assert goes("/usr/bin/touch", elsewhere / "new") == goes("/usr/bin/touch", tmp / "new.txt") == (True, False)
+        assert goes("/bin/ls", "/private/var/tmp") == (True, False)
+        # Distinct target paths so the sandboxed ln -s fails from Seatbelt, not EEXIST.
+        assert subprocess.run(["/bin/ln", "-s", str(secret), str(work / "escape-ctrl.png")], capture_output=True).returncode == 0
+        assert subprocess.run([*inside, "/bin/ln", "-s", str(secret), str(work / "escape-jailed.png")], capture_output=True).returncode != 0
+        assert not (work / "escape-jailed.png").exists() and not (work / "escape-jailed.png").is_symlink()
         assert goes("/usr/bin/nc", "-z", "-w", "2", "127.0.0.1", port) == goes("/bin/date") == (True, False)
+
+
+def test_heic_sips_parent_refuses_symlink_and_fifo_output_in_work_dir(tmp_path, monkeypatch):
+    """Defense in depth: even if a converter created a symlink or FIFO at out.png inside WORK,
+    the parent rejects it with O_NOFOLLOW / S_ISREG, never reads the target, and removes WORK."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
+    darwin_tmp = tmp_path / "darwin_tmp"
+    darwin_tmp.mkdir()
+    monkeypatch.setattr(media_derivatives, "_darwin_user_temp_dir", lambda: str(darwin_tmp.resolve()))
+    fake_sandbox = tmp_path / "fake_sandbox"
+    fake_sandbox.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sandbox.chmod(0o700)
+    fake_sips = tmp_path / "fake_sips"
+    fake_sips.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sips.chmod(0o700)
+    monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(fake_sandbox))
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
+
+    secret_png = _make_large_png(tmp_path / "secret_target.png", (64, 64))
+    cache_dir = media_derivatives.get_media_derivatives_cache_dir()
+
+    class _OkProc:
+        def __init__(self, stdout: bytes = b""):
+            self.returncode = 0
+            self._stdout = stdout
+            self.stdout = None
+
+        def communicate(self, timeout=None):
+            return self._stdout, b""
+
+        def kill(self):
+            pass
+
+        def wait(self):
+            return 0
+
+    def _run_case(mode: str) -> None:
+        src = _copy_fixture("a.heic", tmp_path / f"{mode}.heic")
+
+        def _malicious_popen(cmd, **_kwargs):
+            if "-g" in cmd:
+                return _OkProc(b"  pixelWidth: 240\n  pixelHeight: 120\n")
+            out_path = Path(cmd[cmd.index("--out") + 1])
+            if mode == "symlink":
+                out_path.symlink_to(secret_png)
+            else:
+                os.mkfifo(out_path)
+            return _OkProc()
+
+        monkeypatch.setattr(media_derivatives.subprocess, "Popen", _malicious_popen)
+        assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+        assert list(cache_dir.iterdir()) == []
+
+    _run_case("symlink")
+    if hasattr(os, "mkfifo"):
+        _run_case("fifo")
+
+    # Also prove _open_regular_file_nofollow itself rejects symlinks and FIFOs.
+    direct_link = tmp_path / "direct_link.png"
+    direct_link.symlink_to(secret_png)
+    assert media_derivatives._open_regular_file_nofollow(direct_link) is None
+    if hasattr(os, "mkfifo"):
+        direct_fifo = tmp_path / "direct.fifo"
+        os.mkfifo(direct_fifo)
+        assert media_derivatives._open_regular_file_nofollow(direct_fifo) is None
 
 
 @pytest.mark.skipif(
