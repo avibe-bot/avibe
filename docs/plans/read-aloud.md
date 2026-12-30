@@ -23,6 +23,9 @@ Chinese characters. The page asks for one while the one before it plays, never f
 piece nobody heard. Tables, blocks of code, pictures and addresses are left out; the words of a link and a short name set
 as code are said.
 
+Each comes as MP3 where avibe.bot can give it (`Accept: audio/mpeg`), else as WAV: MP3 is less than half the size, and
+under Apple's Lockdown Mode a player refuses WAV. The silence that opens the player is MP3 for the same reason.
+
 A 502 is tried once more after a second (the provider's limit counts by the second, for all Avibes together). A 429 is
 the month's limit: reading may use a part of it, which the header `X-Avibe-Speech-Use: read-aloud` tells avibe.bot, and
 the rest stays for the voice box. The answer names the first day of the next month in UTC, when it begins anew.

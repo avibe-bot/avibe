@@ -76,7 +76,7 @@ beforeEach(() => {
   Player.played = [];
   vi.stubGlobal('Audio', Player);
   let blobs = 0;
-  vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => ((blob as Blob).type === 'audio/wav' ? SILENCE : `blob:${blobs++}`));
+  vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => ((blob as Blob).type === 'audio/mpeg' ? SILENCE : `blob:${blobs++}`));
   vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   net.fetch.mockReset().mockImplementation(async (path: string, init?: RequestInit) => {
