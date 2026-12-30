@@ -13665,6 +13665,8 @@ def _system_credential_command(operation: str, key: str, data: bytes, home: Path
         env = _avault_subprocess_env(launch.exec_path, deliver_run=False)
         args = ["system", operation, "--key", key]
         if home is not None:
+            # avault reads AVAULT_STORE before the option: a caller's own value must not matter.
+            env = {name: value for name, value in env.items() if name.upper() not in {"AVAULT_HOME", "AVAULT_STORE"}}
             env["AVAULT_HOME"] = str(home)
         proc = subprocess.run(
             [launch.exec_path, *(["--store", "file", *args] if home is not None else _avault_args(args))],

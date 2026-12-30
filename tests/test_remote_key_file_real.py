@@ -31,6 +31,7 @@ def sealed(tmp_path, monkeypatch):
     refusing = tmp_path / 'ordinary'
     refusing.write_text('not a folder')
     monkeypatch.setenv('AVAULT_HOME', str(refusing))
+    monkeypatch.setenv('AVAULT_STORE', 'no such store')
     monkeypatch.setattr(api, '_configured_avault_cli_path', lambda: str(binary))
     monkeypatch.setattr(api, '_resolve_avault_cli_path', lambda: str(binary))
     monkeypatch.setattr(api, '_avault_agent_manager', lambda: pytest.fail('asked the resident agent'))

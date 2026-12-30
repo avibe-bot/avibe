@@ -487,7 +487,7 @@ def _split_session_keys(values: dict) -> None:
         return
     doc = json.loads(value)
     signing, filing, until = doc['signing_key'], doc['filing_key'], doc['filing_key_verifies_until']
-    if (doc['v'] != 1 or type(until) is not int
+    if (type(doc['v']) is not int or doc['v'] != 1 or type(until) is not int
             or not all(isinstance(secret, str) and secret.strip() for secret in (signing, filing))):
         raise ValueError('unsupported session credential')
     values[_SESSION_KEY] = filing

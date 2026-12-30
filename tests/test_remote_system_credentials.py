@@ -402,6 +402,7 @@ def test_remote_credentials_use_one_key_file_of_their_own(tmp_path, monkeypatch)
     """The one-shot command alone decides where a key lies. Ordinary credentials keep this host's default store."""
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
     monkeypatch.setenv('AVAULT_HOME', str(tmp_path / 'ordinary'))
+    monkeypatch.setenv('AVAULT_STORE', '')
     monkeypatch.setattr(api, '_prepare_verified_avault_launch', lambda **kw: SimpleNamespace(exec_path='avault', exec_dir=str(tmp_path)))
     monkeypatch.setattr(api, '_avault_store_args', lambda: [])
     monkeypatch.setattr(api, 'avault_supports_system_secrets', lambda: True)
@@ -410,7 +411,7 @@ def test_remote_credentials_use_one_key_file_of_their_own(tmp_path, monkeypatch)
 
     def run(command, *, input, env, **kwargs):
         key = command[-1]
-        launched.append((command[1:-1], env['AVAULT_HOME']))
+        launched.append((command[1:-1], env['AVAULT_HOME'], 'AVAULT_STORE' in env))
         envelope = {'domain': 'system', 'key': key, 'id': input.decode()}
         stdout = system.json.dumps(envelope).encode() if 'seal' in command else system.json.loads(input)['id'].encode()
         return SimpleNamespace(returncode=0, stdout=stdout, stderr=b'')
@@ -419,10 +420,10 @@ def test_remote_credentials_use_one_key_file_of_their_own(tmp_path, monkeypatch)
     remote_key, own = system.REMOTE_FIELDS[0].key, str(tmp_path / 'state' / 'vault' / 'remote-access')
     envelope = system._verify(remote_key, b'fixture')
     assert system._unseal([{'key': remote_key, 'envelope': envelope}])[0]['plaintext_bytes'] == b'fixture'
-    assert launched == [(['--store', 'file', 'system', operation, '--key'], own) for operation in ('seal', 'unseal', 'unseal')]
+    assert launched == [(['--store', 'file', 'system', operation, '--key'], own, False) for operation in ('seal', 'unseal', 'unseal')]
     launched.clear()
     system._verify('sys.im.slack.default.bot_token', b'fixture')
-    assert launched == [(['system', operation, '--key'], str(tmp_path / 'ordinary')) for operation in ('seal', 'unseal')]
+    assert launched == [(['system', operation, '--key'], str(tmp_path / 'ordinary'), True) for operation in ('seal', 'unseal')]
 
 
 SPLIT = {'v': 1, 'signing_key': 'new-signing-key', 'filing_key': 'fixture-session_secret', 'filing_key_verifies_until': 0}
@@ -476,7 +477,7 @@ def test_rotation_replaces_both_session_keys(paired):
     assert cloud.signing_secret == cloud.session_secret and cloud.session_secret not in SPLIT.values()
 
 
-@pytest.mark.parametrize('changes', [{'v': 2}, {'signing_key': ''}, {'filing_key': None}, {'filing_key_verifies_until': 'soon'}])
+@pytest.mark.parametrize('changes', [{'v': 2}, {'v': True}, {'signing_key': ''}, {'filing_key': None}, {'filing_key_verifies_until': 'soon'}])
 def test_an_unreadable_session_document_pauses_and_never_offers_repair(paired, changes):
     split = seal_split(paired, **changes)
     cloud, status = system.resolve_remote_access(split)
