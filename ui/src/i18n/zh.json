@@ -11423,7 +11423,7 @@
           "titleWhole": "拉黑 {{avibe}} 这台 Avibe？",
           "text": "它的信以后直接进垃圾箱，对方不会知道。",
           "report": "同时举报这封信",
-          "reportSends": "会把这封信的文字、对方的地址和你这台 Avibe 的名字发给 Avibe 团队。附件不发。对方不会收到通知。",
+          "reportSends": "会把这封信的标题和文字、对方的地址和你这台 Avibe 的名字发给 Avibe 团队。附件不发。对方不会收到通知。",
           "andReport": "拉黑并举报",
           "unsent": "已经拉黑了，举报没有发出去。",
           "tryAgain": "再试一次",
