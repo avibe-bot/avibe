@@ -260,7 +260,6 @@ const AVIBE = ['proj_avibe'];
 const aChat = 'ses_demo_pr';
 const noHandovers = (sessionId: string) => ({ [`/api/sessions/${sessionId}/browser-handovers`]: { handovers: [] } });
 const anyLanguage = { '/api/config': { ...settingsConfig, language: undefined } };
-const folded = { 'avibe.sidebar.sections.v1': JSON.stringify({ projects: false }) };
 
 // ----- Shipped phone frames (`ProjectsPage` -> `TopicsWorkbenchPage`, `TopicsPlacePage`) -----
 
@@ -283,7 +282,7 @@ const phone = (
   render: workbenchTab,
 });
 
-const phoneRowMenuTrigger = `[data-flip-id="${aChat}"] button[aria-label="{t:workbench.sessionActions}"]`;
+const phoneRowMenuTrigger: FrameStep = { rightClick: `[data-topic="${aChat}"]` };
 const clickMove = '[data-topic-action="move"]';
 const clickChainbot = '[data-topic-place="proj_chainbot"]';
 
@@ -435,7 +434,7 @@ const designFrames = frames([
     fixtures: workbenchFixtures(anyLanguage, shellOf({ firstDay: true, unread: busy, older: busyOlder })),
     render: phoneShell('/topics/:place', <TopicsPlacePage />),
   },
-  phone('phone-row-menu', '手机 · 一个话题的 ⋯ 或长按：移到…、重命名、置顶、归档，下面是复刻和隐藏', 844, { firstDay: true, open: AVIBE }, [phoneRowMenuTrigger]),
+  phone('phone-row-menu', '手机 · 长按一个话题：标为未读、移到…、重命名、置顶、归档，下面是复刻和隐藏', 844, { firstDay: true, open: AVIBE }, [phoneRowMenuTrigger]),
   phone('phone-move', '手机 · 移到…：先是「不放进项目」，然后是项目', 844, { firstDay: true, open: AVIBE }, [phoneRowMenuTrigger, clickMove]),
   phone('phone-move-ask', '手机 · 移进别人也能看的项目之前问一次', 844, { firstDay: true, open: AVIBE, sharedProjects: ['proj_chainbot'] }, [phoneRowMenuTrigger, clickMove, clickChainbot]),
   {
@@ -456,7 +455,6 @@ const designFrames = frames([
   dragProposal(),
   side('sidebar-first-day', '侧边栏 · 第一天：合着的项目带总数，下面什么都没有', 640, { firstDay: true }),
   side('sidebar-project-open', '侧边栏 · 同一个项目打开：项目不带数字，数字在话题上', 920, { firstDay: true, open: AVIBE }),
-  side('sidebar-folded', '侧边栏 · 整段折起：总数在标题上', 420, {}, { storage: folded }),
   side('sidebar-unread', '侧边栏 · 未读很多的一天：合着的项目带总数，打开的在话题上', 1100, { open: AVIBE, unread: busy, older: busyOlder }),
 ]);
 

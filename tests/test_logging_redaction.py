@@ -20,6 +20,52 @@ import pytest
 import main
 from modules.im import wechat_api
 from vibe import service_logging, ui_server
+from vibe.logging_config import APPLICATION_LOG_FORMAT, RedactingFormatter
+
+
+def test_application_log_keeps_auth_location_and_redacts_message_and_traceback():
+    formatter = RedactingFormatter(APPLICATION_LOG_FORMAT)
+    record = logging.LogRecord("core.auth", logging.INFO, "core/auth.py", 80, "stop %s", ("allowed",), None, "check")
+    assert formatter.format(record).endswith(" - core.auth - INFO - [auth.py:80] - check() - stop allowed")
+
+    try:
+        raise RuntimeError("denied sk-synthetic987 https://example.test/retry?code=private-query")
+    except RuntimeError:
+        record = logging.LogRecord("core.auth", logging.ERROR, "core/auth.py", 81,
+                                   "retry %s", ("sk-synthetic987",), sys.exc_info(), "check")
+    text = formatter.format(record)
+    assert "[auth.py:81] - check() - retry [redacted]" in text
+    assert "Traceback (most recent call last)" in text
+    assert 'raise RuntimeError("denied [redacted] https://example.test/retry' in text
+    assert "RuntimeError: denied [redacted] https://example.test/retry" in text
+    assert "synthetic987" not in text and "private-query" not in text
+
+
+def test_application_log_keeps_config_failure_reason(monkeypatch, caplog):
+    from config.v2_config import V2Config
+    from core.agent_auth_service import AgentAuthService
+
+    def fail():
+        raise OSError("config unavailable sk-synthetic987 https://example.test/config?code=private-query")
+
+    service = AgentAuthService(None)
+    monkeypatch.setattr(V2Config, "load", fail)
+    assert service._load_saved_enabled_backends() is None
+    text = RedactingFormatter(APPLICATION_LOG_FORMAT).format(caplog.records[-1])
+    assert "runtime refresh: config unavailable [redacted] https://example.test/config" in text
+    assert "synthetic987" not in text and "private-query" not in text
+
+
+async def test_qr_login_logs_status_without_provider_detail(monkeypatch, caplog):
+    from modules.im import wechat_auth
+
+    error = httpx.HTTPStatusError("opaque-qr-link", request=httpx.Request("GET", "https://example.test"),
+                                  response=httpx.Response(403))
+    monkeypatch.setattr(wechat_auth, "get_bot_qrcode", AsyncMock(side_effect=error))
+    await wechat_auth.WeChatAuthManager().start_login(session_key="private-session")
+    text = RedactingFormatter(APPLICATION_LOG_FORMAT).format(caplog.records[-1])
+    assert "Failed to start WeChat login: HTTPStatusError HTTP 403" in text
+    assert "opaque-qr-link" not in text and "private-session" not in text
 
 
 @pytest.fixture(params=["service", "ui"])

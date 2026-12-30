@@ -156,6 +156,8 @@ const pressMicStart = (pointerType: string): HoldStartApplied => {
 };
 /** A take shorter than this is a slip, not a message. */
 export const HOLD_MIN_TAKE_MS = 500;
+/** A slid cancel shorter than this, with no words heard yet, was a slip: there is nothing to take back. */
+const UNDO_MIN_TAKE_MS = 1_000;
 /** On iOS `voiceHold` 4+, how long after `recognised` the card waits for `live` before saying the
  *  microphone is still starting. A `live` within this grace never shows the starting words. */
 export const NATIVE_LIVE_GRACE_MS = 300;
@@ -315,7 +317,10 @@ type Take = {
 };
 
 type UndoSnapshot = {
-  phase: 'locked' | 'interrupted';
+  /** Where the take was cancelled; `slid`: a hold let go on Cancel (or outside, or ended by Esc). */
+  phase: 'locked' | 'interrupted' | 'slid';
+  /** The slid take itself, its audio shelved (`dictation.shelve`). */
+  shelvedTake?: Take;
   interruptReason: HoldInterruptReason | null;
   text: string;
   stash: string;
@@ -341,6 +346,13 @@ const normalizeSendMetadata = (
   if (!value) return null;
   const entries = Object.entries(value).filter(([, entry]) => entry !== undefined);
   return entries.length > 0 ? Object.fromEntries(entries) : null;
+};
+
+/** The undo offer is over: what it kept is thrown away. */
+const abortUndo = (saved: UndoSnapshot): void => {
+  saved.shelvedTake?.dictation.abort();
+  saved.interruptedTake?.dictation.abort();
+  saved.priorTakes?.forEach((prior) => prior.dictation.abort());
 };
 
 const joinVoiceText = (prefix: string, next: string): string => {
@@ -637,6 +649,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }, []);
 
   const detachedPriorsRef = useRef<Take[]>([]);
+  /** Hold takes set aside while creation was still pending (`target: 'home'`), so adoption
+   *  migrates their persisted recovery target onto the real session id too. */
+  const setAsideDictationsRef = useRef<Set<ShowPageVoiceDictation>>(new Set());
   const detachedSendMetadataRef = useRef<Record<string, unknown> | null>(null);
   const pendingPriorRef = useRef<{ promise: Promise<string | null>; token: symbol } | null>(null);
   const restoredSettleRef = useRef<symbol | null>(null);
@@ -671,11 +686,29 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (saved) {
       clearTimeout(saved.timer);
       if (abortHeld) {
-        saved.interruptedTake?.dictation.abort();
-        saved.priorTakes?.forEach((prior) => prior.dictation.abort());
+        abortUndo(saved);
       }
     }
     if (mounted.current) setCanUndoCancel(false);
+  }, []);
+
+  /** Offers 「已取消 · 撤销」 for what was just cancelled; after 5 s it is thrown away. */
+  const offerUndo = useCallback((saved: Omit<UndoSnapshot, 'timer'>) => {
+    const timer = setTimeout(() => {
+      const current = undoRef.current;
+      if (!current || current.timer !== timer) return;
+      undoRef.current = null;
+      abortUndo(current);
+      if (mounted.current) {
+        setCanUndoCancel(false);
+        if (phaseRef.current === 'idle') setOutcome((prev) => (prev === 'cancelled' ? null : prev));
+      }
+    }, UNDO_CANCEL_WINDOW_MS);
+    undoRef.current = { ...saved, timer };
+    if (mounted.current) {
+      setOutcome('cancelled');
+      setCanUndoCancel(true);
+    }
   }, []);
 
   // Keep the screen awake for the whole length of a locked take (native iOS idleTimer + Web Wake Lock).
@@ -704,6 +737,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   useEffect(() => {
     mounted.current = true;
     let alive = true;
+    const setAsideDictations = setAsideDictationsRef.current;
     const consentRead = beginVoiceConsentRead();
     apiFetch('/api/asr/status')
       .then((response) => (response.ok ? response.json() : null))
@@ -724,6 +758,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     return () => {
       alive = false;
       mounted.current = false;
+      setAsideDictations.clear();
     };
   }, []);
 
@@ -1634,7 +1669,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   });
 
   /** Release (or Esc, or tap, or the system, or 5-min cap) decides how the take ends. */
-  const finishTake = useCallback((how: 'send' | 'edit' | 'cancel' | 'system' | 'cap', opts?: { plainRelease?: boolean }) => {
+  const finishTake = useCallback((how: 'send' | 'edit' | 'cancel' | 'system' | 'cap', opts?: { plainRelease?: boolean; byUser?: boolean }) => {
     const current = take.current;
     if (!current || current.ending !== 'none') return;
     current.ending = how;
@@ -1654,6 +1689,35 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     releasePointer();
     if (how === 'cancel') {
       cancelFeedback();
+      // The user's own cancel of a take that holds words can be taken back, as a locked one can.
+      if (
+        opts?.byUser
+        && current.started
+        && !current.awaitingLive
+        && (hasHeard || (
+          Date.now() - (current.liveAt ?? current.startedAt) >= UNDO_MIN_TAKE_MS && !current.dictation.isSilent()
+        ))
+      ) {
+        const saved = { geo: geoRef.current, seconds: secondsRef.current, text: textRef.current, stash: stashRef.current };
+        clearUndo(true);
+        reportHold('cancelled', current);
+        current.dictation.shelve();
+        take.current = null;
+        reset();
+        toPhase('idle');
+        offerUndo({
+          phase: 'slid',
+          shelvedTake: current,
+          ...saved,
+          interruptReason: null,
+          canRetry: false,
+          pointer: pointerRef.current,
+          interruptedTake: null,
+          prefixText: '',
+          sendMetadata: current.sendMetadata,
+        });
+        return;
+      }
       current.priorTakes?.forEach((prior) => prior.dictation.abort());
       current.dictation.abort();
       end('cancelled');
@@ -1782,7 +1846,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       toPhase('settling');
     }
     current.dictation.finish();
-  }, [clearLiveTimers, deliver, end, interrupt, landEdit, releasePointer, resolveCombinedWords, setFinalizing, setOver, setSettleFor, stopClock, toPhase]);
+  }, [clearLiveTimers, clearUndo, deliver, end, interrupt, landEdit, offerUndo, releasePointer, reset, resolveCombinedWords, setFinalizing, setOver, setSettleFor, stopClock, toPhase]);
   useEffect(() => {
     finishTakeRef.current = finishTake;
   }, [finishTake]);
@@ -1826,10 +1890,20 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     end(null);
     // Said once the take (and any retained undo-prior takes) is judged, releasing them to
     // pending voice items if they held speech long enough.
-    void Promise.all([
-      ...(current ? [current.dictation.setAside()] : []),
-      ...priors.map((prior) => prior.dictation.setAside()),
-    ]).then((results) => {
+    const setAsideTargets = [
+      ...(current ? [current.dictation] : []),
+      ...priors.map((prior) => prior.dictation),
+    ];
+    const trackForAdoption = latest.current.keep?.()?.target === 'home';
+    if (trackForAdoption) {
+      for (const dictation of setAsideTargets) setAsideDictationsRef.current.add(dictation);
+    }
+    void Promise.all(setAsideTargets.map((dictation) => dictation.setAside())).then((results) => {
+      if (trackForAdoption) {
+        results.forEach((wasKept, index) => {
+          if (!wasKept) setAsideDictationsRef.current.delete(setAsideTargets[index]!);
+        });
+      }
       const kept = results.some(Boolean);
       reportHold(kept ? 'kept' : 'cancelled', current);
       if (mounted.current && !take.current && phaseRef.current === 'idle') setOutcome(kept ? 'kept' : 'cancelled');
@@ -1837,7 +1911,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }, [end]);
 
   /** One tap on Cancel while locked or interrupted: cancels at once, then offers 「已取消 · 撤销」
-   *  for 5 seconds to bring the take back. A released slide onto Cancel is not undoable. */
+   *  for 5 seconds to bring the take back. */
   const cancelLocked = useCallback(() => {
     const at = phaseRef.current;
     if (at !== 'locked' && at !== 'interrupted') return;
@@ -1915,19 +1989,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       }
     }
 
-    const timer = setTimeout(() => {
-      const saved = undoRef.current;
-      if (!saved || saved.timer !== timer) return;
-      undoRef.current = null;
-      saved.interruptedTake?.dictation.abort();
-      saved.priorTakes?.forEach((prior) => prior.dictation.abort());
-      if (mounted.current) {
-        setCanUndoCancel(false);
-        if (phaseRef.current === 'idle') setOutcome((prev) => (prev === 'cancelled' ? null : prev));
-      }
-    }, UNDO_CANCEL_WINDOW_MS);
-
-    undoRef.current = {
+    reset();
+    toPhase('idle');
+    offerUndo({
       phase: at,
       interruptReason: savedReason,
       text: savedText,
@@ -1941,16 +2005,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       priorPromise,
       priorTakes,
       sendMetadata: savedSendMetadata,
-      timer,
-    };
-
-    reset();
-    toPhase('idle');
-    if (mounted.current) {
-      setOutcome('cancelled');
-      setCanUndoCancel(true);
-    }
-  }, [canRetry, clearUndo, interruptReason, level, releasePointer, reset, setFinalizing, stopClock, toPhase]);
+    });
+  }, [canRetry, clearUndo, interruptReason, level, offerUndo, releasePointer, reset, setFinalizing, stopClock, toPhase]);
 
   /** Brings a cancelled locked or interrupted take back within the 5-second undo window. */
   const undoCancel = useCallback(() => {
@@ -1962,10 +2018,31 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       setCanUndoCancel(false);
       setOutcome(null);
     }
+    // Its words land as any take's do, once `done` settles. Discarded meanwhile (App Lock):
+    // nothing is left to bring back.
+    if (saved.shelvedTake && !saved.shelvedTake.dictation.unshelve()) return;
     pointerRef.current = saved.pointer;
     if (mounted.current) setPointerState(saved.pointer);
     setGeo(saved.geo);
     if (!(saved.phase === 'locked' && hasNativeVoiceHoldLive())) void nativeHapticNotify('success');
+
+    if (saved.shelvedTake) {
+      // The finger is gone: its words come back to be read (the composer's draft, the avatar's
+      // edit card), as if it had been let go on Edit. The microphone stays closed.
+      const current = saved.shelvedTake;
+      current.ending = 'edit';
+      take.current = current;
+      flushSync(() => {
+        updateText(saved.text);
+        updateStash(saved.stash);
+        updateSeconds(saved.seconds);
+        setFinalizing(true);
+        setSettleFor('edit');
+        toPhase('settling');
+      });
+      latest.current.onEditStart?.();
+      return;
+    }
 
     if (saved.phase === 'interrupted') {
       take.current = saved.interruptedTake;
@@ -2008,7 +2085,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       priorTakes: saved.priorTakes,
       sendMetadata: saved.sendMetadata,
     });
-  }, [attachPendingPrior, setGeo, startTake, toPhase, updateSeconds, updateStash, updateText]);
+  }, [attachPendingPrior, setFinalizing, setGeo, setSettleFor, startTake, toPhase, updateSeconds, updateStash, updateText]);
 
   const settlePendingPrior = useCallback((mode: 'send' | 'edit', newerWords: string): boolean => {
     const pending = pendingPriorRef.current;
@@ -2227,7 +2304,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       if (phaseRef.current === 'locked') cancelLocked();
-      else if (take.current) finishTake('cancel');
+      else if (take.current) finishTake('cancel', { byUser: true });
       else end(null);
     };
     const onHidden = () => {
@@ -2258,8 +2335,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     undoRef.current = null;
     if (saved) {
       clearTimeout(saved.timer);
-      saved.interruptedTake?.dictation.abort();
-      saved.priorTakes?.forEach((prior) => prior.dictation.abort());
+      abortUndo(saved);
     }
     pendingPriorRef.current = null;
     restoredSettleRef.current = null;
@@ -2382,7 +2458,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const finalOver: HoldOver = geoRef.current
       ? hitVoiceArc(event.clientX, event.clientY, overRef.current, current.mouse ? 'mouse' : 'touch', geoRef.current)
       : (armed.current ? (current.mouse ? 'away' : 'cancel') : overRef.current);
-    if (finalOver === 'cancel' || finalOver === 'away') finishTake('cancel');
+    if (finalOver === 'cancel' || finalOver === 'away') finishTake('cancel', { byUser: true });
     else if (finalOver === 'lock') lockTake();
     else if (finalOver === 'edit') finishTake('edit');
     else finishTake('send', { plainRelease: true });
@@ -2692,9 +2768,24 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setOutcome(null);
   }, [clearUndo]);
 
+  const retarget = useCallback((sessionId: string) => {
+    const moveTake = (entry: Take | null | undefined) => {
+      if (!entry) return;
+      entry.dictation.retarget(sessionId);
+      entry.priorTakes?.forEach((prior) => prior.dictation.retarget(sessionId));
+    };
+    moveTake(take.current);
+    for (const prior of detachedPriorsRef.current) moveTake(prior);
+    moveTake(undoRef.current?.interruptedTake);
+    undoRef.current?.priorTakes?.forEach((prior) => moveTake(prior));
+    for (const dictation of setAsideDictationsRef.current) dictation.retarget(sessionId);
+    setAsideDictationsRef.current.clear();
+  }, []);
+
   return {
     phase,
     over,
+    retarget,
     settleFor,
     interruptReason,
     text,

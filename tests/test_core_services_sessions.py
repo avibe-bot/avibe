@@ -197,7 +197,7 @@ def test_session_list_plan_is_indexed_and_page_bounded(isolated_state):
             )
     default_plan, project_plan, mine_plan = plans
     assert any("ix_agent_sessions_status_visibility_activity" in detail for detail in default_plan)
-    assert any("ix_agent_sessions_scope_status_visibility_activity" in detail for detail in project_plan)
+    assert any("ix_agent_sessions_scope_status_activity" in detail for detail in project_plan)
     assert all("USE TEMP B-TREE FOR ORDER BY" not in detail for plan in plans[:2] for detail in plan)
     # --mine sorts only the distinct related Sessions, including background
     # workers. All four Run arms must seek the caller, never scan Run history.
@@ -268,6 +268,10 @@ def test_public_surface_is_stable():
         "SessionBackendLockedError",
         # The turn watermark a bound backend switch is verified against:
         "latest_session_turn_id",
+        # Quiet person-opened topic line helper in partner main chat:
+        "emit_person_topic_opened_line",
+        # A word spoken in an ended topic brings it back:
+        "reopen_topic",
         # Terminal-archive guard raised by update_session on an archived row:
         "SessionArchivedError",
         # Localized user-facing copy for that guard's 409 body:

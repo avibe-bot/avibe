@@ -150,7 +150,7 @@ type Click = { role: 'button' | 'menuitem' | 'checkbox'; name: RegExp };
 const approve: Click = { role: 'button', name: /^(approve|sign|continue in browser)$/i };
 const protectedTier: Click = { role: 'button', name: /^protected/i };
 const openInBrowser: Click = { role: 'button', name: /add a passkey|unlock with passkey|open in browser/i };
-const acknowledgeLoss: Click = { role: 'checkbox', name: /if i lose this passkey/i };
+const acknowledgeLoss: Click = { role: 'checkbox', name: /protected entries cannot be recovered/i };
 const addPasskey: Click = { role: 'button', name: /^add a passkey$/i };
 const unlockWithPasskey: Click = { role: 'button', name: /^unlock with passkey$/i };
 const review: Click = { role: 'button', name: /^review$/i };
@@ -715,6 +715,27 @@ describe('desktop shell that runs protected-vault passkey steps in the app', () 
     expect(screen.queryByRole('button', { name: /continue in browser/i })).toBeNull();
     expect(screen.queryByText(approvalFallbackNote)).toBeNull();
     expect(open.mock.calls.every(([url]) => url === 'about:blank')).toBe(true);
+  });
+
+  it.each([
+    ['passkey_wrong_credential', en.errors.passkey_wrong_credential],
+    ['passkey_uv_missing', en.errors.passkey_uv_missing],
+    ['passkey_prf_mismatch', en.errors.passkey_prf_mismatch],
+  ] as const)('never triggers Desktop browser hand-off on %s and shows the exact error copy', async (code, expectedCopy) => {
+    const page = await freshPage();
+    const user = userEvent.setup();
+    const unlock = cases.find((c) => c.surface === 'protected field edit')!;
+    serve(unlock);
+    openSandboxWindows();
+    enterDesktopShell(true);
+    endsWith(page, unlock.inApp.ceremony, code);
+    renderAt('/vaults', unlock.desktop(page.ui), unlock.role, page.Authorization);
+    for (const click of unlock.inApp.clicks) await press(user, click);
+
+    await waitFor(() => expect(vault.setError).toHaveBeenLastCalledWith(expectedCopy));
+    expect(page.handoff()).toBeNull();
+    expect(screen.queryByText(unlockFallbackNote)).toBeNull();
+    expect(screen.queryByRole('button', { name: /continue in browser/i })).toBeNull();
   });
 
   // Approvals that never ask for the passkey still run here, and their own errors still show.

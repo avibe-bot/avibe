@@ -103,8 +103,6 @@ async def test_real_google_frontend_uses_pinned_engine_and_reports_serving_origi
                         unsupported_reason = None
                         if frontend == "google" and ":" in model_id:
                             unsupported_reason = b"google_model_path_unsupported"
-                        elif frontend == "google" and protocol == "openai_responses" and stream:
-                            unsupported_reason = b"google_stream_responses_unsupported"
                         if unsupported_reason is not None:
                             assert response.status == 422, raw
                             assert SERVED_HOP_HEADER not in response.headers
@@ -114,6 +112,8 @@ async def test_real_google_frontend_uses_pinned_engine_and_reports_serving_origi
                         assert response.status == 200, raw
                         if frontend == "google":
                             assert b"candidates" in raw
+                            if protocol == "openai_responses" and stream:
+                                assert b'"finishReason":"STOP"' in raw
                         assert b"mock response" in raw or b"Answer" in raw
                         origin = json.loads(response.headers[SERVED_HOP_HEADER])
                         assert origin == {"provider": "custom", "api": protocol, "model": model_id, "source": source.id}

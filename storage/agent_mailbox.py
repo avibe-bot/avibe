@@ -13,6 +13,7 @@ from storage import background_turn_runs as runs, message_deliveries as deliveri
 from storage.agent_session_rows import reserve_write_lock
 from storage.delivery_states import policy_for
 from storage.message_deliveries import _utc_instant
+from storage.message_when import message_when
 
 READ_BUDGET = 16 * 1024
 _MONTH = timedelta(days=30)
@@ -55,11 +56,16 @@ def keep_message(conn: Connection, sender: str, receiver: str, body: str, *, ans
         INSERT INTO agent_messages(sender_session_id,receiver_session_id,wished,reply_wanted,answers,
                                    created_at,held_state,body_until) VALUES (?,?,'later',?,?,?,'waiting',?)
     """, (sender, receiver, not no_reply, answers, now.isoformat(), (now + _MONTH).isoformat())).lastrowid
+    from storage.agent_messages import speech_stamp
+    speech_stamp(conn, sender, number)
     try:
         conn.exec_driver_sql('INSERT INTO agent_message_bodies(number,body) VALUES (?,?)', (number, body))
     except SQLAlchemyError:
         raise RuntimeError('message_body_write_failed') from None  # never log SQL parameters
-    return dict(ok=True, number=number, kept=True)
+    response = dict(ok=True, number=number, kept=True)
+    if line := message_when(conn, number):
+        response['when'] = line
+    return response
 
 
 def _erase(conn, where, params, now, state='not_delivered'):
@@ -85,6 +91,7 @@ def expire_messages(conn: Connection, now: datetime) -> int:
 
 def archive_mailbox(conn: Connection, sid: str, now: datetime) -> None:
     # An outgoing report belongs to its receiver even if the reporting Session is gone.
+    conn.exec_driver_sql('DELETE FROM session_message_when WHERE session_id=?', (sid,))
     _erase(conn, "receiver_session_id=? AND held_state IN ('waiting','read')", (sid,), now)
 
 
@@ -153,6 +160,10 @@ def _push(row, *, incoming):
     return 'not_certain'
 
 
+#: Whether an answer (``a``, with its Run ``ar`` and its Delivery ``ad``) has reached whoever asked: not one on its way, nor one that failed.
+HAS_COME = """(a.held_state IS NULL AND (ar.status='succeeded' OR ad.state='accepted' OR ad.current_receipt_outcome='accepted') OR a.held_state='read')"""
+
+
 def _query(sid, incoming, where, now, *, number=None, body=False, target=None, content=True):
     peer, owner = ('sender', 'receiver') if incoming else ('receiver', 'sender')
     # For explicit number sets drive the join by rowid, not the caller's entire history.
@@ -167,8 +178,7 @@ def _query(sid, incoming, where, now, *, number=None, body=False, target=None, c
             EXISTS(SELECT 1 FROM agent_sessions WHERE id=substr(m.{peer}_session_id,5)) AS shadowed,
             EXISTS(SELECT 1 FROM agent_messages a LEFT JOIN agent_runs ar ON ar.id=a.run_id
               LEFT JOIN message_deliveries ad ON ad.id=ar.delivery_id WHERE a.answers=m.number AND
-              (a.held_state IS NULL AND (ar.status='succeeded' OR ad.state='accepted' OR ad.current_receipt_outcome='accepted')
-                OR a.held_state='read'
+              ({HAS_COME}
                 OR (:incoming AND a.held_state='waiting' AND a.body_until>:now))) AS answered,
             r.status, r.completed_at, d.state AS delivery, d.delivery_history_json, d.current_receipt_outcome,
             t.start_attempt_id, d.current_attempt_id, t.start_receipt_outcome,

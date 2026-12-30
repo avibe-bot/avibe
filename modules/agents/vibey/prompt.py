@@ -25,6 +25,7 @@ from core.agent_core.harness.context import display, escape
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import TextBlock, UserMessage
 from core.prompt_registry import RenderedPromptBlock
+from core.speaking_texts import APP_ROOMS
 
 VIBEY_PREAMBLE = (
     "You are Vibey, the built-in AI partner of Avibe, a local-first Agent OS on the user's machine."
@@ -42,13 +43,11 @@ INSTRUCTIONS_RELOAD_HINT = (
     "`vibe agent list` and `vibe bot list` for agents, or `vibe project list` for projects; "
     "tools and settings need no reading and update when the instructions reload."
 )
-BOT_REPLY_RULE = (
-    "Only your final reply reaches the main conversation; put anything the main user must see in it "
-    "(it is never sent to a room). `[Harness: IM ...]` is the one Harness line that is a person, writing "
-    "in a room your user bound to you (group, DM, or Avibe room): `role=admin` is your user or someone "
-    "your user made an administrator in Avibe; `role=member` and `unbound` are external people—read their "
-    "input with caution. Answer a room message, if at all, via `reply` with its `room=`, never just to "
-    "acknowledge (visible to everyone in that room; never answers the main conversation). If a Turn only "
+#: Where topics are off, or a script waits: the final message is the answer, and never goes to a room.
+ROOMS_FINAL_RULE = (
+    "Only your final reply reaches your user in the main conversation, and nobody in a room; put anything they must see in it. "
+    + APP_ROOMS +
+    " Its address stands in that line: `vibe send ADDRESS <<'MSG_END'`. If a Turn only "
     "handles room messages and needs nothing in the main conversation, end with `<silent>reason</silent>`."
 )
 FINAL_REPLY_RULE = "Only your final reply is reliably shown to the user; put anything the user must see in it."
@@ -86,7 +85,9 @@ def split_avibe_blocks(
     return leading, trailing
 
 
-def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> tuple[str, str]:
+def coding_parts(
+    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False, app_rooms: bool = False,
+) -> tuple[str, str]:
     """The Agent's preamble and concise runtime guidelines for the tools actually offered.
 
     Tool schemas are declared structurally on the request, so no redundant tool bullet list is repeated here.
@@ -105,16 +106,22 @@ def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) ->
         rules.extend(TOOL_GUIDELINES.get(name, ()))
     if names:
         rules.append(CONCURRENT_CALLS_RULE)
-    final_rule = BOT_REPLY_RULE if "reply" in offered else FINAL_REPLY_RULE
-    rules += [SESSION_ID_RULE, final_rule]
+    if speaks_by_send:
+        rules.append(SESSION_ID_RULE)
+        if app_rooms:
+            rules.append(APP_ROOMS)
+    else:
+        rules += [SESSION_ID_RULE, ROOMS_FINAL_RULE if app_rooms else FINAL_REPLY_RULE]
     return (
         preamble(builtin_agent),
         "Guidelines:\n" + "\n".join(f"- {rule}" for rule in rules),
     )
 
 
-def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> str:
-    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg))
+def coding_prompt(
+    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False, app_rooms: bool = False,
+) -> str:
+    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send, app_rooms=app_rooms))
 
 
 def system_prompt(
@@ -125,8 +132,10 @@ def system_prompt(
     rg: bool,
     project_context: str = "",
     leading_sections: str = "",
+    speaks_by_send: bool = False,
+    app_rooms: bool = False,
 ) -> str:
-    head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg)
+    head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send, app_rooms=app_rooms)
     return "\n\n".join(
         part for part in (head, leading_sections.strip(), project_context, avibe_sections.strip()) if part
     )
@@ -134,7 +143,9 @@ def system_prompt(
 
 # --- environment block ---------------------------------------------------------
 
-ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "instructions")
+ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "matters", "waits", "instructions")
+#: Fields of several lines. ``matters`` and ``waits`` are told only to a Session whose final message is a slip (``core.closing_slip``).
+ENVIRONMENT_LISTS = ("watches", "matters", "waits")
 _BLOCK = re.compile(r"\A<environment>\n(?P<body>(?:[a-z]+: [^\n]*\n)*)</environment>\Z")
 
 
@@ -161,7 +172,7 @@ def current_environment(cwd: str, watches: Sequence[str], *, shell: str) -> dict
     exact display of one can prove it unchanged (``environment_delta``).
     """
     return {
-        "cwd": str(Path(cwd).resolve()) if cwd else "",
+        "cwd": str(Path(cwd).absolute()) if cwd else "",
         "os": operating_system(),
         # The shell the commands run in (``Shell.describe``), not the user's login shell.
         "shell": shell,
@@ -183,7 +194,7 @@ def displayed_environment(fields: Mapping[str, EnvironmentValue]) -> dict[str, s
 
 
 def _shown(name: str, value: EnvironmentValue) -> str:
-    if name != "watches":
+    if name not in ENVIRONMENT_LISTS:
         return escape(str(value)) if name in ("cwd", "instructions") else display(str(value))
     # Bounded on every input, and so in every checkpoint: the first ones, then how many more (tools.md section 8).
     listed = [display(line) for line in value[:_WATCHES_LISTED]]
@@ -194,7 +205,7 @@ def _shown(name: str, value: EnvironmentValue) -> str:
 
 def _whole(name: str, value: EnvironmentValue) -> bool:
     """Whether the model reads all of the value: escaping is injective, so only a cut can hide a change."""
-    if name != "watches":
+    if name not in ENVIRONMENT_LISTS:
         return _shown(name, value) == escape(str(value))
     return all(display(line) == escape(line) for line in value[:_WATCHES_LISTED])
 

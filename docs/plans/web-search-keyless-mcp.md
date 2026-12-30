@@ -58,6 +58,29 @@ Its saved override is
 `model_hub.hosted_tools.web_search.services.src_youcomkeyless`. The documented
 query ceiling (400 characters) is enforced for the free row only.
 
+## Optional SearchApi search
+
+**SearchApi** (`searchapi`, `searchapi/search`) is a keyed service, absent from
+the chain until its key is added in Settings → Models → Tools → **Add search
+service**. It sends `GET https://www.searchapi.io/api/v1/search` with a Bearer
+key, `engine=google` and `q`, so the query text goes to SearchApi. It reads
+`organic_results[]` and trims to the saved result count. No page extraction is
+requested. Some links are `google.com/goto` redirects and stay as returned.
+`GET /api/v1/me` checks the key without running a search; the check passes only
+when the answer holds the account's usage number.
+
+Two optional catalog fields describe this service:
+
+- `result.completion`: a 200 body carries its own outcome. Only the success
+  status or the exact "no results" error is a finished search. Anything else is
+  `service_unreadable`: the next service is asked, the cost is uncertain, and a
+  key waiting for its first real search keeps waiting. The provider's own words
+  stay out of the record and the log.
+- `last_in_chain`: unless the saved order names it, the service follows every
+  other search service, the free built-in ones included, and precedes the model
+  executors that follow them. It is also the last row of the catalog, so the
+  last search service offered.
+
 ## Acceptance and verification
 
 `MH-SEARCH-SERVICES-001` covers saved opt-in/order, disabled services, admission,

@@ -1,9 +1,4 @@
-"""The real gateway must commit only the winning Responses stream.
-
-Existing recovery tests stop at the first-output barrier. These exercise the
-exception after text/tool output, so a classification-only retry (duplicate
-output), unmetered replay, or an unbounded replay loop cannot pass.
-"""
+"""The gateway may replace a Responses attempt while its output is still private."""
 
 from __future__ import annotations
 
@@ -24,6 +19,9 @@ OVERLOAD = "Our servers are currently overloaded. Please try again later."
 
 def event(payload):
     return b"event: " + payload["type"].encode() + b"\ndata: " + json.dumps(payload).encode() + b"\n\n"
+
+
+THINKING = event({"type": "response.reasoning_summary_text.delta", "delta": "private thinking"})
 
 
 def output(label):
@@ -56,7 +54,8 @@ def test_buffered_overload_commits_only_final_attempt(tmp_path, vendor, envelope
         source.base_url = "https://fixture.invalid"
         service, clock, models = configured_service(tmp_path, sources=[source])
         calls = []
-        first = output("discarded-text-and-tool") + ending(error="server_error", envelope=envelope)
+        private = THINKING + event({"type": "response.output_text.delta", "delta": ""})
+        first = private + ending(error="server_error", envelope=envelope)
         final = output("final-text-and-tool") + ending(error=second_error, tokens=17)
 
         async def respond(request):
@@ -112,7 +111,7 @@ def test_other_response_endings_are_lossless_and_never_replayed(tmp_path, error,
     """MH-RETRY-OVERLOAD-001: exact typed envelope, not text/code heuristics."""
     async def run():
         service, _clock, models = configured_service(tmp_path)
-        body = output("single-attempt") + ending(error=error, message=message, error_type=error_type)
+        body = THINKING + ending(error=error, message=message, error_type=error_type)
         calls = 0
 
         async def respond(request):

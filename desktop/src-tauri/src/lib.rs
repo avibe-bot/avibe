@@ -1356,10 +1356,6 @@ fn claim_lifecycle_stop(activity: &AtomicU8, quit: bool) -> bool {
     }
 }
 
-fn claim_runtime_stop(activity: &AtomicU8) -> bool {
-    claim_lifecycle_stop(activity, false)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum QuitChoice {
     Stop,
@@ -2274,7 +2270,7 @@ fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate
 /// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
 /// rounds so Quit (and session-end stop) can interrupt the wait without letting
 /// a second bootstrap, Stop Runtime, or uninstall steal ownership.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 async fn pause_between_rollback_rounds(app: &AppHandle, activity: &AtomicU8, wait: Duration) -> bool {
     if is_exiting(app) {
         let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
@@ -2356,12 +2352,24 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             app: app.clone(),
             latest,
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let status = {
+            use avibe_runtime_host::bootstrap::PostPauseRetryState;
             use avibe_runtime_host::update_rollback::RollbackDecision as D;
             let (mut collected_pending, mut retried) = (false, false);
+            let mut handover_retry: Option<(LoopbackOrigin, BootstrapStatus)> = None;
             loop {
-                let status = host.bootstrap(&sink, trigger).await;
+                let status = if let Some((checked_origin, previous_status)) = handover_retry.take() {
+                    match host.bootstrap_after_handover_pause(&sink, &checked_origin).await {
+                        Some(status) => status,
+                        None => {
+                            sink.publish(previous_status.clone());
+                            break previous_status;
+                        }
+                    }
+                } else {
+                    host.bootstrap(&sink, trigger).await
+                };
                 if status.phase == BootstrapPhase::Ready {
                     break status;
                 }
@@ -2384,12 +2392,46 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                         if !pause_between_rollback_rounds(&app, &activity, Duration::from_secs(30)).await {
                             return;
                         }
+                        if status.notice.code == BootstrapNoticeCode::RuntimeStopFailed {
+                            let parsed_origin = LoopbackOrigin::parse(&status.origin).ok();
+                            let home = avibe_runtime_host::current_avibe_home();
+                            match host
+                                .post_pause_retry_state(parsed_origin.as_ref(), home.as_deref())
+                                .await
+                            {
+                                PostPauseRetryState::Proceed => {
+                                    if let Some(checked_origin) = parsed_origin {
+                                        // Consume the pending-collection slot for this code-2 retry so a
+                                        // slow ordinary receipt failure on helper #2 cannot re-enter
+                                        // bootstrap() and spawn a third helper.
+                                        collected_pending = true;
+                                        handover_retry = Some((checked_origin, status));
+                                    } else {
+                                        sink.publish(status.clone());
+                                        break status;
+                                    }
+                                }
+                                PostPauseRetryState::AdoptReady => {
+                                    if let Some(origin) = parsed_origin.as_ref() {
+                                        if let Some(ready) = host.adopt_ready_without_launch(&sink, origin).await {
+                                            break ready;
+                                        }
+                                    }
+                                    sink.publish(status.clone());
+                                    break status;
+                                }
+                                PostPauseRetryState::Abstain => {
+                                    sink.publish(status.clone());
+                                    break status;
+                                }
+                            }
+                        }
                     }
                     _ => break status,
                 }
             }
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let status = host.bootstrap(&sink, trigger).await;
         if status.phase == BootstrapPhase::Ready {
             open_workbench(&app, &status, activity);
@@ -2950,6 +2992,7 @@ fn build_main_child(
     directory: Option<std::path::PathBuf>,
     generation: u64,
     destination: &Url,
+    direct_route: Option<(direct::shell::AtCreation, tokio::sync::oneshot::Sender<bool>)>,
 ) -> Option<tauri::Webview> {
     let physical = app.get_window(MAIN_WINDOW)?;
     let config = app
@@ -2966,6 +3009,9 @@ fn build_main_child(
         tauri::webview::WebviewBuilder::new(label, tauri::WebviewUrl::External("about:blank".parse().ok()?))
             .incognito(disposable)
             .auto_resize()
+            // As `dragDropEnabled: false` for the first document: with Tauri's
+            // handler on, no drop reaches the page, a file's or its own.
+            .disable_drag_drop_handler()
             .initialization_script(DESKTOP_SHELL_MARKER)
             .initialization_script(DESKTOP_APP_WINDOWS_MARKER)
             .initialization_script(app_windows::PROTOCOL_SCRIPT)
@@ -3014,17 +3060,7 @@ fn build_main_child(
     if disposable && cfg!(windows) {
         builder = builder.on_permission_request(|_, kind| direct::shell::remote_instance_permission(kind));
     }
-    // Another computer's instance that gets a route (on macOS every one
-    // that may have a direct session, on Windows one that has answered on
-    // the direct path before): its client starts now, so that the view's
-    // route is in place before its first load. Never beside a configured
-    // proxy.
-    let direct_route = if disposable {
-        direct::shell::instance_view_route(app, destination)
-    } else {
-        None
-    };
-    if let Some(arguments) = direct_route.as_ref().and_then(|route| route.arguments.as_deref()) {
+    if let Some(arguments) = direct_route.as_ref().and_then(|(route, _)| route.arguments.as_deref()) {
         builder = builder.additional_browser_args(arguments);
     }
     // Its page is told this window's path, and may ask for a hand-over.
@@ -3063,8 +3099,8 @@ fn build_main_child(
         let _ = view.close();
         return None;
     }
-    if let Some(route) = direct_route {
-        direct::shell::window_created(app, label, route);
+    if let Some((route, ack)) = direct_route {
+        direct::shell::window_created(app, label, route, ack);
     }
     #[cfg(target_os = "macos")]
     {
@@ -4147,6 +4183,7 @@ pub fn run() {
             notifications::desktop_notifications_open_settings,
             updater::desktop_update_prereleases_set,
             updater::desktop_update_auto_update_set,
+            updater::desktop_update_rollback_dismiss,
             updater::desktop_update_remote_decline,
             pet::pet_ready,
             pet::pet_context_menu,
@@ -4371,12 +4408,12 @@ mod tests {
             let expected = matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR);
             assert_eq!(stop_is_available(true, activity), expected);
             let state = AtomicU8::new(activity);
-            assert_eq!(claim_runtime_stop(&state), expected);
+            assert_eq!(claim_lifecycle_stop(&state, false), expected);
             assert_eq!(
                 state.load(Ordering::SeqCst),
                 if expected { ACTIVITY_STOP } else { activity }
             );
-            assert!(!claim_runtime_stop(&state));
+            assert!(!claim_lifecycle_stop(&state, false));
             assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(ACTIVITY_STOP)));
         }
     }

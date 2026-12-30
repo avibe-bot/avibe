@@ -88,6 +88,24 @@ def added_rows(saved, current):
     return [row for row in current if row[0] not in saved_ids]
 
 
+def ends_quietly_when_asked_again(provider):
+    """The scripted partner says everything in final messages. A version that tells it nobody reads them gets an empty end,
+    outside the scripts and the requests that are counted, so the same scripts serve every version."""
+    from core.agent_core.ai.provider import Done
+    from tests.agent_core.fakes import assistant
+
+    scripted = provider.stream
+
+    async def stream(request, cancel):
+        if '[Nobody reads the final message.' in str(request.messages[-1]):
+            yield Done(assistant(''))
+            return
+        async for event in scripted(request, cancel):
+            yield event
+
+    provider.stream = stream
+
+
 class Scenario:
     def __init__(self, home, engine, bot, store, h, client, headers):
         self.home, self.engine, self.bot, self.store = home, engine, bot, store
@@ -205,7 +223,8 @@ class Scenario:
         late = await self.snapshot('B')
         assert LATE.encode() in late[1] and LATE in str(late[0])
         beta = added_rows(early[0], late[0])
-        assert len(beta) == 2 and {(kind, text) for _, kind, text in beta} == {('user', LATE), ('result', 'beta answer')}
+        assert len(beta) == 1 and {(kind, text) for _, kind, text in beta} == {('user', LATE)}
+        assert b'beta answer' in late[1]
         estimate = self.point('/preview-return', point_id=pid)
         assert not estimate['present_is_point'] and estimate['messages_removed'] == len(late[0]) - len(early[0])
         receipt = self.point('/return', point_id=pid, save_present=True)
@@ -239,7 +258,9 @@ class Scenario:
             for point, vid in labels:
                 doc, _ = decode(vid, versions[vid])
                 assert (point == witness['auto']) == (vid != active)
-                assert set(doc['display']) == {r[0] for r in witness['a' if vid == active else 'b']}
+                # A line for the partner alone belongs to its memory and stands on no page.
+                shown = {mid for mid in doc['display'] if not mid.startswith('topic:')}
+                assert shown == {r[0] for r in witness['a' if vid == active else 'b']}
             report('intact', active=active, event=event, versions=sorted(versions))
 
     async def reopen(self, stage, *, legacy):
@@ -275,7 +296,9 @@ class Scenario:
                 # Only a sequenced input entered context. Legacy display-only
                 # inserts lack a return epoch and are recorded separately.
                 ids = [r[0] for r in conn.exec_driver_sql(
-                    'SELECT id FROM messages WHERE session_id=? AND context_seq>?', (SID, witness['seq']))]
+                    "SELECT id FROM messages WHERE session_id=? AND context_seq>? AND type != 'assistant' AND id NOT LIKE 'topic:%'",
+                    (SID, witness['seq']),
+                )]
                 accepted = any(row[0] in ids and OLD in str(row[2]) for row in after)
                 report('rollback suffix', ids=ids, accepted=accepted)
                 (self.home / 'suffix.json').write_text(json.dumps(dict(ids=ids, accepted=accepted)))
@@ -319,6 +342,7 @@ async def exercise(home, engine, stage, *, legacy=False, flip=False):
             _SCOPES['avibe'] = upsert_scope(conn, platform='avibe', scope_type='project', native_id='probe', now=NOW)
         client = ui_server.app.test_client()
         h = _Harness(engine, home, 'avibe', [], session_id=SID, tools=[reader(tokens(3000))])
+        ends_quietly_when_asked_again(h.provider)
         controller = h.controller
         controller.vibe_agent_store = store
         controller.hub_limits['input_limit'] = 100000

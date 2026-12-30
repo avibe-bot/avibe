@@ -24,7 +24,7 @@ from scripts.ci_targeted_paths import matched_proofs
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
                    'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts',
                    'rehearsal-contract'))
-FAST_GATE_PR_ONLY_JOBS = frozenset(('ui-browser-targeted',))
+FAST_GATE_PR_ONLY_JOBS = frozenset(('ui-browser-targeted', 'desktop-clippy'))
 PROOFS = {
     'identity': {'ui-browser-checks', 'windows-control-ipc'},
     'vault': {'ui-browser-checks', 'windows-control-ipc'},
@@ -59,6 +59,7 @@ UI_PYTHON_CONTRACT_FILES = frozenset({
     'ui/src/lib/apiClient/domains/settingsApi.ts',
     'ui/src/lib/apiClient/types/botsAgents.ts',
     'ui/src/lib/bootSession.ts',
+    'ui/src/lib/botVoices.ts',
     'ui/src/lib/effortOptions.ts',
     'ui/src/lib/localStore/index.ts',
     'ui/src/lib/platforms.ts',
@@ -122,6 +123,7 @@ UI_EXTERNAL_INPUT_FILES = frozenset({
     'docs/plans/web-ui-first-load.md',
     'ios/Avibe/Resources/Localizable.xcstrings',
     'tests/e2e/drivers/browser_main_flow_harness.py',
+    'tests/e2e/drivers/main_flow_netlog.py',
     'vibe/backend_model_catalog.py',
     'vibe/message_types.json',
     'vibe/model_hub_client.py',
@@ -181,6 +183,7 @@ MIGRATION_GUARD_FILES = frozenset({
     'vibe/desktop_runtime.py',
     'vibe/instance_address.py',
     'vibe/internal_client.py',
+    'vibe/local_origin.py',
     'vibe/paths.py',
     'vibe/permissions.py',
     'vibe/release_asset_download.py',
@@ -585,6 +588,9 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if not WINDOWS_MAIL_CUSTODY_PATHS.isdisjoint(paths):
         groups = groups | {'windows-mail-custody'}
         extra_jobs = extra_jobs | {'windows-control-ipc'}
+    if 'core/macos_desktop_wake.py' in paths or 'tests/test_macos_desktop_wake.py' in paths:
+        groups = groups | {'macos-desktop-wake'}
+        extra_jobs = extra_jobs | {'macos-native-checks', 'model-hub-lifecycle-native'}
     linux_jobs = linux_jobs_for_scope(scope, paths, extra_jobs)
     return groups, linux_jobs | extra_jobs
 
@@ -677,6 +683,17 @@ def verify(gate: str, needs: dict) -> None:
         actual_browser = needs['ui-browser-targeted']['result']
         if actual_browser != expected_browser:
             raise ValueError(f"ui-browser-targeted: {actual_browser} (expected {expected_browser})")
+        clippy_mode = outputs.get('desktop_clippy')
+        if clippy_mode not in ('run', 'skip'):
+            raise ValueError(f"Missing or invalid desktop_clippy disposition: {clippy_mode!r}")
+        if outputs.get('mode', 'PR') != 'PR' and clippy_mode != 'skip':
+            raise ValueError(f"desktop_clippy must be skip outside PR mode, got {clippy_mode!r}")
+        if outputs.get('docs_only') == 'true' and clippy_mode != 'skip':
+            raise ValueError(f"desktop_clippy must be skip on docs-only PRs, got {clippy_mode!r}")
+        expected_clippy = {'run': 'success', 'skip': 'skipped'}[clippy_mode]
+        actual_clippy = needs['desktop-clippy']['result']
+        if actual_clippy != expected_clippy:
+            raise ValueError(f"desktop-clippy: {actual_clippy} (expected {expected_clippy})")
     if gate == 'fast-gate' and routed.get('unit-test-shards') == 'run':
         problems = validate_unit_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
         if problems:

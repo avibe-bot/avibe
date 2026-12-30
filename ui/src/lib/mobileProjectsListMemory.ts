@@ -1,4 +1,6 @@
-export const MOBILE_SESSION_PAGE_SIZE = 8;
+import { WORKBENCH_LIST_PAGE_SIZE } from './workbenchListPageSize';
+
+export const MOBILE_SESSION_PAGE_SIZE = WORKBENCH_LIST_PAGE_SIZE;
 export const APP_SHELL_SCROLL_ID = 'app-shell-scroll';
 
 export type MobileProjectsVisibleCounts = Record<string, number>;
@@ -18,6 +20,10 @@ let heldForChatReturn = false;
 // without disturbing the Workbench tab's saved offset.
 const placeScrollTops = new Map<string, number>();
 let heldPlaceForChatReturn = false;
+let archivedScrollTop = 0;
+let archivedLoadedCount = 0;
+let archivedSearchQuery = '';
+let heldArchivedForChatReturn = false;
 
 // The scroll position also outlives the document, in this tab only
 // (sessionStorage), because the list can come back in a new one: a tab the
@@ -85,11 +91,16 @@ export function isTopicsPlaceRoutePath(pathname: string): boolean {
   return pathname.startsWith('/topics/') && pathname !== '/topics/new';
 }
 
+export function isArchivedRoutePath(pathname: string): boolean {
+  return pathname === '/archived';
+}
+
 /** Whether the phone's Workbench bottom tab is active for `pathname`.
- *  With the topic-list switch off, only `/projects` matches (unchanged from master);
- *  with it on, `/topics/:place` stays under Workbench while `/topics/new` is full-screen. */
+ *  `/projects` and `/archived` stay under Workbench in both modes; with the
+ *  topic-list switch on, `/topics/:place` stays under Workbench while
+ *  `/topics/new` is full-screen. */
 export function isWorkbenchTabPath(pathname: string, topicListEnabled: boolean): boolean {
-  if (isProjectsRoutePath(pathname)) return true;
+  if (isProjectsRoutePath(pathname) || isArchivedRoutePath(pathname)) return true;
   return topicListEnabled && isTopicsPlaceRoutePath(pathname);
 }
 
@@ -179,16 +190,75 @@ export function markTopicsPlaceRestored(): void {
   heldPlaceForChatReturn = false;
 }
 
+export function readArchivedScroll(): number {
+  return archivedScrollTop;
+}
+
+export function readArchivedLoadedCount(): number {
+  return archivedLoadedCount;
+}
+
+export function readArchivedSearchQuery(): string {
+  return archivedSearchQuery;
+}
+
+export function rememberArchivedScroll(scrollTop: number): void {
+  if (heldArchivedForChatReturn) return;
+  archivedScrollTop = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0;
+}
+
+export function rememberArchivedLoadedCount(count: number): void {
+  if (heldArchivedForChatReturn) return;
+  archivedLoadedCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+}
+
+export function rememberArchivedSearchQuery(query: string): void {
+  if (heldArchivedForChatReturn) return;
+  archivedSearchQuery = query;
+}
+
+export function holdArchivedForChatReturn(
+  scrollTop: number,
+  loadedCount?: number,
+  searchQuery?: string,
+): void {
+  archivedScrollTop = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0;
+  if (loadedCount !== undefined && Number.isFinite(loadedCount)) {
+    archivedLoadedCount = Math.max(0, Math.floor(loadedCount));
+  }
+  if (searchQuery !== undefined) {
+    archivedSearchQuery = searchQuery;
+  }
+  heldArchivedForChatReturn = true;
+}
+
+export function markArchivedRestored(): void {
+  heldArchivedForChatReturn = false;
+}
+
 export function forgetMobileProjectsListUnlessPreserved(pathname: string): void {
   // A topic not yet begun is on the way from this list to its chat, and back.
   if (pathname === '/topics/new') return;
-  // Chat and a place's full topic list are details of this list: keep the
-  // revealed window and scroll position. Any other route is a real departure.
+  // Chat, a place's full topic list, and /archived are details of this list:
+  // keep the revealed window and scroll position. Any other route is a real departure.
   if (!isTopicsPlaceRoutePath(pathname) && !isChatRoutePath(pathname)) {
     placeScrollTops.clear();
     heldPlaceForChatReturn = false;
   }
-  if (isProjectsRoutePath(pathname) || isChatRoutePath(pathname) || isTopicsPlaceRoutePath(pathname)) return;
+  if (!isArchivedRoutePath(pathname) && !isChatRoutePath(pathname)) {
+    archivedScrollTop = 0;
+    archivedLoadedCount = 0;
+    archivedSearchQuery = '';
+    heldArchivedForChatReturn = false;
+  }
+  if (
+    isProjectsRoutePath(pathname) ||
+    isChatRoutePath(pathname) ||
+    isTopicsPlaceRoutePath(pathname) ||
+    isArchivedRoutePath(pathname)
+  ) {
+    return;
+  }
   snapshot = EMPTY_SNAPSHOT;
   heldForChatReturn = false;
   forgetStoredScrollTop();
@@ -203,6 +273,10 @@ export function clearMobileProjectsListSnapshot(): void {
   heldForChatReturn = false;
   placeScrollTops.clear();
   heldPlaceForChatReturn = false;
+  archivedScrollTop = 0;
+  archivedLoadedCount = 0;
+  archivedSearchQuery = '';
+  heldArchivedForChatReturn = false;
   forgetStoredScrollTop();
 }
 
@@ -228,4 +302,89 @@ export function appShellScrollElement(
   root: { getElementById(id: string): ScrollOwner | null } | null = typeof document === 'undefined' ? null : document,
 ): ScrollOwner | null {
   return root?.getElementById(APP_SHELL_SCROLL_ID) ?? null;
+}
+
+/**
+ * IntersectionObserver root for pages inside `#app-shell-scroll`: uses the shell
+ * element only while it scrolls by itself (`overflow-y: auto` or `scroll`), else
+ * `null` so the observer measures against the window viewport.
+ */
+export function appShellIntersectionRoot(
+  root: { getElementById(id: string): ScrollOwner | null } | null = typeof document === 'undefined' ? null : document,
+): Element | null {
+  const el = appShellScrollElement(root);
+  if (!el || typeof Element === 'undefined' || !(el instanceof Element)) return null;
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
+  const overflowY = window.getComputedStyle(el).overflowY;
+  return overflowY === 'auto' || overflowY === 'scroll' ? el : null;
+}
+
+export type ActiveScrollSurface =
+  | { kind: 'element'; element: HTMLElement }
+  | { kind: 'window' };
+
+/** Active scroll surface for AppShell routes: `#app-shell-scroll` when it scrolls
+ *  internally (phone `< md`, or bare test scrollers), and `window` on desktop where
+ *  `#app-shell-scroll` is `overflow-y: visible`. */
+export function resolveAppShellScrollSurface(): ActiveScrollSurface {
+  if (typeof document === 'undefined') return { kind: 'window' };
+  const el = document.getElementById(APP_SHELL_SCROLL_ID);
+  if (el && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const overflowY = window.getComputedStyle(el).overflowY;
+    if (overflowY === 'auto' || overflowY === 'scroll') {
+      return { kind: 'element', element: el };
+    }
+    // In jsdom without Tailwind stylesheets, an unstyled `#app-shell-scroll` test
+    // div reports initial `visible` while `matchMedia('(min-width: 768px)')` is
+    // false; treat it as the active scroller unless explicitly marked visible.
+    const desktop = Boolean(window.matchMedia?.('(min-width: 768px)').matches);
+    if (!desktop && el.style.overflowY !== 'visible') {
+      return { kind: 'element', element: el };
+    }
+  }
+  return { kind: 'window' };
+}
+
+export function readScrollSurfaceTop(surface: ActiveScrollSurface): number {
+  if (surface.kind === 'element') return readAppShellScrollTop(surface.element);
+  if (typeof window === 'undefined') return 0;
+  const top = window.scrollY || document.scrollingElement?.scrollTop || 0;
+  return Number.isFinite(top) ? Math.max(0, top) : 0;
+}
+
+export function writeScrollSurfaceTop(surface: ActiveScrollSurface, top: number): void {
+  const safe = Number.isFinite(top) ? Math.max(0, top) : 0;
+  if (surface.kind === 'element') {
+    writeAppShellScrollTop(surface.element, safe);
+    return;
+  }
+  if (typeof document !== 'undefined' && document.scrollingElement) {
+    document.scrollingElement.scrollTop = safe;
+  }
+  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function' && window.scrollY !== safe) {
+    try {
+      window.scrollTo(0, safe);
+    } catch {
+      // jsdom does not implement window.scrollTo; scrollingElement above handled it.
+    }
+  }
+}
+
+export function readScrollSurfaceViewport(surface: ActiveScrollSurface): { top: number; height: number } {
+  if (surface.kind === 'element') {
+    const rect = surface.element.getBoundingClientRect();
+    const fallbackH = typeof window !== 'undefined' ? window.innerHeight || 768 : 768;
+    return { top: rect.top, height: surface.element.clientHeight || rect.height || fallbackH };
+  }
+  return { top: 0, height: typeof window !== 'undefined' ? window.innerHeight || 768 : 768 };
+}
+
+export function subscribeScrollSurface(surface: ActiveScrollSurface, listener: () => void): () => void {
+  if (surface.kind === 'element') {
+    surface.element.addEventListener('scroll', listener, { passive: true });
+    return () => surface.element.removeEventListener('scroll', listener);
+  }
+  if (typeof window === 'undefined') return () => undefined;
+  window.addEventListener('scroll', listener, { passive: true });
+  return () => window.removeEventListener('scroll', listener);
 }

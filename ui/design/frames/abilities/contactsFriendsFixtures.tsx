@@ -1,6 +1,9 @@
 // Pure scene fixtures for the Friends slice of 通讯录 (Contacts), public cast only.
 // Kept separate from `contacts-friends.design.tsx` so react-refresh stays clean.
 import { useTranslation } from 'react-i18next';
+import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
+import { EditFriendDialog } from '@/components/workbench/contacts/EditFriendDialog';
+import { useFriends } from '@/components/workbench/letters/useFriends';
 import { Plus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -8,21 +11,21 @@ import { CapabilityTabs } from '@/components/workbench/CapabilityTabs';
 import {
   BlockedCardView,
   buildBlockedRows,
-  buildFriendAndSentRows,
+  buildFriendRows,
   buildPartnerListRows,
   ContactsPageView,
   FriendCardView,
-  FriendRequestsView,
-  resolveContactsHeaderStateWithFriends,
+  PartnerAddressesReadOnly,
+  PartnerCardView,
+  ProposedContact,
+  resolveContactsHeaderState,
+  resolvePartnerCardModel,
   resolveWaitsRowSummary,
-  SentRequestCardView,
 } from '@/components/workbench/contacts';
 import type {
   LetterBlockedEntry,
   LetterFriend,
   LetterFriendProposal,
-  LetterIncomingRequest,
-  LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
 import type { Bot } from '@/lib/bots';
 
@@ -93,6 +96,66 @@ function buildFriends(en: boolean): LetterFriend[] {
       last: '2026-12-24T12:15:00Z',
     },
     {
+      id: 'fr_chen',
+      avibe: 'harbor-studio.example',
+      address: 'chenmin@harbor-studio.example',
+      name: en ? 'Min Chen' : '陈敏',
+      named: true,
+      remark: null,
+      since: '2026-12-10T09:00:00Z',
+      key_since: null,
+      added_by: { kind: 'owner', bot: null },
+      state: 'friend',
+      key_changed: null,
+      same_owner: false,
+      same_owner_claim: false,
+      outside: { proof: 'domain' },
+      with: [
+        { bot: 'main', name: en ? 'Avibe' : '歪比', letters: 3, last: '2026-12-24T11:30:00Z' },
+      ],
+      last: '2026-12-24T11:30:00Z',
+    },
+    {
+      id: 'fr_lin',
+      avibe: 'northwind.example',
+      address: 'linxiao@northwind.example',
+      name: en ? 'Xiao Lin' : '林晓',
+      named: true,
+      remark: null,
+      since: '2026-12-05T09:00:00Z',
+      key_since: null,
+      added_by: { kind: 'owner', bot: null },
+      state: 'friend',
+      key_changed: null,
+      same_owner: false,
+      same_owner_claim: false,
+      outside: { proof: 'domain' },
+      with: [
+        { bot: 'pm', name: en ? 'Product manager' : '产品经理', letters: 8, last: '2026-12-24T10:40:00Z' },
+      ],
+      last: '2026-12-24T10:40:00Z',
+    },
+    {
+      id: 'fr_zhou',
+      avibe: 'night-studio.example',
+      address: 'zhouqi@night-studio.example',
+      name: en ? 'Qi Zhou' : '周琪',
+      named: true,
+      remark: null,
+      since: '2026-12-03T09:00:00Z',
+      key_since: null,
+      added_by: { kind: 'owner', bot: null },
+      state: 'friend',
+      key_changed: null,
+      same_owner: false,
+      same_owner_claim: false,
+      outside: { proof: 'domain' },
+      with: [
+        { bot: 'main', name: en ? 'Avibe' : '歪比', letters: 2, last: '2026-12-24T09:20:00Z' },
+      ],
+      last: '2026-12-24T09:20:00Z',
+    },
+    {
       id: 'fr_stopped',
       avibe: 'nimbus',
       address: 'books@nimbus',
@@ -112,99 +175,53 @@ function buildFriends(en: boolean): LetterFriend[] {
   ];
 }
 
-function buildSent(en: boolean): LetterSentRequest[] {
+const buildProposal = (en: boolean): LetterFriendProposal => ({
+  id: 'prop_1',
+  bot: 'pm',
+  bot_name: en ? 'Product manager' : '产品经理',
+  address: 'desk@atlas',
+  reason: en ? 'Atlas support handles our after-sales tickets directly.' : 'Atlas 客服那边直接跟进我们的售后单。',
+  at: '2026-12-24T14:15:00Z',
+  session: 'ses_pm',
+});
+
+function buildBlockedEntries(en: boolean): LetterBlockedEntry[] {
   return [
     {
-      id: 'sent_atlas',
-      avibe: 'atlas',
-      address: 'desk@atlas',
-      name: en ? 'Atlas Support' : 'Atlas 的客服',
-      named: true,
-      note: en ? 'Follow-up on shared customer tickets' : '对接售后工单进展',
-      at: '2026-12-24T14:20:00Z',
-      by: { kind: 'bot', bot: 'pm', name: en ? 'Product manager' : '产品经理' },
-      state: 'waiting',
+      id: 'blk_bulk',
+      avibe: 'bulk',
+      address: 'deals@bulk',
+      name: null,
+      at: '2026-12-20T10:00:00Z',
+      was: 'request',
+      quiet: 0,
+    },
+    {
+      id: 'fr_blocked_cedar',
+      avibe: 'cedar',
+      address: 'ops@cedar',
+      name: en ? 'Cedar Ops' : 'Cedar 运维',
+      at: '2026-12-22T10:00:00Z',
+      was: 'friend',
+      quiet: 2,
     },
   ];
 }
 
-function buildRequests(en: boolean): { requests: LetterIncomingRequest[]; proposals: LetterFriendProposal[] } {
-  return {
-    requests: [
-      {
-        id: 'req_1',
-        avibe: 'nimbus',
-        address: 'books@nimbus',
-        name: en ? 'Nimbus Billing' : 'Nimbus 账单',
-        wants: 'main',
-        wants_name: en ? 'Avibe' : '歪比',
-        note: en
-          ? 'We want to send monthly billing summaries directly to your main partner.'
-          : '我们是 Nimbus，想把每月的对账单直接发给你的主伙伴。',
-        at: '2026-12-24T13:30:00Z',
-        same_owner_claim: false,
-        warning: null,
-        key_changed_on: null,
-      },
-      {
-        id: 'req_2',
-        avibe: 'north',
-        address: 'ops@north',
-        name: 'Harbor Ops',
-        wants: 'release',
-        wants_name: en ? 'Release lead' : '发布负责人',
-        note: en ? 'Moved to a new computer.' : '换了台新电脑，重新加一下。',
-        at: '2026-12-24T10:00:00Z',
-        same_owner_claim: true,
-        warning: { kind: 'other_avibe', friend: 'qa@harbor' },
-        key_changed_on: '2026-12-23T12:00:00Z',
-      },
-    ],
-    proposals: [
-      {
-        id: 'prop_1',
-        bot: 'pm',
-        bot_name: en ? 'Product manager' : '产品经理',
-        address: 'desk@atlas',
-        reason: en
-          ? 'Atlas support handles our after-sales tickets directly.'
-          : 'Atlas 客服那边直接跟进我们的售后单。',
-        at: '2026-12-24T14:15:00Z',
-        session: 'ses_pm',
-      },
-    ],
-  };
-}
-
-const BLOCKED_ENTRIES: LetterBlockedEntry[] = [
-  {
-    id: 'blk_bulk',
-    avibe: 'bulk',
-    address: 'deals@bulk',
-    name: null,
-    at: '2026-12-20T10:00:00Z',
-  },
-];
-
-export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
+type Draft = (zh: string, en: string) => string;
+export function FriendsBookScene({ desktop = false, proposed = false }: { desktop?: boolean; proposed?: boolean }) {
   const { t, i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
   const bots = buildPublicBots(en);
   const friends = buildFriends(en);
-  const sent = buildSent(en);
-  const resolveBotName = (h: string) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : h);
+  const proposal = buildProposal(en);
+  const resolveBotName = (h: string) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '');
   const botForHandle = (h: string) => bots.find((b) => b.handle === h);
 
   const partners = buildPartnerListRows(bots, t, NOW, { includeRole: true });
-  const outsideFriends = buildFriendAndSentRows(friends, sent, t, NOW, resolveBotName);
-  const blocked = buildBlockedRows(BLOCKED_ENTRIES, t);
-  const headerState = resolveContactsHeaderStateWithFriends({
-    waitsCounts: { waiting: 8, problem: 2 },
-    canReadWaits: true,
-    lettersEnabled: true,
-    waitingRequests: 3,
-    t,
-  });
+  const outsideFriends = buildFriendRows(friends, t, NOW, resolveBotName);
+  const blocked = buildBlockedRows(buildBlockedEntries(en), t);
+  const headerState = resolveContactsHeaderState(proposed ? 1 : 0, true, t);
   const waitsRow = resolveWaitsRowSummary({ waiting: 8, problem: 2 }, true, t);
 
   const detail = desktop ? (
@@ -215,6 +232,7 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
       botForHandle={botForHandle}
       onEditFriend={noopAsync}
       onRemoveFriend={noopAsync}
+      onBlockFriend={noopAsync}
     />
   ) : undefined;
 
@@ -229,39 +247,16 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
             {t('contacts.mailFriends.addButton')}
           </Button>
         }
-        requestsRow={{ count: 3, onOpen: () => {} }}
         partners={partners}
         outsideFriends={outsideFriends}
+        proposals={proposed ? <ProposedContact proposal={proposal} partnerName={resolveBotName('pm')} avatar={botForHandle('pm')?.avatar} pending={false} onAnswer={noopAsync} /> : null}
         blocked={blocked}
         waitsRow={waitsRow}
+        mailRow={{ onOpen: () => {} }}
         selectedHandle={null}
         selectedOutsideKey={desktop ? 'friend:fr_harbor' : null}
         detailOpen={false}
         detail={detail}
-      />
-    </div>
-  );
-}
-
-export function FriendsRequestsScene() {
-  const { i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const bots = buildPublicBots(en);
-  const { requests, proposals } = buildRequests(en);
-  const resolveBotName = (h: string) => bots.find((b) => b.handle === h)?.display_name || h;
-  return (
-    <div className="px-4 py-3">
-      <FriendRequestsView
-        requests={requests}
-        proposals={proposals}
-        cannotCheck={false}
-        now={NOW}
-        resolveBotName={resolveBotName}
-        isPending={() => false}
-        onAgreeRequest={noopAsync}
-        onBlockRequest={noopAsync}
-        onAnswerProposal={noopAsync}
-        onBack={() => {}}
       />
     </div>
   );
@@ -275,7 +270,7 @@ export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'sto
   const friend =
     variant === 'own' ? friends[1] : variant === 'stopped' ? friends[2] : friends[0];
   const resolveBotName = (h: string) =>
-    bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : h);
+    bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '');
   return (
     <div className="px-4 py-3">
       <FriendCardView
@@ -283,41 +278,135 @@ export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'sto
         now={NOW}
         resolveBotName={resolveBotName}
         botForHandle={(h) => bots.find((b) => b.handle === h)}
+        onOpenAllLetters={() => {}}
         onEditFriend={noopAsync}
         onRemoveFriend={noopAsync}
+        onBlockFriend={noopAsync}
         onBack={() => {}}
       />
     </div>
   );
 }
 
-export function SentRequestCardScene() {
+/** `whole`: blocked by its one address, and its whole Avibe is blocked too. */
+export function BlockedCardScene({ variant = 'friend' }: { variant?: 'friend' | 'request' | 'whole' }) {
   const { i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
-  const bots = buildPublicBots(en);
-  const sent = buildSent(en)[0];
-  return (
-    <div className="px-4 py-3">
-      <SentRequestCardView
-        sent={sent}
-        now={NOW}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || h}
-        onWithdraw={noopAsync}
-        onSendAgain={noopAsync}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
-
-export function BlockedCardScene() {
+  const entries = buildBlockedEntries(en);
+  const entry = variant === 'friend' ? entries[1] : variant === 'whole' ? { ...entries[0], whole: true } : entries[0];
   return (
     <div className="px-4 py-3">
       <BlockedCardView
-        entry={BLOCKED_ENTRIES[0]}
+        entry={entry}
         now={NOW}
+        onOpenQuietBox={variant === 'friend' ? () => {} : undefined}
         onUnblock={noopAsync}
         onBack={() => {}}
+      />
+    </div>
+  );
+}
+
+const useDraftWords = () => {
+  const { t, i18n } = useTranslation();
+  const en = i18n.language.startsWith('en');
+  const bots = buildPublicBots(en);
+  return {
+    d: ((zh, english) => (en ? english : zh)) as Draft,
+    called: (h: string) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : ''),
+    botFor: (h: string) => bots.find((b) => b.handle === h),
+  };
+};
+
+export function OutsidePersonScene({ proof = 'domain' }: { proof?: 'domain' | 'no_rule' }) {
+  const { d, called, botFor } = useDraftWords();
+  const person: LetterFriend = {
+    id: 'pe_li', avibe: 'acme.example', address: 'li@acme.example', name: d('李工', 'Lee'), named: true,
+    remark: d('Acme 那边对接发版的人', 'Handles releases at Acme'), since: '2026-12-20T09:00:00Z', added_by: { kind: 'owner', bot: null },
+    state: 'friend', key_changed: null, same_owner: null, same_owner_claim: false, outside: { proof },
+    with: [{ bot: 'release', name: d('发布负责人', 'Release lead'), letters: 3, last: '2026-12-23T11:00:00Z' }], last: '2026-12-23T11:00:00Z',
+  };
+  return (
+    <div className="px-4 py-3">
+      <FriendCardView
+        friend={person}
+        now={NOW}
+        resolveBotName={called}
+        botForHandle={botFor}
+        onOpenLetters={() => {}}
+        onEditFriend={noopAsync}
+        onRemoveFriend={noopAsync}
+        onBlockFriend={noopAsync}
+        onBack={() => {}}
+      />
+    </div>
+  );
+}
+
+/** The one dialog for addresses, with an ordinary one typed in. What the look-up says comes from `fixtures.api`. */
+export function AddOutsideScene() {
+  const { findFriend, addFriend } = useFriends();
+  return (
+    <AddFriendDialog
+      open
+      initialAddress="li@acme.example"
+      onOpenChange={() => {}}
+      onFindFriend={findFriend}
+      onAddFriend={addFriend}
+      ordinary
+    />
+  );
+}
+
+/** 添加 with an Avibe's address typed in. What the look-up says comes from `fixtures.api`, as for an ordinary one. */
+export function AddAvibeScene() {
+  const { findFriend, addFriend } = useFriends();
+  return (
+    <AddFriendDialog
+      open
+      initialAddress="qa@harbor"
+      onOpenChange={() => {}}
+      onFindFriend={findFriend}
+      onAddFriend={addFriend}
+    />
+  );
+}
+
+export function EditFriendScene() {
+  const { i18n } = useTranslation();
+  const friend = buildFriends(i18n.language.startsWith('en'))[0];
+  return <EditFriendDialog open onOpenChange={() => {}} friend={friend} onSave={noopAsync} />;
+}
+
+export function PartnerReadOnlyAddressesScene() {
+  const { t, i18n } = useTranslation();
+  const en = i18n.language.startsWith('en');
+  const bots = buildPublicBots(en);
+  const releaseBot = bots[1];
+  const model = resolvePartnerCardModel({
+    partner: releaseBot,
+    cardEntry: null,
+    rosterReadOrder: 1,
+    canEditSettings: false,
+    canReadRole: false,
+    canReadWaits: false,
+    canReadRunning: false,
+    t,
+    now: NOW,
+  });
+  return (
+    <div className="px-4 py-3">
+      <PartnerCardView
+        model={model}
+        onBack={() => {}}
+        emailSlot={
+          <PartnerAddressesReadOnly
+            addresses={[
+              { address: 'release@studio', writes_from: true },
+              { address: 'qa@studio', writes_from: false },
+            ]}
+          />
+        }
       />
     </div>
   );

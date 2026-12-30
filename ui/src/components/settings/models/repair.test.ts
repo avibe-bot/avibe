@@ -100,6 +100,11 @@ describe('repairAction — the one tap a stopped source offers', () => {
     expect(repairAction(blocked('models.source.needs_action.credential_revoked'))).toBe('replace_key');
   });
 
+  it('sends a credential that cannot be read to the way its own kind of source is renewed', () => {
+    expect(repairAction(blocked('models.source.needs_action.credential_unreadable'))).toBe('replace_key');
+    expect(repairAction(blocked('models.source.needs_action.credential_unreadable', subscription))).toBe('reauth');
+  });
+
   it('offers nothing when the credential failed and there is no route to replace it', () => {
     // A native api_key: the credential is the CLI's, not Avibe's. The point of the
     // assertion is that this does NOT fall through to 「retry」 — the cause is

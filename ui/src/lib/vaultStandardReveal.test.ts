@@ -7,6 +7,7 @@ import {
 } from './vaultCrypto';
 import {
   revealStandardSecret,
+  standardRevealFailureFromSandbox,
   type StandardRevealContext,
 } from './vaultStandardReveal';
 
@@ -351,5 +352,13 @@ describe('revealStandardSecret', () => {
     await expect(
       revealStandardSecret(api, async () => sandbox, 'PHONE_PROXY_PASSWORD', 'win_1'),
     ).resolves.toEqual({ ok: false, reason: 'binary_value' });
+  });
+
+  it.each([
+    'passkey_wrong_credential',
+    'passkey_uv_missing',
+    'passkey_prf_mismatch',
+  ] as const)('preserves %s from sandbox failure for verbatim UI copy', (code) => {
+    expect(standardRevealFailureFromSandbox(Object.assign(new Error(code), { code }))).toBe(code);
   });
 });

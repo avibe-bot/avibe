@@ -242,6 +242,9 @@ agent_sessions = Table(
     Column("created_at", String, nullable=False),
     Column("updated_at", String, nullable=False),
     Column("last_active_at", String, nullable=True),
+    Column("marked_unread_at", String),
+    Index("ix_agent_sessions_marked", "marked_unread_at", "id", "scope_id", "status", "visibility",
+          sqlite_where=text("marked_unread_at IS NOT NULL")),
     # A thread is ONE session per (scope, anchor). The invariant shipped in the
     # Alembic revision only (20260601_0011), while ``SQLiteSessionsService.__init__``
     # calls ``metadata.create_all`` — so any DB born from models-only, including
@@ -284,11 +287,60 @@ agent_sessions = Table(
     Index("ix_agent_sessions_native_session", "native_session_id"),
 )
 
+# Opt in explicitly: legacy readers of select(agent_sessions) also run on pre-0153 databases.
+agent_sessions.c.marked_unread_at._omit_from_statements = True
+
 session_who_lines = Table(
     "session_who_lines", metadata,
     Column("session_id", String, primary_key=True),
     Column("line", Text, nullable=False),
     Column("set_at", String, nullable=False),
+)
+
+#: What a Session has in hand by name, and who waits for which of it (``storage.matters``).
+session_matters = Table(
+    "session_matters", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("key", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("line", Text, nullable=False),
+    Column("set_at", String, nullable=False),
+    Column("set_turn", String),
+    Column("begun_at", String, nullable=False),
+    Column("begun_by", String),
+    Column("letter", String),
+    Column("asked_at", String),
+    Column("told", Integer, nullable=False, server_default="0"),
+    Column("told_with", String),
+    Column("ended", String),
+    Column("authority_json", Text),
+)
+
+session_waits = Table(
+    "session_waits", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("key", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("message", Text, nullable=False),
+    Column("address", Text, nullable=False),
+    Column("on_session", String),
+    Column("on_key", Text),
+    Column("on_number", Integer),
+    Column("written_at", String, nullable=False),
+    Column("authority_json", Text),
+    Column("stranger", Integer, nullable=False, server_default="0"),
+    Column("came_with", String),
+    Column("heard", String),
+    Index("ix_waits_matter", "on_session", "on_key"),
+    Index("ix_waits_number", "on_number"),
+)
+
+matter_news = Table(
+    "matter_news", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("session_id", String, nullable=False),
+    Column("facts_json", Text, nullable=False),
+    Column("created_at", String, nullable=False),
 )
 
 topics = Table(
@@ -385,6 +437,14 @@ mail_friend_work = Table(
     Index("ix_mail_friend_work_due", "backend_origin", "local_instance_id", "kind", "due_at"),
 )
 
+mail_numbers = Table(
+    "mail_numbers", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("row_id", Text, nullable=False, unique=True),
+    Column("ended_at", String),
+    Index("ix_mail_numbers_ended", "ended_at", "row_id"),
+)
+
 mail_letters = Table(
     "mail_letters",
     metadata,
@@ -406,18 +466,26 @@ mail_letters = Table(
     Column("route", String, nullable=False),
     Column("verified", String, nullable=False),
     Column("read_at", String),
+    # Retain this column and ix_mail_letters_reads for older readers, not for hop inference.
     Column("read_by_session", String),
     Column("created_at", String, nullable=False),
     Column("peer_instance_id", String),
     Column("peer_message_id", String),
     Column("claimed_date", String),
     Column("quiet", String),
+    # Why nobody is woken for it: written by somebody this Bot does not know. Null for everybody else.
+    Column("stranger", String),
+    # Ordinary mail only: what is proven about its sender, his name for himself, and its files (JSON).
+    Column("outside", Text),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
     Index("ix_mail_letters_thread", "thread_id"),
     Index("ix_mail_letters_reads", "read_by_session", "read_at"),
     Index("ix_mail_letters_date", "date", "id"),
+    Index("ix_mail_letters_peer", "peer_instance_id", "date", "id", "to_bot", "from_bot"),
+    # Whose letter it is that a mail says it answers.
+    Index("ix_mail_letters_wire", "peer_message_id"),
 )
 
 mail_pins = Table(
@@ -491,11 +559,58 @@ mail_outbox = Table(
     Column("wire_thread", String),
     Column("request", String),
     Column("receipt", String),
+    # To an Avibe that is no friend. Its end is that the relay has it.
+    Column("stranger", Boolean),
     Column("state", String, nullable=False),
     Column("reason", String),
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
     Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
     Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
+)
+
+# Ordinary mail that goes out, beside its letter and its receipt in the outbox, which names no pairing.
+mail_sending = Table(
+    "mail_sending", metadata,
+    Column("row_id", String, primary_key=True),
+    # What avibe.bot knows it by. The same number never goes out twice.
+    Column("letter_id", String, nullable=False, unique=True),
+    Column("backend_origin", String, nullable=False),
+    Column("local_instance_id", String, nullable=False),
+    # Paired again, also under the same number, somebody else may be its owner. Nothing goes out in another one's name.
+    Column("pairing_epoch", String, nullable=False),
+    # As they were when it was written, and as his user would see them.
+    Column("name", String, nullable=False),
+    Column("label", String, nullable=False),
+    Column("display", String, nullable=False),
+    Column("refs_json", Text, nullable=False),
+    Column("files_json", Text, nullable=False),
+    Column("digest", String, nullable=False),
+    # Always empty: nothing is put under a mail. They go once nobody can go back to a version that names them.
+    Column("signature", Text),
+    Column("signed", Boolean),
+    Column("state", String, nullable=False),
+    Column("reason", String),
+    # The number of avibe.bot's last word about it.
+    Column("change", Integer),
+    Column("tries", Integer, nullable=False),
+    Column("due_at", String, nullable=False),
+    Column("until", String, nullable=False),
+    # When his user said yes to this very mail. Null where nobody had to be asked.
+    Column("approved_at", String),
+    # The topic its card stands in, where its user spoke last before it was written. NULL: the partner's main chat.
+    Column("topic", String),
+    Index("ix_mail_sending_until", "until"),
+)
+
+# Whom a Bot has written to without being friends. Outlives the letters, so that an answer is an answer.
+mail_known = Table(
+    "mail_known", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("bot", String, primary_key=True),
+    Column("who", String, primary_key=True),
+    Column("key_id", String, nullable=False),
+    Column("since", String, nullable=False),
 )
 
 mail_held = Table(
@@ -1091,7 +1206,7 @@ agent_events = Table(
 )
 
 # Content-addressed compressed payload side-table for cold agent_events payloads.
-# Reader-first additive table: writers stay inline until cold compaction activates.
+# Appends stay inline. Background maintenance interns eligible context tool results.
 payload_blobs = Table(
     "payload_blobs",
     metadata,
@@ -1251,6 +1366,43 @@ message_search_documents = Table(
 )
 message_search_state = Table(
     "message_search_state", metadata,
+    Column("id", Integer, primary_key=True, nullable=False),
+    Column("cursor", Text, nullable=True),
+    Column("ready", Integer, nullable=False, server_default="0"),
+)
+message_todos = Table(
+    "message_todos", metadata,
+    Column("message_id", Text(), primary_key=True), Column("n", Integer(), primary_key=True),
+    Column("session_id", Text(), nullable=False), Column("words_json", Text()),
+    Column("line", Text()), Column("hurry", Text()),
+    Column("put_by", Text(), nullable=False), Column("put_at", Text(), nullable=False),
+    Column("struck_at", Text()), Column("struck_by", Text()), Column("why", Text()),
+    Column("ends_topic", Integer(), nullable=False, server_default="0"), Column("note", Text()),
+    Column("answered_delivery_id", Text()), Column("earlier_answers_json", Text()),
+)
+Index("ix_todos_open", message_todos.c.session_id, sqlite_where=text("struck_at IS NULL"))
+Index("ix_todos_answered", message_todos.c.answered_delivery_id, sqlite_where=text("answered_delivery_id IS NOT NULL"))
+Index("ix_todos_endings", message_todos.c.session_id, message_todos.c.struck_at, sqlite_where=text("ends_topic = 1"))
+Index("ix_todos_struck", message_todos.c.struck_at, sqlite_where=text("struck_at IS NOT NULL"))
+message_keeps = Table(
+    "message_keeps", metadata,
+    Column("person", Text(), primary_key=True), Column("message_id", Text(), primary_key=True),
+    Column("place", Text(), primary_key=True), Column("words_json", Text()),
+    Column("kept_at", Text(), nullable=False),
+)
+Index("ix_keeps_person", message_keeps.c.person, message_keeps.c.kept_at)
+Index("ix_keeps_message", message_keeps.c.message_id)
+
+
+# What messages say, and nothing else of them (``storage.message_search_words``). Triggers on ``messages`` keep it in step.
+message_search_words = Table(
+    "message_search_words", metadata,
+    Column("id", Integer, primary_key=True, nullable=False),
+    Column("message_id", Text, nullable=False, unique=True),
+    Column("text", Text, nullable=False),
+)
+message_search_words_state = Table(
+    "message_search_words_state", metadata,
     Column("id", Integer, primary_key=True, nullable=False),
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),
@@ -1728,6 +1880,9 @@ message_deliveries = Table(
     Column("turn_id", String, nullable=True),
     Column("turn_role", String, nullable=True),
     Column("turn_position", Integer, nullable=True),
+    # Where the words were said, when that is a partner's topic. ``session_id`` is
+    # always whose Turn takes them; NULL means they were said in its main chat.
+    Column("room_id", String, nullable=True),
     Column("current_attempt_id", String, nullable=True),
     Column("current_attempt_kind", String, nullable=True),
     Column("current_target_turn_id", String, nullable=True),
@@ -1983,6 +2138,56 @@ device_channel_links = Table(
     Index("ix_dcl_proof_witness", "binding", "instance_id", "pairing_epoch", "revoked_at", "last_seen"),
 )
 
+device_surface_links = Table(
+    "device_surface_links", metadata,
+    Column("surface_id", String, primary_key=True),
+    Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False),
+    Column("owner_subject", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("display_name", String, nullable=False),
+    Column("manifest", Text, nullable=False),
+    Column("bot", String, nullable=False),
+    Column("bot_agent_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("created_at", Integer, nullable=False),
+    Column("last_seen", Integer, nullable=False),
+    Column("revoked_at", Integer),
+)
+
+device_surface_credentials = Table(
+    "device_surface_credentials", metadata,
+    Column("digest", String, primary_key=True),
+    Column("surface_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+)
+
+device_surface_invitations = Table(
+    "device_surface_invitations", metadata,
+    Column("digest", String, primary_key=True),
+    Column("credential_digest", String, nullable=False, unique=True),
+    Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False),
+    Column("owner_subject", String, nullable=False),
+    Column("surface_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("display_name", String, nullable=False),
+    Column("bot", String, nullable=False),
+    Column("bot_agent_id", String, nullable=False),
+    Column("expires_at", Integer, nullable=False),
+)
+
+device_surface_requests = Table(
+    "device_surface_requests", metadata,
+    Column("surface_id", String, primary_key=True),
+    Column("request_id", String, primary_key=True),
+    Column("payload_digest", String, nullable=False),
+    Column("delivery_id", String),
+    Column("turn_id", String),
+    Column("created_at", Integer, nullable=False),
+)
+
 device_channel_link_kinds = Table(
     "device_channel_link_kinds", metadata,
     Column("binding", String, primary_key=True), Column("subject", String, primary_key=True),
@@ -2017,6 +2222,8 @@ browser_handover_grants = Table(
     Column("revision", Integer, nullable=False, server_default="0"),
     Column("ended_reason", String),
     Column("ended_at", Integer),
+    # Where its card stands, when the partner named a topic of its own. Never an authority.
+    Column("topic_id", String),
     Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
     Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
     Index("ix_browser_handover_grants_link", "link_epoch", "ended_reason"),
@@ -2502,6 +2709,14 @@ vault_auth_factors = Table(
     Column("updated_at", String, nullable=False),
     Column("last_used_at", String, nullable=True),
     Column("disabled_at", String, nullable=True),
+    Column("aaguid", String(36), nullable=True),
+    Column("provider_id", String(64), nullable=True),
+    Column("probe_salt", Text(), nullable=True),
+    Column("probe_fp", String(64), nullable=True),
+    Column("status", String(32), nullable=True),
+    Column("last_verified_at", String(), nullable=True),
+    Column("verified_surfaces_json", Text(), nullable=True),
+    Column("user_handle", Text(), nullable=True),
     UniqueConstraint("credential_id", name="uq_vault_auth_factors_credential_id"),
     Index("ix_vault_auth_factors_kind_rp", "kind", "rp_id", "disabled_at"),
 )

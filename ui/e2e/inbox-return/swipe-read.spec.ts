@@ -14,15 +14,31 @@ const open = async (page: Page) => {
   await expect(page.locator('[data-inbox-session-id]')).toHaveCount(60);
 };
 
-test('「Mark read」 sits at the bottom right of its card', async ({ page }) => {
+test('「Mark read」 takes the time\'s place on hover on desktop, and is hidden on touch phones', async ({ page, isMobile }) => {
   await open(page);
   const card = row(page, 1);
-  const button = card.getByRole('button', { name: copy('workbench.inbox.markRead') });
+  const button = page.locator('[data-flip-id="session-1"]').getByRole('button', { name: copy('workbench.inbox.markRead') });
   const outer = (await card.boundingBox())!;
+  if (isMobile) {
+    // On a touch phone, no visible button: sr-only (<= 1px) so swipe owns the row.
+    const inner = (await button.boundingBox())!;
+    expect(inner.width).toBeLessThanOrEqual(1);
+    return;
+  }
+  await card.hover();
   const inner = (await button.boundingBox())!;
-  // At the end of the card's last line, inside its 16 px padding and 1 px border.
-  expect(Math.abs(outer.x + outer.width - 17 - (inner.x + inner.width))).toBeLessThanOrEqual(1);
-  expect(Math.abs(outer.y + outer.height - 17 - (inner.y + inner.height))).toBeLessThanOrEqual(1);
+  // At the right end of line 2 inside the 12 px horizontal padding.
+  expect(Math.abs(outer.x + outer.width - 12 - (inner.x + inner.width))).toBeLessThanOrEqual(2);
+
+  // Clicking 「Mark read」 and switching to All shows 「Mark unread」 on hover for the now-read row.
+  await button.click();
+  await page.getByRole('tab', { name: copy('workbench.inbox.filterAll') }).click();
+  const readCard = row(page, 1);
+  await readCard.hover();
+  const unreadButton = page.locator('[data-flip-id="session-1"]').getByRole('button', { name: copy('workbench.inbox.markUnread') });
+  await expect(unreadButton).toBeVisible();
+  await unreadButton.click();
+  await expect(readCard.locator('[data-unread-count]')).toHaveText('1');
 });
 
 /** One finger from `from` through each point of `path`, 16 ms apart, held still for `hold` ms (while
@@ -79,6 +95,27 @@ test.describe('on a phone', () => {
     }
     await expect(page.getByTestId('chat-detail')).toHaveCount(0);
     await expect(row(page, 4)).toHaveCount(1);
+  });
+
+  test('a read row on the All tab swipes either way past 30% to mark unread (count 1), stays in place, and does not open', async ({ page }) => {
+    await open(page);
+    const cdp = await page.context().newCDPSession(page);
+    // Mark rows 2 and 3 read first, then switch to All so both stand there as read rows.
+    for (const id of [2, 3]) {
+      const box = await boxOf(page, id);
+      await drag(cdp, page, { x: box.x + box.width - 40, y: box.y + box.height / 2 }, steps(-box.width * 0.45, 0, 8), 300);
+      await expect(row(page, id)).toHaveCount(0);
+    }
+    await page.getByRole('tab', { name: copy('workbench.inbox.filterAll') }).click();
+    for (const [id, direction] of [[2, -1], [3, 1]] as const) {
+      const box = await boxOf(page, id);
+      await expect(row(page, id).locator('[data-unread-count]')).toHaveCount(0);
+      const from = { x: direction < 0 ? box.x + box.width - 40 : box.x + 40, y: box.y + box.height / 2 };
+      await drag(cdp, page, from, steps(direction * box.width * 0.45, 0, 8), 300);
+      await expect(row(page, id)).toHaveCount(1);
+      await expect(row(page, id).locator('[data-unread-count]')).toHaveText('1');
+    }
+    await expect(page.getByTestId('chat-detail')).toHaveCount(0);
   });
 
   test('a short swipe springs back: the card stays unread and does not open', async ({ page }) => {

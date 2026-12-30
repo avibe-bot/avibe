@@ -107,14 +107,14 @@ vi.mock('./HomeGreeting', () => ({
   HomeGreeting: () => <div data-testid="home-greeting" />,
 }));
 
-vi.mock('./useMainBot', () => ({
-  useMainBotRoute: () => ({
+vi.mock('./useNoModel', () => ({ useNoModel: () => false }));
+vi.mock('../workbench/bots/usePartnerRoute', () => ({
+  usePartnerRoute: () => ({
     agent: null,
     session: null,
     saving: false,
     change: vi.fn(),
   }),
-  useNoModel: () => false,
 }));
 
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
@@ -234,7 +234,7 @@ describe('MainBotHome LazyHomeGuide chunk-load recovery', () => {
     }
   });
 
-  it('passes no readHeldRevision to Composer and posts exact today bodies for typed and spoken sends (no held_revision)', async () => {
+  it('passes no readHeldRevisions to Composer and posts exact today bodies for typed and spoken sends (no held_revision)', async () => {
     mocks.loadHomeGuide.mockResolvedValueOnce(() => null);
     mocks.apiFetch.mockResolvedValue(new Response(JSON.stringify({ id: 'msg_home_1' }), { status: 200 }));
 
@@ -247,7 +247,7 @@ describe('MainBotHome LazyHomeGuide chunk-load recovery', () => {
     );
 
     expect(mocks.composerProps).not.toBeNull();
-    expect(mocks.composerProps!.readHeldRevision).toBeUndefined();
+    expect(mocks.composerProps!.readHeldRevisions).toBeUndefined();
 
     // Typed send -> exact body { text } without held_revision.
     await expect(mocks.composerProps!.onSend('Hello main', [], undefined, undefined)).resolves.toBe(true);

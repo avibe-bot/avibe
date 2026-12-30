@@ -1,12 +1,11 @@
 // The plus and a partner's topic, drawn by the shipped pages themselves on made-up data. The owner nodded
-// to this flow on 2026-12-25: the plus asks with whom, one tap on a face and he is in the topic; nothing
-// is chosen on the page behind it, and a topic with a partner has no model, no menu and no Show Page.
+// to this flow on 2026-12-25: the plus asks with whom, one tap on a face and he is in the topic. The new page
+// shows the partner's own model, as every chat with it does (2026-12-26).
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
 import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
-import { NewTopicPage } from '@/components/workbench/topics/NewTopicPage';
 
 import { frames } from '../../frame';
-import { demoBots, demoProjects, type WorkbenchFixtures } from '../../shell/fixtures';
+import { demoBots, demoProjects, session, type WorkbenchFixtures } from '../../shell/fixtures';
 import { SidebarColumn } from '../../shell/SidebarColumn';
 import { agentsApi } from '../../shell/teamFixtures';
 import { agentSays, chatFixtures, chatPhone, chatRoute, runningTurn, userSays } from '../chat/fixtures';
@@ -19,7 +18,13 @@ const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 const TOPIC_ID = 'topk7m2x9qf4c';
 const partner = demoBots[2];
 const shell: WorkbenchFixtures = { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true };
-const api = { ...agentsApi, '/api/config': { ...settingsConfig, language: undefined } };
+const api = {
+  ...agentsApi,
+  '/api/config': { ...settingsConfig, language: undefined },
+  [`/api/sessions/${partner.session_id}`]: session(partner.session_id, '', partner.display_name, {
+    agent_name: partner.agent_name, agent_backend: 'vibey', model: 'claude-opus-5-5', reasoning_effort: 'high',
+  }),
+};
 const asked = pick('飞书那边的语音消息丢了，帮我看看', 'Voice messages from Lark get lost. Can you look into it?');
 
 const topic = (running: boolean) => chatFixtures({
@@ -46,15 +51,49 @@ const topic = (running: boolean) => chatFixtures({
   extra: shell,
 });
 
-const newTopic = phoneShell('/topics/new', <NewTopicPage />);
+const EMPTY_PARTNER_ID = 'topempty1part';
+const EMPTY_TEMP_ID = 'ses_empty_temp';
+const emptyPartnerTopic = chatFixtures({
+  session: {
+    id: EMPTY_PARTNER_ID,
+    title: '',
+    visibility: 'topic',
+    partner: partner.handle,
+    project_id: null,
+    agent_name: partner.agent_name,
+    agent_backend: 'vibey',
+    model: 'claude-opus-5-5',
+    reasoning_effort: 'high',
+    metadata: { partner: partner.handle, opened_empty_by: 'local' },
+  },
+  messages: [],
+  api: { ...api, [`/api/sessions/${EMPTY_PARTNER_ID}/browser-handovers`]: { handovers: [] } },
+  extra: shell,
+});
+const emptyTempTopic = chatFixtures({
+  session: {
+    id: EMPTY_TEMP_ID,
+    title: '',
+    visibility: 'foreground',
+    project_id: null,
+    agent_name: 'vibey',
+    agent_backend: 'vibey',
+    model: 'claude-opus-5-5',
+    reasoning_effort: 'high',
+    metadata: { opened_empty_by: 'local' },
+  },
+  messages: [],
+  api: { ...api, [`/api/sessions/${EMPTY_TEMP_ID}/browser-handovers`]: { handovers: [] } },
+  extra: shell,
+});
 const phone = { width: 390, height: 844, status: 'shipped' as const };
 
 const designFrames = frames([
   { name: 'phone-with-whom', title: '手机 · 加号：和谁聊', ...phone, route: '/projects', fixtures: workbenchFixtures(api, shell), click: ['[data-topics-plus]'], render: phoneShell('/projects', <ProjectsPage />) },
-  { name: 'phone-new-partner', title: '手机 · 点了头像之后：头像和名字，输入框已经就绪', ...phone, route: `/topics/new?with=${partner.handle}`, fixtures: chatFixtures({ api, extra: shell }), render: newTopic },
-  { name: 'phone-new-temporary', title: '手机 · 临时 Agent 的那一页：只有模型在它本来的地方', ...phone, route: '/topics/new', fixtures: chatFixtures({ api, extra: shell }), render: newTopic },
+  { name: 'phone-new-partner', title: '手机 · 点了头像之后：直接进话题页，头像、⋯ 和展示页都在', ...phone, route: chatRoute(EMPTY_PARTNER_ID), fixtures: emptyPartnerTopic, render: chatPhone },
+  { name: 'phone-new-temporary', title: '手机 · 临时 Agent 的空话题：完整对话页，模型就绪', ...phone, route: chatRoute(EMPTY_TEMP_ID), fixtures: emptyTempTopic, render: chatPhone },
   { name: 'phone-partner-topic', title: '手机 · 和伙伴的话题：标题下面是伙伴的名字，回答带按钮', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(false), render: chatPhone },
-  { name: 'phone-partner-busy', title: '手机 · 伙伴正在忙', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(true), render: chatPhone },
+  { name: 'phone-partner-busy', title: '手机 · 伙伴正在忙：这里不说，它的工作只在主话题里', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(true), render: chatPhone },
   {
     name: 'sidebar-with-whom', title: '桌面 · 侧边栏的加号：和谁聊', width: 420, height: 640, status: 'shipped', route: '/',
     fixtures: workbenchFixtures(api, shell),

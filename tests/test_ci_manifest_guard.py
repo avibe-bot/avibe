@@ -20,26 +20,23 @@ import pytest
 from scripts import ci_manifest_guard as guard
 
 
-def test_npm_publish_uses_only_the_admitted_dispatch_commit(tmp_path: Path) -> None:
+def test_npm_publish_runs_only_on_the_master_commit(tmp_path: Path) -> None:
     path = Path(__file__).resolve().parents[1] / ".github/workflows/publish_npm.yml"
     workflow = guard.read_yaml(path)
     assert workflow["on"] == {"workflow_dispatch": ""}
-    assert "inputs.ref" not in path.read_text()
     job = workflow["jobs"]["publish"]
     assert job["environment"] == "npm"
-    admission, checkout, *_ = job["steps"]
+    admission, resolve, checkout, *_ = job["steps"]
     assert admission["name"] == "Validate npm publish ref"
-    assert "if" not in admission and "continue-on-error" not in admission
+    assert not {"if", "continue-on-error"} & {*admission, *resolve}
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["ref"] == "${{ github.sha }}"
 
     bash = shutil.which("bash")
     assert bash, "the npm publish guard runs on the Ubuntu runner with bash"
     for ref, allowed in (
-        ("refs/heads/master", True), ("refs/tags/v12.3.45", True),
-        ("refs/heads/topic", False), ("refs/heads/v1.2.3", False),
-        ("refs/tags/master", False), ("refs/tags/v1.2.3rc1", False),
-        ("refs/tags/v1x2x3", False), ("refs/pull/1/merge", False),
+        ("refs/heads/master", True), ("refs/heads/topic", False), ("refs/tags/master", False),
+        ("refs/tags/v12.3.45", False), ("refs/heads/v1.2.3", False), ("refs/pull/1/merge", False),
     ):
         result = subprocess.run(
             [bash, "-e", "-c", admission["run"]], cwd=tmp_path, timeout=5,
@@ -50,11 +47,27 @@ def test_npm_publish_uses_only_the_admitted_dispatch_commit(tmp_path: Path) -> N
             assert "::error::" in result.stdout, ref
 
 
+@pytest.mark.parametrize(("tag", "on_pypi", "version"), [
+    ("v12.3.45", True, "12.3.45"), ("v12.3.45", False, None),
+    ("v1.2.3rc1", True, None), ("gh-v1.2.3", True, None), ("v1x2x3", True, None), ("", True, None),
+])
+def test_npm_publish_resolves_only_an_official_release_on_pypi(tmp_path: Path, tag: str, on_pypi: bool, version: str | None) -> None:
+    path = Path(__file__).resolve().parents[1] / ".github/workflows/publish_npm.yml"
+    resolve, = [s for s in guard.read_yaml(path)["jobs"]["publish"]["steps"] if s.get("name") == "Resolve the latest official release"]
+    put(tmp_path, "bin/gh", f'#!/bin/sh\n[ "$2" = repos/o/r/releases/latest ] && echo "{tag}"\n').chmod(0o755)
+    put(tmp_path, "bin/curl", f'#!/bin/sh\nfor url; do :; done\n[ "$url" = https://pypi.org/pypi/avibe-os/12.3.45/json ] && {str(on_pypi).lower()}\n').chmod(0o755)
+    environment = put(tmp_path, "environment", "")
+    env = {"GITHUB_REPOSITORY": "o/r", "GITHUB_ENV": str(environment), "PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin"}
+    result = subprocess.run([shutil.which("bash"), "-e", "-c", resolve["run"]], cwd=tmp_path, env=env, timeout=5, capture_output=True)
+    assert (result.returncode == 0) == (version is not None)
+    assert environment.read_text() == (f"VERSION={version}\n" if version else "")
+
+
 def test_npm_publish_pins_the_trusted_publishing_cli() -> None:
     path = Path(__file__).resolve().parents[1] / ".github/workflows/publish_npm.yml"
     steps = guard.read_yaml(path)["jobs"]["publish"]["steps"]
     install, = [step for step in steps if "npm install -g" in step.get("run", "")]
-    publish, = [step for step in steps if step.get("run", "").startswith("npm publish ")]
+    publish, = [step for step in steps if "npm publish --" in step.get("run", "")]
     assert steps.index(install) < steps.index(publish)
     assert "if" not in install and "continue-on-error" not in install
     download, verify, bootstrap, refresh, check = install["run"].strip().splitlines()
@@ -66,6 +79,22 @@ def test_npm_publish_pins_the_trusted_publishing_cli() -> None:
     assert bootstrap == "npm install -g --ignore-scripts --offline ./npm.tgz"
     assert refresh == "hash -r"
     assert check == f'test "$(npm --version)" = "{match[1]}"'
+
+
+@pytest.mark.parametrize(("current", "publishes"), [
+    ("2.2.15", True), ("3.2.9", True), ("3.2.15", False), ("3.2.16", False), ("3.10.0", False), ("", None),
+])
+def test_npm_publish_only_moves_the_version_forward(tmp_path: Path, current: str, publishes: bool | None) -> None:
+    path = Path(__file__).resolve().parents[1] / ".github/workflows/publish_npm.yml"
+    publish, = [s for s in guard.read_yaml(path)["jobs"]["publish"]["steps"] if s.get("name") == "Publish @avibe/cli"]
+    put(tmp_path, "bin/npm", f'#!/bin/sh\necho "$*" >> "$CALLS"\n[ "$1" != view ] || {{ echo "{current}"; [ -n "{current}" ]; }}\n').chmod(0o755)
+    calls = tmp_path / "calls"
+    env = {"VERSION": "3.2.15", "CALLS": str(calls), "PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin"}
+    result = subprocess.run([shutil.which("bash"), "-e", "-c", publish["run"]], cwd=tmp_path, env=env, timeout=5)
+    assert (result.returncode == 0) == (publishes is not None)  # An unreadable registry fails closed.
+    assert calls.read_text().splitlines() == ["view @avibe/cli dist-tags.latest", *([
+        "version 3.2.15 --no-git-tag-version --allow-same-version", "publish --access public",
+    ] if publishes else [])]
 
 
 def put(root: Path, name: str, content: str) -> Path:

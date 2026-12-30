@@ -4,7 +4,7 @@ A Bot’s permanent Session is its conversation with the owner. An ordinary
 Session may instead return a result to a dispatcher. Do not extend eligibility
 until the recipient of that result is defined. No IM rooms or inherited history.
 
-The owner-only topic switch (`GET`/`PUT /api/settings/experimental/topic-list`)
+The Member-floor (Owner or Member) topic switch (`GET`/`PUT /api/settings/experimental/topic-list`)
 also controls prospective revision recording. Existing enabled topic settings
 without a generation use `initial`. Off to on rotates it in the same write as
 placement changes. The UI writes the setting; the controller reads it under
@@ -125,6 +125,29 @@ keeps the route of its source. Follow at most eight predecessor Turns in the
 same Session; unreadable, missing or excessive ancestry prevents editing.
 A refused steer still carries its original snapshot when it is queued.
 Work that an IM Turn started itself, a delegated run, a Task or a Watch, comes back as an ordinary Harness input without a stored link to its origin; the Bot can change its message in that later Turn.
+
+## Taking back a file or a picture
+
+A message with a file or a picture cannot be changed, but it can be taken back
+(Product, 2026-12-28). It has no version until then: it gets its first one in
+the write that takes it back. A card or a request for a secret in it, or a Turn
+whose words went to a chat app too, still holds it.
+
+Its links are closed in the same write (`media_objects.expires_at`), for every
+reader and for the file, its details and both previews. The file on the disk
+stays, and so does the Agent's memory, which asks `revoked_at` alone. One file
+has one link in a chat, so the link stays open while another message shows it
+too, and where more than 1,000 rows stand since it was made: then it was made
+for an earlier one. A new message that shows the file opens the same link
+again. A message before which he went back shows nothing. A link of
+another chat is never touched, nor that of a file a person gave.
+
+Not undone: who has it open keeps what he sees, and a picture of the work steps
+that had the same link is no longer shown there. A version before this one does
+not ask `expires_at`: there the link opens again, the message stays taken back.
+
+A person has no way to take back a message that was delivered. One that still
+waits can be removed, with a file or without.
 
 ## Before enabling
 

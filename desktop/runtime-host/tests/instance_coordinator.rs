@@ -6,7 +6,7 @@ use avibe_runtime_host::instance_client::{
     coordinator::{ClientView, Coordinator},
     protocol::*,
     storage::{ConnectionStore, Credentials},
-    transport::{Epoch, Request, Response, Transport},
+    transport::{Epoch, NativeRendezvous, Request, Response, Transport, DIRECT_RENDEZVOUS_PATH},
 };
 use reqwest::header::{HeaderMap, LOCATION, SET_COOKIE};
 use serde_json::{json, Value};
@@ -70,6 +70,18 @@ impl Transport for Http {
             };
             assert_eq!(request.body.as_ref(), Some(&expected));
         }
+        if path == DIRECT_RENDEZVOUS_PATH {
+            assert_eq!(request.method, reqwest::Method::POST);
+            assert_eq!(request.url.as_str(), "https://one.avibe.bot/api/direct/rendezvous");
+            assert_eq!(request.headers["origin"], "https://one.avibe.bot");
+            assert!(request.headers["x-vibe-csrf-token"].is_sensitive());
+            assert!(request.headers["x-vibe-csrf-token"] == "csrf-before-navigation");
+            assert!(request.headers["cookie"]
+                .to_str()
+                .unwrap()
+                .contains("__Host-vibe_remote_session=instance-only"));
+            assert!(!request.headers["cookie"].to_str().unwrap().contains("private-account"));
+        }
         if request.method == reqwest::Method::DELETE {
             return Ok(response(200, json!({}), None));
         }
@@ -131,6 +143,7 @@ struct Private(
     AtomicBool,
     Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     AtomicBool,
+    Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 );
 impl Credentials for Private {
     fn read(&self, id: &str) -> Result<Option<Vec<u8>>, ClientError> {
@@ -156,6 +169,10 @@ impl Credentials for Private {
         if self.2.load(Ordering::SeqCst) {
             return Err(ClientError::new("credentials_unavailable"));
         }
+        if let Some((entered, release)) = self.5.lock().unwrap().take() {
+            let _ = entered.send(());
+            release.recv().unwrap();
+        }
         self.0.lock().unwrap().remove(id);
         Ok(())
     }
@@ -180,8 +197,21 @@ struct View {
     /// The instance's view cannot be shown, after the one before it was
     /// already retired: the opening fails past the point of going back.
     open_failure: AtomicBool,
+    probe_before_commit: AtomicBool,
+    creating: Mutex<Option<Arc<Notify>>>,
+    retiring_creation: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
+    navigation: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
+    finalizing: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
+    terminal_epoch: Mutex<Option<u64>>,
+    loading: Mutex<Option<std::sync::Weak<Coordinator>>>,
+    local_view: Mutex<Option<LocalView>>,
     /// What the page does on a change, as it runs; `true` once it has acted.
     on_changed: Mutex<Option<ChangeHandler>>,
+}
+struct LocalView {
+    client: std::sync::Weak<Coordinator>,
+    owner: Option<u64>,
+    shown: Arc<Notify>,
 }
 type ChangeHandler = Box<dyn FnMut(&ClientState) -> bool + Send>;
 #[async_trait]
@@ -229,10 +259,15 @@ impl ClientView for View {
             release.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         }
     }
-    fn terminal_commit(&self, _: &Epoch) -> bool {
-        self.open_failure.load(Ordering::SeqCst)
+    fn terminal_commit(&self, epoch: &Epoch) -> bool {
+        self.open_failure.load(Ordering::SeqCst) || *self.terminal_epoch.lock().unwrap() == Some(epoch.value)
     }
     async fn abort_commit(&self, _: Epoch) -> Result<(), ClientError> {
+        let creating = self.retiring_creation.lock().unwrap().take();
+        if let Some((entered, released)) = creating {
+            entered.notify_one();
+            released.await.unwrap();
+        }
         if self.abort_uses_settle.load(Ordering::SeqCst) {
             self.settle_retired()
                 .await
@@ -245,25 +280,70 @@ impl ClientView for View {
         epoch: Epoch,
         target: ClientTarget,
         _: Vec<cookie::Cookie<'static>>,
+        rendezvous: NativeRendezvous,
     ) -> Result<(), ClientError> {
         epoch.check()?;
+        if self.probe_before_commit.load(Ordering::SeqCst) {
+            assert_eq!(rendezvous.account(), "account-a");
+            let (status, _) = rendezvous
+                .ask(json!({"version":1,"client_endpoint_id":"a".repeat(64)}))
+                .await?;
+            assert_eq!(status, 200);
+        }
         if self.open_failure.load(Ordering::SeqCst) {
             return Err(ClientError::new("window_unavailable"));
         }
+        let creating = self.creating.lock().unwrap().take();
+        if let Some(creating) = creating {
+            creating.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let loading = self.loading.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+        if let Some(client) = &loading {
+            client.switch_loading_workbench(&epoch);
+        }
+        let navigation = self.navigation.lock().unwrap().take();
+        if let Some((entered, release)) = navigation {
+            entered.notify_one();
+            release.await.map_err(|_| ClientError::new("window_unavailable"))?;
+        }
+        let finalizing = self.finalizing.lock().unwrap().take();
+        if let Some((entered, release)) = finalizing {
+            loading.unwrap().begin_terminal_view(&epoch, || {
+                *self.terminal_epoch.lock().unwrap() = Some(epoch.value);
+            })?;
+            entered.notify_one();
+            release.await.map_err(|_| ClientError::new("window_unavailable"))?;
+        }
+        epoch.check()?;
         self.committed.lock().unwrap().push(target);
         Ok(())
     }
     async fn restore(
         &self,
-        _: Epoch,
+        epoch: Epoch,
         target: ClientTarget,
         destination: RestoreDestination,
     ) -> Result<(), ClientError> {
+        if let Some(local) = self.local_view.lock().unwrap().as_mut() {
+            assert!(target.is_local());
+            local.client.upgrade().unwrap().presentation_epoch(epoch.value)?;
+            local.owner = Some(local.owner.map_or(epoch.value, |owner| owner.max(epoch.value)));
+            local.shown.notify_one();
+        }
         self.restored.lock().unwrap().push(target);
         self.destinations.lock().unwrap().push(destination);
         Ok(())
     }
-    async fn signed_out(&self, _: Epoch, _: ClientTarget, _: bool) -> Result<(), ClientError> {
+    async fn signed_out(&self, epoch: Epoch, _: ClientTarget, cleanup_failed: bool) -> Result<(), ClientError> {
+        if let Some(local) = self.local_view.lock().unwrap().as_mut() {
+            if local.owner.is_some_and(|owner| owner <= epoch.value) {
+                local.owner = None;
+            }
+            if !cleanup_failed && local.client.upgrade().unwrap().presentation_epoch(epoch.value).is_ok() {
+                local.owner = Some(epoch.value);
+            }
+        }
         self.signout_reached_view.notify_one();
         if self.retirement_failure.load(Ordering::SeqCst) {
             Err(ClientError::new("window_unavailable"))
@@ -1365,8 +1445,12 @@ async fn cancel_during_catalog_refresh_never_sends_remote_authorization() {
     entered.notified().await;
     let cancel = action(&f.client, ClientAction::Cancel).await;
     assert!(cancel.ok);
-    release.send(response(200, signed_in(), None)).ok().unwrap();
-    assert_eq!(selection.await.unwrap().error.unwrap().code, "stale_generation");
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(1), selection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.error.unwrap().code, "stale_generation");
+    assert!(release.send(response(200, signed_in(), None)).is_err());
     assert!(f.client.state().connection.committed.is_local());
     assert!(f.view.committed.lock().unwrap().is_empty());
     assert!(!f.http.calls.lock().unwrap().iter().any(|path| path == "/auth/login"));
@@ -2003,6 +2087,480 @@ fn ready(account: &str, id: &str) -> Response {
 }
 async fn select(f: &Fixture, id: &str) -> ClientReply {
     action(&f.client, ClientAction::SelectInstance { instance_id: id.into() }).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn switch_timeout_and_escape_keeps_the_current_view_and_cancels_authentication() {
+    let f = fixture(vec![]);
+    let catalog = catalog("account-a", &["one"]);
+    sign_in(&f, catalog).await;
+    let (late, held) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", Reply::Held(held, entered.clone())));
+    let client = f.client.clone();
+    let opening = tokio::spawn(async move {
+        action(
+            &client,
+            ClientAction::SelectInstance {
+                instance_id: "one".into(),
+            },
+        )
+        .await
+    });
+    entered.notified().await;
+    let before = f.client.state();
+    assert_eq!(before.instance_switch.as_ref().unwrap().phase, SwitchPhase::Verifying);
+    assert!(!before.instance_switch.as_ref().unwrap().slow);
+    assert!(before.runtime_projection().get("instance_switch").is_none());
+    tokio::time::advance(std::time::Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    let slow = f.client.state();
+    assert!(slow.instance_switch.as_ref().unwrap().slow);
+    assert_eq!(slow.generation, before.generation);
+    assert!(slow.revision > before.revision);
+    assert!(!opening.is_finished());
+    tokio::time::advance(std::time::Duration::from_secs(36)).await;
+    let answer = opening.await.unwrap();
+    assert_eq!(answer.error.unwrap().code, "instance_switch_timeout");
+    assert!(answer.state.connection.committed.is_local());
+    assert!(answer.state.generation > before.generation);
+    assert_eq!(
+        answer.state.instance_switch.unwrap().error_code.as_deref(),
+        Some("instance_switch_timeout")
+    );
+    assert!(late.send(ready("account-a", "one")).is_err());
+    assert!(f.view.committed.lock().unwrap().is_empty());
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    assert!(f.client.state().instance_switch.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_switch_releases_resources_on_retry_or_return_to_this_computer() {
+    for retry in [false, true] {
+        let f = fixture(vec![]);
+        let catalog = catalog("account-a", &["one"]);
+        sign_in(&f, catalog.clone()).await;
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .extend(selection(&catalog, "one", Reply::Ready(ready("account-a", "one"))));
+        let (late_navigation, waiting_for_navigation) = oneshot::channel();
+        let entered = Arc::new(Notify::new());
+        *f.view.loading.lock().unwrap() = Some(Arc::downgrade(&f.client));
+        *f.view.navigation.lock().unwrap() = Some((entered.clone(), waiting_for_navigation));
+        let client = f.client.clone();
+        let old = tokio::spawn(async move {
+            action(
+                &client,
+                ClientAction::SelectInstance {
+                    instance_id: "one".into(),
+                },
+            )
+            .await
+        });
+        entered.notified().await;
+        assert_eq!(
+            f.client.state().instance_switch.unwrap().phase,
+            SwitchPhase::LoadingWorkbench
+        );
+        assert!(f.view.states.lock().unwrap().iter().any(|state| state
+            .instance_switch
+            .as_ref()
+            .is_some_and(|switch| switch.phase == SwitchPhase::Connecting)));
+        if retry {
+            tokio::time::advance(std::time::Duration::from_secs(9)).await;
+            tokio::task::yield_now().await;
+            f.http
+                .replies
+                .lock()
+                .unwrap()
+                .extend(selection(&catalog, "one", Reply::Ready(ready("account-a", "one"))));
+        }
+        let next = action(
+            &f.client,
+            if retry {
+                ClientAction::RetryInstanceSwitch
+            } else {
+                ClientAction::ReturnLocal
+            },
+        )
+        .await;
+        assert!(next.ok, "{:?}", next.error);
+        assert!(next.state.instance_switch.is_none());
+        assert_eq!(old.await.unwrap().error.unwrap().code, "stale_generation");
+        assert!(late_navigation.send(()).is_err());
+        assert_eq!(next.state.connection.committed.is_local(), !retry);
+        assert_eq!(f.view.committed.lock().unwrap().len(), usize::from(retry));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_is_withdrawn_at_view_finalization_but_return_still_cancels() {
+    let f = fixture(vec![]);
+    let catalog = catalog("account-a", &["one"]);
+    sign_in(&f, catalog.clone()).await;
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&catalog, "one", Reply::Ready(ready("account-a", "one"))));
+    let (loaded, loading) = oneshot::channel();
+    let navigated = Arc::new(Notify::new());
+    let (reveal, replacing) = oneshot::channel();
+    let finalizing = Arc::new(Notify::new());
+    *f.view.loading.lock().unwrap() = Some(Arc::downgrade(&f.client));
+    *f.view.navigation.lock().unwrap() = Some((navigated.clone(), loading));
+    *f.view.finalizing.lock().unwrap() = Some((finalizing.clone(), replacing));
+    let client = f.client.clone();
+    let opening = tokio::spawn(async move {
+        action(
+            &client,
+            ClientAction::SelectInstance {
+                instance_id: "one".into(),
+            },
+        )
+        .await
+    });
+    navigated.notified().await;
+    tokio::time::advance(std::time::Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    let slow = f.client.state();
+    assert!(slow
+        .instance_switch
+        .as_ref()
+        .is_some_and(|item| item.slow && item.retryable));
+    loaded.send(()).unwrap();
+    finalizing.notified().await;
+    let committing = f.client.state();
+    assert_eq!(committing.generation, slow.generation);
+    assert!(committing.revision > slow.revision);
+    assert!(committing
+        .instance_switch
+        .as_ref()
+        .is_some_and(|item| item.slow && !item.retryable));
+    let retry = action(&f.client, ClientAction::RetryInstanceSwitch).await;
+    assert_eq!(retry.error.unwrap().code, "invalid_action");
+    assert_eq!(retry.state.generation, slow.generation);
+    let local = action(&f.client, ClientAction::ReturnLocal).await;
+    assert!(local.ok);
+    assert!(local.state.connection.committed.is_local());
+    assert!(local.state.instance_switch.is_none());
+    assert_eq!(opening.await.unwrap().error.unwrap().code, "stale_generation");
+    assert!(reveal.send(()).is_err());
+    assert!(f.view.committed.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_counts_from_acceptance_while_an_old_native_creation_retires() {
+    use std::time::Duration;
+    let f = fixture(vec![]);
+    let catalog = catalog("account-a", &["one"]);
+    sign_in(&f, catalog.clone()).await;
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&catalog, "one", Reply::Ready(ready("account-a", "one"))));
+    let creating = Arc::new(Notify::new());
+    let retiring = Arc::new(Notify::new());
+    let (registered, registration) = oneshot::channel();
+    *f.view.creating.lock().unwrap() = Some(creating.clone());
+    *f.view.retiring_creation.lock().unwrap() = Some((retiring.clone(), registration));
+    let client = f.client.clone();
+    let old = tokio::spawn(async move {
+        action(
+            &client,
+            ClientAction::SelectInstance {
+                instance_id: "one".into(),
+            },
+        )
+        .await
+    });
+    creating.notified().await;
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    let client = f.client.clone();
+    let retry = tokio::spawn(async move { action(&client, ClientAction::RetryInstanceSwitch).await });
+    retiring.notified().await;
+    assert!(f
+        .client
+        .state()
+        .instance_switch
+        .is_some_and(|p| p.phase == SwitchPhase::Verifying && p.retrying && !p.slow));
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    assert!(f
+        .client
+        .state()
+        .instance_switch
+        .is_some_and(|p| p.phase == SwitchPhase::Verifying && p.slow));
+    tokio::time::advance(Duration::from_secs(36)).await;
+    let reply = tokio::time::timeout(Duration::from_secs(1), retry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.error.unwrap().code, "instance_switch_timeout");
+    assert!(reply.state.connection.committed.is_local());
+    assert!(!old.is_finished());
+    registered.send(()).unwrap();
+    assert_eq!(old.await.unwrap().error.unwrap().code, "stale_generation");
+    assert!(f.view.committed.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn switch_timeout_and_back_restore_local_before_a_held_credential_write_finishes() {
+    use std::time::Duration;
+    for back in [false, true] {
+        let f = fixture(vec![]);
+        let catalog = catalog("account-a", &["one"]);
+        sign_in(&f, catalog.clone()).await;
+        let before = f.private.0.lock().unwrap().clone();
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .extend(selection(&catalog, "one", Reply::Ready(ready("account-a", "one"))));
+        let (finished, finalization) = oneshot::channel();
+        let finalizing = Arc::new(Notify::new());
+        *f.view.loading.lock().unwrap() = Some(Arc::downgrade(&f.client));
+        *f.view.finalizing.lock().unwrap() = Some((finalizing.clone(), finalization));
+        let (entered, mut writing) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        *f.private.1.lock().unwrap() = Some((entered, held));
+        let client = f.client.clone();
+        let opening = tokio::spawn(async move {
+            action(
+                &client,
+                ClientAction::SelectInstance {
+                    instance_id: "one".into(),
+                },
+            )
+            .await
+        });
+        finalizing.notified().await;
+        finished.send(()).unwrap();
+        while writing.try_recv() == Err(oneshot::error::TryRecvError::Empty) {
+            tokio::task::yield_now().await;
+        }
+        let returning = if back {
+            let client = f.client.clone();
+            Some(tokio::spawn(
+                async move { action(&client, ClientAction::ReturnLocal).await },
+            ))
+        } else {
+            tokio::time::advance(Duration::from_secs(45)).await;
+            None
+        };
+        let mut restored_while_held = false;
+        for _ in 0..64 {
+            if f.view.restored.lock().unwrap().iter().any(ClientTarget::is_local) {
+                restored_while_held = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+        if let Some(returning) = returning {
+            assert!(returning.await.unwrap().ok);
+        }
+        let reply = opening.await.unwrap();
+        assert!(
+            restored_while_held,
+            "local view still waited for credential I/O (Back={back})"
+        );
+        assert_eq!(
+            reply.error.unwrap().code,
+            if back {
+                "stale_generation"
+            } else {
+                "instance_switch_timeout"
+            }
+        );
+        assert_eq!(*f.private.0.lock().unwrap(), before);
+        assert!(f.store.load("unused").unwrap().last_committed.is_local());
+    }
+}
+
+#[tokio::test]
+async fn back_owns_the_reused_local_view_while_an_older_signout_erases_credentials() {
+    use std::time::Duration;
+    let f = fixture(vec![]);
+    sign_in(&f, catalog("account-a", &["one"])).await;
+    assert_eq!(f.client.state().account.status, AccountStatus::SignedIn);
+    assert_eq!(f.private.0.lock().unwrap().len(), 1);
+    let shown = Arc::new(Notify::new());
+    *f.view.local_view.lock().unwrap() = Some(LocalView {
+        client: Arc::downgrade(&f.client),
+        owner: Some(f.client.presentation_owner()),
+        shown: shown.clone(),
+    });
+
+    let (entered, erasing) = oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    *f.private.5.lock().unwrap() = Some((entered, hold));
+    let client = f.client.clone();
+    let signout = tokio::spawn(async move { action(&client, ClientAction::SignOut { intent_id: None }).await });
+    tokio::time::timeout(Duration::from_secs(5), erasing)
+        .await
+        .expect("sign-out did not enter erasure")
+        .unwrap();
+    let signout_owner = f.client.presentation_owner();
+
+    let client = f.client.clone();
+    let back = tokio::spawn(async move { action(&client, ClientAction::ReturnLocal).await });
+    // The view can be shown immediately; the RPC receipt still waits for storage.
+    let shown_while_erasing = tokio::time::timeout(Duration::from_secs(5), shown.notified()).await;
+    let back_owner = f.client.presentation_owner();
+    release.send(()).unwrap();
+    shown_while_erasing.expect("Back waited for sign-out's credential erasure");
+    assert!(back_owner > signout_owner);
+    let back = back.await.unwrap();
+    assert!(back.ok, "{:?}", back.error);
+    let signout = signout.await.unwrap();
+    assert!(signout.ok, "{:?}", signout.error);
+
+    assert_eq!(
+        f.view.local_view.lock().unwrap().as_ref().unwrap().owner,
+        Some(back_owner)
+    );
+    assert!(f.private.0.lock().unwrap().is_empty());
+    let state = action(&f.client, ClientAction::GetState).await;
+    assert!(state.ok, "{:?}", state.error);
+    assert!(state.state.connection.committed.is_local());
+    assert_eq!(state.state.connection.status, ConnectionStatus::Local);
+    assert_eq!(state.state.account.status, AccountStatus::SignedOut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_consent_save_does_not_refill_the_switch_budget() {
+    use std::time::Duration;
+    let f = fixture(vec![]);
+    let catalog = catalog("account-a", &["one"]);
+    sign_in(&f, catalog.clone()).await;
+    let (grant_consent, held_consent) = oneshot::channel();
+    let asked = Arc::new(Notify::new());
+    let (send_ready, held_ready) = oneshot::channel();
+    let waiting = Arc::new(Notify::new());
+    let mut replies = selection(&catalog, "one", Reply::Held(held_ready, waiting.clone()));
+    replies.insert(
+        2,
+        (
+            "/api/desktop/instance-authorization",
+            Reply::Held(held_consent, asked.clone()),
+        ),
+    );
+    f.http.replies.lock().unwrap().extend(replies);
+    let client = f.client.clone();
+    let opening = tokio::spawn(async move {
+        action(
+            &client,
+            ClientAction::SelectInstance {
+                instance_id: "one".into(),
+            },
+        )
+        .await
+    });
+    asked.notified().await;
+    tokio::time::advance(Duration::from_secs(32)).await;
+    f.private.4.store(true, Ordering::SeqCst);
+    assert!(grant_consent
+        .send(response(
+            200,
+            json!({
+                "status":"consent_required","scope":"openid",
+                "account":{"id":"account-a"},"instance":{"id":"one","host":"one.avibe.bot"}
+            }),
+            None
+        ))
+        .is_ok());
+    let result = opening.await.unwrap();
+    assert!(!result.ok);
+    assert!(result.state.consent.is_some());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let client = f.client.clone();
+    let approved = tokio::spawn(async move { action(&client, ClientAction::DecideConsent { approve: true }).await });
+    waiting.notified().await;
+    tokio::time::advance(Duration::from_secs(13)).await;
+    let answer = tokio::time::timeout(Duration::from_millis(10), approved)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.error.unwrap().code, "instance_switch_timeout");
+    assert!(send_ready.send(ready("account-a", "one")).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn switch_consent_pauses_machine_time_and_late_navigation_can_still_commit() {
+    let f = fixture(vec![]);
+    let catalog = catalog("account-a", &["one"]);
+    sign_in(&f, catalog.clone()).await;
+    let mut replies = selection(&catalog, "one", Reply::Ready(ready("account-a", "one")));
+    replies.insert(
+        2,
+        (
+            "/api/desktop/instance-authorization",
+            ok(json!({
+                "status":"consent_required","scope":"openid",
+                "account":{"id":"account-a"},"instance":{"id":"one","host":"one.avibe.bot"}
+            })),
+        ),
+    );
+    f.http.replies.lock().unwrap().extend(replies);
+    assert!(select(&f, "one").await.ok);
+    assert!(f.client.state().consent.is_some());
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert!(f.client.state().consent.is_some());
+    let (finish, held) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    *f.view.loading.lock().unwrap() = Some(Arc::downgrade(&f.client));
+    *f.view.navigation.lock().unwrap() = Some((entered.clone(), held));
+    let client = f.client.clone();
+    let approve = tokio::spawn(async move { action(&client, ClientAction::DecideConsent { approve: true }).await });
+    entered.notified().await;
+    assert!(!f.client.state().instance_switch.unwrap().slow);
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+    assert!(f.client.state().instance_switch.unwrap().slow);
+    finish.send(()).unwrap();
+    let answer = approve.await.unwrap();
+    assert!(answer.ok, "{:?}", answer.error);
+    assert_eq!(answer.state.connection.status, ConnectionStatus::RemoteConnected);
+    assert!(answer.state.instance_switch.is_none());
+}
+
+#[tokio::test]
+async fn only_verified_instance_sessions_can_ask_before_workbench_commit() {
+    for (verified, csrf_in_jar) in [(false, false), (true, false), (true, true)] {
+        let f = fixture(vec![]);
+        let catalog = catalog("account-a", &["one"]);
+        sign_in(&f, catalog.clone()).await;
+        f.view.probe_before_commit.store(true, Ordering::SeqCst);
+        let mut session = ready(if verified { "account-a" } else { "different-account" }, "one");
+        let csrf_cookie = "vibe_csrf_token=csrf-before-navigation; Secure; Path=/";
+        if csrf_in_jar {
+            session.headers.append(SET_COOKIE, csrf_cookie.parse().unwrap());
+        }
+        let mut answers = selection(&catalog, "one", Reply::Ready(session));
+        if verified {
+            if !csrf_in_jar {
+                answers.push((
+                    "/api/csrf-token",
+                    Reply::Ready(response(200, json!({}), Some(csrf_cookie))),
+                ));
+            }
+            answers.push((DIRECT_RENDEZVOUS_PATH, ok(json!({"status":"ready"}))));
+        }
+        f.http.replies.lock().unwrap().extend(answers);
+        let opened = select(&f, "one").await;
+        assert_eq!(opened.ok, verified);
+        assert_eq!(f.view.committed.lock().unwrap().len(), usize::from(verified));
+        assert!(f.http.replies.lock().unwrap().is_empty());
+    }
 }
 
 async fn selected_for_update() -> Fixture {
@@ -2943,8 +3501,12 @@ async fn instance_order_follows_committed_opens_per_account_on_this_device() {
     });
     entered.notified().await;
     assert!(action(&f.client, ClientAction::Cancel).await.ok);
-    assert!(finish.send(ready("account-a", "one")).is_ok());
-    assert_eq!(fenced.await.unwrap().error.unwrap().code, "stale_generation");
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(1), fenced)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.error.unwrap().code, "stale_generation");
+    assert!(finish.send(ready("account-a", "one")).is_err());
     assert_eq!(order(&f.client), ["two", "three", "one"]);
     assert_eq!(std::fs::read(&recency).unwrap(), saved);
 

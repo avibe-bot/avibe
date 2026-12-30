@@ -204,6 +204,7 @@ const snapshot = (agents: RunningAgent[]): RunningAgentsResult => ({
 describe('conversationAgentWorking', () => {
   it('is true only for an active agent in a foreground conversation', () => {
     expect(conversationAgentWorking(snapshot([agent({})]))).toBe(true);
+    expect(conversationAgentWorking(snapshot([agent({ visibility: 'topic' })]))).toBe(true);
     expect(conversationAgentWorking(snapshot([agent({ state: 'idle' }), agent({ state: 'orphan' })]))).toBe(false);
     expect(conversationAgentWorking(snapshot([agent({ visibility: 'background' })]))).toBe(false);
     expect(conversationAgentWorking(snapshot([agent({ visibility: 'system' })]))).toBe(false);

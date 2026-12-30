@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "base_policy_sha256": "03080c51d4a03aac7a23e0d155bd383e495508dc1bef07fa27d9865f0aa2e53e",
+  "expressions": {
+    "BSD-2-Clause OR Apache-2.0 OR MIT": "Apache-2.0",
+    "Unlicense/MIT": "MIT"
+  },
+  "packages": {
+    "dlopen2-0.8.2": {
+      "class": "standard",
+      "crate_sha256": "5e2c5bd4158e66d1e215c49b837e11d62f3267b30c92f1d171c4d3105e3dc4d4",
+      "files": [
+        {
+          "name": "STANDARD-MIT.txt",
+          "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/d46e94e2c78ceede1cfc63cfa0396472d2798d4c/text/MIT.txt"
+        }
+      ],
+      "license": "MIT",
+      "reason": "The crate declares MIT but does not bundle its full text; the canonical SPDX text is checksum-pinned."
+    },
+    "jni-0.22.4": {
+      "class": "standard",
+      "crate_sha256": "5efd9a482cf3a427f00d6b35f14332adc7902ce91efb778580e180ff90fa3498",
+      "files": [
+        {
+          "name": "STANDARD-APACHE-2.0.txt",
+          "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/d46e94e2c78ceede1cfc63cfa0396472d2798d4c/text/Apache-2.0.txt"
+        }
+      ],
+      "license": "MIT OR Apache-2.0",
+      "reason": "The crate declares MIT OR Apache-2.0 but does not bundle the full texts; the selected Apache-2.0 text is checksum-pinned."
+    },
+    "jni-macros-0.22.4": {
+      "class": "standard",
+      "crate_sha256": "a00109accc170f0bdb141fed3e393c565b6f5e072365c3bd58f5b062591560a3",
+      "files": [
+        {
+          "name": "STANDARD-APACHE-2.0.txt",
+          "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/d46e94e2c78ceede1cfc63cfa0396472d2798d4c/text/Apache-2.0.txt"
+        }
+      ],
+      "license": "MIT OR Apache-2.0",
+      "reason": "The crate declares MIT OR Apache-2.0 but does not bundle the full texts; the selected Apache-2.0 text is checksum-pinned."
+    },
+    "jni-sys-macros-0.4.1": {
+      "class": "standard",
+      "crate_sha256": "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264",
+      "files": [
+        {
+          "name": "STANDARD-APACHE-2.0.txt",
+          "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/d46e94e2c78ceede1cfc63cfa0396472d2798d4c/text/Apache-2.0.txt"
+        }
+      ],
+      "license": "MIT OR Apache-2.0",
+      "reason": "The crate declares MIT OR Apache-2.0 but does not bundle the full texts; the selected Apache-2.0 text is checksum-pinned."
+    },
+    "ndk-context-0.1.1": {
+      "class": "standard",
+      "crate_sha256": "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b",
+      "files": [
+        {
+          "name": "STANDARD-APACHE-2.0.txt",
+          "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/d46e94e2c78ceede1cfc63cfa0396472d2798d4c/text/Apache-2.0.txt"
+        }
+      ],
+      "license": "MIT OR Apache-2.0",
+      "reason": "The crate declares MIT OR Apache-2.0 but does not bundle the full texts; the selected Apache-2.0 text is checksum-pinned."
+    },
+    "rustls-platform-verifier-android-0.2.0": {
+      "class": "standard",
+      "crate_sha256": "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f",
+      "files": [
+        {
+          "name": "STANDARD-APACHE-2.0.txt",
+          "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+          "url": "https://raw.githubusercontent.com/spdx/license-list-data/d46e94e2c78ceede1cfc63cfa0396472d2798d4c/text/Apache-2.0.txt"
+        }
+      ],
+      "license": "MIT OR Apache-2.0",
+      "reason": "The crate declares MIT OR Apache-2.0 but does not bundle the full texts; the selected Apache-2.0 text is checksum-pinned."
+    }
+  }
+}

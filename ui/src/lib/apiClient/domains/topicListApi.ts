@@ -1,5 +1,11 @@
-import type { TopicPlace } from '../../topicList/types';
-import type { TopicListAnswer, TopicPageAnswer, TopicWireRow } from '../../topicList/wire';
+import type { TopicPlace, TopicSearchParams } from '../../topicList/types';
+import type {
+  PartnerTopicsPageAnswer,
+  TopicListAnswer,
+  TopicPageAnswer,
+  TopicSearchAnswer,
+  TopicWireRow,
+} from '../../topicList/wire';
 import { selectApiErrorFields } from '../../../context/apiErrorParse';
 import { apiFetch } from '../../apiFetch';
 import { ApiError, type ApiTransport } from '../transport';
@@ -26,7 +32,10 @@ export function createTopicListApi(transport: ApiTransport) {
     readTopicList: (open: readonly { place: TopicPlace; length: number }[]): Promise<TopicListAnswer> => {
       const search = new URLSearchParams();
       for (const { place, length } of open) search.append('open', `${placeParam(place)}:${length}`);
-      return getJson<TopicListAnswer>(`/api/topic-list?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<TopicListAnswer>(`/api/topic-list?${search}`, {
+        expectedCodes: [TOPIC_LIST_DISABLED],
+        quiet: true,
+      });
     },
     readTopicPage: ({ place, cursor, limit }: {
       place: TopicPlace;
@@ -36,7 +45,34 @@ export function createTopicListApi(transport: ApiTransport) {
       const search = new URLSearchParams({ place: placeParam(place) });
       if (cursor) search.set('cursor', cursor);
       search.set('limit', String(limit));
-      return getJson<TopicPageAnswer>(`/api/topic-list/page?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+      return getJson<TopicPageAnswer>(`/api/topic-list/page?${search}`, {
+        expectedCodes: [TOPIC_LIST_DISABLED],
+        // Initial page reads show an inline error/retry; cursor pagination has none yet.
+        quiet: !cursor,
+      });
+    },
+    readPartnerTopicsPage: ({ partner, cursor, limit = 3 }: {
+      partner: string;
+      cursor?: string | null;
+      limit?: number;
+    }): Promise<PartnerTopicsPageAnswer> => {
+      const search = new URLSearchParams({ partner });
+      if (cursor) search.set('cursor', cursor);
+      search.set('limit', String(limit));
+      return getJson<PartnerTopicsPageAnswer>(`/api/topic-list/page?${search}`, {
+        expectedCodes: [TOPIC_LIST_DISABLED],
+        // Initial page reads show an inline error/retry; cursor pagination has none yet.
+        quiet: !cursor,
+      });
+    },
+    searchTopicList: ({ q, limit, exclude }: TopicSearchParams = {}): Promise<TopicSearchAnswer> => {
+      const search = new URLSearchParams();
+      if (q) search.set('q', q);
+      if (typeof limit === 'number') search.set('limit', String(limit));
+      if (exclude) search.set('exclude', exclude);
+      const qs = search.toString();
+      const path = qs ? `/api/topic-list/search?${qs}` : '/api/topic-list/search';
+      return getJson<TopicSearchAnswer>(path, { expectedCodes: [TOPIC_LIST_DISABLED] });
     },
     /** One chat's row; null when it does not belong in the list. A read nobody
      *  asked for by hand, so a failure is not announced. */

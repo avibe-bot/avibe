@@ -14,12 +14,12 @@ import math
 import os
 import threading
 from argparse import Namespace
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable
-from uuid import uuid4
 
 from core.read_attribution import track_read_op
-from core.caller_context import CALLER_CONTEXT_ENV_NAMES
+from core.caller_context import CALLER_CONTEXT_ENV_NAMES, caller_context_from_env
 from core.control_requests import OPERATIONS, ControlRequest, failure, result
 
 logger = logging.getLogger(__name__)
@@ -131,10 +131,10 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
         elif isinstance(action, argparse._StoreAction) and action.nargs == argparse.REMAINDER:
             if value is None or _is_strings(value):
                 return value
-        elif isinstance(action, argparse._StoreAction) and action.nargs is None:
+        elif isinstance(action, argparse._StoreAction) and action.nargs in (None, argparse.OPTIONAL):
             if value is None and getattr(action, "required", False):
                 raise ValueError(f"Missing required argument: {dest}")
-            if value is None and action.option_strings and action.default is None:
+            if value is None and action.default is None and (action.option_strings or action.nargs == argparse.OPTIONAL):
                 return value
             if action.type is None and isinstance(value, str):
                 if not action.choices or value in action.choices:
@@ -150,13 +150,24 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
 
 
 def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[str, Any]) -> Namespace:
+    if operation in ('letter.send', 'letter.retract', 'mail.propose'):
+        required = {'letter.send': {'address', 'message'}, 'mail.propose': {'address', 'note'}, 'letter.retract': {'address'}}
+        words, files = {k: v for k, v in arguments.items() if k != 'files'}, arguments.get('files')
+        more = {'subject', 'files', 'sends_as', 'folder'} if operation == 'letter.send' else set()  # But for `sends_as` an ordinary mail's.
+        if (not required[operation] <= arguments.keys() <= required[operation] | more or not all(isinstance(v, str) for v in words.values())
+                or files is not None and not _is_strings(files)):
+            raise ValueError('invalid_request')
+        return Namespace(mail_command=operation.split('.')[1] if operation != 'letter.send' else 'letter', **arguments)
     if path[0] in ('inbox', 'outbox'):
         return Namespace(**arguments)  # exact schema checked by execute_box
+    if path[0] == 'topic':
+        from core.handlers.topic_directory import arguments as topic_arguments
+
+        return topic_arguments(operation, arguments)
     if path[0] == 'room':
         # The caller already read the file. A controller never receives a path.
         required = {'command', 'room_command', 'ref'}
-        if operation == 'room.rewrite':
-            required.add('text')
+        required |= {'room.rewrite': {'text'}, 'room.react': {'emoji'}, 'room.strike': {'text'}, 'room.line': {'line'}}.get(operation, set())
         if (arguments.keys() != required or not all(isinstance(v, str) for v in arguments.values())
                 or (arguments['command'], arguments['room_command']) != path):
             raise ValueError('invalid_request')
@@ -413,19 +424,83 @@ def _warm_stores(controller: Any) -> WarmCliStores:
     return stores
 
 
+# One UI identity check at a time: a request arriving meanwhile is refused at once
+# instead of queueing file-lock work behind it on the shared thread pool.
+_LISTENER_CALLER_CHECK = threading.BoundedSemaphore(1)
+
+
+async def _listener_caller_refusal(peer) -> str | None:
+    """Admit only the kernel peer that is this home's recorded, token-backed UI process.
+
+    The peer comes from the server's own socket, never the payload: same UID, the
+    recorded PID, and that PID's live start token. Ancestry, argv, caller
+    environment and the general control bearer confer nothing here.
+    """
+    from core.control_ipc import UnixPeerIdentity
+    from vibe import runtime
+
+    if not isinstance(peer, UnixPeerIdentity) or peer.uid != os.geteuid():
+        return "caller_unverified"
+    from core.runtime_work import answer_caught_cancellation, land_step
+
+    if not _LISTENER_CALLER_CHECK.acquire(blocking=False):
+        return "busy"
+    started = False
+
+    def check() -> bool:
+        nonlocal started
+        started = True
+        try:
+            return runtime.recorded_ui_matches(peer.pid)
+        finally:
+            _LISTENER_CALLER_CHECK.release()  # Only the thread that ran the check frees its slot.
+
+    # The bounded check is never cancelled: a cancelled caller waits for that thread
+    # to exit, so the slot can never be freed while it still reads the record.
+    step, cancelled = await land_step(asyncio.to_thread(check))
+    if not started:
+        _LISTENER_CALLER_CHECK.release()  # The finished step never ran it: nothing else will.
+    if cancelled:
+        answer_caught_cancellation(step)
+    error = step.exception()
+    if isinstance(error, TimeoutError):
+        return "busy"
+    if error is not None:
+        raise error
+    return None if step.result() else "caller_unverified"
+
+
 async def handle_control_request(
     controller: Any,
     payload: object,
     *,
     run_sync: Callable[[Callable[[], Any]], Awaitable[Any]] = asyncio.to_thread,
     device_emit=None,
+    peer=None,
 ) -> dict[str, Any]:
     try:
         request = ControlRequest.from_payload(payload)
+        if request.operation == "device.voice.listener":
+            from vibe.voicebox_settings import VoiceboxError, model_or_error
+
+            if request.expired:
+                return failure("deadline_expired", "Control request expired before execution")
+            # Only the recorded UI process asks; nothing is validated or scheduled before that.
+            if refusal := await _listener_caller_refusal(peer):
+                return failure(refusal, "Only this Avibe's settings page can start voice hardware")
+            if set(request.arguments) != {"action", "model"} or request.arguments["action"] != "ensure":
+                return failure("invalid_device_request", "Invalid listener request")
+            try:
+                model = model_or_error(request.arguments["model"])
+                await controller.device_listeners.ensure_async(model)
+            except VoiceboxError as error:
+                return failure(error.code, "Voice hardware listener startup was not confirmed"
+                               if error.code == "listener_unconfirmed" else "Voice hardware listener is not running")
+            return result({"ok": True, "running": True})
         if request.operation == "device.voice":
             from core.handlers.device_voice import handle_device_voice
 
-            return await handle_device_voice(controller, request, run_sync=run_sync, emit=device_emit)
+            return await handle_device_voice(controller, request, run_sync=run_sync, emit=device_emit, peer=peer)
         if request.operation == "vault.generate":
             from core.handlers.vault_generation import handle_generate_control_request
 
@@ -434,10 +509,22 @@ async def handle_control_request(
             from core.handlers.vault_requests import handle_vault_control_request
 
             return await handle_vault_control_request(request, run_sync=run_sync)
+        if request.operation == "show-git.refresh":
+            if request.arguments:
+                raise ValueError("Show Git refresh takes no arguments")
+            if request.expired:
+                return failure("deadline_expired", "Control request expired before execution")
+            active = await controller.show_git_checkpoint_service.refresh_managed_git()
+            return result({"ok": active})
         path = OPERATIONS.get(request.operation)
         if path is None:
             return failure("unsupported_operation", "This service does not support the requested operation")
-        args = None
+        args = old_command = None
+        if request.operation == "agent.run":
+            from vibe.cli_agent import old_send
+
+            if sent := old_send(request.arguments, request.caller_env):  # From here on it is a ``vibe send``, by its one road.
+                request, old_command = replace(request, operation="message.send", arguments=sent), f"vibe send {sent['address']}"
         if request.operation == "message.send":
             from core.send_address import send_arguments
 
@@ -445,15 +532,51 @@ async def handle_control_request(
             args = _agent_run_arguments(arguments)
             args.send_address = address
             args.later = request.arguments.get('later', False)
+            args.old_command = old_command
         elif request.operation == "agent.run":
-            args = _agent_run_arguments(request.arguments)
+            arguments = dict(request.arguments)
+            if 'speech_call' in arguments:
+                token = arguments.pop('speech_call')
+                if not isinstance(token, str) or not 0 < len(token) <= 8192:
+                    raise ValueError('Invalid Agent Run arguments')
+            args = _agent_run_arguments(arguments)
+            args.no_reply = False  # Whoever is brought in answers with a letter: the option does nothing here, and its note says so.
     except ValueError as exc:
         return failure("invalid_control_request", str(exc))
     if request.expired:
         return failure("deadline_expired", "Control request expired before execution")
     if args is not None:
-        return await _agent_run(controller, request, args, run_sync)
-    return await _command(controller, request, path, run_sync)
+        response = await _agent_run(controller, request, args, run_sync)
+    else:
+        response = await _command(controller, request, path, run_sync)
+    text = request.arguments.get(_TEXT_OF.get(request.operation))
+    if response["exit_code"] == 0 and isinstance(text, str) and "#<top" in text:
+        response["payload"]["put_away"] = await _put_away(controller, request, text, run_sync)
+    return response
+
+
+#: Commands whose words may link to a topic, and the argument that holds the words.
+_TEXT_OF = {"message.send": "message", "room.rewrite": "text", "topic.new": "message"}
+
+
+async def _put_away(controller, request, text, run_sync) -> list:
+    """What the sender should know of the topics it named. The words are sent: nothing here may say otherwise."""
+    from storage.topic_list import named_put_away
+    from vibe import cli
+    from vibe.authorization import instance_owner_context
+
+    caller = caller_context_from_env(request.caller_env)
+
+    def look():
+        with _warm_stores(controller).session_engine.connect() as conn:
+            return named_put_away(conn, cli._cli_invocation_authority(request.caller_env) or instance_owner_context(),
+                                  caller.session_id if caller else None, text)
+
+    try:
+        return await run_sync(look)
+    except Exception:
+        logger.warning("Could not look up the topics a message names", exc_info=True)
+        return []
 
 
 async def _command(controller, request: ControlRequest, path, run_sync) -> dict[str, Any]:
@@ -481,6 +604,13 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
             with invocation_authority(authority):
                 try:
                     cli._require_command_path_admission(path)
+                    if request.operation in ("letter.send", "letter.retract", "mail.propose"):
+                        from core.mail_box import owner
+                        from vibe.authorization import InstanceAuthorizationError
+                        try:
+                            owner()
+                        except InstanceAuthorizationError as exc:
+                            raise cli.TaskCliError(str(exc), code=exc.code) from exc
                 except cli.TaskCliError as exc:
                     return result(cli._task_error_payload(exc), execution="not_executed"), None
                 if request.expired:
@@ -497,6 +627,10 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
                     from core.handlers.agent_mailbox import execute_box
 
                     return result(execute_box(request.operation, args, invocation)), None
+                if path[0] == 'topic':
+                    from core.handlers.topic_directory import topic_operation
+
+                    return result(topic_operation(request.operation, args, invocation)), None
                 outcome = cli._SERVICE_COMMANDS[request.operation](args, invocation)
                 if callable(outcome):
                     return None, (authority, outcome)
@@ -531,19 +665,18 @@ def _error_payload(cli, request: ControlRequest, exc: Exception, help_command) -
     return payload
 
 
+def _wakes_itself(args, request: ControlRequest) -> bool:
+    """An old ``agent run --session-id`` with its own id has always waked the Session that gave it. ``vibe send`` to that id can
+    be a word to the user."""
+    from core.caller_context import caller_context_from_env
+
+    caller = caller_context_from_env(request.caller_env)
+    return bool(args.old_command and caller and request.arguments["address"].partition("/")[0] == caller.session_id)
+
+
 async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dict[str, Any]:
-    if not args.sync_run:
-        return await _agent_run_request(controller, request, args, run_sync, sync_run_id=None)
-    service = controller.scheduled_task_service
-    sync_run_id = uuid4().hex[:12]
-    service.sync_waiting_run_ids = frozenset((*getattr(service, "sync_waiting_run_ids", ()), sync_run_id))
-    try:
-        return await _agent_run_request(controller, request, args, run_sync, sync_run_id=sync_run_id)
-    finally:
-        service.sync_waiting_run_ids = service.sync_waiting_run_ids - {sync_run_id}
+    from core.speech_route import OUTWARD, carry
 
-
-async def _agent_run_request(controller, request: ControlRequest, args, run_sync, *, sync_run_id: str | None) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     # Admission, file access, configuration and SQLite all run off the loop. The
     # second deadline check is inside the worker, after any executor queue wait.
@@ -552,93 +685,53 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
         from core.send_address import SendConfirmationLost
         from vibe import cli
         from vibe.authorization import invocation_authority
+        from vibe.cli_agent import old_form
 
         if request.expired:
-            return failure("deadline_expired", "Control request expired before execution"), None
+            return failure("deadline_expired", "Control request expired before execution")
         try:
             authority = cli._cli_invocation_authority(request.caller_env)
             with invocation_authority(authority):
                 try:
                     cli._require_command_path_admission(OPERATIONS[request.operation])
                 except cli.TaskCliError as exc:
-                    return result(cli._task_error_payload(exc), execution="not_executed"), None
+                    return result(cli._task_error_payload(exc), execution="not_executed")
                 if request.expired:
-                    return failure("deadline_expired", "Control request expired before execution"), None
-                agent_store = controller.vibe_agent_store
-                request_store = controller.scheduled_task_service.request_store
-                response, callback_session_id = cli._enqueue_agent_run(
-                    args, caller_env=request.caller_env, invocation_cwd=request.cwd,
-                    agent_store=agent_store, request_store=request_store, run_id=sync_run_id,
-                    hub_agent_reader=_bound_hub_agent_reader(controller, loop),
-                )
-                return result(response), (authority, request_store, callback_session_id)
+                    return failure("deadline_expired", "Control request expired before execution")
+                if request.operation == 'message.send':
+                    from core.speech_route import send_room
+                    try:
+                        room = None if _wakes_itself(args, request) else send_room(controller, request)
+                    except Exception:
+                        # A commit may already have landed. Never serialize SQL parameters or tool text.
+                        return failure('execution_unknown', 'execution_unknown', execution='execution_unknown')
+                    if room is None and request.arguments.get('todo'):
+                        room = {'ok': False, 'code': 'todo_elsewhere'}  # A letter is on nobody's list.
+                    if room is not None:
+                        return room if OUTWARD in room else result(room)
+                elif line := old_form(args, request.caller_env):
+                    # A command from before an update can still be running against this service.
+                    return failure("old_form", line)
+                from storage.agent_messages import speech_call
+
+                token = speech_call.set(request.arguments.get('speech_call'))
+                try:
+                    return result(cli._enqueue_agent_run(
+                        args, caller_env=request.caller_env, invocation_cwd=request.cwd,
+                        agent_store=controller.vibe_agent_store, request_store=controller.scheduled_task_service.request_store,
+                        hub_agent_reader=_bound_hub_agent_reader(controller, loop),
+                    ))
+                finally:
+                    speech_call.reset(token)
         except SendConfirmationLost:
             return failure("execution_unknown", "Agent Run may have been enqueued; its result could not be confirmed",
-                           execution="execution_unknown"), None
+                           execution="execution_unknown")
         except Exception as exc:
-            return result(cli._task_error_payload(exc, help_command="vibe agent run --help")), None
+            return result(cli._task_error_payload(exc, help_command="vibe agent run --help"))
 
-    from core.runtime_work import land_step
-
-    cancelled = False
-    if args.sync_run:
-        # The client can disappear during enqueue. Land that admission before
-        # handing off its callback, rather than orphaning a thread's committed Run.
-        landed, cancelled = await land_step(run_sync(enqueue))
-        response, submission = landed.result()
-    else:
-        response, submission = await run_sync(enqueue)
-    if submission is None or not args.sync_run:
-        if cancelled:
-            raise asyncio.CancelledError
-        return response
-
-    from vibe import cli
-    from vibe.authorization import invocation_authority
-
-    authority, request_store, callback_session_id = submission
-    run_id = response["payload"]["run"]["id"]
-    terminal_read = False
-
-    def on_terminal_read():
-        nonlocal terminal_read
-        terminal_read = True
-
-    try:
-        # A synchronous CLI waits on this same request, but never holds a worker
-        # while sleeping, so it cannot starve the turns it is waiting to finish.
-        with invocation_authority(authority):
-            if cancelled:
-                raise asyncio.CancelledError
-            run_payload = await cli._wait_for_run_result(
-                request_store, run_id, wait_timeout=args.wait_timeout, on_terminal_read=on_terminal_read,
-            )
-            if callback_session_id and cli._sync_run_detached(run_payload):
-                await asyncio.to_thread(request_store.mark_callback_pending, run_id)
-                run_payload["callback_status"] = "pending"
-        admission = response["payload"]["run"]
-        for key in ("number", "waiting", "waiting_remaining"):
-            if key in admission:
-                run_payload[key] = admission[key]
-        response["payload"]["run"] = run_payload
-        return response
-    except asyncio.CancelledError:
-        # A disconnected/cancelled waiter has detached just like a timeout. If
-        # it already read the terminal result, its receipt thread can still mark
-        # the pair answered: deliver that requested sync return even on success.
-        # Otherwise keep opt-in/failure-only routing. Cleanup must land despite
-        # another cancellation while the handoff write is in flight.
-        if callback_session_id:
-            landed, _ = await land_step(asyncio.to_thread(
-                request_store.mark_callback_pending, run_id, deliver_result=terminal_read,
-            ))
-            try:
-                landed.result()
-            except Exception:
-                logger.warning("Failed to hand off cancelled sync Run %s", run_id, exc_info=True)
-        raise
-    except Exception as exc:
-        return result(await asyncio.to_thread(cli._task_error_payload, exc, help_command="vibe agent run --help"))
+    answer = await run_sync(enqueue)
+    # A word for a chat app is committed by now, and is sent from here: no worker waits for the app.
+    return result(await carry(controller, answer)) if OUTWARD in answer else answer
 
 
 FAST_CLI_VERSION = 1
@@ -701,12 +794,12 @@ def is_allowed_fast_cli_argv(argv: list[str]) -> bool:
             if expect_value:
                 expect_value = False
                 continue
-            if token in {"--bot", "--session-id"}:
+            if token in {"--bot", "--session-id", "--q"}:
                 expect_value = True
                 continue
-            if token.startswith(("--bot=", "--session-id=")):
+            if token.startswith(("--bot=", "--session-id=", "--q=")):
                 continue
-            if token in {"--", "set"}:
+            if token in {"--", "set", "add", "remove", "-h", "--help"}:
                 return False
         return True
     return len(argv) >= 2 and (first, argv[1]) in _FAST_CLI_TWO_TOKEN_COMMANDS
@@ -812,6 +905,7 @@ async def handle_fast_cli_dispatch(
         with cli._capture_parser_io(
             stderr_encoding=stderr_encoding,
             terminal_columns=terminal_columns,
+            caller_env=caller_env,
         ) as (out_buf, err_buf):
             try:
                 args = parser.parse_args(argv)

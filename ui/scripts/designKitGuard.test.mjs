@@ -60,6 +60,14 @@ const MIXED_OR_NATIVE_APPROVED_KIT_FRAMES = new Map([
     'Standard and Avibe-owned frames are shipped; only the future protected-sandbox reveal frame remains approved in kit/vault-totp.tsx.',
   ],
   [
+    'vault/two-passkeys',
+    'Avibe-owned Two Independent Passkeys views ship behind the Stage-1 rollout gate; design frames remain approved in kit/vault-two-passkeys.tsx until Stage-2 rollout converts them to shipped.',
+  ],
+  [
+    'vault/two-passkeys-window',
+    'Cross-repo sandbox.avibe.bot security window frames render kit/vault-key-window.tsx stand-ins.',
+  ],
+  [
     'update/panel',
     'Draws the shipped update panel inside update/surfaces.tsx captions via kit/draft.ts with approved status (pre-existing outside #3445).',
   ],

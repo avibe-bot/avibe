@@ -160,7 +160,6 @@ EXTRACTED_HELPER_SEAMS: dict[str, tuple[str, ...]] = {
         "_resolve_run_cwd",
         "_reserve_forked_cli_session",
         "_enqueue_agent_run",
-        "_wait_for_run_result",
     ),
     "vibe.cli_session": (
         "_session_row",
@@ -406,18 +405,7 @@ def test_monkeypatch_seams_preserved_for_agent_bot_project_and_session(monkeypat
     warnings = cli._agent_value_warning_fields(fake_agent)
     assert warnings["warnings"] == ["patched mismatch"]
 
-    # 3. cli_agent async seam: _wait_for_run_result -> cli.time / cli._cli_run_result_payload
-    recorded_sync_acks: list[str] = []
-    fake_run_store = SimpleNamespace(
-        get_run=lambda run_id: {"id": run_id, "status": "succeeded"},
-        record_sync_return=lambda run_id: recorded_sync_acks.append(run_id),
-    )
-    monkeypatch.setattr(cli, "_cli_run_result_payload", lambda store, run, **kw: {"id": run["id"], "via": "patched"})
-    result = asyncio.run(cli._wait_for_run_result(fake_run_store, "run_42", wait_timeout=5.0))
-    assert result == {"id": "run_42", "via": "patched"}
-    assert recorded_sync_acks == ["run_42"]
-
-    # 4. cli_bot_project: cmd_model_requests_list -> cli.paths / cli._print_cli_payload
+    # 3. cli_bot_project: cmd_model_requests_list -> cli.paths / cli._print_cli_payload
     artifacts_dir = tmp_path / "model_requests"
     artifacts_dir.mkdir()
     monkeypatch.setattr(cli.paths, "get_model_request_artifacts_dir", lambda: artifacts_dir)
@@ -425,10 +413,10 @@ def test_monkeypatch_seams_preserved_for_agent_bot_project_and_session(monkeypat
     assert agent_payloads[-1]["kind"] == "model_requests"
     assert agent_payloads[-1]["directory"] == str(artifacts_dir)
 
-    # 5. cli_bot_project: cmd_bot_update error path -> cli._print_task_error
+    # 4. cli_bot_project: cmd_bot_update error path -> cli._print_task_error
     bot_errors: list[Exception] = []
     monkeypatch.setattr(cli, "_print_task_error", lambda exc, **kw: bot_errors.append(exc))
-    assert cli.cmd_bot_update(SimpleNamespace(handle="main", name=None, emoji=None, hue=None, clear_avatar=False)) == 1
+    assert cli.cmd_bot_update(SimpleNamespace(handle="main", name=None, emoji=None, hue=None, clear_avatar=False, voice=None)) == 1
     assert getattr(bot_errors[-1], "code", None) == "no_bot_changes"
 
     # 6. cli_bot_project: cmd_project_list -> cli._projects_cli_engine seam

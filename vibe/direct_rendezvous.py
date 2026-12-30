@@ -302,6 +302,76 @@ def log_returns(entries: Any) -> None:
         logger.info("direct return dropped=%d", min(dropped, 99))
 
 
+_TURN_CARD_LIMIT = 8
+_TURN_CARD_MS = ("lookup_ms", "running_ms")
+_TURN_CARD_WORDS = {
+    "outcome": (
+        "would_start",
+        "setting_off",
+        "system_off",
+        "not_active",
+        "not_running",
+        "other_instance",
+        "not_confirmed",
+        "no_turn",
+        "already_shown",
+        "no_push_registration",
+    ),
+    "lookup": (
+        "none",
+        "pending",
+        "ok",
+        "no_active_turn",
+        "refused",
+        "no_answer",
+        "bad_answer",
+    ),
+}
+
+
+def _turn_card_fields(row: Any) -> dict[str, int | str] | None:
+    if not isinstance(row, dict) or row.get("client", "ios") != "ios":
+        return None
+    age = row.get("age_s")
+    if type(age) is not int:
+        return None
+    fields: dict[str, int | str] = {"age_s": max(0, min(age, 86400))}
+    for key, allowed in _TURN_CARD_WORDS.items():
+        word = row.get(key)
+        if not isinstance(word, str) or word not in allowed:
+            return None
+        fields[key] = word
+    for key in _TURN_CARD_MS:
+        value = row.get(key)
+        if type(value) is not int:
+            return None
+        fields[key] = max(-1, min(value, 600000))
+    app = row.get("app")
+    fields["app"] = app if isinstance(app, str) and re.fullmatch(r"[0-9.]{1,32}", app) else "unknown"
+    return fields
+
+
+def log_turn_card(entries: Any) -> None:
+    """Inspect only the newest eight slots, independently of each other and sibling reports."""
+    if not isinstance(entries, list):
+        logger.info("turn card dropped=1")
+        return
+    recent = entries[-_TURN_CARD_LIMIT:]
+    dropped = len(entries) - len(recent)
+    for row in recent:
+        fields = _turn_card_fields(row)
+        if fields is None:
+            dropped += 1
+            continue
+        logger.info(
+            "turn card age_s=%(age_s)d outcome=%(outcome)s lookup=%(lookup)s"
+            " lookup_ms=%(lookup_ms)d running_ms=%(running_ms)d app=%(app)s client=ios",
+            fields,
+        )
+    if dropped:
+        logger.info("turn card dropped=%d", min(dropped, 99))
+
+
 _PUBLIC_FAULT_CAUSES = (
     "address_benchmark", "address_private", "address_other", "dns_failed",
     "connect_timeout", "connect_refused", "connect_other",

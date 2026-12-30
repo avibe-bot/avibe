@@ -348,14 +348,13 @@ def test_archived_main_reopens_in_place_without_replaying_work(state):
             workbench_sessions_service.archive_session(conn, sid)
 
 
-@pytest.mark.parametrize("role", ["member", "viewer"])
-def test_main_session_is_owner_only(state, role):
+def test_main_session_is_for_who_manages_the_instance(state):
     from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
     from storage.db import create_sqlite_engine
     from storage.workbench_sessions_service import MAIN_SESSION_ID, ensure_main_session, get_session
 
     first = _ensure_main("local")
-    other = AuthorizationContext(instance_role=role, is_remote=True, subject="member")
+    other, member = (AuthorizationContext(instance_role=role, is_remote=True, subject=role) for role in ("viewer", "member"))
     with create_sqlite_engine().begin() as conn:
         with pytest.raises(InstanceAuthorizationError):
             ensure_main_session(
@@ -363,9 +362,9 @@ def test_main_session_is_owner_only(state, role):
                 agent={"id": first["agent_id"], "name": first["agent_name"]},
                 authorization_context=other,
             )
-        # Bots are the Owner's (bots.md D1): no other member reads the Session either.
         with pytest.raises(LookupError):
             get_session(conn, MAIN_SESSION_ID, authorization_context=other)
+        assert get_session(conn, MAIN_SESSION_ID, authorization_context=member)["id"] == first["id"]
 
 
 @pytest.mark.parametrize(

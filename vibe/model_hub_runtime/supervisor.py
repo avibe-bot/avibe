@@ -50,7 +50,12 @@ from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
 from config.paths import get_state_dir
 from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source, instance_opted_in
-from vibe.model_hub_runtime.state import EngineStateContentError, EngineStateStore, SourceRecord
+from vibe.model_hub_runtime.state import (
+    EngineCredentialHelperUnavailableError,
+    EngineStateError,
+    EngineStateStore,
+    SourceRecord,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -233,7 +238,7 @@ class EngineSupervisor:
         if self.lifecycle is not None and not self.lifecycle.starting:
             try:
                 return self.lifecycle.ensure_running()
-            except EngineUnavailableError:
+            except (EngineUnavailableError, EngineCredentialHelperUnavailableError):
                 raise
             except Exception as exc:
                 raise EngineUnavailableError("models.engine.install_failed", reason=str(exc)) from exc
@@ -390,7 +395,9 @@ class EngineSupervisor:
         connection = self._connection
         sources = self.state_store.list_sources()
         generation = self._next_generation_locked()
-        text = self._render_config_locked(int(connection.base_url.rsplit(":", 1)[1]), sources, generation)
+        left_out: set[str] = set()
+        text = self._render_config_locked(int(connection.base_url.rsplit(":", 1)[1]), sources, generation, left_out)
+        sources = [source for source in sources if source.credential_ref not in left_out]
         client = EngineClient(connection, timeout=MODEL_HUB_CONFIG_RELOAD_TIMEOUT_SECONDS)
         try:
             client.put_config_yaml(text)
@@ -420,12 +427,23 @@ class EngineSupervisor:
             # (#2686). Checking now finds that instead of waiting the reload out.
             self._require_launch_config_locked()
         expected = expected_model_names(sources, self.state_store, generation)
-        stale = self._previous_model_names(previous_sources or (), generation) - set(expected)
+        stale = self._previous_model_names(previous_sources or (), generation, left_out) - set(expected)
         self._await_models_locked(client, expected, stale)
         self._registry_bindings = RegistryBindings.from_sources(connection, sources)
+        self.state_store.unreadable = frozenset(left_out)
         self._last_check = _utc_now()
 
-    def _previous_model_names(self, previous_sources: Iterable[SourceRecord], generation: str) -> frozenset[str]:
+    def mark_unreadable_while_stopped(self, refs: frozenset[str]) -> bool:
+        """Shorten the left-out set unless an engine runs without them; the next start renders every credential."""
+        with self._lock:
+            if self._is_running_locked():
+                return False
+            self.state_store.unreadable = refs
+            return True
+
+    def _previous_model_names(
+        self, previous_sources: Iterable[SourceRecord], generation: str, left_out: set[str],
+    ) -> frozenset[str]:
         """The routed names the previous projection registered, so the reload can await their removal.
 
         Replacing a Source's key is how the user recovers a credential document
@@ -434,22 +452,25 @@ class EngineSupervisor:
         names the rendered YAML registered for it, so a reload that removes it
         still waits for them to leave, whether or not the engine acknowledged
         the write. A replacement keeps the prefix and model ids, so those names
-        stay expected and are never awaited as stale; a Source still projected
-        with such a document fails at render, before this. Every other reader
-        still refuses the document.
+        stay expected and are never awaited as stale. A Source the render left out is
+        awaited the same way; a grant never is, since the engine lists its models from
+        its own file. Every other reader still refuses the document.
         """
 
         names: set[str] = set()
         for source in previous_sources:
+            unreadable = source.credential_ref in left_out
             try:
-                names.update(expected_model_names((source,), self.state_store, generation))
-            except EngineStateContentError as exc:
+                names.update(expected_model_names(() if unreadable else (source,), self.state_store, generation))
+            except EngineStateError as exc:
                 logger.warning(
                     "Model Hub reload cannot read the previous credential of source=%s error=%s; "
                     "its removal is awaited by the names its projection routes",
                     source.source_id,
                     type(exc.__cause__).__name__ if exc.__cause__ is not None else "NonObjectDocument",
                 )
+                unreadable = True
+            if unreadable and not source.allowed_origins:
                 names.update(f"{source.prefix}/{model}" for model in registered_model_ids(source))
                 names.update(f"{image_prefix(source)}/{model}" for model in image_model_ids(source))
         return frozenset(names)
@@ -508,7 +529,7 @@ class EngineSupervisor:
         self._config_generation += 1
         return str(self._config_generation)
 
-    def _render_config_locked(self, port: int, sources: list[SourceRecord], generation: str) -> str:
+    def _render_config_locked(self, port: int, sources: list[SourceRecord], generation: str, left_out: set[str]) -> str:
         if self._instance is None:
             raise EngineUnavailableError("models.engine.start_failed", reason="engine_running_identity_unknown")
         managed, _binary, instance_dir, runtime_secrets = self._instance
@@ -524,6 +545,7 @@ class EngineSupervisor:
             engine_version=managed.get("version"),
             native_responses=self.native_responses_enabled,
             antigravity_content_profile=antigravity_content_profile_enabled(),
+            left_out=left_out,
         )
 
     @property
@@ -743,13 +765,15 @@ class EngineSupervisor:
             )
         try:
             sources = self.state_store.list_sources()
+            left_out: set[str] = set()
             write_engine_config(
                 config_path, host="127.0.0.1", port=port, auth_dir=self.state_store.auth_dir,
                 runtime_secrets=runtime_secrets, sources=sources, state_store=self.state_store,
                 generation=self._next_generation_locked(), engine_version=managed.get("version"),
                 native_responses=self.native_responses_enabled,
-                antigravity_content_profile=antigravity_content_profile_enabled(),
+                antigravity_content_profile=antigravity_content_profile_enabled(), left_out=left_out,
             )
+            sources = [source for source in sources if source.credential_ref not in left_out]
         except BaseException:
             self._store_engine_records_locked([])
             raise
@@ -823,6 +847,7 @@ class EngineSupervisor:
                     tag = manifest.payload.get("asset_release_tag") if manifest else None
                     self._published_release = tag if isinstance(tag, str) else None
                 self._registry_bindings = RegistryBindings.from_sources(connection, sources)
+                self.state_store.unreadable = frozenset(left_out)
                 return connection
             time.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
         os_errno = self._health_os_errno if exit_code is None else None

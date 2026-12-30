@@ -1203,15 +1203,16 @@ def test_cli_stop_opencode_server_stops_every_recorded_generation(tmp_path, monk
     records.mkdir()
     monkeypatch.setattr(opencode_server, "generation_records_dir", lambda: records)
     monkeypatch.setattr(paths, "get_logs_dir", lambda: tmp_path)
-    for generation_id, pid, port in (("ocg_a", 321, 50001), ("ocg_b", 322, 50002)):
+    first, second, legacy_pid = fake_pid(1), fake_pid(2), fake_pid(3)
+    for generation_id, pid, port in (("ocg_a", first, 50001), ("ocg_b", second, 50002)):
         (records / f"{generation_id}.json").write_text(
             json.dumps({"generation_id": generation_id, "pid": pid, "port": port, "process_created_at": 7.0}),
             encoding="utf-8",
         )
     # A server a release before generations recorded, in its released shape.
     legacy = tmp_path / "opencode_server.json"
-    legacy.write_text('{"pid": 323, "port": 4096}', encoding="utf-8")
-    ports = {321: 50001, 322: 50002, 323: 4096}
+    legacy.write_text(json.dumps({"pid": legacy_pid, "port": 4096}), encoding="utf-8")
+    ports = {first: 50001, second: 50002, legacy_pid: 4096}
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in ports)
     monkeypatch.setattr(runtime, "process_create_time", lambda pid: 7.0)
     monkeypatch.setattr(
@@ -1223,7 +1224,7 @@ def test_cli_stop_opencode_server_stops_every_recorded_generation(tmp_path, monk
     )
 
     assert cli._stop_opencode_server() is True
-    assert sorted(stopped) == [321, 322, 323]
+    assert sorted(stopped) == [first, second, legacy_pid]
     assert list(records.iterdir()) == []
     assert not legacy.exists()
 
@@ -1471,21 +1472,34 @@ def test_cmd_vibe_uses_start_compatibility_default(monkeypatch):
     assert calls == ["start"]
 
 
-def test_runtime_architecture_items_warn_for_x86_uv_on_apple_silicon(monkeypatch):
-    calls = []
-
+@pytest.fixture
+def uv_architecture_check(monkeypatch, tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = Path.home() / ".local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True, exist_ok=True)
+    uv.touch()
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "uv/tools/avibe-os/bin/python"))
     monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
     monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
+    return str(uv)
+
+
+def test_runtime_architecture_items_warn_for_x86_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
+    calls = []
+
     monkeypatch.setattr(
         cli,
         "_binary_architecture",
-        lambda path: calls.append(path) or "/usr/local/bin/uv: Mach-O 64-bit executable x86_64",
+        lambda path: calls.append(path) or "Mach-O 64-bit executable x86_64",
     )
 
     items = cli._runtime_architecture_items()
 
-    assert calls == ["/usr/local/bin/uv"]
+    assert calls == [uv_architecture_check]
     assert any(item["status"] == "warn" and "uv architecture: x86_64" in item["message"] for item in items)
     assert any(item["status"] == "pass" and "Python runtime architecture: arm64" in item["message"] for item in items)
 
@@ -1503,11 +1517,8 @@ def test_runtime_architecture_items_warn_for_x86_python_on_apple_silicon(monkeyp
     )
 
 
-def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeypatch):
-    monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
-    monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
-    monkeypatch.setattr(cli, "_binary_architecture", lambda path: "/usr/local/bin/uv: POSIX shell script")
+def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
+    monkeypatch.setattr(cli, "_binary_architecture", lambda path: "POSIX shell script")
 
     items = cli._runtime_architecture_items()
 
@@ -1519,10 +1530,7 @@ def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeyp
     )
 
 
-def test_runtime_architecture_items_pass_for_arm64e_universal_uv_on_apple_silicon(monkeypatch):
-    monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
-    monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
+def test_runtime_architecture_items_pass_for_arm64e_universal_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
     monkeypatch.setattr(
         cli,
         "_binary_architecture",
@@ -1811,6 +1819,42 @@ def test_start_service_marks_every_existing_return_as_reused(monkeypatch, start_
     assert start_runtime.spawned == []
 
 
+@pytest.mark.parametrize("home", ["other", "same", "unknown"])
+def test_fresh_service_reservation_in_a_copy(monkeypatch, start_runtime, tmp_path, home):
+    """The same live service command and a fresh file, but no lock here."""
+    original = tmp_path / "original"
+    original.mkdir()
+    start_runtime.service_path.write_text("9012", encoding="utf-8")
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: False)
+    proc = runtime.psutil.Process(9012)
+    if home != "unknown":
+        directory = original if home == "other" else paths.get_vibe_remote_dir()
+        proc.environ = lambda: {"AVIBE_HOME": str(directory)}
+    process = runtime.psutil.Process
+    monkeypatch.setattr(runtime.psutil, "Process", lambda pid: proc if pid == 9012 else process(pid))
+    info = runtime.ProcessStartInfo()
+
+    pid = runtime.start_service(wait_for_ready=False, start_info=info)
+
+    assert pid == (1234 if home == "other" else 9012)
+    assert int(start_runtime.service_path.read_text()) == pid
+    assert info.reused is (home != "other")
+    assert start_runtime.spawned == (["service"] if home == "other" else [])
+    assert not start_runtime.stopped
+
+
+@pytest.mark.parametrize("owner", [None, 9012])
+def test_reused_service_timeout_needs_a_local_owner(monkeypatch, start_runtime, owner):
+    start_runtime.service_path.write_text("9012", encoding="utf-8")
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: False)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, timeout: None)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: owner)
+
+    assert cli._start_from_cli(open_browser=False) == (1 if owner is None else 0)
+    assert start_runtime.spawned == ["ui"]
+    assert start_runtime.stopped == (["stop_ui"] if owner is None else [])
+
+
 def test_start_service_adopts_scoped_owner(monkeypatch, start_runtime):
     monkeypatch.setattr(runtime, "maybe_systemd_scope_prefix", lambda: ["systemd-run", "--scope"])
     monkeypatch.setattr(runtime, "_start_scoped_service_result", lambda *args, **kwargs: 9012)
@@ -1897,25 +1941,131 @@ def test_a_start_not_asked_to_hand_over_leaves_the_superseded_controller_running
     assert calls == []
 
 
-def _left(role):
-    return (vibe.runtime.DesktopRuntimeProcess(pid=4242, role=role, name="python"),)
+@pytest.mark.parametrize(
+    ("roles", "presence", "ui_gone", "status"),
+    [
+        (("service",), "ABSENT", True, 2),
+        (("unknown", "ui"), "ABSENT", True, 2),
+        (("installer",), "ABSENT", True, 0),
+        (("opencode",), "ABSENT", True, 0),
+        (("unknown",), "ABSENT", True, 0),
+        (("unknown",), "MISMATCH", True, 2),
+        (("unknown",), "UNKNOWN", True, 2),
+        (("unknown",), "ABSENT", False, 2),
+    ],
+)
+def test_desktop_handover_with_survivors(monkeypatch, capsys, roles, presence, ui_gone, status):
+    remaining = tuple(runtime.DesktopRuntimeProcess(pid=4242 + i, role=role, name="python") for i, role in enumerate(roles))
+    result = runtime.DesktopRuntimeStopResult(remaining=remaining)
+    _superseded_controller(monkeypatch, result)
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence[presence])
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda **_: ui_gone)
+
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == status
+    assert result.outcome is runtime.DesktopRuntimeStopOutcome.FAILED  # A scoped stop is still strict.
+    # The desktop host throws stderr away, so what was left has to stand in a file as well.
+    kept = json.loads((paths.get_runtime_dir() / "desktop-handover.json").read_text(encoding="utf-8"))
+    assert kept["went_on"] is (status == 0) and [item["role"] for item in kept["survivors"]] == list(roles)
+    if status == 0:
+        diagnostic = capsys.readouterr().err
+        assert "4242" in diagnostic and "python" in diagnostic and roles[0] in diagnostic
+
+
+@pytest.mark.parametrize("record", ["corrupt", "unreadable"])
+def test_desktop_handover_does_not_assume_a_bad_ui_record_means_absent(tmp_path, monkeypatch, record):
+    survivor = runtime.DesktopRuntimeProcess(pid=fake_pid(), role="unknown", name="python")
+    _superseded_controller(monkeypatch, runtime.DesktopRuntimeStopResult(remaining=(survivor,)))
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence.ABSENT)
+    path = tmp_path / "ui.pid"
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: path)
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 0
+    if record == "corrupt":
+        path.write_text("invalid", encoding="utf-8")
+    else:
+        path.mkdir()  # reading it as a file raises OSError even as root
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 2
+
+
+def test_desktop_start_does_not_take_over_on_a_stop_refusal(monkeypatch):
+    _superseded_controller(monkeypatch, runtime.DesktopRuntimeStopResult(refusal="service_runtime_id_mismatch"))
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 3
 
 
 @pytest.mark.parametrize(
-    ("result", "status"),
+    ("lifetime", "readable_at", "failure"),
     [
-        (vibe.runtime.DesktopRuntimeStopResult(refusal="service_runtime_id_mismatch"), 3),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("service")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("installer")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("opencode")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("unknown")), 2),
+        (0, None, None), (0.5, None, None), (1, None, None), (10, None, "unknown"),
+        (10, 0.5, "service"), (10, "reused", None),
     ],
 )
-def test_desktop_start_fails_when_the_superseded_controller_is_not_stopped(monkeypatch, result, status):
-    _superseded_controller(monkeypatch, result)
+def test_desktop_stop_waits_only_for_surviving_handles(monkeypatch, lifetime, readable_at, failure):
+    from vibe import desktop_backends
 
-    # 3: this start does not take the home over; 2: part of it may still run.
-    assert cli._handover_superseded_desktop_runtime(allowed=True) == status
+    elapsed = 0.0
+    scans = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        assert elapsed <= 2.01
+
+    reused = False
+
+    def cmdline():
+        nonlocal reused
+        if readable_at == "reused" and elapsed:
+            reused = True  # pid changed hands during the first retry
+            return ["another-program"]
+        if readable_at is None or readable_at == "reused" or elapsed < readable_at:
+            raise runtime.psutil.AccessDenied()
+        return ["python", "/old/vibe/service_main.py"]
+
+    child = SimpleNamespace(
+        pid=fake_pid(), environ=lambda: {}, name=lambda: "python", cmdline=cmdline, cwd=lambda: "/old",
+        is_running=lambda: not reused and elapsed < lifetime, status=lambda: runtime.psutil.STATUS_RUNNING,
+    )
+
+    def scan(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        return [child] if child.is_running() else []
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(runtime, "processes_carrying_marker", scan)
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence.ABSENT)
+    monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda _: True)
+    result = runtime.stop_desktop_runtime("a" * 64)
+    assert result.failure == failure
+    if readable_at == "reused":
+        assert reused and not result.left_running and elapsed <= 0.11
+    elif lifetime == 0:
+        assert elapsed == 0
+    else:
+        assert min(lifetime, 2) <= elapsed <= min(lifetime + 0.11, 2)
+    assert scans == 2  # Poll the handles, not the machine.
+
+
+@pytest.mark.parametrize("role", ["service", "ui"])
+def test_handover_does_not_downgrade_a_known_survivor_to_unknown(monkeypatch, role):
+    from vibe import desktop_backends
+
+    argv = ["python", "/old/vibe/service_main.py"] if role == "service" else runtime.ui_server_argv("python", "localhost", 5123)
+    child = SimpleNamespace(
+        pid=fake_pid(), environ=lambda: {}, name=lambda: "python", cwd=lambda: "/old", cmdline=lambda: argv,
+        is_running=lambda: True, status=lambda: runtime.psutil.STATUS_RUNNING,
+    )
+
+    def stop(targets):
+        if targets:
+            assert targets == [child]
+            child.cmdline = lambda: []
+
+    monkeypatch.setattr(runtime, "processes_carrying_marker", lambda *a, **kw: [child])
+    monkeypatch.setattr(runtime, "_stop_desktop_processes", stop)
+    monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda _: True)
+    clock = iter(range(100))
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    assert runtime.stop_desktop_runtime("a" * 64).failure == role
 
 
 @pytest.mark.parametrize("controller_runtime_id", [None, "b" * 64])
@@ -6221,16 +6371,17 @@ def test_cli_stop_reports_a_surviving_generation_and_drops_stopped_overlays(tmp_
     records.mkdir()
     monkeypatch.setattr(opencode_server, "generation_records_dir", lambda: records)
     monkeypatch.setattr(paths, "get_logs_dir", lambda: tmp_path)
-    for generation_id, pid, port in (("ocg_a", 331, 50031), ("ocg_b", 332, 50032)):
+    first, second = fake_pid(1), fake_pid(2)
+    for generation_id, pid, port in (("ocg_a", first, 50031), ("ocg_b", second, 50032)):
         (records / f"{generation_id}.json").write_text(
             json.dumps({"generation_id": generation_id, "pid": pid, "port": port}), encoding="utf-8"
         )
         # A Hub generation's overlay carries the gateway credential.
         (records / f"{generation_id}.overlay.json").write_text("{}", encoding="utf-8")
-    ports = {331: 50031, 332: 50032}
+    ports = {first: 50031, second: 50032}
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in ports)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: f"opencode serve --port={ports[pid]}")
-    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", lambda pid, timeout=5: pid == 331)
+    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", lambda pid, timeout=5: pid == first)
 
     assert cli._stop_opencode_server() is False
     assert sorted(path.name for path in records.iterdir()) == ["ocg_b.json", "ocg_b.overlay.json"]

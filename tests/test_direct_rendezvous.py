@@ -923,6 +923,93 @@ def test_returns_bound_the_last_eight_slots_times_and_build(return_logs):
         pytest.fail("unexpected time clamp, build fallback or prefix handling")
 
 
+_TURN_CARD_ROW = {
+    "age_s": 17, "outcome": "no_turn", "lookup": "no_active_turn", "lookup_ms": 38, "running_ms": 4200,
+}
+_TURN_CARD_LINE = (
+    "turn card age_s=17 outcome=no_turn lookup=no_active_turn lookup_ms=38 running_ms=4200 app=unknown client=ios"
+)
+
+
+def test_turn_card_leaves_the_offer_and_path_use_unchanged(instance, return_logs, monkeypatch):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    client = _signed_in(config)
+    body = {**_body(), "path_use": [_path_use(client="ios")]}
+    baseline = _post(client, body).get_json()
+    assert not any(line.startswith("turn card") for line in return_logs)
+    path_use = [line for line in return_logs if " path_use " in line]
+    assert len(path_use) == 1
+    row = dict(_TURN_CARD_ROW, client="ios", app="92.2", extra="ignored\nfield")
+    for batch, expected in (
+        ([row, dict(row, outcome="no_turn\nforged"), _TURN_CARD_ROW],
+         [_TURN_CARD_LINE.replace("unknown", "92.2"), _TURN_CARD_LINE, "turn card dropped=1"]),
+        (None, ["turn card dropped=1"]),
+        ([], []),
+        ([row] + [_TURN_CARD_ROW] * 8, [_TURN_CARD_LINE] * 8 + ["turn card dropped=1"]),
+        ([None] * 1000 + [row] * 8, [_TURN_CARD_LINE.replace("unknown", "92.2")] * 8 + ["turn card dropped=99"]),
+    ):
+        return_logs.clear()
+        response = _post(client, {**body, "turn_card": batch})
+        assert response.status_code == 200 and response.get_json() == baseline
+        if [line for line in return_logs if " path_use " in line] != path_use:
+            pytest.fail("turn_card changed the sibling report")
+        if [line for line in return_logs if line.startswith("turn card")] != expected:
+            pytest.fail("unexpected turn card log shape or count")
+        assert not any("forged" in line or "ignored" in line for line in return_logs)
+
+    def failed_sink(entries):
+        raise OSError
+
+    monkeypatch.setattr(direct_rendezvous, "log_turn_card", failed_sink)
+    assert _post(client, {**body, "turn_card": [row]}).get_json() == baseline
+
+
+def test_turn_card_drops_only_invalid_slots_and_never_logs_free_text(return_logs):
+    outcomes = (
+        "would_start", "setting_off", "system_off", "not_active", "not_running",
+        "other_instance", "not_confirmed", "no_turn", "already_shown", "no_push_registration",
+    )
+    lookups = ("none", "pending", "ok", "no_active_turn", "refused", "no_answer", "bad_answer")
+    for outcome in outcomes:
+        return_logs.clear()
+        direct_rendezvous.log_turn_card([dict(_TURN_CARD_ROW, outcome=outcome)])
+        assert return_logs == [_TURN_CARD_LINE.replace("outcome=no_turn", f"outcome={outcome}")]
+    for lookup in lookups:
+        return_logs.clear()
+        direct_rendezvous.log_turn_card([dict(_TURN_CARD_ROW, lookup=lookup)])
+        assert return_logs == [_TURN_CARD_LINE.replace("lookup=no_active_turn", f"lookup={lookup}")]
+
+    bad = [None, [], "text", 0, dict(_TURN_CARD_ROW, client="desktop"), dict(_TURN_CARD_ROW, client=None)]
+    for key, value in _TURN_CARD_ROW.items():
+        bad.append({k: v for k, v in _TURN_CARD_ROW.items() if k != key})
+        invalid = (False, 1.0, "1", None) if type(value) is int else ([], {}, "forged\nline", "other")
+        bad.extend({**_TURN_CARD_ROW, key: item} for item in invalid)
+    for invalid in bad:
+        return_logs.clear()
+        direct_rendezvous.log_turn_card([invalid, _TURN_CARD_ROW])
+        if return_logs != [_TURN_CARD_LINE, "turn card dropped=1"]:
+            pytest.fail("malformed turn card slot was logged or suppressed a valid neighbor")
+
+
+def test_turn_card_bounds_the_last_eight_slots_times_and_build(return_logs):
+    row = dict(_TURN_CARD_ROW, age_s=999999, lookup_ms=-20, running_ms=10**60)
+    expected = (
+        _TURN_CARD_LINE.replace("age_s=17", "age_s=86400")
+        .replace("lookup_ms=38", "lookup_ms=-1")
+        .replace("running_ms=4200", "running_ms=600000")
+    )
+    builds = [None, 12, "", "1" * 33, "١", "1\nforged", "text"]
+    direct_rendezvous.log_turn_card([_TURN_CARD_ROW, None] + [dict(row, app=build) for build in builds])
+    if return_logs != [expected] * 7 + ["turn card dropped=2"]:
+        pytest.fail("unexpected turn card clamp, build fallback or prefix handling")
+    return_logs.clear()
+    direct_rendezvous.log_turn_card([dict(_TURN_CARD_ROW, age_s=-5, lookup_ms=-1, running_ms=-1)])
+    assert return_logs == [
+        "turn card age_s=0 outcome=no_turn lookup=no_active_turn lookup_ms=-1 running_ms=-1 app=unknown client=ios"
+    ]
+
+
 def test_path_guard_batch_is_independent_of_path_use_and_the_offer(instance, caplog):
     config, rv = instance
     rv.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))

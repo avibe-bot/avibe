@@ -625,3 +625,298 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(end_type, "result")
                 self.assertTrue(end_kwargs["is_error"])
                 self.assertEqual(end_kwargs["terminal_error"], "assistant_recovery_pending")
+
+    async def test_folder_timeout_chat_app_prewrite_appends_resend_and_retires_only_after_delivery(
+        self,
+    ) -> None:
+        from core.folder_health import FolderTimeout, folder_message
+        from core.native_dispatch_phase import (
+            DISPATCH_PHASE_PREWRITE,
+            prewrite_failure_evidence,
+            set_dispatch_phase,
+        )
+
+        root = "/work/project"
+        for lang in ("en", "zh"):
+            resend = i18n_t("error.folderResend", lang)
+            expected_notice = f"{folder_message(root, lang)}\n{resend}"
+            for extra_spec in ({"turn_token": "turn-folder"}, {}):
+                context = MessageContext(
+                    user_id="U1",
+                    channel_id="C1",
+                    platform="telegram",
+                    platform_specific=dict(extra_spec),
+                )
+                set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+                emissions = []
+
+                async def emit_delivered(ctx, message_type, text, **kwargs):
+                    emissions.append((message_type, text, kwargs))
+                    evidence = kwargs.get("delivery")
+                    if message_type == "notify" and evidence is not None:
+                        evidence.delivered_id = "tg-1"
+                        return "tg-1"
+                    return None
+
+                controller = SimpleNamespace(
+                    config=SimpleNamespace(language=lang),
+                    agent_auth_service=SimpleNamespace(
+                        maybe_emit_auth_recovery_message=AsyncMock(return_value=False)
+                    ),
+                    emit_agent_message=emit_delivered,
+                )
+
+                await emit_backend_failure(
+                    controller,
+                    context,
+                    "codex",
+                    root,
+                    cause=FolderTimeout(root, started=True),
+                )
+
+                self.assertEqual(emissions[0][0], "notify")
+                self.assertEqual(emissions[0][1], expected_notice)
+                self.assertEqual(
+                    prewrite_failure_evidence(context),
+                    {"reason": "folder_silent", "retire_input": True},
+                )
+
+        # Delivered, then settling the Turn raises: input is still retired.
+        settle_fail_ctx = MessageContext(
+            user_id="U1",
+            channel_id="C1",
+            platform="slack",
+            platform_specific={"turn_token": "turn-settle-err"},
+        )
+        set_dispatch_phase(settle_fail_ctx, DISPATCH_PHASE_PREWRITE)
+
+        async def emit_then_settle_raises(ctx, message_type, text, **kwargs):
+            evidence = kwargs.get("delivery")
+            if message_type == "notify":
+                if evidence is not None:
+                    evidence.delivered_id = "sl-1"
+                return "sl-1"
+            raise RuntimeError("turn settlement failed")
+
+        settle_fail_controller = SimpleNamespace(
+            config=SimpleNamespace(language="en"),
+            agent_auth_service=SimpleNamespace(
+                maybe_emit_auth_recovery_message=AsyncMock(return_value=False)
+            ),
+            emit_agent_message=emit_then_settle_raises,
+        )
+        with self.assertRaisesRegex(RuntimeError, "turn settlement failed"):
+            await emit_backend_failure(
+                settle_fail_controller,
+                settle_fail_ctx,
+                "codex",
+                root,
+                cause=FolderTimeout(root, started=True),
+            )
+        self.assertEqual(
+            prewrite_failure_evidence(settle_fail_ctx),
+            {"reason": "folder_silent", "retire_input": True},
+        )
+
+        # Undelivered (returns None or raises before delivery): left to ordinary startup retries.
+        for send_raises in (False, True):
+            undelivered_ctx = MessageContext(
+                user_id="U1",
+                channel_id="C1",
+                platform="telegram",
+                platform_specific={"turn_token": "turn-undelivered"},
+            )
+            set_dispatch_phase(undelivered_ctx, DISPATCH_PHASE_PREWRITE)
+
+            async def emit_undelivered(ctx, message_type, text, **kwargs):
+                if message_type == "notify" and send_raises:
+                    raise RuntimeError("im send failed")
+                return None
+
+            undelivered_controller = SimpleNamespace(
+                config=SimpleNamespace(language="en"),
+                agent_auth_service=SimpleNamespace(
+                    maybe_emit_auth_recovery_message=AsyncMock(return_value=False)
+                ),
+                emit_agent_message=emit_undelivered,
+            )
+            if send_raises:
+                with self.assertRaisesRegex(RuntimeError, "im send failed"):
+                    await emit_backend_failure(
+                        undelivered_controller,
+                        undelivered_ctx,
+                        "codex",
+                        root,
+                        cause=FolderTimeout(root, started=True),
+                    )
+            else:
+                await emit_backend_failure(
+                    undelivered_controller,
+                    undelivered_ctx,
+                    "codex",
+                    root,
+                    cause=FolderTimeout(root, started=True),
+                )
+            self.assertEqual(prewrite_failure_evidence(undelivered_ctx), {})
+
+    async def test_folder_timeout_resend_and_retire_excluded_outside_human_prewrite_chat_app(
+        self,
+    ) -> None:
+        from core.folder_health import FolderTimeout, folder_message
+        from core.native_dispatch_phase import (
+            DISPATCH_PHASE_ATTEMPTING,
+            DISPATCH_PHASE_PREWRITE,
+            prewrite_failure_evidence,
+            set_dispatch_phase,
+        )
+
+        root = "/work/project"
+        base_notice = folder_message(root, "en")
+        resend = i18n_t("error.folderResend", "en")
+        restart_notice = i18n_t("turn.interrupted.serviceRestart", "en")
+
+        cases = [
+            (
+                "workbench",
+                "avibe",
+                {},
+                DISPATCH_PHASE_PREWRITE,
+                "original",
+                False,
+                base_notice,
+                {"reason": "folder_silent", "requires_explicit_retry": True},
+            ),
+            (
+                "background",
+                "telegram",
+                {"suppress_delivery": True},
+                DISPATCH_PHASE_PREWRITE,
+                "original",
+                False,
+                base_notice,
+                {"reason": "folder_silent", "requires_explicit_retry": True},
+            ),
+            (
+                "after_dispatch",
+                "telegram",
+                {},
+                DISPATCH_PHASE_ATTEMPTING,
+                "original",
+                False,
+                base_notice,
+                {},
+            ),
+            (
+                "unproven_phase",
+                "telegram",
+                {},
+                None,
+                "original",
+                False,
+                base_notice,
+                {},
+            ),
+            (
+                "shutdown",
+                "telegram",
+                {},
+                DISPATCH_PHASE_PREWRITE,
+                "original",
+                True,
+                restart_notice,
+                {},
+            ),
+            (
+                "harness_attached_run",
+                "telegram",
+                {"accepted_agent_run_ids": ["run-1"]},
+                DISPATCH_PHASE_PREWRITE,
+                "original",
+                False,
+                base_notice,
+                {},
+            ),
+            (
+                "harness_scheduled",
+                "telegram",
+                {"task_execution_id": "run-1", "task_trigger_kind": "scheduled"},
+                DISPATCH_PHASE_PREWRITE,
+                "original",
+                False,
+                None,
+                {},
+            ),
+            (
+                "system_message",
+                "telegram",
+                {},
+                DISPATCH_PHASE_PREWRITE,
+                "system",
+                False,
+                base_notice,
+                {},
+            ),
+            (
+                "non_human_source",
+                "telegram",
+                {"source_kind": "agent"},
+                DISPATCH_PHASE_PREWRITE,
+                "original",
+                False,
+                base_notice,
+                {},
+            ),
+        ]
+
+        for (
+            name,
+            platform,
+            spec,
+            phase,
+            message_kind,
+            shutdown,
+            expected_notify,
+            expected_evidence,
+        ) in cases:
+            with self.subTest(case=name):
+                context = MessageContext(
+                    user_id="U1",
+                    channel_id="C1",
+                    platform=platform,
+                    platform_specific=dict(spec),
+                    message_kind=message_kind,
+                )
+                if phase is not None:
+                    set_dispatch_phase(context, phase)
+                notifies = []
+
+                async def emit(ctx, message_type, text, **kwargs):
+                    if message_type == "notify":
+                        notifies.append(text)
+                        evidence = kwargs.get("delivery")
+                        if evidence is not None and not spec.get("suppress_delivery"):
+                            evidence.delivered_id = "msg-1"
+                        return "msg-1"
+                    return None
+
+                controller = SimpleNamespace(
+                    config=SimpleNamespace(language="en"),
+                    shutdown_requested=shutdown,
+                    agent_auth_service=SimpleNamespace(
+                        maybe_emit_auth_recovery_message=AsyncMock(return_value=False)
+                    ),
+                    emit_agent_message=emit,
+                )
+                await emit_backend_failure(
+                    controller,
+                    context,
+                    "codex",
+                    root,
+                    cause=FolderTimeout(root, started=True),
+                )
+                if expected_notify is None:
+                    self.assertEqual(notifies, [])
+                else:
+                    self.assertEqual(notifies, [expected_notify])
+                    self.assertNotIn(resend, notifies[0])
+                self.assertEqual(prewrite_failure_evidence(context), expected_evidence)

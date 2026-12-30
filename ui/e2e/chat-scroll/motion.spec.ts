@@ -49,29 +49,53 @@ function travel(frames: LabFrame[]) {
   return { total: Math.abs(last - first), largestStep: Math.max(0, ...steps), between };
 }
 
-/** What each running Web Animation on the element matching `selector` animates, and when it starts. */
-const animationsOf = (page: Page, selector: string) => page.evaluate((sel) => {
-  const el = document.querySelector(sel);
-  if (!el) return null;
-  return {
-    origin: getComputedStyle(el).transformOrigin,
-    animations: el.getAnimations().map((animation) => {
-      const frames = (animation.effect as KeyframeEffect).getKeyframes();
-      return {
-        moves: frames.some((frame) => 'transform' in frame),
-        fades: frames.some((frame) => 'opacity' in frame),
-        delay: Number(animation.effect!.getTiming().delay ?? 0),
-      };
-    }),
-  };
-}, selector);
-
 type Kind = { moves: boolean; fades: boolean };
 type Copy = { text: string; rows: number; animations: Kind[]; column: Kind[] };
 type AnimationSample = {
   origin: string;
   animations: { moves: boolean; fades: boolean; delay: number }[];
 };
+
+/** Capture each newly inserted message row's Web Animations in the DOM commit that adds it,
+ *  before a slow runner can let a short entrance animation (< 250 ms) finish. */
+async function watchMessageAnimations(page: Page) {
+  await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="chat-transcript"]')!;
+    const lab = window as unknown as {
+      messageAnimations: Record<string, AnimationSample>;
+    };
+    const snapshot = (el: Element): AnimationSample => ({
+      origin: getComputedStyle(el).transformOrigin,
+      animations: el.getAnimations().map((animation) => {
+        const frames = (animation.effect as KeyframeEffect).getKeyframes();
+        return {
+          moves: frames.some((frame) => 'transform' in frame),
+          fades: frames.some((frame) => 'opacity' in frame),
+          delay: Number(animation.effect!.getTiming().delay ?? 0),
+        };
+      }),
+    });
+
+    lab.messageAnimations = {};
+    const seen = new Set(
+      [...root.querySelectorAll<HTMLElement>('[data-message-id]')].map((el) => el.dataset.messageId!),
+    );
+    const observer = new MutationObserver(() => {
+      for (const el of root.querySelectorAll<HTMLElement>('[data-message-id]')) {
+        const id = el.dataset.messageId;
+        if (!id || seen.has(id) || lab.messageAnimations[id]) continue;
+        lab.messageAnimations[id] = snapshot(el);
+      }
+    });
+    observer.observe(root, { childList: true, subtree: true });
+  });
+}
+
+const messageAnimationsOf = (page: Page, id: string) =>
+  page.evaluate(
+    (messageId) => (window as unknown as { messageAnimations: Record<string, AnimationSample> }).messageAnimations[messageId] ?? null,
+    id,
+  );
 
 /** Capture the send animations in the DOM commit that creates them, before a
  * slow runner can let those animations finish. */
@@ -179,9 +203,10 @@ async function send(page: Page, text: string) {
 test('a reply that lands while the reader follows the tail glides in, and the tail stays pinned', async ({ page }) => {
   await open(page, 'delay=0');
   await record(page);
+  await watchMessageAnimations(page);
   const reply = await page.evaluate(() => window.__scrollLab.push('A reply that lands at the bottom.', 'agent').id);
   await expect(transcript(page).locator(`[data-message-id="${reply}"]`)).toBeVisible();
-  const entrance = await animationsOf(page, `[data-message-id="${reply}"]`);
+  const entrance = await messageAnimationsOf(page, reply);
   await page.waitForTimeout(700);
   const { frames, writes } = await stop(page);
   // It grows in at its top-left corner while it fades in.
@@ -263,7 +288,7 @@ test('a send that fails goes back under the composer the way it came as the conv
   const leaving = await copiesOf(page, 'This one will not go through.');
   expect(leaving.map(({ rows, animations }) => ({ rows, animations }))).toEqual([{ rows: 0, animations: [{ moves: true, fades: false }, { moves: false, fades: true }] }]);
   // The reason appears by fading in, not at once.
-  const banner = page.getByText('The agent is not available.');
+  const banner = page.getByRole('alert').filter({ hasText: 'The agent is not available.' });
   await expect(banner).toBeVisible();
   expect(await banner.evaluate((el) => getComputedStyle(el).animationName)).toBe('motion-fade-in');
   await page.waitForTimeout(500);
@@ -331,32 +356,30 @@ for (const reduced of [false, true]) test(`the working bubble fades where the re
   });
 });
 
-test('Send and Stop trade places with a morph, and nothing morphs as the composer first draws', async ({ page }) => {
+test('the send button stays where it is while a Turn runs, and no Stop comes beside it', async ({ page }) => {
   await open(page, 'delay=0&sendDelay=600');
-  // The animations a control was given as it mounted (whether or not they are still running).
-  const morphs = (selector: string) => page.locator(selector).evaluate((el) => getComputedStyle(el).animationName);
-  expect(await morphs('button:has(.lucide-send)')).toBe('none');
-  await send(page, 'Morph.');
-  await expect(page.locator('button:has(.lucide-square)')).toBeVisible();
-  expect(await morphs('button:has(.lucide-square)')).toBe('motion-morph, motion-fade-in');
-  // And back: Send arrives as its own element, growing in as Stop did, not Stop's element recoloured.
-  await page.evaluate(() => { (window as unknown as { stop: Element }).stop = document.querySelector('button:has(.lucide-square)')!; });
-  await page.evaluate(() => window.__scrollLab.turn('end'));
+  const button = page.locator('button:has(.lucide-send)');
+  await button.evaluate((el) => { (window as unknown as { send: Element }).send = el; });
+  const same = () => button.evaluate((el) => el === (window as unknown as { send: Element }).send);
+  const before = await button.boundingBox();
+  await send(page, 'Stay.');
+  await expect(button.locator('.lucide-clock')).toBeVisible();
   await expect(page.locator('button:has(.lucide-square)')).toHaveCount(0);
-  const back = await page.locator('button:has(.lucide-send)').last().evaluate((el) => ({
-    fresh: el !== (window as unknown as { stop: Element }).stop,
-    morph: getComputedStyle(el).animationName,
-  }));
-  expect(back).toEqual({ fresh: true, morph: 'motion-morph, motion-fade-in' });
+  expect(await same()).toBe(true);
+  expect(await button.boundingBox()).toEqual(before);
+  await page.evaluate(() => window.__scrollLab.turn('end'));
+  await expect(button.locator('.lucide-clock')).toHaveCount(0);
+  expect(await same()).toBe(true);
 });
 
 test('under reduced motion what arrives fades in where it lands, and nothing glides', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await open(page, 'delay=0');
   await record(page);
+  await watchMessageAnimations(page);
   const reply = await page.evaluate(() => window.__scrollLab.push('A reply, without the glide.', 'agent').id);
   await expect(transcript(page).locator(`[data-message-id="${reply}"]`)).toBeVisible();
-  const entrance = await animationsOf(page, `[data-message-id="${reply}"]`);
+  const entrance = await messageAnimationsOf(page, reply);
   await page.waitForTimeout(500);
   const { frames } = await stop(page);
   expect(entrance!.animations).toEqual([{ moves: false, fades: true, delay: 0 }]);

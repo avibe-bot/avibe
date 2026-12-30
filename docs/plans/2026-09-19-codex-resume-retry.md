@@ -31,6 +31,9 @@ on the same process.
    per Delivery before requiring explicit recovery. Batch membership never
    transfers an older input's exhausted budget to newer inputs. Concurrency
    refusal and native acceptance/unknown-start recovery keep their existing policies.
+   Since #6809 a Codex thread that Codex does not open is no such hold: it is
+   said once, the input goes back to the person as not sent, and the thread is
+   kept. An archived thread is taken out of Codex's archive and goes on.
 4. Inputs requiring recovery remain queued with the same Delivery ID,
    snapshot, attachments, and FIFO position. Timer drains and restart recovery
    cannot replay them. The existing failure-notice Retry action and Send now

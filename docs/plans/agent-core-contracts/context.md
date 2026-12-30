@@ -195,7 +195,14 @@ A request the provider rejects as overflow (`ProviderError.kind == "overflow"`, 
 `ai/errors.is_overflow_message`, HTTP 413, and `context_length_exceeded`) before anything was streamed, and with no
 content in its partial, enters the overflow ladder (§8) and is rebuilt and sent again. Any other overflow is never
 retried, even when the adapter reports no partial, since the user may have seen what was streamed: a partial with
-content is committed as a non-final response, and the run ends `context_exhausted`. A checkpoint turn's own
+content is committed as a non-final response, and the run ends `context_exhausted`. The single replacement after a
+refusal and the host's closing request also cannot be replayed. At a terminal overflow, use the sent view, not the
+new partial as a new opportunity to discard its input. Try one mechanical reduction (§8 c) for the next request.
+If the memo framing costs the saving, check the furthest legal cut before giving up. Count any committed partial
+against the saving, including for tool-result cuts. `RunEnded.overflow_relieved` reports a committed reduction;
+the cause stays `overflow`. Do not spend another terminal cut without a subsequent answer or tool step. A
+non-final partial carries `overflow_partial` in response metadata so that even a partial with an ordinary stop
+cannot count as that answer on reload. No checkpoint model call or automatic replay. A checkpoint turn's own
 requests (§6) never run this stage (no clearing, checkpoint, or ladder; one compaction is in flight per Session);
 each is sent only when it can fit.
 
@@ -350,13 +357,12 @@ applies them:
     The editorial measure counts bytes, so the floor reads the same in every language.
 
   The now's template (§11) is writing guidance and is not judged: headings at any level, in any language, or none
-  are accepted. Then the files, as §10 checks them: the mind's structure and its sections' limits, and that `memo.md`
-  changed only its checkboxes and its checked messages fit the memo's budget.
+  are accepted. Of the files, only the mind's structure and its sections' limits can trigger repair (§10).
+  The memo's checkboxes and budget are settled locally at fold time.
 - **One repair.** A final response the validator rejects gets exactly one corrective follow-up in the same side turn
   (C-10 §7 step 4): the user message in §11 naming every problem found, joined by "; " (no block, a block that is not
   closed, tags that do not form exactly one block, an empty block, a checkpoint under the floor; a mind that lost its
-  structure or a live Mission entry, or exceeds a section's limit by more than 10% (§10); a memo changed beyond its
-  checkboxes or past its budget). Its request takes
+  structure or a live Mission entry, or is still too long under the route's rules (§10)). Its request takes
   the turn's pipeline, budget, policy, and admission like every other request of the turn, and its final response is
   validated again, now only for its block: a second reply without a valid block fails the turn, and files still
   rejected take their fallbacks (§10). Nothing else of the files ever fails the turn.
@@ -424,7 +430,12 @@ is written, so projection stays a pure function of the rows:
   | `# 3. Key decisions` | | 1,500 tokens |
   | `# 4. Lessons` | | 1,500 tokens |
 
-  These limits, the memo's below, and twice the mind's sum (§10) hold whole on a route of 192,000 tokens and up;
+  These are writing targets, not partitions on a full-size route. At 192,000 tokens and up, a mind of up to 7,000
+  tokens (the file's UTF-8 bytes divided by four, rounded up) stays whole, even when one section exceeds its target.
+  The next request still gives the original targets, 6,000 in all, and the actual section sizes. The revert guard
+  stays at 12,000. Smaller windows keep the separate scaled limits and the previous repair rule (§10).
+
+  These targets, the memo's limit below, and twice the mind's sum (§10) hold whole on a route of 192,000 tokens and up;
   below it each is scaled with the window, `limit * W // 192,000` (at least 1), `W` the route the checkpoint is
   planned on, the way the shown files grow with it: on a 32,000-token route the mind's sections are 166, 333, 250
   and 250 and the memo 500, on an 8,000-token route 41, 83, 62, 62 and 125. Their full 9,000 tokens would take most
@@ -538,8 +549,9 @@ detail in its earlier record, and every checkpoint stays in its own row.
 
 ## 8. Overflow ladder
 
-Bounded per model request. Each step makes the next request smaller; the ladder takes at least one step and stops
-once the request fits:
+Bounded per model request. A fixed number of refusals cannot establish exhaustion when the provider counts more
+than the local estimate. Bound history reduction by the units still movable, not by the number of sends or the
+estimated size (a summary can be larger than what it replaces):
 
 - (a) **Normal checkpoint**, unless one already ran for this request, there is nothing to summarize, the Session
   is cooling (§10), or the whole context cannot fit a forked request. A provider overflow moves on to (b).
@@ -564,11 +576,25 @@ once the request fits:
   the drop must still free the room. Otherwise the row carries none of it, and when the previous checkpoint had anything, its message says, in
   place of the framing, "An earlier checkpoint was too large for this model and was omitted; see the earlier
   record." (the pointer clause only when there is an `<earlier-record>`); the history stays retrievable there.
-  Repeated while the request still does not fit.
+  Repeated while the request still does not fit. Each mechanical drop after a provider refusal measures half
+  without the in-flight inputs and prefers the later cut in a tie. A pasted document kept on both sides can
+  otherwise force an upload per tool step. Checkpoint cuts and ordinary preflight stay unchanged.
+  Every cut removes at least one whole unit other than the live Turn's inputs. New steers are themselves kept
+  inputs, so cannot replenish this supply. With no cut left, the newest tool batch can be halved up to three
+  times, down to its notes (§3), with no tool replay.
+
+  After a provider refusal these mechanical changes are provisional. Keep just the latest drop and last edit per
+  result on the request, projecting them over real rows (including new steers). No checkpoint from that trial.
+  Publish in one transaction before the first output or `Done`, not on upload. Even an empty `Done` accepts
+  the smaller request: a quiet tick and a silent refusal both need that view on the next send. If the write
+  fails, do not admit that answer or execute its tools. A Stop, disconnect or overflow at every size before
+  acceptance leaves no trial cut behind.
+  Attempt audits still record the sends. An actual checkpoint, local preflight before refusal, and the single
+  reduction for the next request after terminal overflow (§3) are not provisional.
 - (d) **Stop**: when the request and its minimal request (what the drop would leave of it: the drop's own row, §8 c,
   plus the last unit; §3) both cannot fit (checked in the stage, §3,
   before provider admission), when nothing more can move out of a request that cannot fit or that the provider
-  refused, or after 4 provider overflows of one request, the run ends
+  refused and the newest batch cannot be shortened further within its allowance, the run ends
   `context_exhausted` and the `context_exhausted` event says what fills the context. No model is called for a
   context that cannot fit. The error's kind names what is too large, decided by measurement when moving the
   conversation out cannot help: a part of the newest unit is named only when the request the stop judged (the
@@ -581,7 +607,8 @@ once the request fits:
 An attempt the provider refused, or that is retried, is never context (§10, invariant 4).
 
 With a provider that always overflows, one request makes at most two checkpoint model calls, then drops
-mechanically, and stops after its fourth overflow.
+mechanically. A provider accepting the fifth request answers in the same Turn. A fresh reader sees the reduction
+after an interruption even when only a delta, not a partial, reached the loop.
 
 ## 9. What the adapter supplies
 
@@ -608,12 +635,16 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   that when the mission, what the user said, or the next step is uncertain, the user's own messages come first, in
   order, and that a memo entry's `#number` is its `context_seq`. Then one runnable example, a fixed query with no CTE
   and no decoding: `vibe data query --sql "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages
-  WHERE session_id='<id>' AND type='user' AND context_seq <= <N> ORDER BY context_seq LIMIT 50"`, emitted only when
+  WHERE session_id='<id>' AND type='user' AND context_seq <= <N> ORDER BY context_seq LIMIT 50" --limit 50`, emitted only when
   the id is a plain token (letters, digits, `_`, `-`), so the line always runs as written. For a fork, one more line
-  names the Session it was forked from and at which `context_seq`.
+  names the Session it was forked from and at which `context_seq`. A Bot is sent to the `transcript` view instead
+  (`record_place`): what it says in a topic is not among its own `messages`, and only the view has every topic, both
+  sides, under its `session_id`. Its example reads the latest first and ends with the first kept message. The notice
+  after a conversation reset names the same place.
 - `ContextHost.render_state(StateRequest)`: the `state` texts (§7): the environment's core fields.
 - `ContextHost.user_messages(row_ids)`: for the input rows among them that a person typed, the text they typed, by
-  row id (Vibey: `messages.type = 'user'`, its `content_text`); every other input is absent. Only these are memo
+  row id (Vibey: `messages.type = 'user'`, its `content_text`, or `(a picture)` / `(a file)` for an attachment
+  without text, never the name or path); every other input is absent. Only these are memo
   candidates (§7). The stage asks it, off the event loop, about every input any cut could move out, before it builds
   a compaction; a message never changes, so the loop keeps the answer for the Agent's life. A host that fails here
   fails the checkpoint before any model call.
@@ -638,8 +669,8 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   input's environment delta against the inputs the projected context keeps, so the input carries every field the
   context no longer shows, and forgets what it sent when a checkpoint commits.
 - The one user-visible text of context management, through `vibe/i18n`: when a run ends `context_exhausted`, the stop
-  message says the conversation has grown too long to continue reliably and suggests starting a new session with
-  `/new`. Compaction itself, a failed checkpoint included, shows nothing. A failure is recorded against the Model Hub
+  message says the chat has grown too long to continue reliably and suggests starting a new one, with `/new` in a
+  chat app. Compaction itself, a failed checkpoint included, shows nothing. A failure is recorded against the Model Hub
   route only when the served source produced it, which the loop states on every `error` event (`origin`, set where the
   error is raised): `source` for a C-2 provider error other than an overflow (our request was too large) or the loop's
   own abort, an answer the loop rejected (a failed or empty answer, a refusal, tool calls under `length` past the
@@ -670,16 +701,16 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   cannot fit or was refused for overflow still gets relief (§8). Success, drop, reset or a changed key starts fresh.
   Missing, old, malformed or pruned audits contribute nothing. Fork Sessions inherit no retry state.
 - **The mind and the memo hold, whatever the model wrote.** The turn's files are checked when it gives a final reply
-  (§6). One repair names every problem; after it, a file still rejected takes its fallback and never fails the turn.
+  (§6). One repair names the block and mind problems; the memo never asks for a model call.
   Every check compares with what the harness wrote, or reads a box; nothing parses the model's free text:
 
   | What the file shows | After the one repair |
   | --- | --- |
   | `mind.md` lost its structure: a heading line of the template missing, repeated, or out of order; a live Mission entry gone (below); not a readable file | the latest checkpoint's mind is kept as it was |
-  | a mind section past its limit (§7) | the whole mind is kept in the row, and `summary` shows each such section cut to its limit: every heading line; in Goals, finished entries (`- [x]`, each with the indented lines under it and the blank lines between them) left out from the top, under Mission and then Workstreams, only until the section with that line under it is within its limit; then, unless what is left is within the limit but for that line (text within its limit is never cut to make room for the harness's own line), the head of what is under each heading while the section has room; and once, ending the section, `[Part of this section is left out: finished entries first, then its end. The whole of it is in <path>.]`. When a head cut is still needed and the heading lines and that one line already take the limit (a small route's, §7), they are all the section shows. The path is a read-only copy of the whole mind (`checkpoint_dir`, named by the SHA-256 of its text, published whole before the row commits: a private temporary file, synced, then renamed onto the name, so a failed write leaves nothing there); without `checkpoint_dir` the line is `[Part of this section is left out: finished entries first, then its end.]`. The next checkpoint request gives the whole mind (§11) |
+  | a mind still too long after sharing on a full-size route, or a section past its limit on a smaller one (§7) | the whole mind is kept in the row, and `summary` shows each such section cut to its limit: every heading line; in Goals, finished entries (`- [x]`, each with the indented lines under it and the blank lines between them) left out from the top, under Mission and then Workstreams, only until the section with that line under it is within its limit; then, unless what is left is within the limit but for that line (text within its limit is never cut to make room for the harness's own line), the head of what is under each heading while the section has room; and once, ending the section, `[Part of this section is left out: finished entries first, then its end. The whole of it is in <path>.]`. When a head cut is still needed and the heading lines and that one line already take the limit (a small route's, §7), they are all the section shows. The path is a read-only copy of the whole mind (`checkpoint_dir`, named by the SHA-256 of its text, published whole before the row commits: a private temporary file, synced, then renamed onto the name, so a failed write leaves nothing there); without `checkpoint_dir` the line is `[Part of this section is left out: finished entries first, then its end.]`. The next checkpoint request gives the whole mind (§11) |
   | the mind past twice its limits' sum (12,000 tokens; scaled below a 192,000-token route, §7), however its sections stand: piled up, not condensed | the latest checkpoint's mind is kept as it was |
   | the template untouched | no mind is kept (no repair is asked) |
-  | `memo.md` changed beyond its checkboxes: a line not one of the two the harness wrote for its candidate, a line added or missing, or not a readable file | every candidate is kept: more of the user's words, never fewer |
+  | `memo.md` | only an exact unchecked line (ignoring trailing whitespace) drops a candidate. A checked line wins a conflict. Missing or changed lines keep their original candidates. Ignore unrelated lines and order; an unreadable file keeps every candidate. Never take message text from this file |
   | `memo.md` as the harness wrote it, in a turn whose tool budget closed on a call (its room or rounds ran out, §6): it may never have had room to check it | every candidate is kept |
   | the checked messages past the memo's budget (3,000 tokens; scaled below a 192,000-token route, §7) | every checked message is kept, the longest cut to one common share, water-filling, each marked as cut. The entries' own lines count: when every message at a floor share of 10 tokens (about a preview) would still not fit, the first message and the newest that fit are kept, and the others stay in the earlier record under their `#<seq>` |
 
@@ -704,8 +735,11 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   396 consolidations of the pre-merge replay (§11) pass it, 44 of them folds. Before `checkpoint-v5.2` the Mission's entries could never become fewer, so finished ones
   could not be folded and only piled up (§11).
 
-  A section's size triggers a repair only when it exceeds its route's limit by more than 10%, subject to the Goals
-  waiver below. The summary still uses the original limits, and the next request reports the full excess (§11).
+  On a full-size route, only live text still exceeding 7,000 tokens or a draft past the revert guard needs a length
+  repair. To fit, leave out the fewest finished Goals entries from the top (Mission, then Workstreams), never an
+  entry with an indented open task. The marker does not count against live text. Keep the whole draft for the next
+  request and in the copy if cut. If even this fails after one repair, fall back to the section cuts in the table.
+  A smaller route uses the section test: more than 10% over, subject to the Goals waiver below.
   A length repair names each section past its limit with its size, its limit, how much to take out (the excess and a
   twentieth of the limit more: a model that takes out just the excess, by its own count, lands a few tokens past the
   limit again), and its own way to condense
@@ -718,9 +752,11 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   single new finished entry under a heading whose held entries are gone, reworded, or reopened is their fold, not a
   mark, so an oversized fold is asked to shrink at once. The price is at the edges: among several new entries the fold
   cannot be told apart, and all count as marked that once; and an entry genuinely finished in the turn that reopens a
-  held one is reported as foldable. The
-  waiver does not hold for a mind past twice its limits' sum: that mind is not kept (the table), so the repair names
-  Goals while the turn can still condense.
+  held one is reported as foldable.
+  On a full-size route, keep Goals out of a repair for another section if the excess in Goals comes only from entries
+  just marked. Do not waive the only section that can be named when live text still cannot fit (for instance, an
+  open child under a checked parent). The waiver never holds past twice the targets' sum: that mind is not kept
+  (the table), so the repair names Goals while the turn can still condense.
 
   A failure of the host's part after the model answered (state, lookup, skills, the mind's copy) is a failed
   checkpoint, counted (invariant 4).
@@ -737,8 +773,8 @@ every-exit audit: `test_loop.py`) that fails when its order or owner is broken.
    C-10 §7), and the stop check's minimal request (§3: the drop's own
    row for that cut, built by the one builder of checkpoint rows and projected like any context; with fewer than two
    units, the request itself). The one bound
-   that extends a budget by arithmetic is the checkpoint turn's tool room, from its latest request's budget (§6);
-   the stop message after the fourth overflow re-measures the refused request. The single-unit stop (§8 d) is in
+   that extends a budget by arithmetic is the checkpoint turn's tool room, from its latest request's budget (§6).
+   The single-unit stop (§8 d) is in
    the stage, before provider admission. Checkpoint requests take the same pipeline. In v1 an Agent with a
    `ContextConfig` takes no user hooks (a configuration error), so nothing else can rewrite a request C-9 owns;
    hooks with context management are a post-v1 design item (plan §10).
@@ -960,7 +996,7 @@ The memo carries the user's own words, verbatim, into the next context. Each lin
 - Change only the brackets, for example "- [ ] (#1801)" to "- [x] (#1801)", and nothing else on the line. The checked messages total at most {memo_budget:,} tokens.
 
 4. Write your now in your final reply
-As one block: a line <checkpoint>, then your now, then a line </checkpoint>. Only what is inside that block is kept. Write those two tags only there, once each; if you need to mention them, describe them in words.
+As one block: a line <checkpoint>, then your now, then a line </checkpoint>. Only what is inside that block is kept. Write those two tags only there, once each; if you need to mention them, describe them in words.{full_reply}
 
 What each section of the mind holds:
 

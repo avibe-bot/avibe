@@ -14,14 +14,14 @@ import shutil
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Optional, cast
+from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, cast
 from urllib.parse import urlsplit
 
 from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
 from core.agent_session_context import session_speed_for_context
-from core.handlers.model_hub.member_declarations import route_metadata
+from core.handlers.model_hub.member_declarations import listed_context, route_metadata
 from core.handlers.model_hub.capability_evidence import identity_digest
 from core.handlers.model_hub.native_refusal import NativeRefusal, PendingFirstBind
 from core.handlers.model_hub.fast_mode import normalized_speed
@@ -52,8 +52,10 @@ from core.handlers.model_hub.resolver import (
     OPENROUTER_MAX_OUTPUT_TOKENS,
     BackendName,
     CacheTtl,
+    ExactHopInspection,
     ModelHubTurnResolution,
     is_openrouter_source,
+    parse_model_hub_timestamp,
     resolve_model_hub_turn,
     source_after_cooldown_recovery,
     source_eligible_for_backend,
@@ -70,10 +72,12 @@ from core.handlers.model_hub.service import (
 )
 from core.services.settings import load_config_or_default
 from core.handlers.model_hub.turn_gateway import VIBEY_TURN_HEADER, ModelHubTurnGateway
-from core.native_dispatch_phase import mark_prewrite_recovery_required
+from core.native_dispatch_phase import mark_prewrite_input_retired, mark_prewrite_recovery_required
+from storage.rooms import TOPIC_INPUT
 from modules.agents.catalog import display_name_for_backend
 from vibe.codex_config import format_toml_basic_string
 from vibe.i18n import t
+from vibe.model_hub_runtime.api_key_vendors import responses_reasoning_shape
 
 
 logger = logging.getLogger(__name__)
@@ -116,6 +120,8 @@ _NATIVE_TERMINALS = {
     "503 server error": "server_error",
 }
 _NATIVE_DELAYS = {"quota_exhausted": 300, "rate_limited": 60, "server_error": 30, "network": 30}
+_OWN_SIGN_IN_ROUNDS = 3
+_OWN_SIGN_IN_RECHECK_SECONDS = 5.0
 
 # Legacy gateway-less Hub launches only. Never search native diagnostics.
 _NATIVE_QUOTA_RE = re.compile(
@@ -130,6 +136,11 @@ _NETWORK_ERROR_RE = re.compile(
     r"(?:timed?\s*out|timeout|connection (?:failed|reset|refused)|network (?:error|unreachable))",
     re.IGNORECASE,
 )
+#: Vibey's own instructions and tools take some 10,000 tokens. A listed length smaller than this leaves no room for a
+#: message and an answer: if it is wrong it would stop a model that works, and if it is right nothing fits anyway.
+_LISTED_CONTEXT_MIN = 16_000
+
+
 @dataclass(frozen=True)
 class ModelHubLaunch:
     backend: BackendName
@@ -157,6 +168,7 @@ class ModelHubLaunch:
     cache_ttl: CacheTtl | None = None
     cache_ttl_wire: bool = False
     developer_instructions_wire: bool = False
+    responses_reasoning: Literal["part", "parts"] | None = None
     # Vibey only: each enabled hosted tool's mode, declaration, executor and replay.
     hosted_tools: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Hub launches: the Source's credential-free identity, from the snapshot its origin came from.
@@ -167,6 +179,7 @@ class ModelHubLaunch:
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
     native_retry_state: ModelHubSourceStateConfig | None = field(default=None, repr=False, compare=False)
+    google_subscription: bool = False
 
     def to_hop_resolution(self) -> dict[str, Any]:
         """Project C-6 from the same launch that owns routing and credentials."""
@@ -189,7 +202,9 @@ class ModelHubLaunch:
             "cache_ttl": self.cache_ttl,
             "cache_ttl_wire": self.cache_ttl_wire,
             "developer_instructions_wire": self.developer_instructions_wire,
+            **({"responses_reasoning": self.responses_reasoning} if self.responses_reasoning else {}),
             "provider": self.provider,
+            **({"google_subscription": True} if self.google_subscription else {}),
             "request_headers": dict(self.gateway_request_metadata),
             **({"native_responses_grant": self.native_responses_grant} if self.native_responses_grant else {}),
             "capabilities": {
@@ -291,7 +306,22 @@ def persisted_launch_identity(launch: ModelHubLaunch | None) -> dict[str, str] |
         "channel": launch.channel,
         "source_id": launch.source_id,
         "target_model": launch.target_model,
+        # Where the attempt asks for its model: ``gateway_left_behind`` compares it after a restart.
+        **({"gateway": launch.gateway_base_url} if launch.channel == "hub" and launch.gateway_base_url else {}),
     }
+
+
+def gateway_left_behind(controller: Any, launch: ModelHubLaunch | None) -> bool:
+    """Whether a taken-over attempt asks for its model at the gateway of an Avibe that is gone.
+
+    Each start takes a new port and new tokens, so nothing at the old address answers it again. An attempt whose record
+    names no address, and a runtime without a gateway of its own, prove nothing.
+    """
+
+    gateway = getattr(getattr(controller, "model_hub_runtime", None), "turn_gateway", None)
+    if gateway is None or launch is None or launch.channel != "hub" or not launch.gateway_base_url:
+        return False
+    return gateway.base_url is None or launch.gateway_base_url != f"{gateway.base_url}/{launch.backend}"
 
 
 def bind_persisted_launch(context: Any, payload: object) -> ModelHubLaunch | None:
@@ -318,6 +348,7 @@ def bind_persisted_launch(context: Any, payload: object) -> ModelHubLaunch | Non
         target_model=target_model,
         runtime_model=target_model,
         source_id=source_id,
+        gateway_base_url=gateway if channel == "hub" and isinstance(gateway := payload.get("gateway"), str) else None,
         # Restoring an identity means the attempt outlived the runtime that
         # started it, so every attempt this runtime starts is newer. The
         # pre-attempt generation states exactly that: a later attempt on this
@@ -359,12 +390,15 @@ async def resolve_model_hub_launch(
     turn_id: Optional[str] = None,
     speed: Any = _CONTEXT_SPEED,
     reasoning_effort: str | None = None,
+    prefer_hub: bool = False,
 ) -> ModelHubLaunch:
     """``speed`` is the processing tier this resolution asks for (``"fast"``, or None for standard).
 
     Left out, it is the tier of the Session row dispatch copied onto ``context``.
     A backend that follows its Session during a turn passes the tier the
     Session names now.
+
+    ``prefer_hub`` passes over the program's own sign-in while a Hub source on the route can serve.
     """
 
     if backend not in MODEL_HUB_BACKENDS:
@@ -397,6 +431,8 @@ async def resolve_model_hub_launch(
                 **snapshot,
                 **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                 **({"speed": speed} if speed is not None else {}),
+                **({"in_topic": True} if said_in_a_topic(context) else {}),
+                **({"prefer_hub": True} if prefer_hub else {}),
             )
             # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
             # (previews, catalogs, hooks) cannot mint a native grant from a Session/turn string.
@@ -481,7 +517,8 @@ _HUB_SUPPLY_REFUSALS = {
 # The turn-outcome copy whose fix is in Models: it sends its reader there, or names a backend's
 # model list, which Models keeps (a model the person removed from the list, even its last one).
 _MODELS_ROUTE_REFUSALS = frozenset(
-    {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.model_unlisted"}
+    {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.model_unlisted",
+     "modelHub.launch.credential_unreadable"}
 )
 MODELS_PAGE_PATH = "/settings/models"
 
@@ -637,6 +674,65 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
     outcome = error.turn_outcome
     if context is not None and outcome_holds_input(outcome):
         mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}")
+    elif error.supply_state == "interrupted" and said_in_a_topic(context):
+        hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
+
+
+async def wait_for_own_sign_in(
+    controller: Any, backend: str, request: Any, *, on_wait: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Hold the Turn while nothing can serve it but a program's own sign-in that cools, for three rounds at most.
+
+    A Hub source is waited for by the gateway, inside the model request; the program's own sign-in has none.
+    As a running Turn it keeps its place, shows the wait, and ends with a Stop, like that one. ``on_wait`` runs once,
+    when the wait begins.
+    """
+
+    router = getattr(controller, "model_hub_runtime", None)
+    if backend not in MODEL_HUB_BACKENDS or backend == "vibey" or not isinstance(router, ModelHubRuntimeRouter):
+        return  # Vibey has no sign-in of its own.
+    if request.subagent_model is not None:
+        model, effort = request.subagent_model, request.subagent_reasoning_effort
+    else:
+        model, effort = request.vibe_agent_model, request.vibe_agent_reasoning_effort
+    if not str(model or "").strip():
+        return
+    from core.model_hub_progress import publish_recovery_changed
+
+    context = request.context
+    turn_id = str((getattr(context, "platform_specific", None) or {}).get("turn_token") or "")
+    started, rounds = router.service.now(), []
+    try:
+        while (hop := await router.cooling_own_sign_in(cast(BackendName, backend), model.strip(), effort)) is not None:
+            if hop.retry_at not in rounds:
+                rounds.append(hop.retry_at)
+                if len(rounds) > _OWN_SIGN_IN_ROUNDS:
+                    # The launch says what is wrong, once, and the message goes back to be sent again.
+                    if said_in_a_topic(context):
+                        hold_refused_input(context)
+                    else:
+                        mark_prewrite_input_retired(context, "own_sign_in_cooling", unsent=True)
+                    return
+                if turn_id:
+                    router.own_sign_in_waits[turn_id] = {
+                        "request_id": "launch", "phase": "waiting", "started_at": started.isoformat(),
+                        "attempt_count": len(rounds), "source_id": hop.source_id, "reason": hop.reason,
+                        "next_eligible_at": hop.retry_at, "window_end": hop.retry_at,
+                    }
+                    publish_recovery_changed(controller, turn_id)
+                if len(rounds) == 1 and on_wait is not None:
+                    await on_wait()
+            remaining = (parse_model_hub_timestamp(hop.retry_at) - router.service.now()).total_seconds()
+            # Another source may come back, or be added, before the deadline.
+            await asyncio.sleep(min(max(remaining, 0.05), _OWN_SIGN_IN_RECHECK_SECONDS))
+    finally:
+        if router.own_sign_in_waits.pop(turn_id, None) is not None:
+            publish_recovery_changed(controller, turn_id)
+
+
+def said_in_a_topic(context: Any) -> bool:
+    payload = getattr(context, "platform_specific", None) or {}
+    return str(payload.get("delivery_id") or "").startswith(TOPIC_INPUT)
 
 
 def _language(controller: Any) -> str:
@@ -870,6 +966,8 @@ class ModelHubRuntimeRouter:
                 pass
         self.overlay_path = overlay_path or paths.get_runtime_dir() / "model-hub" / "opencode-overlay.json"
         self._uses_default_native_cli_ready = native_cli_ready is None
+        # Turn id -> the wait it shows (``core.model_hub_progress``).
+        self.own_sign_in_waits: dict[str, dict[str, Any]] = {}
         self.native_cli_ready = native_cli_ready or self._default_native_cli_ready
         self.service.native_source_ready = self._native_source_ready
         self._last_launch: dict[tuple[BackendName, str], ModelHubLaunch] = {}
@@ -966,6 +1064,7 @@ class ModelHubRuntimeRouter:
         *,
         supply_channel: Literal["hub"] | None = None,
         reasoning_effort: str | None = None,
+        launch_needs_person: bool = True,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         now = self.service.now()
         unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
@@ -982,7 +1081,14 @@ class ModelHubRuntimeRouter:
                 live_recovery=live_recovery,
             )
         )
-        waitable = resolution.self_healing_hops("hub")
+        # What needs the person is said once, by the gateway: refused here, the input would be tried again and held.
+        # Not while a program's own sign-in heals: launched on the Hub, the program could never go back to it.
+        launch_needs_person = launch_needs_person and not resolution.self_healing_hops(None)
+        waitable = resolution.self_healing_hops("hub") or tuple(
+            hop for hop in resolution.inspected_hops if launch_needs_person
+            and hop.source is not None and hop.source.supply_channel == "hub" and not hop.structural_blocker
+            and hop.source.state_for(hop.model_id).status in {"needs_action", "error"}
+        )
         if self.turn_gateway is not None and resolution.source is None and waitable:
             # Preflight prepares the existing native delivery. Its first model
             # request owns recovery admission; no second startup wait/window.
@@ -992,6 +1098,22 @@ class ModelHubRuntimeRouter:
                 target_model=first.model_id or requested_model,
             )
         return config, resolution
+
+    async def cooling_own_sign_in(
+        self, backend: BackendName, requested_model: str, reasoning_effort: str | None = None,
+    ) -> ExactHopInspection | None:
+        """The program's own sign-in this model waits for, when nothing serves it now and no Hub source heals."""
+
+        try:
+            config = await asyncio.to_thread(self.service.store.load)
+            _, resolution = await self._resolve_turn(config, backend, requested_model, reasoning_effort=reasoning_effort)
+        except Exception:
+            logger.warning("Own sign-in wait is unavailable for %s", backend, exc_info=True)
+            return None  # The launch reads the same settings and says what is wrong with them.
+        cooling = [hop for hop in resolution.self_healing_hops("native_cli") if hop.retry_at]
+        if resolution.channel == "direct" or resolution.source is not None or not cooling:
+            return None
+        return min(cooling, key=lambda hop: parse_model_hub_timestamp(hop.retry_at))
 
     @staticmethod
     def _route_key(launch: ModelHubLaunch) -> tuple[BackendName, str]:
@@ -1399,15 +1521,32 @@ class ModelHubRuntimeRouter:
             ),
             protocol=source.protocol if hub else None,
             provider=source.vendor if hub else None,
+            google_subscription=hub and source.kind == "subscription" and source.protocol == "google",
             cache_ttl=resolution.cache_ttl if hub else None,
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
             developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
+            responses_reasoning=(
+                responses_reasoning_shape(source.vendor, source.base_url)
+                if backend == "vibey" and source.kind == "api_key" and source.protocol == "openai_responses" else None
+            ),
             supports_images=(
                 "image" in model.input_modalities if hub and model is not None and model.input_modalities else None
             ),
             source_identity=identity_digest(source) if hub else None,
             context_price_steps=(self.service.context_price_steps(resolution.target_model) if backend == "vibey" else ()),
         )
+
+    @staticmethod
+    async def _with_listed_context(launch: ModelHubLaunch, source: ModelHubSourceConfig) -> ModelHubLaunch:
+        """Vibey budgets the Turn itself: a row without a length takes the one its Source lists for the model.
+
+        A native CLI knows its models or keeps its own default. The Source is the one the Turn starts on; like a
+        row's own number, the length does not change when the gateway falls back within a request.
+        """
+        if launch.backend != "vibey" or launch.context_window is not None:
+            return launch
+        listed = await asyncio.to_thread(listed_context, source, launch.target_model)
+        return replace(launch, context_window=listed) if (listed or 0) >= _LISTED_CONTEXT_MIN else launch
 
     async def describe_vibey_request(self, requested_model: str, *, reasoning_effort: str | None = None) -> ModelHubLaunch:
         """Describe current supply without activating a gateway, issuing credentials or emitting events.
@@ -1423,6 +1562,7 @@ class ModelHubRuntimeRouter:
         if resolution.source is None or resolution.source.supply_channel != "hub":
             raise ModelHubError("mapping_target_unavailable", status=409)
         description = self._describe_launch(config, "vibey", requested_model, resolution, reasoning_effort)
+        description = await self._with_listed_context(description, resolution.source)
         frozen = await asyncio.to_thread(
             self.service.freeze_turn_hosted_tools, config,
             primary_source_id=resolution.source.id, primary_model_id=resolution.target_model,
@@ -1445,6 +1585,8 @@ class ModelHubRuntimeRouter:
         config: ModelHubConfig | None = None,
         speed: Optional[str] = None,
         reasoning_effort: str | None = None,
+        in_topic: bool = False,
+        prefer_hub: bool = False,
     ) -> ModelHubLaunch:
         """``speed`` is the processing tier this resolution asks for (``"fast"`` or None).
 
@@ -1466,7 +1608,15 @@ class ModelHubRuntimeRouter:
             backend,
             requested_model,
             reasoning_effort=reasoning_effort,
+            # A topic shows no failure of a Turn, so there the message comes back as not sent instead.
+            launch_needs_person=not in_topic,
         )
+        if prefer_hub and resolution.channel == "native_cli":
+            _, on_hub = await self._resolve_turn(
+                config, backend, requested_model, reasoning_effort=reasoning_effort,
+                supply_channel="hub", launch_needs_person=False,
+            )
+            resolution = on_hub if on_hub.source is not None else resolution
         if resolution.channel == "direct":
             launch = self._direct_launch(backend, requested_model)
             self._emit_transition(launch, config)
@@ -1483,6 +1633,7 @@ class ModelHubRuntimeRouter:
         target_model = resolution.target_model
         source = resolution.source
         description = self._describe_launch(config, backend, requested_model, resolution, reasoning_effort)
+        description = await self._with_listed_context(description, source)
         self._last_supply_state[(backend, requested_model)] = ("ok", None)
         if source.supply_channel == "native_cli":
             if self.service.revocations.list():
@@ -1641,6 +1792,7 @@ class ModelHubRuntimeRouter:
                 "opencode",
                 requested_model,
                 supply_channel="hub",
+                launch_needs_person=False,
             )
             if resolution.source is None:
                 raise self._no_candidate_error(

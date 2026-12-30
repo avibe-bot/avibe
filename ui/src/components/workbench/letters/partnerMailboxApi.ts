@@ -23,12 +23,23 @@ export const MAILBOX_NOTE_MAX_LENGTH = 40;
 export const RENAME_AVIBE_HREF = '/settings/remote-access/connection/address';
 export const PAIR_AVIBE_HREF = '/settings/remote-access';
 
-export const RESERVED_MAILBOX_NAMES: ReadonlySet<string> = new Set([
-  'postmaster',
+const RESERVED_MAILBOX_NAMES: ReadonlySet<string> = new Set([
   'abuse',
-  'mailer-daemon',
+  'donotreply',
+  'hostmaster',
+  'mailer',
+  'mailerdaemon',
   'noreply',
+  'postmaster',
+  'root',
+  'webmaster',
 ]);
+
+/** Same rule as `core/mail_names.py`: hyphens make another name, not another meaning. */
+export function isReservedMailboxName(name: string): boolean {
+  const bare = name.replaceAll('-', '');
+  return RESERVED_MAILBOX_NAMES.has(bare) || bare.includes('avibe');
+}
 
 export type MailboxNameInvalidRule = 'chars' | 'length' | 'hyphen';
 export type MailboxUnavailableReason = LettersUnavailableReason;
@@ -52,11 +63,23 @@ export interface PartnerMailboxBot {
   registering?: boolean;
 }
 
+/** What stands between a mailbox and avibe.bot: the key that this computer has to allow, a pairing, or what ends by itself. */
+export type MailboxWaits = (typeof MAILBOX_WAITS)[number];
+const MAILBOX_WAITS = ['allow', 'pair_again', 'other_computer', 'no_key', 'later'] as const;
+
 export interface PartnerMailboxesSnapshot {
   available: boolean;
   reason?: MailboxUnavailableReason;
   avibe: string | null;
+  /** This Avibe takes letters of others that are no friends. */
+  strangers?: boolean;
+  /** Ordinary mail: it comes in; or the name was somebody else's before, and it stays with him; absent where it is not offered. */
+  outside?: 'open' | 'taken';
+  /** Whether ordinary mail goes out too, as avibe.bot has said for this Avibe; absent while it has not said it, so before the first mailbox. */
+  sending?: boolean;
   registering?: boolean;
+  /** Why a mailbox is still not registered after a minute, or why nothing arrives in one that is. */
+  waits?: MailboxWaits;
   bots: PartnerMailboxBot[];
 }
 
@@ -65,7 +88,6 @@ const MAILBOX_SIMPLE_REFUSAL_CODES = [
   'name_reserved',
   'last_name',
   'writes_from',
-  'allow',
 ] as const;
 
 type MailboxSimpleRefusalCode = (typeof MAILBOX_SIMPLE_REFUSAL_CODES)[number] | CommonLettersRefusalCode;
@@ -75,18 +97,26 @@ export type MailboxRefusal =
   | SimpleRefusal<MailboxSimpleRefusalCode | 'forbidden' | 'unknown'>
   | { error: 'name_taken'; bot: string }
   | { error: 'name_kept'; bot: string; until: string }
-  | { error: 'name_invalid'; rule: MailboxNameInvalidRule };
+  | { error: 'name_invalid'; rule: MailboxNameInvalidRule }
+  /** It could not be registered in time, and has been taken back whole. */
+  | { error: 'not_registered'; why: MailboxWaits };
 
 export class PartnerMailboxApiError extends LettersApiError<MailboxRefusal> {
-  constructor(status: number, refusal: MailboxRefusal, message?: string) {
-    super(status, refusal, message ?? `Mailbox request refused: ${refusal.error} (${status})`, 'PartnerMailboxApiError');
+  constructor(status: number, refusal: MailboxRefusal, message?: string, noServerAnswer = false) {
+    super(
+      status,
+      refusal,
+      message ?? `Mailbox request refused: ${refusal.error} (${status})`,
+      'PartnerMailboxApiError',
+      noServerAnswer,
+    );
   }
 }
 
 export type PartnerMailboxClient = ReturnType<typeof createPartnerMailboxClient>;
 
-const makeError = (status: number, refusal: MailboxRefusal, message?: string) =>
-  new PartnerMailboxApiError(status, refusal, message);
+const makeError = (status: number, refusal: MailboxRefusal, message?: string, noServerAnswer = false) =>
+  new PartnerMailboxApiError(status, refusal, message, noServerAnswer);
 
 export function parsePartnerMailboxName(raw: unknown): PartnerMailboxName | null {
   if (!isRecord(raw)) return null;
@@ -119,6 +149,8 @@ export function parsePartnerMailboxBot(raw: unknown): PartnerMailboxBot | null {
   };
 }
 
+const parseWaits = (raw: unknown): MailboxWaits => MAILBOX_WAITS.find((each) => each === raw) ?? 'later';
+
 export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSnapshot {
   if (!isRecord(raw)) return { available: true, avibe: null, bots: [] };
   const available = raw.available !== false;
@@ -127,7 +159,11 @@ export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSna
     available,
     ...(reason !== undefined ? { reason } : {}),
     avibe: nonEmptyStr(raw.avibe),
+    ...(raw.strangers === true ? { strangers: true } : {}),
+    ...(raw.outside === 'open' || raw.outside === 'taken' ? { outside: raw.outside } : {}),
+    ...(typeof raw.sending === 'boolean' ? { sending: raw.sending } : {}),
     ...(raw.registering === true ? { registering: true } : {}),
+    ...(raw.waits === undefined ? {} : { waits: parseWaits(raw.waits) }),
     bots: parseItems(raw.bots, parsePartnerMailboxBot),
   };
 }
@@ -135,6 +171,7 @@ export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSna
 export function parseMailboxRefusal(status: number, body: unknown): MailboxRefusal {
   return parseLettersRefusal<MailboxRefusal>(status, body, MAILBOX_SIMPLE_SET, {
     name_taken: (data) => ({ error: 'name_taken', bot: strOrEmpty(data.bot) }),
+    not_registered: (data) => ({ error: 'not_registered', why: parseWaits(data.why) }),
     name_kept: (data) => ({ error: 'name_kept', bot: strOrEmpty(data.bot), until: strOrEmpty(data.until) }),
     name_invalid: (data) => ({
       error: 'name_invalid',
@@ -146,7 +183,7 @@ export function parseMailboxRefusal(status: number, body: unknown): MailboxRefus
 async function postBotAction(path: string, payload: Record<string, unknown>): Promise<PartnerMailboxBot> {
   const { status, body } = await postLettersJson(path, payload, makeError, parseMailboxRefusal);
   const parsed = parsePartnerMailboxBot(body);
-  if (!parsed) throw makeError(status, { error: 'unknown' }, `Invalid response from ${path}`);
+  if (!parsed) throw makeError(status, { error: 'unknown' }, `Invalid response from ${path}`, true);
   return parsed;
 }
 
@@ -159,7 +196,7 @@ export function createPartnerMailboxClient() {
         makeError,
         parseMailboxRefusal,
       );
-      if (!isRecord(body)) throw makeError(status, { error: 'later' }, 'Invalid response from /api/mail/mailboxes');
+      if (!isRecord(body)) throw makeError(status, { error: 'later' }, 'Invalid response from /api/mail/mailboxes', true);
       return parsePartnerMailboxesSnapshot(body);
     },
     suggestName: async (bot: string, signal?: AbortSignal) => {
@@ -201,12 +238,15 @@ export function validateMailboxName(
   if (rawName.length < MAILBOX_NAME_MIN_LENGTH || rawName.length > MAILBOX_NAME_MAX_LENGTH) {
     return { error: 'name_invalid', rule: 'length' };
   }
-  if (RESERVED_MAILBOX_NAMES.has(rawName)) return { error: 'name_reserved' };
+  if (isReservedMailboxName(rawName)) return { error: 'name_reserved' };
 
   for (const botEntry of snapshot?.bots ?? []) {
     for (const entry of botEntry.names) {
       if (entry.name !== rawName) continue;
-      if (botEntry.open && entry.closed_at === null) return { error: 'name_taken', bot: botEntry.bot };
+      if (botEntry.open && entry.closed_at === null) {
+        if (botEntry.bot === currentBot && (snapshot?.registering || botEntry.registering)) continue; // It is this very opening, and not through yet.
+        return { error: 'name_taken', bot: botEntry.bot };
+      }
       if (botEntry.bot !== currentBot) {
         if (entry.back_until) {
           const untilMs = Date.parse(entry.back_until);
@@ -239,7 +279,7 @@ export const recoverableMailboxNames = (
 ): PartnerMailboxName[] =>
   entry?.open
     ? entry.names.filter((item) => {
-        if (item.closed_at === null) return false;
+        if (item.closed_at === null || isReservedMailboxName(item.name)) return false;
         if (!item.back_until) return true;
         const untilMs = Date.parse(item.back_until);
         return !Number.isFinite(untilMs) || untilMs > nowMs;
@@ -262,6 +302,16 @@ export function formatMailboxHeldUntil(iso: string, language: string): string {
   }
   return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(parsed);
 }
+
+export const AVIBE_MAIL_SUFFIX = '.avibe.email';
+
+/** What stands behind the @. Where ordinary mail comes in it is whole, for a mailbox elsewhere knows no other; another Avibe takes both. */
+export const addressHost = (snapshot: Pick<PartnerMailboxesSnapshot, 'avibe' | 'outside'> | null): string | null =>
+  snapshot?.avibe && snapshot.outside === 'open' ? `${snapshot.avibe}${AVIBE_MAIL_SUFFIX}` : (snapshot?.avibe ?? null);
+
+/** The same address as another Avibe needs it. Null where it is short already. */
+export const shortAddress = (address: string): string | null =>
+  address.endsWith(AVIBE_MAIL_SUFFIX) ? address.slice(0, -AVIBE_MAIL_SUFFIX.length) : null;
 
 export const formatFullAddress = (name: string, avibe: string | null): string =>
   `${name}@${avibe || '…'}`;

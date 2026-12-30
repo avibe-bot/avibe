@@ -8,7 +8,7 @@ import { BotRosterContext } from './BotRosterContext';
 import { NotificationPreferencesContext } from './NotificationPreferencesContext';
 import { useWorkbenchInbox } from './WorkbenchInboxContext';
 import { WorkbenchInboxProvider } from './WorkbenchInboxProvider';
-import { DEFAULT_NOTIFICATION_PREFERENCES as preferences } from '../lib/notificationPreferences';
+import { DEFAULT_NOTIFICATION_PREFERENCES as preferences, type InboxCategory, type NotificationPreferences } from '../lib/notificationPreferences';
 import { ANDROID_COMPAT_BRIDGE_READY } from '../lib/native';
 
 // In the native App the icon badge follows the Inbox total through the bridge
@@ -22,13 +22,14 @@ vi.mock('./ApiContext', async () => {
 });
 
 /** The server's unread counts, whatever the App reads next. */
-function fakeServer(unread: Record<string, number>) {
-  const server = { unread };
+function fakeServer(unread: Record<string, number>, categoryBySession?: Record<string, InboxCategory>) {
+  const server = { unread, categoryBySession };
   const handlers: WorkbenchEventHandlers[] = [];
   const listInbox = vi.fn(async (): Promise<InboxFeedResult> => ({
     sessions: [],
     next_cursor: null,
     unread_by_session: { ...server.unread },
+    ...(server.categoryBySession ? { category_by_session: { ...server.categoryBySession } } : {}),
   }));
   apiRef.current = {
     listInbox,
@@ -53,9 +54,9 @@ const Probe = () => {
   return null;
 };
 
-const mount = () => render(
+const mount = (prefs: NotificationPreferences = preferences) => render(
   <BotRosterContext.Provider value={{ roster: { sessionIds: new Set(), known: true }, publish: () => {} }}>
-    <NotificationPreferencesContext.Provider value={{ preferences, loaded: true, update: async () => true }}>
+    <NotificationPreferencesContext.Provider value={{ preferences: prefs, loaded: true, update: async () => true }}>
       <WorkbenchInboxProvider><Probe /></WorkbenchInboxProvider>
     </NotificationPreferencesContext.Provider>
   </BotRosterContext.Provider>,
@@ -182,5 +183,30 @@ describe('the native App icon badge', () => {
     await setVisibility('visible');
     await settle();
     expect(badgeCalls(call)).toEqual([]);
+  });
+
+  it('uses server-declared category_by_session so partner topics count under Bots only for native badge and Android', async () => {
+    const call = installShell({ app: 1, badge: 1 });
+    fakeServer({ top_cso_1: 2, ses_ordinary: 3 }, { top_cso_1: 'bot', ses_ordinary: 'session' });
+    const botsOnlyView = mount({ enabled: true, bots: true, sessions: false });
+    await settle();
+    expect(badgeCalls(call).at(-1)).toEqual({ count: 2 });
+    botsOnlyView.unmount();
+
+    const sessionsOnlyView = mount({ enabled: true, bots: false, sessions: true });
+    await settle();
+    expect(badgeCalls(call).at(-1)).toEqual({ count: 3 });
+    sessionsOnlyView.unmount();
+    Reflect.deleteProperty(window, 'avibeNative');
+
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const androidCall = vi.fn(async (_method: string, _params: unknown) => null);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { localNotifications: 1 }, call: androidCall, on: vi.fn() },
+    });
+    mount({ enabled: true, bots: true, sessions: false });
+    await settle();
+    expect(androidCall).toHaveBeenLastCalledWith('notifications.unread', { counts: { top_cso_1: 2 } });
   });
 });

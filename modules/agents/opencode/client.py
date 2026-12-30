@@ -22,6 +22,7 @@ from vibe.opencode_config import (
     OPENCODE_REASONING_VARIANTS,
     get_opencode_custom_provider_adapter,
     load_first_opencode_user_config,
+    opencode_auth_matches_config_profile,
     read_opencode_provider_auth_entries,
 )
 
@@ -580,6 +581,8 @@ class OpenCodeServerClient:
 
     @staticmethod
     def _auth_json_api_key(provider_id: str) -> Optional[str]:
+        if not opencode_auth_matches_config_profile():
+            return None
         try:
             auth_entries = read_opencode_provider_auth_entries(logger_instance=logger)
         except Exception as exc:
@@ -604,11 +607,20 @@ class OpenCodeServerClient:
         return cls._safe_url(urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", "")))
 
     @staticmethod
-    def _diagnostic_adapter(provider_id: str, provider_config: Dict[str, Any]) -> Optional[str]:
+    def _diagnostic_adapter(
+        provider_id: str,
+        provider_config: Dict[str, Any],
+        *,
+        is_v2: bool = False,
+    ) -> Optional[str]:
         adapter = get_opencode_custom_provider_adapter(provider_id, provider_config)
         if adapter in {"anthropic-compatible", "openai-compatible"}:
             return adapter
-        npm = provider_config.get("npm")
+        npm = (
+            provider_config.get("package") or provider_config.get("npm")
+            if is_v2
+            else provider_config.get("npm")
+        )
         if provider_id == "anthropic" or npm == "@ai-sdk/anthropic":
             return "anthropic-compatible"
         if provider_id == "openai" or npm == "@ai-sdk/openai-compatible":
@@ -617,27 +629,39 @@ class OpenCodeServerClient:
 
     def _provider_api_diagnostic_sync(self, provider_id: str, model_id: str) -> Optional[str]:
         probe = load_first_opencode_user_config(logger_instance=logger)
-        config = probe.config
-        if not isinstance(config, dict):
-            return None
-        provider_map = config.get("provider")
-        if not isinstance(provider_map, dict):
-            return None
-        provider_config = provider_map.get(provider_id)
-        if not isinstance(provider_config, dict):
-            return None
-        options = provider_config.get("options")
-        if not isinstance(options, dict):
-            return None
-        base_url = options.get("baseURL")
-        api_key = options.get("apiKey")
-        if not isinstance(api_key, str) or not api_key:
-            api_key = self._auth_json_api_key(provider_id)
+        raw_config = probe.config if isinstance(probe.config, dict) else {}
+        is_v2 = getattr(self, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+        raw_v1 = raw_config.get("provider")
+        v1_entry = raw_v1.get(provider_id) if isinstance(raw_v1, dict) else None
+        if not is_v2:
+            if not isinstance(v1_entry, dict):
+                return None
+            provider_config = v1_entry
+            options = v1_entry.get("options")
+            base_url = options.get("baseURL") if isinstance(options, dict) else None
+            api_key = options.get("apiKey") if isinstance(options, dict) else None
+            if not isinstance(api_key, str) or not api_key:
+                api_key = self._auth_json_api_key(provider_id)
+        else:
+            raw_v2 = raw_config.get("providers")
+            v2_entry = raw_v2.get(provider_id) if isinstance(raw_v2, dict) else None
+            if isinstance(v1_entry, dict) and isinstance(v2_entry, dict):
+                return None
+            if isinstance(v2_entry, dict):
+                provider_config = v2_entry
+                options = v2_entry.get("settings")
+            elif isinstance(v1_entry, dict):
+                provider_config = v1_entry
+                options = v1_entry.get("options")
+            else:
+                return None
+            base_url = options.get("baseURL") if isinstance(options, dict) else None
+            api_key = options.get("apiKey") if isinstance(options, dict) else None
         if not isinstance(base_url, str) or not base_url.strip() or not isinstance(api_key, str) or not api_key:
             return None
 
         base_url = base_url.rstrip("/")
-        adapter = self._diagnostic_adapter(provider_id, provider_config)
+        adapter = self._diagnostic_adapter(provider_id, provider_config, is_v2=is_v2)
         if adapter == "anthropic-compatible":
             endpoint_path = "/messages"
             headers = {
@@ -852,8 +876,9 @@ class OpenCodeServerClient:
             directory=directory,
             error_prefix="Failed to get session status",
         )
-        status = statuses.get(session_id) if isinstance(statuses, dict) else None
-        return status if isinstance(status, dict) else None
+        if not isinstance(statuses, dict) or (session_id in statuses and not isinstance(statuses[session_id], dict)):
+            raise ValueError("Malformed OpenCode session status")
+        return statuses.get(session_id)
 
     async def get_message(self, session_id: str, message_id: str, directory: str) -> Dict[str, Any]:
         return await self._request_json(

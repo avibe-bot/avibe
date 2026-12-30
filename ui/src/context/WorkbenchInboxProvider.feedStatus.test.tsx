@@ -5,14 +5,19 @@ import { act, cleanup, render } from '@testing-library/react';
 import { useEffect } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { InboxFeedResult, InboxSession, WorkbenchEventHandlers } from './ApiContext';
+import { ApiError, type InboxFeedResult, type InboxSession, type WorkbenchEventHandlers } from './ApiContext';
 import { BotRosterContext } from './BotRosterContext';
 import { InstanceAuthorizationProvider } from './InstanceAuthorizationProvider';
 import { NotificationPreferencesContext } from './NotificationPreferencesContext';
 import { useWorkbenchInbox, type InboxState } from './WorkbenchInboxContext';
 import { WorkbenchInboxProvider } from './WorkbenchInboxProvider';
+import { createSessionsApi } from '../lib/apiClient/domains/sessionsApi';
+import { createApiTransport } from '../lib/apiClient/transport';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { DEFAULT_NOTIFICATION_PREFERENCES as preferences } from '../lib/notificationPreferences';
+
+const apiFetch = vi.hoisted(() => vi.fn());
+vi.mock('../lib/apiFetch', () => ({ apiFetch }));
 
 // `feedStatus` is how a consumer with no rows tells "the feed's first answer is
 // still owed" (a skeleton) from "it failed" (a retry), so a failed read is never
@@ -27,7 +32,7 @@ vi.mock('./ApiContext', async () => {
 
 const row = (sessionId: string): InboxSession => ({
   session_id: sessionId, scope_id: null, project_id: null, project_name: null, title: sessionId,
-  last_activity_at: '2026-11-01T08:00:00Z', last_message_author: 'agent', replied: false,
+  last_activity_at: '2026-11-01T08:00:00Z', last_message_author: 'agent',
   preview_text: `Reply in ${sessionId}`, preview_at: null, unread_count: 1, unread: true,
 });
 const page = (id: string): InboxFeedResult => ({ sessions: [row(id)], next_cursor: null, unread_by_session: { [id]: 1 } });
@@ -47,7 +52,7 @@ function reads() {
   };
 }
 
-function mount(listInbox: () => Promise<InboxFeedResult>) {
+function mount(listInbox: (params?: unknown) => Promise<InboxFeedResult>, initialFeed = true) {
   const handlers: WorkbenchEventHandlers[] = [];
   apiRef.current = {
     listInbox,
@@ -75,7 +80,7 @@ function mount(listInbox: () => Promise<InboxFeedResult>) {
       </NotificationPreferencesContext.Provider>
     </BotRosterContext.Provider>
   );
-  const view = render(tree(true));
+  const view = render(tree(initialFeed));
   const emit = (event: keyof WorkbenchEventHandlers) =>
     act(async () => { for (const handler of handlers) (handler[event] as (() => void) | undefined)?.(); });
   return { state, emit, showFeed: (feed: boolean) => view.rerender(tree(feed)) };
@@ -195,6 +200,78 @@ describe('the Inbox feed status', () => {
     await act(async () => { feed.failAll(); });
     await settle();
     expect(state.current!.inboxSessions).toEqual([]);
+    expect(state.current!.feedStatus).toBe('failed');
+  });
+
+  it('never flips unreadLoaded or wipes known unread counts when refreshUnread gets 400 through the real transport', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const showToast = vi.fn();
+    const realSessions = createSessionsApi({
+      transport: createApiTransport({ showToast, tRef: { current: ((k: string) => k) as never } }),
+      emitLocalSessionActivity: () => {},
+    }).api;
+
+    // Initial counts-only read returns 400: unreadLoaded must stay false (never look "All caught up").
+    apiFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: false, error: 'bad request' }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const { state, emit } = mount((params) => realSessions.listInbox(params as never), false);
+    await settle();
+    expect(state.current!.unreadLoaded).toBe(false);
+    expect(state.current!.totalUnread).toBe(0);
+    expect(showToast).not.toHaveBeenCalled();
+
+    // Reconnect succeeds with 2 unread messages.
+    apiFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ sessions: [row('ses_a')], next_cursor: null, unread_by_session: { ses_a: 2 } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await emit('onConnected');
+    await settle();
+    expect(state.current!.unreadLoaded).toBe(true);
+    expect(state.current!.unreadBySession).toEqual({ ses_a: 2 });
+    expect(state.current!.totalUnread).toBe(2);
+
+    // Later refreshUnread fails with 400: previously known unread counts stay intact, no toast.
+    apiFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: false, error: 'bad request' }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await emit('onConnected');
+    await settle();
+    expect(state.current!.unreadLoaded).toBe(true);
+    expect(state.current!.unreadBySession).toEqual({ ses_a: 2 });
+    expect(state.current!.totalUnread).toBe(2);
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('drops loaded inbox rows and unread counts on 401 or 403 refusal and marks the feed failed', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const feed = reads();
+    const { state, emit } = mount(feed.listInbox);
+    await settle();
+    await act(async () => { feed.next().resolve(page('ses_a')); });
+    await settle();
+    expect(state.current!.inboxSessions.map((s) => s.session_id)).toEqual(['ses_a']);
+    expect(state.current!.totalUnread).toBe(1);
+    expect(state.current!.unreadLoaded).toBe(true);
+    expect(state.current!.feedStatus).toBe('loaded');
+
+    await emit('onConnected');
+    await settle();
+    await act(async () => { feed.next().reject(new ApiError('forbidden', 403, 'forbidden')); });
+    await settle();
+    expect(state.current!.inboxSessions).toEqual([]);
+    expect(state.current!.unreadBySession).toEqual({});
+    expect(state.current!.totalUnread).toBe(0);
+    expect(state.current!.unreadLoaded).toBe(false);
     expect(state.current!.feedStatus).toBe('failed');
   });
 });

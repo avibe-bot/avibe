@@ -68,9 +68,6 @@ class MessageContext:
     # Never put it in platform_specific (which can be persisted or replayed).
     on_inbound_result: Optional[Callable[[bool], None]] = field(default=None, repr=False, compare=False)
     inbound_retry_available: bool = field(default=False, repr=False, compare=False)
-    # Computed from the durable dispatch batch, never from sender metadata.
-    topic_reply_facts: list | None = field(default=None, repr=False, compare=False)
-    room_ref: str | None = field(default=None, repr=False, compare=False)
 
     def resolve_inbound(self, *, received: bool) -> None:
         callback, self.on_inbound_result = self.on_inbound_result, None
@@ -337,6 +334,45 @@ class BaseIMClient(ABC):
         await handler(context, args)
         return True
 
+    async def authorize_message(self, *, message_id, reply_thread=None, stop_text=None, **kwargs):
+        """Bind denials stay final. Answer just the one control in a partner room."""
+        from core.auth import AuthResult
+        from core.partner_stop import log_partner_stop
+
+        text = kwargs.get("text", "") if stop_text is None else stop_text
+        thread = kwargs.get("thread_id") or reply_thread
+        stop = (kwargs.get("action") == "stop" or self.extract_command_action(text) == "stop"
+                or (thread and text.strip().lower() in {"stop", "/stop"}))
+        error = None
+        try:
+            result = self.check_authorization(**kwargs)
+        except Exception as exc:
+            if not stop:
+                raise
+            error, result = exc, AuthResult(False, "lookup_failed")
+        if not stop or result.allowed or result.denial not in {"not_bound_channel", "unbound_dm", "lookup_failed"}:
+            return result
+
+        # Read the same snapshot, even when refresh failed. Never authorize from it.
+        manager = kwargs["settings_manager"]
+        platform, store = manager.platform, manager.store
+        dm, user, channel = kwargs["is_dm"], kwargs["user_id"], kwargs["channel_id"]
+        row = (store.get_user(user, platform=platform) if dm else
+               store.find_effective_channel(channel, thread_id=kwargs.get("thread_id"), platform=platform))
+        if not row or not row.routing.bot_handle or not (dm or row.enabled):
+            if error:
+                raise error
+            return result
+        from core.handlers.message_handler import MessageHandler
+
+        ctx = MessageContext(user, channel, platform, reply_thread, message_id, platform_specific={"is_dm": dm})
+        if not message_id or manager.sessions.try_record_processed_message(
+            *MessageHandler._processed_message_dedup_keys(ctx, str(reply_thread or message_id), str(message_id))
+        ):
+            log_partner_stop(platform, dm, "denied")
+            await self.send_message(ctx, self.build_auth_denial_text("partner_stop", channel))
+        return AuthResult(False, "answered")
+
     def check_authorization(
         self,
         *,
@@ -386,6 +422,8 @@ class BaseIMClient(ABC):
 
             return i18n_t(key, "en", **kwargs)
 
+        if denial == "partner_stop":
+            return _translate("command.stop.partnerAdminOnly")
         if denial == "unbound_dm":
             return _translate("bind.dmNotBound")
         if denial == "unauthorized_channel":

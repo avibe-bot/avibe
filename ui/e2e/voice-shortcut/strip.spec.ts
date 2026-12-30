@@ -5,7 +5,7 @@ import en from '../../src/i18n/en.json' with { type: 'json' };
 // mouse and real touches in a real browser: the fake microphone records, the fixture transcribes,
 // and a release posts the words, marked as spoken, to the held Bot's conversation. A click opens
 // the conversation, a right-click opens the menu, leaving the avatar or Esc cancels, a finger slides
-// up to cancel, and a sideways swipe scrolls the strip without starting a hold.
+// up to cancel, and an upward swipe scrolls the strip without starting a hold.
 
 const strip = async (page: Page) => {
   await page.goto('/e2e/voice-shortcut/fixture.html?surface=strip');
@@ -75,7 +75,7 @@ test.describe('with a mouse', () => {
     await page.mouse.move(at.x + 120, at.y + 60, { steps: 4 });
     await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintCancel);
     await page.mouse.up();
-    await expect(page.getByRole('status').filter({ hasText: en.voice.cancelled })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: en.voice.cancelledShort })).toBeVisible();
 
     await page.mouse.move(at.x, at.y);
     await page.mouse.down();
@@ -156,17 +156,17 @@ test.describe('with a finger', () => {
     await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintCancel);
     await sendTouch('touchEnd');
     await cdp.detach();
-    await expect(page.getByRole('status').filter({ hasText: en.voice.cancelled })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: en.voice.cancelledShort })).toBeVisible();
     expect(await posted(page)).toHaveLength(1);
   });
 
-  test('a sideways swipe scrolls the strip and starts no hold', async ({ page }) => {
+  test('an upward swipe scrolls the strip and starts no hold', async ({ page }) => {
     const region = await strip(page);
     const scroller = region.locator('.bot-strip-scroller');
     const at = await centerOf(region.getByRole('button', { name: 'Product' }));
 
-    await touch(page, at, 30, [1, 2, 3, 4, 5, 6].map((step) => ({ x: at.x - step * 25, y: at.y })));
-    await expect.poll(() => scroller.evaluate((node) => node.scrollLeft)).toBeGreaterThan(0);
+    await touch(page, at, 30, [1, 2, 3, 4, 5, 6].map((step) => ({ x: at.x, y: at.y - step * 12 })));
+    await expect.poll(() => scroller.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
     await page.waitForTimeout(700);
     await expect(page.getByRole('dialog', { name: 'To Product' })).toHaveCount(0);
     expect(await posted(page)).toEqual([]);

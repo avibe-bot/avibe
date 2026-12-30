@@ -37,7 +37,7 @@ HUB_NATIVE = frozenset(MODEL_HUB_NATIVE_BACKENDS)
 PYTHON_DECLARATIONS = {
     ("config/v2_config.py", "Dict", NATIVE): (2, "native", "Config serialization/recovery plus the avault tool; the built-in backend has no section."),
     ("config/v2_config.py", "Set", frozenset({"claude", "codex"})): (3, "native_subset", "Built-in model catalogs and legacy vendor credentials."),
-    ("config/v2_config.py", "Tuple", frozenset({"claude", "codex"})): (3, "native_subset", "Released two-vendor model/credential migration."),
+    ("config/v2_config.py", "Tuple", frozenset({"claude", "codex"})): (1, "native_subset", "Fixed menus written by the pre-v5 Model Hub; the released empty OpenCode menu is admitted by shape."),
     ("config/v2_config.py", "Pairs", NATIVE): (1, "native", "Per-CLI auto-update config objects."),
     ("core/agent_auth_service.py", "Set", frozenset({"claude", "codex", "antigravity"})): (3, "native_subset", "Account-level native auth/test/logout backends."),
     ("core/agent_auth_service.py", "Tuple", frozenset({"claude", "codex"})): (1, "native_subset", "Login-output noise tokens, not a backend selector."),
@@ -56,6 +56,8 @@ PYTHON_DECLARATIONS = {
     ("core/handlers/model_hub/service.py", "Tuple", frozenset({"claude", "codex"})): (3, "native_subset", "Backends with bundled model lists."),
     ("core/handlers/model_hub/provenance.py", "Set", frozenset({"codex", "opencode"})): (2, "native_subset", "Request-scoped native gateway attribution for Codex and OpenCode multiplexing."),
     ("core/services/session_fork.py", "Set", frozenset({"codex", "opencode"})): (1, "native_subset", "Native forks that can trim a running turn."),
+    ("modules/agents/vibey/errors.py", "Dict", frozenset({"claude", "codex"})): (1, "native_subset", "Provider names shown in a refusal notice, not a backend selector."),
+    ("modules/agents/native_quota.py", "Tuple", frozenset({"claude", "codex"})): (1, "native_subset", "Typed native subscription refusals with per-launch sign-in evidence."),
     ("modules/agents/model_hub.py", "Set", frozenset({"codex", "opencode"})): (2, "native_subset", "Request-scoped native gateway attribution for Codex and OpenCode multiplexing."),
     ("core/services/skills.py", "Dict", NATIVE): (1, "native", "askill native CLI ids."),
     ("core/session_turns.py", "Set", frozenset({"claude", "codex", "antigravity", "vibey"})): (1, "agent_subset", "Runtimes whose accepted turns cannot survive a service restart (process-bound, including Avibe's in-process loop)."),

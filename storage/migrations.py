@@ -41,6 +41,7 @@ from storage.compatibility import (
 from storage.registry_binding import IncompatibleDatabaseRevisionError
 from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.installed_head import HEAD_EPOCH, installed_head
+from storage.interrupted_first_start import InterruptedFirstStartError, interrupted_first_start
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
 
@@ -262,20 +263,24 @@ HEAD_TABLES = (
         "session_prompt_overrides",
         "remote_device_proofs",
         "device_channel_link_kinds",
+        "device_surface_links", "device_surface_credentials", "device_surface_invitations", "device_surface_requests",
         "browser_handover_requests",
         "vault_standard_upgrade_staged",
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
         "agent_messages", "agent_message_bodies", "session_message_when",
-        "mail_names", "mail_friends", "mail_friend_work", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
-        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
+        "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known", "mail_sending",
         "topics",
         "topic_messages",
         "session_status",
         "session_digest_runs",
         "session_envelopes",
         "message_revision_heads", "message_revisions", "message_revision_splits",
+        "message_search_words", "message_search_words_state",
+        "message_todos", "message_keeps",
+        "session_matters", "session_waits", "matter_news",
         "task_clock",
     }
 )
@@ -748,12 +753,17 @@ def run_migrations(
                     require_upgrade_space(target_db, decision)
                     return decision
                 cfg = alembic_config(original, binding=binding)
-            return _run_migrations_locked(
-                target_db,
-                revision=revision,
-                prune_backups_after_upgrade=prune_backups_after_upgrade,
-                **({'cfg': cfg} if cfg is not None else {}),
-            )
+            try:
+                return _run_migrations_locked(
+                    target_db,
+                    revision=revision,
+                    prune_backups_after_upgrade=prune_backups_after_upgrade,
+                    **({'cfg': cfg} if cfg is not None else {}),
+                )
+            except Exception as exc:
+                if bootstrap and binding is not None and interrupted_first_start(binding, exc, cfg):
+                    raise InterruptedFirstStartError(target_db, exc) from exc
+                raise
 
 
 _DB_FILES = ('', '-wal', '-shm', '-journal')
@@ -890,6 +900,8 @@ def _run_migrations_locked(
             backup_attempt = begin_sqlite_backup_migration(target_db, backup_path)
             logger.info("Pre-migration SQLite rollback point at %s", backup_path)
     if decision.compatibility_epoch is None:
+        # Each legacy step owns both its transaction and connection. Leaving
+        # handles for GC can keep our own WAL/SHM alive past a failed upgrade.
         _reset_unreleased_initial_schema_drift(target_db, cfg=cfg)
         _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
@@ -1573,7 +1585,7 @@ def _reset_unreleased_initial_schema_drift(db_path: Path, *, cfg: Config | None 
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         if INITIAL_TABLES.issubset(tables):
             return
@@ -1598,7 +1610,7 @@ def _repair_unreleased_head_schema_drift(db_path: Path, *, cfg: Config | None = 
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -1625,7 +1637,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
     if not path.exists():
         return
 
-    with _open_existing_for_write(path, binding) as conn:
+    with closing(_open_existing_for_write(path, binding)) as conn, conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)

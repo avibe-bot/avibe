@@ -329,34 +329,150 @@ describe('ContactsPage', () => {
   it('keeps the desktop right side empty with no card request until a partner is opened', async () => {
     const { getBotCardMock } = renderContacts({ initialEntries: ['/contacts'] });
 
-    expect(await screen.findByText('2 个定时出了问题。')).toBeTruthy();
+    expect(await screen.findByText('274')).toBeTruthy();
     expect(getBotCardMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('complementary')).toBeNull();
     expect(screen.queryByRole('link', { name: '打开对话' })).toBeNull();
   });
 
+  it('lists what a partner has in hand, opens a row and all of them in place, and closes them with the card', () => {
+    const now = Date.now();
+    const i18n = createI18n('zh');
+    const t = i18n.t.bind(i18n);
+    const card = (handle: string) => {
+      const matters = ['一', '二', '三', '四', '五', '六'].map((n, index) => ({
+        name: `第${n}件`, line: index ? `${n}在等` : '', set_at: new Date(now - (index + 1) * 60_000).toISOString(),
+      }));
+      const model = resolvePartnerCardModel({
+        partner: { ...RELEASE_BOT, handle, line: matters.map((matter) => matter.name).join(' · '), matters },
+        card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t, now,
+      });
+      return <I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} /></MemoryRouter></I18nextProvider>;
+    };
+    const { rerender, container } = render(card('release'));
+    const section = screen.getByRole('heading', { name: '现在在做' }).closest('section')!;
+    const names = (): (string | null)[] => [...container.querySelectorAll('[data-partner-matter]')].map((row) => row.textContent);
+    expect(names()).toEqual(['第一件1 分钟前', '第二件二在等2 分钟前', '第三件三在等3 分钟前', '第四件四在等4 分钟前', '第五件五在等5 分钟前']);
+    expect(within(section).queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/它自己写的/)).toBeNull();
+    // A line is longer than a phone is wide: the row opens. Without a line there is nothing to open.
+    const second = within(section).getByRole('button', { name: /第二件/ });
+    expect(within(section).queryByRole('button', { name: /第一件/ })).toBeNull();
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+    expect(within(second).getByText('二在等').className).toContain('truncate');
+    fireEvent.click(second);
+    expect(second.getAttribute('aria-expanded')).toBe('true');
+    expect(within(second).getByText('二在等').className).not.toContain('truncate');
+    fireEvent.click(second);
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(within(section).getByRole('button', { name: '全部 6 件' }));
+    expect(within(section).getAllByRole('listitem')).toHaveLength(6);
+    // The button is gone, and with it the focus: it goes on at the first row that is new.
+    expect(document.activeElement).toBe(within(section).getAllByRole('listitem')[5]);
+    expect(screen.queryByRole('button', { name: '全部 6 件' })).toBeNull();
+    rerender(card('cso'));
+    expect(names()).toHaveLength(5);
+  });
+
+  it('keeps a row open, and the focus in it, while another matter with new words passes it', () => {
+    const i18n = createI18n('zh');
+    const now = Date.now();
+    const card = (...matters: [string, string][]) => {
+      const model = resolvePartnerCardModel({
+        partner: { ...RELEASE_BOT, matters: matters.map(([name, line], n) => ({ name, line, set_at: new Date(now - n * 60_000).toISOString() })) },
+        card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t: i18n.t.bind(i18n), now,
+      });
+      return <I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} /></MemoryRouter></I18nextProvider>;
+    };
+    const { rerender } = render(card(['报价', '等回话'], ['发版', '在签名'], ['发版', '另一件同名的']));
+    const row = screen.getByRole('button', { name: /报价/ });
+    row.focus();
+    fireEvent.click(row);
+    rerender(card(['发版', '签好了'], ['报价', '等回话'], ['发版', '另一件同名的']));
+    expect(screen.getByRole('button', { name: /报价/ })).toBe(row);
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(row);
+    expect(screen.getAllByRole('button', { name: /发版/ })).toHaveLength(2);
+  });
+
+  it('says for whom it waits above its Tasks and Watches, and leads to the message he has to answer', () => {
+    const i18n = createI18n('zh');
+    const go = vi.fn();
+    const model = resolvePartnerCardModel({
+      partner: RELEASE_BOT,
+      card: {
+        handle: 'release', session_id: 'ses_release', waits: [], wait_count: 0,
+        next: [
+          { name: '最后一句', message: '他选了就写进去', answer: { session_id: 'top_1', message_id: 'msg_1' } },
+          { name: '签好就传', message: '传完核对大小', of: '签名', who: { handle: 'main', display_name: '' } },
+          { name: '看读数', message: 'x', of: '一周的数', who: { title: '' } },
+        ],
+      },
+      canEditSettings: true, canReadWaits: true, canReadRunning: true, t: i18n.t.bind(i18n), now: Date.now(),
+    });
+    render(<I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} onNavigate={go} /></MemoryRouter></I18nextProvider>);
+    const section = screen.getByRole('heading', { name: '在等什么' }).closest('section')!;
+    const rows = within(section).getAllByRole('button');
+    expect(rows.map((row) => row.textContent)).toEqual([
+      '最后一句等你回话', `签好就传等${i18n.t('bots.mainDefaultName')}的「签名」`, `看读数等${i18n.t('workbench.untitledSession')}的「一周的数」`,
+    ]);
+    expect(within(section).queryByText('传完核对大小')).toBeNull();
+    fireEvent.click(rows[1]);
+    expect(within(section).getByText('传完核对大小')).toBeTruthy();
+    expect(within(section).queryByRole('link')).toBeNull();
+    fireEvent.click(rows[0]);
+    fireEvent.click(within(section).getByRole('link', { name: '去看那条消息' }));
+    expect(go).toHaveBeenCalledWith('/chat/top_1?msg=msg_1');
+  });
+
+  it('shows nobody else what it waits for, and no empty section', () => {
+    const i18n = createI18n('zh');
+    const card = { handle: 'release', session_id: 'ses_release', waits: [], wait_count: 0, next: [{ name: 'a', message: 'b', of: 'c', who: {} }] };
+    const model = (canReadWaits: boolean, next = card.next) => resolvePartnerCardModel({
+      partner: RELEASE_BOT, card: { ...card, next }, canEditSettings: true, canReadWaits, canReadRunning: true, t: i18n.t.bind(i18n), now: Date.now(),
+    });
+    for (const each of [model(false), model(true, [])]) {
+      const { unmount } = render(<I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={each} /></MemoryRouter></I18nextProvider>);
+      expect(screen.queryByRole('heading', { name: '在等什么' })).toBeNull();
+      unmount();
+    }
+  });
+
   it('renders desktop two-column layout with partner lines, plain-text status, exact links, and standalone running sessions row', async () => {
     renderContacts({ initialEntries: ['/contacts/release'] });
 
-    expect(await screen.findByText('2 个定时出了问题。')).toBeTruthy();
+    expect(await screen.findByText('274')).toBeTruthy();
+    // Two of the timers have a problem: this page does not speak of it, the one behind the row does.
+    expect(screen.queryByText(/出了问题|没有新的事/)).toBeNull();
+    expect(document.querySelector('[data-contacts-title] h1')?.parentElement?.children).toHaveLength(1);
     expect(screen.queryByText('没有陌生人来信。')).toBeNull();
 
     const waitsLink = screen.getByRole('link', { name: /定时和等待/ });
     expect(waitsLink.getAttribute('href')).toBe('/harness');
-    expect(within(waitsLink).getByText('2 个出了问题')).toBeTruthy();
     expect(within(waitsLink).getByText('274')).toBeTruthy();
 
-    expect(screen.getByText(/5 天前 · 整理本周发布清单与回归记录/)).toBeTruthy();
+    // Five days old: the row says who the partner is, as if it had written nothing.
+    expect(screen.queryByText(/整理本周发布清单与回归记录/)).toBeNull();
     expect(screen.getByText('上一轮出错了')).toBeTruthy();
     const selectedRow = screen.getByRole('link', { name: /发布负责人/ });
     expect(selectedRow.getAttribute('aria-current')).toBe('true');
+    // Inside the rounded card: the fill, without the inset line of the sidebar's rows.
+    expect(selectedRow.className).toContain('card-row-selected');
+    expect(selectedRow.className).not.toContain('session-row-selected');
+    expect(selectedRow.closest('.card-rows')).toBeTruthy();
 
     await waitFor(() => {
       expect(screen.getByRole('link', { name: /正在跑的会话/ })).toBeTruthy();
     });
     expect(screen.queryByText('在和谁来往')).toBeNull();
     expect(screen.getByRole('link', { name: '打开对话' }).getAttribute('href')).toBe('/chat/ses_release');
+    // 它的设置 stands behind the ⋯ at the right end of the card's head; the menu closes again.
+    expect(screen.queryByRole('link', { name: '它的设置' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
     expect(screen.getByRole('link', { name: '它的设置' }).getAttribute('href')).toBe('/agents?agent=release');
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+    expect(screen.queryByRole('link', { name: '它的设置' })).toBeNull();
     expect(screen.getByRole('link', { name: /正在跑的会话/ }).getAttribute('href')).toBe(
       '/agents?tab=running&from=release',
     );
@@ -368,6 +484,17 @@ describe('ContactsPage', () => {
 
     expect(screen.queryByText('什么事可以打断它')).toBeNull();
     expect(screen.queryByText(/想让它写一句/)).toBeNull();
+  });
+
+  it('takes 「现在在做」 away when its hour comes, without a reload', async () => {
+    vi.useFakeTimers();
+    const almost = { ...RELEASE_BOT, line_set_at: new Date(Date.now() - 24 * 60 * 60_000 + 90_000).toISOString() };
+    renderContacts({ initialEntries: ['/contacts/release'], bots: [almost] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.getByRole('heading', { name: '现在在做' })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(150_000); });
+    expect(screen.queryByRole('heading', { name: '现在在做' })).toBeNull();
+    expect(within(screen.getByRole('link', { name: /发布负责人/ })).getByText('版本发布与验收')).toBeTruthy();
   });
 
   it('gathers 50 definitions.updated and runs.updated events into 5s reads, skips hidden reads, and keeps runs.updated off counts', async () => {
@@ -751,14 +878,29 @@ describe('ContactsPage', () => {
     await screen.findByRole('heading', { name: '歪比' });
     expect(getHarnessWaitsCountsMock).not.toHaveBeenCalled();
     expect(screen.queryByText('定时和等待')).toBeNull();
+    // No way to its settings: nothing stands behind a ⋯, so there is none.
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
     expect(screen.queryByText('它的设置')).toBeNull();
     expect(screen.queryByText('正在跑的会话')).toBeNull();
-    expect(screen.queryByText(/个定时出了问题/)).toBeNull();
-    expect(screen.queryByText('没有新的事。')).toBeNull();
     expect(screen.queryByText(zh.bots.mainRole)).toBeNull();
   });
 
-  it('clears the header state line while preserving the waits row count when a re-read fails', async () => {
+  it('shows a Member the role of a partner and the way to its settings', async () => {
+    const [partner] = [{ handle: 'cso', display_name: 'Audit', avatar: { kind: 'mascot' }, role: 'Looks after releases', agent_name: 'cso',
+      session_id: 'ses_cso', builtin: false }] as unknown as Bot[];
+    renderContacts({
+      initialEntries: ['/contacts/cso'],
+      bots: [partner],
+      capabilities: { ...OWNER_INSTANCE_CAPABILITIES, is_instance_owner: false },
+      getBotCard: async () => ({ handle: 'cso', session_id: 'ses_cso', when: null }),
+    });
+    await screen.findByRole('heading', { name: 'Audit' });
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+    expect(screen.getByText('它的设置')).toBeTruthy();
+    expect(screen.getAllByText('Looks after releases').length).toBeGreaterThan(0);
+  });
+
+  it('keeps the number in the waits row when a re-read fails', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;
     let callCount = 0;
@@ -785,7 +927,6 @@ describe('ContactsPage', () => {
     const waitsLink = screen.getByRole('link', { name: /定时和等待/ });
     expect(within(waitsLink).queryByText('没有')).toBeNull();
     expect(within(waitsLink).queryByText('0')).toBeNull();
-    expect(screen.queryByText('没有新的事。')).toBeNull();
 
     await act(async () => {
       handlers?.onDefinitionsUpdated?.({});
@@ -793,16 +934,14 @@ describe('ContactsPage', () => {
       await Promise.resolve();
     });
     expect(within(waitsLink).getByText('12')).toBeTruthy();
-    expect(screen.getByText('没有新的事。')).toBeTruthy();
 
-    // Failed re-read: header line goes away, number in the row stays
+    // Failed re-read: the number in the row stays
     await act(async () => {
       handlers?.onDefinitionsUpdated?.({});
       vi.advanceTimersByTime(5_500);
       await Promise.resolve();
     });
     expect(within(waitsLink).getByText('12')).toBeTruthy();
-    expect(screen.queryByText('没有新的事。')).toBeNull();
   });
 
   it('shows a skeleton on the card while bots have not finished their first load even after card answers', async () => {

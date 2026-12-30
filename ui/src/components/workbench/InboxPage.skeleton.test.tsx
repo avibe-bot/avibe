@@ -1,13 +1,13 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
 import type { InboxSession } from '../../context/ApiContext';
 import type { InboxFeedStatus } from '../../context/WorkbenchInboxContext';
 import { BotsContext, type BotsState } from '../../context/BotsContext';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
 import { HANDOVER_CLASS } from '../ui/skeleton-handover';
 import { InboxPage } from './InboxPage';
 
@@ -27,11 +27,12 @@ vi.mock('../../context/WorkbenchInboxContext', () => ({
     ...feed,
     totalUnread: Object.values(feed.unreadBySession).reduce((sum, n) => sum + n, 0),
     unreadSessions: Object.keys(feed.unreadBySession).length,
-    unreadByCategory: { bot: 0, session: 0 },
     nextCursor: null,
     loadingMore: false,
     loadMore: vi.fn(),
     markRead: vi.fn(),
+    markAllRead: vi.fn(),
+    commitMarkAllRead: vi.fn(),
   }),
 }));
 vi.mock('../../context/InstanceAuthorizationContext', () => ({
@@ -42,7 +43,8 @@ vi.mock('../ui/markdown', () => ({ Markdown: ({ content }: { content: string }) 
 
 const row = (id: string): InboxSession => ({
   session_id: id, title: id, scope_id: null, project_id: 'proj_a', project_name: 'avibe',
-  last_activity_at: '2026-11-01T12:00:00Z', last_message_author: 'agent', replied: false,
+  last_activity_at: '2026-11-01T12:00:00Z', last_message_author: 'agent',
+  summary: { text: `Reply in ${id}` },
   preview_text: `Reply in ${id}`, preview_at: null, unread_count: 1, unread: true,
 });
 
@@ -57,7 +59,7 @@ const cardsSkeleton = () => screen.queryAllByRole('status').filter((node) => nod
 const spinning = () => document.querySelectorAll('.animate-spin');
 
 beforeEach(() => {
-  writeInboxFilter('unread', 0);
+  keepInboxTab('default', 'unread');
   feed.inboxSessions = [];
   feed.unreadBySession = {};
   feed.loading = true;
@@ -67,9 +69,11 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the Inbox first load', () => {
-  it('shows skeleton cards, not an empty state, a zero count, or a spinner', () => {
+  it('shows 8 topic-row skeletons in one panel, not an empty state, a zero count, or a spinner', () => {
     render(app());
-    expect(cardsSkeleton()).toHaveLength(3);
+    const skeletons = cardsSkeleton();
+    expect(skeletons).toHaveLength(1);
+    expect(skeletons[0].querySelectorAll('.min-h-\\[3\\.375rem\\]')).toHaveLength(8);
     expect(screen.queryByText('workbench.inbox.allClearTitle')).toBeNull();
     expect(screen.queryByText('workbench.inbox.headerCount')).toBeNull();
     expect(spinning()).toHaveLength(0);
@@ -81,7 +85,7 @@ describe('the Inbox first load', () => {
     render(app());
     expect(screen.getByText('Reply in ses_a')).toBeTruthy();
     expect(cardsSkeleton()).toHaveLength(0);
-    const list = document.querySelector('[data-inbox-session-id="ses_a"]')!.closest('section')!.parentElement!;
+    const list = document.querySelector('[data-inbox-session-id="ses_a"]')!.closest('[data-flip-id]')!.parentElement!;
     expect(list.className).toContain('flex-col');
     expect(list.className).not.toContain('starting:opacity-0');
   });
@@ -94,7 +98,7 @@ describe('the Inbox first load', () => {
     feed.feedStatus = 'loaded';
     view.rerender(app());
     expect(cardsSkeleton()).toHaveLength(0);
-    const list = document.querySelector('[data-inbox-session-id="ses_a"]')!.closest('section')!.parentElement!;
+    const list = document.querySelector('[data-inbox-session-id="ses_a"]')!.closest('[data-flip-id]')!.parentElement!;
     expect(list.className).toContain(HANDOVER_CLASS);
   });
 
@@ -113,54 +117,28 @@ describe('the Inbox first load', () => {
     expect(feed.refresh).toHaveBeenCalledTimes(1);
   });
 
-  it('spins the refresh icon only for the refresh the reader asked for', async () => {
-    feed.inboxSessions = [row('ses_a')];
-    feed.unreadBySession = { ses_a: 1 };
-    feed.loading = false;
-    feed.feedStatus = 'loaded';
-    let finish!: () => void;
-    feed.refresh = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
-    render(app());
-    expect(spinning()).toHaveLength(0);
-    fireEvent.click(screen.getAllByText('workbench.inbox.refresh')[0]);
-    expect(spinning().length).toBeGreaterThan(0);
-    await act(async () => { finish(); });
-    expect(spinning()).toHaveLength(0);
-  });
-
-  it('with Bots, files the skeleton cards under the two section heads the page will show', () => {
+  it('with Bots, draws the same one panel of 8 face-led skeleton rows and no head', () => {
     render(app(true));
-    const region = screen.getAllByRole('status')[0];
-    const heads = [...region.querySelectorAll('section > div:first-child')].map((head) => head.textContent);
-    expect(heads).toEqual(['workbench.inbox.sections.bots', 'workbench.inbox.sections.sessions']);
-    expect(cardsSkeleton()).toHaveLength(3);
+    const region = cardsSkeleton()[0];
+    expect(region.querySelector('section')).toBeNull();
+    expect(region.querySelectorAll('.size-6.rounded-full')).toHaveLength(8);
   });
 
-  it('draws a skeleton card in the box of a real unread card: its rows, and its 「Mark read」 row', () => {
+  it('matches the real 54px two-line row box in the skeleton', () => {
     const view = render(app());
-    const skeleton = cardsSkeleton()[0];
-    const skeletonRows = [...skeleton.children].filter((node) => !node.classList.contains('skeleton-shimmer'));
+    const skeletonRow = cardsSkeleton()[0].querySelector<HTMLElement>('.min-h-\\[3\\.375rem\\]')!;
+    expect(skeletonRow.className).toContain('px-3');
+    expect(skeletonRow.className).toContain('py-2');
+    expect(skeletonRow.className).toContain('gap-2.5');
     view.unmount();
     feed.inboxSessions = [row('ses_a')];
     feed.unreadBySession = { ses_a: 1 };
     feed.loading = false;
     feed.feedStatus = 'loaded';
     render(app());
-    const card = document.querySelector<HTMLElement>('[data-inbox-session-id="ses_a"]')!;
-    const cardRows = [...card.children];
-    // The same padding, border and gap, and as many rows.
-    for (const box of ['p-4', 'border', 'gap-3', 'rounded-xl']) {
-      expect(skeleton.classList.contains(box) && card.classList.contains(box)).toBe(true);
-    }
-    expect(skeletonRows).toHaveLength(cardRows.length);
-    // The header at the card's text size; the last row one button tall, with the button's box.
-    expect(skeletonRows[0].className).toContain('text-[11px]');
-    expect(cardRows[0].className).toContain('text-[11px]');
-    const button = cardRows.at(-1)!.querySelector('button')!;
-    const blocks = [...skeletonRows.at(-1)!.children];
-    expect(blocks).toHaveLength(1);
-    for (const box of ['px-3', 'py-1.5', 'text-[11px]', 'border']) {
-      expect(button.classList.contains(box) && blocks[0].classList.contains(box)).toBe(true);
+    const realRow = document.querySelector<HTMLElement>('[data-inbox-session-id="ses_a"]')!;
+    for (const token of ['min-h-[3.375rem]', 'px-3', 'py-2', 'gap-2.5']) {
+      expect(realRow.className).toContain(token);
     }
   });
 });

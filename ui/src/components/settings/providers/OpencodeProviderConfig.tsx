@@ -42,6 +42,7 @@ import type {
 } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
 import { errorMessage } from '@/lib/errorMessage';
+import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
 import { getBackendUiMeta } from '@/lib/agentBackends';
 import { isNativeAuthHubOwned } from '@/lib/nativeAuthOwnership';
 import { EFFORT_BY_BACKEND, NO_REASONING_EFFORT, sortEffortsByVocabulary } from '@/lib/effortOptions';
@@ -219,20 +220,21 @@ export const OpencodeProviderConfig: React.FC<{
     setProvidersLoading(true);
     setProvidersError(null);
     try {
-      const result = await api.getOpencodeProviders();
-      if (result.ok && result.providers) {
+      const result = await api.getOpencodeProviders({ quiet: true });
+      if (result.ok && Array.isArray(result.providers)) {
         setProviders(result.providers);
         setDefaultProvider(result.default_provider || null);
         setPermissionAllowed(result.permission_allowed === true);
         setServerStartAttempts(0);
         setProvidersError(null);
       } else {
-        setProviders((prev) => prev ?? []);
-        setProvidersError(result.message || t('settings.backends.opencodeProvidersError'));
+        setProvidersError(t('settings.backends.opencodeProvidersError'));
       }
     } catch (e) {
-      setProviders((prev) => prev ?? []);
-      setProvidersError(errorMessage(e) || t('settings.backends.opencodeProvidersError'));
+      if (isAuthorizationRefusal(e)) {
+        setProviders(null);
+      }
+      setProvidersError(t('settings.backends.opencodeProvidersError'));
     } finally {
       setProvidersLoading(false);
     }
@@ -467,10 +469,13 @@ export const OpencodeProviderConfig: React.FC<{
     try {
       const result = await api.deleteOpencodeCustomProvider(provider.id);
       if (!result.ok) {
+        const message =
+          result.message || (t('settings.backends.opencodeCustomProviderRemoveFailed') as string);
         updateEdit(provider.id, {
           deletingProvider: false,
-          error: result.message || (t('settings.backends.opencodeCustomProviderRemoveFailed') as string),
+          error: message,
         });
+        showToast(message, 'error');
         return;
       }
       updateEdit(provider.id, { deletingProvider: false, error: null });
@@ -479,10 +484,13 @@ export const OpencodeProviderConfig: React.FC<{
       if (expandedId === provider.id) setExpandedId(null);
       await loadProviders();
     } catch (e) {
+      const message =
+        errorMessage(e) || (t('settings.backends.opencodeCustomProviderRemoveFailed') as string);
       updateEdit(provider.id, {
         deletingProvider: false,
-        error: errorMessage(e) || (t('settings.backends.opencodeCustomProviderRemoveFailed') as string),
+        error: message,
       });
+      showToast(message, 'error');
     }
   };
 
@@ -505,10 +513,13 @@ export const OpencodeProviderConfig: React.FC<{
           updateEdit(provider.id, { removing: false, error: null, hubOwnedAuth: true });
           return;
         }
+        const message =
+          result.message || (t('settings.backends.opencodeProviderRemoveFailed') as string);
         updateEdit(provider.id, {
           removing: false,
-          error: result.message || (t('settings.backends.opencodeProviderRemoveFailed') as string),
+          error: message,
         });
+        showToast(message, 'error');
         return;
       }
       updateEdit(provider.id, { removing: false, error: null });
@@ -516,10 +527,13 @@ export const OpencodeProviderConfig: React.FC<{
       notifyOpenCodeModelOptionsChanged();
       await loadProviders();
     } catch (e) {
+      const message =
+        errorMessage(e) || (t('settings.backends.opencodeProviderRemoveFailed') as string);
       updateEdit(provider.id, {
         removing: false,
-        error: errorMessage(e) || (t('settings.backends.opencodeProviderRemoveFailed') as string),
+        error: message,
       });
+      showToast(message, 'error');
     }
   };
 
@@ -1129,7 +1143,7 @@ export const OpencodeProviderConfig: React.FC<{
 
               {/* Server-starting / error banner. */}
               {providersError && (
-                <div className="flex items-start gap-2 rounded-lg border border-gold/30 bg-gold/[0.08] px-3 py-2.5">
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-gold/30 bg-gold/[0.08] px-3 py-2.5">
                   <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-gold-ink" />
                   <div className="flex flex-1 flex-col gap-1">
                     <p className="text-[12px] font-medium text-gold-ink">
@@ -1139,13 +1153,26 @@ export const OpencodeProviderConfig: React.FC<{
                     </p>
                     <p className="text-[12px] leading-relaxed text-muted">{providersError}</p>
                   </div>
-                  {serverStartAttempts < SERVER_START_MAX_RETRIES && (
+                  {serverStartAttempts < SERVER_START_MAX_RETRIES ? (
                     <span className="shrink-0 text-[11px] text-muted">
                       {t('settings.backends.opencodeServerRetryCount', {
                         attempt: serverStartAttempts + 1,
                         max: SERVER_START_MAX_RETRIES,
                       })}
                     </span>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      disabled={providersLoading}
+                      onClick={() => {
+                        setServerStartAttempts(0);
+                        void loadProviders();
+                      }}
+                    >
+                      {t('common.retry')}
+                    </Button>
                   )}
                 </div>
               )}
@@ -1253,10 +1280,10 @@ export const OpencodeProviderConfig: React.FC<{
                                   variant="outline"
                                   size="xs"
                                   onClick={() => void onRemoveProviderAuth(provider)}
-                                  disabled={edit.deletingProvider || edit.saving}
+                                  disabled={edit.removing || edit.deletingProvider || edit.saving}
                                   className="text-destructive-ink"
                                 >
-                                  {edit.deletingProvider ? (
+                                  {edit.removing ? (
                                     <RefreshCw className="size-3.5 animate-spin" />
                                   ) : (
                                     <Trash2 className="size-3.5" />
@@ -1280,10 +1307,10 @@ export const OpencodeProviderConfig: React.FC<{
                                   variant="outline"
                                   size="xs"
                                   onClick={() => void onDeleteCustomProvider(provider)}
-                                  disabled={edit.removing || edit.saving}
+                                  disabled={edit.deletingProvider || edit.removing || edit.saving}
                                   className="text-destructive-ink"
                                 >
-                                  {edit.removing ? (
+                                  {edit.deletingProvider ? (
                                     <RefreshCw className="size-3.5 animate-spin" />
                                   ) : (
                                     <Trash2 className="size-3.5" />

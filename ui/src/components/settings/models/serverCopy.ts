@@ -43,6 +43,46 @@ export const serverText = (
   return typeof generic === 'string' && generic ? generic : null;
 };
 
+/** A local credential that could not be sealed keeps its own sentence, never
+ * "Model Hub is unavailable". One-time approval and desktop-session refusals
+ * keep the sentences and authorisation action they already have. */
+export const avaultAuthorizationFailure = (detail: string | null | undefined): boolean =>
+  detail === 'modelHub.errors.avault_authorization_required';
+
+const CREDENTIAL_STORAGE_COPY: Readonly<Record<string, TranslationKey>> = {
+  'modelHub.errors.credential_storage_keychain': 'modelHub.errors.credential_storage_keychain',
+  'modelHub.errors.credential_storage_unavailable': 'modelHub.errors.credential_storage_unavailable',
+  'modelHub.errors.credential_storage_unreadable': 'modelHub.errors.credential_storage_unreadable',
+  'modelHub.errors.avault_authorization_required': 'errors.avault_authorization_required',
+  'modelHub.errors.outside_gui_session': 'errors.outside_gui_session',
+  'modelHub.errors.stale_login_session': 'errors.stale_login_session',
+};
+
+export const credentialStorageFailureKey = (detail: string | null | undefined): TranslationKey | null =>
+  CREDENTIAL_STORAGE_COPY[detail ?? ''] ?? null;
+
+const CREDENTIAL_STORAGE_CODES = new Set([
+  'credential_storage_unavailable',
+  'avault_authorization_required',
+  'outside_gui_session',
+  'stale_login_session',
+]);
+
+const CREDENTIAL_STORAGE_DETAILS = new Set(Object.keys(CREDENTIAL_STORAGE_COPY));
+
+/** This server answer proves the write was refused before anything persisted:
+ * retrying is safe and the draft is editable again. */
+export const settledCredentialStorageFailure = (
+  failure: { code?: string; detail?: string; serverNamed?: boolean } | null,
+): boolean => {
+  if (!failure?.serverNamed) return false;
+  const code = failure.code?.startsWith('modelHub.errors.')
+    ? failure.code.slice('modelHub.errors.'.length)
+    : failure.code;
+  return CREDENTIAL_STORAGE_CODES.has(code ?? '')
+    || CREDENTIAL_STORAGE_DETAILS.has(failure.detail ?? '');
+};
+
 /**
  * Which journey a terminal OAuth failure belongs to. Required, not optional: the
  * SAME server code means two different things to the user depending on it, and a
@@ -83,12 +123,24 @@ const MATERIALIZE_CODES = ['discovery_failed', 'migration_item_conflict'];
  * that user their source could not be CREATED names the wrong object and hides the
  * thing that just happened to the one they have.
  */
-export const oauthFailureKey = (code: string | undefined, journey: OAuthJourney): TranslationKey =>
-  code && MATERIALIZE_CODES.includes(code)
-    ? journey === 'reauth'
-      ? 'settings.models.oauth.error.finalizeReauth'
-      : 'settings.models.oauth.error.finalize'
-    : 'settings.models.oauth.error.generic';
+export const oauthCredentialStorageFailureKey = (
+  detail: string | null | undefined,
+): TranslationKey | null =>
+  detail === 'modelHub.errors.credential_storage_unreadable'
+    ? 'modelHub.errors.credential_storage_unreadable'
+    : null;
+
+export const oauthFailureKey = (
+  code: string | undefined,
+  journey: OAuthJourney,
+  detail?: string | null,
+): TranslationKey =>
+  oauthCredentialStorageFailureKey(detail)
+    ?? (code && MATERIALIZE_CODES.includes(code)
+      ? journey === 'reauth'
+        ? 'settings.models.oauth.error.finalizeReauth'
+        : 'settings.models.oauth.error.finalize'
+      : 'settings.models.oauth.error.generic');
 
 /**
  * The provider refused a pasted value without touching the flow (api.md
@@ -139,7 +191,9 @@ export const NATIVE_SUBSCRIPTION_EXISTS_FAILURE = 'modelHub.errors.native_subscr
 export const NATIVE_LOGIN_IN_PROGRESS_FAILURE = 'modelHub.errors.native_login_in_progress';
 
 export const oauthStartFailureKey = (code: string | undefined): TranslationKey =>
-  code === NATIVE_SUBSCRIPTION_EXISTS_FAILURE
+  code === 'modelHub.errors.credential_storage_unreadable'
+    ? 'modelHub.errors.credential_storage_unreadable'
+    : code === NATIVE_SUBSCRIPTION_EXISTS_FAILURE
     ? 'settings.models.addSub.error.alreadyBound'
     : code === NATIVE_LOGIN_IN_PROGRESS_FAILURE
       ? 'settings.models.addSub.error.loginInProgress'

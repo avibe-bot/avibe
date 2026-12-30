@@ -943,6 +943,9 @@ const NON_KEY_LITERALS = [
   'editorLineNumber.activeForeground',
   'editorLineNumber.foreground',
   'editorWidget.background',
+  'longanfengyue_v3.1',
+  'longanhuan_v3.1',
+  'longanlingxin_v3.1',
   'minimap.background',
 
   // Event-channel names. `ApiContext.tsx` publishes and subscribes by these.
@@ -955,6 +958,8 @@ const NON_KEY_LITERALS = [
   'message.new',
   'message.updated',
   'notifications.preferences.updated',
+  'todos.changed',
+  'keeps.changed',
   'projects.changed',
   'queue.updated',
   'remote.authorization',
@@ -1021,6 +1026,10 @@ const NON_KEY_LITERALS = [
   'liveActivity.observe',
   'liveActivity.setting',
   'liveActivity.setSetting',
+  'localNotifications.disable',
+  'localNotifications.enable',
+  'localNotifications.status',
+  'localNotifications.test',
   'notifications.reconcile',
   'notifications.unread',
   'page.reloadReason',
@@ -1059,15 +1068,17 @@ const NON_KEY_LITERALS = [
   'modelHub.errors.backend_model_in_route',
   'modelHub.errors.backend_model_locked',
   'modelHub.errors.backend_model_origin_immutable',
+  'modelHub.errors.avault_authorization_required',
   'modelHub.errors.candidate_suppliers_changed',
   'modelHub.errors.engine_down',
   'modelHub.errors.models_dev_unavailable',
   'modelHub.errors.native_login_in_progress',
   'modelHub.errors.native_subscription_exists',
+  'modelHub.errors.outside_gui_session',
+  'modelHub.errors.stale_login_session',
   'modelHub.errors.submission_rejected_other_attempt',
 
   // Storage keys. Namespaced on purpose, which is also why they read like keys.
-  'avibe.agents.tab.v1',
   'avibe.devices.claim',
   'avibe.editor.fontSize.v1',
   'avibe.editor.recents.v1',
@@ -1109,6 +1120,7 @@ const NON_KEY_LITERALS = [
   // true of this guard. Deleting product code is out of scope for this PR.
   'workbench.createDialog.kindTask',
   'workbench.createDialog.kindWatch',
+  'xunanchuan_v3.1',
 ];
 
 /** Every dotted literal the app carries, wherever it sits, sorted. */

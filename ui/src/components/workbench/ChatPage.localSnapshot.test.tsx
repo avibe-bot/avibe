@@ -31,16 +31,19 @@ const mocks = vi.hoisted(() => ({
   api: {
     cancelSession: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
+    convergeSessionArchived: vi.fn(),
     ensureShowPage: vi.fn(),
     getCachedSessionDraft: vi.fn(),
     getSession: vi.fn(),
     getSessionActivity: vi.fn(),
     getSessionActivityGroup: vi.fn(),
     getSessionBootstrap: vi.fn(),
+    getSessionDraft: vi.fn(),
     getTurnState: vi.fn(),
     getWorkbenchPrefs: vi.fn(),
     listSessionMessages: vi.fn(),
     listSessionQueue: vi.fn(),
+    restoreSession: vi.fn(),
     waitForAgentActivityConfigMutations: vi.fn(),
     onSessionArchived: vi.fn(),
     probeShowPageAccess: vi.fn(),
@@ -130,7 +133,7 @@ vi.mock('../../lib/usePendingVaultRequests', () => ({
 // The session actions menu lists what the page says is writable.
 vi.mock('./useSessionActions', () => ({
   useSessionActions: ({ writable }: { writable: boolean }) => (mocks.sessionActionsWritable.push(writable), {
-    actions: writable ? [{ id: 'pin', group: 'organize', label: 'pin', onSelect: () => {} }] : [],
+    actions: writable ? [{ id: 'pin', group: 'organize', icon: () => null, label: 'pin', onSelect: () => {} }] : [],
     archiveDialog: null,
     requestArchive: () => {},
     canArchive: false,
@@ -414,10 +417,12 @@ beforeEach(() => {
   mocks.api.getSessionActivity.mockResolvedValue({ groups: [] });
   mocks.api.getSessionActivityGroup.mockResolvedValue({});
   mocks.api.getSessionBootstrap.mockReturnValue(live.promise);
+  mocks.api.getSessionDraft.mockResolvedValue({ text: '' });
   mocks.api.getTurnState.mockResolvedValue(idleTurnState);
   mocks.api.getWorkbenchPrefs.mockResolvedValue({});
   mocks.api.listSessionMessages.mockReturnValue(new Promise(() => {}));
   mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+  mocks.api.restoreSession.mockResolvedValue({ session: bootstrap([]).session });
   mocks.api.waitForAgentActivityConfigMutations.mockResolvedValue(undefined);
   mocks.api.onSessionArchived.mockReturnValue(() => {});
   mocks.api.probeShowPageAccess.mockReturnValue(new Promise(() => {}));
@@ -657,7 +662,8 @@ describe('ChatPage conversation snapshot', () => {
       [message('m1', 'Pick one', { content: { quick_replies: ['Yes', 'No'] } })],
       { session: { status: 'archived', archived_at: '2026-11-04T00:00:00Z' } },
     )));
-    await waitFor(() => expect(composerState()).toBe('true'));
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull());
+    expect(composerState()).toBe('absent');
     expect((screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByTestId('route-picker')).toBeNull();
   });
@@ -792,6 +798,12 @@ describe('ChatPage conversation snapshot', () => {
   });
 });
 
+/** 「急停」 stands in the ⋯ beside the title. */
+const pressStop = () => {
+  fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+  fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' }));
+};
+
 describe('ChatPage working state on entry', () => {
   const running = { project_id: PROJECT, agent_status: 'running' as const };
   const idle = { project_id: PROJECT, agent_status: 'idle' as const };
@@ -899,9 +911,8 @@ describe('ChatPage working state on entry', () => {
     mount(listed('running'));
     await screen.findByText('question');
 
-    await act(async () => {
-      await mocks.composer!.onStop?.();
-    });
+    pressStop();
+    await act(async () => {});
     expect(mocks.api.cancelSession).toHaveBeenCalledWith(SESSION);
     expect(busy()).toBe('false');
   });
@@ -985,7 +996,7 @@ describe('ChatPage opened with no cached copy', () => {
     title: 'Inbox title',
     last_activity_at: '2026-11-01T08:00:09Z',
     last_message_author: 'agent',
-    replied: true,
+   
     preview_text: 'the latest reply',
     preview_at: '2026-11-01T08:00:09Z',
     unread_count: 1,
@@ -1723,5 +1734,291 @@ describe('Show Page entry stages the build request', () => {
     expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
     expect(mocks.stageLine).not.toHaveBeenCalled();
     expect(mocks.focusInput).not.toHaveBeenCalled();
+  });
+});
+
+describe('ChatPage live archive and restore transitions', () => {
+  const RESTORABLE_SESSION = 'seschat0001';
+
+  it('stays on the chat when SSE archived arrives, shows Bring back, and restores silently without reload', async () => {
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'original message', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+        draft: { text: 'pre-archive draft', updated_at: '2026-11-04T00:00:00Z' },
+      }),
+    );
+    mocks.api.restoreSession.mockResolvedValue({
+      session: bootstrap([], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }).session,
+    });
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('original message');
+    await waitFor(() => expect(composerState()).toBe('false'));
+
+    // Another tab archives this chat -> ChatPage stays mounted (does not navigate away) and swaps composer for ArchivedChatBar.
+    await act(async () => {
+      mocks.events?.onSessionActivity?.({ session_id: RESTORABLE_SESSION, scope_id: null, event: 'archived' });
+    });
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull());
+    expect(composerState()).toBe('absent');
+    expect(screen.getByText('original message')).toBeTruthy();
+
+    // Clicking Bring back calls POST /restore and brings the live composer back.
+    fireEvent.click(screen.getByRole('button', { name: 'chat.archived.restore' }));
+    await waitFor(() => expect(mocks.api.restoreSession).toHaveBeenCalledWith(RESTORABLE_SESSION));
+    await waitFor(() => expect(composerState()).toBe('false'));
+    expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
+  });
+
+  it('Findings 3a & 7: keeps unsent text after 409 session_archived, stands it in the input after Bring back, and clears the red error line', async () => {
+    const cachedDrafts = new Map<string, string>();
+    mocks.api.cacheSessionDraft.mockImplementation((sid: string, text: string) => {
+      cachedDrafts.set(sid, text);
+    });
+    mocks.api.getCachedSessionDraft.mockImplementation((sid: string) => cachedDrafts.get(sid) ?? null);
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'earlier line', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }),
+    );
+    mocks.api.restoreSession.mockResolvedValue({
+      session: bootstrap([], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }).session,
+    });
+    mocks.apiFetch.mockResolvedValue(
+      new Response(JSON.stringify({ code: 'session_archived' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('earlier line');
+    await waitFor(() => expect(composerState()).toBe('false'));
+
+    // Send a long message that hits 409 session_archived -> returns false, caches draft, shows red error line.
+    let sendResult: unknown;
+    await act(async () => {
+      sendResult = await mocks.composer?.onSend('long unsent message');
+    });
+    expect(sendResult).toBe(false);
+    expect(cachedDrafts.get(RESTORABLE_SESSION)).toBe('long unsent message');
+    await waitFor(() => expect(screen.getByText('chat.archived.sendBlocked')).toBeTruthy());
+
+    // Simulate API convergence flipping the session to archived.
+    await act(async () => {
+      mocks.events?.onSessionActivity?.({ session_id: RESTORABLE_SESSION, scope_id: null, event: 'archived' });
+    });
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull());
+
+    // Bring back: input returns WITH the unsent text, and the red sendBlocked error line is cleared.
+    fireEvent.click(screen.getByRole('button', { name: 'chat.archived.restore' }));
+    await waitFor(() => expect(composerState()).toBe('false'));
+    expect(screen.getByTestId('composer').getAttribute('data-draft')).toBe('long unsent message');
+    expect(screen.queryByText('chat.archived.sendBlocked')).toBeNull();
+  });
+
+  it('Findings C & I: does not overwrite follow-up draft B (keeps A then B), skips keepDraft resend, and skips voice takes on 409', async () => {
+    const cachedDrafts = new Map<string, string>();
+    mocks.api.cacheSessionDraft.mockImplementation((sid: string, text: string) => {
+      cachedDrafts.set(sid, text);
+    });
+    mocks.api.getCachedSessionDraft.mockImplementation((sid: string) => cachedDrafts.get(sid) ?? null);
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'earlier', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }),
+    );
+    mocks.apiFetch.mockImplementation(async () =>
+      new Response(JSON.stringify({ code: 'session_archived' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('earlier');
+    await waitFor(() => expect(composerState()).toBe('false'));
+
+    // C2: User sends A, types follow-up B while A is in flight, then A answers 409 -> keeps A then B.
+    cachedDrafts.set(RESTORABLE_SESSION, 'follow-up B');
+    await act(async () => {
+      await mocks.composer?.onSend('first A');
+    });
+    expect(cachedDrafts.get(RESTORABLE_SESSION)).toBe('first A\nfollow-up B');
+
+    // I: Voice send (metadata.input === 'voice', 4th arg of handleComposerSend) answers 409 -> leaves existing draft untouched (voice take stays in voiceTakeStore).
+    cachedDrafts.set(RESTORABLE_SESSION, 'typed draft');
+    const voiceSend = mocks.composer!.onSend as unknown as (
+      t: string,
+      a?: unknown,
+      r?: unknown,
+      m?: unknown,
+    ) => Promise<unknown>;
+    await act(async () => {
+      await voiceSend('spoken words', undefined, undefined, { input: 'voice' });
+    });
+    expect(cachedDrafts.get(RESTORABLE_SESSION)).toBe('typed draft');
+  });
+
+  it('Finding C (keepDraft): a keepDraft resend answering 409 archived does not overwrite the draft being typed', async () => {
+    const cachedDrafts = new Map<string, string>([[RESTORABLE_SESSION, 'draft being typed']]);
+    mocks.api.cacheSessionDraft.mockImplementation((sid: string, text: string) => {
+      cachedDrafts.set(sid, text);
+    });
+    mocks.api.getCachedSessionDraft.mockImplementation((sid: string) => cachedDrafts.get(sid) ?? null);
+    const unconfirmedRow = message('u1', 'older steer message', {
+      session_id: RESTORABLE_SESSION,
+      state: 'retired',
+      unconfirmed: true,
+    } as Partial<WorkbenchMessage>);
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      ...bootstrap([message('m1', 'earlier', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }),
+      queued: [unconfirmedRow],
+    });
+    mocks.apiFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 'session_archived' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('older steer message');
+    cachedDrafts.set(RESTORABLE_SESSION, 'draft being typed');
+
+    const sendAgain = await screen.findByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ });
+    await act(async () => {
+      fireEvent.click(sendAgain);
+    });
+    await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(1));
+    expect(cachedDrafts.get(RESTORABLE_SESSION)).toBe('draft being typed');
+  });
+
+  it('Finding 6: never calls getSessionDraft on SSE restored for a viewer without can_chat', async () => {
+    mocks.capabilities.can_chat = false;
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'viewer history', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'archived', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+        can_chat: false,
+      }),
+    );
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('viewer history');
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull());
+
+    await act(async () => {
+      mocks.events?.onSessionActivity?.({
+        session_id: RESTORABLE_SESSION,
+        scope_id: 'avibe::project::proj_a',
+        project_id: 'proj_a',
+        event: 'restored',
+        visibility: 'foreground',
+      });
+    });
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).toBeNull());
+    expect(mocks.api.getSessionDraft).not.toHaveBeenCalled();
+  });
+
+  it('switches an archived chat back to live composer in another open window when SSE restored arrives', async () => {
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'archived history', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'archived', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }),
+    );
+    mocks.api.getSessionDraft.mockResolvedValue({ text: '' });
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('archived history');
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull());
+    expect(composerState()).toBe('absent');
+
+    // Another window restores this chat -> SSE restored brings back the live composer in place without reload.
+    await act(async () => {
+      mocks.events?.onSessionActivity?.({
+        session_id: RESTORABLE_SESSION,
+        scope_id: 'avibe::project::proj_a',
+        project_id: 'proj_a',
+        event: 'restored',
+        visibility: 'foreground',
+      });
+    });
+    await waitFor(() => expect(composerState()).toBe('false'));
+    expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
+    expect(screen.getByText('archived history')).toBeTruthy();
+  });
+
+  it.each([
+    ['keeps the box of an ended topic open and says that writing brings it back', undefined, true],
+    ['keeps an ended topic shut whose Project is archived', false, true],
+    ['has no box in an ended topic for somebody who may only read', undefined, false],
+  ])('%s', async (_name, restorable, canChat) => {
+    const PARTNER_TOPIC = 'topk7m2x9qf4c';
+    const row = { id: PARTNER_TOPIC, visibility: 'topic', partner: 'product', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' } as const;
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'partner topic note', { session_id: PARTNER_TOPIC })], {
+        session: { ...row, status: 'archived', restorable, ...(restorable === false ? { project_archived: true } : {}) },
+        canChat,
+      }),
+    );
+    mount(null, `/chat/${PARTNER_TOPIC}`);
+    await screen.findByText('partner topic note');
+    expect((await screen.findAllByText('archived.title'))[0].closest('[data-archived-chat-bar]')).toBeNull(); // The badge at the top.
+    if (restorable === false) {
+      await screen.findByText('chat.archived.projectArchivedUnnamed');
+      expect(screen.queryByRole('button', { name: 'chat.archived.restore' })).toBeNull();
+      expect(composerState()).toBe('absent');
+      return;
+    }
+    expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
+    if (!canChat) {
+      expect(composerState()).toBe('absent');
+      return;
+    }
+    expect(composerState()).toBe('false');
+    expect(mocks.composer!.placeholder).toBe('topics.endedPlaceholder');
+    act(() => mocks.events!.onSessionActivity?.({ session_id: PARTNER_TOPIC, event: 'restored', visibility: 'topic', scope_id: null, project_id: null } as never));
+    await waitFor(() => expect(screen.queryByText('archived.title')).toBeNull());
+    expect(mocks.composer!.placeholder).not.toBe('topics.endedPlaceholder');
+  });
+
+  it.each(['active', 'archived'] as const)('leads to the page of an %s topic and back, also when it is ended meanwhile', async (status) => {
+    const PARTNER_TOPIC = 'topk7m2x9qf4c';
+    const row = { id: PARTNER_TOPIC, visibility: 'topic', partner: 'product', scope_id: null, project_id: null } as const;
+    const frame = () => document.querySelector(`iframe[data-avibe-show-session="${PARTNER_TOPIC}"]`);
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'partner topic note', { session_id: PARTNER_TOPIC })], { session: { ...row, status } }),
+    );
+    mocks.api.ensureShowPage.mockReset().mockResolvedValue({ ok: true, existed: true, visibility: 'private' });
+    mount(null, `/chat/${PARTNER_TOPIC}`);
+    await screen.findByText('partner topic note');
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()).not.toBeNull());
+    act(() => mocks.events!.onSessionActivity?.({ session_id: PARTNER_TOPIC, event: 'archived', visibility: 'topic', scope_id: null } as never));
+    expect(frame()).not.toBeNull();
+    fireEvent.click(screen.getByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()).toBeNull());
+    expect(composerState()).toBe('false');
+  });
+
+  it('uses chat.archived.editBlockedReversible when re-routing an archived chat', async () => {
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'live msg', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active' },
+      }),
+    );
+    mocks.api.updateSession.mockRejectedValueOnce(
+      Object.assign(new Error('archived'), { status: 409, code: 'session_archived' }),
+    );
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('live msg');
+
+    await act(async () => {
+      mocks.routePicker!.onChange({ model: 'picked-model' });
+    });
+    await screen.findByText('chat.archived.editBlockedReversible');
   });
 });

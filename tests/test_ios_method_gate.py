@@ -8,10 +8,13 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import time
 
 import pytest
 import yaml
@@ -166,7 +169,7 @@ def current_catalog(policy):
 def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_deleting_or_faking():
     p = Policy.load()
     compiled = current_catalog(p)
-    assert Counter(p.categories.values()) == {'GATING': 654, 'NIGHTLY': 1059}
+    assert Counter(p.categories.values()) == {'GATING': 654, 'NIGHTLY': 1068}
     owners = {k: {m for m, (kind, _) in p.owners.items() if kind == k} for k in ('fixture', 'external', 'retired')}
 
     # RC mode runs the exact RC manifest set across 4 shards, with 0 Node fixture consumers.
@@ -4617,21 +4620,25 @@ def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and
     assert sleeps == [0.5, 0.5]
     assert 'gone=true after_state=absent polls=2 ' in capsys.readouterr().out
 
-    # 3. Still loaded after all 4 polls -> after_state=present, polls=4, gone=False.
+    # 3. Still loaded across all 4 retry rounds + 1 simulator restart + final round -> gone=False + ::warning::.
     sleeps.clear()
     monkeypatch.setattr(subprocess, 'Popen', lambda cmd, **kw: _spawn_stub_popen(real_popen, 0, 'loaded\n', **kw))
-    res_present = gate.disable_ci_screentime_agent('SIM-42')
+    res_present = gate.disable_ci_screentime_agent('SIM-42', shard_index=2)
     assert res_present['gone'] is False
     assert res_present['after_state'] == 'present'
     assert res_present['polls'] == 4
-    assert sleeps == [0.5, 0.5, 0.5, 0.5]
-    assert 'gone=false after_state=present polls=4 ' in capsys.readouterr().out
+    assert res_present['rounds'] == 5
+    assert res_present['restarted'] is True
+    assert sleeps == [0.5, 0.5, 0.5, 0.5, 15.0, 0.5, 0.5, 0.5, 0.5, 15.0, 0.5, 0.5, 0.5, 0.5, 15.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+    present_out = capsys.readouterr().out
+    assert 'gone=false after_state=present polls=4 rounds=5 restarted=true shard=2 ' in present_out
+    assert '::warning title=iOS simulator ScreenTime agent not neutralized::Shard 2: com.apple.ScreenTimeSettingsAgent still not absent (after_state=present, rounds=5, restarted=true)' in present_out
 
-    # 4. Generic non-zero launchctl list (rc=1 "Invalid device") is 'unknown' -> gone=False, NO polling.
+    # 4. Generic non-zero launchctl list (rc=1 "Invalid device") is 'unknown' -> no 0.5s polling, retries 4 rounds + restart + final round.
     sleeps.clear()
 
     def stub_popen_unavailable(cmd, **kw):
-        if cmd[5] == 'list':
+        if len(cmd) > 5 and cmd[5] == 'list':
             return _spawn_stub_popen(real_popen, 1, 'Invalid device: unavailable\n', **kw)
         return _spawn_stub_popen(real_popen, 0, '', **kw)
 
@@ -4640,8 +4647,12 @@ def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and
     assert res_unknown['gone'] is False
     assert res_unknown['after_state'] == 'unknown'
     assert res_unknown['polls'] == 0
-    assert sleeps == []
-    assert 'gone=false after_state=unknown polls=0 ' in capsys.readouterr().out
+    assert res_unknown['rounds'] == 5
+    assert res_unknown['restarted'] is True
+    assert sleeps == [15.0, 15.0, 15.0]
+    unknown_out = capsys.readouterr().out
+    assert 'gone=false after_state=unknown polls=0 rounds=5 restarted=true ' in unknown_out
+    assert '::warning title=iOS simulator ScreenTime agent not neutralized::' in unknown_out
 
     # 5. Legacy system/ fallback runs ONLY when user/foreground fails with non-zero and NOT "No such process".
     sleeps.clear()
@@ -4685,31 +4696,175 @@ def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and
     sleeps.clear()
     call_idx = 0
     monkeypatch.setattr(gate, 'CI_SCREENTIME_CMD_TIMEOUT_S', 0.25)
+    monkeypatch.setattr(gate, 'CI_SCREENTIME_MAX_ROUNDS', 1)
 
     def failing_popen(cmd, **kw):
         nonlocal call_idx
         call_idx += 1
-        if call_idx == 2:
+        if cmd[2] in ('shutdown', 'boot', 'bootstatus'):
+            return _spawn_stub_popen(real_popen, 0, '', **kw)
+        if call_idx in (2, 10):
             return _spawn_stub_popen(real_popen, 0, 'hanging\n', delay_s=5.0, **kw)
-        if call_idx == 3:
+        if call_idx in (3, 11):
             return _spawn_stub_popen(real_popen, 3, 'No such process\n', **kw)
-        if call_idx == 5:
+        if call_idx in (5, 13):
             raise FileNotFoundError('xcrun missing')
         return _spawn_stub_popen(real_popen, 1, 'failed\n', **kw)
 
     monkeypatch.setattr(subprocess, 'Popen', failing_popen)
-    res_err = gate.disable_ci_screentime_agent('SIM-42')
+    res_err = gate.disable_ci_screentime_agent('SIM-42', shard_index=3)
     assert res_err['gone'] is False
     assert res_err['after_state'] == 'unknown'
     assert res_err['polls'] == 0
+    assert res_err['rounds'] == 2
+    assert res_err['restarted'] is True
     assert sleeps == []
     assert res_err['steps']['disable']['timed_out'] is True
     assert 'disable_fallback' not in res_err['steps']
     assert res_err['steps']['after']['rc'] is None
     err_out = capsys.readouterr().out
-    assert '[ci-screentime] neutralize gone=false after_state=unknown polls=0 ' in err_out
+    assert '[ci-screentime] neutralize gone=false after_state=unknown polls=0 rounds=2 restarted=true shard=3 ' in err_out
     assert 'disable=rc:timeout(' in err_out
     assert 'after=rc:err(FileNotFoundError: xcrun missing)' in err_out
+    assert '::warning title=iOS simulator ScreenTime agent not neutralized::Shard 3:' in err_out
+
+
+def test_disable_ci_screentime_agent_retry_budget_restart_and_warning_modes(monkeypatch, capsys):
+    """Exercise already-absent, timeout-then-success, 3-minute budget + restart, and never-success warning."""
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+
+    # 1. Already absent: 1 round, 0 inter-round sleeps, no simulator restart, no warning.
+    now = 1000.0
+    sleeps: list[float] = []
+    cmds: list[tuple[list[str], float]] = []
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    monkeypatch.setattr(gate, '_ci_screentime_monotonic', fake_monotonic)
+    monkeypatch.setattr(gate, '_ci_screentime_sleep', fake_sleep)
+
+    def cmd_already_absent(cmd: list[str], *, timeout: float) -> dict[str, object]:
+        cmds.append((list(cmd), timeout))
+        if cmd[5] == 'list':
+            return {'rc': 113, 'detail': 'Could not find service', 'timed_out': False}
+        if cmd[5] == 'remove':
+            return {'rc': 3, 'detail': 'No such process', 'timed_out': False}
+        return {'rc': 0, 'detail': '', 'timed_out': False}
+
+    monkeypatch.setattr(gate, '_run_ci_screentime_cmd', cmd_already_absent)
+    res_absent = gate.disable_ci_screentime_agent('SIM-2', shard_index=2)
+    assert res_absent['gone'] is True
+    assert res_absent['after_state'] == 'absent'
+    assert res_absent['rounds'] == 1
+    assert res_absent['restarted'] is False
+    assert sleeps == []
+    assert not any(c[2] in ('shutdown', 'boot', 'bootstatus') for c, _ in cmds)
+    out_absent = capsys.readouterr().out
+    assert '[ci-screentime] neutralize gone=true after_state=absent polls=0 rounds=1 restarted=false shard=2 ' in out_absent
+    assert '::warning' not in out_absent
+
+    # 2. Timeout then success: round 1 times out (75s), sleeps 15s, round 2 succeeds -> gone=True, no restart, no warning.
+    now = 2000.0
+    sleeps.clear()
+    cmds.clear()
+
+    def cmd_timeout_then_success(cmd: list[str], *, timeout: float) -> dict[str, object]:
+        nonlocal now
+        cmds.append((list(cmd), timeout))
+        if len(cmds) <= 5:
+            now += 15.0
+            return {'rc': None, 'detail': f'timeout({timeout}s)', 'timed_out': True}
+        if cmd[5] == 'list':
+            return {'rc': 113, 'detail': 'Could not find service', 'timed_out': False}
+        return {'rc': 0, 'detail': '', 'timed_out': False}
+
+    monkeypatch.setattr(gate, '_run_ci_screentime_cmd', cmd_timeout_then_success)
+    res_recovered = gate.disable_ci_screentime_agent('SIM-2', shard_index=2)
+    assert res_recovered['gone'] is True
+    assert res_recovered['after_state'] == 'absent'
+    assert res_recovered['rounds'] == 2
+    assert res_recovered['restarted'] is False
+    assert sleeps == [15.0]
+    assert not any(c[2] in ('shutdown', 'boot', 'bootstatus') for c, _ in cmds)
+    out_recovered = capsys.readouterr().out
+    assert '[ci-screentime] neutralize gone=true after_state=absent polls=0 rounds=2 restarted=false shard=2 ' in out_recovered
+    assert '::warning' not in out_recovered
+
+    # 3. 3-minute budget cap + 1 simulator restart (shutdown, boot, bootstatus -b) + final round succeeds.
+    now = 3000.0
+    sleeps.clear()
+    cmds.clear()
+    restarted_seen = False
+
+    def cmd_budget_then_restart_success(cmd: list[str], *, timeout: float) -> dict[str, object]:
+        nonlocal now, restarted_seen
+        cmds.append((list(cmd), timeout))
+        if cmd[2] in ('shutdown', 'boot', 'bootstatus'):
+            if cmd[2] == 'bootstatus':
+                restarted_seen = True
+            now += 1.0
+            return {'rc': 0, 'detail': '', 'timed_out': False}
+        if not restarted_seen:
+            now += 15.0
+            return {'rc': None, 'detail': f'timeout({timeout}s)', 'timed_out': True}
+        if cmd[5] == 'list':
+            return {'rc': 113, 'detail': 'Could not find service', 'timed_out': False}
+        return {'rc': 0, 'detail': '', 'timed_out': False}
+
+    monkeypatch.setattr(gate, '_run_ci_screentime_cmd', cmd_budget_then_restart_success)
+    res_restarted = gate.disable_ci_screentime_agent('SIM-2', shard_index=2)
+    assert res_restarted['gone'] is True
+    assert res_restarted['after_state'] == 'absent'
+    # Two timed-out rounds (75s + 15s + 75s = 165s <= 180s) hit the 3m cap before round 3, then restart + 1 final round.
+    assert res_restarted['rounds'] == 3
+    assert res_restarted['restarted'] is True
+    assert sleeps == [15.0]
+    restart_cmds = [c for c, _ in cmds if c[2] in ('shutdown', 'boot', 'bootstatus')]
+    assert restart_cmds == [
+        ['xcrun', 'simctl', 'shutdown', 'SIM-2'],
+        ['xcrun', 'simctl', 'boot', 'SIM-2'],
+        ['xcrun', 'simctl', 'bootstatus', 'SIM-2', '-b'],
+    ]
+    out_restarted = capsys.readouterr().out
+    assert '[ci-screentime] neutralize gone=true after_state=absent polls=0 rounds=3 restarted=true shard=2 ' in out_restarted
+    assert 'restart_shutdown=rc:0 restart_boot=rc:0 restart_bootstatus=rc:0 ' in out_restarted
+    assert '::warning' not in out_restarted
+
+    # 4. Never success across all 4 rounds + restart + final round -> gone=False, emits ::warning:: naming shard.
+    now = 4000.0
+    sleeps.clear()
+    cmds.clear()
+
+    def cmd_never_success(cmd: list[str], *, timeout: float) -> dict[str, object]:
+        nonlocal now
+        cmds.append((list(cmd), timeout))
+        now += 1.0
+        if cmd[2] in ('shutdown', 'boot', 'bootstatus'):
+            return {'rc': 0, 'detail': '', 'timed_out': False}
+        return {'rc': None, 'detail': f'timeout({timeout}s)', 'timed_out': True}
+
+    monkeypatch.setattr(gate, '_run_ci_screentime_cmd', cmd_never_success)
+    res_never = gate.disable_ci_screentime_agent('SIM-2', shard_index=2)
+    assert res_never['gone'] is False
+    assert res_never['after_state'] == 'unknown'
+    assert res_never['rounds'] == 5
+    assert res_never['restarted'] is True
+    assert sleeps == [15.0, 15.0, 15.0]
+    restart_cmds = [c for c, _ in cmds if c[2] in ('shutdown', 'boot', 'bootstatus')]
+    assert len(restart_cmds) == 3
+    out_never = capsys.readouterr().out.splitlines()
+    assert len(out_never) == 2
+    assert out_never[0].startswith('[ci-screentime] neutralize gone=false after_state=unknown polls=0 rounds=5 restarted=true shard=2 ')
+    assert out_never[1] == (
+        '::warning title=iOS simulator ScreenTime agent not neutralized::'
+        'Shard 2: com.apple.ScreenTimeSettingsAgent still not absent (after_state=unknown, rounds=5, restarted=true)'
+    )
 
 
 @pytest.mark.parametrize(
@@ -4860,15 +5015,18 @@ def test_collect_invokes_ci_screentime_disable_in_order_including_retries_and_pr
         mp.setattr(gate.transport, 'run_methods', tracking_run_methods)
         mp.setattr(
             gate, 'disable_ci_screentime_agent',
-            lambda sim_id: (timeline.append(('disable', sim_id)), {'skipped': False, 'gone': True, 'steps': {}})[1],
+            lambda sim_id, *, shard_index=None: (
+                timeline.append(('disable', sim_id, shard_index)),
+                {'skipped': False, 'gone': True, 'steps': {}},
+            )[1],
         )
         gate.collect(worker_multi, 0)
         assert timeline == [
             ('bootstatus', 'toy-device'),
-            ('disable', 'toy-device'),
+            ('disable', 'toy-device', 0),
             ('run_methods', APP),
             ('bootstatus', 'toy-device'),
-            ('disable', 'toy-device'),
+            ('disable', 'toy-device', 0),
             ('run_methods', UI),
         ]
 
@@ -4911,15 +5069,18 @@ def test_collect_invokes_ci_screentime_disable_in_order_including_retries_and_pr
         )
         mp.setattr(
             gate, 'disable_ci_screentime_agent',
-            lambda sim_id: (retry_timeline.append(('disable', sim_id)), {'skipped': False, 'gone': True, 'steps': {}})[1],
+            lambda sim_id, *, shard_index=None: (
+                retry_timeline.append(('disable', sim_id, shard_index)),
+                {'skipped': False, 'gone': True, 'steps': {}},
+            )[1],
         )
         gate.collect(worker_retry, 0)
         assert retry_timeline == [
             ('bootstatus', 'toy-device'),
-            ('disable', 'toy-device'),
+            ('disable', 'toy-device', 0),
             ('run_methods', APP, [A]),
             ('bootstatus', 'toy-device'),
-            ('disable', 'toy-device'),
+            ('disable', 'toy-device', 0),
             ('run_methods', APP, [A]),
         ]
 
@@ -4946,3 +5107,199 @@ def test_collect_invokes_ci_screentime_disable_in_order_including_retries_and_pr
     assert ci_gh_out.read_text(encoding='utf-8') == baseline_gh_text
     shutil.copytree(worker_ci / 'gate-evidence/0', verifier / 'gate-evidence/0')
     assert gate.verdict(verifier)['passed_count'] == 4
+
+    # 5. Even when ScreenTime neutralization fails across all retries + restart and emits ::warning::,
+    #    receipt, evidence, GITHUB_OUTPUT, and verdict remain identical to baseline.
+    worker_warn, verifier_warn = _stage_collect_shard_0(toy, monkeypatch, log_text=log_sample)
+    warn_gh_out = worker_warn / 'gh-out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(warn_gh_out))
+    monkeypatch.setattr(gate, '_ci_screentime_sleep', lambda _s: None)
+    monkeypatch.setattr(
+        gate, '_run_ci_screentime_cmd',
+        lambda cmd, *, timeout: {'rc': 0, 'detail': '', 'timed_out': False}
+        if cmd[2] in ('shutdown', 'boot', 'bootstatus')
+        else {'rc': None, 'detail': 'timeout(15s)', 'timed_out': True},
+    )
+    capsys.readouterr()
+    gate.collect(worker_warn, 0)
+    warn_out = capsys.readouterr().out
+    assert '[ci-screentime] neutralize gone=false after_state=unknown polls=0 rounds=5 restarted=true shard=0 ' in warn_out
+    assert '::warning title=iOS simulator ScreenTime agent not neutralized::Shard 0:' in warn_out
+    assert (worker_warn / 'gate-evidence/0/receipt.json').read_bytes() == baseline_receipt
+    assert {p.name for p in (worker_warn / 'gate-evidence/0').iterdir()} == baseline_evidence_files
+    assert warn_gh_out.read_text(encoding='utf-8') == baseline_gh_text
+    shutil.copytree(worker_warn / 'gate-evidence/0', verifier_warn / 'gate-evidence/0')
+    assert gate.verdict(verifier_warn)['passed_count'] == 4
+
+
+def test_ios_gate_cancelled_diagnostic_upload_condition_and_unchanged_contract():
+    """Cancelled shards upload existing gate-xcresults best-effort without broadening clean passing uploads."""
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
+    assert workflow['permissions'] == {'contents': 'read'}
+    shard_job = workflow['jobs']['gate-shard']
+    assert 'permissions' not in shard_job
+    assert shard_job['timeout-minutes'] == 35
+
+    steps = {step['name']: step for step in shard_job['steps'] if 'name' in step}
+    evidence_step = steps['Upload shard evidence']
+    assert evidence_step['if'] == 'always()'
+    assert evidence_step['with'] == {
+        'name': 'ios-gate-evidence-${{ github.run_attempt }}-${{ matrix.shard }}',
+        'path': '${{ runner.temp }}/gate-evidence/${{ matrix.shard }}',
+        'retention-days': 90,
+        'if-no-files-found': 'ignore',
+    }
+
+    diag_step = steps['Upload failed or retried shard xcresult diagnostics']
+    assert diag_step['if'] == "failure() || cancelled() || steps.collect.outputs.had_retry == 'true'"
+    assert diag_step['with'] == {
+        'name': 'ios-gate-xcresult-${{ github.run_attempt }}-${{ matrix.shard }}',
+        'path': '${{ runner.temp }}/gate-xcresults',
+        'retention-days': 7,
+        'if-no-files-found': 'ignore',
+    }
+    step_names = [step.get('name') for step in shard_job['steps']]
+    collect_idx = next(i for i, step in enumerate(shard_job['steps']) if step.get('id') == 'collect')
+    assert step_names.index('Upload shard evidence') > collect_idx
+    assert step_names.index('Upload failed or retried shard xcresult diagnostics') > collect_idx
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Exercise POSIX signal cancellation during method_gate.collect')
+def test_method_gate_collect_streams_live_progress_and_preserves_gate_xcresults_on_cancel(toy):
+    """Real collect + run_logged streams stuck test names live and leaves partial log/xcresult in gate-xcresults."""
+    worker = toy / 'cancelled-shard'
+    shutil.copytree(toy / 'gate-input', worker / 'gate-input')
+    plan_path = worker / 'gate-input/plan.json'
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    archive = worker / 'gate-input/products.tgz'
+    with tarfile.open(archive, 'w:gz') as packed:
+        stub_file = toy / 'stub.txt'
+        stub_file.write_text('ok', encoding='utf-8')
+        packed.add(stub_file, arcname='stub.txt')
+    plan['products'] = gate.transport.digest(archive)
+    write(plan_path, plan)
+
+    ident = plan['identity']
+    shard_methods = gate.target_methods(plan, 0)
+    first_target = next(iter(shard_methods))
+    first_method = shard_methods[first_target][0]
+    _t, cls_name, meth_name = first_method.split('/')
+
+    # Run real method_gate.collect in a subprocess with a synthetic xcodebuild stub invoked via real run_logged.
+    stub_xcodebuild = """
+import os, pathlib, sys, time
+res_path = pathlib.Path(sys.argv[1])
+cls_name, meth_name, target = sys.argv[2], sys.argv[3], sys.argv[4]
+res_path.mkdir(parents=True, exist_ok=True)
+(res_path / 'Info.plist').write_text('<plist/>', encoding='utf-8')
+os.write(1, f"Testing started\\nTest Case '-[{target}.{cls_name} {meth_name}]' started.\\n".encode('utf-8'))
+time.sleep(30)
+"""
+    driver = """
+import json, os, pathlib, subprocess, sys
+from ios.scripts import method_gate as gate
+from ios.scripts import xctest_support as native
+from ios.scripts.method_gate_plan import Policy
+
+worker = pathlib.Path(sys.argv[1])
+policy_dir = pathlib.Path(sys.argv[2])
+stub_code = sys.argv[3]
+cls_name, meth_name = sys.argv[4], sys.argv[5]
+tools = json.loads(sys.argv[6])
+orig_run = subprocess.run
+
+def fake_run(cmd, *args, **kwargs):
+    if cmd[:3] == ['xcrun', 'simctl', 'bootstatus']:
+        return subprocess.CompletedProcess(cmd, 0)
+    return orig_run(cmd, *args, **kwargs)
+
+def fake_run_methods(products, target, row, methods, result, log, temp):
+    return native.run_logged(
+        [sys.executable, '-c', stub_code, str(result), cls_name, meth_name, target],
+        os.environ,
+        log,
+    )
+
+toy_policy = Policy.load(policy_dir)
+Policy.load = staticmethod(lambda *a, **kw: toy_policy)
+subprocess.run = fake_run
+gate.transport.run_methods = fake_run_methods
+gate.toolchain = lambda: tools
+gate.collect(worker, 0)
+"""
+    env = {
+        **os.environ,
+        'IOS_GATE_MODE': ident['mode'],
+        'GITHUB_EVENT_NAME': ident['event'],
+        'GITHUB_REPOSITORY': ident['repository'],
+        'WORKFLOW_REF': ident['workflow_ref'],
+        'WORKFLOW_PATH': ident['workflow_path'],
+        'SOURCE_SHA': ident['source_sha'],
+        'WORKFLOW_SHA': ident['workflow_sha'],
+        'GITHUB_RUN_ID': ident['run'],
+        'GITHUB_RUN_ATTEMPT': ident['attempt'],
+        'BUILD_ATTEMPT': ident['attempt'],
+        'PLAN_SHA': gate.transport.digest(plan_path),
+        'PRODUCTS_ID': '88',
+        'SIMULATOR_ID': 'toy-device',
+        'GITHUB_ACTIONS': 'false',
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable, '-c', driver,
+            str(worker), str(toy / 'policy'), stub_xcodebuild,
+            cls_name, meth_name, json.dumps(plan['toolchain']),
+        ],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        buf = bytearray()
+        lines: list[str] = []
+        target_line = f"[xctest] Test Case '-[{first_target}.{cls_name} {meth_name}]' started."
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if target_line in lines:
+                break
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if not ready:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while (nl := buf.find(b'\n')) != -1:
+                lines.append(bytes(buf[:nl]).decode('utf-8', errors='replace'))
+                del buf[: nl + 1]
+
+        # Still running: shard phase header and stuck test name are already live on stdout.
+        if proc.poll() is not None:
+            err = proc.stderr.read().decode('utf-8', errors='replace') if proc.stderr else ''
+            pytest.fail(f'collect exited early ({proc.returncode}): {err}')
+        assert f'[xctest] shard 0: running {first_target} ({len(shard_methods[first_target])} methods)' in lines
+        assert target_line in lines
+
+        # Cancel collect (as Actions does on 35m timeout / manual cancel).
+        proc.send_signal(signal.SIGTERM)
+        _out, _err = proc.communicate(timeout=10)
+        assert proc.returncode == -signal.SIGTERM
+
+        # gate-xcresults retains both partial log (naming the stuck test) and partial xcresult for cancelled upload.
+        raw_dir = worker / 'gate-xcresults'
+        partial_log = (raw_dir / f'{first_target}.log').read_text(encoding='utf-8')
+        assert f"Test Case '-[{first_target}.{cls_name} {meth_name}]' started." in partial_log
+        assert (raw_dir / f'{first_target}.xcresult/Info.plist').is_file()
+
+        # Verdict/evidence contract is untouched: no partial or forged files in gate-evidence/0.
+        assert list((worker / 'gate-evidence/0').iterdir()) == []
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()

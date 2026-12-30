@@ -370,25 +370,27 @@ failover, and is refused unpinned (C-6 item 7). What changes is what happens aft
     **every** opaque payload of that Source identity dropped for the rest of the turn: signatures, encrypted reasoning
     and native hosted payloads, since the refusal does not say which one failed. Once per (turn, identity); no
     evidence is written (§3.2).
-- **Anthropic search compatibility is request-scoped** (C-2 `provider.md`, `search-history-recovery.md`). A precise
+- **Anthropic search compatibility** (C-2 `provider.md`, `search-history-recovery.md`). A precise
   ciphertext/citation rejection must correspond to native search ciphertext actually sent. The exact prefill error
   allows only a guarded trial on a valid mixed server/client continuation with completed native search history; it
   is not a permanent capability diagnosis. Once per identity per run, render that history with `replay=False` on the
   same hop, preserving native execution and the in-flight exchange. An explicit refusal of remaining current
   ciphertext can still use the existing hosted-opaque fallback. Both paths may replace an uncommitted failed partial
   in the model-request loop: audit usage, do not publish duplicate narration/search cards or rerun completed client
-  tools. The history-only decision stays in memory; no new persisted refusal payload or gateway evidence rule is added.
+  tools. Only explicit refusals (including a named `web_search/replay` handback) bind future turns of this
+  Session and Source identity. Prefill trials stay in memory. No new payload kind or gateway evidence rule is added.
 - **The cost is one cold prompt prefix.** Dropping a native declaration changes the tools block, so the resend and
   the next turns start a new cache prefix: once per (Source, model, tool), since evidence is per model (another
   model of the same Source may run the tool), when the refusal is first learned, and again only
   after the record is cleared (by the user or a stamp change) and the tool is tried natively once more. The upstream is not called twice
   for nothing: a refusal before output costs no output tokens.
 - **Hosted-refusal rendering is versioned.** When an Anthropic hop has explicit `opaque_refused(hosted)` evidence, B omits unexecuted pending hosted calls instead of inventing Avibe `no result` text. Completed, failed, incomplete, other protocols and ordinary portable fallbacks keep their existing rendering. `hosted_render_epoch=2`, `hosted_render_rule=3`, and `hosted_render_omitted` live only in response-row metadata, never in the canonical message payload; old or malformed optional metadata cannot prevent loading history.
-  - A response already marked epoch 2 keeps the exact released rc8 rule: B only when every later signed-thinking response also has epoch 2. This includes rc8's existing treatment of error/aborted responses; the legacy-tail rules below must not change an already-marked response's wire.
+  - A portable Anthropic continuation ending with client results also omits the final mixed group's open searches, in either block order. It cannot complete them. Trailing placeholder text can be refused as prefill; a leading placeholder would become a synthetic pair on later replay. The next committed answer records the epoch-2 predecessor's actual row id under rule 3. Its evidence, not today's route, keeps those searches omitted. It does not change the rendering of old exchanges without that evidence.
+  - For explicit refusal, a response already marked epoch 2 keeps the exact released rc8 rule: B only when every later signed-thinking response also has epoch 2. This includes rc8's existing treatment of error/aborted responses; the legacy-tail rules below must not change an already-marked response's wire.
   - An unmarked legacy response can migrate only when all its pending hosted calls follow a client call (already rendered as trailing in-place text), with no signed or redacted thinking after the first omitted block inside the response. Unknown metadata versions do not authorize migration. The store supplies its stable `transcript_row_id` on load and append; without that identity it stays X*. This identity is transient, not canonical content, and does not rely on provider call ids being unique.
   - Its first later signed-thinking response that is actually replayed (excluding error/aborted responses) fixes the rendering. No such successor means the tail is unbound and uses B. A successor carrying epoch 2, rule 3, and this predecessor's row id in `hosted_render_omitted` proves its request actually omitted that tail. Version alone, another row's evidence, or a refusal learned later cannot authorize a change. Older or unevidenced bindings keep X*. Signature refusals do not erase canonical binding evidence.
-  - The compiler collects only legacy rows it actually omits. `PreparedMessages` carries that evidence into the Anthropic stream assembler, whose final, partial, and paused messages retain the first send's set; the existing continuation prefix guard rejects any altered continuation. Fresh attempts get fresh assemblers, never a union of failed attempts. The response writer retains epoch 2 for released readers and writes rule 3 only with nonempty compiler evidence. No historical row is rewritten, including shared fork ancestry. Preview and retry use the same pure compiler; failed attempts need no migration write. Prefix-only compaction cannot remove the first binding successor while retaining its predecessor.
-  - **Downgrade limit:** rolling back to rc8 renders a migrated, unmarked legacy tail as X* again, invalidating any later signature generated against B. Continuing after that downgrade can create conflicting old/new signature prefixes that a later upgrade cannot preserve simultaneously. Avoid downgrading such Sessions; this is not a promise of transparent signature recovery. New epoch-2 responses retain rc8 behavior.
+  - The compiler collects only rows it actually omits for a new binding. `PreparedMessages` carries that evidence into the Anthropic stream assembler, whose final, partial, and paused messages retain the first send's set; the existing continuation prefix guard rejects any altered continuation. Fresh attempts get fresh assemblers, never a union of failed attempts. The response writer retains epoch 2 for released readers and writes rule 3 only with nonempty compiler evidence. No historical row is rewritten, including shared fork ancestry. Preview and retry use the same pure compiler; failed attempts need no migration write. Prefix-only compaction cannot remove the first binding successor while retaining its predecessor.
+  - **Downgrade limit:** rolling back to rc8 renders a migrated, unmarked legacy tail as X* again, invalidating any later signature generated against B. Continuing after that downgrade can create conflicting old/new signature prefixes that a later upgrade cannot preserve simultaneously. Avoid downgrading such Sessions; this is not a promise of transparent signature recovery. New epoch-2 responses retain rc8 refusal behavior, but versions without the portable continuation fix may reintroduce an omitted placeholder after downgrade.
   - **Acceptance:** an unbound legacy mixed tail must change in the production wire compiler, not just new-response fixtures. Repeated previews are deterministic; unsigned/new-rule successors preserve the prior request prefix; rc8/older bindings remain byte-identical. Existing thinking prefixes and client tool/result objects must not change, and no tool executes during reconstruction. These are structural guarantees, not proof that an upstream prefill rejection has only this cause.
 - **The gateway never rewrites hosted content.** Vibey renders every request from its canonical records; the gateway
   never swaps declarations or converts history. C-6 item 6's opaque thinking strip still applies to unpinned
@@ -590,8 +592,11 @@ those results: it would close the still-open server-tool turn and the provider r
 wait until the deferred result has arrived, including after a restart: T3 derives the open barrier from the
 persisted transcript and owning Turn, leaves accepted inputs unconsumed, and restores them to `Agent.resume`'s
 queue before it opens admission. A stopped/settled Turn has no continuation barrier and admits them normally.
-A subsequent internal `pause_turn` preserves the entire linked exchange
-natively without requiring historical replay evidence.
+A subsequent internal `pause_turn` or client tool call continues the entire linked exchange. Both the compiler
+and the Hub keep it native without requiring historical replay evidence. On the pinned wire with native search
+still declared, the Hub follows result-only search IDs back to the previous response's pending uses across
+matching client results. A self-contained use/result pair does not link responses. Unrelated history still
+needs replay permission; an actual pin refusal still triggers the usual handback.
 
 A failed partial and every client-tool result owned by that failed response are omitted together from the effective request history used by in-flight discovery, completion pairing and wire compilation. Their durable rows remain audit facts, and reused client call ids become eligible again only after the next valid assistant response resets that failed-attempt scope. For the same
 Anthropic origin/account's deferred exchange, the partial neither closes the in-flight request nor completes a pair for
@@ -664,7 +669,7 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
      Use listed `executor_models` as hints (exact, then newest dated snapshot), then discovered light families
      by tier and descending natural version. With no light model, prefer the lowest cached first-party sum of
      standard input and output rates, then newest eligible model. Never fetch for resolution or invent a model.
-     Antigravity's search-only Google wire stays limited to discovered Gemini Flash-Lite; the agent keeps Chat.
+     Antigravity uses Google throughout; only a separate Flash-Lite executor declares Google Search.
      Check both native declarations and frozen slots with future generations, shuffled inventory, retired rows,
      mixed modalities, and a renamed, priced model (MH-HOSTED-001/005).
   2. Order: the turn's frozen effective order, which is the user's `executor_order` when set, then the remaining

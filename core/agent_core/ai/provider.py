@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Optional, Protocol, Union
 
+from core.agent_core.ai.image_recovery import ImageTrial
 from core.handlers.model_hub.native_refusal import NativeRefusal
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, Message, ProtocolName
@@ -116,9 +117,12 @@ class ModelEndpoint:
     hosted_tools: Mapping[str, HostedToolRoute] = field(default_factory=dict)
     #: A Model Hub launch (including a read-only description); its gateway URL is not a provider route identity.
     via_hub: bool = False
+    google_subscription: bool = False
     # Live controller admission only. Never project into ordinary headers, previews or artifacts.
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
+    # Only declared Sources accept clear reasoning content, as one typed part or an array.
+    responses_reasoning: Literal["part", "parts"] | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,12 @@ class ModelCapabilities:
     #: The context sizes past which the model's list price steps up, ascending; empty when flat or unknown. C-9 keeps
     #: the compaction threshold below the smallest one it can (``context.md`` section 1).
     context_price_steps: tuple[int, ...] = ()
+    #: Saved efforts outside the current hop's menu may map to a declared level.
+    effort_aliases: Mapping[str, str] = field(default_factory=dict)
+
+
+class MediaUnavailable(RuntimeError):
+    """A context image's snapshot is missing, revoked, or no longer matches its digest."""
 
 
 class MediaLoader(Protocol):
@@ -145,9 +155,18 @@ class MediaLoader(Protocol):
         ...
 
 
+class CheckpointThread:
+    """An identity local to one checkpoint, never equal to a conversation Session id."""
+
+    def __init__(self, *, first_parent_of: str | None = None) -> None:
+        # The halted conversation may lend exactly its last answer, never the checkpoint's private suffix.
+        self.first_parent_of = first_parent_of
+        self.refused = False
+
+
 @dataclass
 class ThreadObservation:
-    """One Anthropic request's wire attempts. Side requests have no reusable Session parent."""
+    """One request's wire attempts. Checkpoint replies bind only to their private key."""
 
     session_id: str | None
     attempts: list[dict[str, Any]] = field(default_factory=list)
@@ -156,6 +175,7 @@ class ThreadObservation:
     carry_projection: str = ""
     # True only for the initial conversation request of a transcript-only resume.
     transcript_resume: bool = False
+    checkpoint: CheckpointThread | None = None
 
 
 @dataclass(frozen=True)
@@ -169,11 +189,16 @@ class ModelRequest:
     cache: Literal["default", "none"] = "default"
     supports_images: bool = False
     """Resolved by the loop from ``ModelCapabilities``; an unknown capability counts as False."""
+    speaks_by_send: bool = False
     thread_observation: ThreadObservation | None = field(default=None, compare=False, repr=False)
+    # Fires when a physical send starts, never during preparation or local byte relief.
+    on_upload: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
     # One receipt per completed adapter POST, including completed pause_turn subrequests.
     successful_wires: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
     # Per gateway POST (including failures), independent of successful-upload accounting.
     stream_requests: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
+    # One render only; never part of route equality or a replay_refusal transcript entry.
+    image_trial: ImageTrial | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -248,6 +273,8 @@ class ProviderError:
     #: A definite pre-output refusal of the plain thread fallback; the Turn
     #: may try untouched queued inputs, never replay this failed request.
     pending_input_retry: bool = False
+    # Local rejection before upload, distinct from an HTTP status the provider sent.
+    oversized_bytes: int = 0
 
 
 class UnsupportedResume(ProviderError):
@@ -264,16 +291,18 @@ class Refusal:
     account); ``payloads`` says which kind (``OPAQUE_PAYLOADS``): Anthropic names it, xAI's "Could not decrypt the
     provided encrypted_content" does not, so it is both. ``source_id`` and ``source_identity`` are the refused
     request's hop. ``search_history`` is a narrower Anthropic compatibility recovery: only completed historical
-    web searches become portable; in-flight content and native tool declarations stay intact. It is a run-local
-    replay decision, not a claim that the Source cannot execute searches or that a relay account changed.
+    web searches become portable; in-flight content and native tool declarations stay intact. A named ``hosted``
+    payload binds this history decision to the Session; without it the decision is only a guarded prefill trial.
+    ``image`` names original digests for a trial; only provider-named parts are confirmed before success.
     """
 
-    kind: Literal["pin_unavailable", "opaque_refused", "search_history"]
+    kind: Literal["pin_unavailable", "opaque_refused", "search_history", "image"]
     source_id: Optional[str] = None
     source_identity: Optional[str] = None
     tool: Optional[str] = None
     aspect: Optional[str] = None
     payloads: tuple["OpaquePayload", ...] = ()
+    images: frozenset[str] = frozenset()
 
 
 #: The kinds of opaque payload a response carries for its own account: ``hosted``, a hosted call's native payload

@@ -26,6 +26,7 @@ import io
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import NamedTuple, Optional
 
 from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
@@ -39,6 +40,7 @@ MAX_IMAGE_SIDE = 2000
 MAX_DECODE_PIXELS = 24_000_000
 #: The memory the kept results may hold: their base64 text and notes, plus ``_ENTRY_OVERHEAD`` each.
 DOWNSCALE_CACHE_BYTES = 64 * 1024 * 1024
+DOWNSCALE_CACHE_IDLE_TTL_SECONDS = 900.0
 #: Within-limit static PNGs smaller than this go out verbatim rather than paying lossless WebP encoding cost.
 LOSSLESS_WEBP_MIN_BYTES = 32 * 1024
 _ENTRY_OVERHEAD = 256
@@ -105,19 +107,53 @@ def fit_image(raw: bytes, mime_type: str, jpeg_deadline: float | None = None) ->
     return fitted
 
 
-def _can_optimize_png(image: Image.Image, raw: bytes, mime_type: str) -> bool:
+def png_upload(raw: bytes) -> tuple[bytes, str | None] | None:
+    """Optional model-only rendition before the first send. Never replace fit_image's replay result."""
+    if len(raw) < LOSSLESS_WEBP_MIN_BYTES:
+        return None
+    try:
+        # Reading EXIF can decode the PNG. Keep that within the same peak-memory bound as fit_image.
+        with _DOWNSCALE_LOCK, Image.open(io.BytesIO(raw)) as source:
+            if not _can_optimize_png(source, raw, "image/png", model_copy=True):
+                return None
+            if source.getexif().get(ExifTags.Base.Orientation) not in (None, 1):
+                return None
+        baseline = fit_image(raw, "image/png")
+        if baseline.data is None:
+            return None
+        # Use exactly the pixels the existing provider fit chose, including its resize and alpha handling.
+        with _DOWNSCALE_LOCK:
+            fitted = base64.b64decode(baseline.data)
+            with Image.open(io.BytesIO(fitted)) as image:
+                mode = "RGBA" if image.has_transparency_data else "RGB"
+                with image.convert(mode) as pixels:
+                    out = io.BytesIO()
+                    pixels.save(out, "WEBP", quality=90, method=4, exact=True, icc_profile=_icc_profile(image) or b"")
+        data = out.getvalue()
+        if len(data) <= len(fitted) * 9 // 10:
+            return data, baseline.note
+    except (*_IMAGE_DECODE_ERRORS, KeyError):
+        pass
+    return None
+
+
+def _can_optimize_png(image: Image.Image, raw: bytes, mime_type: str, *, model_copy: bool = False) -> bool:
     if mime_type != "image/png" or image.format != "PNG":
         return False
     if len(raw) < LOSSLESS_WEBP_MIN_BYTES:
-        return False
-    if _png_bit_depth(raw) == 16:
         return False
     if getattr(image, "n_frames", 1) > 1:
         return False
     if image.mode not in _LOSSLESS_WEBP_MODES:
         return False
     width, height = image.size
-    return width * height <= MAX_DECODE_PIXELS
+    if width * height > MAX_DECODE_PIXELS:
+        return False
+    if _png_bit_depth(raw) == 16:
+        # Some desktop screenshots are opaque RGBA16. Only a new lossy model copy may use
+        # their 8-bit display pixels. Never claim a lossless fit for them or change old replay.
+        return model_copy and image.mode == "RGBA" and image.getextrema()[3] == (255, 255)
+    return True
 
 
 def _png_bit_depth(raw: bytes) -> Optional[int]:
@@ -285,18 +321,49 @@ class _Downscales:
     A stored ``None`` marks a passthrough decision (keep original raw bytes) without caching the raw base64 payload.
     """
 
-    def __init__(self, budget: int) -> None:
+    def __init__(
+        self,
+        budget: int,
+        *,
+        ttl_seconds: float | None = DOWNSCALE_CACHE_IDLE_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._budget = budget
-        self._items: OrderedDict[bytes, Optional[LoadedImage]] = OrderedDict()
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._items: OrderedDict[bytes, tuple[LoadedImage | None, float]] = OrderedDict()
         self._size = 0
         self._lock = threading.Lock()
 
+    def _evict_oldest(self) -> None:
+        _, (value, _) = self._items.popitem(last=False)
+        self._size -= _entry_size(value)
+
+    def _prune_locked(self, now: float) -> None:
+        if self._ttl_seconds is None:
+            return
+        # Sample the clock under the lock so LRU order is also expiry order.
+        cutoff = now - self._ttl_seconds
+        while self._items and next(iter(self._items.values()))[1] <= cutoff:
+            self._evict_oldest()
+
+    def prune_expired(self) -> int:
+        with self._lock:
+            before = len(self._items)
+            self._prune_locked(self._clock())
+            return before - len(self._items)
+
     def lookup(self, key: bytes) -> tuple[bool, Optional[LoadedImage]]:
         with self._lock:
-            if key not in self._items:
+            now = self._clock()
+            self._prune_locked(now)
+            entry = self._items.get(key)
+            if entry is None:
                 return False, None
+            value, _ = entry
+            self._items[key] = (value, now)
             self._items.move_to_end(key)
-            return True, self._items[key]
+            return True, value
 
     def get(self, key: bytes) -> Optional[LoadedImage]:
         _, value = self.lookup(key)
@@ -305,15 +372,17 @@ class _Downscales:
     def put(self, key: bytes, value: Optional[LoadedImage]) -> Optional[LoadedImage]:
         size = _entry_size(value)
         with self._lock:
+            now = self._clock()
+            self._prune_locked(now)
             if key in self._items:
-                return self._items[key]
+                existing, _ = self._items[key]
+                return existing
             if size > self._budget:
                 return value
-            self._items[key] = value
+            self._items[key] = (value, now)
             self._size += size
             while self._size > self._budget:
-                _, evicted = self._items.popitem(last=False)
-                self._size -= _entry_size(evicted)
+                self._evict_oldest()
             return value
 
 
@@ -325,3 +394,8 @@ def _entry_size(value: Optional[LoadedImage]) -> int:
 
 _DOWNSCALES = _Downscales(DOWNSCALE_CACHE_BYTES)
 _DOWNSCALE_LOCK = threading.Lock()
+
+
+def prune_expired_downscales() -> int:
+    """Release idle results even when no further image requests arrive."""
+    return _DOWNSCALES.prune_expired()

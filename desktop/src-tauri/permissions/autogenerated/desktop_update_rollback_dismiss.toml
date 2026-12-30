@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-update-rollback-dismiss"
+description = "Enables the desktop_update_rollback_dismiss command without any pre-configured scope."
+commands.allow = ["desktop_update_rollback_dismiss"]
+
+[[permission]]
+identifier = "deny-desktop-update-rollback-dismiss"
+description = "Denies the desktop_update_rollback_dismiss command without any pre-configured scope."
+commands.deny = ["desktop_update_rollback_dismiss"]

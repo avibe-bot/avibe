@@ -31,6 +31,7 @@
     "region": "cn",
     "official_base_url": "https://api.deepseek.com",
     "protocol": "openai_chat",
+    "chat_tool_reasoning_required": true,
     "models_dev_provider": "deepseek",
     "search": {
       "service_id": "deepseek/search",
@@ -90,6 +91,7 @@
     "region": "cn",
     "official_base_url": "https://api.moonshot.cn/v1",
     "protocol": "openai_chat",
+    "chat_tool_reasoning_required": true,
     "models_dev_provider": "moonshotai-cn"
   },
   {
@@ -577,6 +579,65 @@
       "outcomes": {"credential": [], "balance": [], "limit": []},
       "billing": {"nonempty_only": false, "unbilled_errors": []},
       "tool_only": true
+    }
+  },
+  {
+    "id": "searchapi",
+    "label": "SearchApi",
+    "official_base_url": "https://www.searchapi.io",
+    "protocol": "search",
+    "search": {
+      "service_id": "searchapi/search",
+      "endpoint": "https://www.searchapi.io/api/v1/search",
+      "auth": "bearer",
+      "request": {
+        "method": "GET",
+        "query": "q",
+        "defaults": {"engine": "google"}
+      },
+      "result": {
+        "results": "organic_results",
+        "url": "link",
+        "title": "title",
+        "snippet": "snippet",
+        "page_age": "date",
+        "completion": {
+          "metadata": "search_metadata",
+          "status": "status",
+          "success": "Success",
+          "error": "error",
+          "no_results": "Google didn't return any results."
+        }
+      },
+      "limits": {
+        "results_min": 1,
+        "results_max": 10,
+        "query_max_chars": null
+      },
+      "price": {
+        "unit": "search",
+        "usd_per_1k": 4.0,
+        "extra": [],
+        "as_of": "2026-12-23",
+        "url": "https://www.searchapi.io/pricing"
+      },
+      "privacy": {
+        "provider": "SearchApi",
+        "url": "https://www.searchapi.io/legal/privacy"
+      },
+      "free_check": {
+        "method": "GET",
+        "endpoint": "https://www.searchapi.io/api/v1/me",
+        "pass": {"status": 200, "path": "account.current_month_usage"},
+        "limit": null,
+        "balance": null,
+        "invalid_statuses": [401]
+      },
+      "service_refused_statuses": [414],
+      "outcomes": {"credential": [401], "balance": [], "limit": []},
+      "billing": {"nonempty_only": false, "unbilled_errors": []},
+      "tool_only": true,
+      "last_in_chain": true
     }
   }
 ]

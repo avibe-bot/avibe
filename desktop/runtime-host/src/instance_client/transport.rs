@@ -1,5 +1,8 @@
 //! Native HTTP with explicit authority and independently owned cookie stores.
 mod ceremony;
+mod proxy;
+#[cfg(test)]
+mod proxy_tests;
 #[cfg(test)]
 mod tests;
 use super::{account::CONTROL_PLANE, protocol::ClientError};
@@ -19,6 +22,11 @@ use std::{
     time::Duration,
 };
 use url::Url;
+
+pub const DIRECT_RENDEZVOUS_PATH: &str = "/api/direct/rendezvous";
+pub const DIRECT_RENDEZVOUS_LIMIT: usize = 16 * 1024;
+const CSRF_PATH: &str = "/api/csrf-token";
+const CSRF_COOKIE: &str = "vibe_csrf_token";
 
 pub struct Request {
     pub method: Method,
@@ -62,17 +70,32 @@ pub trait Transport: Send + Sync {
 /// The longest a standalone install request may stay open.
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub struct HttpTransport {
     client: reqwest::Client,
     user_agent: String,
+    diagnostics: crate::BootstrapLog,
+    last_route: std::sync::Mutex<Option<&'static str>>,
+    #[cfg(test)]
+    policy: avibe_system_proxy::Policy,
+    #[cfg(test)]
+    attempted: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    test_root: Option<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
 }
 impl HttpTransport {
+    pub fn with_diagnostics(mut self, diagnostics: crate::BootstrapLog) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
     fn builder(user_agent: &str) -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .user_agent(user_agent)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
+            .connect_timeout(CONNECT_TIMEOUT)
     }
     /// `app_version` is the Desktop app's package version. Every request,
     /// the instance's `/auth/callback` included, names the app as
@@ -83,6 +106,14 @@ impl HttpTransport {
         Ok(Self {
             client: Self::builder(&user_agent).build()?,
             user_agent,
+            diagnostics: crate::BootstrapLog::disabled(),
+            last_route: Default::default(),
+            #[cfg(test)]
+            policy: avibe_system_proxy::Policy::Direct,
+            #[cfg(test)]
+            attempted: Default::default(),
+            #[cfg(test)]
+            test_root: None,
         })
     }
 }
@@ -93,40 +124,55 @@ impl Transport for HttpTransport {
         // installer finishes (about a minute). Give it a long, finite limit
         // rather than the 20 s every other request has.
         let long_install = request.method == Method::POST && request.url.path() == "/api/upgrade";
+        let limit = match (request.method.as_str(), request.url.path()) {
+            ("POST", DIRECT_RENDEZVOUS_PATH) | ("GET", CSRF_PATH) => DIRECT_RENDEZVOUS_LIMIT,
+            _ => 2_000_000,
+        };
         // Neither a one-use credential exchange nor a reviewed grant is replayable,
         // including reqwest's protocol-NACK retries. Other traffic keeps its pool.
-        let client = if ceremony::one_shot(&request.method, &request.url) {
-            Self::builder(&self.user_agent).retry(reqwest::retry::never()).build()?
+        let timeout = if long_install {
+            INSTALL_TIMEOUT
         } else {
-            self.client.clone()
+            Duration::from_secs(20)
         };
-        let builder = client
-            .request(request.method, request.url)
-            .headers(request.headers)
-            .timeout(if long_install {
-                INSTALL_TIMEOUT
+        tokio::time::timeout(timeout, async {
+            let tunnel = tokio::time::timeout(CONNECT_TIMEOUT, self.tunnel(&request.url))
+                .await
+                .map_err(|_| ClientError::new("network_unavailable"))??;
+            let client = if ceremony::one_shot(&request.method, &request.url) {
+                Self::builder(&self.user_agent).retry(reqwest::retry::never()).build()?
             } else {
-                Duration::from_secs(20)
-            });
-        let mut builder = builder;
-        if let Some(body) = request.body {
-            builder = builder.json(&body);
-        }
-        let mut response = builder.send().await?;
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        if response.content_length().is_some_and(|n| n > 2_000_000) {
+                self.client.clone()
+            };
+            let mut builder = client.request(request.method, request.url).headers(request.headers);
+            if let Some(body) = request.body {
+                builder = builder.json(&body);
+            }
+            let request = builder.build()?;
+            match tunnel {
+                Some(stream) => self.exchange(stream, request, limit).await,
+                None => read_response(client.execute(request).await?, limit).await,
+            }
+        })
+        .await
+        .map_err(|_| ClientError::new("network_unavailable"))?
+    }
+}
+
+async fn read_response(mut response: reqwest::Response, limit: usize) -> Result<Response, ClientError> {
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(ClientError::new("response_too_large"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
             return Err(ClientError::new("response_too_large"));
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > 2_000_000 {
-                return Err(ClientError::new("response_too_large"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(Response { status, headers, body })
+        body.extend_from_slice(&chunk);
     }
+    Ok(Response { status, headers, body })
 }
 
 // A programmatic import/old decoder must not splice a second named cookie
@@ -154,6 +200,74 @@ pub struct NativeSession {
     transport: Arc<dyn Transport>,
     epoch: Option<Epoch>,
 }
+/// The selected instance's verified native session, for this opening only.
+/// The shell can ask one fixed route; it cannot read or export the jar.
+pub struct NativeRendezvous {
+    account: String,
+    session: NativeSession,
+}
+
+impl NativeRendezvous {
+    pub(super) fn new(account: String, session: NativeSession) -> Self {
+        Self { account, session }
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn origin(&self) -> &Url {
+        &self.session.origin
+    }
+
+    pub async fn ask(mut self, body: Value) -> Result<(u16, Vec<u8>), ClientError> {
+        let origin = &self.session.origin;
+        if origin.scheme() != "https" {
+            return Err(ClientError::new("invalid_instance_origin"));
+        }
+        self.session.check()?;
+        let url = origin.join(DIRECT_RENDEZVOUS_PATH).expect("fixed same-origin path");
+        if !self
+            .session
+            .cookies
+            .get_request_values(&url)
+            .any(|(name, _)| name == "__Host-vibe_remote_session")
+        {
+            return Err(ClientError::new("instance_session_missing"));
+        }
+        if self.csrf_for(&url).is_none() {
+            let response = self.session.request(Method::GET, CSRF_PATH, None).await?;
+            if response.status != 200 {
+                return Err(ClientError::new("direct_csrf_unavailable"));
+            }
+        }
+        let csrf = self
+            .csrf_for(&url)
+            .ok_or_else(|| ClientError::new("direct_csrf_unavailable"))?;
+        let mut headers = HeaderMap::new();
+        let mut token = HeaderValue::from_str(csrf).map_err(|_| ClientError::new("invalid_cookie"))?;
+        token.set_sensitive(true);
+        headers.insert("x-vibe-csrf-token", token);
+        let response = self
+            .session
+            .request_with_headers(Method::POST, DIRECT_RENDEZVOUS_PATH, Some(body), headers)
+            .await?;
+        if response.body.len() > DIRECT_RENDEZVOUS_LIMIT {
+            return Err(ClientError::new("response_too_large"));
+        }
+        Ok((response.status, response.body))
+    }
+
+    fn csrf_for<'a>(&'a self, url: &Url) -> Option<&'a str> {
+        self.session
+            .cookies
+            .get_request_values(url)
+            .find(|(name, _)| *name == CSRF_COOKIE)
+            .map(|(_, value)| value)
+            .filter(|value| !value.is_empty())
+    }
+}
+
 #[derive(Clone)]
 pub struct Epoch {
     current: Arc<AtomicU64>,

@@ -18,6 +18,7 @@ from core.agent_core.agent.events import (
     AgentError,
     AssistantTextDelta,
     AssistantThinkingDelta,
+    InputsSent,
     MessageCommitted,
     RunEnded,
     RunStarted,
@@ -741,6 +742,8 @@ async def test_C4_steer_waits_for_the_batch_and_follow_up_waits_for_natural_end(
         "response",
     ]
     assert [event.message_id for event in events if isinstance(event, SteerApplied)] == ["steer"]
+    # Each request names what it takes out for the first time, not what an earlier one already did.
+    assert [event.message_ids for event in events if isinstance(event, InputsSent)] == [("input",), ("steer",), ("follow",)]
     assert [agent.store.final[row.row_id] for row in rows if row.kind == "response"] == [False, False, True]
 
 
@@ -938,6 +941,7 @@ async def test_C9_events_reference_committed_rows_and_progress_precedes_tool_fin
         events.append(event)
     assert [type(event) for event in events] == [
         RunStarted,
+        InputsSent,
         AssistantThinkingDelta,
         AssistantTextDelta,
         MessageCommitted,
@@ -1279,7 +1283,7 @@ ERROR_SITES = {
         "empty answer",
         "refusal",
         "source",
-        [[Done(assistant("", stop_reason="refusal"))], [Done(assistant("", stop_reason="refusal"))]],
+        [[Done(assistant("", stop_reason="refusal"))]] * 3,
         {},
     ),
     "tool call cut by the output limit past the retries": (
@@ -1680,7 +1684,7 @@ async def test_resolved_nullable_capabilities_gate_each_request(capability):
     request = provider.requests[0]
     assert request.supports_images is (capability is True)
     assert [spec.name for spec in request.tools] == ["echo"]
-    assert request.reasoning_effort == ("high" if capability is True else None)
+    assert request.reasoning_effort == (None if capability is False else "high")  # The menu offers what a row states.
     assert request.max_tokens == (1000 if capability is True else 2000)
 
 
@@ -1749,6 +1753,51 @@ async def test_reasoning_effort_must_be_declared_by_the_route():
     assert provider.requests[0].reasoning_effort is None
 
 
+_REJECTED = ProviderError("invalid_request", "this model does not support thinking", False)
+_TOO_LONG = ProviderError("overflow", "max_tokens 17408 exceeds this model's context length", False)
+_SEARCHED = replace(_REJECTED, partial=replace(assistant(), hosted_summary=HostedSummary(), content=(HostedToolBlock(
+    id="ws_1", tool="web_search", action=HostedAction(type="search", queries=("avibe",)),
+    record=HostedRecord(status="completed", sources=(HostedSource(url="https://avibe.bot"),)),
+    native=HostedNative(source_id="src_testsrc1", payload=({"type": "provider_item"},)),
+),)))
+_CALL = Done(assistant(calls=[ToolCallBlock("a", "echo")]))
+
+
+@pytest.mark.parametrize("capabilities, answers, sent, reason", [
+    # Nobody states the levels: the chosen one is sent, and a rejection costs one request in the Turn, not the Turn.
+    (ModelCapabilities(), [_CALL, Done(assistant())], ["high", "high"], "completed"),
+    (ModelCapabilities(), [_REJECTED, _CALL, Done(assistant())], ["high", None, None], "completed"),
+    (ModelCapabilities(supports_reasoning=True), [_REJECTED, Done(assistant())], ["high", None], "completed"),
+    # A rejection for another reason still ends the Turn, with that reason.
+    (ModelCapabilities(), [_REJECTED, _REJECTED], ["high", None], "error"),
+    # A level can ask for more output than a small model has, which reads as too long a request.
+    (ModelCapabilities(), [_TOO_LONG, Done(assistant())], ["high", None], "completed"),
+    # A search that ran is not run again.
+    (ModelCapabilities(), [_SEARCHED], ["high"], "error"),
+    # A stated model is taken at its word.
+    (ModelCapabilities(supports_reasoning=False), [Done(assistant())], [None], "completed"),
+    (ModelCapabilities(supports_reasoning=True, reasoning_efforts=("high",)), [_REJECTED], ["high"], "error"),
+])
+async def test_a_level_nobody_states_is_sent_until_the_source_rejects_it(capabilities, answers, sent, reason):
+    provider = ScriptedProvider([[answer] for answer in answers])
+    agent = make_agent(provider, tools=[FakeTool()], reasoning_effort="high")
+    agent.models = FakeModelRouter(provider, [ModelSelection(ENDPOINT, capabilities)] * len(answers))
+    events = await collect(agent)
+    assert [request.reasoning_effort for request in provider.requests] == sent
+    assert events[-1].reason == reason
+
+
+async def test_a_level_nobody_states_is_dropped_once_even_if_a_hook_restores_it():
+    class Restore(Hooks):
+        async def before_model(self, request, ctx):
+            return replace(request, reasoning_effort="high")
+
+    provider = ScriptedProvider([[_REJECTED]] * 4)
+    agent = make_agent(provider, hooks=[Restore()], reasoning_effort="high")
+    assert (await collect(agent))[-1].reason == "error"
+    assert len(provider.requests) == 2
+
+
 @pytest.mark.parametrize("stop_reason", ["stop", "length", "refusal", "safety"])
 @pytest.mark.parametrize("shape", ["empty", "whitespace", "thinking", "visible", "search"])
 @pytest.mark.parametrize("continuation", ["final", "steer", "follow_up"])
@@ -1784,6 +1833,9 @@ async def test_tool_free_final_reply_is_committed_and_empty_success_is_an_error(
 
     retried_refusal = continuation == "final" and stop_reason == "refusal" and shape != "visible"
     scripts = [first, [Done(message)]] if retried_refusal else [first, [Done(assistant("next visible reply"))]]
+    repaired = retried_refusal and not hosted
+    if repaired:
+        scripts.append([Done(message)])
     provider = ScriptedProvider(scripts)
     agent = make_agent(provider)
     events = await collect(agent)
@@ -1797,11 +1849,11 @@ async def test_tool_free_final_reply_is_committed_and_empty_success_is_an_error(
     else:
         assert responses[0].message == message
     committed = [event for event in events if isinstance(event, MessageCommitted)]
-    expected_finals = [] if retryable_empty else [True] if continuation == "final" else [False, True]
+    expected_finals = [] if retryable_empty else [True] if continuation == "final" and not repaired else [False, True]
     assert [agent.store.final[row.row_id] for row in responses] == expected_finals
     assert [event.final for event in committed] == expected_finals
     assert [event.message_id for event in committed] == [row.row_id for row in responses]
-    expected_calls = 2 if retried_refusal else 1 if retryable_empty else len(expected_finals)
+    expected_calls = 3 if repaired else 2 if retried_refusal else 1 if retryable_empty else len(expected_finals)
     assert len(provider.requests) == provider.closed_streams == expected_calls
     assert [row.row_id for row in rows if row.kind == "input"] == (
         ["input"] if continuation == "final" else ["input", "pending"]
@@ -2631,13 +2683,15 @@ async def test_conversation_refusal_retries_at_most_once_and_does_not_retry_afte
     import logging
 
     refusal = replace(assistant("", stop_reason="refusal"), error_message="category: cyber")
-    provider = ScriptedProvider([[Done(refusal)], [Done(refusal)]])
+    provider = ScriptedProvider([[Done(refusal)], [Done(refusal)], [Done(refusal)]])
     agent = make_agent(provider)
 
     with caplog.at_level(logging.INFO, logger="core.agent_core.agent.loop"):
         events = await collect(agent)
 
-    assert len(provider.requests) == 2
+    assert len(provider.requests) == 3
+    assert user_texts(provider.requests[0]) == user_texts(provider.requests[1]) == ["hello"]
+    assert user_texts(provider.requests[2]) == ["[A message was left out here: the provider refused to answer it.]"]
     assert events[-1].reason == "error"
     assert [e.kind for e in events if isinstance(e, AgentError)] == ["refusal"]
     assert any("Model refusal retry refused again" in r.getMessage() for r in caplog.records)
@@ -2650,7 +2704,209 @@ async def test_conversation_refusal_retries_at_most_once_and_does_not_retry_afte
     assert events2[-1].reason == "completed"
 
 
-async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monkeypatch):
+async def test_refusal_repair_survives_answer_and_reload_without_changing_original():
+    refused = Done(assistant("", stop_reason="refusal"))
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "previous", user("previous"))
+    await store.append_response("session", assistant("accepted"), final=True)
+    provider = ScriptedProvider([[refused], [refused], [Done(assistant("back"))], [Done(assistant("next"))]])
+    events = await collect(make_agent(provider, store=store), value="unanswered")
+    assert events[-1].reason == "completed"
+    assert not [event for event in events if isinstance(event, AgentError)]
+    await collect(make_agent(provider, store=store), row_id="different", value="new question", turn_id="next")
+    original, repeat, healed, later = [request.messages for request in provider.requests]
+    assert original == repeat
+    assert healed[:2] == later[:2] == original[:2]
+    assert "unanswered" not in repr((healed, later))
+    assert healed[2] == later[2] == user("[A message was left out here: the provider refused to answer it.]")
+    assert later[-1] == user("new question")
+    rows = await store.load("session")
+    assert next(row.message for row in rows if row.row_id == "input") == user("unanswered")
+
+
+@pytest.mark.parametrize("join", ["steer", "follow_up"])
+async def test_single_refusal_with_waiting_input_does_not_cost_a_message_on_restart(join):
+    async def first(request, cancel):
+        assert await getattr(agent, join)(input_row("waiting", "also this"))
+        yield Done(assistant("", stop_reason="refusal"))
+
+    provider = ScriptedProvider([first, [ProviderError("server", "unavailable", False)], [Done(assistant("ok"))]])
+    agent = make_agent(provider)
+    events = await collect(agent)
+    assert events[-1].reason == "error"
+    await collect(make_agent(provider, store=agent.store), row_id="new", value="now", turn_id="next")
+    assert [user_texts(request) for request in provider.requests] == [
+        ["hello"], ["hello", "also this"], ["hello", "also this", "now"],
+    ]
+
+
+@pytest.mark.parametrize("source", ["harness", "user", "unknown"])
+async def test_refusal_mixed_facts_and_an_earlier_unconfirmed_refusal_preserve_the_later_question(source):
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "early", user("first words"))
+    row = store.rows["session"][0]
+    facts = {"input_type": source}
+    if source == "unknown":
+        facts = {"input_type": "harness", "im_origin": {"platform": "slack", "role": "member"}}
+    store.rows["session"][0] = replace(row, payload=facts)
+    if source == "user":
+        # The first silent refusal could not retry because another input was waiting.
+        await store.append_response("session", replace(assistant("", stop_reason="refusal"), refusal_omitted=()), final=False)
+    refused = Done(assistant("", stop_reason="refusal"))
+    provider = ScriptedProvider([[refused], [refused], [Done(assistant("answered"))]])
+    events = await collect(make_agent(provider, store=store), "second", "later question")
+    assert events[-1].reason == "completed"
+    assert len(provider.requests) == 3
+    marker = "[A message was left out here: the provider refused to answer it.]"
+    assert user_texts(provider.requests[2]) == [marker, marker if source == "unknown" else "later question"]
+    notice = (await store.load("session"))[-1].message.refusal_notice
+    assert (notice is None) == (source == "harness")
+    if notice:
+        assert notice.message_id == "early" and notice.plural == (source == "unknown")
+
+
+@pytest.mark.parametrize("end", ["blank", "transport"])
+async def test_refusal_omission_is_reported_even_when_the_changed_request_never_replies(end):
+    refused = Done(assistant("", stop_reason="refusal"))
+    terminal = Done(assistant("")) if end == "blank" else ProviderError("server", "offline", False)
+    provider = ScriptedProvider([[refused], [refused], [terminal]])
+    agent = make_agent(provider, speaks_by_send=True)
+    events = await collect(agent)
+    assert len(provider.requests) == 3
+    assert events[-1].reason == ("completed" if end == "blank" else "error")
+    rows = await agent.store.load("session")
+    notices = [r.message.refusal_notice for r in rows if r.kind == "response" and r.message.refusal_notice]
+    if getattr(events[-1], "refusal_notice", None):
+        row_id, notice = events[-1].refusal_notice
+        assert rows[1].row_id == row_id
+        notices.append(notice)
+    assert [n.message_id for n in notices] == ["input"]
+
+
+async def test_refusal_after_a_blank_stop_does_not_replace_the_accepted_send_result():
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "prior", user("prior"))
+    await store.append_response("session", assistant(calls=[ToolCallBlock("a", "send")]), final=False)
+    await store.append_tool_result("session", ToolResultMessage("a", "send", (text("delivered"),)), details={})
+    await store.append_response("session", assistant(""), final=True)
+    refused = Done(assistant("", stop_reason="refusal"))
+    provider = ScriptedProvider([[refused], [refused], [Done(assistant("done"))]])
+    await collect(make_agent(provider, store=store), value="next input")
+    changed = provider.requests[2].messages
+    assert "delivered" in repr(changed) and "next input" not in repr(changed)
+
+
+@pytest.mark.parametrize("arrival", [None, "steer", "follow_up", "unknown"])
+async def test_outside_only_refusal_ends_quietly_but_new_input_still_gets_its_own_request(arrival):
+    class WithSender(InMemoryTranscriptStore):
+        async def consume_input(self, session_id, message_id, message):
+            row = await super().consume_input(session_id, message_id, message)
+            if message_id == "outside":
+                origin = {"platform": "slack", "role": "member"}
+                if arrival != "unknown":
+                    origin["sender_id"] = "sender"
+                row = self.rows[session_id][-1] = replace(row, payload={"im_origin": origin})
+            return row
+
+    store = WithSender()
+    refused = Done(assistant("", stop_reason="refusal"))
+
+    async def second(request, cancel):
+        if arrival in ("steer", "follow_up"):
+            assert await getattr(agent, arrival)(input_row("mine", "my question"))
+        yield refused
+
+    provider = ScriptedProvider([[refused], second, [Done(assistant("answered"))]])
+    agent = make_agent(provider, store=store)
+    events = await collect(agent, "outside", "outside words")
+    assert events[-1].reason == "completed"
+    assert len(provider.requests) == 2 + int(bool(arrival))
+    if arrival == "unknown":
+        assert user_texts(provider.requests[2]) == ["[A message was left out here: the provider refused to answer it.]"]
+        return
+    if not arrival:
+        await collect(agent, "mine", "my question", "next")
+    assert user_texts(provider.requests[2]) == [
+        "[A message was left out here: the provider refused to answer it.]", "my question",
+    ]
+    decision = (await store.load("session"))[1].message
+    assert decision.refusal_quiet and decision.refusal_notice.message_id == "outside"
+    assert decision.refusal_notice.who == "slack"
+    assert not any(isinstance(e, AgentError) for e in events)
+
+
+async def test_recovery_does_not_swallow_a_steer_waiting_on_the_second_refusal():
+    async def second(request, cancel):
+        assert await agent.steer(input_row("waiting", "still waiting"))
+        yield refused
+
+    refused = Done(assistant("", stop_reason="refusal"))
+    provider = ScriptedProvider([[refused], second, [refused]])
+    agent = make_agent(provider)
+    events = await collect(agent)
+    assert events[-1].reason == "error"
+    assert len(provider.requests) == 3
+    assert "still waiting" not in repr(provider.requests)
+    assert [item.message_id for item in await agent.take_pending_inputs()] == ["waiting"]
+    rows = await agent.store.load("session")
+    assert rows[-1].message.refusal_notice.message_id == "input"
+    assert rows[-2].message.refusal_notice is None
+
+
+@pytest.mark.parametrize("outcome", ["answered", "refused", "transport"])
+async def test_refusal_with_tool_result_tries_the_persons_input_first_and_never_loops(outcome):
+    store = InMemoryTranscriptStore()
+    calls = [ToolCallBlock(str(i), "echo") for i in range(5)]
+    await store.consume_input("session", "base", user("known"))
+    await store.append_response("session", assistant(calls=calls), final=False)
+    for i in range(5):
+        await store.append_tool_result("session", ToolResultMessage(str(i), "echo", (text(f"result {i}"),)), details={})
+        if i == 2:
+            # Two late settlements. Their call ids, not their position after this answer, own them.
+            await store.append_response("session", assistant("accepted"), final=True)
+    refused = Done(assistant("", stop_reason="refusal"))
+    last = {"refused": refused, "answered": Done(assistant("recovered")),
+            "transport": ProviderError("server", "unavailable", True)}[outcome]
+    provider = ScriptedProvider([[refused], [refused], [last]])
+    events = await collect(make_agent(provider, store=store, speaks_by_send=True), value="my question")
+    assert events[-1].reason == ("completed" if outcome == "answered" else "error")
+    first, repeat, recovery = provider.requests
+    assert first.messages == repeat.messages
+    assert user_texts(recovery) == ["known", "my question"]
+    results = [m for m in recovery.messages if isinstance(m, ToolResultMessage)]
+    assert [m.tool_call_id for m in results] == [str(i) for i in range(5)]
+    assert [m.content[0].text for m in results] == [
+        "result 0", "result 1", "result 2",
+        "[A result was left out here: the provider refused to answer it.]",
+        "[A result was left out here: the provider refused to answer it.]",
+    ]
+    rows = await store.load("session")
+    projected = project(rows).messages
+    assert (user("my question") in projected) == (outcome != "refused")
+    assert ("result 3" not in repr(projected)) and "result 3" in repr(rows)
+    notices = [r.message.refusal_notice for r in rows if r.kind == "response" and r.message.refusal_notice]
+    assert [notice.plural for notice in notices] == ([True] if outcome == "refused" else [])
+
+
+@pytest.mark.parametrize("later_answer", [False, True])
+async def test_only_still_stuck_old_refusals_are_healed_then_stay_healed_on_fork(later_answer):
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "old", user("old words"))
+    await store.append_response("session", assistant("", stop_reason="refusal"), final=True)
+    if later_answer:
+        await store.append_response("session", assistant("old version answered"), final=True)
+    provider = ScriptedProvider([[Done(assistant("new answer"))]])
+    await collect(make_agent(provider, store=store), value="new question")
+    rows = await store.load("session")
+    assert (user("old words") in provider.requests[0].messages) == later_answer
+    assert project(rows).messages[0] == provider.requests[0].messages[0]
+    assert project(rows, fork_point=1).messages == (user("old words"),)
+    assert user("old words") not in project(rows, fork_point=2).messages
+    assert rows[-1].message.refusal_notice is None
+
+
+@pytest.mark.parametrize("answer", ["refusal", "effort"])
+async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monkeypatch, answer):
     """A refusal arriving after a transient retry resets retry_error instead of expiring into the old error."""
     from types import SimpleNamespace
 
@@ -2664,12 +2920,13 @@ async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monk
         # Advance past RetryPolicy.max_elapsed_s before the refusal is returned so a stale
         # retry_error from the earlier server error would trip the deadline guard if not reset.
         now[0] = 200.0
-        yield Done(refusal)
+        yield Done(refusal) if answer == "refusal" else _REJECTED
 
     provider = ScriptedProvider(
         [[ProviderError("server", "upstream 500", True)], refuse_after_elapsed, [Done(assistant("recovered"))]]
     )
-    agent = make_agent(provider, retry=RetryPolicy(max_retries=1, initial_delay_s=0, max_elapsed_s=120.0))
+    agent = make_agent(
+        provider, retry=RetryPolicy(max_retries=1, initial_delay_s=0, max_elapsed_s=120.0), reasoning_effort="high")
 
     events = await collect(agent)
 

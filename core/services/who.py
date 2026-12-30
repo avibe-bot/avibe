@@ -19,6 +19,7 @@ from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage import quota_waits
 from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id, is_partner_topic
+from storage.rooms import TOPIC_INPUT
 from storage.messages_service import normalize_transcript_text
 
 ROW_LIMIT = 12
@@ -142,11 +143,22 @@ class WhoNotFound(ValueError):
     """No visible Bot or Session for this lookup."""
 
 
-def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+def set_when(conn: Connection, session_id: str, line: str) -> None:
+    from storage.message_when import set_when as store_when
+
+    _check_line_owner(conn, session_id)
+    store_when(conn, session_id, line)
+
+
+def _check_line_owner(conn: Connection, session_id: str) -> None:
     if is_partner_topic(session_id):
         raise WhoNotFound(session_id)
     if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, can_read=True):
         raise WhoNotFound(f"No Session {session_id}.")
+
+
+def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+    _check_line_owner(conn, session_id)
     if line is not None:
         if not line.strip():
             raise ValueError("Write the line, or pass --clear to remove it.")
@@ -171,7 +183,8 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
 
 
 _SESSION_PREFIX = """SELECT s.id, s.status, s.agent_status, s.agent_backend backend, s.scope_id, substr(s.title,1,200) title, s.created_at,
- s.last_active_at, w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
+ s.last_active_at, CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.opened_empty_by') END opened_empty_by,
+ w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
  FROM agent_sessions s LEFT JOIN session_who_lines w ON w.session_id=s.id
  LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'"""
 _SESSION = f"{_SESSION_PREFIX} WHERE s.id=?"
@@ -180,17 +193,15 @@ _LIVE_STATUSES_SQL = ",".join(f"'{s}'" for s in _LIVE_STATUSES)
 _TURN_RUN = """run_type in ('agent_run','scheduled','task_run','watch','hook_send','webhook','task_escalation')
 AND NOT (run_type in ('scheduled','task_run') AND CASE WHEN json_valid(metadata_json)
  THEN coalesce(json_type(metadata_json,'$.command')='object',0) ELSE 0 END)"""
-# Read the same wait edge from either end. A synchronous reverse request is
-# a wait even after acceptance closed the original pair; an ordinary reply
-# or informational send is not a new delegation.
+# Read the same wait edge from either end: a request that is still on its way. Once it is
+# accepted the pair says so; an ordinary reply or informational send is not a new delegation.
 _DISPATCH_WAIT = """r.source_kind='agent' AND r.run_type='agent_run' AND r.session_id!=r.source_actor
- AND (r.callback_session_id=r.source_actor AND r.callback_status IS NULL OR (
- NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted')
+ AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted')
  AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id
- AND p.recipient_session_id=r.source_actor) AND NOT EXISTS (SELECT 1 FROM session_delegations p
+ AND p.recipient_session_id=r.source_actor AND p.state IN ('open','notified')) AND NOT EXISTS (SELECT 1 FROM session_delegations p
  WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id)
  AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0
- ELSE 1 END))"""
+ AND json_extract(r.metadata_json,'$.answers') IS NULL ELSE 1 END"""
 _PROVENANCE = """CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""
@@ -213,6 +224,7 @@ class _DetailBatch:
         self.watches: dict[str, list[tuple[str, str]]] = {}
         self.tasks: dict[str, list[str]] = {}
         self.children: dict[str, tuple[list[str], bool]] = {}
+        self.in_hand: dict[str, list[dict]] = {}
 
 
 class Roster:
@@ -224,6 +236,14 @@ class Roster:
         self._task_owners: dict[str, list[str]] | None = None
         self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
+        self._hidden_empty: set[str] | None = None
+
+    @staticmethod
+    def _viewer_empty_key() -> str:
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
+        return empty_topic.creator_key(default_authorization_context())
 
     def hidden(self, sid):
         if is_partner_topic(sid):
@@ -231,6 +251,33 @@ class Roster:
             from vibe.authorization import default_authorization_context
 
             return not can_read_partner_history(self.conn, default_authorization_context(), sid)
+        # Hide untouched empty foreground sessions belonging to another principal in O(1) SQL
+        # via the bounded state_meta empty-candidate index (never N+1 per session).
+        loaded = self._sessions.get(sid)
+        if loaded is not None:
+            owner = loaded["opened_empty_by"]
+            if owner is not None and owner != self._viewer_empty_key():
+                return True
+        if self._hidden_empty is None:
+            viewer_key = self._viewer_empty_key()
+            hidden_ids: set[str] = set()
+            for row in self.query(
+                "SELECT key, value_json FROM state_meta "
+                "WHERE key >= 'empty_topic.candidates:' AND key < 'empty_topic.candidates;'"
+            ):
+                if row["key"] == f"empty_topic.candidates:{viewer_key}":
+                    continue
+                try:
+                    items = json.loads(row["value_json"] or "[]")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and isinstance(item.get("id"), str):
+                            hidden_ids.add(item["id"])
+            self._hidden_empty = hidden_ids
+        if sid in self._hidden_empty:
+            return True
         # A retained Bot conversation is hidden, not an ordinary background lane.
         # Only Bot-namespace candidates outside the current catalog need this lookup.
         if not is_bot_session_id(sid) or sid in self.bots:
@@ -244,9 +291,14 @@ class Roster:
 
     def _prefetch_sessions(self, sids) -> None:
         wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in self._sessions and not self.hidden(sid)]
+        viewer_key = self._viewer_empty_key() if wanted else None
         for chunk in _chunks(wanted, _IN_BATCH_SIZE):
             for row in self.query(f"{_SESSION_PREFIX} WHERE s.id IN ({_placeholders(len(chunk))})", *chunk):
-                self._sessions[row["id"]] = row
+                owner = row["opened_empty_by"]
+                if owner is not None and owner != viewer_key:
+                    self._sessions[row["id"]] = None
+                else:
+                    self._sessions[row["id"]] = row
             for sid in chunk:
                 self._sessions.setdefault(sid, None)
 
@@ -352,6 +404,7 @@ class Roster:
             batch.quota_waits[sid] = wait
             batch.live_states[sid] = ("waiting_for_quota", wait["since"])
         self._prefetch_live_states(sids, batch)
+        self._prefetch_in_hand(sids, batch)
         idle = [sid for sid in dict.fromkeys(sids) if sid and batch.live_states.get(sid) is None and sid not in batch.latest_turns]
         if not idle:
             return
@@ -387,7 +440,7 @@ class Roster:
         order = "ASC" if first else "DESC"
         arm = (
             "SELECT * FROM (SELECT session_id,author,type,id,coalesce(delivered_at,created_at) at "
-            "FROM messages WHERE session_id=? AND type=? AND author=? "
+            f"FROM messages WHERE session_id=? AND type=? AND author=? AND id NOT LIKE '{TOPIC_INPUT}%' "
         )
         sub_null = arm + f"AND delivered_at IS NULL ORDER BY created_at {order}, id {order} LIMIT 1)"
         sub_not_null = arm + f"AND delivered_at IS NOT NULL ORDER BY delivered_at {order}, id {order} LIMIT 1)"
@@ -787,7 +840,10 @@ class Roster:
         if self.hidden(sid):
             return None
         if sid not in self._sessions:
-            self._sessions[sid] = self.query(_SESSION, sid).first()
+            row = self.query(_SESSION, sid).first()
+            if row is not None and row["opened_empty_by"] is not None and row["opened_empty_by"] != self._viewer_empty_key():
+                row = None
+            self._sessions[sid] = row
         return self._sessions[sid]
 
     def ref(self, sid):
@@ -1030,6 +1086,7 @@ class Roster:
             doing_source="own_line" if fresh else ("goal" if raw_goal else "none"),
             waits_detail=waits_detail,
             own_line=own,
+            in_hand=self.in_hand(sid, _batch),
             last=last or None,
             waits=waits,
             project=row["project"],
@@ -1038,6 +1095,22 @@ class Roster:
             backend=row["backend"],
             digest=None,
         )
+
+    def in_hand(self, sid, _batch: _DetailBatch):
+        """By name, so that somebody else can wait for it (``storage.matters``)."""
+        self._prefetch_in_hand([sid], _batch)
+        return _batch.in_hand[sid]
+
+    def _prefetch_in_hand(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.in_hand]
+        rows = []
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            rows += self.query(
+                "SELECT m.session_id, m.name, m.line, m.begun_at, (SELECT count(*) FROM session_waits w WHERE w.on_session = m.session_id AND w.on_key = m.key "
+                f"AND w.came_with IS NULL AND w.heard IS NULL) AS waiting FROM session_matters m WHERE m.session_id IN ({_placeholders(len(chunk))}) AND m.ended IS NULL", *chunk)
+        for sid in wanted:
+            batch.in_hand[sid] = [dict(name=row["name"], line=row["line"], waiting=row["waiting"])
+                                  for row in sorted((row for row in rows if row["session_id"] == sid), key=lambda row: (row["begun_at"], row["name"]))]
 
     def dispatch_peers(self, sender, *, active_since=None):
         # One accepted dispatch per distinct peer, not one row per historical Run.
@@ -1082,6 +1155,7 @@ class Roster:
             state_age_seconds=_seconds(self.now, since),
             **({"waiting_for_quota": _batch.quota_waits[sid]} if sid in _batch.quota_waits else {}),
             matter_count=len(matters),
+            in_hand=self.in_hand(sid, _batch),
         )
         if detail:
             open_ids, more_open = self.children(bot.session_id)
@@ -1118,17 +1192,25 @@ class Roster:
                 recent_hours=hours,
                 recent=[self.detail(i, _batch=detail_batch) for i in shown_recent if self.session(i)],
             )
+            return self._with_when(out, sid)
         return out
 
     def _activity_sets(self, cutoff: str):
         """``(activity, recent, live)``: lightweight ids only, never a history scan."""
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
         # Rank only lightweight identities. A full Session (including its own
         # line and Project) is needed only for the caller or for a displayed row.
+        viewer_key = empty_topic.creator_key(default_authorization_context())
         activity = {
             r["id"]: r["last_active_at"]
             for r in self.query(
-                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
-                "ORDER BY last_active_at DESC LIMIT ?",
+                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND visibility!='topic' "
+                "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
+                "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
+                viewer_key,
                 cutoff,
                 COUNT_WINDOW + 1,
             )
@@ -1175,6 +1257,12 @@ class Roster:
             self._task_owners = None
             self._bodies.clear()
 
+    def _with_when(self, detail, sid):
+        line = self.conn.exec_driver_sql('SELECT line FROM session_message_when WHERE session_id=?', (sid,)).scalar()
+        if line:
+            detail['when'] = line
+        return detail
+
     def _snapshot(self, *, session_id, handle, address, query, all_rows):
         if query is not None and query.strip():
             return self.search(query.strip(), all_rows=all_rows)
@@ -1196,7 +1284,7 @@ class Roster:
             if not self.hidden(address) and self.session(address):
                 if all_rows:
                     raise ValueError("--all cannot be used with a Session id.")
-                return {"session": self.detail(address)}
+                return {"session": self._with_when(self.detail(address), address)}
             bot = next((b for b in self.bots.values() if b.handle == address), None)
             if bot is not None:
                 return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
@@ -1210,15 +1298,22 @@ class Roster:
                 except (LookupError, PermissionError):
                     raise WhoNotFound(session_id) from None
                 return {"session": dict(self.detail(session_id), partner=topic["partner"])}
-            return {"session": self.detail(session_id)}
+            return {"session": self._with_when(self.detail(session_id), session_id)}
         if handle is not None:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
             if not bot:
                 raise WhoNotFound(f"No Bot @<bot:{handle}>. vibe bot list shows the Bots.")
-            return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
+            card = self.bot(bot, detail=True, all_rows=all_rows)
+            from core.mail_box import describe
+            describe(self.conn, card, bot.handle, own=bot.session_id == self.caller)
+            return {"bot": card}
         if self.caller and self.session(self.caller):
             out = self.tree(all_rows=all_rows)
             tree_ids = out.pop("_ids")
+            if self.caller in self.bots:
+                from core.mail_box import describe
+                handle = self.bots[self.caller].handle
+                describe(self.conn, out["you"], handle, own=True, group=out if all_rows else None)
             if all_rows:
                 out.update(self.everyone(all_rows=True, exclude=tree_ids))
             return out
@@ -1248,16 +1343,23 @@ class Roster:
 
     def search(self, query: str, *, all_rows: bool = False) -> dict:
         """Search strictly the caller's visible projection across all Sessions active in the last 24h (or live)."""
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
         words = [word.casefold() for word in query.split() if word]
         if not words:
             return self._snapshot(session_id=None, handle=None, address=None, query=None, all_rows=all_rows)
         cutoff = _stamp(self.now - timedelta(hours=24))
+        viewer_key = empty_topic.creator_key(default_authorization_context())
         activity = {
             r["id"]: r["last_active_at"] or r["created_at"]
             for r in self.query(
                 "SELECT id, last_active_at, created_at FROM agent_sessions "
-                "WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
-                "ORDER BY last_active_at DESC",
+                "WHERE status='active' AND visibility!='topic' "
+                "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
+                "AND last_active_at>=? ORDER BY last_active_at DESC",
+                viewer_key,
                 cutoff,
             )
         }
@@ -1311,6 +1413,7 @@ class Roster:
         bot_batch = _DetailBatch()
         self._prefetch_sessions(bot_sids)
         self._prefetch_states([sid for sid in bot_sids if self._sessions.get(sid)], bot_batch)
+        self._prefetch_in_hand(bot_sids, bot_batch)
         matched_bots = []
         for bot_obj in self.bots.values():
             bot_row = self.bot(bot_obj, detail=False, all_rows=False, _batch=bot_batch)
@@ -1319,12 +1422,17 @@ class Roster:
             bot_haystack = f"{bot_row['handle']} {bot_row['name']} {bot_row['ref']}".casefold()
             if matching_matters or any(word in bot_haystack for word in words):
                 matched_bots.append({**bot_row, "matching_matters": matching_matters[:4]})
-        return dict(
+        result = dict(
             query=query,
             sessions=matched_sessions,
             bots=matched_bots,
             remaining=max(0, len(matched_ids) - len(shown_ids)),
         )
+        if self.caller in self.bots:  # As in the whole list: whoever can have a mailbox sees his contacts.
+            from core.mail_box import found
+            if friends := found(self.conn, self.bots[self.caller].handle, words):
+                result["friends"] = friends
+        return result
 
     def _waiting_on_caller(self):
         """Senders that wait on the caller, each with the latest thing it asked.
@@ -1477,10 +1585,14 @@ class Roster:
         caller = self.session(self.caller) if self.caller else None
         if self.caller and caller:
             if caller["project_id"]:
+                viewer_key = self._viewer_empty_key()
                 for r in self.query(
                     "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' AND visibility!='topic' "
+                    "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                    "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
                     "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
                     caller["project_id"],
+                    viewer_key,
                     _stamp(self.now - timedelta(hours=1)),
                     ALL_LIMIT + len(self.bots) + 1,
                 ):
@@ -1548,10 +1660,18 @@ class Roster:
         winner_sids = [sid for group in ("yours", "live", "recent_6h", "recent") for sid in section_ids[group]]
         bot_sids = [b.session_id for b in self.bots.values()]
         self._prefetch_sessions([*winner_sids, *bot_sids])
+        # Leave out any row that is private to another principal or disappeared since ranking,
+        # never raising WhoNotFound while building another caller's roster.
+        section_ids = {
+            group: [sid for sid in sids if self._sessions.get(sid) is not None]
+            for group, sids in section_ids.items()
+        }
+        winner_sids = [sid for group in ("yours", "live", "recent_6h", "recent") for sid in section_ids[group]]
         self._prefetch_states(
             [sid for sid in [*winner_sids, *bot_sids] if not self.hidden(sid) and self._sessions.get(sid)],
             batch,
         )
+        self._prefetch_in_hand(bot_sids, batch)
         self._prefetch_details(winner_sids, batch)
         sections = {group: [self.detail(sid, _batch=batch) for sid in sids] for group, sids in section_ids.items()}
         return dict(

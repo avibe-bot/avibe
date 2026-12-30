@@ -3,6 +3,7 @@ import base64
 import contextlib
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from http.client import HTTPSConnection
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Sequence
 
 import yaml
 from sqlalchemy import select
@@ -221,11 +222,13 @@ def _native_auth_write(
     from functools import wraps
 
     def decorate(function):
-        def acquire(args, kwargs):
+        def requested(args, kwargs):
             target = str(backend or kwargs.get("backend") or (args[0] if args else "")).strip().lower()
             if target not in NATIVE_CLI_BACKENDS:
                 raise NativeMigrationBlockedError("unsupported_backend", ())
-            lease = NativeCredentialLease((target,)).acquire()
+            return target, NativeCredentialLease((target,))
+
+        def admit(target, lease):
             try:
                 if authentication:
                     lease.assert_auth_custody(target)
@@ -238,7 +241,8 @@ def _native_auth_write(
             @wraps(function)
             async def asynchronous(*args, **kwargs):
                 try:
-                    lease = acquire(args, kwargs)
+                    target, lease = requested(args, kwargs)
+                    admit(target, await lease.claim())
                 except NativeMigrationBlockedError as error:
                     return _native_write_blocked(error)
                 try:
@@ -252,7 +256,8 @@ def _native_auth_write(
         @wraps(function)
         def synchronous(*args, **kwargs):
             try:
-                lease = acquire(args, kwargs)
+                target, lease = requested(args, kwargs)
+                admit(target, lease.claim_blocking())
             except NativeMigrationBlockedError as error:
                 return _native_write_blocked(error)
             try:
@@ -774,6 +779,8 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
     Returns ``{"ok": True, "path": <abs>, "parent": <abs|None>, "dirs": [...]}``
     where each entry in *dirs* is ``{"name": ..., "path": ...}``.
     """
+    from core.file_browser_work import BrowserTimeout, step
+
     try:
         target = Path(os.path.expanduser(path or "~")).resolve()
 
@@ -785,20 +792,24 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
 
         entries: list[dict[str, str]] = []
         try:
-            for entry in sorted(os.scandir(abs_path), key=lambda e: e.name.lower()):
+            for entry in os.scandir(abs_path):
+                step()
                 if not show_hidden and entry.name.startswith("."):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     entries.append({"name": entry.name, "path": str(target / entry.name)})
+            entries.sort(key=lambda e: e["name"].lower())
         except PermissionError:
             return {"ok": False, "error": "permission_denied"}
 
         return {"ok": True, "path": abs_path, "parent": parent, "dirs": entries}
+    except BrowserTimeout:
+        raise
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
 
-def browse_favorites() -> dict:
+async def browse_favorites() -> dict:
     """Return OS-appropriate quick-access directories for the directory picker.
 
     Each entry is ``{"key": <stable id>, "path": <abs>}``; only directories that
@@ -809,6 +820,7 @@ def browse_favorites() -> dict:
     Linux file managers seed their sidebar per platform.
     """
     import platform
+    from core.file_browser_work import BrowserTimeout, file_work
 
     home = Path(os.path.expanduser("~"))
     system = platform.system().lower()  # 'darwin' | 'linux' | 'windows'
@@ -844,17 +856,21 @@ def browse_favorites() -> dict:
             ("media", Path("/media")),
         ]
 
+    async def available(candidate):
+        try:
+            return await file_work(candidate.is_dir, root=candidate, quick=True)
+        except (BrowserTimeout, OSError):
+            return False
+
+    # A sleeping volume is not evidence about home or any other shortcut.
+    present = await asyncio.gather(*(available(path) for _, path in candidates))
     seen: set[str] = set()
     favorites: list[dict] = []
-    for key, candidate in candidates:
-        try:
-            abs_path = str(candidate)
-            if abs_path in seen or not candidate.is_dir():
-                continue
-        except OSError:
-            continue
-        seen.add(abs_path)
-        favorites.append({"key": key, "path": abs_path})
+    for (key, candidate), exists in zip(candidates, present):
+        abs_path = str(candidate)
+        if exists and abs_path not in seen:
+            seen.add(abs_path)
+            favorites.append({"key": key, "path": abs_path})
 
     return {"ok": True, "system": system, "favorites": favorites}
 
@@ -1673,6 +1689,9 @@ def config_to_payload(
             **(
                 {
                     "computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled,
+                    "voice_hardware_timezone": config.runtime.voice_hardware_timezone,
+                    "voice_hardware_quiet_start": config.runtime.voice_hardware_quiet_start,
+                    "voice_hardware_quiet_end": config.runtime.voice_hardware_quiet_end,
                 }
                 if include_internal else {}
             ),
@@ -2165,7 +2184,7 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
     role alone drives ``can_use``/``can_manage``/``can_publish_public``.
     """
 
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError, ShowPageStore, show_page_rights
     from storage import resource_access_service
 
     context = resource_access_service.resolve_resource_access_context(user_context)
@@ -2175,9 +2194,9 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
         reconciliation = store.reconcile_resource_policy(page.session_id)
-        can_use = context.has_role("viewer")
-        can_manage = context.has_role("member")
-        can_publish_public = context.has_role("member")
+        with store.engine.connect() as conn:
+            can_use, can_manage = show_page_rights(conn, page.session_id, context)
+        can_publish_public = can_manage
         if not (can_use or can_manage):
             raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
     finally:
@@ -2207,7 +2226,7 @@ def require_show_access_settings_control(
     *,
     user_context: Any = None,
 ) -> None:
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError, ShowPageStore, show_page_rights
     from storage import resource_access_service
 
     context = resource_access_service.resolve_resource_access_context(user_context)
@@ -2216,11 +2235,12 @@ def require_show_access_settings_control(
         page = store.get(session_id)
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
-        if not context.has_role("member"):
-            raise ShowPageError(
-                "Show Page access is not permitted.",
-                code="resource_access_forbidden",
-            )
+        with store.engine.connect() as conn:
+            if not show_page_rights(conn, page.session_id, context)[1]:
+                raise ShowPageError(
+                    "Show Page access is not permitted.",
+                    code="resource_access_forbidden",
+                )
     finally:
         store.close()
 
@@ -3361,6 +3381,7 @@ def _new_vault_daemon_binding_key() -> dict[str, str]:
 
 
 def _load_or_create_vault_daemon_binding_key(conn) -> dict[str, str]:
+    from storage import vault_service
     from storage.models import state_meta
 
     raw = conn.execute(
@@ -3376,19 +3397,20 @@ def _load_or_create_vault_daemon_binding_key(conn) -> dict[str, str]:
         value_json=json.dumps(payload, sort_keys=True),
         updated_at=_utc_now_iso(),
     )
-    conn.execute(stmt.on_conflict_do_nothing(index_elements=[state_meta.c.key]))
-    raw = conn.execute(
-        select(state_meta.c.value_json).where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
-    ).scalar_one_or_none()
-    existing = _parse_vault_daemon_binding_key(raw)
-    if existing is not None:
-        return existing
+    with vault_service._secure_delete(conn):
+        conn.execute(stmt.on_conflict_do_nothing(index_elements=[state_meta.c.key]))
+        raw = conn.execute(
+            select(state_meta.c.value_json).where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
+        ).scalar_one_or_none()
+        existing = _parse_vault_daemon_binding_key(raw)
+        if existing is not None:
+            return existing
 
-    conn.execute(
-        state_meta.update()
-        .where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
-        .values(value_json=json.dumps(payload, sort_keys=True), updated_at=_utc_now_iso())
-    )
+        conn.execute(
+            state_meta.update()
+            .where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
+            .values(value_json=json.dumps(payload, sort_keys=True), updated_at=_utc_now_iso())
+        )
     return payload
 
 
@@ -4141,8 +4163,10 @@ def generate_vault_totp_code(
 def get_vault_settings(*, user_context: Any = None, owner_session_ok: bool | None = None) -> dict:
     from storage import vault_service
 
+    if not vault_service.resolve_resource_access_context(user_context).can_manage_instance:
+        raise VaultApiError("Vault settings access is not permitted.", code="resource_access_forbidden", status=403)
     engine = _vault_engine()
-    with engine.begin() as conn:
+    with _vault_passkey_transaction(engine) as conn:
         settings = vault_service.get_vault_settings(conn)
         passkey = vault_service.get_vault_passkey_status(conn, user_context=user_context, owner_session_ok=owner_session_ok)
     return {"ok": True, "settings": settings, "policy": vault_service.vault_session_policy(settings), "passkey": passkey}
@@ -4153,7 +4177,7 @@ def save_vault_settings(payload: dict, *, user_context: Any = None) -> dict:
 
     if not isinstance(payload, dict):
         raise VaultApiError("payload must be an object", code="invalid_payload")
-    allowed = {"unlock_window_seconds", "strict_approvals", "last_grant_ttl"}
+    allowed = {"unlock_window_seconds", "strict_approvals", "last_grant_ttl", "single_key_notice_dismissed"}
     extra = set(payload) - allowed
     if extra:
         raise VaultApiError(f"unsupported vault settings fields: {', '.join(sorted(extra))}", code="invalid_request", status=409)
@@ -4302,7 +4326,37 @@ def _vault_webauthn_context(origin: str | None):
         raise VaultApiError(str(exc), code="webauthn_origin_unsupported", status=409) from exc
 
 
-def create_vault_authz_webauthn_options(*, origin: str | None = None, user_context: Any = None) -> dict:
+def _vault_instance_label(vault_host: str | None) -> str:
+    """Use only an address label, never the editable instance title or system hostname."""
+    def dns_label(host: str | None) -> str | None:
+        hostname = (host or "").lower().removesuffix(".")
+        if not hostname or hostname == "localhost" or len(hostname) > 253:
+            return None
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError:
+            labels = hostname.split(".")
+            if all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in labels):
+                return labels[0]
+        return None
+
+    try:
+        cloud = V2Config.load().remote_access.vibe_cloud
+        url = cloud.public_url if cloud.enabled else None
+        if isinstance(url, str) and url and not re.search(r"[\s\x00-\x1f\x7f\\]", url):
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme == "https" and parsed.username is None and parsed.port != 0:
+                label = dns_label(parsed.hostname)
+                if label:
+                    return label
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass  # Missing config, malformed URL or invalid port: use the normalized request host.
+    return dns_label(vault_host) or "local"
+
+
+def create_vault_authz_webauthn_options(
+    *, origin: str | None = None, vault_host: str | None = None, user_context: Any = None,
+) -> dict:
     from storage import vault_service
 
     context = _vault_webauthn_context(origin)
@@ -4313,6 +4367,7 @@ def create_vault_authz_webauthn_options(*, origin: str | None = None, user_conte
                 conn,
                 rp_id=context.rp_id,
                 origin=context.origin,
+                instance_label=_vault_instance_label(vault_host),
                 user_context=user_context,
             )
     except vault_service.VaultSecretAccessError as exc:
@@ -4761,7 +4816,10 @@ def run_pending_vault_wal_cleanup(engine=None) -> dict:
         return {"pending": False}
     completed = _truncate_vault_wal(engine)
     if completed and not _acknowledge_vault_wal_checkpoint(engine, owed):
-        return {"pending": False}
+        # An overlapping passkey cutover can leave a newer generation with
+        # no secret names. An empty set is not acknowledgement of that debt.
+        with engine.connect() as conn:
+            return {"pending": vault_service.read_wal_cleanup_owed(conn) is not None}
     # A reused name can still have a Standard row even after a successful
     # checkpoint. Count that retry without diagnosing the WAL as busy.
     with engine.begin() as conn:
@@ -5078,6 +5136,36 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
     return result
 
 
+@contextlib.contextmanager
+def _vault_passkey_transaction(engine):
+    """Checkpoint only after commit; never ask the caller to replay a durable change."""
+    from storage import vault_service
+
+    with engine.begin() as conn:
+        yield conn
+        owed = vault_service.read_wal_cleanup_owed(conn) if conn.connection.driver_connection.in_transaction else None
+    if owed and owed.get("passkey"):
+        try:
+            if run_pending_vault_wal_cleanup(engine)["pending"]:
+                schedule_vault_wal_cleanup_retry(engine)
+        except Exception:
+            # The controller also retries persisted debt, including on restart.
+            logger.debug("Vault passkey WAL cleanup deferred")
+
+
+def record_vault_passkey_status(action: str, payload: Any, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+        with _vault_passkey_transaction(_vault_engine()) as conn:
+            return vault_service.record_passkey_status(conn, action, payload, user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    except vault_service.VaultPasskeyChangeError as exc:
+        raise VaultApiError(str(exc), code=exc.reason, status=exc.status) from exc
+
+
 def change_vault_passkey(
     action: str, payload: Any, *, origin: str, vault_host: str, user_context: Any = None,
 ) -> dict:
@@ -5086,9 +5174,10 @@ def change_vault_passkey(
     try:
         vault_service.require_instance_owner_access(user_context=user_context)
         context = _vault_webauthn_context(origin)
-        with _vault_engine().begin() as conn:
+        with _vault_passkey_transaction(_vault_engine()) as conn:
             result = vault_service.change_vault_passkey(
                 conn, action, payload, origin=context.origin, rp_id=context.rp_id, vault_host=vault_host,
+                instance_label=_vault_instance_label(vault_host) if action == "begin" else None,
                 load_binding_key=_load_or_create_vault_daemon_binding_key, user_context=user_context,
             )
     except vault_service.VaultSecretAccessError as exc:
@@ -5099,7 +5188,7 @@ def change_vault_passkey(
             vault_service.purge_expired_passkey_change(conn)
         key = "vault.standard_reveal.authz_invalid" if exc.status == 403 else "vault.policy.factor_unavailable"
         raise VaultApiError(str(exc), code=exc.reason, status=exc.status, message_key=key) from exc
-    if action == "commit":
+    if action in ("commit", "revoke"):
         _publish_vaults_updated(scope="setup")
     return result
 
@@ -5110,7 +5199,7 @@ def reset_vault_passkey(payload: Any = None, *, user_context: Any = None) -> dic
     try:
         if payload is not None and (not isinstance(payload, dict) or payload):
             raise vault_service.InvalidRequestError("Passkey reset takes an empty object only")
-        with _vault_engine().begin() as conn:
+        with _vault_passkey_transaction(_vault_engine()) as conn:
             result = vault_service.reset_vault_passkey(conn, user_context=user_context)
     except vault_service.VaultPasskeyResetError as exc:
         with _vault_engine().begin() as conn:
@@ -5800,7 +5889,7 @@ def update_vault_secret_field(
 
     release_scopes: list[dict[str, str]] = []
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             meta = vault_service.update_secret_field(
                 conn,
                 secret_name,
@@ -5876,7 +5965,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
 
     release_scopes: list[dict[str, str]] = []
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             updated = vault_service.update_secret_fields(
                 conn, secret_name, expected_updated_at=expected_updated_at,
                 expected_default_field=str(meta.get("default_field") or "value"),
@@ -5940,7 +6029,7 @@ def delete_vault_secret_field(
         raise _vault_field_service_error(vault_service.SecretConflictError(f"secret '{secret_name}' changed before field removal"))
     release_scopes: list[dict[str, str]] = []
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             updated = vault_service.remove_secret_field(
                 conn,
                 secret_name,
@@ -5962,7 +6051,7 @@ def delete_vault_secret(name: str) -> dict:
     engine = _vault_engine()
     release_scopes: list[dict[str, str]] = []
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             grant_rows = vault_service.active_grant_rows_for_secret(conn, name)
             vault_service.delete_secret(conn, name)
             release_scopes = vault_service.agent_release_scopes_after_rows(conn, grant_rows)
@@ -5987,6 +6076,23 @@ def get_vault_audit(*, secret_name: Optional[str] = None, limit: int = 100) -> d
             user_context=resolve_resource_access_context(),
         )
     return {"ok": True, "events": events}
+
+
+def record_vault_passkey_diagnostic(payload: Any, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    try:
+        record = vault_service.validate_passkey_unlock_diagnostic(payload)
+    except ValueError as exc:
+        raise VaultApiError("invalid passkey diagnostic payload", code="invalid_request", status=400) from exc
+    engine = _vault_engine()
+    with engine.begin() as conn:
+        vault_service.record_passkey_unlock_diagnostic(conn, record, user_context=user_context)
+    return {"ok": True}
 
 
 def get_vault_requests(
@@ -6162,7 +6268,7 @@ def _vault_requester_payload(payload: dict) -> dict:
     if payload.get("skill"):
         out["skill"] = str(payload["skill"])
     if isinstance(requester, dict):
-        for key in ("backend", "native_session_id", "skill", "run_id"):
+        for key in ("backend", "native_session_id", "skill", "run_id", "topic"):
             if requester.get(key) and key not in out:
                 out[key] = str(requester[key])
         if requester.get("callback_disabled") is True:
@@ -6439,7 +6545,7 @@ def approve_vault_delete_request(request_id: str, *, user_context: Any = None) -
     release_scopes: list[dict[str, str]] = []
     engine = _vault_engine()
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             request = vault_service.approve_delete_request(
                 conn,
                 str(request_id),
@@ -8075,7 +8181,7 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
                 expected_bot_handle=expected_bot_handle,
                 new_topic_require_mention=new_topic_require_mention,
                 default_bot_on_enable=(
-                    payload.get("default_bot_on_enable") is True and user_context is not None and context.is_instance_owner
+                    payload.get("default_bot_on_enable") is True and user_context is not None and context.can_manage_instance
                 ),
                 user_context=user_context,
             )
@@ -8249,7 +8355,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
     expanded = Path(binary).expanduser() if binary else None
     explicit = bool(binary) and (os.path.isabs(binary) or os.sep in binary or (os.altsep and os.altsep in binary))
     if explicit and expanded is not None:
-        if expanded.is_file():
+        if os.path.isfile(expanded):
             return backend, str(expanded.absolute())
         if backend is not None:
             return backend, None
@@ -8262,7 +8368,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
             include_npm_global=True,
             candidate_paths=_candidate_cli_paths,
         )
-        path = next((str(p.absolute()) for p in candidates if p.is_file()), None)
+        path = next((str(p.absolute()) for p in candidates if os.path.isfile(p)), None)
     return backend, path
 
 
@@ -9973,8 +10079,8 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
 
     Returns ``{"ok": bool, "permission_allowed": bool, "config_path": str}``.
     """
-    config_paths = get_opencode_config_paths(Path.home())
-    probe = load_first_opencode_user_config(home=Path.home(), logger_instance=logger)
+    config_paths = get_opencode_config_paths()
+    probe = load_first_opencode_user_config(logger_instance=logger)
     # A malformed existing config can't be auto-fixed — ``setup_opencode_permission``
     # refuses to overwrite invalid files — so report unknown (``ok: False``) here.
     # The wizard gate keys off a successful status read, so this makes it FAIL
@@ -10004,8 +10110,8 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
 def setup_opencode_permission() -> dict:
     from vibe import opencode_config as _oc_cfg
 
-    config_paths = get_opencode_config_paths(Path.home())
-    probe = load_first_opencode_user_config(home=Path.home(), logger_instance=logger)
+    config_paths = get_opencode_config_paths()
+    probe = load_first_opencode_user_config(logger_instance=logger)
 
     if probe.config is not None and probe.path is not None:
         is_v2_cli = _opencode_cli_major_version_sync() == 2
@@ -10049,6 +10155,9 @@ def setup_opencode_permission() -> dict:
                 "config_path": str(probe.path),
             }
         except Exception as e:
+            jsonc_message = _opencode_jsonc_write_message(e)
+            if jsonc_message is not None:
+                return {"ok": False, "message": jsonc_message, "config_path": str(probe.path)}
             logger.error(f"Failed to update OpenCode config at {probe.path}: {e}")
             return {"ok": False, "message": str(e), "config_path": str(probe.path)}
 
@@ -10308,12 +10417,12 @@ def _direct_menu_ids(backend: str, ids, *, removed: bool = False) -> list[str]:
     return [row.id for row in menu.models]
 
 
-def _direct_menu_identity(backend: str) -> Optional[str]:
+def _direct_menu_scope(backend: str) -> Optional[Any]:
     """The current account scope a Claude, Codex or Antigravity Direct menu reads, or None when unproven."""
-    from core.handlers.direct_inventory_identity import inventory_identity
+    from core.handlers.direct_inventory_identity import inventory_scope
 
     try:
-        return inventory_identity(backend, V2Config.load())
+        return inventory_scope(backend, V2Config.load())
     except Exception:
         logger.debug("Direct menu identity unavailable for %s", backend, exc_info=True)
         return None
@@ -10333,6 +10442,7 @@ def direct_model_menu(
     restore list instead. An inventory row's label and efforts come from the backend's answer, falling back
     to the catalog's. Reads only stored state: it never asks the CLI. Storage IO: call off the event loop.
     """
+    from core.handlers.direct_inventory_identity import SUBSCRIPTION
     from core.handlers.direct_model_menu import read_menu
 
     snapshot = snapshot or backend_model_catalog.backend_model_snapshot(
@@ -10348,11 +10458,13 @@ def direct_model_menu(
 
         unavailable = unavailable_public_models()
         fallback = [mid for mid in fallback if mid not in unavailable]
+    scope = _direct_menu_scope(backend)
     menu = read_menu(
         backend,
-        _direct_menu_identity(backend),
+        scope.identity if scope else None,
         fallback=_direct_menu_rows(fallback),
         removed=removed,
+        recommends=scope is not None and scope.mode == SUBSCRIPTION,
     )
     models: list[str] = []
     model_labels: dict[str, str] = {}
@@ -10374,6 +10486,21 @@ def direct_model_menu(
         "reasoning_options": reasoning_options,
         **({"source": "native (last answer)", "sources": ["native"], "observed_at": menu.observed_at} if observed else {}),
     }
+
+
+def direct_reasoning_efforts(backend: str, model: Optional[str]) -> Optional[list[str]]:
+    """The efforts ``model`` is stated to take in Direct mode, on the menu or not: by its backend's last answer, else by
+    our catalog. None when nobody states them; what a menu suggests meanwhile is no statement."""
+    from core.handlers.direct_model_menu import read_inventory, stated_efforts
+
+    if not model:
+        return None
+    scope = _direct_menu_scope(backend)
+    stated = stated_efforts(read_inventory(backend, scope.identity).models) if scope else {}
+    if model not in stated:
+        snapshot = backend_model_catalog.backend_model_snapshot(backend, schedule_refresh=False, catalog_only=True)
+        stated = snapshot.get("stated_efforts") or {}
+    return list(stated[model]) if model in stated else None
 
 
 def _opencode_menu_rows(data: dict) -> list[tuple[str, dict, str, object]]:
@@ -10720,6 +10847,7 @@ def agent_model_options(
                     "reasoning_efforts": (
                         [] if model.supports_reasoning is False else list(model.reasoning_efforts)
                     ),
+                    **_efforts_unstated(model.supports_reasoning, model.reasoning_efforts),
                 }
                 for model in supply.models
             ],
@@ -10776,6 +10904,11 @@ def agent_model_options(
     return result
 
 
+def _efforts_unstated(supports_reasoning: Optional[bool], efforts: Sequence[str]) -> dict:
+    """Marks a menu entry whose empty effort list means that nobody states the levels, not that the model takes none."""
+    return {"efforts_unstated": True} if supports_reasoning is not False and not efforts else {}
+
+
 def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
     """The Web route picker's menu from Model Hub's Agent payload, or None when Hub does not serve the backend.
 
@@ -10798,10 +10931,9 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
         seen.add(model_id)
         menu = row.get("effort_menu") or {}
         omitted = set(menu.get("omitted") or [])
+        declared = row.get("family_efforts", row.get("reasoning_efforts")) or []
         efforts = (
-            []
-            if row.get("supports_reasoning") is False
-            else [effort for effort in row.get("family_efforts", row.get("reasoning_efforts")) or [] if effort not in omitted]
+            [] if row.get("supports_reasoning") is False else [effort for effort in declared if effort not in omitted]
         )
         # Only selectable equivalences are valid for existing routes. Never restore a refused effort.
         aliases = {alias: target for alias, target in (menu.get("aliases") or {}).items()
@@ -10810,6 +10942,8 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
                        "reasoning_efforts": [effort for effort in efforts if effort not in aliases]}
         if aliases:
             entry["effort_aliases"] = aliases
+        if hub_agent.get("backend") == "vibey":
+            entry.update(_efforts_unstated(row.get("supports_reasoning"), declared))
         if row.get("fast_mode") is True:
             entry["fast"] = "unconfirmed" if row.get("fast_mode_confirmed") is False else "offered"
         models.append(entry)
@@ -13465,8 +13599,8 @@ def _system_unseal_failure(stderr: bytes, env: dict[str, str]) -> str | None:
             except OSError:
                 pass
     return {
-        b'master key has invalid length': 'corrupt_envelope',
-        b'master key has invalid length: failed to fill whole buffer': 'corrupt_envelope',
+        b'master key has invalid length': 'master_key_damaged',
+        b'master key has invalid length: failed to fill whole buffer': 'master_key_damaged',
         b'invalid or unauthenticated system credential envelope': 'corrupt_envelope',
         b'credential key does not match the envelope': 'key_mismatch',
         b'not a system credential envelope': 'invalid_domain',
@@ -13880,7 +14014,9 @@ def _avault_sign(sign_input: dict[str, Any], key_envelope, name: str | None) -> 
     return {"signature": signature, "recovery_id": payload.get("recovery_id")}
 
 
-def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
+def avault_deliver_run(
+    secrets: list[dict], command: list[str], *, spawn: Callable[..., subprocess.Popen] | None = None,
+) -> dict:
     """Run ``command`` with the secrets injected as env vars, inside avault.
 
     ``secrets`` is ``[{"name": <secret name>, "env": <env var>, "envelope": <Sealed>}]``.
@@ -13918,7 +14054,9 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
         ]
     ).encode("utf-8")
     try:
-        proc = subprocess.Popen(
+        # A foreground command belongs to its caller's POSIX job. A supervisor's
+        # group kill must reach it even when the CLI cannot run another instruction.
+        proc = (spawn or subprocess.Popen)(
             [launch.exec_path, *_avault_args(["deliver", "run"]), "--", *command],
             stdin=subprocess.PIPE,
             env=_avault_subprocess_env(
@@ -13926,7 +14064,7 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
                 deliver_run=True,
                 path_anchor=launch.resolved_source_path,
             ),
-            **isolated_subprocess_kwargs(),
+            **(isolated_subprocess_kwargs() if os.name == "nt" else {}),
         )
     except FileNotFoundError as exc:
         raise AvaultError("avault binary not found") from exc
@@ -13939,6 +14077,9 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
         # which surfaces its exit code.
         pass
     exit_code = proc.wait()
+    if os.name != "nt" and exit_code < 0:
+        # The job signal can end avault itself, not just its command.
+        exit_code = 128 - exit_code
     if exit_code == _AVAULT_EXIT_AUTHORIZATION_REQUIRED and _deliver_run_needed_authorization(launch.exec_path):
         raise _avault_authorization_required(before_handoff=False)
     return {"exit_code": exit_code, "delivered": True}
@@ -15784,10 +15925,10 @@ def _compare_versions(current: str | None, latest: str | None) -> bool:
 
 
 def _opencode_process_status() -> str:
-    from modules.agents.opencode.server import recorded_servers
+    from modules.agents.opencode.server import recorded_server_status
 
     try:
-        return "running" if recorded_servers() else "stopped"
+        return recorded_server_status()
     except Exception:  # noqa: BLE001
         return "unknown"
 
@@ -15951,10 +16092,17 @@ def _hub_backend_connection_auth(config: V2Config, backend: str) -> str:
 
 def _assert_direct_claude_custody() -> None:
     """Admit Direct Claude only under the takeover exclusion; read no credential."""
-    with NativeCredentialLease(("claude",)) as lease:
-        # The caller's config may predate an await or a completed takeover.
-        # acquire() checks pending recovery; custody must be reread under lease.
-        lease.assert_auth_custody("claude")
+    lease = NativeCredentialLease(("claude",))
+    try:
+        with lease:
+            # The caller's config may predate an await or a completed takeover.
+            # acquire() checks pending recovery; custody must be reread under lease.
+            lease.assert_auth_custody("claude")
+    except NativeMigrationBlockedError as error:
+        if error.reason != "native_auth_in_progress" or not lease.held_by_listing():
+            raise
+        # A read neither ends a listing nor reports it as a sign-in. No takeover starts while the listing has the lease.
+        lease.assert_custody("claude")
 
 
 async def get_backend_connection(name: str) -> dict:
@@ -18381,7 +18529,7 @@ async def save_opencode_custom_provider_async(payload: dict) -> dict:
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18419,6 +18567,7 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
         }
     try:
         from vibe.opencode_config import (
+            ensure_opencode_config_path_writable,
             is_opencode_custom_provider,
             read_opencode_provider_auth_entries,
             remove_opencode_custom_provider,
@@ -18431,6 +18580,11 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
         )
         if not custom:
             return {"ok": False, "message": "Only custom providers can be removed"}
+        probe = await asyncio.to_thread(
+            load_first_opencode_user_config,
+            logger_instance=logger,
+        )
+        ensure_opencode_config_path_writable(probe.path)
         auth_entries = await asyncio.to_thread(
             read_opencode_provider_auth_entries,
             logger_instance=logger,
@@ -18450,6 +18604,9 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
     except Exception as exc:
         from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
 
+        jsonc_message = _opencode_jsonc_write_message(exc)
+        if jsonc_message is not None:
+            return {"ok": False, "provider_id": pid, "message": jsonc_message}
         logger.warning("OpenCode custom provider delete failed for %s: %s", pid, exc, exc_info=True)
         if isinstance(exc, OpenCodeV2CredentialReadError):
             return {
@@ -18470,7 +18627,7 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18564,12 +18721,15 @@ async def save_opencode_provider_model_async(provider_id: str, payload: dict) ->
             logger_instance=logger,
         )
     except Exception as exc:
+        jsonc_message = _opencode_jsonc_write_message(exc)
+        if jsonc_message is not None:
+            return {"ok": False, "message": jsonc_message}
         logger.warning("OpenCode provider model save failed for %s/%s: %s", pid, model_id, exc, exc_info=True)
         return {"ok": False, "message": str(exc)}
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18606,12 +18766,15 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
             logger_instance=logger,
         )
     except Exception as exc:
+        jsonc_message = _opencode_jsonc_write_message(exc)
+        if jsonc_message is not None:
+            return {"ok": False, "message": jsonc_message}
         logger.warning("OpenCode provider model delete failed for %s/%s: %s", pid, mid, exc, exc_info=True)
         return {"ok": False, "message": str(exc)}
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18629,6 +18792,14 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 _BASE_URL_UNCHANGED: object = object()
 
 
+def _opencode_jsonc_write_message(exc: BaseException) -> str | None:
+    from vibe.opencode_config import OpenCodeJsoncWriteUnsupportedError
+
+    if isinstance(exc, OpenCodeJsoncWriteUnsupportedError):
+        return backend_t("command.setup.opencodeJsoncManualUpdate", _configured_backend_language())
+    return None
+
+
 def _has_active_v2_opencode_credential(
     provider_id: str,
     *,
@@ -18640,6 +18811,9 @@ def _has_active_v2_opencode_credential(
 
 
 async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool) -> dict:
+    from modules.agents.opencode.client import PROTOCOL_V2
+    from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
+
     has_v2_creds = await asyncio.to_thread(
         _has_active_v2_opencode_credential,
         provider_id,
@@ -18647,22 +18821,54 @@ async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool)
     )
     if not (has_v1_entry or has_v2_creds):
         return {"ok": True, "attempted": False}
-    result = await _delete_opencode_provider_auth_async(provider_id)
-    if (
-        result.get("ok")
-        and has_v2_creds
-        and await asyncio.to_thread(
-            _has_active_v2_opencode_credential,
-            provider_id,
-            strict=True,
-        )
-    ):
+    if has_v2_creds:
+        result = await _delete_opencode_provider_auth_async(provider_id)
+        if (
+            result.get("ok")
+            and await asyncio.to_thread(
+                _has_active_v2_opencode_credential,
+                provider_id,
+                strict=True,
+            )
+        ):
+            return {
+                "ok": False,
+                "attempted": True,
+                "message": backend_t("command.setup.opencodeDisconnectUnconfirmed", _configured_backend_language()),
+            }
+        return {**result, "attempted": True}
+
+    try:
+        lease = await _opencode_lease("provider auth removal")
+    except Exception as exc:
+        logger.warning("No OpenCode generation to remove %s auth: %s", provider_id, exc)
+        return {
+            "ok": False,
+            "attempted": True,
+            "message": backend_t("command.setup.opencodeUnavailable", _configured_backend_language()),
+        }
+    if lease is None:
+        if await _opencode_cli_major_version_async() == 2:
+            return {"ok": True, "attempted": False}
+        return {
+            "ok": False,
+            "attempted": True,
+            "message": backend_t("command.setup.opencodeDisabled", _configured_backend_language()),
+        }
+    try:
+        if getattr(lease.server, "protocol", None) == PROTOCOL_V2:
+            return {"ok": True, "attempted": False}
+        removed = await lease.server.remove_provider_auth(provider_id)
+    except OpenCodeV2CredentialReadError as exc:
+        logger.warning("OpenCode auth removal read failed for %s: %s", provider_id, exc)
         return {
             "ok": False,
             "attempted": True,
             "message": backend_t("command.setup.opencodeDisconnectUnconfirmed", _configured_backend_language()),
         }
-    return {**result, "attempted": True}
+    finally:
+        await lease.release()
+    return {"ok": True, "removed": removed is not False, "attempted": True}
 
 
 async def _opencode_cli_major_version_async() -> int | None:
@@ -18839,6 +19045,9 @@ async def _save_opencode_provider_auth_async(
                     logger_instance=logger,
                 )
         except Exception as exc:
+            jsonc_message = _opencode_jsonc_write_message(exc)
+            if jsonc_message is not None:
+                return {"ok": False, "message": jsonc_message}
             logger.warning("OpenCode provider settings persist failed for %s: %s", provider_id, exc)
             return {"ok": False, "message": f"Provider settings persistence failed: {exc}"}
 
@@ -18933,7 +19142,7 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     # separate ``restart`` key so the UI can show "saved, but daemon
     # refresh failed" when applicable.
     try:
-        result["restart"] = restart_backend("opencode")
+        result["restart"] = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         logger.warning("OpenCode auto-restart after save failed for %s: %s", provider_id, exc)
         result["restart"] = {"ok": False, "message": str(exc)}
@@ -19026,7 +19235,7 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
     pid = provider_id.strip()
     try:
         from vibe.opencode_config import (
-            read_opencode_provider_auth_entries,
+            ensure_opencode_config_path_writable,
             remove_opencode_provider_api_key,
         )
 
@@ -19036,8 +19245,13 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             logger_instance=logger,
         )
         has_config_key = pid in state.config_api_key_ids
+        if has_config_key:
+            ensure_opencode_config_path_writable(state.probe.path)
         removed_auth = False
-        result = await _revoke_opencode_native_login(pid, has_v1_entry=pid in state.auth_entries)
+        result = await _revoke_opencode_native_login(
+            pid,
+            has_v1_entry=pid in state.auth_entries,
+        )
         attempted = result.pop("attempted", False)
         if result.get("ok"):
             removed_auth = attempted and bool(result.get("removed", True))
@@ -19056,6 +19270,9 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
     except Exception as exc:
         from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
 
+        jsonc_message = _opencode_jsonc_write_message(exc)
+        if jsonc_message is not None:
+            return {"ok": False, "message": jsonc_message}
         logger.warning("OpenCode delete-auth failed for %s: %s", provider_id, exc, exc_info=True)
         if isinstance(exc, OpenCodeV2CredentialReadError):
             return {
@@ -19080,7 +19297,7 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             )
 
     try:
-        result["restart"] = restart_backend("opencode")
+        result["restart"] = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         logger.warning("OpenCode auto-restart after delete failed for %s: %s", provider_id, exc)
         result["restart"] = {"ok": False, "message": str(exc)}
@@ -19676,7 +19893,12 @@ def _skills_error_message(exc, context, project_id):
 
 
 async def _skills_guarded(call, *, user_context=None, project_id=None):
-    askill = resolve_cli_path("askill")
+    from core.folder_health import read_folder
+
+    # Discovery can include npm's own five-second prefix query.
+    askill = await read_folder(
+        None, lambda: resolve_cli_path("askill"), timeout=8, opaque_key=(resolve_cli_path, "askill"),
+    )
     if not askill:
         return {"ok": False, "error": {"code": "askill_not_found", "message": "askill CLI not found on PATH"}}
     from core.services import skills as skills_service
@@ -19934,17 +20156,21 @@ async def upload_skill_zip(
         shutil.rmtree(workdir, ignore_errors=True)
         return {"ok": False, "error": {"code": "bad_zip", "message": f"could not extract archive: {exc}"}}
 
-    preview = await _skills_guarded(
-        lambda askill, svc: svc.preview_source(
-            askill,
-            unpack,
-            project_dir=project_dir,
-            project_id=project_id,
+    try:
+        preview = await _skills_guarded(
+            lambda askill, svc: svc.preview_source(
+                askill,
+                unpack,
+                project_dir=project_dir,
+                project_id=project_id,
+                user_context=context,
+            ),
             user_context=context,
-        ),
-        user_context=context,
-        project_id=project_id,
-    )
+            project_id=project_id,
+        )
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
     if preview.get("ok"):
         preview["dir"] = unpack
     else:

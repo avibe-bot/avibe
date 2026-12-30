@@ -89,10 +89,10 @@ describe('voice hardware settings', () => {
     await renderPage('member', 'en', '/settings/experimental');
     await screen.findByText('Information cocoon');
     expect(screen.queryByText('Voice hardware')).toBeNull();
-    expect(screen.queryByText('Restore points')).toBeNull();
+    expect(screen.getByText('Restore points')).toBeTruthy();
     cleanup();
     await renderPage('member');
-    await screen.findByTestId('general-settings');  // Redirected out of Owner-only Experimental.
+    await screen.findByTestId('general-settings');  // Redirected out of Owner-only Voice hardware.
     expect(calls()).not.toContain(`GET ${BASE}`);
     cleanup();
     await renderPage('owner', 'en', '/settings/experimental');
@@ -191,6 +191,9 @@ describe('voice hardware settings', () => {
     await renderPage('owner');
     fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
     const first = await screen.findByLabelText('Digit 1 of 6');
+    // Whose word the device carries is said before Bind is pressed, and stays said once it is paired.
+    const speaks = 'What is said to the device goes straight into this partner’s chat, and the partner acts on it. Whoever speaks near the device is taken for you.';
+    expect(screen.getByText(speaks).compareDocumentPosition(screen.getByRole('button', { name: 'Bind' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(screen.getByText('No digits on the screen?'));
     expect(screen.getByText(OTA)).toBeTruthy();  // The full address, copyable, never truncated.
     fireEvent.paste(first, { clipboardData: { getData: () => '000000' } });
@@ -207,6 +210,7 @@ describe('voice hardware settings', () => {
     fireEvent.change(screen.getByLabelText('Who answers'), { target: { value: 'helper' } });
     fireEvent.click(screen.getByRole('button', { name: 'Bind' }));
     expect(await screen.findByText('Paired device')).toBeTruthy();
+    expect(screen.getByText(speaks)).toBeTruthy();
     expect(screen.getByText('02:00:00:00:00:01')).toBeTruthy();
     expect(screen.queryByText('042137')).toBeNull();
   });
@@ -232,6 +236,40 @@ describe('voice hardware settings', () => {
     expect(await screen.findByText('Pair a device')).toBeTruthy();
   });
 
+  it('an unconfirmed start says so and re-reads the status, which shows the listener running', async () => {
+    let state = installed();
+    routeApi({
+      [`GET ${BASE}`]: () => answer(state),
+      // The Controller may have started it before the answer was lost; only status can tell.
+      [`POST ${BASE}/listener`]: () => {
+        state = installed({ running: true, ota_address: OTA });
+        return answer({ ok: false, error: 'listener_unconfirmed' }, 504);
+      },
+    });
+    await renderPage('owner');
+    fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
+    expect(await screen.findByText(en.settings.experimental.voicebox.errors.listenerUnconfirmed)).toBeTruthy();
+    expect(await screen.findByLabelText('Digit 1 of 6')).toBeTruthy();  // The re-read status is shown.
+    expect(calls().filter((call) => call.includes('voicebox'))).toEqual([`GET ${BASE}`, `POST ${BASE}/listener`, `GET ${BASE}`]);
+    expect(screen.getByText(en.settings.experimental.voicebox.errors.listenerUnconfirmed)).toBeTruthy();
+  });
+
+  it.each([
+    ['caller_unverified', 'callerUnverified'],
+    ['listener_not_desired', 'listenerNotDesired'],
+    ['listener_unverified', 'listenerUnverified'],
+    ['listener_already_running', 'listenerAlreadyRunning'],
+  ] as const)('names a %s start refusal and re-reads the status', async (code, key) => {
+    routeApi({
+      [`GET ${BASE}`]: () => answer(installed()),
+      [`POST ${BASE}/listener`]: () => answer({ ok: false, error: code }, 409),
+    });
+    await renderPage('owner');
+    fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
+    expect(await screen.findByText(en.settings.experimental.voicebox.errors[key])).toBeTruthy();
+    await waitFor(() => expect(calls().filter((call) => call === `GET ${BASE}`)).toHaveLength(2));
+  });
+
   it('disables who-answers while running and shows the reason', async () => {
     routeApi({ [`GET ${BASE}`]: () => answer(installed({ running: true, paired: true, binding, ota_address: OTA })) });
     await renderPage('owner');
@@ -245,6 +283,21 @@ describe('voice hardware settings', () => {
     plugin: { state: 'missing', source: 'shipped', version: null, download_size: null }, bots, ...overrides,
   });
   const notInstalled = (overrides: Record<string, unknown> = {}) => ({ installed: false, reason: null, ...common(overrides) });
+
+  it.each([
+    ['switched off', notInstalled({ enabled: false }), 'switch', 'Turn on voice hardware'],
+    ['not installed', notInstalled(), 'button', 'Install'],
+    ['not connected', { ...common(), ...installed() }, 'button', 'Turn on'],
+    ['waiting for a code', { ...common(), ...installed({ running: true, ota_address: OTA }) }, 'button', 'Bind'],
+    ['paired and stopped', { ...common(), ...installed({ paired: true, binding }) }, 'button', 'Turn on'],
+    ['paired and on', { ...common(), ...installed({ running: true, paired: true, binding, ota_address: OTA }) }, 'button', 'Stop'],
+  ])('says once, before the press, where recordings go: %s', async (_state, status, role, name) => {
+    routeApi({ [`GET ${BASE}`]: () => answer(status) });
+    await renderPage('owner');
+    const press = await screen.findByRole(role, { name });
+    const note = screen.getByText(/what you say to it is recorded and goes through avibe\.bot to a speech provider .* may include your Health data/);
+    expect(note.compareDocumentPosition(press) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 
   it('turns voice hardware on from the page, then offers the install', async () => {
     let state = notInstalled({ enabled: false });

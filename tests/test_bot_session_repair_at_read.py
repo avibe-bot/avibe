@@ -79,7 +79,7 @@ def test_live_custom_by_name_removed_then_deleted_agent_cannot_give_away_its_tra
     sid = bot.session_id
     mid = message(bots, sid, "only the original Writer's")
     change(bots, sid, status="archived", session_anchor=f"archived:{sid}")
-    code, payload, store = _agent_run(paths.get_vibe_remote_dir(), capsys, ["--bot", bot.handle, "--message", "hello"])
+    code, payload, store = _agent_run(paths.get_vibe_remote_dir(), capsys, [], to=bot.handle)
     assert code == 0, payload
     assert store.get_run(payload["run"]["id"])["session_id"] == sid
     assert row(bots, sid)["status"] == "active"
@@ -94,8 +94,8 @@ def test_live_custom_by_name_removed_then_deleted_agent_cannot_give_away_its_tra
         before = row(bots, sid)
         with pytest.raises(sessions.MainSessionArchivedError):
             bots.ensure_home(bot)  # Stale object, including the old ID/name.
-        code, payload, _ = _agent_run(paths.get_vibe_remote_dir(), capsys, ["--bot", "writer", "--message", "no"])
-        assert (code, payload["code"]) == (1, "bot_not_found")
+        code, payload, _ = _agent_run(paths.get_vibe_remote_dir(), capsys, [], to="writer")
+        assert (code, payload["code"]) == (1, "unknown_address")
         with bots.engine.connect() as conn:
             assert sid not in [b.session_id for b in list_visible_bots_in(conn)]
             assert conn.execute(select(messages.c.session_id, messages.c.content_text).where(messages.c.id == mid)).one() == (

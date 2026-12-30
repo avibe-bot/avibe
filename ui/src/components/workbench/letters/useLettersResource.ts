@@ -38,6 +38,8 @@ export interface UseLettersResourceOptions<
   read: (signal?: AbortSignal) => Promise<TSnapshot>;
   event: 'mailboxes' | 'friends';
   shouldRefetchOnRefusal?: (refusal: TRefusal) => boolean;
+  /** Caller-side opt-out (e.g. skip fetching outside partner chats). Defaults to true. */
+  enabled?: boolean;
 }
 
 interface ReadTicket {
@@ -125,14 +127,16 @@ export function useMountedRef(): React.RefObject<boolean> {
 export function useLettersResource<
   TSnapshot extends LettersAvailabilityShape,
   TRefusal extends { error: string },
->({ read, event, shouldRefetchOnRefusal }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
+>({ read, event, shouldRefetchOnRefusal, enabled: callerEnabled = true }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
   const api = useContext(ApiContext);
   const { letters, capabilities } = useInstanceAuthorization();
   const routeSurfaceActive = useRouteSurfaceActive();
-  const lettersEnabled = letters === true && capabilities.is_instance_owner === true;
+  const lettersEnabled = callerEnabled && letters === true && capabilities.is_instance_owner === true;
 
   const [rawSnapshot, setRawSnapshot] = useState<TSnapshot | null>(null);
+  const [rawSnapshotVersion, setRawSnapshotVersion] = useState(0);
   const [rawLoadError, setRawLoadError] = useState(false);
+  const [rawRefreshError, setRawRefreshError] = useState(false);
   const [rawForbidden, setRawForbidden] = useState(false);
   const [pendingMarksStore] = useState(createPendingMarksStore);
   const pendingMarks = useSyncExternalStore(
@@ -147,6 +151,8 @@ export function useLettersResource<
   const routeSurfaceActiveRef = useLatestRef(routeSurfaceActive);
   const mountedRef = useMountedRef();
   const snapshotRef = useRef<TSnapshot | null>(null);
+  const snapshotVersionRef = useRef(0);
+  const freshReadRef = useRef<{ since: number } | null>(null);
   const lifecycleRef = useRef(0);
   const generationRef = useRef(0);
   const failedRetriesRef = useRef(0);
@@ -165,6 +171,7 @@ export function useLettersResource<
 
   const snapshot = lettersEnabled ? rawSnapshot : null;
   const loadError = lettersEnabled ? rawLoadError : false;
+  const refreshError = lettersEnabled ? rawRefreshError : false;
   const forbidden = lettersEnabled ? rawForbidden : false;
   const loading = lettersEnabled && snapshot === null && !loadError && !forbidden;
   const activePendingMarks = lettersEnabled ? pendingMarks : EMPTY_MARKS;
@@ -206,12 +213,16 @@ export function useLettersResource<
       if (!isCurrent(ticket.lifecycle, ticket.gen)) return;
       if (isTransientUnavailable(next.available, next.reason)) {
         if (snapshotRef.current === null) setRawLoadError(true);
+        else setRawRefreshError(true);
         scheduleFailedRetry();
         return;
       }
       failedRetriesRef.current = 0;
+      snapshotVersionRef.current += 1;
+      setRawSnapshotVersion(snapshotVersionRef.current);
       setRawSnapshot(next);
       setRawLoadError(false);
+      setRawRefreshError(false);
       setRawForbidden(false);
     },
     [isCurrent, scheduleFailedRetry],
@@ -226,9 +237,11 @@ export function useLettersResource<
         setRawForbidden(true);
         setRawSnapshot(null);
         setRawLoadError(false);
+        setRawRefreshError(false);
         return;
       }
       if (snapshotRef.current === null) setRawLoadError(true);
+      else setRawRefreshError(true);
       scheduleFailedRetry();
     },
     [isCurrent, scheduleFailedRetry],
@@ -253,6 +266,19 @@ export function useLettersResource<
     gatherRef.current?.noteDirectRun();
     return runRead();
   }, [lettersEnabledRef, routeSurfaceActiveRef, runRead]);
+
+  // Coalesced refresh for callers that appeared after `seenVersion`: one shared read
+  // serves every waiting caller until an authoritative answer arrives or fails.
+  const requestFreshAfter = useCallback((seenVersion: number): void => {
+    if (!lettersEnabledRef.current) return;
+    if (snapshotVersionRef.current > seenVersion) return;
+    if (freshReadRef.current && freshReadRef.current.since >= seenVersion) return;
+    const entry = { since: seenVersion };
+    freshReadRef.current = entry;
+    void refresh().finally(() => {
+      if (freshReadRef.current === entry) freshReadRef.current = null;
+    });
+  }, [lettersEnabledRef, refresh]);
 
   // Register this hook's immediate `refresh` so own actions update sibling hooks at once.
   useEffect(() => {
@@ -284,6 +310,7 @@ export function useLettersResource<
       lifecycleRef.current += 1;
       generationRef.current += 1;
       failedRetriesRef.current = 0;
+      freshReadRef.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
       inFlightRef.current.clear();
@@ -370,11 +397,12 @@ export function useLettersResource<
           return (value === undefined ? { ok: true } : { ok: true, data: value }) as LettersActionResult<TData, TRefusal>;
         } catch (err) {
           const isApiError = err instanceof LettersApiError;
+          const isServerAnswer = isApiError && !err.noServerAnswer;
           const refusal: TRefusal =
             isApiError ? (err.refusal as TRefusal) : ({ error: 'later' } as TRefusal);
-          // Re-read on refusal codes that stale local state, and on deadline/network failures
-          // where nobody knows whether the server received the action.
-          if (isSameLifecycle(startLifecycle) && (!isApiError || shouldRefetchRef.current?.(refusal))) {
+          // Re-read on refusal codes that stale local state, and on any failure without a server
+          // refusal (timeout, network drop, 502 HTML, bare 503, broken 200).
+          if (isSameLifecycle(startLifecycle) && (!isServerAnswer || shouldRefetchRef.current?.(refusal))) {
             notifyMountedHooks(event);
           }
           return { ok: false, refusal };
@@ -412,11 +440,14 @@ export function useLettersResource<
     available: enabled && (snapshot?.available ?? true),
     reason: enabled ? reason : null,
     snapshot: enabled ? snapshot : null,
+    snapshotVersion: rawSnapshotVersion,
     loaded: enabled && snapshot !== null,
     loading,
     loadError,
+    refreshError,
     pendingMarks: activePendingMarks,
     refresh,
+    requestFreshAfter,
     act,
   };
 }

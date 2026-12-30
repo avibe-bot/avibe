@@ -29,7 +29,7 @@ import {
   type TopicChange,
   type TopicState,
 } from './state';
-import type { MoveResult, TopicPlace, TopicRowData } from './types';
+import type { MoveResult, TopicPlace, TopicRowData, TopicSearchParams, TopicSearchRow } from './types';
 import type { TopicListAnswer, TopicPageAnswer } from './wire';
 
 // The one list as the server has it: its reads, what the stream says between them,
@@ -37,9 +37,8 @@ import type { TopicListAnswer, TopicPageAnswer } from './wire';
 // hands over here wherever it reads today, while the switch is on; with the switch
 // off nothing in this file runs. The rules of the list itself are in `state.ts`.
 
-/** Rows a place opens with. */
+/** Rows a place (root or an open Project) opens with. */
 const FIRST_ROWS = STORED_ROWS;
-const FIRST_ROOT_ROWS = 5;
 /** Rows a "load more" brings. */
 const MORE_ROWS = 30;
 /** The most rows one request answers per place. */
@@ -177,7 +176,7 @@ export function createTopicListSource() {
     for (const [key, group] of Object.entries(list.state.groups)) {
       const had = before.groups[key]?.sessions?.length ?? 0;
       const has = group.sessions?.length ?? 0;
-      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows(key)) dueList();
+      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows()) dueList();
     }
   };
 
@@ -211,13 +210,13 @@ export function createTopicListSource() {
   const countedSince = (read: number) => list.kept.some((entry) => entry.at > read && entry.counts);
 
   const shows = (key: string) => key === ROOT || host.isOpen(key);
-  const firstRows = (key: string) => (key === ROOT ? FIRST_ROOT_ROWS : FIRST_ROWS);
+  const firstRows = () => FIRST_ROWS;
   const windowOf = (key: string) => list.windows.get(key) ?? 0;
   const windowChanged = (key: string) => list.windows.set(key, windowOf(key) + 1);
   /** The length a place is read at: the one it has, painted rows aside. */
   const lengthOf = (key: string) => {
     const group = list.state.groups[key];
-    return Math.max(firstRows(key), group?.painted ? 0 : group?.sessions?.length ?? 0);
+    return Math.max(firstRows(), group?.painted ? 0 : group?.sessions?.length ?? 0);
   };
 
   // ── Reads ───────────────────────────────────────────────────────────────────
@@ -530,18 +529,21 @@ export function createTopicListSource() {
       if (pinned && listed && !heldRow(list.state, id)) isMissing(id, keyOf(place));
       return;
     }
-    if (data.event === 'created') {
-      // ``restored`` is this page's own word for a chat brought back into view.
-      if (heldRow(before, id) || !(listed || data.restored)) return;
+    if (data.event === 'created' || data.event === 'restored') {
+      // ``restored`` is either the server's archive-restore event or this page's
+      // own marker for a chat brought back into view.
+      const restored = data.event === 'restored' || Boolean(data.restored);
+      if (heldRow(before, id) || !(listed || restored)) return;
       list.left.delete(id);
-      if (!data.restored && !shows(keyOf(place))) return outdate(keyOf(place));
+      if (!restored && !shows(keyOf(place))) return outdate(keyOf(place));
+      if (restored && listed && !shows(keyOf(place))) outdate(keyOf(place));
       change(expectTopic(id, listed ? place : undefined));
       dueRow(id);
       return;
     }
-    // Input, a Show Page event, or output with nobody replying: only the time moved.
+    // Input or a Show Page event, which may be the last words of the chat, or work that nobody sees: no ``sentence``.
     if (!listed || data.sorted_at === undefined) return;
-    change(answerTopic(id, { sortedAt: data.sorted_at }));
+    change(answerTopic(id, { sentence: data.sentence, sortedAt: data.sorted_at }));
     spoke(id, keyOf(place), data.sorted_at);
   };
 
@@ -693,8 +695,8 @@ export function createTopicListSource() {
       const rows = sessions ?? [];
       pages[key] = {
         // As many as a first read brings, so that its answer does not change the height.
-        rows: rows.slice(0, firstRows(key)).map(({ unread: _unread, ...row }) => row),
-        more: !!cursor || rows.length > firstRows(key),
+        rows: rows.slice(0, firstRows()).map(({ unread: _unread, ...row }) => row),
+        more: !!cursor || rows.length > firstRows(),
         total: total ?? rows.length,
       };
     }
@@ -752,6 +754,19 @@ export function createTopicListSource() {
     if (had.state !== list.state || had.moves.size > 0) host.publish(list.state, list.shownMoves);
   };
 
+  const search = async ({ q = '', limit = 12, exclude }: TopicSearchParams = {}): Promise<TopicSearchRow[]> => {
+    const mine = list;
+    try {
+      const answer = await host.api().searchTopicList({ q, limit, exclude });
+      return mine === list ? answer.rows : [];
+    } catch (error) {
+      if (mine === list && isDisabled(error)) {
+        host.refused();
+      }
+      throw error;
+    }
+  };
+
   return {
     /** The provider this source reads for, as it is now; before anything else. */
     connect(next: TopicListHost) {
@@ -763,6 +778,7 @@ export function createTopicListSource() {
     tell,
     readList,
     readPlace,
+    search,
     onActivity,
     onInboxRow,
     onUnread,

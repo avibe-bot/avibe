@@ -9,6 +9,59 @@ from traceback import walk_tb
 from core.mobile_health_contract import METRICS, MobileError
 
 logger = logging.getLogger(__name__)
+_CAUSES = {
+    'schedule_proof': frozenset('''no_witness refresh_no_witness witness_read_failed service_not_owner health_repaired
+        witness_read_busy reservation_busy stage_busy publish_busy
+        reservation_not_owner reservation_scope_changed reservation_no_subject reservation_failed
+        stage_no_generation stage_no_witness stage_bad_directory stage_failed publish_identity_invalid
+        publish_scope_changed publish_rejected publish_subject_changed publish_superseded publish_expired publish_failed
+        ipc_timeout ipc_transport_error ipc_os_error ipc_unavailable ipc_http_error ipc_invalid_response'''.split()),
+    'live_owner': frozenset('''cloud_reset credentials_missing config_missing local_io_error invalid_value
+        unexpected_source instance_mismatch permissions_cache permissions_redirect permissions_invalid_response
+        permissions_instance_mismatch permissions_not_paired permissions_pairing_changed permissions_error
+        permissions_get_timeout permissions_get_proxy permissions_get_connection permissions_get_request_error
+        permissions_get_http_408 permissions_get_http_425 permissions_get_http_429 permissions_get_http_4xx
+        permissions_get_http_5xx'''.split()),
+}
+_cause_times: dict[str, list] = {}
+
+
+def log_device_cause(site: str, cause: str = 'unknown', *, status=None, error=None, kinds=None) -> None:
+    """Process-local evidence only. Never attach backend or device values to a refusal."""
+    try:
+        if type(site) is not str or site not in _CAUSES:
+            site = 'unknown'
+        if kinds:
+            cause = next((key for cls, key in kinds.items() if isinstance(error, cls)), cause)
+            if cause == 'permissions_invalid_response':
+                if error.args == ('permissions_backend_redirect_blocked',):
+                    cause = 'permissions_redirect'
+                elif error.args == ('permissions_instance_mismatch',):
+                    cause = 'permissions_instance_mismatch'
+        if type(status) is int and status >= 400:
+            suffix = str(status) if status in (408, 425, 429) else '5xx' if status >= 500 else '4xx'
+            cause = 'permissions_get_http_' + suffix
+        if type(cause) is not str or cause not in _CAUSES.get(site, ()):
+            cause = 'unknown'
+    except Exception:
+        cause = 'unknown'
+    try:
+        window = _cause_times.setdefault(cause, [float('-inf'), 0])
+        now = time.monotonic()
+        if now - window[0] < 30:
+            window[1] += 1
+            return
+        held = window[1]
+        window[:] = now, 0
+        extra = ''
+        if cause.endswith('_failed') and error is not None:
+            name = type(error).__name__
+            extra = ' error=' + (name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', name) else 'other')
+        emit = logger.info if cause.endswith('_busy') else logger.warning
+        emit('device_cause site=%s cause=%s suppressed=%d%s', site, cause, held, extra)
+    except Exception:
+        pass
+
 _CODES = frozenset({
     'claim_mismatch', 'contract_unsupported', 'device_revoked', 'device_unauthorized',
     'device_unavailable', 'grant_retired', 'history_conflict', 'incomplete_window',

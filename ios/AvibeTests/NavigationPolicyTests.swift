@@ -582,10 +582,12 @@ final class NavigationPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(configuration.applicationNameForUserAgent, "AvibeiOS/1.2.3")
-        XCTAssertEqual(configuration.userContentController.userScripts.count, 1)
+        XCTAssertEqual(configuration.userContentController.userScripts.count, 2)
+        for userScript in configuration.userContentController.userScripts {
+            XCTAssertEqual(userScript.injectionTime, .atDocumentStart)
+            XCTAssertTrue(userScript.isForMainFrameOnly)
+        }
         let script = configuration.userContentController.userScripts[0]
-        XCTAssertEqual(script.injectionTime, .atDocumentStart)
-        XCTAssertTrue(script.isForMainFrameOnly)
         XCTAssertTrue(script.source.contains(#""instanceOrigin""#))
         XCTAssertTrue(script.source.contains(instance.host))
         XCTAssertTrue(script.source.contains(#""contract":1"#))
@@ -3226,6 +3228,396 @@ final class NavigationPolicyTests: XCTestCase {
     }
 
     @MainActor
+    private func screenEdgePanRecognizers(
+        in rootView: UIView,
+        includeSubviews: Bool
+    ) -> [(view: UIView, recognizer: UIScreenEdgePanGestureRecognizer)] {
+        var result: [(view: UIView, recognizer: UIScreenEdgePanGestureRecognizer)] = []
+        func collect(from view: UIView) {
+            for recognizer in view.gestureRecognizers ?? [] {
+                if let edgePan = recognizer as? UIScreenEdgePanGestureRecognizer {
+                    result.append((view, edgePan))
+                }
+            }
+            if includeSubviews {
+                for subview in view.subviews {
+                    collect(from: subview)
+                }
+            }
+        }
+        collect(from: rootView)
+        return result
+    }
+
+    @MainActor
+    private func describeScreenEdgePanRecognizers(in webView: WKWebView) -> String {
+        let all = screenEdgePanRecognizers(in: webView, includeSubviews: true)
+        if all.isEmpty {
+            return "none"
+        }
+        return all.map { entry in
+            let owner = entry.view === webView
+                ? "webView"
+                : "subview(\(type(of: entry.view)))"
+            return "\(owner):edges=\(entry.recognizer.edges.rawValue):enabled=\(entry.recognizer.isEnabled)"
+        }.joined(separator: ", ")
+    }
+
+    @MainActor
+    private func assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+        in webView: WKWebView,
+        context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let summary = describeScreenEdgePanRecognizers(in: webView)
+        XCTAssertTrue(
+            webView.allowsBackForwardNavigationGestures,
+            "\(context): expected allowsBackForwardNavigationGestures == true (\(summary))",
+            file: file,
+            line: line
+        )
+        let direct = screenEdgePanRecognizers(in: webView, includeSubviews: false)
+            .map(\.recognizer)
+        let leftDirect = direct.filter { $0.edges == .left }
+        let rightDirect = direct.filter { $0.edges == .right }
+        XCTAssertFalse(
+            leftDirect.isEmpty,
+            "\(context): expected WebKit left-edge UIScreenEdgePanGestureRecognizer on webView (\(summary))",
+            file: file,
+            line: line
+        )
+        // On iOS 27.2 WebKit attaches two left-edge recognizers (the active edge
+        // swipe and a disabled content-swipe recognizer), so require at least one
+        // enabled left-edge recognizer rather than every one enabled.
+        XCTAssertTrue(
+            leftDirect.contains(where: \.isEnabled),
+            "\(context): expected an enabled left-edge Back recognizer (\(summary))",
+            file: file,
+            line: line
+        )
+        // Fail loudly if WebKit stops attaching a right-edge UIScreenEdgePanGestureRecognizer
+        // directly on WKWebView so any WebKit change is caught immediately.
+        XCTAssertFalse(
+            rightDirect.isEmpty,
+            "\(context): expected WebKit right-edge UIScreenEdgePanGestureRecognizer on webView (\(summary))",
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(
+            rightDirect.allSatisfy { !$0.isEnabled },
+            "\(context): expected every right-edge Forward recognizer on webView to be disabled (\(summary))",
+            file: file,
+            line: line
+        )
+        let allEnabledRight = screenEdgePanRecognizers(in: webView, includeSubviews: true)
+            .map(\.recognizer)
+            .filter { $0.edges == .right && $0.isEnabled }
+        XCTAssertTrue(
+            allEnabledRight.isEmpty,
+            "\(context): found enabled right-edge recognizer in webView hierarchy (\(summary))",
+            file: file,
+            line: line
+        )
+    }
+
+    @MainActor
+    func testPrimaryBackGestureDisablesRightEdgeForwardAcrossHistoryAuthNewDocumentAndRestart() async throws {
+        let instanceServer = try LocalHTTPServer { request in
+            let title: String
+            switch request.path {
+            case "/returned":
+                title = "Instance returned"
+            case "/second":
+                title = "Instance second"
+            case "/third":
+                title = "Instance third"
+            default:
+                title = "Instance start"
+            }
+            return LocalHTTPResponse.html(
+                "<!doctype html><title>\(title)</title><p>\(request.path)</p>"
+            )
+        }
+        let authServer = try LocalHTTPServer { _ in
+            LocalHTTPResponse.html(
+                "<!doctype html><title>Consent</title>"
+            )
+        }
+        let instanceBaseURL = try await instanceServer.start()
+        let authBaseURL = try await authServer.start()
+        defer {
+            instanceServer.stop()
+            authServer.stop()
+        }
+        let instanceOrigin = try XCTUnwrap(
+            WebOrigin(url: instanceBaseURL, requiresHTTPS: false)
+        )
+        let authOrigin = try XCTUnwrap(
+            WebOrigin(url: authBaseURL, requiresHTTPS: false)
+        )
+        let policy = NavigationPolicy(
+            instanceOrigins: [instanceOrigin],
+            authenticationOrigins: [authOrigin]
+        )
+        let controller = makeRuntimeController(
+            instanceOrigin: instanceOrigin,
+            navigationPolicy: policy
+        )
+        let window = host(controller)
+        defer {
+            window.isHidden = true
+        }
+        let webView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Instance start", in: webView)
+        XCTAssertFalse(webView.allowsBackForwardNavigationGestures)
+        XCTAssertTrue(
+            screenEdgePanRecognizers(in: webView, includeSubviews: true)
+                .map(\.recognizer)
+                .filter(\.isEnabled)
+                .isEmpty
+        )
+
+        // 1. Eligible SPA back item, then Back so a live forward item exists.
+        _ = try await webView.evaluateJavaScript(
+            """
+            history.pushState({idx: 1}, "", "/inbox");
+            history.pushState({idx: 2}, "", "/chat/ses_1");
+            """
+        )
+        try await waitUntil("SPA back item enabled gesture") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/inbox"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "eligible SPA back item"
+        )
+
+        XCTAssertNotNil(webView.goBack())
+        try await waitUntil("Back returned to /inbox with live forward item") {
+            webView.url?.path == "/inbox"
+                && webView.backForwardList.forwardItem?.url.path == "/chat/ses_1"
+                && webView.backForwardList.backItem?.url.path == "/"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after Back with live forward item"
+        )
+
+        // 2. Blocked by authentication history and forced Back, then allowed again.
+        webView.load(
+            URLRequest(url: authBaseURL.appendingPathComponent("consent"))
+        )
+        try await waitForTitle("Consent", in: webView)
+        webView.load(
+            URLRequest(url: instanceBaseURL.appendingPathComponent("returned"))
+        )
+        try await waitForTitle("Instance returned", in: webView)
+        try await waitUntil("Auth back item recorded") {
+            WebOrigin(
+                url: webView.backForwardList.backItem?.url
+                    ?? URL(fileURLWithPath: "/"),
+                requiresHTTPS: false
+            ) == authOrigin
+        }
+        XCTAssertFalse(webView.allowsBackForwardNavigationGestures)
+        XCTAssertNotNil(webView.goBack())
+        try await waitUntil("Refused auth back returned to instance") {
+            webView.url.flatMap { WebOrigin(url: $0, requiresHTTPS: false) } == instanceOrigin
+        }
+        XCTAssertFalse(webView.allowsBackForwardNavigationGestures)
+
+        _ = try await webView.evaluateJavaScript(
+            "history.pushState({idx: 3}, '', '/returned-topic')"
+        )
+        try await waitUntil("Gesture re-enabled after blocked auth back") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/returned"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "re-enabled after blocked auth back"
+        )
+        XCTAssertNotNil(webView.goBack())
+        try await waitUntil("Back worked after blocked auth back recovery") {
+            webView.url?.path == "/returned"
+        }
+
+        // 3. New documents.
+        webView.load(
+            URLRequest(url: instanceBaseURL.appendingPathComponent("second"))
+        )
+        try await waitForTitle("Instance second", in: webView)
+        try await waitUntil("New document /second enabled gesture") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/returned"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after new document /second"
+        )
+
+        webView.load(
+            URLRequest(url: instanceBaseURL.appendingPathComponent("third"))
+        )
+        try await waitForTitle("Instance third", in: webView)
+        try await waitUntil("New document /third kept gesture enabled") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/second"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after new document /third (true -> true)"
+        )
+
+        // 4. After a web content process restart.
+        controller.webViewWebContentProcessDidTerminate(webView)
+        try await waitForTitle("Instance start", in: webView)
+        try await waitUntil("Restarted document kept eligible back item") {
+            webView.allowsBackForwardNavigationGestures
+                && webView.backForwardList.backItem?.url.path == "/third"
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after web content process restart"
+        )
+        XCTAssertNotNil(webView.goBack())
+        try await waitForTitle("Instance third", in: webView)
+        try await waitUntil("Back after restart settled on /third") {
+            webView.url?.path == "/third"
+                && webView.backForwardList.backItem?.url.path == "/second"
+                && webView.allowsBackForwardNavigationGestures
+        }
+        assertPrimaryLeftBackEnabledAndRightForwardDisabled(
+            in: webView,
+            context: "after Back following web content process restart"
+        )
+    }
+
+    @MainActor
+    func testWebKitAttachesEdgeRecognizersImmediatelyAndChildWindowKeepsBothOff() async throws {
+        // Establish where and when WebKit attaches its back/forward recognizers on this SDK.
+        let rawWebView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        XCTAssertFalse(rawWebView.allowsBackForwardNavigationGestures)
+        rawWebView.allowsBackForwardNavigationGestures = true
+        let immediateSummary = describeScreenEdgePanRecognizers(in: rawWebView)
+        let directImmediate = screenEdgePanRecognizers(in: rawWebView, includeSubviews: false)
+            .map(\.recognizer)
+        let immediateLeft = directImmediate.filter { $0.edges == .left }
+        let immediateRight = directImmediate.filter { $0.edges == .right }
+        print("[WEBKIT_GESTURE_PROBE] immediate=\(immediateSummary)")
+        XCTAssertFalse(
+            immediateLeft.isEmpty,
+            "Expected immediate left-edge recognizer on WKWebView (\(immediateSummary))"
+        )
+        XCTAssertTrue(
+            immediateLeft.contains(where: \.isEnabled),
+            "Expected an enabled immediate left-edge recognizer (\(immediateSummary))"
+        )
+        XCTAssertFalse(
+            immediateRight.isEmpty,
+            "Expected immediate right-edge recognizer on WKWebView (\(immediateSummary))"
+        )
+        XCTAssertTrue(
+            immediateRight.contains(where: \.isEnabled),
+            "Expected an enabled immediate right-edge recognizer before shell disables it (\(immediateSummary))"
+        )
+
+        // Verify toggling false -> true attaches recognizers synchronously too.
+        immediateRight.forEach { $0.isEnabled = false }
+        rawWebView.allowsBackForwardNavigationGestures = false
+        rawWebView.allowsBackForwardNavigationGestures = true
+        let afterToggleSummary = describeScreenEdgePanRecognizers(in: rawWebView)
+        let afterToggleRight = screenEdgePanRecognizers(in: rawWebView, includeSubviews: false)
+            .map(\.recognizer)
+            .filter { $0.edges == .right }
+        print("[WEBKIT_GESTURE_PROBE] afterToggle=\(afterToggleSummary)")
+        XCTAssertFalse(
+            afterToggleRight.isEmpty,
+            "Expected right-edge recognizer on WKWebView after false -> true toggle (\(afterToggleSummary))"
+        )
+
+        // Verify a child window keeps both recognizers off even with SPA history.
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/child":
+                return LocalHTTPResponse.html("<!doctype html><title>Child</title>")
+            default:
+                return LocalHTTPResponse.html(
+                    """
+                    <!doctype html>
+                    <title>Workbench</title>
+                    <button id="open-child" onclick="window.open('/child', '_blank')">Open child</button>
+                    """
+                )
+            }
+        }
+        let baseURL = try await server.start()
+        defer {
+            server.stop()
+        }
+        let instanceOrigin = try XCTUnwrap(
+            WebOrigin(url: baseURL, requiresHTTPS: false)
+        )
+        let controller = makeRuntimeController(instanceOrigin: instanceOrigin)
+        let window = host(controller)
+        defer {
+            window.isHidden = true
+        }
+        let primary = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primary)
+
+        _ = try await primary.evaluateJavaScript(
+            "document.querySelector('#open-child').click()"
+        )
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Child popup presented") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        defer {
+            popupNavigation?.dismiss(animated: false)
+        }
+        let popupController = try XCTUnwrap(popupNavigation?.topViewController)
+        var childWebView: WKWebView?
+        try await waitUntil("Child WebView mounted") {
+            guard
+                let popupView = popupController.viewIfLoaded,
+                popupView.window != nil,
+                let child = popupView.subviews.compactMap({ $0 as? WKWebView }).first
+            else {
+                return false
+            }
+            childWebView = child
+            return true
+        }
+        let child = try XCTUnwrap(childWebView)
+        try await waitForTitle("Child", in: child)
+        _ = try await child.evaluateJavaScript(
+            """
+            history.pushState({idx: 1}, "", "/child-step-1");
+            history.pushState({idx: 2}, "", "/child-step-2");
+            """
+        )
+        try await waitUntil("Child history updated") {
+            child.backForwardList.backItem?.url.path == "/child-step-1"
+        }
+        XCTAssertFalse(child.allowsBackForwardNavigationGestures)
+        let childEnabledEdges = screenEdgePanRecognizers(in: child, includeSubviews: true)
+            .map(\.recognizer)
+            .filter(\.isEnabled)
+        XCTAssertTrue(
+            childEnabledEdges.isEmpty,
+            "Child window must keep both edge gestures off (\(describeScreenEdgePanRecognizers(in: child)))"
+        )
+    }
+
+    @MainActor
     func testAccountBridgeTransitionDoesNotRecreateReleasedRuntimeWebView() async throws {
         for (method, params) in [
             ("app.showAccount", "{}"),
@@ -4438,7 +4830,14 @@ final class NavigationPolicyTests: XCTestCase {
             if await condition() {
                 return
             }
-            try await Task.sleep(for: .milliseconds(50))
+            // Use libdispatch's main-queue timer rather than Task.sleep, which
+            // has fired 100–392 s late on CI simulators (see WebKitReadiness).
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) {
+                    continuation.resume()
+                }
+            }
+            try Task.checkCancellation()
         }
         XCTFail(
             "\(description) did not become true within \(timeout).",
@@ -5070,6 +5469,45 @@ private extension Result where Failure == NativeBridgeError {
 
 @MainActor
 private final class WebViewDelegateProbe: NSObject, WKNavigationDelegate, WKUIDelegate {}
+
+final class ShakeToUndoTests: XCTestCase {
+    @MainActor
+    func testAShakeOffersUndoOnlyWhileTheAppsOwnKeyboardIsUp() {
+        let application = UIApplication.shared
+        let before = application.applicationSupportsShakeToEdit
+        defer { application.applicationSupportsShakeToEdit = before }
+        application.applicationSupportsShakeToEdit = true
+
+        let center = NotificationCenter()
+        let shakeToUndo = ShakeToUndo()
+        shakeToUndo.start(center: center)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit, "off from the start")
+
+        let show = UIResponder.keyboardWillShowNotification
+        let hide = UIResponder.keyboardWillHideNotification
+        let another = [UIResponder.keyboardIsLocalUserInfoKey: false]
+        let own = [UIResponder.keyboardIsLocalUserInfoKey: true]
+        center.post(name: show, object: nil, userInfo: another)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit, "another process's keyboard")
+        center.post(name: show, object: nil, userInfo: own)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit)
+        center.post(name: hide, object: nil, userInfo: another)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit, "another process's keyboard")
+        center.post(name: hide, object: nil, userInfo: own)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit)
+    }
+
+    /// The App starts it at launch, on UIKit's own notifications.
+    @MainActor
+    func testTheAppFollowsItsKeyboard() {
+        let application = UIApplication.shared
+        defer { NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil) }
+        NotificationCenter.default.post(name: UIResponder.keyboardWillShowNotification, object: nil)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit)
+        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit)
+    }
+}
 
 final class FormAccessoryBarTests: XCTestCase {
     private let instance = WebOrigin.parseConfigured("https://alice-app.avibe.bot")!
@@ -6437,6 +6875,1147 @@ extension NavigationPolicyTests {
         XCTAssertTrue(afterLocal.hasPrefix(#"[null,[],[],"#), afterLocal)
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(requests.count, 0)
+    }
+
+    func testNavigationResponseDispositionTable() {
+        struct Case {
+            let status: Int?
+            let isAttachment: Bool
+            let canShowMIMEType: Bool
+            let expected: NavigationResponseDisposition
+        }
+
+        let cases: [Case] = [
+            // 200 OK
+            Case(status: 200, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 200, isAttachment: false, canShowMIMEType: false, expected: .download),
+            Case(status: 200, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: 200, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // 204 No Content
+            Case(status: 204, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 204, isAttachment: false, canShowMIMEType: false, expected: .download),
+            Case(status: 204, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: 204, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // 399 / 400 boundary
+            Case(status: 399, isAttachment: false, canShowMIMEType: false, expected: .download),
+            Case(status: 400, isAttachment: false, canShowMIMEType: false, expected: .fail),
+            Case(status: 400, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 400, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // 404 Not Found
+            Case(status: 404, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 404, isAttachment: false, canShowMIMEType: false, expected: .fail),
+            Case(status: 404, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: 404, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // 500 Internal Server Error
+            Case(status: 500, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: 500, isAttachment: false, canShowMIMEType: false, expected: .fail),
+            Case(status: 500, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: 500, isAttachment: true, canShowMIMEType: false, expected: .download),
+            // No HTTP response (blob:, data:, etc.)
+            Case(status: nil, isAttachment: false, canShowMIMEType: true, expected: .allow),
+            Case(status: nil, isAttachment: false, canShowMIMEType: false, expected: .download),
+            Case(status: nil, isAttachment: true, canShowMIMEType: true, expected: .download),
+            Case(status: nil, isAttachment: true, canShowMIMEType: false, expected: .download),
+        ]
+
+        for row in cases {
+            XCTAssertEqual(
+                NavigationPolicy.responseDisposition(
+                    httpStatusCode: row.status,
+                    isAttachment: row.isAttachment,
+                    canShowMIMEType: row.canShowMIMEType
+                ),
+                row.expected,
+                "status=\(String(describing: row.status)) attachment=\(row.isAttachment) canShow=\(row.canShowMIMEType)"
+            )
+        }
+    }
+
+    @MainActor
+    func testErrorResponseInPopupShowsFailureViewRetriesAndDoesNotDownload() async throws {
+        let attempts = LockedCounter()
+        let server = try LocalHTTPServer { request in
+            if request.path == "/show/123/point" {
+                let n = attempts.next()
+                if n == 1 {
+                    // First 404; Try Again should reach the server again.
+                    return LocalHTTPResponse(
+                        status: 404,
+                        headers: [
+                            ("X-Content-Type-Options", "nosniff"),
+                            ("Cache-Control", "max-age=60"),
+                        ],
+                        body: Data()
+                    )
+                }
+                if n == 2 {
+                    return LocalHTTPResponse(
+                        status: 404,
+                        headers: [
+                            ("X-Content-Type-Options", "nosniff"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        body: Data()
+                    )
+                }
+                return .html(
+                    "<!doctype html><html><head><title>Recovered</title></head><body><h1>Recovered</h1></body></html>",
+                    headers: [("Cache-Control", "no-store")]
+                )
+            }
+            return .html("""
+                <!doctype html>
+                <html>
+                <head><title>Workbench</title></head>
+                <body>
+                  <a id="open-missing" href="/show/123/point?form=b" target="_blank" rel="noopener noreferrer nofollow">Open</a>
+                </body>
+                </html>
+                """)
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-missing').click()"
+        )
+
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Popup navigation controller appears") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        let nav = try XCTUnwrap(popupNavigation)
+        let popupController = try XCTUnwrap(nav.topViewController)
+
+        // Confirm the presented failure view never stalls the main actor (< 1 s).
+        try await waitUntil("Failure hosting controller attached") {
+            popupController.children.contains { $0 is UIHostingController<PopupLoadFailureView> }
+        }
+        let clock = ContinuousClock()
+        let heartbeatEnd = clock.now.advanced(by: .seconds(1))
+        var lastTick = clock.now
+        var maxHeartbeatGapMs: Double = 0
+        while clock.now < heartbeatEnd {
+            try await Task.sleep(for: .milliseconds(20))
+            let now = clock.now
+            let elapsed = lastTick.duration(to: now)
+            let gapMs = Double(elapsed.components.seconds) * 1000.0
+                + Double(elapsed.components.attoseconds) / 1e15
+            if gapMs > maxHeartbeatGapMs { maxHeartbeatGapMs = gapMs }
+            lastTick = now
+        }
+        XCTAssertLessThan(
+            maxHeartbeatGapMs,
+            3000.0,
+            "Popup failure view must not stall the main actor (max gap \(maxHeartbeatGapMs) ms)."
+        )
+
+        let expectedHost = try XCTUnwrap(baseURL.host)
+        var failureHosting: UIHostingController<PopupLoadFailureView>?
+        try await waitUntil("Popup shows failure view for failed host") {
+            guard let hosting = popupController.children
+                .compactMap({ $0 as? UIHostingController<PopupLoadFailureView> })
+                .first,
+                !hosting.view.isHidden
+            else {
+                return false
+            }
+            failureHosting = hosting
+            return hosting.rootView.targetName == expectedHost && hosting.rootView.canRetry
+        }
+        let hosting = try XCTUnwrap(failureHosting)
+
+        // Wait briefly to confirm no share sheet or external browser opens.
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertNil(
+            nav.presentedViewController,
+            "An error response must not present a share sheet or external browser."
+        )
+        let childWebView = try XCTUnwrap(
+            popupController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        XCTAssertTrue(
+            childWebView.accessibilityElementsHidden,
+            "VoiceOver should not traverse the blank WebView under the failure view."
+        )
+        XCTAssertEqual(popupController.navigationItem.title, expectedHost)
+        XCTAssertEqual(
+            popupController.navigationItem.leftBarButtonItem?.title,
+            String(localized: "common.done")
+        )
+        XCTAssertEqual(
+            popupController.navigationItem.rightBarButtonItem?.title,
+            String(localized: "browser.open_in_safari")
+        )
+        XCTAssertEqual(popupController.navigationItem.rightBarButtonItem?.isEnabled, true)
+
+        // Capture light and dark appearances of the presented popup sheet.
+        for (style, name) in [
+            (UIUserInterfaceStyle.light, "popup-load-failure-light"),
+            (UIUserInterfaceStyle.dark, "popup-load-failure-dark"),
+        ] {
+            window.overrideUserInterfaceStyle = style
+            nav.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            let attachment = XCTAttachment(image: snapshot(of: window))
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        window.overrideUserInterfaceStyle = .unspecified
+
+        // First "Try Again" hits another 404: the failure view returns.
+        hosting.rootView.retry()
+
+        try await waitUntil("Failed retry hits server again and keeps failure view visible") {
+            attempts.count >= 2
+                && !hosting.view.isHidden
+                && hosting.rootView.targetName == expectedHost
+                && hosting.rootView.canRetry
+                && childWebView.accessibilityElementsHidden
+        }
+
+        // Second "Try Again" succeeds and clears the failure overlay.
+        hosting.rootView.retry()
+
+        try await waitForTitle("Recovered", in: childWebView)
+        XCTAssertEqual(attempts.count, 3)
+        XCTAssertFalse(childWebView.accessibilityElementsHidden)
+        XCTAssertTrue(
+            hosting.view.isHidden,
+            "Failure overlay should clear after retry commits."
+        )
+    }
+
+    @MainActor
+    func testPopupLoadFailureViewAccessibilitySpacingAndLargeText() async throws {
+        // Pure SwiftUI view check with no WKWebView alive while accessibility
+        // automation is toggled on and off.
+        let restoreAutomation = try enableAccessibilityAutomation()
+        defer { restoreAutomation() }
+
+        let forbiddenBody = String(localized: "browser.error.body")
+        let defaultHost = UIHostingController(
+            rootView: PopupLoadFailureView(
+                targetName: "alice-app.avibe.bot",
+                canRetry: true,
+                retry: {}
+            )
+            .environment(\.locale, Locale(identifier: "en"))
+        )
+        let defaultWindow = try await makeHomeIndicatorWindow(rootViewController: defaultHost)
+        defer {
+            defaultWindow.rootViewController = nil
+            defaultWindow.isHidden = true
+        }
+        var titleElement: NSObject?
+        var retryElement: NSObject?
+        try await waitUntil("PopupLoadFailureView renders default title and Retry") {
+            defaultHost.view.layoutIfNeeded()
+            let items = self.accessibilityItems(in: defaultHost.view)
+            titleElement = items.first { $0.label == "Couldn't open alice-app.avibe.bot" }?.object
+            retryElement = items.first { $0.label == "Try Again" }?.object
+            return titleElement != nil && retryElement != nil
+        }
+        let shownLabels = accessibilityItems(in: defaultHost.view).map(\.label)
+        XCTAssertFalse(
+            shownLabels.contains(forbiddenBody),
+            "Popup failure view must not show connection error copy: \(shownLabels)"
+        )
+        let titleControl = try XCTUnwrap(titleElement)
+        let retryButtonForSpacing = try XCTUnwrap(retryElement)
+        XCTAssertTrue(
+            retryButtonForSpacing.accessibilityTraits.contains(.button),
+            "Retry control must expose the .button VoiceOver trait."
+        )
+        let titleToRetryGap = retryButtonForSpacing.accessibilityFrame.minY
+            - titleControl.accessibilityFrame.maxY
+        print(String(format: "[SPACING] popup_title_to_retry_pt=%.1f", titleToRetryGap))
+        XCTAssertGreaterThanOrEqual(
+            titleToRetryGap,
+            15.0,
+            "Expected ~16 pt between title and Try Again (got \(titleToRetryGap) pt)."
+        )
+        XCTAssertLessThanOrEqual(
+            titleToRetryGap,
+            26.0,
+            "Unexpectedly large gap between title and Try Again (got \(titleToRetryGap) pt)."
+        )
+        defaultWindow.rootViewController = nil
+        defaultWindow.isHidden = true
+
+        // Verify both languages and Large Text (Dynamic Type) layout & reachability.
+        for (language, wantTitle, wantRetry) in [
+            ("en", "Couldn't open alice-app.avibe.bot", "Try Again"),
+            ("zh-Hans", "无法打开 alice-app.avibe.bot", "重试"),
+        ] {
+            var largeTextRetried = 0
+            let hosting = UIHostingController(
+                rootView: PopupLoadFailureView(
+                    targetName: "alice-app.avibe.bot",
+                    canRetry: true,
+                    retry: { largeTextRetried += 1 }
+                )
+                .environment(\.locale, Locale(identifier: language))
+                .environment(\.dynamicTypeSize, .accessibility3)
+            )
+            let previewWindow = try await makeHomeIndicatorWindow(rootViewController: hosting)
+            defer {
+                previewWindow.rootViewController = nil
+                previewWindow.isHidden = true
+            }
+            var largeRetryElement: NSObject?
+            try await waitUntil("[\(language)] PopupLoadFailureView renders localized labels") {
+                hosting.view.layoutIfNeeded()
+                let items = self.accessibilityItems(in: hosting.view)
+                let hasTitle = items.contains { $0.label == wantTitle }
+                largeRetryElement = items.first { $0.label == wantRetry }?.object
+                return hasTitle && largeRetryElement != nil
+            }
+            let retryControl = try XCTUnwrap(largeRetryElement)
+            XCTAssertTrue(retryControl.accessibilityTraits.contains(.button))
+            let scrollView = try XCTUnwrap(
+                findScrollView(in: hosting.view),
+                "[\(language)] PopupLoadFailureView must host content in a scroll view for Large Text"
+            )
+            scrollView.layoutIfNeeded()
+            let screenFrame = retryControl.accessibilityFrame
+            XCTAssertGreaterThan(screenFrame.width, 0)
+            XCTAssertGreaterThan(screenFrame.height, 0)
+            let frameInWindow = previewWindow.convert(screenFrame, from: nil)
+            let frameInScroll = scrollView.convert(frameInWindow, from: previewWindow)
+            XCTAssertGreaterThan(frameInScroll.width, 0)
+            XCTAssertGreaterThan(frameInScroll.height, 0)
+            XCTAssertGreaterThanOrEqual(
+                frameInScroll.minY,
+                -1,
+                "[\(language)] Retry frame minY \(frameInScroll) must lie inside scroll content \(scrollView.contentSize)"
+            )
+            XCTAssertLessThanOrEqual(
+                frameInScroll.maxY,
+                max(scrollView.contentSize.height, scrollView.bounds.height) + 1,
+                "[\(language)] Retry frame maxY \(frameInScroll) must lie inside scroll content \(scrollView.contentSize)"
+            )
+            XCTAssertGreaterThanOrEqual(frameInScroll.minX, -1)
+            XCTAssertLessThanOrEqual(
+                frameInScroll.maxX,
+                max(scrollView.contentSize.width, scrollView.bounds.width) + 1
+            )
+            XCTAssertTrue(retryControl.accessibilityActivate())
+            XCTAssertEqual(largeTextRetried, 1, "[\(language)] Retry must be reachable at Large Text")
+            XCTAssertGreaterThan(hosting.view.bounds.height, 0)
+        }
+    }
+
+    @MainActor
+    func testErrorResponseInPopupWithCommittedPageShowsAlertKeepsPageAndRepeatTapWorks() async throws {
+        let brokenAttempts = LockedCounter()
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/page":
+                return .html("""
+                    <!doctype html>
+                    <html>
+                    <head><title>Committed Page</title></head>
+                    <body>
+                      <input id="note" type="text" value="" />
+                      <a id="broken" href="/show/broken/point">Broken</a>
+                    </body>
+                    </html>
+                    """, headers: [("Cache-Control", "no-store")])
+            case "/show/broken/point":
+                let n = brokenAttempts.next()
+                if n == 1 {
+                    return LocalHTTPResponse(
+                        status: 404,
+                        headers: [
+                            ("X-Content-Type-Options", "nosniff"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        body: Data()
+                    )
+                }
+                return .html(
+                    "<!doctype html><html><head><title>Loaded After Repeat Tap</title></head><body>OK</body></html>",
+                    headers: [("Cache-Control", "no-store")]
+                )
+            default:
+                return .html("""
+                    <!doctype html><html><head><title>Workbench</title></head><body>
+                      <a id="open-page" href="/page" target="_blank" rel="noopener noreferrer nofollow">Open</a>
+                    </body></html>
+                    """)
+            }
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        // Open popup and let it commit a real page.
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-page').click()"
+        )
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Popup presented") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        let nav = try XCTUnwrap(popupNavigation)
+        let popupController = try XCTUnwrap(nav.topViewController)
+        let childWebView = try XCTUnwrap(
+            popupController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Committed Page", in: childWebView)
+        try await waitUntil("Popup presentation settled") { !nav.isBeingPresented }
+
+        // Type into a field on the committed page.
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#note').value = 'keep me'"
+        )
+
+        let expectedHost = try XCTUnwrap(baseURL.host)
+        let expectedTitle = String(
+            format: String(
+                localized: LocalizedStringResource("runtime.open.phase.failed.named")
+            ),
+            expectedHost
+        )
+        let expectedDismiss = String(
+            localized: LocalizedStringResource("runtime.open.timeout.dismiss")
+        )
+
+        // Tap broken link (attempt 1 -> 404): single-button Dismiss alert appears, page stays, no full overlay.
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#broken').click()"
+        )
+        var alert: UIAlertController?
+        try await waitUntil("Alert appears on committed popup") {
+            alert = popupController.presentedViewController as? UIAlertController
+            return alert != nil
+        }
+        let firstAlert = try XCTUnwrap(alert)
+        XCTAssertEqual(firstAlert.title, expectedTitle)
+        XCTAssertNil(firstAlert.message)
+        XCTAssertEqual(firstAlert.actions.map(\.title), [expectedDismiss])
+        XCTAssertTrue(
+            popupController.children.isEmpty,
+            "Popup with a committed page must not add a full-screen failure overlay."
+        )
+        // Wait for WebKit's provisional navigation cancellation to roll the URL back to /page.
+        try await waitUntil("Child WebView URL returns to /page after cancelled 404") {
+            childWebView.url?.path == "/page"
+        }
+        XCTAssertEqual(popupController.navigationItem.rightBarButtonItem?.isEnabled, true)
+
+        // Dismiss the alert once its presentation animation has settled: committed page and typed field stay untouched.
+        try await waitUntil("First alert presentation settled") { !firstAlert.isBeingPresented }
+        let dismissAction = try XCTUnwrap(firstAlert.actions.first { $0.title == expectedDismiss })
+        try await invokeAlertAction(dismissAction, on: firstAlert, presenter: popupController)
+        let noteAfterDismiss = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#note').value"
+        ) as? String
+        XCTAssertEqual(noteAfterDismiss, "keep me")
+        let titleAfterDismiss = try await childWebView.evaluateJavaScript("document.title") as? String
+        XCTAssertEqual(titleAfterDismiss, "Committed Page")
+
+        // Capture long-host single-button alert in English light, Chinese light, and English dark,
+        // verifying Dismiss / 关闭 stays on one line and whole.
+        let longHostURL = try XCTUnwrap(
+            URL(string: "https://a-rather-long-instance-name-for-a-test-app.avibe.bot/show/1/point?form=b")
+        )
+        for (language, style, name, expectedButton) in [
+            ("en", UIUserInterfaceStyle.light, "popup-committed-page-alert-en-light", "Dismiss"),
+            ("zh-Hans", UIUserInterfaceStyle.light, "popup-committed-page-alert-zh-light", "关闭"),
+            ("en", UIUserInterfaceStyle.dark, "popup-committed-page-alert-en-dark", "Dismiss"),
+        ] {
+            window.overrideUserInterfaceStyle = style
+            let longAlert = PopupLoadFailureAlert.make(
+                for: longHostURL,
+                locale: Locale(identifier: language),
+                onDismiss: {}
+            )
+            popupController.present(longAlert, animated: false)
+            try await waitUntil("[\(name)] long-host alert presented") {
+                popupController.presentedViewController === longAlert && !longAlert.isBeingPresented
+            }
+            longAlert.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+
+            let labels = allLabels(in: longAlert.view)
+            let buttonLabel = try XCTUnwrap(
+                labels.first { $0.text == expectedButton },
+                "[\(name)] missing alert button label \(expectedButton) in \(labels.compactMap(\.text))"
+            )
+            XCTAssertGreaterThanOrEqual(
+                buttonLabel.bounds.width,
+                buttonLabel.intrinsicContentSize.width - 1.0,
+                "[\(name)] button \(expectedButton) was truncated: width=\(buttonLabel.bounds.width) intrinsic=\(buttonLabel.intrinsicContentSize.width)"
+            )
+            XCTAssertLessThanOrEqual(
+                buttonLabel.bounds.height,
+                buttonLabel.font.lineHeight * 1.5,
+                "[\(name)] button \(expectedButton) wrapped onto multiple lines: height=\(buttonLabel.bounds.height) lineHeight=\(buttonLabel.font.lineHeight)"
+            )
+
+            let attachment = XCTAttachment(image: snapshot(of: window))
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+
+            longAlert.dismiss(animated: false)
+            try await waitUntil("[\(name)] long-host alert dismissed") {
+                popupController.presentedViewController == nil
+            }
+        }
+        window.overrideUserInterfaceStyle = .unspecified
+
+        // Tapping the link again after Dismiss works and loads the recovered page.
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#broken').click()"
+        )
+        try await waitForTitle("Loaded After Repeat Tap", in: childWebView)
+        XCTAssertEqual(brokenAttempts.count, 2)
+    }
+
+    @MainActor
+    func testPrimaryProcessTerminationDiscardsPopupWithPresentedAlert() async throws {
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/page":
+                return .html("""
+                    <!doctype html>
+                    <html>
+                    <head><title>Committed Page</title></head>
+                    <body>
+                      <a id="broken" href="/show/broken/point">Broken</a>
+                    </body>
+                    </html>
+                    """, headers: [("Cache-Control", "no-store")])
+            case "/show/broken/point":
+                return LocalHTTPResponse(
+                    status: 404,
+                    headers: [
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data()
+                )
+            default:
+                return .html("""
+                    <!doctype html><html><head><title>Workbench</title></head><body>
+                      <a id="open-page" href="/page" target="_blank" rel="noopener noreferrer nofollow">Open</a>
+                    </body></html>
+                    """)
+            }
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        // 1. Committed popup with HTTP error alert up -> primary process terminates -> nothing left presented.
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-page').click()"
+        )
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Popup 1 presented") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        var nav = try XCTUnwrap(popupNavigation)
+        var popupController = try XCTUnwrap(nav.topViewController)
+        var childWebView = try XCTUnwrap(
+            popupController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Committed Page", in: childWebView)
+        try await waitUntil("Popup 1 presentation settled") { !nav.isBeingPresented }
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#broken').click()"
+        )
+        try await waitUntil("HTTP error alert presented on popup 1") {
+            popupController.presentedViewController is UIAlertController
+        }
+        try await waitUntil("HTTP error alert presentation settled") {
+            popupController.presentedViewController?.isBeingPresented == false
+        }
+        controller.webViewWebContentProcessDidTerminate(primaryWebView)
+        try await waitUntil("Nothing presented after primary termination with HTTP error alert") {
+            controller.presentedViewController == nil
+        }
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        // 2. Committed popup with page's own JavaScript alert up -> primary process terminates -> nothing left presented.
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-page').click()"
+        )
+        popupNavigation = nil
+        try await waitUntil("Popup 2 presented") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        nav = try XCTUnwrap(popupNavigation)
+        popupController = try XCTUnwrap(nav.topViewController)
+        childWebView = try XCTUnwrap(
+            popupController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Committed Page", in: childWebView)
+        try await waitUntil("Popup 2 presentation settled") { !nav.isBeingPresented }
+        _ = try await childWebView.evaluateJavaScript(
+            "setTimeout(() => alert('from page'), 0)"
+        )
+        try await waitUntil("JS alert presented on popup 2") {
+            popupController.presentedViewController is UIAlertController
+        }
+        try await waitUntil("JS alert presentation settled") {
+            popupController.presentedViewController?.isBeingPresented == false
+        }
+        controller.webViewWebContentProcessDidTerminate(primaryWebView)
+        try await waitUntil("Nothing presented after primary termination with JS alert") {
+            controller.presentedViewController == nil
+        }
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        // 3. Two dialogs stacked (HTTP error alert + page confirm() on top of it) ->
+        //    primary process terminates -> presenter dismisses popup and both dialogs together.
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-page').click()"
+        )
+        popupNavigation = nil
+        try await waitUntil("Popup 3 presented") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        nav = try XCTUnwrap(popupNavigation)
+        popupController = try XCTUnwrap(nav.topViewController)
+        childWebView = try XCTUnwrap(
+            popupController.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Committed Page", in: childWebView)
+        try await waitUntil("Popup 3 presentation settled") { !nav.isBeingPresented }
+        _ = try await childWebView.evaluateJavaScript(
+            "document.querySelector('#broken').click()"
+        )
+        try await waitUntil("HTTP error alert presented on popup 3") {
+            popupController.presentedViewController is UIAlertController
+        }
+        let lowerAlert = try XCTUnwrap(popupController.presentedViewController as? UIAlertController)
+        try await waitUntil("Lower alert presentation settled") {
+            !lowerAlert.isBeingPresented
+        }
+        _ = try await childWebView.evaluateJavaScript(
+            "setTimeout(() => confirm('stacked'), 0)"
+        )
+        try await waitUntil("Stacked confirm() alert presented above HTTP error alert") {
+            lowerAlert.presentedViewController is UIAlertController
+        }
+        try await waitUntil("Upper confirm() alert presentation settled") {
+            lowerAlert.presentedViewController?.isBeingPresented == false
+        }
+        controller.webViewWebContentProcessDidTerminate(primaryWebView)
+        try await waitUntil("Nothing presented after primary termination with stacked alerts") {
+            controller.presentedViewController == nil
+        }
+    }
+
+    @MainActor
+    func testClosingUpperNestedPopupLeavesLowerPopupUsableAndClosable() async throws {
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/lower":
+                return .html("""
+                    <!doctype html>
+                    <html>
+                    <head><title>Lower Popup</title></head>
+                    <body>
+                      <input id="lower-input" type="text" value="" />
+                      <a id="open-upper" href="/upper" target="_blank" rel="noopener noreferrer nofollow">Upper</a>
+                    </body>
+                    </html>
+                    """, headers: [("Cache-Control", "no-store")])
+            case "/upper":
+                return .html(
+                    "<!doctype html><html><head><title>Upper Popup</title></head><body>Upper</body></html>",
+                    headers: [("Cache-Control", "no-store")]
+                )
+            default:
+                return .html("""
+                    <!doctype html><html><head><title>Workbench</title></head><body>
+                      <a id="open-lower" href="/lower" target="_blank" rel="noopener noreferrer nofollow">Lower</a>
+                    </body></html>
+                    """)
+            }
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        // Open lower popup from Workbench.
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-lower').click()"
+        )
+        var lowerNav: UINavigationController?
+        try await waitUntil("Lower popup presented") {
+            lowerNav = controller.presentedViewController as? UINavigationController
+            return lowerNav != nil
+        }
+        let nav1 = try XCTUnwrap(lowerNav)
+        let lowerController = try XCTUnwrap(nav1.topViewController)
+        var lowerWebView: WKWebView?
+        try await waitUntil("Lower popup WebView attached") {
+            guard let view = lowerController.viewIfLoaded, view.window != nil,
+                  let webView = view.subviews.compactMap({ $0 as? WKWebView }).first
+            else {
+                return false
+            }
+            lowerWebView = webView
+            return true
+        }
+        let lowerWV = try XCTUnwrap(lowerWebView)
+        try await waitForTitle("Lower Popup", in: lowerWV)
+        try await waitUntil("Lower popup presentation settled") { !nav1.isBeingPresented }
+        _ = try await lowerWV.evaluateJavaScript(
+            "document.querySelector('#lower-input').value = 'still alive'"
+        )
+
+        // Open upper popup from lower popup.
+        _ = try await lowerWV.evaluateJavaScript(
+            "document.querySelector('#open-upper').click()"
+        )
+        var upperNav: UINavigationController?
+        try await waitUntil("Upper nested popup presented") {
+            upperNav = nav1.presentedViewController as? UINavigationController
+            return upperNav != nil
+        }
+        let nav2 = try XCTUnwrap(upperNav)
+        let upperController = try XCTUnwrap(nav2.topViewController)
+        var upperWebView: WKWebView?
+        try await waitUntil("Upper popup WebView attached") {
+            guard let view = upperController.viewIfLoaded, view.window != nil,
+                  let webView = view.subviews.compactMap({ $0 as? WKWebView }).first
+            else {
+                return false
+            }
+            upperWebView = webView
+            return true
+        }
+        try await waitForTitle("Upper Popup", in: try XCTUnwrap(upperWebView))
+        try await waitUntil("Upper popup presentation settled") { !nav2.isBeingPresented }
+
+        // Tap Done on the upper popup: upper goes away, lower stays standing and usable.
+        let upperDone = try XCTUnwrap(upperController.navigationItem.leftBarButtonItem)
+        let upperAction = try XCTUnwrap(upperDone.action)
+        _ = (upperDone.target as AnyObject?)?.perform(upperAction, with: upperDone)
+        try await waitUntil("Upper popup closed while lower remains") {
+            nav1.presentedViewController == nil && controller.presentedViewController === nav1
+        }
+        let survived = try await lowerWV.evaluateJavaScript(
+            "document.querySelector('#lower-input').value"
+        ) as? String
+        XCTAssertEqual(survived, "still alive")
+
+        // Tap Done on the lower popup: closes cleanly.
+        let lowerDone = try XCTUnwrap(lowerController.navigationItem.leftBarButtonItem)
+        let lowerAction = try XCTUnwrap(lowerDone.action)
+        _ = (lowerDone.target as AnyObject?)?.perform(lowerAction, with: lowerDone)
+        try await waitUntil("Lower popup closed cleanly") {
+            controller.presentedViewController == nil
+        }
+    }
+
+    @MainActor
+    func testClosingPopupDuringRetryIgnoresLateResponse() async throws {
+        let attempts = LockedCounter()
+        let retryRequestArrived = FixtureEvent(description: "retry request reached server before headers")
+        let releaseRetry = DispatchSemaphore(value: 0)
+        let server = try LocalHTTPServer { request in
+            if request.path == "/show/slow/point" {
+                let n = attempts.next()
+                if n == 1 {
+                    return LocalHTTPResponse(
+                        status: 404,
+                        headers: [
+                            ("X-Content-Type-Options", "nosniff"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        body: Data()
+                    )
+                }
+                // Hold BEFORE returning headers so the 404 genuinely arrives after the popup closes.
+                retryRequestArrived.signal()
+                releaseRetry.wait()
+                return LocalHTTPResponse(
+                    status: 404,
+                    headers: [
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data()
+                )
+            }
+            return .html("""
+                <!doctype html><html><head><title>Workbench</title></head><body>
+                  <a id="open-slow" href="/show/slow/point" target="_blank" rel="noopener noreferrer nofollow">Open</a>
+                </body></html>
+                """)
+        }
+        let baseURL = try await server.start()
+        defer { releaseRetry.signal(); server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let controller = makeRuntimeController(
+            instanceOrigin: origin,
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin])
+        )
+        let window = try await makeHomeIndicatorWindow(rootViewController: controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            _ = controller.invalidateForAccountTransition()
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let primaryWebView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Workbench", in: primaryWebView)
+
+        _ = try await primaryWebView.evaluateJavaScript(
+            "document.querySelector('#open-slow').click()"
+        )
+        var popupNavigation: UINavigationController?
+        try await waitUntil("Popup appears") {
+            popupNavigation = controller.presentedViewController as? UINavigationController
+            return popupNavigation != nil
+        }
+        let nav = try XCTUnwrap(popupNavigation)
+        let popupController = try XCTUnwrap(nav.topViewController)
+        var failureHosting: UIHostingController<PopupLoadFailureView>?
+        try await waitUntil("Popup shows failure view with Retry") {
+            guard let hosting = popupController.children
+                .compactMap({ $0 as? UIHostingController<PopupLoadFailureView> })
+                .first,
+                !hosting.view.isHidden,
+                hosting.rootView.canRetry
+            else {
+                return false
+            }
+            failureHosting = hosting
+            return true
+        }
+
+        // Start retry; server holds before headers while we close the popup.
+        try XCTUnwrap(failureHosting).rootView.retry()
+        await fulfillment(of: [retryRequestArrived.expectation], timeout: 15)
+
+        try await waitUntil("Popup presentation settled before dismiss") { !nav.isBeingPresented }
+        let done = try XCTUnwrap(popupController.navigationItem.leftBarButtonItem)
+        let doneAction = try XCTUnwrap(done.action)
+        _ = (done.target as AnyObject?)?.perform(doneAction, with: done)
+        try await waitUntil("Popup dismissed") {
+            controller.presentedViewController == nil && !nav.isBeingDismissed
+        }
+        releaseRetry.signal()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(
+            controller.presentedViewController,
+            "Closing popup during retry must ignore the late response."
+        )
+    }
+
+    @MainActor
+    func testUserNavigationErrorDuringStaleReplacementStillEndsAsFailed() async throws {
+        let cached = "<!doctype html><title>cached</title>"
+        let rootLoads = LockedCounter()
+        let releaseReplacement = DispatchSemaphore(value: 0)
+        // LocalHTTPServer sends up to 65,536 body bytes with the headers, so A
+        // is not held before commit; user navigation B starts in the turn after
+        // A starts and normally wins the race, verified by cacheRemoved == 1
+        // and no non-cache .committed before B fails.
+        let replacementBody = Data("<!doctype html><title>replaced</title>".utf8)
+        let server = try LocalHTTPServer { request in
+            switch request.path {
+            case "/api/session":
+                return .json(#"{"authenticated":true}"#)
+            case "/":
+                let n = rootLoads.next()
+                if n == 1 {
+                    return .html("<!doctype html><title>new build</title>")
+                }
+                return LocalHTTPResponse(
+                    status: 200,
+                    headers: [
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: replacementBody,
+                    bodyRelease: releaseReplacement
+                )
+            case "/user-missing":
+                return LocalHTTPResponse(
+                    status: 404,
+                    headers: [
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    body: Data()
+                )
+            default:
+                return .status(404)
+            }
+        }
+        let baseURL = try await server.start()
+        defer { releaseReplacement.signal(); server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+        let page = RuntimeCachedPage(
+            url: origin.url,
+            headers: ["Content-Type": "text/html; charset=utf-8"],
+            body: Data(cached.utf8),
+            capturedAt: Date()
+        )
+        var events: [RuntimeNavigationEvent] = []
+        var failCallbacks = 0
+        var cacheRemoved = 0
+        var startedUserNavigation = false
+        var controllerRef: WebViewController?
+        let controller = WebViewController(
+            instanceOrigin: origin,
+            websiteDataStore: .nonPersistent(),
+            runtimeNavigationChanged: { event in
+                events.append(event)
+                // As soon as stale replacement A starts, supersede it with
+                // the user's own navigation B so A cancels (leaving
+                // `staleReplacementNavigation` pointing at A) while B gets 404.
+                if !startedUserNavigation, event.stage == .started, !event.fromCache,
+                   let controller = controllerRef,
+                   let webView = controller.view.subviews.compactMap({ $0 as? WKWebView }).first {
+                    startedUserNavigation = true
+                    DispatchQueue.main.async {
+                        webView.load(URLRequest(url: baseURL.appendingPathComponent("user-missing")))
+                    }
+                }
+            },
+            pageCache: RuntimePageCacheAccess(load: { page }, store: { _ in }, remove: { cacheRemoved += 1 }),
+            didStartLoading: {},
+            didFinishLoading: {},
+            didFailLoading: { failCallbacks += 1 }
+        )
+        controllerRef = controller
+        let window = host(controller)
+        defer { window.isHidden = true }
+
+        try await waitUntil("User navigation B settles as failed instead of being treated as stale replacement A") {
+            startedUserNavigation
+                && failCallbacks == 1
+                && events.contains { $0.stage == .failed && $0.receivedHTTPResponse }
+        }
+        XCTAssertEqual(cacheRemoved, 1, "Cache remove must have run once for the stale cached page.")
+        XCTAssertFalse(
+            events.contains { !$0.fromCache && $0.stage == .committed },
+            "No non-cache navigation should have committed before user navigation B failed: \(events)"
+        )
+        XCTAssertEqual(failCallbacks, 1)
+    }
+
+    @MainActor
+    func testErrorResponseInPrimaryMainFrameSettlesAsFailedAndDoesNotDownload() async throws {
+        let server = try LocalHTTPServer { _ in
+            LocalHTTPResponse(
+                status: 404,
+                headers: [
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data()
+            )
+        }
+        let baseURL = try await server.start()
+        defer { server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+
+        var events: [RuntimeNavigationEvent] = []
+        var failCallbacks = 0
+        let controller = WebViewController(
+            instanceOrigin: origin,
+            websiteDataStore: .nonPersistent(),
+            navigationPolicy: NavigationPolicy(instanceOrigins: [origin]),
+            runtimeNavigationChanged: { event in
+                events.append(event)
+            },
+            didStartLoading: {},
+            didFinishLoading: {},
+            didFailLoading: {
+                failCallbacks += 1
+            }
+        )
+        let window = host(controller)
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+
+        try await waitUntil("Primary navigation settles as failed") {
+            failCallbacks > 0 && events.contains(where: { $0.stage == .failed })
+        }
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertEqual(failCallbacks, 1, "didFailLoading must fire exactly once.")
+        let failedEvents = events.filter { $0.stage == .failed }
+        XCTAssertEqual(failedEvents.count, 1, "Primary navigation must settle once as .failed: \(events)")
+        XCTAssertEqual(failedEvents.first?.destination, .instance)
+        XCTAssertEqual(failedEvents.first?.receivedHTTPResponse, true)
+        XCTAssertNil(
+            controller.presentedViewController,
+            "Primary 404 response must not present a share sheet or external browser."
+        )
+    }
+
+    @MainActor
+    private func accessibilityItems(
+        in root: NSObject
+    ) -> [(label: String, object: NSObject)] {
+        var found: [(label: String, object: NSObject)] = []
+        var visited = Set<ObjectIdentifier>()
+        func visit(_ object: NSObject, depth: Int) {
+            guard
+                depth < 64,
+                !(object is WKWebView),
+                visited.insert(ObjectIdentifier(object)).inserted
+            else {
+                return
+            }
+            if let view = object as? UIView, view.isHidden || view.alpha < 0.01 {
+                return
+            }
+            if object.isAccessibilityElement {
+                found.append((object.accessibilityLabel ?? "", object))
+            }
+            if let children = object.accessibilityElements as? [NSObject], !children.isEmpty {
+                for child in children {
+                    visit(child, depth: depth + 1)
+                }
+            } else {
+                let count = object.accessibilityElementCount()
+                if count != NSNotFound, count > 0 {
+                    for index in 0..<count {
+                        if let child = object.accessibilityElement(at: index) as? NSObject {
+                            visit(child, depth: depth + 1)
+                        }
+                    }
+                }
+            }
+            if let view = object as? UIView {
+                for subview in view.subviews {
+                    visit(subview, depth: depth + 1)
+                }
+            }
+        }
+        visit(root, depth: 0)
+        return found
+    }
+
+    @MainActor
+    private func allLabels(in view: UIView) -> [UILabel] {
+        var result: [UILabel] = []
+        if let label = view as? UILabel {
+            result.append(label)
+        }
+        for subview in view.subviews {
+            result.append(contentsOf: allLabels(in: subview))
+        }
+        return result
+    }
+
+    @MainActor
+    private func findScrollView(in view: UIView) -> UIScrollView? {
+        if let scrollView = view as? UIScrollView, !(view is WKWebView) {
+            return scrollView
+        }
+        for subview in view.subviews {
+            if let found = findScrollView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func invokeAlertAction(
+        _ action: UIAlertAction,
+        on alert: UIAlertController,
+        presenter: UIViewController
+    ) async throws {
+        try await waitUntil("Alert presentation settled before dismiss") {
+            !alert.isBeingPresented
+        }
+        alert.dismiss(animated: false)
+        try await waitUntil("Alert dismissed before invoking action") {
+            presenter.presentedViewController == nil
+        }
+        typealias HandlerBlock = @convention(block) (UIAlertAction) -> Void
+        if let block = action.value(forKey: "handler") {
+            let handler = unsafeBitCast(block as AnyObject, to: HandlerBlock.self)
+            handler(action)
+        }
     }
 }
 

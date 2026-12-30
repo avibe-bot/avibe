@@ -16,7 +16,6 @@ import {
   partnerRunningPath,
   partnerSettingsPath,
   partnerWaitsPath,
-  resolveContactsHeaderState,
   resolvePartnerCardModel,
   resolvePartnerRowLine,
   resolveWaitsRowSummary,
@@ -82,21 +81,49 @@ describe('contactsModel: partner row secondary line (book-rows)', () => {
     });
   });
 
-  it('prefixes age in front of own line when older than a day (book scene example)', () => {
+  it('shows the role once the own line is a day old, in the row and on the card', () => {
     const bot = makeBot({
       handle: 'main',
       builtin: true,
       line: '整理本周发布清单与回归记录',
       line_set_at: new Date(NOW - 5 * ONE_DAY_MS).toISOString(),
     });
-    expect(resolvePartnerRowLine(bot, tZh, NOW)).toEqual({
-      text: '5 天前 · 整理本周发布清单与回归记录',
-      tone: 'default',
+    const role = resolvePartnerRowLine({ ...bot, line: null }, tZh, NOW);
+    expect(role?.text).toBeTruthy();
+    expect(resolvePartnerRowLine(bot, tZh, NOW)).toEqual(role);
+    const doing = (age: number) => {
+      const partner = { ...bot, line_set_at: new Date(NOW - age).toISOString() };
+      return [
+        resolvePartnerRowLine(partner, tZh, NOW)?.text,
+        resolvePartnerCardModel({ partner, card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t: tZh, now: NOW })?.doing?.text,
+      ];
+    };
+    expect(doing(ONE_DAY_MS - 1)).toEqual([bot.line, bot.line]);
+    expect(doing(ONE_DAY_MS)).toEqual([role?.text, undefined]);
+  });
+
+  it('gives what it has in hand a row each, five at once, and hides none for its age', () => {
+    const at = (age: number) => new Date(NOW - age).toISOString();
+    const matters = [
+      ...['a', 'b', 'c', 'd', 'e', 'f'].map((name, n) => ({ name, line: `${name} waits\nfor him`, set_at: at((n + 1) * 60_000) })),
+      { name: 'old', line: '', set_at: at(ONE_DAY_MS) },
+    ];
+    const card = (list: typeof matters) => resolvePartnerCardModel({
+      partner: makeBot({ line: 'a · b', line_set_at: at(0), matters: list }),
+      card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t: tZh, now: NOW,
     });
-    expect(resolvePartnerRowLine(bot, tEn, NOW)).toEqual({
-      text: '5d ago · 整理本周发布清单与回归记录',
-      tone: 'default',
-    });
+    const model = card(matters);
+    expect(model?.doing).toBeNull();
+    expect(model?.matters?.shown).toBe(5);
+    expect(model?.matters?.items.map((item) => item.name)).toEqual(matters.map((item) => item.name));
+    expect(model?.matters?.items[0]).toEqual({ name: 'a', line: 'a waits for him', when: '1 分钟前' });
+    expect(card(matters.slice(-1))?.matters).toMatchObject({ shown: 1, items: [{ name: 'old', when: '1 天前' }] });
+    // Nor in the list, where the line holds their names.
+    const row = (list: typeof matters) =>
+      resolvePartnerRowLine(makeBot({ line: '报价', line_set_at: at(2 * ONE_DAY_MS), matters: list }), tZh, NOW)?.text;
+    expect([row(matters.slice(-1)), row([])]).toEqual(['报价', '版本发布与验收']);
+    // With nothing in hand by name its own line stands there as before.
+    expect(card([])).toMatchObject({ matters: null, doing: { text: 'a · b' } });
   });
 
   it('falls back to role when own line is missing or blank, and omits role (including mainRole) for viewers', () => {
@@ -124,46 +151,26 @@ describe('contactsModel: partner row secondary line (book-rows)', () => {
   });
 });
 
-describe('contactsModel: header sentence and waits row (book & book-first-day)', () => {
+describe('contactsModel: waits row (book & book-first-day)', () => {
   const tZh = createT('zh');
-  const tEn = createT('en');
 
-  it('shows failing count with full stop when > 0, "没有新的事。"/"Nothing new." when 0, and no line when unread, stale, or forbidden', () => {
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tZh)).toBe('2 个定时出了问题。');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 1 }, true, tEn)).toBe('1 timer has a problem.');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tEn)).toBe('2 timers have a problem.');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 0 }, true, tZh)).toBe('没有新的事。');
-    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tZh)).toBe('没有新的事。');
-    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tEn)).toBe('Nothing new.');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tZh, { stale: true })).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 0 }, true, tZh, { stale: true })).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: null, problem: null }, true, tZh)).toBeUndefined();
-    expect(resolveContactsHeaderState(null, true, tZh)).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, false, tZh)).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, false, tZh)).toBeUndefined();
-  });
-
-  it('formats waits row and treats missing counts as unknown (undefined), never "0" or "没有"', () => {
+  it('formats waits row and treats missing counts as unknown (undefined), never "0" or "没有", and says nothing of failing timers', () => {
     expect(resolveWaitsRowSummary({ waiting: 274, problem: 2 }, true, tZh)).toEqual({
-      alert: '2 个出了问题',
       value: '274',
       href: '/harness',
       loading: false,
     });
     expect(resolveWaitsRowSummary({ waiting: 0, problem: 0 }, true, tZh)).toEqual({
-      alert: undefined,
       value: '没有',
       href: '/harness',
       loading: false,
     });
     expect(resolveWaitsRowSummary({ waiting: null, problem: null }, true, tZh)).toEqual({
-      alert: undefined,
       value: undefined,
       href: '/harness',
       loading: false,
     });
     expect(resolveWaitsRowSummary(null, true, tZh, { loading: true })).toEqual({
-      alert: undefined,
       value: undefined,
       href: '/harness',
       loading: true,

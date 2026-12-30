@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
-import { useApi, type PendingDeviceRequest } from './ApiContext';
+import { ApiError, useApi, type PendingDeviceRequest } from './ApiContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
 import { getLinkedDeviceId, subscribeLinkedDeviceId } from '../lib/deviceLinkState';
 
@@ -45,9 +45,13 @@ export function usePendingDeviceRequestsSource(): PendingDeviceRequests {
   const read = useCallback(() => {
     if (typeof api.getPendingDeviceRequests !== 'function') return Promise.resolve(null);
     const mine = (seq.current += 1);
-    return api.getPendingDeviceRequests({ handleError: false }).then(
-      (res) => (mine === seq.current ? (Array.isArray(res?.requests) ? res.requests : []) : null),
-      () => null,
+    return api.getPendingDeviceRequests({ quiet: true }).then(
+      (res) => (mine === seq.current && Array.isArray(res?.requests) ? res.requests : null),
+      (err) => {
+        if (mine !== seq.current) return null;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return [];
+        return null;
+      },
     );
   }, [api]);
 

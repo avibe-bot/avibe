@@ -21,6 +21,11 @@ export function normalizeVersion(value: string): string {
   ].join('');
 }
 
+/** Whether the value is a version this normalizer recognizes. */
+export function isVersion(value: string): boolean {
+  return PEP440.test(value.trim().toLowerCase());
+}
+
 /** A version (in the PEP 440 form above) is a pre-release when it has a pre or dev segment. */
 export function isPrereleaseVersion(version: string): boolean {
   const match = PEP440.exec(version);

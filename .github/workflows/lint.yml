@@ -62,6 +62,8 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  GIT_HTTP_LOW_SPEED_LIMIT: '1'
+  GIT_HTTP_LOW_SPEED_TIME: '45'
 
 jobs:
   changes:
@@ -74,6 +76,7 @@ jobs:
       actions: read
     outputs:
       desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
+      desktop_clippy: ${{ steps.scope.outputs.desktop_clippy }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
       sensitive: ${{ steps.scope.outputs.sensitive }}
       unit_shards: ${{ steps.scope.outputs.unit_shards }}
@@ -172,6 +175,11 @@ jobs:
     uses: ./.github/workflows/desktop-shell.yml
     with:
       cache-maintained: ${{ needs.desktop-cache-maintenance.outputs.ready == 'true' }}
+
+  desktop-clippy:
+    needs: changes
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.desktop_clippy == 'run'"
+    uses: ./.github/workflows/desktop-clippy.yml
 
   manifest-consistency:
     needs: changes
@@ -272,7 +280,7 @@ jobs:
         run: python3 -I tests/check_ios_rehearsal_swift_contract.py
 
   fast-gate:
-    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, ui-browser-targeted, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract]
+    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, ui-browser-targeted, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract, desktop-clippy]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
@@ -296,7 +304,12 @@ jobs:
         env:
           EVENT_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
-          git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=2 origin "$GITHUB_SHA" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           base="${EVENT_BASE:-$GITHUB_SHA^1}"
           git rev-parse "$base^{commit}" >> /dev/null
           if git diff --quiet "$base" "$GITHUB_SHA" -- patches/model-hub-engine-channel.json; then exit 0; else test "$?" = 1; fi
@@ -715,7 +728,13 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['show-router-integration'] == 'run'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -723,24 +742,30 @@ jobs:
           repository: avibe-bot/vibe-show-runtime
           # Producer of the checked-in generated router. Release builds export
           # it again from the same Runtime source as their platform archives.
-          ref: 5a9a6a52f2ae03611d617a659bfd0c1c32389478
+          ref: f9589924fdc046e6011bfb7ceb5d90ae8564125d
           path: .show-runtime-test
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "26.13.1"
           cache: npm
-          cache-dependency-path: .show-runtime-test/package-lock.json
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+          cache-dependency-path: |
+            .show-runtime-test/package-lock.json
+            ui/package-lock.json
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
+          version: "0.13.7"
           python-version: "3.12"
-      - name: Install pinned uv
-        run: |
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          enable-cache: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.cache/uv
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - run: uv sync --frozen --no-install-project
+      - run: uv sync --frozen --no-install-project --python 3.12
+      - name: Install Playwright driver
+        working-directory: ui
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: npm ci
       - name: Build the real Runtime
         working-directory: .show-runtime-test
         run: |
@@ -875,7 +900,12 @@ jobs:
           rc1=refs/tags/gh-v3.2.12rc1
           rc7=refs/tags/gh-v3.2.11rc7
           release=refs/tags/v3.2.11
-          git fetch --no-tags --depth=1 origin "$rc1:$rc1" "$rc7:$rc7" "$release:$release"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin "$rc1:$rc1" "$rc7:$rc7" "$release:$release" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           test "$(git rev-parse --verify "$rc1^{commit}")" = 9fa6a36faa4aa14722533ab80045738b3ccbad82
           test "$(git rev-parse --verify "$rc7^{commit}")" = c9bc6cdb239cc749e1056611124225b243289bbf
           test "$(git rev-parse --verify "$release^{commit}")" = c9bc6cdb239cc749e1056611124225b243289bbf
@@ -886,7 +916,12 @@ jobs:
           # Keep the release-window test's denominator independent on shallow shards.
           # The required release guard still enumerates every tag with full history.
           tag=refs/tags/v1.0.0
-          git fetch --no-tags --depth=1 origin "$tag:$tag"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin "$tag:$tag" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           test "$(git rev-parse --verify "$tag^{commit}")" = fd7678278c4f703c84f3f026365d57e17e3cd0a6
 
       # Editable installs require the force-included directory, but unit tests
@@ -1012,7 +1047,14 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            for _fetch_try in 1 2 3; do
+              _fetch_rc=0
+              GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin "$BASE_SHA" && break || _fetch_rc=$?
+              [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+              sleep "$((_fetch_try * 5))"
+            done
+          fi
           if git diff --quiet "$BASE_SHA" HEAD -- vibe/model_hub_runtime/cliproxyapi_manifest.json; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
@@ -1095,7 +1137,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Fetch pinned released caller source (not a candidate rehearsal)
-        run: git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d
+        shell: bash
+        run: |
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
       # windows-11-arm preinstalls arm64 Python only; cache the clean emulated
       # x64 3.12 toolcache before pip/uv mutates site-packages so setup-python
       # hits local cache instead of re-downloading and copying ~5,000 files.
@@ -1195,7 +1244,13 @@ jobs:
 
       - name: Fetch pinned released caller source (not a candidate rehearsal)
         if: fromJSON(needs.changes.outputs.macos_native_checks)['lifecycle'] == 'run'
-        run: git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d
+        run: |
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
 
       - name: Download built wheel artifact
         if: fromJSON(needs.changes.outputs.macos_native_checks)['web_fetch'] == 'run' || (matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run')
@@ -1256,6 +1311,7 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/tmp-lifecycle"
           uv run --no-sync python -c 'import os; from vibe.model_hub_runtime.installer import EngineRuntimeManager; assert EngineRuntimeManager(offline=True).host_platform() == os.environ["AVIBE_EXPECT_ENGINE_PLATFORM"]'
           uv run --no-sync python -m pytest -q -ra \
+            tests/test_macos_desktop_wake.py \
             tests/test_model_hub_engine_lifecycle.py tests/test_model_hub_engine_admission.py \
             tests/test_model_hub_engine_consumers.py tests/test_model_hub_engine_processes.py \
             tests/test_model_hub_engine_owner_crashes.py tests/test_model_hub_engine_released_callers.py
@@ -1652,7 +1708,12 @@ jobs:
           }
 
           $env:AVIBE_INSTALL_PACKAGE_SPEC = $wheel
-          & .\install.ps1 *>&1 | Tee-Object -FilePath install-output.log
+          # A real 5.1 install catches native stderr becoming a terminating error.
+          # The replacement below exercises pwsh without a third installation.
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\install.ps1 *>&1 | Tee-Object -FilePath install-output.log
+          if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell installer failed" }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 
           if (-not (Select-String -Path install-output.log -Pattern 'avibe-os installed successfully \(from custom package spec\)' -Quiet)) {
             throw "Installer output missing custom package success message"

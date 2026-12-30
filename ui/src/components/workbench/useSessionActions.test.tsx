@@ -14,14 +14,15 @@ import { useSessionActions, type SessionActionsHandle, type SessionActionsOption
 const mocks = vi.hoisted(() => ({
   forkSession: vi.fn<(projectId: string | null, sessionId: string) => Promise<WorkbenchSession | null>>(),
   setSessionPinned: vi.fn<(projectId: string | null, sessionId: string, pinned: boolean) => Promise<void>>(),
-  archiveSession: vi.fn<(projectId: string | null, sessionId: string) => Promise<void>>(),
+  archiveSession: vi.fn<(projectId: string | null, sessionId: string) => Promise<WorkbenchSession | void>>(),
   setSessionVisibility: vi.fn(),
+  restoreSession: vi.fn(),
   showToast: vi.fn(),
   authorizeRouteAction: vi.fn<() => UnsavedChangesActionAuthorization | null>(),
 }));
 
 vi.mock('../../context/ApiContext', () => ({
-  useApi: () => ({ setSessionVisibility: mocks.setSessionVisibility }),
+  useApi: () => ({ setSessionVisibility: mocks.setSessionVisibility, restoreSession: mocks.restoreSession }),
 }));
 vi.mock('../../context/ToastContext', () => ({ useToast: () => ({ showToast: mocks.showToast }) }));
 vi.mock('../../context/ComposerBridgeContext', () => ({ useComposerInsertTarget: () => null }));
@@ -106,6 +107,7 @@ beforeEach(() => {
   mocks.setSessionPinned.mockResolvedValue(undefined);
   mocks.archiveSession.mockResolvedValue(undefined);
   mocks.setSessionVisibility.mockResolvedValue(undefined);
+  mocks.restoreSession.mockResolvedValue({ session: session() });
   mocks.authorizeRouteAction.mockImplementation(grantedAuthorization);
 });
 
@@ -238,7 +240,7 @@ describe('fork under the unsaved-changes guard', () => {
   });
 });
 
-// A background session is opened by id (Agents → Runs, a link) and read in the chat
+// A background session is opened by id (智能 → 运行中, a link) and read in the chat
 // header, whose menu used to offer "Hide to background" for it again.
 describe('the visibility row', () => {
   it.each([
@@ -279,6 +281,58 @@ describe('a read-only session', () => {
     expect(capabilityBlocked.canArchive).toBe(false);
 
     expect(mount(options()).canArchive).toBe(true);
+  });
+
+  it('says whether the chat can come back: one in the foreground can, a background one cannot', () => {
+    const restorable = (visibility: 'foreground' | 'background') => (mount(options({ session: session({
+      id: 'sesfg000001', visibility, scope_id: 'avibe::project::proj_1', project_id: 'proj_1' }) }))
+      .archiveDialog as ReactElement<ArchiveSessionDialogProps>).props.restorable;
+    expect([restorable('foreground'), restorable('background')]).toEqual([true, false]);
+  });
+});
+
+describe('a topic with a partner', () => {
+  const topic = session({ id: 'topk7m2x9qf4c', visibility: 'topic', partner: 'product', project_id: 'proj_1' });
+
+  it('is ended from the first entry, at once, and 撤销 brings it back', async () => {
+    mocks.archiveSession.mockResolvedValue({
+      ...topic,
+      status: 'archived',
+      metadata: { archived: { by: 'user', at: '2026-12-28T00:00:00Z', token: 'tok_end1' } },
+    });
+    const onArchived = vi.fn();
+    const h = mount(options({ session: topic, onArchived, onMoveStart: vi.fn() }));
+    expect(h.actions.map((action) => action.id)).toEqual(['end', 'move', 'pin', 'rename']);
+    expect(h.actions[0]).toMatchObject({ label: 'topics.menu.end', mint: true });
+    expect(h.actions[0].danger).toBeUndefined();
+    expect(h.archiveDialog).toBeNull();
+
+    select(h, 'end');
+    select(h, 'end'); // A second tap before the first is answered.
+    await flush();
+    expect(mocks.archiveSession.mock.calls).toEqual([['proj_1', topic.id]]);
+    expect(onArchived).toHaveBeenCalledTimes(1);
+    const [message, , undo] = mocks.showToast.mock.calls[0];
+    expect(onArchived).toHaveBeenCalledWith(topic.id);
+    expect([message, undo.label]).toEqual(['topics.ended', 'common.undo']);
+    undo.onClick();
+    expect(mocks.restoreSession).toHaveBeenCalledWith(topic.id, { undo: true, undoToken: 'tok_end1' });
+  });
+
+  it('is ended by the keyboard too, and stays when the server refuses', async () => {
+    mocks.archiveSession.mockRejectedValue(new Error('no'));
+    const onArchived = vi.fn();
+    const h = mount(options({ session: topic, onArchived }));
+    expect(h.canArchive).toBe(true);
+    h.requestArchive();
+    await flush();
+    expect(mocks.archiveSession).toHaveBeenCalledTimes(1);
+    expect(onArchived).not.toHaveBeenCalled();
+    expect(mocks.showToast).not.toHaveBeenCalled(); // The request layer said it.
+  });
+
+  it('is not ended by who only reads it', () => {
+    expect(mount(options({ session: topic, lifecycleWritable: false })).actions.map((action) => action.id)).not.toContain('end');
   });
 });
 

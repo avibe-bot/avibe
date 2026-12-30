@@ -1221,7 +1221,6 @@ const GHOST_STRIP_MARKS = [
   REV_BLOCK_KEY_ATTRIBUTE,
   'data-message-bubble',
   'data-message-withdrawn',
-  'data-since-line',
   'data-head-stamp',
   'data-revision-end-sentinel',
   REWRITE_WASH_ATTRIBUTE,
@@ -1344,7 +1343,8 @@ type RewriteBeforeSnapshot = {
   blocks: CapturedBlock[];
   buttons: CapturedBox | null;
   headStampText: string | null;
-  sinceTop: number | null;
+  /** The line under the bubble already said that it was rewritten. */
+  marked: boolean;
   timeTop: number | null;
   attachmentsTop: number | null;
 };
@@ -1603,7 +1603,6 @@ export function useTranscriptMotion({
           }
         }
         const buttonsEl = rowEl.querySelector<HTMLElement>(`[${QUICK_REPLIES_ATTRIBUTE}]`);
-        const sinceEl = rowEl.querySelector<HTMLElement>('[data-since-line]');
         const timeEl = rowEl.querySelector<HTMLElement>('[data-message-time]');
         const attachmentsEl = rowEl.querySelector<HTMLElement>('[data-message-attachments]');
         beforeRevisions.current.set(id, {
@@ -1618,7 +1617,7 @@ export function useTranscriptMotion({
           blocks,
           buttons: buttonsEl ? captureBox(column, colLeft, buttonsEl) : null,
           headStampText: rowEl.querySelector('[data-head-stamp]')?.textContent ?? null,
-          sinceTop: sinceEl ? layoutBox(column, sinceEl).top : null,
+          marked: rowEl.querySelector('[data-message-rewritten]') !== null,
           timeTop: timeEl ? layoutBox(column, timeEl).top : null,
           attachmentsTop: attachmentsEl ? layoutBox(column, attachmentsEl).top : null,
         });
@@ -1946,11 +1945,11 @@ export function useTranscriptMotion({
             void fadeOut.finished.then(() => g.remove(), () => g.remove());
           }
 
-          // Head stamp update (fast, enter).
-          const stampEl = rowEl.querySelector<HTMLElement>('[data-head-stamp]');
-          if (stampEl && canAnimate(stampEl) && stampEl.textContent !== snap.headStampText) {
+          // The mark comes in with the first change (fast, enter) and stands still through every later one.
+          const markEl = rowEl.querySelector<HTMLElement>('[data-message-rewritten]');
+          if (markEl && canAnimate(markEl) && !snap.marked) {
             swapAnims.push(
-              stampEl.animate([{ opacity: 0 }, { opacity: 1 }], { ...tokens.fadeInFast, fill: 'backwards' }),
+              markEl.animate([{ opacity: 0 }, { opacity: 1 }], { ...tokens.fadeInFast, fill: 'backwards' }),
             );
           }
 
@@ -2059,7 +2058,6 @@ export function useTranscriptMotion({
             }
           }
           for (const [node, prevTop] of [
-            [rowEl.querySelector<HTMLElement>('[data-since-line]'), snap.sinceTop],
             [rowEl.querySelector<HTMLElement>('[data-message-attachments]'), snap.attachmentsTop],
             [rowEl.querySelector<HTMLElement>('[data-message-time]'), snap.timeTop],
           ] as const) {

@@ -141,6 +141,7 @@ class SessionForkResult:
     model: Optional[str]
     reasoning_effort: Optional[str]
     fork: SessionForkSpec
+    source_model: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -257,7 +258,7 @@ def reserve_forked_session(
     try:
         with engine.begin() as conn:
             reserve_write_lock(conn)
-            if not context.is_instance_owner:
+            if not context.can_manage_instance:
                 from storage import project_access_service
 
                 if is_bot_session(conn, source_session_id) or not project_access_service.role_allows(
@@ -276,7 +277,7 @@ def reserve_forked_session(
                 # ``workbench_sessions_service.update_workbench_session``, and
                 # it runs before any reserved row or native-fork metadata.
                 destination_scope_id = _clean_optional(scope_id) if scope_id is not None else None
-                if destination_scope_id and not context.can_manage_instance:
+                if destination_scope_id:
                     destination_project_id = project_access_service.project_id_from_scope_id(
                         destination_scope_id
                     )
@@ -471,6 +472,7 @@ def reserve_forked_session(
             metadata.pop("fork_source_context_seq", None)
             metadata.pop("fork_handoff_mode", None)
             metadata.pop("fork_handoff_pending", None)
+            metadata.pop("slip_news", None)  # What it was told may lie behind the point where the child begins.
             metadata.update(
                 {
                     "created_via": "session_fork",
@@ -601,6 +603,7 @@ def reserve_forked_session(
             model=target_model,
             reasoning_effort=target_effort,
             fork=fork,
+            source_model=row["model"],
         )
     finally:
         agent_store.close()

@@ -596,6 +596,8 @@ class LoopbackTLSProxy:
         self._active_event_streams: dict[int, tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = {}
         self._total_event_streams_opened = 0
         self._total_event_streams_closed = 0
+        self._probe_dir = os.environ.get("AVIBE_SMOKE_NETWORK_PROBE")
+        self._probe_rows: list[dict[str, Any]] = []
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -659,6 +661,11 @@ class LoopbackTLSProxy:
     ) -> None:
         upstream_writer: asyncio.StreamWriter | None = None
         stream_id: int | None = None
+        probe = None
+        if self._probe_dir:
+            peer = client_writer.get_extra_info("peername")
+            probe = {"peer": peer[1] if peer else None, "tls_ms": time.time_ns() // 1_000_000}
+            self._probe_rows.append(probe)
         try:
             raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15)
             head_text = raw_head[:-4].decode("latin-1")
@@ -668,6 +675,10 @@ class LoopbackTLSProxy:
             request_line = lines[0]
             _method, target, _version = request_line.split(" ", 2)
             path = urllib.parse.urlsplit(target).path
+            if probe is not None:
+                from tests.e2e.drivers.main_flow_netlog import route
+
+                probe.update(route=route(path), request_ms=time.time_ns() // 1_000_000)
 
             is_upgrade = False
             is_chunked = False
@@ -764,15 +775,31 @@ class LoopbackTLSProxy:
                     await upstream_writer.drain()
                     remaining -= len(chunk)
 
+            # Observe the ordinary response without introducing another read or
+            # changing how bytes are relayed. Never put raw headers in a row.
+            head = bytearray()
             while True:
                 chunk = await upstream_reader.read(65536)
                 if not chunk:
+                    if probe is not None:
+                        probe["upstream_eof_ms"] = time.time_ns() // 1_000_000
                     break
                 client_writer.write(chunk)
+                if probe is not None and "status" not in probe and len(head) < 65536:
+                    head.extend(chunk[:65536 - len(head)])
+                    if b"\r\n\r\n" in head:
+                        from tests.e2e.drivers.main_flow_netlog import response_fields
+
+                        lines = head.partition(b"\r\n\r\n")[0].decode("latin-1").split("\r\n")
+                        probe.update(response_fields(lines), headers_ms=time.time_ns() // 1_000_000)
+                        head.clear()
                 await client_writer.drain()
-        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.CancelledError):
-            pass
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.CancelledError) as exc:
+            if probe is not None:
+                probe["exception"] = type(exc).__name__
         finally:
+            if probe is not None:
+                probe["close_called_ms"] = time.time_ns() // 1_000_000
             if stream_id is not None:
                 self._active_event_streams.pop(stream_id, None)
                 self._total_event_streams_closed += 1
@@ -831,6 +858,14 @@ class LoopbackTLSProxy:
         if self._thread is not None:
             self._thread.join(timeout=3)
             self._thread = None
+        if self._probe_dir:
+            with suppress(OSError):
+                dest = Path(self._probe_dir) / f"proxy-{os.getpid()}-{self.port}.json"
+                dest.write_text(json.dumps({"port": self.port, "rows": self._probe_rows}), encoding="utf-8")
+
+
+def _report_seed_time(tag: str, elapsed: float) -> None:
+    print(f"Instance {tag} seeded in {elapsed:.3f}s", file=sys.stderr, flush=True)
 
 
 @dataclass
@@ -1027,35 +1062,72 @@ class IsolatedAvibeInstance:
                 f"    projects_service.create_project(conn, {str(self.work_dir)!r}, display_name='Smoke Workspace')",
             ]
         )
-        seed_proc = subprocess.Popen(
-            [sys.executable, "-c", seed_code],
-            cwd=str(REPO_ROOT),
-            env=self._child_env("seed"),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        register_owned_process(seed_proc, founded_group=True)
-        self._processes.append(seed_proc)
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            if self.stop_event is not None and self.stop_event.is_set():
-                raise RuntimeError(f"Instance {self.tag} seed cancelled by stop signal")
-            if seed_proc.poll() is not None:
-                break
-            time.sleep(0.05)
-        if seed_proc.poll() is None:
-            raise RuntimeError(f"Timed out seeding isolated state for {self.tag}")
-        _, stderr_text = seed_proc.communicate(timeout=2)
-        unregister_owned_process(seed_proc)
-        if seed_proc in self._processes:
-            self._processes.remove(seed_proc)
-        if seed_proc.returncode != 0:
-            raise RuntimeError(
-                f"Failed to seed isolated state for {self.tag}: {(stderr_text or '').strip()}"
+        self._run_seed(seed_code)
+
+    def _redact(self, text: str) -> str:
+        from core.agent_core.ai.errors import redact_provider_text
+
+        return redact_provider_text(text, literal_secrets=(self._session_secret, self._instance_secret))
+
+    def _output_tail(self, path: Path) -> str:
+        try:
+            with path.open("rb") as stream:
+                # Leave room to redact secrets that straddle the displayed tail.
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - 8192))
+                text = stream.read(8192).decode("utf-8", errors="replace")
+        except OSError as exc:
+            return f"<unavailable: {type(exc).__name__}>"
+        return self._redact(text)[-3000:].strip() or "<empty>"
+
+    def _run_seed(self, seed_code: str, timeout: float = 30.0) -> None:
+        # Pipes can fill while we poll. Keep the one-shot all-thread dump separate
+        # so even a noisy import can't block it or push it out of the stderr tail.
+        with tempfile.TemporaryDirectory(dir=self.root_dir) as tmp:
+            stdout, stderr, stacks = (Path(tmp) / name for name in ("stdout", "stderr", "stacks"))
+            dump_after = max(timeout - 3.0, timeout / 2)
+            code = (
+                "import faulthandler\n"
+                f"trace = open({str(stacks)!r}, 'wb')\n"
+                f"faulthandler.dump_traceback_later({dump_after}, file=trace, exit=False)\n"
+                + seed_code
             )
+            started = time.monotonic()
+            with stdout.open("wb") as out, stderr.open("wb") as err:
+                seed_proc = subprocess.Popen(
+                    [sys.executable, "-u", "-c", code],
+                    cwd=str(REPO_ROOT),
+                    env=self._child_env("seed"),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=err,
+                    start_new_session=True,
+                )
+            register_owned_process(seed_proc, founded_group=True)
+            self._processes.append(seed_proc)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self.stop_event is not None and self.stop_event.is_set():
+                    raise RuntimeError(f"Instance {self.tag} seed cancelled by stop signal")
+                if seed_proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if seed_proc.poll() is None:
+                reap_child(seed_proc, close_stdin=False, grace=5.0, kill_wait=2.0, founded_group=True)
+                self._processes.remove(seed_proc)
+                dump = ""
+                with suppress(OSError):
+                    dump = stacks.read_text(errors="replace")
+                raise RuntimeError(
+                    f"Timed out seeding isolated state for {self.tag} after {timeout}s\n"
+                    f"stdout tail: {self._output_tail(stdout)}\nstderr tail: {self._output_tail(stderr)}\n"
+                    f"Python stacks:\n{dump or '<no dump before deadline>'}"
+                )
+            unregister_owned_process(seed_proc)
+            self._processes.remove(seed_proc)
+            if seed_proc.returncode != 0:
+                raise RuntimeError(f"Failed to seed isolated state for {self.tag}: {self._output_tail(stderr)}")
+            _report_seed_time(self.tag, time.monotonic() - started)
 
     def _spawn(self, argv: list[str], role_tag: str) -> subprocess.Popen[bytes]:
         log_path = self.root_dir / f"{role_tag}.log"
@@ -1080,7 +1152,7 @@ class IsolatedAvibeInstance:
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.check_hostname = False
         ssl_ctx.verify_mode = ssl.CERT_NONE
-        last_err = ""
+        last_err = "no readiness poll before deadline"
         while time.monotonic() < deadline:
             if self.stop_event is not None and self.stop_event.is_set():
                 raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
@@ -1109,13 +1181,25 @@ class IsolatedAvibeInstance:
                         body = resp.read()
                         if resp.status == 200 and b'"remote":true' in body.replace(b" ", b""):
                             return
-                        last_err = f"status={resp.status} body={body[:120]!r}"
+                        last_err = f"waiting for /api/session remote=true, status={resp.status} body={body[:120]!r}"
                     finally:
                         conn.close()
                 except Exception as exc:
-                    last_err = str(exc)
+                    last_err = f"waiting for /api/session: {type(exc).__name__}: {exc}"
+            else:
+                last_err = "waiting for dispatch socket"
             time.sleep(0.15)
-        raise RuntimeError(f"Instance {self.tag} did not become ready within {timeout}s ({last_err})")
+        details = [f"Instance {self.tag} did not become ready within {timeout}s ({self._redact(last_err)})"]
+        for proc, handle in zip(self._processes, self._log_handles):
+            path = Path(handle.name)
+            state = "alive" if proc.poll() is None else f"exited code={proc.returncode}"
+            details.append(f"{path.stem} pid={proc.pid} {state}, output tail: {self._output_tail(path)}")
+        # The isolated environment disables service stdout logging.
+        for name in ("vibe_remote.log", "vibe_ui.log"):
+            log = self.avibe_home / "logs" / name
+            if log.is_file():
+                details.append(f"{name} tail: {self._output_tail(log)}")
+        raise RuntimeError("\n".join(details))
 
     def start(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
@@ -1336,7 +1420,10 @@ class BrowserMainFlowHarness:
 
     def public_info(self) -> dict[str, Any]:
         """Sanitized metadata for test clients (never includes secrets or cookies)."""
+        cert = x509.load_pem_x509_certificate(self.cert_path.read_bytes())
+        spki = cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         return {
+            "tls_spki_sha256": base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii"),
             "control_url": self.control_url,
             "idp_origin": self.idp.issuer,
             "instances": {

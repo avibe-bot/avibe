@@ -79,6 +79,18 @@ export const clientMessageIdOf = (message: WorkbenchMessage): string | null => {
   return typeof value === 'string' && value ? value : null;
 };
 
+/** The ids of the sends a transcript row shows: its own, and each of those a Turn took together as one message. */
+const sendIdsOf = (row: WorkbenchMessage): string[] => {
+  const merged = row.metadata?.merged_delivery_ids;
+  const clientId = clientMessageIdOf(row);
+  return [
+    row.id,
+    ...(clientId ? [clientId] : []),
+    // Stored as the partner holds them; a topic's page names them without that mark.
+    ...(Array.isArray(merged) ? merged.map((id) => String(id).replace(/^topic:/, '')) : []),
+  ];
+};
+
 /** The key a transcript or queue row keeps from its pending render to its
  *  server row. */
 export const transcriptRowKey = (message: WorkbenchMessage): string => clientMessageIdOf(message) ?? message.id;
@@ -130,9 +142,7 @@ export function usePendingSends(
     const inTranscript = new Set<string>();
     for (const row of liveMessages) {
       if (row.type === 'queued') continue;
-      inTranscript.add(row.id);
-      const clientId = clientMessageIdOf(row);
-      if (clientId) inTranscript.add(clientId);
+      for (const id of sendIdsOf(row)) inTranscript.add(id);
     }
     const kept = serverQueue.filter((row) => !inTranscript.has(row.id) && !inTranscript.has(clientMessageIdOf(row) ?? ''));
     return kept.length === serverQueue.length ? serverQueue : kept;
@@ -160,9 +170,7 @@ export function usePendingSends(
     if (waiting.length === 0) return withSteering;
     const shownIds = new Set<string>();
     for (const row of withSteering) {
-      shownIds.add(row.id);
-      const clientId = clientMessageIdOf(row);
-      if (clientId) shownIds.add(clientId);
+      for (const id of sendIdsOf(row)) shownIds.add(id);
     }
     const held = waiting.filter((row) => !shownIds.has(row.id) && !shownIds.has(clientMessageIdOf(row) ?? ''));
     if (held.length === 0) return withSteering;
@@ -202,13 +210,15 @@ export function usePendingSends(
     const next = shown.filter((entry) => entry.place === 'undecided').map((entry) => entry.message);
     return next.length === 0 ? EMPTY_MESSAGES : next;
   }, [shown]);
-  // A steer drawn in the transcript is still on its way, so it is drawn as sending too.
-  const pendingIds = useMemo(
-    () => (shown.length === 0 && steeringIds.length === 0
+  // A steer drawn in the transcript is still on its way, so it is drawn as sending too. So is one the next
+  // Turn begins with instead: it looks the same until it is taken.
+  const pendingIds = useMemo(() => {
+    // Of the rows as drawn: once its Message stands there, nothing is on its way any more.
+    const nextTurnIds = messages.filter((row) => row.delivery_pending && row.next_turn === true).map((row) => row.id);
+    return shown.length === 0 && steeringIds.length === 0 && nextTurnIds.length === 0
       ? EMPTY_STRING_SET
-      : new Set([...shown.map((entry) => entry.message.id), ...steeringIds])),
-    [shown, steeringIds],
-  );
+      : new Set([...shown.map((entry) => entry.message.id), ...steeringIds, ...nextTurnIds]);
+  }, [messages, shown, steeringIds]);
 
   return {
     /** The transcript as rendered: the live rows, then the sends still pending there. */

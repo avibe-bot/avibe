@@ -6,7 +6,7 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
   testDir: './e2e/workbench-general',
   // Run against the built app instead — see playwright.workbench-general-build.config.ts.
-  testIgnore: ['**/composer-mention-picker.spec.ts', '**/dependency-recovery.spec.ts', '**/show-share-loading.spec.ts'],
+  testIgnore: ['**/composer-mention-picker.spec.ts', '**/dependency-recovery.spec.ts', '**/show-share-loading.spec.ts', '**/page-file-failure.spec.ts'],
   // Playwright empties `outputDir` at the start of every run, including a filtered
   // one, so the captures must NOT live inside it: a `-g` re-run of two shots would
   // otherwise delete the other sixteen. Traces get their own subdirectory and the
@@ -23,12 +23,12 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      testIgnore: ['**/composer-mention-picker.spec.ts', '**/native-keyboard.spec.ts', '**/composer-keyboard-visibility.spec.ts', '**/composer-send-tap.spec.ts', '**/dependency-recovery.spec.ts', '**/show-share-loading.spec.ts'],
+      testIgnore: ['**/composer-mention-picker.spec.ts', '**/native-keyboard.spec.ts', '**/composer-keyboard-visibility.spec.ts', '**/composer-send-tap.spec.ts', '**/dependency-recovery.spec.ts', '**/show-share-loading.spec.ts', '**/page-file-failure.spec.ts'],
       use: { ...devices['Desktop Chrome'] },
     },
     {
       name: 'webkit-native-keyboard',
-      testMatch: ['**/native-keyboard.spec.ts', '**/composer-keyboard-visibility.spec.ts', '**/composer-send-tap.spec.ts'],
+      testMatch: ['**/native-keyboard.spec.ts', '**/composer-keyboard-visibility.spec.ts', '**/composer-send-tap.spec.ts', '**/topic-row-swipe.spec.ts', '**/waits-pagination.spec.ts'],
       use: { ...devices['iPhone 13'], browserName: 'webkit' },
     },
   ],

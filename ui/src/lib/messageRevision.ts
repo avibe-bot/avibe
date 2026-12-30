@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { chatRowKind } from './chatRowKind';
+import type { Stands } from './reactions';
 import { formatLocalDayOrClockTime } from './relativeTime';
 
 /**
@@ -78,6 +79,29 @@ export function latestHeldBotRevision(
   return null;
 }
 
+/**
+ * The versions this surface held of the other Bot messages since the person's last word: the partner may have changed
+ * each of them. `answered` is the one `held_revision` names.
+ */
+export function otherHeldRevisions(messages: readonly WorkbenchMessage[], answered: HeldRevision | null): HeldRevision[] {
+  const held: HeldRevision[] = [];
+  for (let i = messages.length - 1; i >= 0 && held.length < MAX_SEEN_REVISIONS_PER_REQUEST; i -= 1) {
+    const row = messages[i];
+    if (row.author === 'user') break;
+    const one = chatRowKind(row).kind === 'agent' && row.id !== answered?.message_id ? heldRevisionForMessage(row, true) : null;
+    if (one) held.push(one);
+  }
+  return held;
+}
+
+/** Both as a send carries them. A spoken message takes them at the press: by the time its words are ready, others may stand there. */
+export function heldRevisionMetadata(messages: readonly WorkbenchMessage[]): Record<string, unknown> | null {
+  const newest = latestHeldBotRevision(messages, { reviseLatestEnabled: true, historicalWindow: false });
+  const others = otherHeldRevisions(messages, newest);
+  if (!newest && !others.length) return null;
+  return { ...(newest ? { held_revision: newest } : {}), ...(others.length ? { held_revisions: others } : {}) };
+}
+
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
 
 function parseIsoTimeMs(timestamp: string): number {
@@ -118,19 +142,92 @@ export function shouldAcceptIncomingRevision(
   return incomingRev >= heldRev;
 }
 
+/** Words that were taken back go from every message that quotes them, also where their own row is not loaded. */
+function withoutWithdrawnQuotes(current: WorkbenchMessage[], source: WorkbenchMessage): WorkbenchMessage[] {
+  if (source.withdrawn !== true && !source.removed) return current;
+  const quotes = (row: WorkbenchMessage) => row.quote?.message_id === source.id && row.quote.state === 'ok';
+  if (!current.some(quotes)) return current;
+  return current.map((row) => (
+    quotes(row) ? { ...row, quote: { ...row.quote!, state: 'withdrawn', text: undefined, shown: undefined, sentences: undefined, kind: undefined, name: undefined } } : row
+  ));
+}
+
+/** The quote a newer copy of a row leaves standing. Words that were taken back do not return with a copy made before. */
+const quoteAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
+  held.quote?.state === 'withdrawn' && next.quote?.state === 'ok' && next.quote.message_id === held.quote.message_id
+    ? held.quote
+    : next.quote
+);
+const transcriptTimeMs = (row: WorkbenchMessage) => parseIsoTimeMs(row.delivered_at || row.created_at);
+/** A partner's message only ever moves down: one that was read and says something else goes to the end. */
+const placeAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => (
+  held.author === 'agent' && held.delivered_at && transcriptTimeMs(held) > transcriptTimeMs(next) ? held.delivered_at : next.delivered_at
+);
+/** The emojis by the later of two copies. Those on words go with the words they were found in: `words` is the copy whose
+ *  text stays, and tells them when both have heard of the same changes. */
+const reactionsAfter = (held: WorkbenchMessage, next: WorkbenchMessage, words = next): Stands => {
+  const later = (next.reactions_count ?? 0) - (held.reactions_count ?? 0);
+  const { reactions, marks, reactions_count } = later < 0 ? held : later > 0 ? next : { ...next, marks: words.marks };
+  return { reactions, marks, reactions_count };
+};
+/** The sign by the later of two copies: what a Stop put back goes out anew, and that nothing came of it stays so. */
+const seenAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => {
+  const [had, has] = [held.seen_at ?? '', next.seen_at ?? ''];
+  const { seen_at, seen_over } = had > has || (had === has && held.seen_over) ? held : next;
+  return { seen_at, seen_over };
+};
+/** `next` in the place of `held`, by any road: an event, a read, a window swapped in. What was changed since that copy
+ *  was made stays: words that were taken back, emojis, the sign, the place it moved to. */
+export const inPlaceOf = (held: WorkbenchMessage, next: WorkbenchMessage): WorkbenchMessage => {
+  const emojis = reactionsAfter(held, next);
+  const delivered_at = placeAfter(held, next);
+  const sign = seenAfter(held, next);
+  if (quoteAfter(held, next) === next.quote && emojis.reactions_count === next.reactions_count && delivered_at === next.delivered_at
+    && sign.seen_at === next.seen_at && sign.seen_over === next.seen_over) return next;
+  return { ...next, quote: quoteAfter(held, next), ...emojis, delivered_at, ...sign };
+};
+/** The instance's answer to a tap, unless the row has heard of a later change already. */
+export const withStanding = (held: WorkbenchMessage, stands: Stands): WorkbenchMessage => (
+  { ...held, ...reactionsAfter(held, { ...held, ...stands }) }
+);
+const movedDown = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  held.author === 'agent' && Boolean(read.delivered_at) && transcriptTimeMs(read) > transcriptTimeMs(held)
+);
+const reactionsChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  JSON.stringify(reactionsAfter(held, read, held)) !== JSON.stringify(reactionsAfter(held, held))
+);
+
+const seenChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  JSON.stringify(seenAfter(held, read)) !== JSON.stringify(seenAfter(held, held))
+);
+
+/** What of his own words came from a message the instance has looked up; a row without them says nothing of it. */
+const passagesChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  Boolean(read.passages) && JSON.stringify(read.passages) !== JSON.stringify(held.passages)
+);
+const quoteChanged = (held: WorkbenchMessage, read: WorkbenchMessage) => (
+  JSON.stringify(quoteAfter(held, read)) !== JSON.stringify(held.quote)
+);
+
 /**
  * Replace an existing message in `current` by id if it passes the revision fence.
- * Returns the SAME array reference when the id is not present or the update is fenced out.
+ * Returns the SAME array reference when nothing in it changes or the update is fenced out.
  */
 export function applyMessageUpdateById(
   current: WorkbenchMessage[],
   incoming: WorkbenchMessage,
 ): WorkbenchMessage[] {
   const index = current.findIndex((row) => row.id === incoming.id);
+  if (index >= 0 && !incoming.removed && !shouldAcceptIncomingRevision(current[index], incoming)) return current;
+  return replaceById(withoutWithdrawnQuotes(current, incoming), index, incoming);
+}
+
+function replaceById(current: WorkbenchMessage[], index: number, incoming: WorkbenchMessage): WorkbenchMessage[] {
   if (index < 0) return current;
-  if (!shouldAcceptIncomingRevision(current[index], incoming)) return current;
+  // A line about the partner that is no longer true.
+  if (incoming.removed) return current.filter((row) => row.id !== incoming.id);
   const next = current.slice();
-  next[index] = incoming;
+  next[index] = inPlaceOf(current[index], incoming);
   return next;
 }
 
@@ -159,17 +256,20 @@ function mergeReconcileMetadata(
   return changed ? { ...existing, metadata } : existing;
 }
 
-/** Fill late-arriving read-side provenance fields onto an existing row without altering other fields,
- *  but for one: a message a partner has received meanwhile waits no longer. */
+/** Fill late-arriving read-side provenance fields onto an existing row without altering other fields. */
 export function patchReadProvenance(
-  held: WorkbenchMessage,
+  existing: WorkbenchMessage,
   incoming: WorkbenchMessage,
 ): WorkbenchMessage {
-  const existing = held.delivery_pending && !incoming.delivery_pending ? { ...held, delivery_pending: undefined } : held;
   if (
     (existing.source_session_id == null && incoming.source_session_id != null) ||
     (existing.author_name == null && incoming.author_name != null) ||
     (existing.author_id == null && incoming.author_id != null) ||
+    seenChanged(existing, incoming) ||
+    quoteChanged(existing, incoming) ||
+    passagesChanged(existing, incoming) ||
+    reactionsChanged(existing, incoming) ||
+    movedDown(existing, incoming) ||
     RECONCILE_METADATA_KEYS.some((key) => {
       const value = incoming.metadata?.[key];
       return value !== undefined && value !== null && value !== existing.metadata?.[key];
@@ -190,6 +290,12 @@ export function patchReadProvenance(
       ...(existing.author_id == null && incoming.author_id != null
         ? { author_id: incoming.author_id }
         : {}),
+      ...(seenChanged(existing, incoming) ? seenAfter(existing, incoming) : {}),
+      // Also when the read has none any more: the message it quoted left the chat.
+      ...(quoteChanged(existing, incoming) ? { quote: quoteAfter(existing, incoming) } : {}),
+      ...(passagesChanged(existing, incoming) ? { passages: incoming.passages } : {}),
+      ...(reactionsChanged(existing, incoming) ? reactionsAfter(existing, incoming, existing) : {}),
+      ...(movedDown(existing, incoming) ? { delivered_at: incoming.delivered_at } : {}),
     };
     return mergeReconcileMetadata(patchedMessage, incoming);
   }
@@ -199,8 +305,9 @@ export function patchReadProvenance(
 /** Preserve already-resolved read-side provenance when a newer revision row replaces an existing row. */
 export function preserveProvenanceOnReplacement(
   existing: WorkbenchMessage,
-  replacement: WorkbenchMessage,
+  incoming: WorkbenchMessage,
 ): WorkbenchMessage {
+  const replacement = inPlaceOf(existing, incoming);
   const existingMetadata = existing.metadata ?? {};
   const replacementMetadata = replacement.metadata ?? {};
   let metadata = replacementMetadata;
@@ -316,26 +423,29 @@ export function fenceWindowAgainstHeld(
   incoming: WorkbenchMessage[],
 ): WorkbenchMessage[] {
   if (held.length === 0 || incoming.length === 0) return incoming;
-  let heldWithRevision: Map<string, WorkbenchMessage> | null = null;
+  let guarded: Map<string, WorkbenchMessage> | null = null;
   for (const row of held) {
-    if (revisionOf(row) !== null) {
-      heldWithRevision ??= new Map();
-      heldWithRevision.set(row.id, row);
+    if (revisionOf(row) !== null || row.quote?.state === 'withdrawn' || row.reactions_count || row.seen_at) {
+      guarded ??= new Map();
+      guarded.set(row.id, row);
     }
   }
-  if (!heldWithRevision) return incoming;
+  if (!guarded) return incoming;
 
   let changed = false;
+  let moved = false;
   const fenced = incoming.map((row) => {
-    const heldRow = heldWithRevision!.get(row.id);
+    const heldRow = guarded!.get(row.id);
     if (!heldRow) return row;
     const merged = mergeReadRow(heldRow, row, {
       patchProvenance: patchReadProvenance,
       preserveOnReplace: preserveProvenanceOnReplacement,
     });
     if (merged !== row) changed = true;
+    if (merged.author === 'agent' && transcriptTimeMs(merged) !== transcriptTimeMs(row)) moved = true;
     return merged;
   });
+  if (moved) fenced.sort((a, b) => transcriptTimeMs(a) - transcriptTimeMs(b) || (a.id < b.id ? -1 : 1));
   return changed ? fenced : incoming;
 }
 
@@ -384,13 +494,14 @@ export function drainPendingUnheldRevisions(
 /**
  * Client-side rule for the "Rewritten since you last looked" line inside a bubble:
  * due iff the switch is on, `revision > 1`, not withdrawn, not put back to the words he had, the owner had read
- * earlier words (`read_at` non-null AND strictly earlier than `revised_at`),
+ * earlier words (`read_at` non-null AND strictly earlier than `revised_at`; or unread again, and moved to the end
+ * because he had: only such a message of a partner has a `delivered_at`),
  * AND `(seen_revision ?? 0) < revision`.
  */
 export function isSinceLineDue(
   message: Pick<
     WorkbenchMessage,
-    'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored'
+    'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored' | 'author' | 'delivered_at'
   >,
   reviseLatestEnabled: boolean,
 ): boolean {
@@ -398,12 +509,12 @@ export function isSinceLineDue(
   const rev = revisionOf(message);
   if (rev === null || rev <= 1) return false;
   if (message.withdrawn === true || message.revision_restored === true) return false;
-  if (typeof message.read_at !== 'string' || !message.read_at) return false;
   if (typeof message.revised_at !== 'string' || !message.revised_at) return false;
-
-  const readMs = parseIsoTimeMs(message.read_at);
-  const revisedMs = parseIsoTimeMs(message.revised_at);
-  if (!Number.isFinite(readMs) || !Number.isFinite(revisedMs) || readMs >= revisedMs) {
+  if (typeof message.read_at === 'string' && message.read_at) {
+    const readMs = parseIsoTimeMs(message.read_at);
+    const revisedMs = parseIsoTimeMs(message.revised_at);
+    if (!Number.isFinite(readMs) || !Number.isFinite(revisedMs) || readMs >= revisedMs) return false;
+  } else if (message.author !== 'agent' || !message.delivered_at) {
     return false;
   }
 
@@ -444,7 +555,7 @@ export interface VisitRevisionTracker {
   peekSinceLine: (
     message: Pick<
       WorkbenchMessage,
-      'id' | 'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored'
+      'id' | 'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored' | 'author' | 'delivered_at'
     >,
     reviseLatestEnabled: boolean,
   ) => boolean;
@@ -452,7 +563,7 @@ export interface VisitRevisionTracker {
   latchSinceLine: (
     message: Pick<
       WorkbenchMessage,
-      'id' | 'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored'
+      'id' | 'revision' | 'revised_at' | 'withdrawn' | 'read_at' | 'seen_revision' | 'revision_restored' | 'author' | 'delivered_at'
     >,
     reviseLatestEnabled: boolean,
   ) => boolean;
@@ -589,38 +700,21 @@ export function createVisitRevisionTracker(): VisitRevisionTracker {
   };
 }
 
-/** Format the head stamp text for an agent message under `revise_latest`, or `null` for plain revision 1. */
-export function formatRevisionHeadStamp(
-  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn' | 'revision_restored'>,
-  options: {
-    enabled: boolean;
-    isWithdrawn: boolean;
-    t: TFunction;
-    now?: Date;
-  },
-): string | null {
-  const { enabled, isWithdrawn, t, now } = options;
-  if (!enabled) return null;
+/** Whether the words that stand there are not the first ones. A withdrawn message has no words, and one put
+ *  back to what he had answered is not rewritten to him. */
+export function isRewritten(
+  message: Pick<WorkbenchMessage, 'revision' | 'withdrawn' | 'revision_restored'>,
+): boolean {
+  return (revisionOf(message) ?? 1) > 1 && message.withdrawn !== true && message.revision_restored !== true;
+}
 
-  if (isWithdrawn) {
-    const stampTime = message.revised_at ? formatLocalDayOrClockTime(message.revised_at, now) : '';
-    return stampTime && stampTime !== '—'
-      ? t('chat.withdrawnStamp', { time: stampTime })
-      : t('chat.withdrawnStampNoTime');
-  }
-
-  // The words he answered stand there again: nothing about them is rewritten to him.
-  if (message.revision_restored === true) return null;
-
-  const rev = revisionOf(message);
-  if (rev !== null && rev > 1) {
-    const stampTime = message.revised_at ? formatLocalDayOrClockTime(message.revised_at, now) : '';
-    return stampTime && stampTime !== '—'
-      ? t('chat.rewrittenStamp', { time: stampTime })
-      : t('chat.rewrittenStampNoTime');
-  }
-
-  return null;
+/** The stamp of a withdrawn message, after the name. */
+export function formatWithdrawnStamp(
+  message: Pick<WorkbenchMessage, 'revised_at'>,
+  { t, now }: { t: TFunction; now?: Date },
+): string {
+  const time = message.revised_at ? formatLocalDayOrClockTime(message.revised_at, now) : '';
+  return time && time !== '—' ? t('chat.withdrawnStamp', { time }) : t('chat.withdrawnStampNoTime');
 }
 
 /** Whether `element` has a non-empty box that intersects `scrollContainer`'s visible rect. */

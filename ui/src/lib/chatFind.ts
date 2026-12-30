@@ -12,9 +12,10 @@ import remarkRehype from 'remark-rehype';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
-import { isConversationResetNotice } from './chatMessageTypes';
+import { isBrokeOffNotice, stripBrokeOffLeadingCross } from './brokeOffNotice';
+import { isContextReturnedNotice, isConversationResetNotice, isTopicLifecycleNotice } from './chatMessageTypes';
 import { chatRowKind, isAgentAuthored } from './chatRowKind';
-import { isRetryInput } from './chatTrigger';
+import { isUnshownInput } from './chatTrigger';
 import {
   bindCitations,
   findCitation,
@@ -25,6 +26,7 @@ import {
   type TextEdit,
 } from './citations';
 import { readHealthRequest } from './healthRequests';
+import { shouldShowPlainMarkdown } from './markdownBounds';
 import { isProxyMediaUrl } from './mediaProxy';
 import { linkifyMentions, type MentionReference } from './mentions';
 import { resultFooterParts } from './resultFooter';
@@ -459,7 +461,7 @@ const processorCache = new Map<string, ReturnType<typeof createMarkdownProcessor
 function createMarkdownProcessor(softBreaks: boolean, annotateCitations: boolean) {
   const proc = unified()
     .use(remarkParse)
-    .use(remarkGfm)
+    .use(remarkGfm, { singleTilde: false })
     .use(remarkCjkFriendly);
   if (softBreaks) proc.use(remarkBreaks);
   if (annotateCitations) proc.use(remarkCitationSpans);
@@ -489,20 +491,29 @@ function visibleTranscriptBlocks(
   showHarnessMessages: boolean,
 ): string[] {
   const row = chatRowKind(message);
-  if (row.kind === 'harness' && (!showHarnessMessages || isRetryInput(message))) return [];
-  if (row.kind === 'goesOn') return []; // Draws a sentence of the page's, not the stored text.
-  if (row.kind === 'notify' && isConversationResetNotice(message)) return [];
+  if (row.kind === 'harness' && (!showHarnessMessages || isUnshownInput(message))) return [];
+  if (row.kind === 'notify' && (isConversationResetNotice(message) || isContextReturnedNotice(message))) return [];
+  if (row.kind === 'notify' && isTopicLifecycleNotice(message)) return [];
   if (row.kind === 'notify' && message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return [];
   }
   const footerParts = resultFooterParts(message);
   const body = footerParts.body;
   if (!body) return [];
-  if (row.kind === 'notify') return [body];
+  if (row.kind === 'notify') {
+    const visible = isBrokeOffNotice(message) ? stripBrokeOffLeadingCross(body) : body;
+    return visible ? [visible] : [];
+  }
 
   const cacheKey = `${showHarnessMessages ? 1 : 0}:${message.text}`;
   const cached = renderedBlocksCache.get(message);
   if (cached && cached.key === cacheKey) return cached.blocks;
+
+  if (shouldShowPlainMarkdown(body)) {
+    const blocks = [body];
+    renderedBlocksCache.set(message, { key: cacheKey, blocks });
+    return blocks;
+  }
 
   const isUser = row.kind === 'user';
   const isHarness = row.kind === 'harness';
@@ -524,11 +535,12 @@ function visibleTranscriptBlocks(
     text = pass.text;
     binding = remapCitations(binding, pass.edits);
   }
-  if (agentMentions || (references && references.length > 0)) {
+  const useAgentMentions = agentMentions || (!(references && references.length > 0) && text.includes('#<top'));
+  if (useAgentMentions || (references && references.length > 0)) {
     const pass = linkifyMentions(
       text,
       references,
-      agentMentions ? { agentReply: true } : undefined,
+      useAgentMentions ? { agentReply: true } : undefined,
     );
     text = pass.text;
     binding = remapCitations(binding, pass.edits);
@@ -536,13 +548,16 @@ function visibleTranscriptBlocks(
 
   const annotateCitations = Boolean(binding?.bound.length);
   const processor = getMarkdownProcessor(softBreaks, annotateCitations);
-  const mdast = processor.parse(text);
-  const hast = processor.runSync(mdast) as unknown as HastNode;
-
   const blocks: string[] = [];
-  visitHastBlocks(hast, binding, (_block, _slots, combinedText) => {
-    if (combinedText) blocks.push(combinedText);
-  });
+  try {
+    const mdast = processor.parse(text);
+    const hast = processor.runSync(mdast) as unknown as HastNode;
+    visitHastBlocks(hast, binding, (_block, _slots, combinedText) => {
+      if (combinedText) blocks.push(combinedText);
+    });
+  } catch {
+    blocks.push(body);
+  }
 
   renderedBlocksCache.set(message, { key: cacheKey, blocks });
   return blocks;

@@ -371,6 +371,7 @@ fn desktop_update_commands_are_workbench_scoped() {
             "allow-desktop-update-skip",
             "allow-desktop-update-prereleases-set",
             "allow-desktop-update-auto-update-set",
+            "allow-desktop-update-rollback-dismiss",
             "allow-desktop-update-remote-decline"
         ])
     );
@@ -383,6 +384,7 @@ fn desktop_update_commands_are_workbench_scoped() {
         "updater::desktop_update_skip",
         "updater::desktop_update_prereleases_set",
         "updater::desktop_update_auto_update_set",
+        "updater::desktop_update_rollback_dismiss",
         "updater::desktop_update_remote_decline",
     ] {
         assert!(source.contains(command), "missing Workbench updater command {command}");
@@ -670,12 +672,26 @@ fn window_frames_are_restored_before_show_without_document_or_remote_authority()
 }
 
 #[test]
-fn the_main_window_leaves_file_drops_to_html5_handlers() {
+fn every_workbench_document_leaves_drops_to_html5_handlers() {
     let window = &config()["app"]["windows"][0];
     assert_eq!(
         window["dragDropEnabled"],
         Value::Bool(false),
         "the main window must not intercept file drops with Tauri's native handler"
+    );
+    // A document that replaces the first one in the same window is built in
+    // code and reads nothing of the config, so it has to say the same itself.
+    let source = shipping_source("src/lib.rs");
+    let child_builder = source
+        .split("fn build_main_child(")
+        .nth(1)
+        .expect("Runtime child builder")
+        .split("\n}\n")
+        .next()
+        .expect("child builder body");
+    assert!(
+        child_builder.contains(".disable_drag_drop_handler()"),
+        "a replacing Runtime document must not intercept drops with Tauri's native handler"
     );
 }
 
@@ -726,6 +742,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_update_skip",
         "desktop_update_prereleases_set",
         "desktop_update_auto_update_set",
+        "desktop_update_rollback_dismiss",
         "desktop_client_request",
         "desktop_claim_review",
         "desktop_account_recovery",

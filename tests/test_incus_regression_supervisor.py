@@ -351,3 +351,35 @@ def test_main_adopts_the_replacement_once_it_finishes_starting(monkeypatch, tmp_
         supervisor.main()
 
     assert "error" not in statuses
+
+
+def test_main_sigterm_stops_service_before_ui(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    paths.get_runtime_pid_path().write_text("100", encoding="utf-8")
+    paths.get_runtime_ui_pid_path().write_text("333", encoding="utf-8")
+
+    handlers: dict[int, object] = {}
+    monkeypatch.setattr(supervisor.signal, "signal", lambda sig, handler: handlers.__setitem__(sig, handler))
+    monkeypatch.setattr(supervisor, "_config", lambda: SimpleNamespace(ui=SimpleNamespace(setup_port=8080)))
+    monkeypatch.setattr(supervisor, "_reap_child", lambda pid: None)
+    monkeypatch.setattr(runtime, "start_service", lambda wait_for_ready=True, **kwargs: 100)
+    monkeypatch.setattr(runtime, "effective_ui_bind_host", lambda config: "127.0.0.1")
+    monkeypatch.setattr(runtime, "start_ui", lambda host, port, **kwargs: 333)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, timeout: 100)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in {100, 333})
+
+    calls: list[str] = []
+    monkeypatch.setattr(runtime, "stop_service", lambda *args, **kwargs: calls.append("service"))
+    monkeypatch.setattr(runtime, "stop_ui", lambda *args, **kwargs: calls.append("ui"))
+
+    def trigger_sigterm(_seconds):
+        handlers[supervisor.signal.SIGTERM](supervisor.signal.SIGTERM, None)
+
+    monkeypatch.setattr(supervisor.time, "sleep", trigger_sigterm)
+
+    rc = supervisor.main()
+
+    assert rc == 0
+    assert calls == ["service", "ui"]
+    assert runtime.read_status()["state"] == "stopped"

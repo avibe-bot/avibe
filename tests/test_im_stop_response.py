@@ -57,10 +57,8 @@ def _slash_handler(
     )
     controller = SimpleNamespace(
         session_turns=gate,
-        session_handler=SimpleNamespace(
-            get_base_session_id=lambda _ctx: "telegram_C1",
-            get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-        ),
+        session_handler=SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1"),
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         agent_service=SimpleNamespace(handle_stop=agent_stop or AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "vibey",
     )
@@ -88,6 +86,7 @@ def _inline_handler(
         cancel=cancel,
     )
     controller = SimpleNamespace(
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         session_turns=manager,
         resolve_agent_for_context=lambda _ctx: "vibey",
         agent_service=SimpleNamespace(handle_stop=AsyncMock(return_value=False)),
@@ -95,7 +94,7 @@ def _inline_handler(
     handler = MessageHandler.__new__(MessageHandler)
     handler.controller = controller
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -123,9 +122,9 @@ async def invoke_im_stop(gate, sid: str, *, inline: bool) -> None:
         controller.session_turns = gate
     if getattr(controller, "session_handler", None) is None:
         controller.session_handler = SimpleNamespace(
-            get_session_info=lambda _ctx: (sid, "/", sid),
             get_base_session_id=lambda _ctx: sid,
         )
+    controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/")
     send = AsyncMock()
     if inline:
         handler = MessageHandler.__new__(MessageHandler)
@@ -602,7 +601,7 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
     handler = MessageHandler.__new__(MessageHandler)
     handler.controller = gate.controller
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -749,10 +748,8 @@ async def test_slash_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language=lang)
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -800,10 +797,8 @@ async def test_slash_stop_real_sqlite_failed_wait_retirement_never_sends_wait_li
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -877,10 +872,8 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = fake_agent_stop
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -963,8 +956,8 @@ async def test_slash_stop_real_sqlite_empty_lookup_unchanged(
     gate.controller.config = SimpleNamespace(language="en")
     gate.controller.session_handler = SimpleNamespace(
         get_base_session_id=lambda _ctx: "telegram_unknown" if case.startswith("unknown_room") else "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
     )
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = agent_stop
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -1002,8 +995,7 @@ async def test_slash_stop_base_session_id_exception_reuses_fallback_with_one_err
 
     handler, gate, send = _slash_handler(agent_stop=agent_stop)
     handler.controller.session_handler = SimpleNamespace(
-        get_base_session_id=Mock(side_effect=RuntimeError("private anchor fault")),
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+        get_base_session_id=Mock(side_effect=[RuntimeError("private anchor fault"), "telegram_C1"]),
     )
     ctx = _slash_context(session_id=None)
 
@@ -1145,7 +1137,7 @@ async def test_inline_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
     handler.controller = gate.controller
     handler.config = gate.controller.config
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -1773,8 +1765,7 @@ async def test_slash_stop_failure_line_never_leaks_not_active_when_wait_may_exis
     if case == "lookup_failed":
         handler, _, send = _slash_handler(agent_stop=AsyncMock(side_effect=claude_like_not_active))
         handler.controller.session_handler = SimpleNamespace(
-            get_base_session_id=Mock(side_effect=RuntimeError("lookup fault")),
-            get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+            get_base_session_id=Mock(side_effect=[RuntimeError("lookup fault"), "telegram_C1"]),
         )
         ctx = _slash_context(session_id=None)
     elif case == "wait_lookup_then_cancel_raises":
@@ -1828,10 +1819,8 @@ async def test_slash_stop_active_turn_lookup_exception_routes_through_gate_cance
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     if state == "cancelled":
@@ -2210,7 +2199,6 @@ async def test_incoming_inline_stop_message_after_failure_sends_one_answer_and_n
     )
     handler.session_handler = SimpleNamespace(
         get_base_session_id=lambda _ctx: f"{platform}_T1",
-        get_session_info=lambda _ctx, **_kw: (f"{platform}_T1", "/tmp", f"{platform}_T1:/tmp"),
     )
     handler._get_session_key = Mock(return_value=f"{platform}::C1")
     handler._t = lambda key, **kw: translator(key, **kw)
@@ -2281,7 +2269,6 @@ def _build_real_room_stop_press(gate, lang: str, platform: str, entry: str, monk
         )
         handler.session_handler = SimpleNamespace(
             get_base_session_id=lambda _c: f"{platform}_T1",
-            get_session_info=lambda _c, **_kw: (f"{platform}_T1", "/tmp", f"{platform}_T1:/tmp"),
         )
         handler._get_session_key = Mock(return_value=f"{platform}::C1")
         handler._t = lambda key, **kw: translator(key, **kw)
@@ -2306,6 +2293,8 @@ async def test_joined_room_stops_stay_silent_when_first_interrupt_accepts_late(
 ):
     gate, _, engine, _, _ = managers
     await _activate_with_backend(gate, engine, "claude")
+    # A durable join requires the first press to claim before signaling.
+    gate._probe_stop_writer = AsyncMock(return_value=None)
     entered, release, both_joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original_deliver = gate.deliver
     joins = 0
@@ -2344,6 +2333,51 @@ async def test_joined_room_stops_stay_silent_when_first_interrupt_accepts_late(
     signal.assert_awaited_once()
 
 
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_room_stops_wait_silently_for_an_early_interrupt_to_accept(managers, entry, monkeypatch):
+    gate, _, engine, _, _ = managers
+    tid = await _activate_with_backend(gate, engine, "claude")
+    gate._probe_stop_writer = AsyncMock(side_effect=asyncio.TimeoutError)
+    entered, release, both_waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    # A busy writer means the signal goes out under the Turn lock, before
+    # there is a durable claim to join. Observe both followers at that lock.
+    waiting = 0
+
+    async def observe_acquire():
+        nonlocal waiting
+        waiting += 1
+        if waiting == 2:
+            both_waiting.set()
+        return await acquire()
+
+    async def late_accept(_ctx):
+        entered.set()
+        await release.wait()
+        return True
+
+    signal = gate.controller.command_handler.handle_stop = AsyncMock(side_effect=late_accept)
+    press, send = _build_real_room_stop_press(gate, "en", "slack", entry, monkeypatch)
+    presses = [asyncio.create_task(press("m_first"))]
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        lock = gate._stop_locks[tid]
+        assert lock.locked()
+        acquire = lock.acquire
+        monkeypatch.setattr(lock, "acquire", observe_acquire)
+        presses.extend(asyncio.create_task(press(mid)) for mid in ("m_second", "m_third"))
+        await asyncio.wait_for(both_waiting.wait(), 3)
+        assert not any(task.done() for task in presses)
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*presses), 2)
+
+    if note := gate._early_stops.get(tid):
+        await asyncio.wait_for(asyncio.shield(note.task), 3)
+    send.assert_not_awaited()
+    signal.assert_awaited_once()
+
+
 @pytest.mark.parametrize("lang", ["en", "zh"])
 @pytest.mark.parametrize("platform", ["slack", "telegram"])
 @pytest.mark.parametrize("entry", ["slash", "inline"])
@@ -2356,6 +2390,8 @@ async def test_joined_room_stops_answer_once_per_press_on_hang_or_wait_fault_wit
 
     gate, _, engine, _, _ = managers
     await _activate_with_backend(gate, engine, backend)
+    # Exercise the durable join's deadline or read fault, not the early signal.
+    gate._probe_stop_writer = AsyncMock(return_value=None)
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def hanging_interrupt(_ctx):
@@ -2403,7 +2439,7 @@ async def test_joined_room_stops_answer_once_per_press_on_hang_or_wait_fault_wit
 
 @pytest.mark.parametrize("platform", ["slack", "telegram"])
 @pytest.mark.parametrize("entry", ["slash", "inline_stop", "inline_slash_stop"])
-async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, entry, monkeypatch):
+async def test_bot_bound_room_denies_unverified_stop_without_agent_fallback(platform, entry, monkeypatch):
     import core.handlers.base as base_mod
     import core.handlers.message_handler as mh_mod
 
@@ -2424,14 +2460,15 @@ async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, en
         agent_auth_service=SimpleNamespace(),
     )
 
+    controller.message_handler = SimpleNamespace(_claim_native_human_event=Mock(return_value=True))
+    cmd = controller.command_handler = CommandHandlers.__new__(CommandHandlers)
+    cmd.controller = controller
+    cmd.config = controller.config
+    cmd.im_client = controller.im_client
+    cmd.settings_manager = controller.settings_manager
     if entry == "slash":
-        cmd = CommandHandlers.__new__(CommandHandlers)
-        cmd.controller = controller
-        cmd.config = controller.config
-        cmd.im_client = controller.im_client
-        cmd.settings_manager = controller.settings_manager
         ctx = _room_context(platform, session_id="ses_bot")
-        assert await cmd.handle_im_stop(ctx) is None
+        assert await cmd.handle_im_stop(ctx) is False
     else:
         mh = MessageHandler.__new__(MessageHandler)
         mh.controller = controller
@@ -2446,9 +2483,126 @@ async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, en
         text = "stop" if entry == "inline_stop" else "/stop"
         assert await mh._handle_turn(ctx, text, source=MessageHandler.TURN_SOURCE_HUMAN) is None
 
-    send.assert_not_awaited()
+    assert [c.args[1] for c in send.await_args_list] == ["只有这台 Avibe 里标为管理员的人能让我停下。所有者可以在「设置」的「私聊」里改。"]
     cancel.assert_not_awaited()
     agent_stop.assert_not_awaited()
     deliver.assert_not_awaited()
     deliver_bot.assert_not_awaited()
 
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+@pytest.mark.parametrize("behind", ["nothing", "person", "task"])
+async def test_room_stop_whose_turn_ended_by_itself_says_so_once(managers, lang, backend, entry, behind, monkeypatch):
+    """The answer ended between the press and the signal. What runs next is not his Stop's, and is not broken."""
+    from core.session_turns import DeliveryRequest
+    from tests.test_session_delivery_fsm import _context
+    from tests.test_workbench_stop_wait import SID, _active, _bind, _queue_task
+
+    gate, _, engine, _, starts = managers
+    await _active(gate, backend)
+    old, _ = starts.pop()
+    if behind == "task":
+        _queue_task(engine)
+    elif behind == "person":
+        queued = await gate.deliver(DeliveryRequest(session_id=SID, priority="p3", content="Next"), context=_context())
+        assert queued.state == "queued"
+    probe = gate._probe_stop_writer
+
+    async def finish():
+        monkeypatch.setattr(gate, "_probe_stop_writer", probe)
+        await gate._terminalize_durable_turn_async(old, "completed", settled_by="result", evidence_kind="terminal_result")
+        await gate._resume_post_terminal(SID)
+        if behind != "nothing":
+            await _bind(gate, backend, _context(), starts[0][0], "next")
+
+    monkeypatch.setattr(gate, "_probe_stop_writer", finish)
+    signal = gate.controller.command_handler.handle_stop
+    press, send = _build_real_room_stop_press(gate, lang, "telegram", entry, monkeypatch)
+    await press("m_first")
+    text = get_translator(lang)
+    expected = f"ℹ️ {text('command.stop.noActiveSession')}" if behind == "nothing" else text("error.stopFailedShort")
+    assert [call.args[1] for call in send.await_args_list] == [expected]
+    signal.assert_not_awaited()
+    if behind != "nothing":
+        # A second press stops the work that runs now, without a second sentence of this kind.
+        await press("m_second")
+        signal.assert_awaited_once()
+        assert signal.await_args.args[0].platform_specific["turn_token"] == starts[0][0]
+        assert send.await_count == 1
+
+
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_room_stop_before_the_message_was_written_stays_as_it_is(managers, entry, monkeypatch):
+    """This Stop worked, although its status is "stale_released" and the requeued message runs again."""
+    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+    from core.services.dispatch import TurnDispatchOutcome
+    from core.session_turns import DeliveryRequest
+    from tests.test_session_delivery_fsm import _context
+
+    gate, _, _, _, _ = managers
+    entered, results = asyncio.Event(), []
+
+    async def blocked(_controller, context, *_args, **_kwargs):
+        set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return TurnDispatchOutcome(error=None, settled_by=None, backend_dispatch_attempted=False)
+
+    capture = gate._run
+    monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", blocked)
+    monkeypatch.setattr(gate, "_run", type(gate)._run.__get__(gate))
+    await gate.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="early"), context=_context())
+    await asyncio.wait_for(entered.wait(), 3)
+    gate._run = capture
+    cancel = gate.cancel
+
+    async def watched(*args, **kwargs):
+        results.append(await cancel(*args, **kwargs))
+        return results[-1]
+
+    gate.cancel = watched
+    press, send = _build_real_room_stop_press(gate, "en", "telegram", entry, monkeypatch)
+    await press("m_early")
+    assert (results[0]["status"], results[0]["reason"]) == ("stale_released", "prewrite_canceled")
+    assert send.await_count == 0
+
+
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_room_stop_whose_program_is_gone_stays_as_it_is(managers, entry, monkeypatch):
+    gate, _, engine, _, _ = managers
+    await _activate_with_backend(gate, engine, "codex")
+    gate._active_identity = lambda *_: None
+    gate.controller.command_handler.handle_stop = AsyncMock(return_value=False)
+    cancel, results = gate.cancel, []
+
+    async def watched(*args, **kwargs):
+        results.append(await cancel(*args, **kwargs))
+        return results[-1]
+
+    gate.cancel = watched
+    press, send = _build_real_room_stop_press(gate, "en", "telegram", entry, monkeypatch)
+    await press("m_gone")
+    assert (results[0]["status"], results[0]["reason"]) == ("stale_released", "runtime_gone")
+    assert send.await_count == 0
+
+
+@pytest.mark.parametrize("successor", [True, False])
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_late_room_stop_respects_the_suppress_flag(entry, successor):
+    result = {"ok": True, "session_id": "ses_1", "status": "stale_released", "successor_running": successor}
+    if entry == "slash":
+        handler, _, send = _slash_handler(cancel_result=result)
+        ctx = _slash_context()
+        ctx.platform_specific["suppress_stop_no_active_notice"] = True
+        await handler.handle_im_stop(ctx)
+    else:
+        handler, _, send = _inline_handler(cancel_result=result)
+        ctx = _inline_context()
+        ctx.platform_specific["suppress_stop_no_active_notice"] = True
+        assert await handler._handle_inline_stop(ctx) is True
+    assert send.await_count == 0

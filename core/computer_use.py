@@ -42,10 +42,13 @@ COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "45fa1c254091cfd36177949461292457e20e10b6
 _DESKTOP_CONTROL_V1_SNAPSHOT_SHA256 = (
     "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
 )
+COMPUTER_USE_WINDOWS_DESKTOP_PROFILE = "win-desktop-control-v1"
+COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256 = "692c31dc71f6763b88085f4f7ffbc94d10f729ce21874536732f455d8bbb53de"
 # Frozen snapshot digests each released profile marker names. A Desktop shell
 # writes exactly these bytes to a Runtime that advertises the marker, so the
 # current snapshot may change only together with a new marker.
 COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS: Mapping[str, Mapping[str, str]] = {
+    COMPUTER_USE_WINDOWS_DESKTOP_PROFILE: {"windows": COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256},
     COMPUTER_USE_DESKTOP_PROFILE: {"macos": COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256},
     "mac-desktop-control-v1": {"macos": _DESKTOP_CONTROL_V1_SNAPSHOT_SHA256},
     "session-display-v1": {
@@ -63,6 +66,7 @@ _WINDOWS_RELEASED_29_SHA256 = "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713
 COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256 = frozenset(
     {
         COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
+        COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256,
         _WINDOWS_RELEASED_29_SHA256,
         # Released Windows 29-tool snapshot with identical driver/tool surface.
         "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
@@ -144,6 +148,10 @@ COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS: Mapping[str, frozenset[str]] = {
     "d46448a2f8a03c7be23d52c8089f5a86b3abb61add102b950170d89cc238a944": frozenset(
         COMPUTER_USE_TOOL_NAMES
     ),
+    COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256: frozenset((
+        *COMPUTER_USE_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES,
+        "get_avibe_desktop_state", "avibe_desktop_input",
+    )),
     COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: frozenset(
         (*COMPUTER_USE_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES)
     ),

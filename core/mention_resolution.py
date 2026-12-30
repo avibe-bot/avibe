@@ -33,7 +33,12 @@ from config.v2_config import V2Config
 from core.avibe_cloud import workbench_url
 from core.bots import bot_display_name, bot_handle_for_session_id, list_visible_bots_in
 from core.vibe_agents import normalize_agent_name
-from storage.agent_session_rows import is_bot_session, is_partner_topic, session_openable_in_chat
+from storage.agent_session_rows import (
+    SESSION_ID_ALPHABET,
+    is_bot_session,
+    is_partner_topic,
+    session_openable_in_chat,
+)
 from storage.db import sqlite_engine_scope
 from storage.models import agent_sessions, agents, scopes
 from vibe.authorization import AuthorizationContext, require_instance_role
@@ -72,9 +77,11 @@ _SKIP_SEGMENT_RE = re.compile(
 # Ordinary destinations (URLs, `#heading` anchors, URL fragments) never match.
 _MARKER_LINK_DEST_RE = re.compile(r"^\((?P<trigger>[#@])<(?P<inner>[^>\n]+)>\)$")
 _SINGLE_BRACKETED_MENTION_RE = re.compile(r"^(?P<trigger>[#@])<(?P<inner>[^><\n]+)>$")
-_SINGLE_BARE_SESSION_RE = re.compile(
-    r"^#(?P<bare_session>ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))$"
+_BARE_TARGET_RE_PART = (
+    rf"(?:ses(?:_[a-z][a-z0-9-]{{1,23}}|[A-Za-z0-9][A-Za-z0-9_-]{{0,62}})"
+    rf"|top[{SESSION_ID_ALPHABET}]{{10}})"
 )
+_SINGLE_BARE_SESSION_RE = re.compile(rf"^#(?P<bare_session>{_BARE_TARGET_RE_PART})$")
 
 _LIST_ITEM_LINE_RE = re.compile(r"^ {0,3}(?:[-*+]|\d+[.)])[ \t]")
 _LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]")
@@ -82,14 +89,14 @@ _LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]")
 # Bracketed Session (`#<session-id>`) and Bot (`@<bot:handle>`) markers.
 _BRACKETED_MENTION_RE = re.compile(r"(?P<trigger>[#@])<(?P<inner>[^>\n]+)>")
 
-# Bare `#ses...` written by models that omit brackets, matched only in Agent
-# replies and converted only when the candidate resolves to an openable Session.
-# Allows CJK/punctuation immediately before `#` (e.g. `（#sesw34zgzgcvp）`),
-# rejects URL fragments/paths (`/#ses...`, `x#ses...`), doubled hashes, and
-# backslash escapes.
+# Bare `#ses...` / `#top...` written by models that omit brackets, matched only
+# in Agent replies and converted only when the candidate resolves to an openable
+# Session or readable topic. Allows CJK/punctuation immediately before `#`
+# (e.g. `（#sesw34zgzgcvp）`, `（#topk7m2x9qf4c）`), rejects URL fragments/paths
+# (`/#ses...`, `x#ses...`), doubled hashes, and backslash escapes.
 _BARE_SESSION_PART = (
     r"(?<![A-Za-z0-9_/:.?=&@#\\])"
-    r"#(?P<bare_session>ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))"
+    rf"#(?P<bare_session>{_BARE_TARGET_RE_PART})"
     r"(?![A-Za-z0-9_-])"
 )
 
@@ -104,6 +111,16 @@ _CONTROL_RE = re.compile(
     r"\u2028\u2029\u2060\u2066-\u2069\ufeff]"
 )
 _WHITESPACE_RE = re.compile(r"\s+")
+_MAIL_MENTION_ADDR_RE = re.compile(r"^[^\s<>@]+@[^\s<>@]+$")
+
+
+def _is_valid_mail_mention_address(addr: str) -> bool:
+    return (
+        bool(addr)
+        and addr.isascii()
+        and _MAIL_MENTION_ADDR_RE.fullmatch(addr) is not None
+        and _CONTROL_RE.search(addr) is None
+    )
 
 
 @dataclass(frozen=True)
@@ -131,15 +148,29 @@ class ResolvedAgent:
 
 
 @dataclass(frozen=True)
+class ResolvedMailContact:
+    """One contact named by ``@<mail:address>``. ``display_name`` is owner-only."""
+
+    address: str
+    display_name: str | None = None
+
+
+@dataclass(frozen=True)
 class ResolvedMentions:
-    """Resolved Session, Bot, and Agent lookups for one batch."""
+    """Resolved Session, Bot, Agent, and mail contact lookups for one batch."""
 
     sessions: dict[str, ResolvedSession] = field(default_factory=dict)
     bots: dict[str, ResolvedBot] = field(default_factory=dict)
     agents: dict[str, ResolvedAgent] = field(default_factory=dict)
+    mail_contacts: dict[str, ResolvedMailContact] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
-        return not self.sessions and not self.bots and not self.agents
+        return (
+            not self.sessions
+            and not self.bots
+            and not self.agents
+            and not self.mail_contacts
+        )
 
 
 def _clean_title(value: Any) -> str:
@@ -204,6 +235,9 @@ def _parse_marker_link_dest(dest: str) -> tuple[str, str] | None:
     if trigger == "@" and inner.startswith("agent:"):
         name = inner[6:].strip()
         return ("agent", name) if name else None
+    if trigger == "@" and inner.startswith("mail:"):
+        addr = inner[5:].strip()
+        return ("mail", addr) if _is_valid_mail_mention_address(addr) else None
     return None
 
 
@@ -250,6 +284,9 @@ def _parse_single_mention_code_span(
         if trigger == "@" and inner.startswith("bot:"):
             handle = inner[4:].strip()
             return ("bot", handle) if handle and not any(ch.isspace() for ch in handle) else None
+        if trigger == "@" and inner.startswith("mail:"):
+            addr = inner[5:].strip()
+            return ("mail", addr) if _is_valid_mail_mention_address(addr) else None
         if trigger == "@" and inner.startswith("agent:"):
             name = inner[6:].strip()
             return ("agent", name) if name else None
@@ -378,9 +415,45 @@ def _iter_slices(
 def _might_contain_mentions(text: str, *, include_bare_sessions: bool) -> bool:
     if not text:
         return False
-    if "#<" in text or "@<bot:" in text or "@<agent:" in text:
+    if "#<" in text or "@<bot:" in text or "@<agent:" in text or "@<mail:" in text:
         return True
-    return include_bare_sessions and "#ses" in text
+    return include_bare_sessions and ("#ses" in text or "#top" in text)
+
+
+def extract_mail_mention_addresses(
+    text: str,
+    *,
+    unwrap_mention_code_spans: bool = True,
+) -> list[str]:
+    """Return deduplicated ``@<mail:address>`` addresses referenced in prose."""
+    if not text or "@<mail:" not in text:
+        return []
+    addresses: list[str] = []
+    seen: set[str] = set()
+
+    def _add(addr: str) -> None:
+        if _is_valid_mail_mention_address(addr) and addr not in seen:
+            seen.add(addr)
+            addresses.append(addr)
+
+    for start, end, kind, marker_target in _iter_slices(
+        text,
+        unwrap_mention_code_spans=unwrap_mention_code_spans,
+        include_bare_sessions=False,
+    ):
+        if kind in {"marker_link", "code_mention"} and marker_target is not None:
+            if marker_target[0] == "mail":
+                _add(marker_target[1])
+            continue
+        if kind != "prose":
+            continue
+        for match in _BRACKETED_MENTION_RE.finditer(text[start:end]):
+            if match.group("trigger") != "@":
+                continue
+            inner = (match.group("inner") or "").strip()
+            if inner.startswith("mail:"):
+                _add(inner[5:].strip())
+    return addresses
 
 
 def extract_mention_candidates(
@@ -451,15 +524,23 @@ def resolve_mentions_in_conn(
     session_ids: Iterable[str] = (),
     bot_handles: Iterable[str] = (),
     agent_names: Iterable[str] = (),
+    mail_addresses: Iterable[str] = (),
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     language: str | None = None,
     config: V2Config | None = None,
 ) -> ResolvedMentions:
-    """Batch-resolve openable Sessions, active Bots, and enabled Agents."""
-    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip() and not is_partner_topic(sid)))
+    """Batch-resolve openable Sessions, active Bots, enabled Agents, and Contacts."""
+    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip()))
     unique_bots = list(dict.fromkeys(str(h).strip() for h in bot_handles if str(h or "").strip()))
     unique_agents = list(dict.fromkeys(str(a).strip() for a in agent_names if str(a or "").strip()))
-    if not unique_sessions and not unique_bots and not unique_agents:
+    unique_mail = list(
+        dict.fromkeys(
+            addr
+            for raw in mail_addresses
+            if _is_valid_mail_mention_address(addr := str(raw or "").strip())
+        )
+    )
+    if not unique_sessions and not unique_bots and not unique_agents and not unique_mail:
         return ResolvedMentions()
 
     ctx: AuthorizationContext | None = None
@@ -499,7 +580,7 @@ def resolve_mentions_in_conn(
 
     resolved_sessions: dict[str, ResolvedSession] = {}
     if unique_sessions:
-        from storage import project_access_service
+        from storage import empty_topic, project_access_service
 
         can_manage = ctx is None or _has_runtime_management_access(ctx)
         project_read_cache: dict[str, bool] = {}
@@ -511,6 +592,7 @@ def resolve_mentions_in_conn(
                     agent_sessions.c.id,
                     agent_sessions.c.title,
                     agent_sessions.c.scope_id,
+                    agent_sessions.c.metadata_json,
                     scopes.c.native_type.label("scope_native_type"),
                 )
                 .select_from(
@@ -521,14 +603,22 @@ def resolve_mentions_in_conn(
 
             for row in rows:
                 sid = str(row["id"])
+                if empty_topic.opened_empty_by(row["metadata_json"]) is not None and (
+                    ctx is None or not empty_topic.visible_to_context(row["metadata_json"], ctx)
+                ):
+                    continue
                 if not session_openable_in_chat(
                     session_id=sid,
                     scope_native_type=row["scope_native_type"],
                 ):
                     continue
                 bot_handle = bot_handle_for_session_id(sid)
-                if bot_handle is not None and is_bot_session(conn, sid):
-                    if ctx is not None and not ctx.is_instance_owner or bot_handle not in bots_by_handle:
+                if is_partner_topic(sid):
+                    # Without a known reader never resolve a topic's title.
+                    if ctx is None or not project_access_service.can_read_partner_history(conn, ctx, sid):
+                        continue
+                elif bot_handle is not None and is_bot_session(conn, sid):
+                    if not can_manage or bot_handle not in bots_by_handle:
                         continue
                 elif not can_manage and ctx is not None:
                     project_id = project_access_service.project_id_from_scope_id(row["scope_id"])
@@ -590,10 +680,35 @@ def resolve_mentions_in_conn(
                 norm = str(row["normalized_name"])
                 resolved_agents[norm] = ResolvedAgent(name=canonical)
 
+    resolved_mail: dict[str, ResolvedMailContact] = {}
+    if unique_mail:
+        owner_names: dict[str, str | None] = {}
+        # Private friend/contact names belong strictly to the personal instance owner
+        # (never a delegated maintenance admin with an email grant or an org owner).
+        if (
+            ctx is not None
+            and ctx.owns_instance
+            and ctx.instance_kind != "organization"
+        ):
+            try:
+                from core import mail_box
+
+                owner_names = mail_box.shown_names(conn, unique_mail)
+            except Exception:
+                logger.debug("mention_resolution: failed to load mail contact names", exc_info=True)
+        for addr in unique_mail:
+            raw_name = owner_names.get(addr)
+            display_name = _clean_title(raw_name) if isinstance(raw_name, str) and raw_name else ""
+            resolved_mail[addr] = ResolvedMailContact(
+                address=addr,
+                display_name=display_name or None,
+            )
+
     return ResolvedMentions(
         sessions=resolved_sessions,
         bots=resolved_bots,
         agents=resolved_agents,
+        mail_contacts=resolved_mail,
     )
 
 
@@ -645,6 +760,13 @@ def render_mentions_as_text(
                 return None
             name = _escape_markdown_text(agent.name) if escape_markdown else agent.name
             return f"@{name}"
+        if kind == "mail":
+            contact = resolved.mail_contacts.get(value)
+            if contact is None:
+                return None
+            shown = contact.display_name or contact.address
+            name = _escape_markdown_text(shown) if escape_markdown else shown
+            return f"@{name}"
         return None
 
     def _replace(match: re.Match[str]) -> str:
@@ -662,6 +784,9 @@ def render_mentions_as_text(
             return formatted if formatted is not None else match.group(0)
         if trigger == "@" and inner.startswith("agent:"):
             formatted = _format_target("agent", inner[6:].strip())
+            return formatted if formatted is not None else match.group(0)
+        if trigger == "@" and inner.startswith("mail:"):
+            formatted = _format_target("mail", inner[5:].strip())
             return formatted if formatted is not None else match.group(0)
         return match.group(0)
 
@@ -700,6 +825,28 @@ def _session_public_url(session_id: str, config: V2Config | None) -> str | None:
     return workbench_url(f"/chat/{quote(session_id, safe='')}", config=config)
 
 
+def _anonymous_im_topics(text: str, language: str | None, config: V2Config | None) -> str:
+    """No reader in an IM channel. Remove addresses before any lookup, including on failure.
+
+    Use the normal renderer for whole links and code mentions, then cover literal
+    markers even in protected spans that Markdown normally leaves alone.
+    """
+    from vibe.i18n import t
+
+    def address(match: re.Match[str]) -> str:
+        if not match[0].startswith('#'):
+            return ''
+        return match.group('bare_session') or (match.group('inner') or '').strip()
+
+    topics = {sid for match in _AGENT_MENTION_RE.finditer(text) if is_partner_topic(sid := address(match))}
+    if not topics:
+        return text
+    label = t('mention.topic', language or _configured_language(config))
+    anonymous = ResolvedMentions(sessions={sid: ResolvedSession(sid, None, label) for sid in topics})
+    rendered = render_mentions_as_text(text, anonymous)
+    return _AGENT_MENTION_RE.sub(lambda m: label if address(m) in topics else m[0], rendered)
+
+
 def render_im_mentions(
     text: str,
     *,
@@ -717,10 +864,12 @@ def render_im_mentions(
     """
     if not text or not _might_contain_mentions(text, include_bare_sessions=True):
         return text
+    text = _anonymous_im_topics(text, language, config)
     session_ids, bot_handles, agent_names = extract_mention_candidates(
         text, include_bare_sessions=True
     )
-    if not session_ids and not bot_handles and not agent_names:
+    mail_addresses = extract_mail_mention_addresses(text)
+    if not session_ids and not bot_handles and not agent_names and not mail_addresses:
         return text
 
     try:
@@ -744,6 +893,7 @@ def render_im_mentions(
                     session_ids=session_ids,
                     bot_handles=bot_handles,
                     agent_names=agent_names,
+                    mail_addresses=mail_addresses,
                     authorization_context=None,
                     language=language,
                     config=resolved_config,
@@ -792,13 +942,17 @@ def render_plain_mentions_in_conn(
         include_bare_sessions=include_bare_sessions,
         unwrap_mention_code_spans=unwrap_mention_code_spans,
     )
-    if not session_ids and not bot_handles and not agent_names:
+    mail_addresses = extract_mail_mention_addresses(
+        text, unwrap_mention_code_spans=unwrap_mention_code_spans
+    )
+    if not session_ids and not bot_handles and not agent_names and not mail_addresses:
         return text
     resolved = resolve_mentions_in_conn(
         conn,
         session_ids=session_ids,
         bot_handles=bot_handles,
         agent_names=agent_names,
+        mail_addresses=mail_addresses,
         authorization_context=authorization_context,
         language=language,
         config=config,
@@ -813,54 +967,22 @@ def render_plain_mentions_in_conn(
 
 
 def enrich_inbox_previews_in_conn(
-    conn: Connection,
+    conn: Connection | None,
     inbox_rows: Sequence[dict[str, Any]],
     *,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     language: str | None = None,
 ) -> None:
-    """Batch-replace resolved mentions in ``preview_text`` on Inbox rows in place."""
-    if not inbox_rows:
-        return
-    all_sessions: list[str] = []
-    all_bots: list[str] = []
-    all_agents: list[str] = []
-    candidate_rows: list[dict[str, Any]] = []
-    for row in inbox_rows:
-        preview = row.get("preview_text")
-        if not isinstance(preview, str) or not preview:
-            continue
-        if not _might_contain_mentions(preview, include_bare_sessions=True):
-            continue
-        sids, handles, agents_list = extract_mention_candidates(
-            preview, include_bare_sessions=True, unwrap_mention_code_spans=True
-        )
-        if not sids and not handles and not agents_list:
-            continue
-        candidate_rows.append(row)
-        all_sessions.extend(sids)
-        all_bots.extend(handles)
-        all_agents.extend(agents_list)
-    if not candidate_rows:
-        return
-    resolved = resolve_mentions_in_conn(
-        conn,
-        session_ids=all_sessions,
-        bot_handles=all_bots,
-        agent_names=all_agents,
-        authorization_context=authorization_context,
-        language=language,
-    )
-    if resolved.is_empty():
-        return
-    for row in candidate_rows:
-        row["preview_text"] = render_mentions_as_text(
-            row["preview_text"],
-            resolved,
-            include_bare_sessions=True,
-            link_session_url=None,
-            unwrap_mention_code_spans=True,
-        )
+    """Render the preview and its short form from the same raw words and reader lookups."""
+    from storage import topic_summary
+
+    previews = [row["preview_text"] if isinstance(row.get("preview_text"), str) else "" for row in inbox_rows]
+    lines = [topic_summary.first_lines(text[:row.get("_summary_end")]) for row, text in zip(inbox_rows, previews)]
+    known = topic_summary.resolve_names(conn, lines, authorization_context, previews=previews, language=language)
+    for row, text, candidates in zip(inbox_rows, previews, lines):
+        row["summary"] = topic_summary.for_reader(candidates, known)
+        if text and not known.is_empty():
+            row["preview_text"] = render_mentions_as_text(text, known)
 
 
 def enrich_message_rows_in_conn(
@@ -889,7 +1011,10 @@ def enrich_message_rows_in_conn(
     all_sessions: list[str] = []
     all_bots: list[str] = []
     all_agents: list[str] = []
-    row_candidates: list[tuple[dict[str, Any], bool, list[str], list[str], list[str]]] = []
+    all_mail: list[str] = []
+    row_candidates: list[
+        tuple[dict[str, Any], bool, list[str], list[str], list[str], list[str]]
+    ] = []
 
     for row in rows:
         author = str(row.get("author") or "").strip()
@@ -904,34 +1029,54 @@ def enrich_message_rows_in_conn(
             sids, handles, agents_list = extract_mention_candidates(
                 text, include_bare_sessions=True, unwrap_mention_code_spans=True
             )
-            if not sids and not handles and not agents_list:
+            mail_addrs = extract_mail_mention_addresses(
+                text, unwrap_mention_code_spans=True
+            )
+            if not sids and not handles and not agents_list and not mail_addrs:
                 continue
-            row_candidates.append((row, True, sids, handles, agents_list))
+            row_candidates.append((row, True, sids, handles, agents_list, mail_addrs))
             all_sessions.extend(sids)
             all_bots.extend(handles)
             all_agents.extend(agents_list)
-        elif has_existing:
+            all_mail.extend(mail_addrs)
+        else:
+            text_mail_addrs = (
+                extract_mail_mention_addresses(text, unwrap_mention_code_spans=True)
+                if isinstance(text, str) and "@<mail:" in text
+                else []
+            )
+            if not has_existing and not text_mail_addrs:
+                continue
             sids = [
                 str(ref.get("session_id")).strip()
-                for ref in existing_refs
+                for ref in (existing_refs or ())
                 if isinstance(ref, dict) and ref.get("kind") == "session" and ref.get("session_id")
             ]
             handles = [
                 str(ref.get("handle")).strip()
-                for ref in existing_refs
+                for ref in (existing_refs or ())
                 if isinstance(ref, dict) and ref.get("kind") == "bot" and ref.get("handle")
             ]
             agents_list = [
                 str(ref.get("name")).strip()
-                for ref in existing_refs
+                for ref in (existing_refs or ())
                 if isinstance(ref, dict) and ref.get("kind") == "agent" and ref.get("name")
             ]
-            if not sids and not handles and not agents_list:
+            ref_mail_addrs = [
+                addr
+                for ref in (existing_refs or ())
+                if isinstance(ref, dict)
+                and ref.get("kind") == "mail"
+                and _is_valid_mail_mention_address(addr := str(ref.get("address") or "").strip())
+            ]
+            mail_addrs = list(dict.fromkeys([*ref_mail_addrs, *text_mail_addrs]))
+            if not sids and not handles and not agents_list and not mail_addrs:
                 continue
-            row_candidates.append((row, False, sids, handles, agents_list))
+            row_candidates.append((row, False, sids, handles, agents_list, mail_addrs))
             all_sessions.extend(sids)
             all_bots.extend(handles)
             all_agents.extend(agents_list)
+            all_mail.extend(mail_addrs)
 
     if not row_candidates:
         return
@@ -941,11 +1086,12 @@ def enrich_message_rows_in_conn(
         session_ids=all_sessions,
         bot_handles=all_bots,
         agent_names=all_agents,
+        mail_addresses=all_mail,
         authorization_context=authorization_context,
         language=language,
     )
 
-    for row, is_agent, sids, handles, agents_list in row_candidates:
+    for row, is_agent, sids, handles, agents_list, mail_addrs in row_candidates:
         content = dict(row.get("content")) if isinstance(row.get("content"), dict) else {}
         if is_agent:
             refs: list[dict[str, Any]] = []
@@ -980,16 +1126,24 @@ def enrich_message_rows_in_conn(
                     continue
                 seen_agent_names.add(agent.name)
                 refs.append({"kind": "agent", "name": agent.name})
+            for addr in mail_addrs:
+                contact = resolved.mail_contacts.get(addr)
+                if contact is None:
+                    continue
+                entry: dict[str, Any] = {"kind": "mail", "address": contact.address}
+                if contact.display_name:
+                    entry["display_name"] = contact.display_name
+                refs.append(entry)
             if refs:
                 content["references"] = refs
                 row["content"] = content
         else:
             existing_refs = content.get("references")
-            if not isinstance(existing_refs, list):
-                continue
+            base_refs = existing_refs if isinstance(existing_refs, list) else []
             updated_refs: list[Any] = []
+            seen_mail_addrs: set[str] = set()
             changed = False
-            for ref in existing_refs:
+            for ref in base_refs:
                 if not isinstance(ref, dict):
                     updated_refs.append(ref)
                     continue
@@ -997,6 +1151,9 @@ def enrich_message_rows_in_conn(
                 if kind == "session" and ref.get("session_id"):
                     sid = str(ref["session_id"]).strip()
                     session = resolved.sessions.get(sid)
+                    changed = True
+                    if session is None and is_partner_topic(sid):
+                        continue  # Not even its id: the topic is private to its owner.
                     if session is not None:
                         updated = {**ref, "title": session.title, "openable": True}
                     else:
@@ -1019,8 +1176,116 @@ def enrich_message_rows_in_conn(
                     else:
                         updated_refs.append({**ref, "openable": False})
                     changed = True
+                elif kind == "mail" and ref.get("address"):
+                    addr = str(ref["address"]).strip()
+                    contact = resolved.mail_contacts.get(addr)
+                    # Always re-project from live owner lookup; never preserve a
+                    # stored private nickname for another reader.
+                    entry = {"kind": "mail", "address": contact.address if contact else addr}
+                    if contact and contact.display_name:
+                        entry["display_name"] = contact.display_name
+                    updated_refs.append(entry)
+                    seen_mail_addrs.add(entry["address"])
+                    changed = True
                 else:
                     updated_refs.append(ref)
+            for addr in mail_addrs:
+                if addr in seen_mail_addrs:
+                    continue
+                contact = resolved.mail_contacts.get(addr)
+                if contact is None:
+                    continue
+                entry = {"kind": "mail", "address": contact.address}
+                if contact.display_name:
+                    entry["display_name"] = contact.display_name
+                updated_refs.append(entry)
+                seen_mail_addrs.add(contact.address)
+                changed = True
             if changed:
                 content["references"] = updated_refs
                 row["content"] = content
+
+
+def resolve_input_mentions(
+    conn: Connection,
+    text: str,
+    *,
+    authorization_context: AuthorizationContext | Mapping[str, Any] | None,
+    receiver_session_id: str | None = None,
+) -> tuple[Any, ...]:
+    """Resolve bracketed ``#<id>`` and ``@<mail:address>`` mentions in a person's input.
+
+    Enforces the sender's own authority via ``resolve_mentions_in_conn`` and fails
+    closed when the sender is unknown. ``#<id>`` mentions require the topic-list
+    switch; ``@<mail:address>`` names resolve only for the personal instance owner.
+    """
+    from core.agent_input import MentionedEntry
+    from storage import topic_list_setting
+    from storage.workbench_sessions_service import _load_metadata, partner_handles
+
+    if not text or authorization_context is None:
+        return ()
+    has_hash = "#<" in text
+    has_mail = "@<mail:" in text
+    if not has_hash and not has_mail:
+        return ()
+
+    sids: list[str] = []
+    if has_hash and topic_list_setting.enabled(conn):
+        sids, _, _ = extract_mention_candidates(
+            text, include_bare_sessions=False, unwrap_mention_code_spans=True
+        )
+    mail_addrs = (
+        extract_mail_mention_addresses(text, unwrap_mention_code_spans=True)
+        if has_mail
+        else []
+    )
+    if not sids and not mail_addrs:
+        return ()
+
+    resolved = resolve_mentions_in_conn(
+        conn,
+        session_ids=sids,
+        mail_addresses=mail_addrs,
+        authorization_context=authorization_context,
+    )
+    ordered = [sid for sid in sids if sid in resolved.sessions]
+    entries: list[MentionedEntry] = []
+
+    if ordered:
+        topic_ids = [sid for sid in ordered if is_partner_topic(sid)]
+        topic_partners: dict[str, str] = {}
+        if topic_ids:
+            meta_by_sid: dict[str, dict[str, Any]] = {}
+            for offset in range(0, len(topic_ids), _SQL_IN_CHUNK_SIZE):
+                chunk = topic_ids[offset : offset + _SQL_IN_CHUNK_SIZE]
+                for row in conn.execute(
+                    select(agent_sessions.c.id, agent_sessions.c.metadata_json).where(
+                        agent_sessions.c.id.in_(chunk)
+                    )
+                ):
+                    meta_by_sid[str(row.id)] = _load_metadata(row.metadata_json)
+            agent_ids = {
+                aid
+                for meta in meta_by_sid.values()
+                if isinstance((aid := meta.get("partner_agent_id")), str) and aid
+            }
+            handles_by_agent = partner_handles(conn, agent_ids) if agent_ids else {}
+            for sid, meta in meta_by_sid.items():
+                handle = handles_by_agent.get(meta.get("partner_agent_id")) or meta.get("partner")
+                if isinstance(handle, str) and handle.strip():
+                    topic_partners[sid] = handle.strip()
+
+        receiver_handle = bot_handle_for_session_id(receiver_session_id or "")
+        for sid in ordered:
+            session = resolved.sessions[sid]
+            owner_handle = topic_partners.get(sid)
+            other_partner = owner_handle if (owner_handle and owner_handle != receiver_handle) else None
+            entries.append(MentionedEntry(address=sid, title=session.title, partner=other_partner))
+
+    for addr in mail_addrs:
+        contact = resolved.mail_contacts.get(addr)
+        if contact is not None and contact.display_name:
+            entries.append(MentionedEntry(address=contact.address, title=contact.display_name))
+
+    return tuple(entries)

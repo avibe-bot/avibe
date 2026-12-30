@@ -98,7 +98,7 @@ class OpenCodeStopIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await stop_task)
         await message_task
 
-        agent.controller.mark_turn_complete.assert_called_once_with(request.context)
+        agent.controller.mark_turn_complete.assert_called_once_with(request.context, settled_by="stopped")
 
     async def test_cancelled_request_sees_the_user_stop_intent(self):
         agent = _agent()
@@ -381,7 +381,7 @@ class OpenCodeProcessMessageStopReceiptTests(unittest.IsolatedAsyncioTestCase):
                 message = asyncio.create_task(agent.handle_message(request))
                 await asyncio.wait_for(agent._poll_loop.entered.wait(), timeout=5)
                 owner = agent._active_requests["base"]
-                target = SimpleNamespace(agent_request=request)
+                target = SimpleNamespace(agent_request=request, logical_turn_id=agent._steering_states["base"].logical_turn_id)
                 identity = agent.steering_native_turn_id(target)
                 self.assertIsNotNone(identity)
                 for _ in range(2):

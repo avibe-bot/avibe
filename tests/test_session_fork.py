@@ -164,6 +164,7 @@ def test_reserve_forked_session_copies_row_and_applies_overrides(tmp_path: Path)
                 message_type="assistant",
                 text="hidden process log",
             )
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == source_id).values(marked_unread_at="now"))
     finally:
         engine.dispose()
     store = VibeAgentStore(db_path)
@@ -187,8 +188,9 @@ def test_reserve_forked_session_copies_row_and_applies_overrides(tmp_path: Path)
     try:
         with engine.connect() as conn:
             row = conn.execute(
-                select(agent_sessions).where(agent_sessions.c.id == result.session_id)
+                select(agent_sessions, agent_sessions.c.marked_unread_at).where(agent_sessions.c.id == result.session_id)
             ).mappings().one()
+            assert row["marked_unread_at"] is None
     finally:
         engine.dispose()
 
@@ -1051,6 +1053,7 @@ def test_reserve_forked_session_clears_stale_fork_boundaries(
                             "fork_opencode_fork_empty_history": True,
                             "fork_opencode_boundary_from_active_run": True,
                             "fork_source_context_seq": 7,
+                            "slip_news": True,
                         }
                     ),
                 )
@@ -1075,6 +1078,7 @@ def test_reserve_forked_session_clears_stale_fork_boundaries(
     assert "fork_opencode_fork_empty_history" not in metadata
     assert "fork_opencode_boundary_from_active_run" not in metadata
     assert "fork_source_context_seq" not in metadata
+    assert "slip_news" not in metadata  # The child hears it itself: its source may have been told after the fork point.
 
 
 def test_reserve_forked_opencode_missing_boundary_preserves_trim_intent(

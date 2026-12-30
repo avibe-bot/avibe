@@ -199,6 +199,7 @@ def test_bundled_client_presets_name_codex_ultra_without_leaving_its_menu():
     efforts = backend_model_catalog.bundled_catalog_reasoning_efforts_by_model()
 
     assert dict(presets) == {
+        "gpt-6.3-astra": ("ultra",),
         "gpt-6.2-sol": ("ultra",),
         "gpt-6.2-astra": ("ultra",),
         "gpt-6-astra": ("ultra",),
@@ -853,6 +854,7 @@ def test_merge_sources_applies_tombstones_and_fills_missing_metadata():
         "id": "shared-model",
         "label": "Remote label",
         "reasoning_efforts": ["low", "high"],
+        "efforts_stated": True,
         "source": "remote",
     }
 
@@ -890,26 +892,20 @@ def test_claude_snapshot_ignores_native_default_models(monkeypatch, tmp_path):
         assert [option["value"] for option in snapshot["reasoning_options"][model]] == [
             "__default__", "low", "medium", "high", "xhigh", "max",
         ]
-    assert snapshot["models"][3] == "claude-opus-5-5"
-    assert snapshot["model_labels"]["claude-opus-5-5"] == "claude-opus-5-5 [1M]"
-    assert [option["value"] for option in snapshot["reasoning_options"]["claude-opus-5-5"]] == [
-        "__default__",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
+    for model in ("claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5"):
+        assert snapshot["model_labels"][model] == f"{model} [1M]"
+        assert [option["value"] for option in snapshot["reasoning_options"][model]] == [
+            "__default__",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ]
+    assert snapshot["models"][3] == "claude-opus-5-6"
+    assert snapshot["models"][4] == "claude-opus-5-5"
+    assert snapshot["models"].index("claude-sonnet-5-6") < snapshot["models"].index("claude-sonnet-5-5")
     assert snapshot["models"].index("claude-sonnet-5-5") < snapshot["models"].index("claude-sonnet-5")
-    assert snapshot["model_labels"]["claude-sonnet-5-5"] == "claude-sonnet-5-5 [1M]"
-    assert [option["value"] for option in snapshot["reasoning_options"]["claude-sonnet-5-5"]] == [
-        "__default__",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
     assert snapshot["model_labels"]["claude-opus-5"] == "claude-opus-5 [1M]"
     assert snapshot["model_labels"]["claude-opus-4-6"] == "claude-opus-4-6 [1M]"
 
@@ -968,9 +964,11 @@ def test_gpt_6_models_keep_existing_priorities_when_adding_terra():
     }
     ordered = sorted(codex.values(), key=lambda entry: entry["priority"])
 
-    assert [entry["id"] for entry in ordered[2:7]] == [
-        "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra",
+    assert [entry["id"] for entry in ordered[:8]] == [
+        "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra",
+        "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra",
     ]
+    assert codex["gpt-6.3-astra"]["priority"] == 1
     assert codex["gpt-6.1-terra"]["reasoning_efforts"] == ["none", "low", "medium", "high", "xhigh", "max"]
     for model in ("gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"):
         assert codex[model]["visibility"] == "list"
@@ -1024,24 +1022,16 @@ def test_retired_models_stay_in_the_fixed_menu_for_released_configs():
 
     assert set(RETIRED_CLAUDE_MODELS) <= fixed_menu
     assert "claude-opus-5" in fixed_menu
-    # The bare aliases are why claude_builtin_ids exists: they carry no
-    # "claude-"/"anthropic-" prefix, so dropping them would make every persisted
-    # alias selection inadmissible.
     assert {"opus", "sonnet", "haiku", "opus[1m]", "sonnet[1m]"} <= fixed_menu
 
 
 def test_retiring_a_model_keeps_persisted_selections_admissible():
     """Persisted-shape rule: a released version may already have written these ids."""
 
-    from config.v2_config import model_hub_fixed_menu_ids
     from core.handlers.model_hub.catalog_admission import backend_model_admission_error
 
-    builtin_ids = model_hub_fixed_menu_ids("claude")
     for model in (*RETIRED_CLAUDE_MODELS, "opus", "sonnet", "haiku"):
-        assert (
-            backend_model_admission_error("claude", model, claude_builtin_ids=builtin_ids)
-            is None
-        ), model
+        assert backend_model_admission_error("claude", model) is None, model
 
     assert backend_model_admission_error("claude", "grok-4.7") is None
     assert backend_model_admission_error("claude", "default") == "backend_model_id_invalid"
@@ -1402,10 +1392,11 @@ def test_fetch_remote_catalog_ignores_unknown_backends(monkeypatch):
 @pytest.mark.parametrize(
     ("position", "model", "label", "expected_efforts"),
     [
-        (0, "gpt-6.2-sol", "GPT-6.2-Sol", ["low", "medium", "high", "xhigh", "max", "ultra"]),
-        (1, "gpt-6.2-astra", "GPT-6.2-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
-        (2, "gpt-6-astra", "GPT-6-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
-        (3, "gpt-6.1-sol", "GPT-6.1-Sol", ["low", "medium", "high", "xhigh", "max"]),
+        (0, "gpt-6.3-astra", "GPT-6.3-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+        (1, "gpt-6.2-sol", "GPT-6.2-Sol", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+        (2, "gpt-6.2-astra", "GPT-6.2-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+        (3, "gpt-6-astra", "GPT-6-Astra", ["low", "medium", "high", "xhigh", "max", "ultra"]),
+        (4, "gpt-6.1-sol", "GPT-6.1-Sol", ["low", "medium", "high", "xhigh", "max"]),
     ],
 )
 def test_bundled_codex_leading_models_have_declared_reasoning_efforts(position, model, label, expected_efforts):

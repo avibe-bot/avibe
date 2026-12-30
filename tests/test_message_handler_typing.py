@@ -280,6 +280,9 @@ class _StubController:
     def _get_session_key(self, context):
         return f"{getattr(context, 'platform', None) or 'test'}::{self._get_settings_key(context)}"
 
+    def resolve_agent_run_target(self, context, **kwargs):
+        return types.SimpleNamespace(workdir="/tmp")
+
     def _get_lang(self):
         return "en"
 
@@ -287,6 +290,10 @@ class _StubController:
 class _StubSessionHandler:
     def __init__(self):
         self.alias_calls = []
+
+    @staticmethod
+    def get_base_session_id(context):
+        return "base-session"
 
     @staticmethod
     def get_session_info(context, source="human"):
@@ -1781,7 +1788,7 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         metadata = await handler.prepare_input_metadata(context, human=True)
         result = metadata.render("hello", controller.config)
 
-        self.assertEqual(result, "[WeChat User<wx-user>]\n[Source: im:wechat]\nhello")
+        self.assertEqual(result, "[Input: im:wechat, from \"WeChat User\" <wx-user>]\nhello")
 
     async def test_control_text_handles_mentioned_inline_stop(self):
         controller = _StubController(platform="slack", ack_mode="reaction", typing_result=True)

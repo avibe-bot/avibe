@@ -1180,7 +1180,7 @@ async fn run_all_cases(
             &app,
             &hub,
             "const aside = document.querySelector('aside'); \
-             const addBtn = document.querySelector('aside button[aria-label=\"New session in this project\"], aside button[aria-label=\"在该项目新建会话\"]'); \
+             const addBtn = document.querySelector('aside button[aria-label=\"New in Smoke Workspace\"], aside button[aria-label=\"在 Smoke Workspace 里新开\"]'); \
              return { \
                origin: location.origin, \
                hasWorkspace: Boolean(aside && (aside.textContent || '').includes('Smoke Workspace')), \
@@ -1599,13 +1599,16 @@ async fn run_all_cases(
             // AccountApp's ReturnHome navigates the runtime WebView back to
             // the local Workbench root; wait for that load to finish so
             // eval_js never fires mid-navigation on WebView2.
-            let _ = wait_for_pair(
+            if let Err(err) = wait_for_pair(
                 &mut load_rx,
                 Duration::from_secs(6),
                 "Workbench home reload after sign-in",
                 |_, url| url.starts_with(&local_origin_str),
             )
-            .await;
+            .await
+            {
+                eprintln!("dsmoke: post-sign-in home reload wait did not settle: {err}");
+            }
         }
         // On Windows, a replacement `main-runtime-*` child created while the
         // physical window was hidden can inherit collapsed bounds so Workbench
@@ -1622,7 +1625,7 @@ async fn run_all_cases(
         poll_js_until(
             &app,
             &hub,
-            "const btn = document.querySelector('aside button[aria-label=\"New session in this project\"], aside button[aria-label=\"在该项目新建会话\"]'); \
+            "const btn = document.querySelector('aside button[aria-label=\"New in Smoke Workspace\"], aside button[aria-label=\"在 Smoke Workspace 里新开\"]'); \
              return { \
                origin: location.origin, \
                pathname: location.pathname, \
@@ -1639,21 +1642,63 @@ async fn run_all_cases(
         let clicked = eval_js(
             &app,
             &hub,
-            "const btn = document.querySelector('aside button[aria-label=\"New session in this project\"], aside button[aria-label=\"在该项目新建会话\"]'); \
+            "const btn = document.querySelector('aside button[aria-label=\"New in Smoke Workspace\"], aside button[aria-label=\"在 Smoke Workspace 里新开\"]'); \
              if (!btn) return false; \
              btn.click(); \
              return true;",
         )
         .await?;
         if clicked.as_bool() != Some(true) {
-            return Err("failed to click New session in this project".to_owned());
+            return Err("failed to click New in Smoke Workspace".to_owned());
         }
+        // With Topics always on and a partner bot present, `+` opens NewTopicPicker;
+        // pick the Temporary Agent entry (`data-new-topic-with=""`) so the session uses
+        // the seeded default Claude backend (`dsmoke_fake_claude`). If no partner exists,
+        // `+` navigates directly to `/chat/...`.
+        let picker_state = poll_js_until(
+            &app,
+            &hub,
+            "const tempBtn = document.querySelector('[data-new-topic-picker] button[data-new-topic-with=\"\"]'); \
+             const onChat = /^\\/chat\\/[^/]+$/.test(location.pathname); \
+             return { hasTempBtn: Boolean(tempBtn), onChat };",
+            Duration::from_secs(15),
+            |v| v["hasTempBtn"].as_bool() == Some(true) || v["onChat"].as_bool() == Some(true),
+        )
+        .await?;
+        if picker_state["hasTempBtn"].as_bool() == Some(true) {
+            let picked = eval_js(
+                &app,
+                &hub,
+                "const btn = document.querySelector('[data-new-topic-picker] button[data-new-topic-with=\"\"]'); \
+                 if (!btn) return false; \
+                 btn.click(); \
+                 return true;",
+            )
+            .await?;
+            if picked.as_bool() != Some(true) {
+                return Err("failed to pick Temporary Agent in NewTopicPicker".to_owned());
+            }
+        }
+        // `#6659` opens `/chat/__new_<n>` immediately while `POST /api/sessions` runs in flight;
+        // wait until the URL settles onto the persisted session id before polling runtime state.
         let chat_ready = poll_js_until(
             &app,
             &hub,
-            "const ed = document.querySelector('main [data-composer-root] [contenteditable=\"true\"]'); \
+            "const root = document.querySelector('main [data-composer-root]'); \
+             const ed = root ? root.querySelector('[contenteditable=\"true\"]') : null; \
+             const textarea = root ? root.querySelector('textarea') : null; \
+             const alert = document.querySelector('main [role=\"alert\"]'); \
              const m = location.pathname.match(/^\\/chat\\/([^/]+)$/); \
-             return { sessionId: m ? m[1] : null, hasEditor: Boolean(ed) };",
+             const sid = m && !m[1].startsWith('__new_') ? m[1] : null; \
+             return { \
+               sessionId: sid, \
+               pathname: location.pathname, \
+               hasEditor: Boolean(ed), \
+               hasComposerRoot: Boolean(root), \
+               hasTextarea: Boolean(textarea), \
+               hasAlert: Boolean(alert), \
+               text: (document.querySelector('main')?.innerText || document.body?.innerText || '').trim().slice(0, 200) \
+             };",
             Duration::from_secs(25),
             |v| v["sessionId"].as_str().is_some() && v["hasEditor"].as_bool() == Some(true),
         )

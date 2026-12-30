@@ -1,7 +1,10 @@
 """Live-item rotation: empty-Vault reset cannot catch partial swaps or stale cross-tap proofs."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -14,10 +17,11 @@ from storage.models import (
     vault_requests, vault_secrets,
 )
 from storage.vault_crypto import Sealed
+from tests.ui_server_test_helpers import csrf_headers
 from tests.vault_passkey_change_helpers import ORIGIN, PATH, RP, SLOT, PasskeyChange, box, envelope
 from tests.vault_record_helpers import vault_member_request
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
-from vibe import api, vault_sandbox_release
+from vibe import api, ui_server, vault_sandbox_release
 from vibe.authorization import AuthorizationContext, http_authorization_policy
 
 PAST = "2000-01-01T00:00:00.000Z"
@@ -287,9 +291,9 @@ def test_owner_only_at_policy_http_api_and_storage_boundaries_and_strict_objects
     member = vault_member_request(monkeypatch, tmp_path)
     flow = PasskeyChange()
     context = AuthorizationContext(instance_role="member")
-    assert api.get_vault_settings(user_context=context)["passkey"]["change_blocked_reason"] == "not_owner"
+    assert "keys" not in api.get_vault_settings(user_context=context)["passkey"]
     kwargs = dict(origin=ORIGIN, vault_host="localhost", user_context=context)
-    for action in ("begin", "authorize", "stage", "commit", "cancel"):
+    for action in ("begin", "authorize", "stage", "commit", "cancel", "revoke"):
         assert http_authorization_policy("POST", PATH + action).minimum_role == "owner"
         response = member("POST", PATH + action, json={})
         assert response.status_code == 403 and response.headers.get("Cache-Control") == "no-store"
@@ -302,3 +306,132 @@ def test_owner_only_at_policy_http_api_and_storage_boundaries_and_strict_objects
             response = flow.client.post(PATH + action, content=raw, headers={**flow.headers, "Content-Type": "application/json"})
             assert response.status_code == 400 and response.headers["Cache-Control"] == "no-store"
     assert not meta(SLOT)
+
+
+class _SingleResidentAuthenticator:
+    """Models one platform keychain (e.g. Apple Passwords) enforcing WebAuthn excludeCredentials."""
+
+    def __init__(self) -> None:
+        self.by_account: dict[tuple[str, str], WebAuthnTestCredential] = {}
+        self.counter = 0
+
+    def credential_ids(self) -> set[str]:
+        return {cred.credential_id_b64 for cred in self.by_account.values()}
+
+    def create(self, options: dict) -> tuple[WebAuthnTestCredential, dict]:
+        webauthn = options["webauthn"]
+        excluded = {entry["id"] for entry in webauthn.get("excludeCredentials") or ()}
+        if excluded & self.credential_ids():
+            raise RuntimeError("InvalidStateError: authenticator already holds an excluded credential")
+        self.counter += 1
+        rp_id = webauthn["rp"]["id"]
+        user_id = webauthn["user"]["id"]
+        cred = WebAuthnTestCredential(rp_id=rp_id, origin=ORIGIN, credential_id=f"cred-{self.counter}".encode())
+        # Distinct (rp_id, user_id) stores a new passkey without overwriting the old one.
+        self.by_account[(rp_id, user_id)] = cred
+        payload = cred.registration_payload(challenge_id=options["challenge_id"], challenge_b64=webauthn["challenge"])
+        return cred, payload
+
+
+def test_same_authenticator_holding_old_key_completes_passkey_change_and_keeps_old_key():
+    flow = PasskeyChange()
+    auth_device = _SingleResidentAuthenticator()
+    auth_device.by_account[(RP, flow.old_user["id"])] = flow.old
+
+    auth_payload = flow.begin()
+    auth = flow.post("authorize", auth_payload)
+    options = auth["authz_registration_options"]
+
+    # Same authenticator already holding the old key creates the new key cleanly and keeps the old key.
+    created, reg_payload = auth_device.create(options)
+    assert "excludeCredentials" not in options["webauthn"]
+    assert created.credential_id_b64 != flow.old.credential_id_b64
+    assert auth_device.by_account[(RP, flow.old_user["id"])] is flow.old
+    assert auth_device.by_account[(RP, options["webauthn"]["user"]["id"])] is created
+
+    flow.handle = auth["vault_user_handle"]
+    flow.nonce = auth["server_nonce"]
+    flow.new = created
+    flow.replacement = {**created.wrap_meta(2), "vault_user_handle": flow.handle, "root_meta": box(b"f")}
+
+    # Even without excludeCredentials, /stage still refuses reusing an old credential_id.
+    reused_reg = flow.old.registration_payload(
+        challenge_id=options["challenge_id"], challenge_b64=options["webauthn"]["challenge"],
+    )
+    reused_wrap = json.dumps({**flow.old.wrap_meta(2), "vault_user_handle": flow.handle, "root_meta": box(b"f")})
+    rejected = flow.post(
+        "stage",
+        {"rotation_id": flow.rotation_id, "new_wrap_meta": reused_wrap, "tag1": flow.tag(reused_wrap), "registration": reused_reg},
+        409,
+    )
+    assert rejected["code"] == "root_mismatch"
+
+    # Full end-to-end stage + commit succeeds on the new credential while the old key remains on the authenticator.
+    raw = json.dumps(flow.replacement)
+    commit = flow.stage({"rotation_id": flow.rotation_id, "new_wrap_meta": raw, "tag1": flow.tag(raw), "registration": reg_payload})
+    result = flow.post("commit", commit)
+    assert result["changed"] is True
+    assert auth_device.by_account[(RP, flow.old_user["id"])] is flow.old
+    assert rows(vault_auth_factors)[0]["credential_id"] == created.credential_id_b64
+
+
+def test_registration_names_only_use_the_server_address(monkeypatch):
+    config = api.V2Config.default()
+    cloud = config.remote_access.vibe_cloud
+    monkeypatch.setattr(api.V2Config, "load", lambda: config)
+    monkeypatch.delenv("AVIBE_VAULT_TEST_INSTANCE", raising=False)
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client, base_url="http://localhost:8181")
+
+    def check(url, host, label, *, enabled=True, test=False):
+        cloud.enabled, cloud.public_url = enabled, url
+        monkeypatch.setattr(ui_server, "_effective_normalized_host", lambda: host)
+        before = datetime.now().astimezone().strftime("%Y%m%d")
+        resp = client.post("/api/vault/authz/factors/webauthn/options", headers=headers,
+                           json={"instance_label": "ignored", "vault_host": "ignored.example"})
+        assert resp.status_code == 200
+        user = resp.get_json()["webauthn"]["user"]
+        handle = base64.b64decode(user["id"])
+        tag = hashlib.sha256(b"avibe:vault:webauthn-user-name:v1:" + handle).hexdigest()[:4]
+        prefix = "avibe" if test else "avibe-vault"
+        days = (before, datetime.now().astimezone().strftime("%Y%m%d"))
+        assert user["name"] in {f"{prefix}-{label}-{day}-{tag}" for day in days}
+        assert user["displayName"] == ("Avibe Test · " if test else "Avibe Vault · ") + label
+        if test:
+            assert not user["name"].startswith("avibe-vault")
+
+    check("https://Alex-App.avibe.bot:443/path?q=hidden", "test-app.avibe.bot", "alex-app")
+    check("https://test-app.avibe.bot", "localhost", "test-app", test=True)
+    check("https://other.avibe.bot", "test-app.avibe.bot", "test-app", enabled=False, test=True)
+    check("https://[bad", "office.example", "office")
+    for url in ("", "https://localhost.", "https://127.0.0.1", "https://[::1]", "http://other.example",
+                "https:///missing", "https://user:pass@host.example", "https://bad host", "https://abc:bad"):
+        check(url, "localhost", "local")
+    for host in ("", "::1", "192.0.2.1", "name@example.com"):
+        check("", host, "local")
+
+
+def test_pre_label_rotation_rejects_repeated_tags_without_consuming_authorization(monkeypatch):
+    flow = PasskeyChange()
+    payload = flow.begin()
+    state = meta(SLOT)
+    state.pop("instance_label", None)
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == SLOT).values(value_json=json.dumps(state)))
+    with monkeypatch.context() as patch:
+        patch.setattr(vs, "_webauthn_name_tag", lambda _: "face")
+        assert flow.post("authorize", payload, 400)["code"] == "invalid_request"
+    assert meta(SLOT) == state
+    user = flow.post("authorize", payload)["authz_registration_options"]["webauthn"]["user"]
+    assert user["displayName"].endswith(" · local")
+
+
+def test_first_passkey_creation_options_unchanged():
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client, base_url="http://localhost:8181")
+    resp = client.post("/api/vault/authz/factors/webauthn/options", headers=headers, json={})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["requires_existing_factor"] is False
+    assert set(body["webauthn"]) == {"rp", "user", "challenge", "pubKeyCredParams", "authenticatorSelection", "extensions"}
+    assert "excludeCredentials" not in body["webauthn"]

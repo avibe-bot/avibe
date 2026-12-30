@@ -59,18 +59,24 @@ class Recall:
                     )
                 self._view(table, f'SELECT {columns} FROM main.{table} r WHERE {predicate}')
 
+    def private(self, name):
+        """A name nobody can guess, for a source of our own that may read more than the statement."""
+        self.sources[name] = 'recall_' + secrets.token_hex(16)
+        return self.sources[name]
+
     def _view(self, name, select):
-        private = 'recall_' + secrets.token_hex(16)
-        self.sources[name] = private
+        private = self.private(name)
         self.db.execute(f'CREATE TEMP VIEW {private} AS {select}')
         self.db.execute(f'CREATE TEMP VIEW {name} AS SELECT * FROM temp.{private}')
 
     def view(self, name, select):
-        if self.mask and name == 'sessions':
+        if name == 'transcript':
+            self._view(name, select)
+        elif self.mask and name == 'sessions':
             # Parentage belongs to the Session. A creation Run may have no
             # Delivery. Expose its parent ID, never the raw Run or its text.
             self._view(name, select)
-        elif self.mask and name == 'tool_calls':
+        elif self.mask and name in ('tool_calls', 'tool_results'):
             # Blobs have no Session identity. Only the join from an admitted
             # tool result may hydrate them; never expose the entire blob store.
             self._view(name, select)
@@ -78,6 +84,10 @@ class Recall:
             self.db.execute(f'CREATE TEMP VIEW {name} AS {select}')
 
     def lookup(self, table, database, source):
+        if table in {'agent_messages', 'message_search_words'} and database == 'main':
+            # The public name could also be an untrusted CTE. Only the private
+            # projection created after the statement was supplied may read it.
+            return bool(source and source == self.sources.get('transcript'))
         return (self.mask and self.mask.lookup and not source and database == 'main'
                 and table in {'agent_events', 'context_versions', 'context_message_epochs'})
 
@@ -90,10 +100,12 @@ class Recall:
             return False
         if table == 'agent_runs' and source == self.sources['sessions']:
             return column not in {'id', 'session_id', 'source_actor', 'source_kind', 'session_policy', 'created_at'}
+        if source and (table, column) == ('messages', 'session_id') and source == self.sources.get('sessions_there_are'):
+            return False  # For the transcript's step from one Session to the next. What they said it reads through the mask.
         if table in _FILTERS:
             return source != self.sources[table]
         if table == 'payload_blobs':
-            return source != self.sources['tool_calls']
+            return source not in (self.sources['tool_calls'], self.sources['tool_results'])
         return table.startswith(('message_search_', 'sqlite_stat')) or table in {
             'sqlite_dbpage', 'sqlite_dbdata', 'sqlite_dbptr', 'sqlite_offset',
         }

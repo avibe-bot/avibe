@@ -368,14 +368,14 @@ def test_public_url_readback_never_attaches_credentials(tmp_path, monkeypatch):
 
 
 def test_actual_locked_five_target_notice_inventory_has_complete_policy():
-    # Metadata was read from 278 checksum-verified registry .crates selected by
+    # Metadata was read from 279 checksum-verified registry .crates selected by
     # the real five-target qualification graphs, not invented license fixtures.
     inventory = json.loads((release.ROOT / "tests/fixtures/direct_transport/notice-inventory.json").read_text())
     lock_bytes = (release.ROOT / "direct-transport/Cargo.lock").read_bytes()
     assert release.digest(lock_bytes) == inventory["lockfile_sha256"], "refresh the real graph audit after a lock change"
     lock = {(p["name"], p["version"]): p for p in tomllib.loads(lock_bytes.decode())["package"]}
     policy = json.loads(release.policy_bytes())
-    assert len(inventory["packages"]) == 278
+    assert len(inventory["packages"]) == 279
     for package in inventory["packages"]:
         key = f"{package['name']}-{package['version']}"
         assert package["crate_sha256"] == lock[(package["name"], package["version"])]["checksum"]

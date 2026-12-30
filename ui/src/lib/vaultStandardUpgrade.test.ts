@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   cancelStandardKeyUpgrade,
   stageStandardKeyUpgrade,
+  standardUpgradeFailureFromSandbox,
   upgradeStandardSecret,
   verifyAndCommitStandardKeyUpgrade,
   type StandardUpgradeContext,
@@ -867,4 +868,12 @@ describe('upgradeStandardSecret orchestrator', () => {
       expect(createVaultStandardUpgradeChallenge).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    'passkey_wrong_credential',
+    'passkey_uv_missing',
+    'passkey_prf_mismatch',
+  ] as const)('preserves %s from sandbox failure for verbatim UI copy', (code) => {
+    expect(standardUpgradeFailureFromSandbox(Object.assign(new Error(code), { code }))).toBe(code);
+  });
 });

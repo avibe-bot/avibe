@@ -13,6 +13,9 @@ import type {
 import type { ApiTransport } from '../transport';
 import { createInitialVaultApi } from './initialCoreApi';
 import type {
+  PasskeyRotateRewrappedRecord,
+} from '../../vaultPasskeyChangeWire';
+import type {
   SigningAddresses,
   VaultAccessFulfillmentPayload,
   VaultAgentBindingsBatchResult,
@@ -25,18 +28,24 @@ import type {
   VaultGrantDuration,
   VaultMetadataUpdatePayload,
   VaultPasskeyChangeAuthorizeResult,
+  VaultPasskeyChangeBeginPayload,
   VaultPasskeyChangeBeginResult,
   VaultPasskeyChangeCancelResult,
   VaultPasskeyChangeCommitResult,
   VaultPasskeyChangeRegistrationPayload,
+  VaultPasskeyChangeRevokePayload,
+  VaultPasskeyChangeRevokeResult,
   VaultPasskeyChangeStageResult,
+  VaultPasskeyDriftedPayload,
   VaultPasskeyResetResult,
+  VaultPasskeyStatusRecordResult,
+  VaultPasskeyVerifiedPayload,
   VaultRequest,
   VaultRevealContextResult,
   VaultSandboxRootMetadataResult,
   VaultSecret,
-  VaultSettings,
   VaultSettingsResult,
+  VaultSettingsUpdatePayload,
   VaultTotpCodeResult,
   VaultVmkResult,
   VaultWebAuthnAuthz,
@@ -60,7 +69,7 @@ export function createVaultApi(transport: ApiTransport) {
     getVaultVmk: (opts?: { cache?: boolean }): Promise<VaultVmkResult> =>
       getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false, ...opts }),
     listVaultSecrets: (
-      opts?: { cache?: boolean },
+      opts?: { cache?: boolean; quiet?: boolean },
     ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }> =>
       getCachedJson('/api/vault/secrets', 1500, opts),
     getVaultPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>
@@ -84,12 +93,14 @@ export function createVaultApi(transport: ApiTransport) {
       ),
     getVaultSettings: (): Promise<VaultSettingsResult> =>
       getJson<VaultSettingsResult>('/api/vault/settings', { handleError: false }),
-    saveVaultSettings: (payload: Partial<VaultSettings>): Promise<VaultSettingsResult> =>
+    saveVaultSettings: (payload: VaultSettingsUpdatePayload): Promise<VaultSettingsResult> =>
       patchJson<VaultSettingsResult>('/api/vault/settings', payload, { handleError: false }),
     resetVaultPasskey: (): Promise<VaultPasskeyResetResult> =>
       postJson<VaultPasskeyResetResult>('/api/vault/passkey/reset', {}, { handleError: false }),
-    beginVaultPasskeyChange: (): Promise<VaultPasskeyChangeBeginResult> =>
-      postJson<VaultPasskeyChangeBeginResult>('/api/vault/passkey/change/begin', {}, { handleError: false }),
+    beginVaultPasskeyChange: (
+      payload: VaultPasskeyChangeBeginPayload = {},
+    ): Promise<VaultPasskeyChangeBeginResult> =>
+      postJson<VaultPasskeyChangeBeginResult>('/api/vault/passkey/change/begin', payload, { handleError: false }),
     authorizeVaultPasskeyChange: (payload: {
       rotation_id: string;
       challenge_id: string;
@@ -101,6 +112,9 @@ export function createVaultApi(transport: ApiTransport) {
       new_wrap_meta: string;
       registration: VaultPasskeyChangeRegistrationPayload;
       tag1: string;
+      rewrapped_records?: PasskeyRotateRewrappedRecord[];
+      confirm_legacy_not_apple?: boolean;
+      confirm_unverified_store?: boolean;
     }): Promise<VaultPasskeyChangeStageResult> =>
       postJson<VaultPasskeyChangeStageResult>('/api/vault/passkey/change/stage', payload, { handleError: false }),
     commitVaultPasskeyChange: (payload: {
@@ -110,8 +124,20 @@ export function createVaultApi(transport: ApiTransport) {
       tag2: string;
     }): Promise<VaultPasskeyChangeCommitResult> =>
       postJson<VaultPasskeyChangeCommitResult>('/api/vault/passkey/change/commit', payload, { handleError: false }),
+    revokeVaultPasskeyChange: (
+      payload: VaultPasskeyChangeRevokePayload,
+    ): Promise<VaultPasskeyChangeRevokeResult> =>
+      postJson<VaultPasskeyChangeRevokeResult>('/api/vault/passkey/change/revoke', payload, { handleError: false }),
     cancelVaultPasskeyChange: (payload: { rotation_id?: string } = {}): Promise<VaultPasskeyChangeCancelResult> =>
       postJson<VaultPasskeyChangeCancelResult>('/api/vault/passkey/change/cancel', payload, { handleError: false }),
+    recordVaultPasskeyVerified: (
+      payload: VaultPasskeyVerifiedPayload,
+    ): Promise<VaultPasskeyStatusRecordResult> =>
+      postJson<VaultPasskeyStatusRecordResult>('/api/vault/passkey/verified', payload, { handleError: false }),
+    recordVaultPasskeyDrifted: (
+      payload: VaultPasskeyDriftedPayload,
+    ): Promise<VaultPasskeyStatusRecordResult> =>
+      postJson<VaultPasskeyStatusRecordResult>('/api/vault/passkey/drifted', payload, { handleError: false }),
     createVaultRevealContext: (
       name: string,
       payload?: { session_label?: string; field?: string },
@@ -477,12 +503,13 @@ export function createVaultApi(transport: ApiTransport) {
       postJson('/api/vault/pubkey-pin', payload),
     getVaultAudit: (
       params?: { secret?: string; limit?: number },
+      opts?: { quiet?: boolean },
     ): Promise<{ ok: boolean; events: VaultAuditEvent[] }> => {
       const search = new URLSearchParams();
       if (params?.secret) search.set('secret', params.secret);
       if (params?.limit) search.set('limit', String(params.limit));
       const qs = search.toString();
-      return getCachedJson(qs ? `/api/vault/audit?${qs}` : '/api/vault/audit', 1500);
+      return getCachedJson(qs ? `/api/vault/audit?${qs}` : '/api/vault/audit', 1500, opts);
     },
   };
 }

@@ -274,9 +274,17 @@ The Source workflow is complete at both entry points:
   The saved Source surface may render freshness only as “Model list updated at …” /
   「型号列表更新于…」 from `last_discovered_at`. It carries no latency or “last checked”
   field or copy.
+- **A credential that cannot be opened.** A stored credential whose record or envelope is
+  missing or malformed, or whose envelope avault itself refuses, leaves only its own
+  Source out of the engine config; every other failure to read (a locked Keychain, a
+  timeout, a missing or damaged master key) still ends the whole render. What was left
+  out is known from the last applied config and never stored: routes, Source lists and
+  the reply without a next Source read it as `credential_unreadable` laid over the saved
+  state. The 5-minute background pass tries only those credentials again and reloads the
+  config when one opens.
 - **Background inventory refresh.** While the runtime is enabled, the controller-owned
-  service lists every Hub-channel Source, API-key and OAuth alike, in the background;
-  native CLI Sources and credentials waiting on the user (`oauth_expired`,
+  service lists every Source in the background, API-key and OAuth alike, a native one
+  by asking its own CLI; credentials waiting on the user (`oauth_expired`,
   `credential_revoked`, `account_banned`) are skipped. Each Source is due about every
   6 hours, at a stable per-Source period within ±20% so Sources listed together drift
   apart. The first pass runs one 5-minute tick after startup, never at boot, and catches up
@@ -288,6 +296,8 @@ The Source workflow is complete at both entry points:
   `needs_action`, `error`, and live recovery stay, because a listing is not inference
   evidence, and no recovery event is recorded. An unchanged listing writes neither
   config nor the engine projection; it advances only the process-local schedule. A
+  native listing is saved with its date, and puts the names it lists on that CLI's own
+  menu, except those a person removed; a stored row alone never does. A
   failure changes nothing persisted and records no event: it logs one redacted warning
   and retries after 15 minutes, doubling up to 6 hours, until any later successful
   listing, background or manual, resets the backoff. Discovery runs outside the mutation
@@ -530,10 +540,9 @@ established on one of the three rungs and some other information, such as model 
 uncertainty belongs to Source health, not protocol identity. Every saved Source therefore
 has a protocol with a named owner, and any path without that owner produces no Source.
 
-`openai_chat` is the one Chat Completions-compatible transport; there is no separate
-`openai_compatible` value because both names drove the same engine section and endpoint.
-Chat Completions remains supported: OpenAI has not retired the platform API, and many
-third-party and open-source upstreams expose it as their only compatible surface.
+`openai_chat` is the only Chat Completions transport; there is no `openai_compatible`
+alias. Choose the upstream protocol by model and endpoint as specified in
+[Agent Core §3, item 3](avibe-agent-core.md#3-hard-constraints).
 
 A source carries **no position, rank, or priority field of its own**. The Sources
 module is an asset inventory sorted for reading convenience. Gateway configuration
@@ -1462,7 +1471,7 @@ switch, remedy, or message branch absent from it.
 | Decision | Terminal outcome | Exhaustive discriminator | Route/source fact | In-turn rendering |
 | --- | --- | --- | --- | --- |
 | `turn.served` | `served` | any, including a transparent fallback | the turn completed; any switch is only a pull-surface record | silent: no Error, warning, info notice, or appended action tail |
-| `turn.exhausted` | `exhausted` | final model `supply_state` from the §4.5 taxonomy | fallback walked to the end; no attempt completed | `waiting` renders `models.launch.waiting`; `interrupted` renders `models.launch.interrupted` with the classified blockers |
+| `turn.exhausted` | `exhausted` | final model `supply_state` from the §4.5 taxonomy | fallback walked to the end; no attempt completed | `waiting` renders `models.launch.waiting`; `interrupted` renders `models.launch.interrupted` with the classified blockers. If every hop is a Hub Source whose saved state only the person clears, the answer is final (400 for Codex, 424 for the others); any other route answers 503, so the client comes again |
 | `turn.model_unavailable` | `exhausted` | a model-specific refusal exhausted the route before output | no Source health change | name the actual rejected model and its Source when attributable, otherwise the model alone |
 | `turn.refused` | `exhausted` | every attempted Source refused this request (unclassified 403), before output | no Source changed state | name the refusing Sources in attempt order; retry or choose another model |
 | `turn.streamed_refusal` | `failed_terminal` | a Source refused the request after output | no replay or Source change | name the refusing Source |
@@ -1471,7 +1480,7 @@ switch, remedy, or message branch absent from it.
 | `turn.streamed_fallback` | `failed_terminal` | streamed fallback-class Source failure, plus `source_transition_persisted: boolean` recording whether its cooldown or `needs_action` transition was committed | replay is forbidden. When `source_transition_persisted=true`, render `models.launch.retry` only when live inspection of the same effective chain makes a different hop current for the next turn; otherwise no switch exists. When `false`, attempt history remains committed, no switch/current change is claimed, and the existing config-recovery warning owns remediation | persisted with a different current hop: “The next turn has switched Sources; retry.” Persisted with no runnable hop: use the same `waiting`/`interrupted` rendering selected for `exhausted`. Not persisted: `modelHub.errors.stream_interrupted`, with no route-change or new-remedy claim |
 | `turn.no_candidate.unconfigured` | `no_candidate` | configured chain is empty | no Source was attempted because no hop is configured; sending the same input again cannot succeed until a Route is configured, so it waits for an explicit retry instead of automatic startup retries | `models.launch.route_unconfigured`, naming the requested model and pointing to Models |
 | `turn.no_candidate.unlisted` | `no_candidate` | configured chain is empty because the requested model is not in the backend's model list and keeps no manual Route the backend can address (OpenCode addresses only listed rows) | no Source was attempted because the backend no longer offers this model; sending the same input again cannot succeed, so it waits for an explicit retry instead of automatic startup retries. The id is no model of this backend, so no `supply_interrupted` event is recorded | `models.launch.model_unlisted`, naming the requested model and the backend and asking the user to choose another model |
-| `turn.no_candidate.blocked` | `no_candidate` | configured chain is nonempty and model `supply_state` is `waiting` or `interrupted` | no Source was attempted because every exact hop is currently blocked | derive copy from the exact blocker set and reuse `_launch_failure` remedies: reauthorize, replace the key, or top up; `waiting` uses `models.launch.waiting`, while `interrupted` uses `models.launch.interrupted` |
+| `turn.no_candidate.blocked` | `no_candidate` | configured chain is nonempty and model `supply_state` is `waiting` or `interrupted` | no Source was attempted because every exact hop is currently blocked | derive copy from the exact blocker set and reuse `_launch_failure` remedies: reauthorize, replace the key, or top up; `waiting` uses `models.launch.waiting`, while `interrupted` uses `models.launch.interrupted`. A chain of Hub Sources that all need the person launches, and the gateway says it once with a status clients do not replay (400 for Codex, 424 for the others); a message from a topic is refused before the launch and given back there |
 | `turn.canceled` | `canceled` | the turn FSM, never a transport inference, settled Stop/cancel | no Source failure or route switch is fabricated | no Model Hub supply copy; the existing turn-canceled surface owns the message |
 
 The matrix supersedes the earlier unconditional 「下一回合已自动换线」 sentence. Its

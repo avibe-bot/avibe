@@ -29,10 +29,10 @@ POSIX keeps the existing endpoint and behavior:
 - transport: `AF_UNIX` stream socket;
 - socket mode: best-effort `0600` under a restrictive bind-time umask;
 - HTTP base URL used by clients: `http://localhost`;
-- no bearer header or endpoint descriptor.
+- the [same check as on Windows](unix-control-ipc.md), with a Unix descriptor.
 
-An explicit `socket_path` passed by an existing caller remains an explicit UDS
-endpoint. Existing POSIX callers do not read the Windows descriptor.
+An explicit `socket_path` remains an explicit UDS endpoint. Existing POSIX
+callers do not read the Windows TCP descriptor.
 
 ### Windows
 
@@ -152,8 +152,8 @@ stale-instance failure. This prevents a stale descriptor from silently
 connecting to an unrelated listener or a successor Controller that reused the
 same port.
 
-POSIX remains authenticated by possession and filesystem permissions of the
-Unix socket and does not require these HTTP headers.
+POSIX keeps filesystem permissions on the Unix socket in addition to these
+HTTP headers. See [callers of earlier versions](unix-control-ipc.md#callers-of-earlier-versions).
 
 ## Descriptor Validation
 

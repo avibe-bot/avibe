@@ -33,12 +33,12 @@ import secrets
 import shutil
 import time
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 import httpx
 from sqlalchemy import and_, literal_column, or_, select, text as sql_text, union
@@ -51,6 +51,7 @@ from core.agent_core.agent.events import (
     AgentEvent,
     CompactionFailed,
     CompactionFinished,
+    InputsSent,
     MessageCommitted,
     RunEnded,
     ToolFinished,
@@ -97,27 +98,32 @@ from core.services.agent_steering import (
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from storage.agent_session_rows import is_bot_session, reserve_write_lock
-from core.im_reply import has_bound_room, recorded_send
-from modules.agents.vibey.reply import ReplyTool, receipt_result
-from core.citations import CitationBundle, register_citations, register_text_citations
+from core.bots import bot_handle_for_session_id
+from core.im_reply import has_bound_room
+from core.citations import CitationBundle, materialize_citations, register_citations, register_text_citations
+from core.delivery_target import routed_delivery_context
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
 from core.message_output import MessageOutput, terminal_output_for
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, relative_to as _relative_to, source_link
-from core.native_dispatch_phase import mark_backend_dispatch_attempted
+from core.native_dispatch_phase import (
+    mark_backend_dispatch_attempted, mark_prewrite_input_retired, mark_prewrite_recovery_required,
+)
+from core.seen import inputs_went_out
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import turn_owes_direct_reply
-from core.reply_enhancer import process_reply, strip_silent_blocks
+from core.reply_enhancer import process_reply, strip_cut_controls, strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
     VibeyContextHost,
     budgeted,
     mark_skill_loads,
 )
-from modules.agents.vibey.errors import error_text
+from modules.agents.vibey.errors import RESET_HELPS, error_key, error_text, refusal_notice_text
+from core.folder_health import FolderFlushing, FolderTimeout, read_folder
 from core.prompt_registry import RenderedPromptBlock
 from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
 from modules.agents.vibey.prompt_snapshot import (
-    Prefix, State as PromptState, SnapshotStore, candidate_prefix, decide, frozen_tools, route_identity,
+    with_folder, Prefix, State as PromptState, SnapshotStore, candidate_prefix, decide, frozen_tools, route_identity,
 )
 from modules.agents.vibey.media import MediaSnapshots
 from modules.agents.vibey.models import HubModelRouter, ProviderFactory, registry_providers, selection_from_hop
@@ -134,15 +140,20 @@ from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AgentRequest, BaseAgent
 from modules.agents.catalog import display_name_for_backend
 from modules.im.base import FileAttachment
-from storage import message_deliveries as delivery_store
+from storage import message_deliveries as delivery_store, topic_list_setting, turn_speech
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.agent_transcript import (
     INPUT_TYPES,
     MESSAGE_TURN_ID_SQL,
     RESPONSE_TYPES,
     SQLiteTranscriptStore,
+    TranscriptError,
     call_instance_result,
     committed_final,
+    continuation_prefix,
+    continued_display,
+    prefix_before_steer,
+    join_continuation,
     final_outcome,
     render_text,
     text_parts,
@@ -150,6 +161,7 @@ from storage.agent_transcript import (
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_events, agent_runs, agent_sessions, agents, message_deliveries, messages, session_turns
 from storage.payload_blobs import hydrate_tool_result
+from storage.rooms import topic_of
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.i18n import t as i18n_t
 
@@ -162,6 +174,8 @@ _COMPLETED = ("completed", "ended_by_hook")
 # A transient source failure may use the existing bounded continuation policy; a silent normal stop gets one
 # transcript-only continuation before the ordinary empty-response failure is delivered.
 _MAX_AUTO_CONTINUATIONS = 5
+# How a response ends whose connection broke or fell silent; a provider's own error is neither.
+_BROKEN_CONNECTION = frozenset({"network", "stalled", "interrupted"})
 _JOB_PRUNE_INTERVAL_S = 3600.0
 _DELIVERY_TURN_RECOVERY_STATES = ("claimed", "interrupt_waiting")
 _DELIVERY_TARGET_RECOVERY_STATES = ("steering", "reconciling_steer")
@@ -176,6 +190,11 @@ _LOGGED_DIAGNOSTIC_CHARS = 500
 _LOGGED_HOP_CHARS = 200
 
 
+def _visible(message: AssistantMessage) -> Callable[[str], str]:
+    """What hides a response's controls from its display: one that broke off can end inside a control."""
+    return strip_cut_controls if message.stop_reason in ("error", "aborted") else strip_silent_blocks
+
+
 def _loggable(text: str, limit: int = _LOGGED_DIAGNOSTIC_CHARS) -> str:
     """``text`` as one redacted log field: whitespace collapsed, so it cannot start a line of its own, and bounded."""
     from core.agent_core.ai.errors import redact_provider_text
@@ -187,6 +206,36 @@ def _loggable(text: str, limit: int = _LOGGED_DIAGNOSTIC_CHARS) -> str:
 def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
     """The failure's kind as Model Hub records it: a kind the engine names, never an unexpected exception's class."""
     return kind if kind in NAMED_ERROR_KINDS else None
+
+
+def _is_quiet_refusal(message: Optional[AssistantMessage]) -> bool:
+    """Whether a silent refusal ends (or yields to a steer) quietly with a partner notice."""
+    return bool(message is not None and getattr(message, "refusal_quiet", False))
+
+
+def _terminal_refusal_notice(message: Optional[AssistantMessage]) -> Any:
+    """The refusal notice carried by a failing silent refusal that ends the Turn."""
+    if (
+        message is None
+        or _is_quiet_refusal(message)
+        or message.stop_reason != "refusal"
+        or has_reply(message)
+        or message.tool_calls
+    ):
+        return None
+    return getattr(message, "refusal_notice", None)
+
+
+@dataclass(frozen=True, repr=False)
+class _FolderInputs:
+    sections: list[RenderedPromptBlock]
+    catalog: dict | None
+    files: Sequence[InstructionFile]
+    environment: dict[str, str]
+    rg: bool
+    key: list[str] | None
+    reuse: Prefix | None = None
+    defer_command_path: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -224,6 +273,8 @@ class _Run:
     reason: Optional[str] = None
     # The error that decided ``reason`` (``RunEnded.cause``): the failure's kind, text, and Model Hub attribution.
     cause: Optional[AgentError] = None
+    # Whether core committed an overflow cut for the next request (``RunEnded.overflow_relieved``).
+    overflow_relieved: bool = False
     # Model Hub's copy for a route it refused during the run (``_preflight``), and the refusal itself:
     # the failure notice reads its next step (and the Source it names) from the refusal, not the copy.
     refusal: Optional[str] = None
@@ -236,11 +287,16 @@ class _Run:
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
     # The loop's decision for each response whether it replies (``has_reply``), committed with its row.
     replied: dict[str, bool] = field(default_factory=dict)
+    # The row of an answer that broke off, held until a newer response replaces it or the Turn ends on it.
+    half: Optional[str] = None
+    kept_prefix: bool = False
     # A rerun's final as its row committed it, undelivered: preserves pre-upgrade display text.
     committed_display: Optional[str] = None
     # Steer attempts ``Agent.steer`` accepted into this run: reconcile's in-process evidence.
     accepted_steers: set[str] = field(default_factory=set)
     accepted_input_ids: set[str] = field(default_factory=set)
+    #: The inputs the last request took out (``InputsSent``): a retry sends the same ones again.
+    sent_inputs: tuple[str, ...] = ()
     steer_admission: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Automatic continuations in this failure episode. Success resets both fields;
     # the initial call is not counted. One proxy reserve may spend the final slot
@@ -248,9 +304,23 @@ class _Run:
     continuations: int = 0
     continuation_started_at: Optional[float] = None
     stop_requested: bool = False
+    #: The texts of this Turn are read for a slip (``turn_speech.keep_slip``).
+    slip: bool = False
+    #: Whether its prompt says who writes in a room of a chat app.
+    app_rooms: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
+    # Committed response rows whose refusal recovery notice was already emitted in this run.
+    announced_refusals: set[str] = field(default_factory=set)
+
+    @property
+    def came_back(self) -> bool:
+        """Words that nobody was told came back to the Session, and nothing new has come in since (``core.closing_slip``).
+
+        The work of the Turn was done by then: whatever becomes of that one more step, it has completed.
+        """
+        return self.agent is not None and self.agent.closed
 
     def release_references(self) -> None:
         """Detach finished Turn data even when a traceback retains the run or Agent."""
@@ -267,6 +337,7 @@ class _Run:
         self.tool_calls.clear()
         self.tool_responses.clear()
         self.tool_started.clear()
+        self.announced_refusals.clear()
         # Keep admission evidence for steers already in flight.
 
     @property
@@ -315,8 +386,9 @@ class VibeyAgent(BaseAgent):
         from vibe import __version__
 
         self._version = __version__
+        self._transcript = SQLiteTranscriptStore(self._engine, render=self._committed_display)
         self.store = AdapterTranscriptStore(
-            SQLiteTranscriptStore(self._engine, render=self._committed_display),
+            self._transcript,
             self._engine,
             environment=self._environment,
             on_response=self._on_response,
@@ -380,12 +452,16 @@ class VibeyAgent(BaseAgent):
                     # Raised during or after settlement (its emits, or a failure notice): the
                     # shared owner's fallback releases the runtime gate, so it must see it.
                     raise
+                if turn.came_back:
+                    logger.warning("Turn %s was done before this", turn_id, exc_info=True)
+                    return await self._settle(turn)
                 turn.settled = True
                 self._log_failure(turn, "error", type(error).__name__, "local", f"turn failed: {error}")
                 # Where it was raised, for debugging only: the WARNING above is the failure's one line.
                 logger.debug(
                     "Vibey turn %s raised in:\n%s", turn_id, "".join(traceback.format_tb(error.__traceback__))
                 )
+                await self._release_half(turn, ended=True)
                 await self._fail(request, type(error).__name__, f"turn failed: {error}", cause=error)
             finally:
                 await self._admit_returned_inputs(turn, defer_continuation=self._service_stopping(turn))
@@ -407,6 +483,10 @@ class VibeyAgent(BaseAgent):
         # Rows this Turn writes are the Turn's Agent's, from its request snapshot, even if the
         # Session's selected Agent changes while it runs.
         self.store.bind_agent(session_id, request.vibe_agent_name, turn_id=turn.turn_id)
+        if await asyncio.to_thread(turn_speech.read, self._engine, turn.turn_id, 'speaks_by_send'):
+            request.context.platform_specific['speaks_by_send'] = True
+        else:
+            request.context.platform_specific.pop('speaks_by_send', None)
         # A transcript resume (a Turn rerun after a restart) gives a job that survived the restart
         # the foreground wait its live call would have, so its real output becomes the call's result.
         resuming = (context.platform_specific or {}).get("vibey_resume") is True
@@ -420,6 +500,8 @@ class VibeyAgent(BaseAgent):
                 turn.stop_event.set()
                 await self._settle_open_calls(runtime, stop=turn.stop_event, wait_for_legacy=True)
             raise
+        if resuming:
+            turn.slip = await asyncio.to_thread(turn_speech.read, self._engine, turn.turn_id, 'slip')
         if resuming and await self._take_committed_final(turn):
             # The run that died committed the Turn's final: this one ends where that one
             # would have, with no model call. A Stop now loses to it, as it does live.
@@ -445,16 +527,33 @@ class VibeyAgent(BaseAgent):
             return
         if turn.stop_requested:
             return await self._settle_stopped(turn)
-        sections, skill_catalog = await self._avibe_sections(request, cwd, model=turn.router.preflight.endpoint.model_id)
+        speaks_by_send = bool(context.platform_specific.get("speaks_by_send"))
+        # Stop cancels this Turn's wait, never the other Session's flush.
+        inputs = asyncio.create_task(self._prompt_inputs(
+            request, session_id, cwd, model=turn.router.preflight.endpoint.model_id, speaks_by_send=speaks_by_send,
+        ))
+        stopped = asyncio.create_task(turn.stop_event.wait())
+        try:
+            await asyncio.wait((inputs, stopped), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (inputs, stopped):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(inputs, stopped, return_exceptions=True)
+        if turn.stop_requested:
+            return await self._settle_stopped(turn)
+        folder = inputs.result()
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        environment = await asyncio.to_thread(self._turn_environment, request, cwd)
-        files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
-        offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
-        self._start_agent(turn, cwd, environment, offer_reply=offer_reply)
+        turn.app_rooms = await asyncio.to_thread(has_bound_room, self._engine, session_id)
+        self._start_agent(turn, cwd, folder.environment, speaks_by_send=speaks_by_send)
+        turn.agent.defer_command_path = folder.defer_command_path
         prompt_state = (await self._prepare_prompt(
-            turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
+            turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
+            app_rooms=turn.app_rooms,
         )).state
         turn.instructions_notice = prompt_state.notice
+        if speaks_by_send:
+            turn.slip = await asyncio.to_thread(self._reads_slips, turn.turn_id, turn.agent.system)
         runtime.cwd = cwd
         # Prepared before anything is dispatched (``core.native_dispatch_phase``).
         message = await self._render_input(session_id, request.message, request.files, request.input_metadata)
@@ -508,11 +607,16 @@ class VibeyAgent(BaseAgent):
                 # Accepted P1 inputs enter context unless the native continuation still
                 # requires a tool-result-only user message; those restore to its queue.
                 await self._settle_left_open(runtime)
+                ready = await self._wait_auto_continue(turn)
+                if ready:
+                    # A kept prefix precedes any steer admitted for the next request.
+                    await self._keep_interrupted_prefix(turn)
                 resume_turn_inputs = await self._admit_returned_inputs(turn, defer_continuation=True)
-                if await self._wait_auto_continue(turn):
+                if ready:
                     turn.continuations += 1
                     turn.reason = None
                     turn.cause = None
+                    turn.overflow_relieved = False
                     turn.final_row = None
                     transcript_resume = True
                     continue
@@ -529,6 +633,7 @@ class VibeyAgent(BaseAgent):
                         self.controller, context, Notice(error_text(turn.cause.kind, self._language()))
                     )
                     turn.reason = turn.cause = None
+                    turn.overflow_relieved = False
                     transcript_resume = True
                     continue
             agent_input = await self._continuing_input(turn)
@@ -553,7 +658,7 @@ class VibeyAgent(BaseAgent):
         row_id, message_type, message, display = found
         run.final_row, run.reason = row_id, "completed"
         run.responses[row_id] = message
-        run.replied[row_id] = message_type != "error"
+        run.replied[row_id] = _is_quiet_refusal(message) or message_type != "error"
         run.committed_display = display
         return True
 
@@ -580,7 +685,16 @@ class VibeyAgent(BaseAgent):
             return None
         if not isinstance(message, AssistantMessage):
             return None
-        display = None if "kind" in content else str(row.content_text or "")
+        quiet = bool(getattr(final, "refusal_quiet", False))
+        notice = getattr(final, "refusal_notice", None)
+        changes: dict[str, Any] = {}
+        if quiet and hasattr(message, "refusal_quiet"):
+            changes["refusal_quiet"] = True
+        if notice is not None and hasattr(message, "refusal_notice"):
+            changes["refusal_notice"] = notice
+        if changes:
+            message = replace(message, **changes)
+        display = "" if quiet else (None if "kind" in content else str(row.content_text or ""))
         return final.row_id, final.message_type, message, display
 
     def _cut_by_service_stop(self, run: _Run) -> bool:
@@ -619,6 +733,7 @@ class VibeyAgent(BaseAgent):
         cause = run.cause
         return bool(
             not run.stop_requested
+            and not run.came_back
             and run.reason == "error"
             and not run.final_row
             and cause is not None
@@ -725,21 +840,25 @@ class VibeyAgent(BaseAgent):
                 cleared += 1
         return cleared
 
-    async def reset_conversation(
-        self, session_id: str, *, notice: str, stopped_turn_id: str | None = None,
-    ) -> dict[str, Any]:
+    async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
         """Cut only while we own the same writer used by Turns and T2 recovery."""
         async with self._held(session_id, wait=False) as runtime:
             if runtime is None:
                 return {"ok": False, "code": "session_reset_busy"}
-            if not await self._settle_left_open(runtime):
+            try:
+                settled = await self._settle_left_open(runtime, resetting=True)
+            except TranscriptError as error:
+                # Never infer that T2/T3 are empty from a failed read. Storage
+                # must prove both independently before it can accept this cut.
+                if error.model_row is None:
+                    return {"ok": False, "code": "session_reset_busy"}
+                return await self.store.reset_conversation(session_id, notice=notice, unreadable=error)
+            if not settled:
                 return {"ok": False, "code": "session_reset_busy"}
-            if stopped_turn_id:
-                # A late accepted input may not have entered the old transcript yet.
-                # Finish T3 under the lock so recovery cannot admit both copies.
-                for item in await self._recovered_inputs(session_id, turn_id=stopped_turn_id):
-                    await self.store.consume_input(session_id, item.message_id, item.message)
-            return await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+            # An accepted input may not have entered the old transcript yet (T3). It belongs before the cut.
+            for item in await self._recovered_inputs(session_id):
+                await self.store.consume_input(session_id, item.message_id, item.message)
+            return await self.store.reset_conversation(session_id, notice=notice)
 
     def runtime_turn_keys(self) -> set[str]:
         return {self.runtime_turn_key(rt.run.request) for rt in self._runtimes.values() if rt.run is not None}
@@ -1073,13 +1192,15 @@ class VibeyAgent(BaseAgent):
 
     async def _steer(self, run: _Run, request: SteerRequest) -> SteerResult:
         try:
-            message_id, bot_im = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
+            message_id, bot_im, person = await asyncio.to_thread(self._attempt_leader, request.attempt_id, run.turn_id)
             if message_id is None:
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
-            # A first binding can arrive after this Turn froze its tools and trust rule.
+            if not await asyncio.to_thread(self._may_join, request.attempt_id, run.turn_id):
+                return steer_result(SteerOutcome.REFUSED, reason="waits_for_final_message")
+            # A first binding can arrive after this Turn froze its prompt, which then does not say who writes in such a room.
             # Refuse before admission so the normal queue starts a fresh Turn instead.
-            if bot_im and (run.agent is None or not any(tool.spec.name == "reply" for tool in run.agent.tools)):
-                return steer_result(SteerOutcome.REFUSED, reason="reply_tool_unavailable")
+            if bot_im and not run.app_rooms:
+                return steer_result(SteerOutcome.REFUSED, reason="prompt_without_app_rooms")
             message = await self._render_input(
                 request.target_session_id, request.text, request.files, request.input_metadata
             )
@@ -1097,7 +1218,7 @@ class VibeyAgent(BaseAgent):
 
         async with run.steer_admission:
             if message_id in run.accepted_input_ids or (
-                run.agent is not None and await run.agent.steer(AgentInput(message_id, message), admit=admit)
+                run.agent is not None and await run.agent.steer(AgentInput(message_id, message), admit=admit, person=person)
             ):
                 run.accepted_input_ids.add(message_id)
                 run.accepted_steers.add(request.attempt_id)
@@ -1143,7 +1264,7 @@ class VibeyAgent(BaseAgent):
         before it clears it on exit. Only that exit (or a previous instance),
         not absence from the adapter's set of calls, proves the run ended.
         """
-        message_id, _ = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
+        message_id, _, _ = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
         if message_id is not None and await asyncio.to_thread(self._consumed, message_id):
             return steer_result(SteerOutcome.ACCEPTED, turn_id=request.expected_logical_turn_id)
         run = self._run_for(request.target_session_id, request.expected_logical_turn_id)
@@ -1368,15 +1489,85 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        offer_reply: bool,
+        speaks_by_send: bool = False,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks, offer_reply=offer_reply,
+            source_filter_hooks=hooks, speaks_by_send=speaks_by_send,
         )
         turn.cwd = cwd
+
+    def _reads_slips(self, turn_id: str, system: Any) -> bool:
+        from core.speaking_texts import asks_for_a_slip
+
+        with self._engine.begin() as conn:
+            return turn_speech.keep_slip(conn, turn_id, asks_for_a_slip(str(system)))
+
+    def _whose_turn(self, run: _Run) -> Mapping[str, Any] | None:
+        """The rights its commands have, for what it writes to be read later. None is the owner's. From the record alone: their
+        whole environment (``_turn_environment``) looks at the disk, which can stall, and the end of a Turn waits for this."""
+        from core.caller_context import caller_context_from_platform_payload, caller_resource_user_context
+
+        context = run.request.context
+        return caller_resource_user_context(caller_context_from_platform_payload(
+            getattr(context, "platform_specific", None), message=context, fallback_platform=getattr(self.config, "platform", None)))
+
+    def _wake_whoever_waits(self) -> None:
+        """At once, and not at the next round of the supervisor."""
+        from core.runtime_work import RuntimeWorkLane
+
+        if callable(notify := getattr(getattr(self.controller, "runtime_work_supervisor", None), "notify", None)):
+            notify(RuntimeWorkLane.MATTER_NEWS)
+
+    async def _take_beside(self, run: _Run, message: AssistantMessage) -> None:
+        """What the slip in a text that does not end the Turn says of the matters in hand counts at once."""
+        from core.closing_slip import read
+
+        if (facts := read(self._display_with_citations(message, final=False)[0]).facts).get("matters"):
+            await asyncio.to_thread(self._hold_beside, run, facts)
+
+    def _hold_beside(self, run: _Run, facts: Mapping[str, Any]) -> None:
+        from core import closing_slip
+
+        try:
+            with self._engine.begin() as conn:
+                reserve_write_lock(conn)
+                closing_slip.beside(conn, run.session_id, run.turn_id, facts, datetime.now(timezone.utc), authority=self._whose_turn(run))
+            self._wake_whoever_waits()
+        except Exception:
+            logger.warning("What Turn=%s has in hand was left for its end", run.turn_id, exc_info=True)
+
+    async def _for_people(self, session_id: str, body: str, message: AssistantMessage, *, final: bool) -> str:
+        """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
+        from core.closing_slip import for_people
+        from storage.agent_transcript import render_text
+
+        silent = "{" in body and "<silent" in render_text(message).lower()
+        return await asyncio.to_thread(for_people, self._engine, session_id, body, final=final, silent=silent) if "{" in body else body
+
+    def _bring_back(self, run: _Run, message: AssistantMessage) -> tuple[str, str] | None:
+        """``core.closing_slip``: the line for words that reached nobody, and for what it would wait for in vain. A fault here never costs the Turn its end."""
+        from core import closing_slip
+        from storage.agent_transcript import render_text
+
+        try:
+            said = render_text(message)
+            session_id, turn_id = run.session_id, run.turn_id
+            with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
+                words = closing_slip.words_left(conn, session_id, said, slip=run.slip)
+                gone = bool(words) and closing_slip.lost(conn, turn_id, len(words))[0]
+                plans, unread = closing_slip.waits_of(conn, session_id, turn_id, said) if run.slip else ({}, False)
+            if not (gone or plans or unread):
+                return None
+            with self._engine.begin() as conn:
+                reserve_write_lock(conn)
+                refused = closing_slip.refused(conn, session_id, turn_id, plans, unread, datetime.now(timezone.utc), authority=self._whose_turn(run)) if plans or unread else None
+                return closing_slip.bring_back(conn, session_id, turn_id, len(words) if gone else 0, refused=refused)
+        except Exception:
+            logger.warning("The closing net of Turn=%s was left out", run.turn_id, exc_info=True)
+            return None
 
     def _build_agent(
         self,
@@ -1386,8 +1577,8 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        offer_reply: bool,
         source_filter_hooks: LocalFilter | None = None,
+        speaks_by_send: bool = False,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
 
@@ -1399,9 +1590,21 @@ class VibeyAgent(BaseAgent):
             turn_id = (request.context.platform_specific or {}).get("turn_token")
             return bool(turn_id) and await turn_owes_direct_reply(request.context, self._engine, turn_id)
 
+        async def closing(message: AssistantMessage) -> Optional[AgentInput]:
+            run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
+            if run is None or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
+                return None
+            line = await asyncio.to_thread(self._bring_back, run, message)
+            if line is None:
+                return None
+            return AgentInput(line[0], UserMessage(content=(TextBlock(line[1]),)))
+
         agent = Agent(
             session_id=session_id,
-            discard_blank_final=discard_blank_final,
+            discard_blank_final=None if speaks_by_send else discard_blank_final,
+            closing=closing if speaks_by_send else None,
+            speaks_by_send=speaks_by_send,
+            speaks_in_apps=bot_handle_for_session_id(session_id) is not None,
             models=router,
             tools=(),
             hooks=(),
@@ -1416,28 +1619,23 @@ class VibeyAgent(BaseAgent):
                 host=self.context_host,
                 scratch_dir=str(self._state_dir / "scratch" / session_id),
                 checkpoint_dir=str(self._state_dir / "checkpoints" / session_id),
+                checkpoint_store=None if (self._state_dir.parent / "disable-checkpoint-work").exists() else self._transcript,
+                service_stopping=lambda: getattr(self.controller, "shutdown_requested", False) is True,
             ),
         )
         # Job-backed tools receive the loop's tracking wrapper, so Stop kills foreground commands.
         tools = mark_skill_loads(filter_local_tools(
             (
-                *hosted_tools(router, self._gateway_client),
+                *hosted_tools(router, self._gateway_client, speaks_by_send=speaks_by_send),
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
-        if offer_reply:
-            def live() -> bool:
-                run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-                return run is not None and run.request is request and not run.stop_requested and not run.settled
-
-            tools = (*tools, ReplyTool(self.controller, self._engine, session_id, live))
         agent.set_tools(tools)
         return agent
 
     async def _prepare_prompt(
         self, agent: Agent, request: AgentRequest, router: HubModelRouter,
-        blocks: Sequence[RenderedPromptBlock], files: Sequence[InstructionFile], environment: Mapping[str, str], *,
-        builtin_agent: bool, persist: bool = True, catalog: Optional[dict] = None,
+        folder: _FolderInputs, *, builtin_agent: bool, persist: bool = True, speaks_by_send: bool = False, app_rooms: bool = False,
     ) -> _PreparedPrompt:
         """Read, compare and publish optional prefix state off the loop, once per Turn."""
         # Preview uses the same carry-aware prefix decisions without publishing a capsule.
@@ -1448,8 +1646,9 @@ class VibeyAgent(BaseAgent):
 
         def prepare():
             candidate = candidate_prefix(
-                tuple(agent.tools), endpoint, blocks, files, builtin_agent=builtin_agent,
-                rg=shutil.which("rg", path=environment.get("PATH", "")) is not None, catalog=catalog,
+                tuple(agent.tools), endpoint, folder.sections, folder.files, builtin_agent=builtin_agent,
+                rg=folder.rg, catalog=folder.catalog if persist else None, folder_key=folder.key, reuse=folder.reuse,
+                speaks_by_send=speaks_by_send, app_rooms=app_rooms,
             )
             previous = self.prompt_snapshots.load(agent.session_id)
             prefix = previous.snapshot.prefix if previous is not None else candidate
@@ -1465,8 +1664,16 @@ class VibeyAgent(BaseAgent):
                     last_model_at=runtime.response_clocks if runtime is not None else None,
                 ),
             )
+            if folder.reuse and previous and previous.pending and decision.reason is None:
+                # We did not observe the files reverting. Keep their edit deadlines.
+                pending = tuple(item for item in previous.pending if item.component.startswith("file:"))
+                kept = {item.component for item in decision.state.pending}
+                decision = replace(decision, state=replace(decision.state, pending=decision.state.pending + tuple(
+                    item for item in pending if item.component not in kept
+                )))
             if persist and decision.state != previous:
-                if not self.prompt_snapshots.save(agent.session_id, decision.state, snapshot=decision.reason is not None):
+                publish = decision.reason is not None or previous is None or decision.state.snapshot != previous.snapshot
+                if not self.prompt_snapshots.save(agent.session_id, decision.state, snapshot=publish):
                     # Without a durable first-seen time, retaining a warm prefix could
                     # reset a tier-2 deadline forever. Lose the optimization, not freshness.
                     failed = decision
@@ -1552,16 +1759,23 @@ class VibeyAgent(BaseAgent):
 
         router = HubModelRouter(no_resolve, self._providers, first=selected)
         cwd = request.working_path
-        sections, _ = await self._avibe_sections(request, cwd, model=selected.endpoint.model_id)
+        def preview_policy():
+            tid = (request.context.platform_specific or {}).get('turn_token')
+            with self._engine.connect() as conn:
+                return turn_speech.marked(conn, tid) if tid else turn_speech.snapshot(conn, session_id, BACKEND) != '{}'
+
+        speaks_by_send = await asyncio.to_thread(preview_policy)
+        folder = await self._prompt_inputs(
+            request, session_id, cwd, model=selected.endpoint.model_id, speaks_by_send=speaks_by_send, preview=True,
+        )
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        environment = await asyncio.to_thread(self._turn_environment, request, cwd)
-        files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
-            request, session_id, router, cwd, environment,
-            offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
+            request, session_id, router, cwd, folder.environment,
+            speaks_by_send=speaks_by_send,
         )
         prepared = await self._prepare_prompt(
-            agent, request, router, sections, files, environment, builtin_agent=builtin_agent, persist=False,
+            agent, request, router, folder, builtin_agent=builtin_agent, persist=False, speaks_by_send=speaks_by_send,
+            app_rooms=await asyncio.to_thread(has_bound_room, self._engine, session_id),
         )
         return agent, router, prepared
 
@@ -1572,9 +1786,19 @@ class VibeyAgent(BaseAgent):
             # order, so a later response reusing an id cannot steal an earlier
             # ToolStarted/ToolFinished (or its compatibility trace).
             message = run.responses.get(event.message_id)
+            broke_off = message is not None and message.stop_reason in ("error", "aborted") and not message.tool_calls
+            half = False
+            if broke_off:
+                display = continued_display(message, await self._interrupted_prefix(run, event.message_id))
+                half = bool(self._committed_display(display, final=False).strip())
+            if half or not broke_off:
+                await self._release_half(run)
             if message is not None:
                 run.tool_calls.update({call.id: call for call in message.tool_calls})
                 run.tool_responses.update({call.id: event.message_id for call in message.tool_calls})
+                refusal_notice = getattr(message, "refusal_notice", None)
+                if refusal_notice is not None and not (event.final and _terminal_refusal_notice(message) is not None):
+                    await self._emit_refusal_notice(run, event.message_id, refusal_notice)
             # A response's native hosted calls show before the text that reads their results.
             await self._emit_native_hosted(run, event.message_id)
             await self.controller.message_dispatcher.publish_tool_projection(
@@ -1584,9 +1808,21 @@ class VibeyAgent(BaseAgent):
                 # Delivered at the end of the run, which decides how the Turn settles.
                 run.final_row = event.message_id
             elif event.superseded:
-                await self._emit_reply(run, event.message_id)
+                if not run.request.context.platform_specific.get('speaks_by_send'):
+                    await self._emit_reply(run, event.message_id)
+            elif broke_off:
+                run.half = event.message_id if half else run.half
             else:
                 await self._emit_narration(run, event.message_id)
+            if run.slip and message is not None and not event.final and not broke_off:
+                await self._take_beside(run, message)  # Once it is shown: what he reads does not wait for a busy database.
+        elif isinstance(event, InputsSent):
+            if event.message_ids != run.sent_inputs:
+                run.sent_inputs = event.message_ids
+                flags = run.request.context.platform_specific or {}
+                if (run.kept_prefix or flags.get("vibey_resume")) and not flags.get("speaks_by_send"):
+                    await self._show_superseded_prefix(run, event.message_ids)
+                await inputs_went_out(self._engine, run.session_id, event.message_ids, event.at)
         elif isinstance(event, ToolStarted):
             started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
             run.tool_started[event.tool_call_id] = (time.monotonic(), started_iso)
@@ -1641,6 +1877,10 @@ class VibeyAgent(BaseAgent):
             run.errors.append(event)
         elif isinstance(event, RunEnded):
             run.reason, run.cause = event.reason, event.cause
+            run.overflow_relieved = bool(getattr(event, "overflow_relieved", False))
+            if event.refusal_notice is not None and not self._service_stopping(run):
+                decision_row_id, refusal_notice = event.refusal_notice
+                await self._emit_refusal_notice(run, decision_row_id, refusal_notice)
         elif isinstance(event, CompactionFinished):
             # Silent (C-9 section 10); the session's occupancy snapshot drops with the context.
             self._note_total(run, event.tokens_after_estimate)
@@ -1667,6 +1907,9 @@ class VibeyAgent(BaseAgent):
         """
         run.settled = True
         request, context = run.request, run.request.context
+        if run.came_back and not run.final_row:
+            logger.warning("Nothing came of the line for lost words: Turn=%s reason=%s kind=%s", run.turn_id, run.reason, run.cause and run.cause.kind)
+            await self._take_committed_final(run)
         reason = run.reason or "error"
         # The failure is the error that decided the outcome, never a diagnostic, whose text is only a fallback
         # detail. Model Hub records it against the route only when the served source produced it (C-6).
@@ -1676,26 +1919,67 @@ class VibeyAgent(BaseAgent):
         origin = cause.origin if cause is not None else None
         source = cause is not None and cause.origin == "source"
         final = run.responses.get(run.final_row) if run.final_row else None
+        if run.came_back:
+            reason, kind = "completed", None
+        if context.platform_specific.get('speaks_by_send') and (final or run.came_back or not run.stop_requested):
+            lost = self._connection_broke(run, kind)
+            await self._release_half(run, ended=True)
+            if final and run.stop_requested and reason == 'aborted':
+                reason = 'completed'
+            quiet_refusal = _is_quiet_refusal(final) if not run.came_back else False
+            explained = (
+                final.stop_reason
+                if final and not run.came_back and not quiet_refusal and final.stop_reason in _EXPLAINED_STOPS
+                else None
+            )
+            if reason not in _COMPLETED or explained:
+                kind = kind or explained
+                self._log_failure(run, reason, kind, origin, diagnostic)
+                terminal_notice = _terminal_refusal_notice(final) if not run.came_back else None
+                notice_copy = refusal_notice_text(terminal_notice, self._language()) if terminal_notice is not None else None
+                return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal or notice_copy,
+                                        source=source, lost=lost, cause=run.refusal_cause if run.refusal else None,
+                                        overflow_relieved=run.overflow_relieved)
+            if quiet_refusal and run.final_row and getattr(final, "refusal_notice", None) is not None:
+                await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
+            output = terminal_output_for(request)
+            if run.slip and run.final_row and not quiet_refusal:  # It is taken where the Turn of every program ends (``core.closing_slip``).
+                from core.closing_slip import SAID
+                from storage.agent_transcript import render_text
+
+                output = replace(output, metadata={**output.metadata, SAID: render_text(final) if final else ''})
+            return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
+                                                  request=request, output=output)
         if final is not None:
             if run.stop_requested and reason == "aborted":
                 reason = "completed"
             run_failed_after_commit = reason not in _COMPLETED
+            quiet_refusal = _is_quiet_refusal(final)
+            if quiet_refusal and not run_failed_after_commit and run.final_row and getattr(final, "refusal_notice", None) is not None:
+                await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
             # Whether the final replies is the run's decision, committed with its row (``final_outcome``).
-            replied = run.replied.get(run.final_row)
+            replied = True if quiet_refusal else run.replied.get(run.final_row)
             failed = final_outcome(final, replied=replied) == "failed" or run_failed_after_commit
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
-            body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
-            if run.committed_display is not None and citations is None:
+            prefix = await self._interrupted_prefix(run, run.final_row) if not quiet_refusal else ""
+            display = continued_display(final, prefix)
+            body, citations = self._display_with_citations(display, final=True, replied=bool(replied))
+            if not prefix and run.committed_display is not None and citations is None:
                 body = run.committed_display
+            body = await self._for_people(run.session_id, body, final, final=True)
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
                 # of its own (``_display_source``), its row carries the explanation.
-                body = error_text(kind or "empty_response", self._language(), reason=reason)
+                body = await self._failure_copy(
+                    context, kind or "empty_response", reason, overflow_relieved=run.overflow_relieved
+                )
             if failed and source:
                 await self.record_model_hub_native_failure(
                     context, diagnostic or (kind or "failed final"), error_kind=_hub_error_kind(kind)
                 )
+            if prefix and display is final:
+                body = join_continuation(prefix, body) if body.strip() else prefix
             if body.strip():
                 # The same result path as the other backends; the row is already the message.
                 output = replace(terminal_output_for(request), persisted_row_id=run.final_row)
@@ -1705,11 +1989,15 @@ class VibeyAgent(BaseAgent):
                     if error_kind:
                         output = replace(output, metadata={**output.metadata, "error_kind": error_kind})
                     # Record the concise localized reason, never a possibly multi-KB partial/full reply body.
-                    terminal_error = error_text(
-                        error_kind,
-                        self._language(),
-                        reason=reason,
-                    )
+                    terminal_notice = _terminal_refusal_notice(final)
+                    if terminal_notice is not None:
+                        terminal_error = refusal_notice_text(terminal_notice, self._language())
+                    elif run.committed_display and error_kind == "refusal" and not has_reply(final):
+                        terminal_error = run.committed_display
+                    else:
+                        terminal_error = await self._failure_copy(
+                            context, error_kind, reason, overflow_relieved=run.overflow_relieved
+                        )
                 await self.emit_result_message(
                     context,
                     body,
@@ -1727,23 +2015,69 @@ class VibeyAgent(BaseAgent):
                 output = replace(output, metadata={**output.metadata, 'intentional_silence': True})
                 await emit_output(self.controller, context, TurnEnd(output=output))
             return
+        by_design = reason in _COMPLETED and kind is None
+        lost = self._connection_broke(run, kind)
+        prefix = await self._interrupted_prefix(run)
+        if prefix:
+            half_id, run.half = run.half, None
+            partial = run.responses.get(half_id) if half_id else None
+            tail = ""
+            if partial is not None and not by_design and not run.stop_requested:
+                combined = self._interrupted_text(continued_display(partial, prefix))
+                tail = combined[len(prefix):]
+                prefix = combined
+            output = MessageOutput(
+                completes_turn=False, completes_run=False, idempotency_key=f"interrupted:{run.turn_id}",
+            )
+            try:
+                if routed_delivery_context(context).platform == "avibe":
+                    if tail.strip():
+                        # The Turn owner uses the actual interim row as proof of what the chat received.
+                        output = replace(output, persisted_row_id=half_id)
+                    await emit_output(self.controller, context, Narration(prefix, unfinished=True, output=output))
+                else:
+                    receipt = await emit_output(self.controller, context, Reply(prefix, output=output))
+                    if (receipt.delivered and not (context.platform_specific or {}).get("suppress_delivery")
+                            and partial is not None and tail.strip()):
+                        await self._transcript.append_delivered_stream_tail(
+                            run.session_id, run.turn_id, partial.origin, tail,
+                        )
+            except Exception:
+                logger.exception("Vibey could not show the unfinished reply for Turn %s", run.turn_id)
+        else:
+            await self._release_half(run, ended=not by_design)
         if run.stop_requested and reason == "aborted":
             # The stop receipt IM shows, as for the other backends.
             await self._remove_ack_reaction(request, terminal_emoji=STOPPED_REACTION_EMOJI)
+            output = terminal_output_for(request)
+            read = {delivery_store.READ_THROUGH_KEY: run.agent.read_through} if run.agent is not None else {}
             await emit_output(
                 self.controller,
                 context,
-                TurnEnd(outcome=TurnOutcome.STOPPED, silent=True, output=terminal_output_for(request)),
+                TurnEnd(
+                    outcome=TurnOutcome.STOPPED, silent=True, output=replace(output, metadata={**output.metadata, **read}),
+                ),
             )
             return
-        if reason in _COMPLETED and kind is None:
+        if by_design:
             # The run ended without a final reply by design (a terminating tool, a hook end).
             await emit_output(self.controller, context, TurnEnd(silent=True, output=terminal_output_for(request)))
             return
         self._log_failure(run, reason, kind, origin, diagnostic)
         await self._fail(
-            request, kind, diagnostic, reason=reason, refusal=run.refusal, source=source,
-            cause=run.refusal_cause if run.refusal else None,
+            request, kind, diagnostic, reason=reason, refusal=run.refusal, source=source, lost=lost,
+            cause=run.refusal_cause if run.refusal else None, overflow_relieved=run.overflow_relieved,
+        )
+
+    @staticmethod
+    def _connection_broke(run: _Run, kind: Optional[str]) -> bool:
+        """Whether a connection that stood broke at the end, or fell silent. One never reached did not break."""
+        if kind != "network":
+            return kind in _BROKEN_CONNECTION
+        half = run.responses.get(run.half) if run.half else None
+        return (
+            half is not None and half.error_kind in _BROKEN_CONNECTION
+            or run.agent is not None and run.agent.last_attempt_response is not None
         )
 
     @staticmethod
@@ -1770,9 +2104,11 @@ class VibeyAgent(BaseAgent):
         An accepted steer belongs to the Turn that accepted it. A run that a terminating
         tool or a hook ``end`` closed before draining its queue therefore runs again for
         them: the earlier ones enter the context, the last starts the next run. A
-        stopped or failed run continues nothing (``_admit_returned_inputs``).
+        stopped or failed run continues nothing (``_admit_returned_inputs``), and with
+        such an input a Stop that arrives here still stops the Turn: only one that
+        leaves nothing unanswered completes.
         """
-        if run.stop_requested or run.reason not in _COMPLETED:
+        if run.reason not in _COMPLETED:
             return None
         pending = await run.agent.take_pending_inputs()
         if not pending:
@@ -1780,6 +2116,7 @@ class VibeyAgent(BaseAgent):
         for item in pending[:-1]:
             await self.store.consume_input(run.session_id, item.message_id, item.message)
         run.reason = None
+        run.overflow_relieved = False
         return pending[-1]
 
     async def _can_redeliver_pending(self, run: _Run) -> bool:
@@ -1804,7 +2141,8 @@ class VibeyAgent(BaseAgent):
 
         They belong to the Turn that accepted them and share its outcome, as a message
         merged into another backend's stopped or failed turn does; the next Turn
-        answers them with the full context.
+        answers them with the full context. After a Stop the next Turn brings them
+        itself, and its copies take the place of these rows (``carry_projection``).
         """
         consumed: list[int] = []
         if run.agent is None:
@@ -1877,15 +2215,15 @@ class VibeyAgent(BaseAgent):
         with self._engine.connect() as conn:
             return delivery_store.active_turn(conn, session_id)
 
-    async def _recovered_inputs(self, session_id: str, *, turn_id: str | None = None) -> tuple[AgentInput, ...]:
+    async def _recovered_inputs(self, session_id: str) -> tuple[AgentInput, ...]:
         inputs = []
-        pending = await asyncio.to_thread(self._unconsumed_inputs, session_id, turn_id=turn_id)
+        pending = await asyncio.to_thread(self._unconsumed_inputs, session_id)
         for message_id, text_value, files, delivery, handoff in pending:
             metadata = await self._input_metadata(delivery)
             if handoff:
                 metadata = replace(metadata or AgentInputMetadata(), handoff=handoff)
             message = await self._render_input(session_id, text_value, files, metadata)
-            inputs.append(AgentInput(message_id, message))
+            inputs.append(AgentInput(message_id, message, time.monotonic() if delivery.get('_waiting_person') else None))
         return tuple(inputs)
 
     async def _input_metadata(self, delivery: dict[str, Any]) -> Optional[AgentInputMetadata]:
@@ -1906,7 +2244,7 @@ class VibeyAgent(BaseAgent):
             logger.exception("Vibey could not rebuild sender facts for input %s", delivery.get("id"))
             return None
 
-    async def _settle_left_open(self, runtime: _SessionRuntime) -> bool:
+    async def _settle_left_open(self, runtime: _SessionRuntime, *, resetting: bool = False) -> bool:
         """T2 as soon as a run ends without completing (a Stop, a failure), not at the Session's next resume.
 
         The calls the run was executing then carry what their jobs recorded, such as a
@@ -1915,7 +2253,9 @@ class VibeyAgent(BaseAgent):
         try:
             if await self._settle_open_calls(runtime) is True:
                 return True
-        except Exception:
+        except Exception as exc:
+            if resetting and isinstance(exc, TranscriptError) and exc.model_row is not None:
+                raise
             # The calls stay open, and the recovery owner settles them once this Turn releases the Session.
             logger.exception("Vibey could not settle the calls a run left open in Session %s", runtime.session_id)
         self._schedule_recovery()
@@ -1951,16 +2291,10 @@ class VibeyAgent(BaseAgent):
             self._response_owner, open_calls[0][0].row_id,
         )
 
-        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance], dict[CallInstance, ToolResult]]:
+        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance]]:
             found = {}
             missing = []
-            recorded = {}
             for owner, call in open_calls:
-                if call.name == "reply":
-                    instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
-                    if (receipt := recorded_send(self._engine, instance)) is not None:
-                        recorded[instance] = receipt_result(receipt)
-                    continue
                 if call.name in {"read", "write", "edit"}:
                     continue  # File tools never launch a shell job.
                 if suite.find_legacy_jobs is not None and call.name not in {"bash", "powershell"}:
@@ -1977,9 +2311,9 @@ class VibeyAgent(BaseAgent):
                     instance.session_id, instance.response_id, instance.tool_call_id,
                     "hit" if job_id is not None else "miss", time.monotonic() - started,
                 )
-            return found, missing, recorded
+            return found, missing
 
-        job_ids, missing, recorded = await asyncio.to_thread(evidence)
+        job_ids, missing = await asyncio.to_thread(evidence)
         legacy: dict[CallInstance, asyncio.Future[Optional[str]]] = {}
         if missing:
             if not uses_slot:
@@ -2014,9 +2348,13 @@ class VibeyAgent(BaseAgent):
         wait_running = None
         if stop is not None and suite.wait_recovered is not None:
             wait_recovered = suite.wait_recovered
+            person_at = None
+            if owner_turn and job_ids and not stop.is_set():
+                with suppress(Exception):  # Missing timing evidence leaves the original foreground window.
+                    person_at = await asyncio.to_thread(self._waiting_person_at, owner_turn)
 
             async def wait_running(call: Any, job_id: str) -> Any:
-                return await wait_recovered(call, job_id, stop)
+                return await wait_recovered(call, job_id, stop, person_at)
 
         async def render_recovered(call, job_id, status, watch_id):
             result = await suite.render_recovered(call, job_id, status, watch_id)
@@ -2033,7 +2371,6 @@ class VibeyAgent(BaseAgent):
                 jobs=suite.jobs,
                 job_ids=job_ids,
                 render_result=render_recovered,
-                recorded_results=recorded,
                 wait_running=wait_running,
             )
         for instance in legacy:
@@ -2186,7 +2523,7 @@ class VibeyAgent(BaseAgent):
         return dict(row) if row is not None else None
 
     def _unconsumed_inputs(
-        self, session_id: str, *, turn_id: str | None = None,
+        self, session_id: str,
     ) -> list[tuple[str, str, list[FileAttachment], dict[str, Any], str | None]]:
         """Inputs accepted into a ``vibey`` Turn but never consumed, in acceptance order.
 
@@ -2212,10 +2549,9 @@ class VibeyAgent(BaseAgent):
                     f"where {VIBEY_RECOVERY_INPUT_PREDICATE} "
                     "and messages.session_id = :session_id "
                     "and message_deliveries.state = 'accepted' and session_turns.backend = :backend "
-                    + ("and session_turns.id = :turn_id " if turn_id is not None else "")
-                    + "order by message_deliveries.materialized_at, message_deliveries.turn_position, messages.id"
+                    "order by message_deliveries.materialized_at, message_deliveries.turn_position, messages.id"
                 ),
-                {"session_id": session_id, "backend": BACKEND, "turn_id": turn_id},
+                {"session_id": session_id, "backend": BACKEND},
             ).mappings().all()
             inputs = []
             seen: set[str] = set()
@@ -2227,6 +2563,9 @@ class VibeyAgent(BaseAgent):
                 delivery = delivery_store.get_delivery(conn, row["delivery_id"])
                 if delivery is None:
                     continue
+                if row['turn_role'] == 'steer':
+                    with suppress(Exception):
+                        delivery['_waiting_person'] = VibeyAgent._sender(conn, delivery)[1]
                 specs = resolve_delivery_attachments(conn, delivery, content.get('attachments'))
                 # A Turn's initial input is sent as the Turn's dispatch text, which the Turn owner
                 # derived from its Delivery batch (attachment notes, merged scheduled inputs) and
@@ -2260,12 +2599,14 @@ class VibeyAgent(BaseAgent):
         added when the loop consumes the input (``AdapterTranscriptStore``).
         """
         images = []
+        image_lines = []
         listed = []
         outcomes = []
         for attachment in files or ():
             if not attachment.local_path:
                 continue
             mime = (attachment.mimetype or "").split(";", 1)[0].strip().lower()
+            size = f", {attachment.size} bytes" if attachment.size else ""
             if mime in IMAGE_MIME_TYPES:
                 try:
                     images.append(
@@ -2274,32 +2615,60 @@ class VibeyAgent(BaseAgent):
                             name=attachment.name or None
                         )
                     )
+                    line = f"- Image: {attachment.local_path} ({attachment.mimetype}{size})"
+                    image_lines.append(line)
+                    listed.append(line)
                     if attachment.media_token:
                         outcomes.append((attachment.media_token, len(images) - 1))
                     continue
                 except OSError:
                     # Unreadable now: listed by path, as the native backends pass every attachment.
                     logger.warning("Vibey lists an image it could not snapshot: %s", attachment.local_path)
-            size = f", {attachment.size} bytes" if attachment.size else ""
-            listed.append(f"- File: {attachment.local_path} ({attachment.mimetype}{size})")
+            line = f"- File: {attachment.local_path} ({attachment.mimetype}{size})"
+            listed.append(line)
             if attachment.media_token:
-                outcomes.append((attachment.media_token, listed[-1]))
+                outcomes.append((attachment.media_token, line))
         body = message or ""
         if listed:
             body = "\n".join([body, "", "[User Attachments]", *listed]) if body.strip() else "\n".join(
                 ["[User Attachments]", *listed]
             )
-        rendered = self.render_input(body, metadata)
+        if metadata is not None:
+            metadata = replace(metadata, in_sight=await asyncio.to_thread(self._said_in_sight, session_id))
+        composed = self.compose_input(body, metadata)
+        rendered = composed.text
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
-        if outcomes or (metadata and (metadata.harness_source or handoff)):
+        quotes_body = bool(metadata and metadata.quotes_body())
+        unnumbered_room = bool(metadata and metadata.room and metadata.room.number is None)
+        if outcomes or metadata:
             from storage.carry_members import RenderedInput
 
-            header = rendered.removesuffix(body)
-            return RenderedInput(tuple(content), header=header,
-                                 handoff_chars=len(handoff) if header.startswith(handoff + "\n\n") else 0,
-                                 body_text_block=bool(rendered or not images), files=tuple(outcomes))
+            return RenderedInput(
+                tuple(content),
+                header=composed.header,
+                handoff_chars=len(handoff) if composed.header.startswith(handoff + "\n\n") else 0,
+                line=composed.line,
+                letters=metadata.letters() if metadata else (),
+                said=composed.said,
+                body_text_block=bool(rendered or not images),
+                files=tuple(outcomes),
+                image_lines=tuple(image_lines),
+                quoted_body=quotes_body,
+                unnumbered_room_header=unnumbered_room,
+            )
         return UserMessage(content=tuple(content))
+
+    def _said_in_sight(self, session_id: str) -> tuple[str, ...]:
+        """What need not be said again above an input. Without an answer everything is said."""
+        from storage import in_sight
+
+        try:
+            with self._engine.connect() as conn:
+                return in_sight.said(conn, session_id)
+        except Exception:
+            logger.warning("Could not read what Session=%s still sees", session_id, exc_info=True)
+            return ()
 
     def _committed_display(self, message: AssistantMessage, *, final: bool, replied: bool = False) -> str:
         # The row is queryable even before dispatch (or if delivery fails). Hide
@@ -2321,14 +2690,86 @@ class VibeyAgent(BaseAgent):
         never shows nothing for a failed Turn (loop-control.md section 2).
         """
         value = render_text(message)
+        if _is_quiet_refusal(message):
+            return ""
         # A textless normal stop needs no explanation if the Turn already replied.
         if final and not value.strip() and not replied:
+            terminal_notice = _terminal_refusal_notice(message)
+            if terminal_notice is not None:
+                return refusal_notice_text(terminal_notice, self._language())
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
             return error_text(kind, self._language())
-        return strip_silent_blocks(value)
+        return _visible(message)(value)
 
-    async def _avibe_sections(
-        self, request: AgentRequest, cwd: str, *, model: str,
+    async def _prompt_inputs(
+        self, request: AgentRequest, session_id: str, cwd: str, *, model: str, speaks_by_send: bool, preview: bool = False,
+    ) -> _FolderInputs:
+        """One budget for all folder reads. Publish neither late results nor stale caller identity."""
+        from config.workdirs import ensure_workdir
+        from core.managed_skills import discover_skills, managed_skill_project_base
+        from core.mcp_hub.prompt import build_mcp_prompt_blocks
+
+        base = managed_skill_project_base(request.context)
+        key = [cwd, base or "", request.vibe_agent_id or ""]
+
+        def read():
+            if preview and not Path(cwd).is_dir():
+                raise ValueError("request_preview_workdir_unavailable")
+            if cwd and not preview:
+                ensure_workdir(cwd, refuse_former=True)
+            candidates = discover_skills(cwd, project_base=base) if cwd else None
+            mcp = build_mcp_prompt_blocks(cwd or None, base)
+            environment = self._turn_environment(request, cwd)
+            files = load_instruction_files(cwd, paths.get_global_instructions_path(), include_empty=True)
+            rg = shutil.which("rg", path=environment.get("PATH", "")) is not None
+            return candidates, mcp, environment, files, rg, os.path.realpath(cwd) if cwd else ""
+
+        def render(result, unavailable, *, saved_only=False):
+            if result is not None:
+                candidates, mcp, environment, files, rg, resolved = result
+                sections, catalog = self._avibe_sections(
+                    request, cwd, model=model, speaks_by_send=speaks_by_send, folder_blocks=mcp, resolved_cwd=resolved,
+                    skill_candidates=candidates,
+                )
+                return _FolderInputs(sections, catalog, files, environment, rg, key)
+            previous = self.prompt_snapshots.load(session_id)
+            prefix = with_folder(previous.snapshot.prefix, cwd, key) if previous else None
+            if saved_only and not prefix:
+                return None
+            saved = [RenderedPromptBlock(item.id, item.content) for item in prefix.components
+                     if item.id.startswith(("skills-", "mcp-")) or item.id == "vault-routing-prompt"] if prefix else []
+            sections, _ = self._avibe_sections(
+                request, cwd, model=model, speaks_by_send=speaks_by_send, folder_blocks=saved,
+                notice="" if prefix else f"[The folder {unavailable} does not answer. Its AGENTS.md and Skills could not be read.]",
+            )
+            # Defer the normal PATH check to the command's own folder read.
+            # A busy workspace cannot tell us whether Git is missing.
+            return _FolderInputs(sections, None, (), self._turn_environment(request, None), False,
+                                 key if prefix else None, prefix, defer_command_path=saved_only)
+
+        unavailable = cwd
+        try:
+            try:
+                result = await read_folder(cwd, read, fallback_on_flush=True)
+            except FolderFlushing:
+                # A first Turn must not miss its Project rules just because
+                # another Session is flushing a file. Only reuse a matching read.
+                saved = await asyncio.to_thread(render, None, cwd, saved_only=True)
+                if saved is not None:
+                    return saved
+                result = await read_folder(cwd, read)
+        except (FolderTimeout, InterruptedError) as exc:
+            result = None
+            if isinstance(exc, FolderTimeout):
+                unavailable = exc.args[0]
+        # Bot, Agent roster, topic policy, Skill switches and previous
+        # snapshots belong to Avibe, not the folder's health or deadline.
+        return await asyncio.to_thread(render, result, unavailable)
+
+    def _avibe_sections(
+        self, request: AgentRequest, cwd: str, *, model: str, speaks_by_send: bool = False,
+        folder_blocks: list[RenderedPromptBlock] | None = None, notice: str = "", skill_candidates=None,
+        resolved_cwd: str | None = None,
     ) -> tuple[list[RenderedPromptBlock], Optional[dict]]:
         """Avibe's injected prompt sections, for the model the Turn's route resolved, and the skill catalog they offered.
 
@@ -2341,6 +2782,7 @@ class VibeyAgent(BaseAgent):
             build_system_prompt_blocks,
             get_enabled_agents_for_prompt,
             get_enabled_projects_for_prompt,
+            topics_have_names,
         )
 
         context = request.context
@@ -2349,25 +2791,37 @@ class VibeyAgent(BaseAgent):
         def build() -> list[RenderedPromptBlock]:
             # Every lookup runs here, off the loop: the enabled-Agent list and the Bot read SQLite.
             bot = bot_for_turn(
-                getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None), cwd=cwd
+                getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None),
+                cwd=cwd, resolved_cwd=resolved_cwd, lexical_only=folder_blocks is not None and resolved_cwd is None,
             )
+            topics = slip = False
+            if speaks_by_send:
+                tid = (context.platform_specific or {}).get("turn_token")
+                with self._engine.connect() as conn:
+                    topics = topic_list_setting.enabled(conn)
+                    slip = turn_speech.facts(conn, tid).get("slip") is True if tid else turn_speech.slip_enabled(conn)
             return build_system_prompt_blocks(
                 bot=bot,
-                agent_instructions=request.vibe_agent_system_prompt or "",
+                agent_instructions="\n".join(filter(None, (request.vibe_agent_system_prompt, notice))),
+                folder_blocks=folder_blocks, skill_candidates=skill_candidates,
                 backend=BACKEND,
                 include_quick_replies=getattr(self.config, "reply_enhancements", True)
                 and context.platform != "wechat",
                 context=context,
                 fallback_platform=context.platform,
                 enabled_agents=get_enabled_agents_for_prompt(self.controller),
+                names_topics=topics_have_names(),
                 projects=get_enabled_projects_for_prompt() if bot is not None else None,
                 skills_cwd=cwd or None,
                 skills_project_base=managed_skill_project_base(context),
                 skill_catalog_sink=skill_catalog_sink,
                 model=model,
+                speaks_by_send=speaks_by_send,
+                topics=topics,
+                slip=slip,
             )
 
-        sections = await asyncio.to_thread(build)
+        sections = build()
         return sections, (skill_catalog_sink[0] if skill_catalog_sink else None)
 
     def _is_builtin_agent(self, request: AgentRequest) -> bool:
@@ -2383,7 +2837,7 @@ class VibeyAgent(BaseAgent):
         builtin = store.get_builtin_default_agent_for_backend(BACKEND, enabled_only=False)
         return builtin is not None and builtin.id == request.vibe_agent_id
 
-    def _turn_environment(self, request: AgentRequest, cwd: str) -> dict[str, str]:
+    def _turn_environment(self, request: AgentRequest, cwd: str | None) -> dict[str, str]:
         """The environment a Turn's commands run in, from the owners the other backends' shells use.
 
         The service's environment without its own caller provenance, then this Turn's
@@ -2408,6 +2862,16 @@ class VibeyAgent(BaseAgent):
                 fallback_platform=getattr(self.config, "platform", None),
             )
         )
+        if cwd is None:
+            # The CLI validates physical containment at discovery. Preserve
+            # both lexical bindings without touching the stalled drive here.
+            from core.managed_skills import SKILL_PROJECT_BASE_ENV, SKILL_WORKING_DIR_ENV
+            if request.working_path:
+                environment[SKILL_WORKING_DIR_ENV] = request.working_path
+            environment.pop(SKILL_PROJECT_BASE_ENV, None)
+            if base := managed_skill_project_base(context):
+                environment[SKILL_PROJECT_BASE_ENV] = base
+            return environment
         environment.update(
             managed_skill_environment(
                 cwd or None,
@@ -2440,7 +2904,21 @@ class VibeyAgent(BaseAgent):
             fields["model"] = route.model
         if runtime is not None and runtime.run is not None and runtime.run.instructions_notice is not None:
             fields["instructions"] = runtime.run.instructions_notice
+        if runtime is not None and runtime.run is not None and runtime.run.slip:
+            fields["matters"], fields["waits"] = self._matters(session_id)
         return fields
+
+    def _matters(self, session_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Names only, as for the Watches: after a checkpoint it must still know what it can change or end."""
+        from storage import matters
+
+        try:
+            with self._engine.connect() as conn:
+                return (tuple(f'"{row["name"]}"' for row in matters.in_hand(conn, session_id)),
+                        tuple(f'"{row["name"]}" after {row["address"]}' for row in matters.waits(conn, session_id)))
+        except Exception:
+            logger.warning("Vibey could not list what Session=%s has in hand", session_id, exc_info=True)
+            return (), ()
 
     def _watch_lines(self, session_id: str) -> list[str]:
         service = getattr(self.controller, "watch_service", None)
@@ -2467,9 +2945,160 @@ class VibeyAgent(BaseAgent):
 
     # --- output helpers ------------------------------------------------------
 
+    async def _emit_refusal_notice(self, run: _Run, row_id: str, notice: Any) -> None:
+        if row_id in run.announced_refusals:
+            return
+        run.announced_refusals.add(row_id)
+        copy = refusal_notice_text(notice, self._language())
+        external = isinstance(getattr(notice, "who", None), str) and bool(notice.who.strip())
+        skipped_id = getattr(notice, "message_id", None)
+        skipped_message_id = skipped_id if isinstance(skipped_id, str) and skipped_id else None
+        context = run.request.context
+        payload = context.platform_specific or {}
+        if "delivery_override" in payload:
+            trimmed = dict(payload)
+            trimmed.pop("delivery_override", None)
+            context = replace(context, platform_specific=trimmed)
+        from core.message_mirror import scope_id_for_context
+
+        context_scope_id = scope_id_for_context(context) if context.platform != "avibe" else None
+        context_delivery_id = str((context.platform_specific or {}).get("delivery_id") or "") or None
+
+        def persist() -> tuple[Optional[str], Optional[dict[str, Any]]]:
+            from storage.refusal_notices import record_web_notice, resolve_destination
+
+            with self._engine.begin() as conn:
+                destination = resolve_destination(
+                    conn,
+                    session_id=run.session_id,
+                    context_platform=context.platform,
+                    context_scope_id=context_scope_id,
+                    context_thread_id=context.thread_id,
+                    context_delivery_id=context_delivery_id,
+                    skipped_message_id=skipped_message_id,
+                    external=external,
+                )
+                if destination is None:
+                    return None, None
+                if destination.platform != "avibe":
+                    return destination.platform, None
+                row = record_web_notice(
+                    conn,
+                    destination=destination,
+                    turn_id=run.turn_id,
+                    response_id=row_id,
+                    skipped_message_id=skipped_message_id,
+                    text=copy,
+                )
+                return "avibe", row
+
+        try:
+            platform, row = await asyncio.to_thread(persist)
+        except Exception:
+            logger.exception("Vibey could not persist refusal notice %s", row_id)
+            return
+        if platform is None:
+            return
+        if platform == "avibe":
+            if row is not None and not (context.platform_specific or {}).get("suppress_delivery"):
+                from core.message_mirror import _publish_session_message
+
+                _publish_session_message(row)
+            return
+        try:
+            await emit_output(self.controller, context, Notice(copy))
+        except Exception:
+            logger.exception("Vibey could not show refusal notice %s", row_id)
+
     async def _emit_narration(self, run: _Run, row_id: str) -> None:
         """A non-final response through the same process path as the other backends' narration."""
         await self._emit_non_final(run, row_id, reply=False)
+
+    async def _keep_interrupted_prefix(self, run: _Run) -> None:
+        """Continue an explicitly interrupted Responses stream from its human-facing text."""
+        row_id = run.half
+        message = run.responses.get(row_id) if row_id else None
+        if (
+            run.stop_requested or row_id is None or message is None or message.error_kind != "interrupted"
+            or message.origin.api != "openai_responses"
+            or (run.request.context.platform_specific or {}).get("speaks_by_send")
+        ):
+            return
+        from core.reply_enhancer import split_cut_envelope
+
+        prefix = await self._interrupted_prefix(run, row_id)
+        display = continued_display(message, prefix)
+        visible = self._interrupted_text(display)
+        # Filtering a cut control can trim the previous fragment's trailing
+        # whitespace. The raw response still owns the control, but no new prose.
+        if prefix and prefix.startswith(visible):
+            run.half = None
+            return
+        body = visible.removeprefix(prefix)
+        cut = split_cut_envelope(render_text(display))
+        if cut is not None and cut[0].rstrip(" \t").endswith("\n") and not body.endswith("\n"):
+            body += "\n"
+        line_start = body.rfind("\n") + 1
+        if not body[line_start:].strip():
+            body = body[:line_start]
+        if not body.strip():
+            return
+        # Keep the failed attempt private until the answer has a single delivery row.
+        await self._transcript.append_stream_continuation(run.session_id, run.turn_id, row_id, message.origin, body)
+        run.half = None
+        run.kept_prefix = True
+
+    async def _show_superseded_prefix(self, run: _Run, inputs: tuple[str, ...]) -> None:
+        """A new input takes the next answer. Leave the earlier prose on its own response."""
+        def read() -> tuple[str, str]:
+            with self._engine.connect() as conn:
+                return prefix_before_steer(conn, run.session_id, run.turn_id, inputs)
+
+        row_id, body = await asyncio.to_thread(read)
+        if not body:
+            return
+        output = MessageOutput(
+            completes_turn=False, completes_run=False, persisted_row_id=row_id, idempotency_key=row_id,
+        )
+        context = run.request.context
+        if routed_delivery_context(context).platform == "avibe":
+            await emit_output(self.controller, context, Narration(body, unfinished=True, output=output))
+        else:
+            await emit_output(self.controller, context, Reply(body, output=output))
+
+    async def _interrupted_prefix(self, run: _Run, reply_id: str | None = None) -> str:
+        """The exact same prefix the transcript committed, including on restart before dispatch."""
+        flags = run.request.context.platform_specific or {}
+        if (not run.kept_prefix and not flags.get("vibey_resume")) or flags.get("speaks_by_send"):
+            return ""
+
+        def read() -> str:
+            with self._engine.connect() as conn:
+                before = None
+                if reply_id is not None:
+                    before = conn.scalar(select(messages.c.context_seq).where(messages.c.id == reply_id))
+                    if before is None:
+                        return ""
+                return continuation_prefix(conn, run.session_id, run.turn_id, before=before)
+
+        return await asyncio.to_thread(read)
+
+    def _interrupted_text(self, message: AssistantMessage) -> str:
+        body, citations = self._display_with_citations(message, final=False)
+        if "<envelope" in body:
+            body = process_reply(body, include_quick_replies=False, keep_file_links=True).visible_text
+        return materialize_citations(body, citations) or ""
+
+    async def _release_half(self, run: _Run, *, ended: bool = False) -> None:
+        """Show the retained part of a broken answer or leave it in the process log.
+
+        Keep it in the chat when the Turn ends on it or an explicit stream continuation uses it as its prefix.
+        An attempt that replaces the answer leaves the old one in the process log, as does a stopped Turn.
+        """
+        row_id, run.half = run.half, None
+        ended = ended and not run.stop_requested
+        if row_id:
+            await self._emit_non_final(run, row_id, reply=False, process_only=not ended, unfinished=ended)
 
     async def _emit_reply(self, run: _Run, row_id: str) -> None:
         """A completed reply later input took the final word from: a ``result`` that does not end the Turn.
@@ -2480,9 +3109,21 @@ class VibeyAgent(BaseAgent):
         """
         await self._emit_non_final(run, row_id, reply=True)
 
-    async def _emit_non_final(self, run: _Run, row_id: str, *, reply: bool) -> None:
+    async def _emit_non_final(
+        self, run: _Run, row_id: str, *, reply: bool, process_only: bool = False, unfinished: bool = False
+    ) -> None:
         message = run.responses.get(row_id)
-        body, citations = self._display_with_citations(message, final=False) if message is not None else ("", None)
+        if message is None:
+            return
+        if not process_only and not unfinished:
+            message = continued_display(message, await self._interrupted_prefix(run, row_id))
+        body, citations = self._display_with_citations(message, final=False)
+        if run.slip and body:
+            from core.closing_slip import read
+
+            body = read(body).prose
+        elif body:
+            body = await self._for_people(run.session_id, body, message, final=reply)
         if not body.strip():
             return
         event: Reply | Narration
@@ -2499,6 +3140,10 @@ class VibeyAgent(BaseAgent):
         else:
             event = Narration(
                 body,
+                # A partner that speaks by sending has shown nobody this text, broken off or not. Without a
+                # bubble the next Turn is not told that it was read either (``append_shown_half``).
+                process_only=process_only or bool((run.request.context.platform_specific or {}).get('speaks_by_send')),
+                unfinished=unfinished,
                 citations=citations,
                 output=MessageOutput(completes_turn=False, completes_run=False, persisted_row_id=row_id),
             )
@@ -2529,7 +3174,7 @@ class VibeyAgent(BaseAgent):
         body, bundle = register_text_citations(
             blocks,
             unresolved_label=i18n_t("message.citationUnresolved", self._language()),
-            transform=strip_silent_blocks,
+            transform=_visible(message),
         )
         if final and not body.strip():
             return self._display_source(message, final=True, replied=replied), None
@@ -2758,6 +3403,22 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.debug("Vibey token note failed", exc_info=True)
 
+    async def _failure_copy(
+        self, context: Any, kind: Optional[str], reason: Optional[str], *, overflow_relieved: bool = False
+    ) -> str:
+        """The failure's words. Whether the chat is a partner's is only looked up where a reset would help it."""
+        partner = False
+        if error_key(kind, reason=reason, overflow_relieved=overflow_relieved) in RESET_HELPS:
+            def look() -> bool:
+                with self._engine.connect() as conn:
+                    return is_bot_session(conn, self._session_id(context))
+
+            try:
+                partner = await asyncio.to_thread(look)
+            except Exception:
+                logger.warning("Could not tell whether a failed chat is a partner's", exc_info=True)
+        return error_text(kind, self._language(), reason=reason, partner=partner, overflow_relieved=overflow_relieved)
+
     async def _fail(
         self,
         request: AgentRequest,
@@ -2768,6 +3429,8 @@ class VibeyAgent(BaseAgent):
         cause: Optional[BaseException] = None,
         refusal: Optional[str] = None,
         source: bool = False,
+        lost: bool = False,
+        overflow_relieved: bool = False,
     ) -> None:
         """A failed Turn's notice; a Model Hub ``refusal`` copy takes precedence, as at preflight.
 
@@ -2782,13 +3445,26 @@ class VibeyAgent(BaseAgent):
         if kind:
             # The kind, never the diagnostic, so a failed Turn can be diagnosed from its notice row.
             output = replace(output, metadata={**output.metadata, "error_kind": kind})
-        user_copy = refusal or error_text(kind, self._language(), reason=reason)
+        if lost:
+            output = replace(output, metadata={**output.metadata, "connection_lost": True})
         context = request.context
+        user_copy = refusal or await self._failure_copy(
+            context, kind, reason, overflow_relieved=overflow_relieved
+        )
+        if kind == "TranscriptError":
+            from modules.agents.model_hub import said_in_a_topic
+
+            # Each start would read the same rows. Told once, the input goes back as not sent and holds up no other; of a
+            # topic the Turn's owner tells it, in the main chat.
+            if said_in_a_topic(context):
+                mark_prewrite_recovery_required(context, "history_unreadable")
+            else:
+                mark_prewrite_input_retired(context, "history_unreadable", unsent=True)
         turn_id = (context.platform_specific or {}).get("turn_token")
         # Watch/Task-only failures are routed by Harness as before. An exhausted
         # empty reply to a person who steered such a Turn also owes them a notice.
         direct_empty = bool(
-            kind == "empty_response" and turn_id
+            not context.platform_specific.get("speaks_by_send") and kind == "empty_response" and turn_id
             and await turn_owes_direct_reply(context, self._engine, turn_id)
         )
         if direct_empty:
@@ -2804,7 +3480,7 @@ class VibeyAgent(BaseAgent):
             request=request,
             output=output,
             cause=cause,
-            notify_conversation=direct_empty and bool(harness_failure_origin_run_id(context)),
+            notify_conversation=direct_empty and bool(harness_failure_origin_run_id(context)),  # Task/Watch owns its notice.
         )
 
     async def _fail_preflight(self, request: AgentRequest, error: BaseException) -> None:
@@ -2896,17 +3572,37 @@ class VibeyAgent(BaseAgent):
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
 
-    def _attempt_leader(self, attempt_id: str) -> tuple[Optional[str], bool]:
-        """The steer Message id and whether its first Delivery is a Bot IM input."""
-        if not attempt_id:
-            return None, False
+    @staticmethod
+    def _sender(conn, delivery) -> tuple[bool, bool]:
+        payload = delivery_store.execution_delivery_payload(conn, delivery)
+        provenance = delivery_store.scheduled_delivery_provenance(payload)
+        if provenance and provenance['platform_specific'].get('im_origin'):
+            return not topic_of(delivery), True
+        with suppress(Exception):  # Missing optional origin evidence must not reject an input.
+            from core.show_session_events import SHOW_TRIGGER_KIND
+            page = payload['source'] == payload['author'] == 'harness' and payload['author_name'] in SHOW_TRIGGER_KIND.values()
+            return False, page or delivery_store.person_input(conn, delivery, snapshot=payload)
+        return False, False
+
+    def _waiting_person_at(self, turn_id: str) -> float | None:
         with self._engine.connect() as conn:
-            rows = delivery_store.attempt_deliveries(conn, attempt_id)
-        if not rows:
-            return None, False
-        # Bot IM deliveries never batch with other sources. Trust only stored Harness provenance.
-        provenance = delivery_store.scheduled_delivery_provenance(delivery_store.delivery_payload(rows[0]))
-        return str(rows[0]["id"]), bool(provenance and provenance["platform_specific"].get("im_origin"))
+            for row in delivery_store.deliveries_for_turn(conn, turn_id):
+                if row['turn_role'] != 'steer' or row['state'] != 'accepted' or not row.get('materialized_at'):
+                    continue
+                seq = conn.scalar(select(messages.c.context_seq).where(messages.c.id == row['message_id']))
+                if seq is None and self._sender(conn, row)[1]:
+                    return datetime.fromisoformat(row['materialized_at'].replace('Z', '+00:00')).timestamp()
+        return None
+
+    def _attempt_leader(self, attempt_id: str, turn_id: str | None = None) -> tuple[Optional[str], bool, bool]:
+        """Steer id, whether it comes from a room of a chat app, and whether a person sent it."""
+        with self._engine.connect() as conn:
+            rows = delivery_store.attempt_deliveries(conn, attempt_id) if attempt_id else []
+            return (str(rows[0]['id']), *self._sender(conn, rows[0])) if rows else (None, False, False)
+
+    def _may_join(self, attempt_id: str, turn_id: str) -> bool:
+        with self._engine.connect() as conn:
+            return turn_speech.may_join(conn, turn_id, [str(row["id"]) for row in delivery_store.attempt_deliveries(conn, attempt_id)])
 
     def _consumed(self, message_id: str) -> bool:
         with self._engine.connect() as conn:

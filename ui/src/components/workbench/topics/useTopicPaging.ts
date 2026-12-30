@@ -2,16 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   clearProjectVisibleCount,
-  MOBILE_SESSION_PAGE_SIZE,
   revealMoreVisibleCount,
   type MobileProjectsVisibleCounts,
 } from '@/lib/mobileProjectsListMemory';
 import type { TopicListHoldController } from '@/lib/topicList/heldOrder';
 import { keyOf } from '@/lib/topicList/state';
 import type { TopicList, TopicPlace } from '@/lib/topicList/types';
-
-/** How many topics without a Project stand there at first; a Project shows a page of them. */
-const ROOT_FIRST = 5;
+import { WORKBENCH_LIST_PAGE_SIZE } from '@/lib/workbenchListPageSize';
 
 /** Where a loaded topic stands: its place, and how many rows reach down to it. */
 function standsAt(topicList: TopicList, id: string): { place: TopicPlace; count: number } | null {
@@ -40,7 +37,7 @@ export function useTopicPaging(
   const wanted = useRef(new Map<string, { place: TopicPlace; count: number; again: boolean }>());
 
   const limitOf = useCallback(
-    (place: TopicPlace) => counts[keyOf(place)] ?? (place === null ? ROOT_FIRST : MOBILE_SESSION_PAGE_SIZE),
+    (place: TopicPlace) => counts[keyOf(place)] ?? WORKBENCH_LIST_PAGE_SIZE,
     [counts],
   );
 

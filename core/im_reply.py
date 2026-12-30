@@ -1,9 +1,7 @@
-"""Room authorization and at-most-once ownership for a Bot's IM send."""
+"""The rooms of chat apps bound to a partner: which it may speak in, and where that is."""
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-import hashlib
 import json
 import re
 import time
@@ -13,16 +11,14 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Connection, Engine
 
 from config.v2_settings import make_thread_native_id
-from core.agent_core.tools.base import CallInstance
 from core.bots import bot_handle_for_session_id
 from core.im_input import _NATIVE_ID
-from core.input_source import IM_PLATFORMS, ROOM_PLATFORMS
+from core.input_source import IM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, parse_session_key
 from modules.im import MessageContext
-from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+from storage.agent_session_rows import visible_bot_session_agent_id
 from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
-from storage.models import message_deliveries, messages, scope_settings, scopes
-from storage.rooms_setting import topics_enabled
+from storage.models import message_deliveries, scope_settings, scopes
 from storage.settings_service import make_scope_id, room_handles
 
 
@@ -37,16 +33,26 @@ def parse_room(room: str) -> ParsedSessionKey:
         key = parse_session_key(room)
     except ValueError:
         raise Refused("invalid_room") from None
-    if (key.to_key() != room or key.platform not in ROOM_PLATFORMS - {"feishu"}
-            or (key.platform == "avibe" and (key.is_dm or key.thread_id))
-            or (key.platform == "avibe" and key.scope_id.startswith("top_")
-                and not re.fullmatch(r"top_[0-7][0-9A-HJKMNP-TV-Z]{25}", key.scope_id))
+    if (key.to_key() != room or key.platform not in IM_PLATFORMS - {"feishu"}
             or not _NATIVE_ID.fullmatch(key.scope_id) or (key.thread_id and not _NATIVE_ID.fullmatch(key.thread_id))
             or (key.platform == "wechat" and not key.is_dm)
             or (key.thread_id and key.is_dm and key.platform not in {"slack", "lark"})
             or (key.thread_id and key.platform == "telegram" and not re.fullmatch(r"[1-9][0-9]*", key.thread_id))):
         raise Refused("invalid_room")
     return key
+
+
+def _origins(conn: Connection, row, room: str):
+    """What came in from this room with a Delivery. Accepted batch members point at one Message, which keeps the origin of each."""
+    payload = execution_delivery_payload(conn, dict(row)) if row else {}
+    if payload.get("author") != "harness":
+        return
+    metadata = payload.get("metadata") or {}
+    first = (metadata.get("scheduled_provenance") or {}).get("platform_specific")
+    for source in (first, *(metadata.get("merged_harness_sources") or [])):
+        origin = source.get("im_origin") if isinstance(source, dict) else None
+        if isinstance(origin, dict) and origin.get("room") == room:
+            yield origin
 
 
 def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None, *, channel: str | None = None) -> dict | None:
@@ -66,19 +72,8 @@ def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None, *
         # Replace the final ':' with its ASCII successor for the exclusive upper bound.
         query = query.where(column >= key[:-1], column < key[:-2] + ";").order_by(column)
     row = conn.execute(query.limit(1)).mappings().first()
-    if not row:
-        return None
-    payload = execution_delivery_payload(conn, dict(row))
-    if payload.get("author") != "harness":
-        return None
-    metadata = payload.get("metadata") or {}
-    # Accepted batch members point at one Message. Match the full address and
-    # message id on one stored origin, never across different batch members.
-    first = (metadata.get("scheduled_provenance") or {}).get("platform_specific")
-    for source in (first, *(metadata.get("merged_harness_sources") or [])):
-        origin = source.get("im_origin") if isinstance(source, dict) else None
-        if not isinstance(origin, dict) or origin.get("room") != room.to_key():
-            continue
+    # Match the full address and message id on one stored origin, never across different batch members.
+    for origin in _origins(conn, row, room.to_key()):
         if message_id is not None and origin.get("message_id") != message_id:
             continue
         if room.is_dm and (origin.get("platform") != platform or origin.get("sender_id") != room.scope_id
@@ -132,16 +127,13 @@ def bound_room_counts(conn: Connection, handles: list[str]) -> dict[str, dict[st
 
 
 def has_bound_room(engine: Engine, session_id: str) -> bool:
-    """Turn-start offer only. Transport readiness and exact send authorization stay live."""
+    """Whether its prompt says what a room of a chat app is. Where it may speak is asked anew before every part (``destination``)."""
     handle = bot_handle_for_session_id(session_id)
     if not handle:
         return False
     with engine.connect() as conn:
         if not visible_bot_session_agent_id(conn, session_id):
             return False
-        from storage import topic_list_setting
-        if topics_enabled(conn) or topic_list_setting.enabled(conn):
-            return True  # A first topic may steer this Turn. The offer is not authority to send.
         return conn.scalar(_bound_rooms([handle]).limit(1)) is not None
 
 
@@ -150,21 +142,24 @@ def room_message_id(seq: int = 0) -> str:
     return f"rmsg_{time.time_ns():019d}_{seq}_{uuid.uuid4().hex}"
 
 
-def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None,
-                *, transaction: Connection | None = None) -> MessageContext:
+def answered(conn: Connection, session_id: str, room: str, number: int) -> str:
+    """The app's own id of the message with this number, which has to be one of this very room."""
+    row = conn.exec_driver_sql("SELECT d.* FROM agent_messages n CROSS JOIN message_deliveries d ON d.id = n.room_message_id "
+                               "WHERE n.number = ? AND n.receiver_session_id = ? AND d.session_id = ?", (number, session_id, session_id)).mappings().first()
+    for origin in _origins(conn, row, room):
+        if origin.get("number") == number:
+            return origin["message_id"]
+    raise Refused("room_wrong_answer")
+
+
+def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None) -> MessageContext:
     """Read through to the persisted route, including General (even if the suffix was omitted)."""
     platform = room.platform
     thread = room.thread_id
     ids = [room.session_scope]
     if platform == "telegram" and not room.is_dm:
         ids.insert(0, make_scope_id(platform, "thread", make_thread_native_id(room.scope_id, thread or "1")))
-    with (nullcontext(transaction) if transaction is not None else engine.connect()) as conn:
-        topic = platform == "avibe" and room.scope_id.startswith("top_")
-        if topic:
-            if not topics_enabled(conn):
-                raise Refused("topics_disabled")
-        elif platform == "avibe":
-            raise Refused("rooms_disabled")
+    with engine.connect() as conn:
         handle = bot_handle_for_session_id(session_id)
         if not handle or not visible_bot_session_agent_id(conn, session_id):
             raise Refused("bot_unavailable")
@@ -175,10 +170,6 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
         settings = json.loads(row.settings_json)
         if room_handles(row.scope_id, settings) != [handle]:
             raise Refused("not_bound")
-        if topic:
-            from core.topics import check_topic_destination
-
-            check_topic_destination(conn, room.scope_id, handle, reply_to)
         channel = settings.get("dm_chat_id") if room.is_dm else room.scope_id
         # WeChat QR pairing stores no separate chat id: the DM channel is the user.
         if room.is_dm and channel in (None, ""):
@@ -197,89 +188,3 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
                 thread = None
     return MessageContext(user_id=room.scope_id if room.is_dm else "", channel_id=channel, platform=platform,
                           thread_id=thread, platform_specific={"is_dm": room.is_dm, "exact_room": True})
-
-
-def _claim_path(call: CallInstance) -> str:
-    return "$.im_send_" + hashlib.sha256(call.tool_call_id.encode()).hexdigest()
-
-
-def _public_receipt(saved: str) -> dict:
-    receipt = json.loads(saved)
-    receipt.pop('display_text', None)  # Room projection only, never echo the body in the tool result.
-    receipt.pop('silent_envelope', None)
-    return receipt
-
-
-def recorded_send(engine: Engine, call: CallInstance) -> dict | None:
-    """Read only: a restart after adapter completion must not discard delivery evidence."""
-    with engine.connect() as conn:
-        saved = conn.scalar(select(func.json_extract(messages.c.metadata_json, _claim_path(call))).where(
-            messages.c.id == call.response_id, messages.c.session_id == call.session_id,
-            messages.c.context_seq == call.response_seq, messages.c.author == "agent",
-        ))
-    return _public_receipt(saved) if saved else None
-
-
-def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, reply_to: str | None = None,
-          room_text: str = "") -> dict | None:
-    """Reserve before I/O. A crash leaves 'uncertain', never permission to repeat.
-
-    Provider ids can repeat across responses. Keep the claim on the committed
-    response itself, not a synthetic Web result or a separate global ledger.
-    """
-    path = _claim_path(call)
-    meta = messages.c.metadata_json
-    owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
-             messages.c.context_seq == call.response_seq, messages.c.author == "agent")
-    previous = func.json_extract(meta, path)
-    topic_message = partner_change = prepared = None
-    from storage.agent_session_rows import is_partner_topic
-    if room_text and receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::'):
-        if is_partner_topic(parse_room(receipt['room']).scope_id):
-            from core.workbench_media import prepare_reply_media
-
-            prepared = prepare_reply_media(room_text)
-    with engine.begin() as conn:
-        room_send = receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::')
-        evidence = receipt or {'ok': False, 'code': 'uncertain'}
-        topic_id = None
-        if room_send:
-            # The receipt IS the send. Serialize it with route changes.
-            reserve_write_lock(conn)
-            room = parse_room(receipt['room'])
-            if room.platform == 'avibe' and (room.scope_id.startswith('top_') or is_partner_topic(room.scope_id)):
-                topic_id = room.scope_id
-                # A repeated completion must return the original id, not mint
-                # a second receipt with no matching room message.
-                saved = conn.scalar(select(previous).where(*owner))
-                if saved and json.loads(saved).get('ok'):
-                    return _public_receipt(saved)
-            if not is_partner_topic(topic_id):
-                destination(engine, call.session_id, room, reply_to, transaction=conn)
-            receipt['message_id'] = room_message_id(call.response_seq)
-        value = json.dumps(evidence)
-        write = messages.update().where(*owner).values(metadata_json=func.json_set(func.coalesce(meta, "{}"), path, value))
-        if receipt is None:
-            write = write.where(previous.is_(None))
-        if conn.execute(write).rowcount == 1:
-            if is_partner_topic(topic_id):
-                from core import partner_topics
-                partner_change = partner_topics.reply(conn, call, topic_id, receipt, room_text, reply_to, prepared=prepared)
-            elif topic_id and receipt.get('message_id'):
-                from core.topics import record_bot_reply
-
-                topic_message = record_bot_reply(
-                    conn, topic_id, receipt, receipt_key=f'{call.response_id}:{path}',
-                    text=room_text, reply_to=reply_to,
-                )
-        else:
-            saved = conn.scalar(select(previous).where(*owner))
-            return _public_receipt(saved) if saved else {"ok": False, "code": "bot_unavailable"}
-    if partner_change:
-        partner_topics.publish(engine, partner_change)
-    if topic_message:
-        from core.inbox_events import bus
-        from core.topics import publish_topic_message
-
-        publish_topic_message(bus, topic_id, topic_message)
-    return None

@@ -25,7 +25,7 @@
     },
     "coding-rules": {
       "title": "Runtime guidelines",
-      "hint": "Concise guidelines for tool usage, running independent calls concurrently, session identity, and that only the final reply (plus anything sent with the reply tool, when enabled) is reliably shown to you."
+      "hint": "Concise guidelines for tool usage, running independent calls concurrently, session identity, and which of its words reach you or a room of a chat app."
     },
     "instruction-contract": {
       "title": "How instruction files apply",
@@ -153,7 +153,37 @@
     }
   },
   "device": {
+    "control": {
+      "unknown": "No valid confirmation arrived. Please check the device status.",
+      "unsupportedStatus": "This device cannot report its status.",
+      "unsupportedBrightness": "This device cannot adjust brightness.",
+      "unsupportedVolume": "This device cannot adjust the volume.",
+      "timeout": "The device timed out before it could confirm the result.",
+      "theme": "This device cannot switch between light and dark modes.",
+      "maximum": "The maximum setting is 100.",
+      "minimum": "The minimum brightness is 10%.",
+      "battery": "The battery is at {level}%.",
+      "status": "Battery is at {level}%, volume is {volume}, and brightness is {brightness}%.",
+      "volumeFailed": "The device could not change the volume.",
+      "volume": "Volume is now {target}.",
+      "mute": "Muted.",
+      "brightnessFailed": "The device could not change the brightness.",
+      "brightness": "Brightness is now {target}%."
+    },
     "consultVibey": "I'll ask Vibey.",
+    "chatInterrupted": "The reply was interrupted.",
+    "sessionHandoffGeneric": "I've passed that along.",
+    "sessionHandoff": "I'll ask {name} to handle it.",
+    "fallbackTime": "It's {time} here.",
+    "fallbackDate": "Here, today's date is {month} {day}, {year}.",
+    "fallbackMonths": "January|February|March|April|May|June|July|August|September|October|November|December",
+    "fallbackGreeting": "Hello!",
+    "fallbackThanks": "You're welcome!",
+    "sessionNotFinished": "This request did not finish. You can check its status in Avibe.",
+    "sessionNotHeard": "I did not catch that. Please say it again.",
+    "sessionCompletedNotice": "{name} is done.",
+    "sessionCompletedNoticeGeneric": "Your partner is done.",
+    "sessionNoPending": "There is no result waiting to be played.",
     "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "storageWaiting": "Restart Avibe once to use phone features.",
@@ -187,6 +217,24 @@
     },
     "notice": {
       "epoch3BackupSkipped": "The disk is nearly full, so Avibe updated its database without keeping a backup copy. You can still go back to 3.2.6; 3.2.5 and older can no longer open this database. Freeing some disk space is recommended."
+    }
+  },
+  "mail": {
+    "notice": {
+      "asksToSend": "{name} has written a letter to {address}. It waits for your \"Send\": {subject}",
+      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"Remove from Contacts\" and add it again.",
+      "firstLetter": "{address} wrote to you for the first time.",
+      "firstLetterTo": "{address} wrote to {name} for the first time.",
+      "firstLetterMany": "{count} strangers wrote to you for the first time.",
+      "friendProposed": "{name} wants to add {address} to Contacts. It waits for your yes.",
+      "ownJoined": "{address}, an Avibe in your account, now stands in Contacts under “My other Avibes”. Its Bots and the ones here can write to each other. Not yours? Open its card and choose “Not mine”.",
+      "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
+      "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
+      "ownAskFriend": "{address} from your Contacts is also in your account. Is this Avibe yours? Answer in Contacts, under “My other Avibes”. Until then nothing changes.",
+      "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”.",
+      "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask those who have you in their contacts to add you again, then letters go on. Letters that had not gone out yet were not sent.",
+      "startedAnew": "This Avibe ({address}) was moved to another computer or cleared, and its mailbox has a new key. Ask those who have you in their contacts to add you again to go on writing. Letters sent before and not yet received can't be opened: those who have you in their contacts see that theirs did not arrive, other senders are not told.",
+      "dayFull": "{name} has written {count} letters to {address} today and can write again at {time}. See in Mail what they are talking about."
     }
   },
   "mcp": {
@@ -232,6 +280,9 @@
   },
   "session": {
     "untitled": "Untitled session"
+  },
+  "mention": {
+    "topic": "Topic"
   },
   "show": {
     "systemEntry": {
@@ -321,6 +372,10 @@
       "outageRetainedWithAction": "Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {runs}"
     },
     "agentInitiatedContinuation": "Agent-initiated continuation",
+    "idleOwesAnswer": "It is idle now and has not answered the message from here.",
+    "idleOwesWork": "It is idle now and has not answered the work given to it here.",
+    "matterAsk": "Where does it stand? If it is over, end it with done or dropped.",
+    "matterNobodyWaits": "It began with a message from here. Pass it on, or let it rest.",
     "promptEcho": {
       "scheduled": "⏰ Scheduled task",
       "watch": "👀 Watch",
@@ -344,8 +399,6 @@
       "unknownSupervisorFailure": "Unknown supervisor failure.",
       "emptyOutput": "(empty)",
       "circuitPausedError": "Automatically paused after {count} successful waiter exits within {window} seconds; repair Run {run_id} was queued.",
-      "lifetimeTimeoutPrefix": "Watch stopped after reaching its lifetime timeout.",
-      "lifetimeTimeoutBody": "Watch '{name}' reached its lifetime timeout after {seconds} second(s).",
       "lifetimeExpiredWithActiveFollowUp": "Watch lifetime expired while follow-up Run {run_id} was still active; the Watch retired without starting another Run.",
       "jobExitedWithCode": "The command exited with code {code}.",
       "jobTimedOut": "The command was stopped at its timeout.",
@@ -385,6 +438,8 @@
     "task": {
       "resultNotRecorded": "The result of this run could not be recorded: the task was reclaimed, repointed or removed while it was running, so its stored state is unchanged.",
       "scheduleMissed": "The one-shot Task scheduled for {run_at} did not run: the scheduler resumed after its five-minute grace period. The Task has been retired; review it before running it manually.",
+      "missedCommandOne": "Scheduled for {first_due}, not run then. A missed command is not run later.",
+      "missedCommandSeveral": "{count} scheduled runs from {first_due} to {latest_due} did not happen. Missed commands are not run later.",
       "schedulerCallbackFailed": "The scheduled fire failed before it could be queued: {detail}",
       "scheduleReplaced": "This scheduled fire belongs to an earlier task schedule and was not executed."
     },
@@ -464,7 +519,6 @@
       "failureClass": "Failure class: {failureClass}",
       "lastSucceeded": "Last succeeded: {when}",
       "origin": "Created in: {origin}",
-      "originLink": "Open the message that created it: {url}",
       "originChannel": "{platform} channel {channel}",
       "originChannelThread": "{platform} channel {channel} (thread {thread})",
       "originDirect": "a {platform} direct message with {user}",
@@ -684,7 +738,7 @@
       "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
       "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
     },
-    "sessionArchived": "This session is archived and can no longer be changed.",
+    "sessionArchived": "This session is archived.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
     "configuredAssistant": {
       "agentRemoved": "{agent} runs on an assistant that was removed. Choose another Agent.",
@@ -697,6 +751,8 @@
     "projectAccessDenied": "You do not have permission to create a session in this project.",
     "projectArchived": "This project was archived, so no new session can start in it.",
     "projectNotFound": "Project not found.",
+    "rootChatWorkdirUnavailable": "The default work folder can't be used, so the chat did not start. Check its permissions and disk space, or start inside a Project.",
+    "rootChatDefaultAgentMissing": "There is no default Agent, so the chat did not start. Set one under Intelligence, Agent templates.",
     "workbenchAttachment": {
       "session_not_found": "This session is no longer available.",
       "file_required": "Choose a file to upload.",
@@ -776,6 +832,7 @@
       "bot_main_not_removable": "The main Bot cannot be removed.",
       "bot_main_avatar": "The main Bot always shows the Vibey mascot; its avatar cannot be changed.",
       "bot_hide_details_invalid": "Hide details is either on or off.",
+      "bot_voice_invalid": "This voice is not available.",
       "bot_update_invalid": "This Bot update is not valid.",
       "bot_main_unavailable": "The main Bot is not available right now."
     },
@@ -847,7 +904,7 @@
     "agentPidsLimitUnavailable": "unknown or unlimited",
     "agentMemoryLimit": "The shared Agent cgroup recorded a memory limit event; concurrent Agent processes may be affected.",
     "claudeCredentialTypeInvalid": "Choose either API key or auth token for the Claude Code credential.",
-    "claudeSessionNotFound": "Claude Code could not find the historical session `{sessionId}` in the current working directory:\n`{path}`\n\nClaude Code sessions are scoped to a working directory. This usually means the conversation was resumed after switching workdirs, or the local Claude Code session data changed. Restore the original session in its original working directory, then explicitly retry the pending input; or start a new conversation from the current directory.",
+    "chatNotOpened": "{backend} can't open this chat right now, and your message wasn't sent. You can try sending it again.",
     "claudeInputRuntimeChanged": "Your message was not sent because the Claude connection changed before the native write. Your conversation and background work are preserved; retry the pending message when ready.",
     "claudeInterruptFailed": "Claude couldn't be interrupted; it is still on the earlier work.",
     "sessionGeneric": "An error occurred: {error}",
@@ -889,7 +946,13 @@
     "opencodeHistoryDowngrade": "This session has newer OpenCode 2.x history that OpenCode 1.x cannot read. Reopen it with OpenCode 2.x, or start a new session.",
     "opencodeHistoryMigrationIncomplete": "OpenCode 2.x has not finished migrating session history. Wait a moment and retry, or check the OpenCode server logs.",
     "opencodeHistoryContinuityError": "Could not verify message history continuity for this OpenCode session. Reopen it with the OpenCode version holding the latest history, or start a new session.",
-    "opencodeForkBoundaryUnavailable": "Could not determine a safe fork point before the running turn. Wait for the running turn to finish and retry."
+    "opencodeForkBoundaryUnavailable": "Could not determine a safe fork point before the running turn. Wait for the running turn to finish and retry.",
+    "folder_silent": "Avibe can't read this folder right now.",
+    "folder_silent_unchanged": "Nothing was changed: this folder isn't answering right now.",
+    "outcome_unknown": "It isn't certain whether this went through: the folder stopped answering. Reload and check before you do it again.",
+    "folderSilent": "Avibe can't read “{folder}” right now.",
+    "folderMacQuestion": "Check your Mac's screen: macOS may be waiting for an answer.",
+    "folderResend": "This message was not processed. Please send it again once the folder can be read."
   },
   "success": {
     "settingsUpdated": "Settings updated successfully!",
@@ -1168,13 +1231,17 @@
       "opencodeUnavailable": "OpenCode is currently unavailable. Check that OpenCode is running and try again.",
       "opencodeDisconnectUnconfirmed": "OpenCode login removal not confirmed. Check the provider and try again.",
       "opencodePoliciesManualUpdate": "Existing OpenCode policies are invalid or explicitly restrict tool.use. Update 'policies' in opencode.json to allow tool calls.",
+      "opencodeJsoncManualUpdate": "Your OpenCode configuration uses opencode.jsonc. Edit opencode.jsonc directly so your comments stay intact.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
     },
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
       "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
-      "waitCanceled": "Stopped. It will not continue when the quota returns."
+      "waitCanceled": "Stopped. It will not continue when the quota returns.",
+      "partnerIdle": "I'm not working on anything right now.",
+      "partnerAdminOnly": "Only people marked as Admin in this Avibe can stop me. The owner can change that in Settings, under Direct Messages.",
+      "partnerStopped": "I've stopped."
     }
   },
   "button": {
@@ -1334,7 +1401,7 @@
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",
         "desktopTargetUnverified": "Avibe could not verify the desktop input target. Observe the desktop again.",
         "desktopUnavailable": "The Windows desktop is locked or unavailable. Ask the user to unlock or reconnect, then try again.",
-        "desktopSceneUnavailable": "Avibe cannot observe the Mac desktop. Ask the user to check the Computer Use permissions, then observe again.",
+        "desktopSceneUnavailable": "Avibe could not observe the desktop. Ask the user to check Computer Use in Avibe Settings, then observe again.",
         "protectedWindow": "Avibe cannot control this protected Windows window.",
         "unverifiedWindow": "Avibe could not verify which application owns this Windows window. Observe it again before acting.",
         "administratorRuntimeRefused": "Avibe is running as administrator, so Computer Use is off. Reopen Avibe normally.",
@@ -1496,6 +1563,10 @@
     "routingCanceled": "Routing update canceled."
   },
   "modelHub": {
+    "notice": {
+      "authExpiredOne": "The sign-in for {name} has expired. Sign in again to use it.",
+      "authExpiredMany": "The sign-ins for {names} have expired. Sign in again to use them."
+    },
     "errors": {
       "source_not_found": "Model provider not found.",
       "flow_not_found": "Authorization flow not found.",
@@ -1528,6 +1599,12 @@
       "hosted_content_unpinned": "This request carries hosted-tool content that is not pinned to the provider it was rendered for, so no provider may receive it.",
       "request_too_large": "This request exceeds Avibe's local {limit_mib} MiB request limit. Reduce the images or conversation context and retry.",
       "engine_down": "Model Hub is unavailable on this machine.",
+      "credential_storage_keychain": "The API key wasn't saved: the Mac running Avibe couldn't store it in its Keychain. On that Mac, unlock the Keychain, choose Always Allow if a dialog appears, then try again.",
+      "credential_storage_unavailable": "The API key wasn't saved: the computer running Avibe couldn't store it securely. Please try again.",
+      "credential_storage_unreadable": "Avibe couldn't read the saved credential. If the Keychain on the Mac running Avibe is locked, unlock it and try again. If that doesn't help, enter the API key again, or sign in to the subscription again.",
+      "avault_authorization_required": "avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Choose Authorize avault, then answer the dialog on that Mac.",
+      "outside_gui_session": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Restart Avibe from a terminal on this Mac's desktop.",
+      "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
       "engine_withdrawn": "The engine serving this operation was withdrawn. The operation was stopped and was not replayed.",
       "engine_down_streamed": "Model Hub is unavailable on this machine. This turn's output may be incomplete.",
       "migration_item_conflict": "This migration item conflicts with the current Model Hub state.",
@@ -1605,6 +1682,7 @@
         "request_refused": "request refused",
         "model_unavailable": "Model not offered by this provider",
         "credential_revoked": "credential invalid or lacks permission",
+        "credential_unreadable": "Can't read credential",
         "balance_exhausted": "balance exhausted",
         "account_banned": "account unavailable",
         "plan_excludes_product": "plan excludes this product",
@@ -1620,6 +1698,7 @@
     },
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
+      "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
       "quota": "{source} quota used up.",
@@ -1639,6 +1718,7 @@
       "waiting": "This request could not complete: {source} is temporarily unavailable for model {model}, and no backup is usable. Automatic recovery has ended. You can retry later or choose another model.",
       "waiting_without_retry": "This request could not complete. Automatic recovery has ended. You can retry model {model} or choose another model.",
       "interrupted": "Model {model} is unavailable: {blockers}. Open Models to resolve it.",
+      "credential_unreadable": "{source}: {detail}",
       "route_unconfigured": "Model {model} has no configured route. Open Models to configure one.",
       "last_upstream_failure": "Last provider error ({source}, HTTP {status}): {detail}",
       "last_upstream_failure_without_status": "Last provider error ({source}): {detail}",
@@ -1695,6 +1775,8 @@
       "backendRefresh": "⚠️ This turn was interrupted — its Agent runtime had to be replaced while it was still running, for example by a credential migration. Send the request again if the work still needs doing.",
       "backendDisabled": "⏹ This turn was stopped because {agent} was turned off. Turn it on again in Settings, then send the request again if the work still needs doing.",
       "backendRemoved": "⏹ This turn was stopped because {agent} was removed. Start a new session with another assistant, then send the request again if the work still needs doing.",
+      "ownerWaiting": "Work from before the restart may still be running, so later messages are waiting. They continue by themselves once it ends. To end it now, press Stop.",
+      "ownerAbandoned": "You can go on in this chat. Work from before the restart may still be running, so OpenCode has started afresh and no longer remembers what was said before. Your messages are still here.",
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
       "browserWait": "Avibe restarted. Your browser is still handed over. Reply here when you’re ready to continue.",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",
@@ -1917,6 +1999,7 @@
       "logLevel": "Log level: {level}",
       "logFile": "Log file: {path}",
       "logFilePending": "Log file will be created on first run",
+      "desktopTerminalPath": "To use vibe in this terminal, run the command below. Add it to your shell startup file to keep it for future terminals.",
       "cliMissing": "No vibe executable found on PATH",
       "cliPathPrecedence": "PATH resolves vibe to {active} before {preferred}",
       "cliPath": "PATH resolves vibe to {path}",
@@ -2013,6 +2096,7 @@
       "agentCliMissing": "Install {agent} or update CLI path",
       "workingDirectoryMissing": "Update default_cwd in settings",
       "cronNumericWeekday": "Confirm each intended day, then rewrite the weekday with names, for example vibe task update <id> --cron '0 9 * * mon-fri'",
+      "desktopTerminalPath": "export PATH=\"$PATH:$HOME/.local/bin\"",
       "cliMissing": "Install Avibe with uv tool or add the intended vibe executable to PATH.",
       "cliPathPrecedence": "Put ~/.local/bin before system Python bin directories when using the uv tool installation.",
       "splitLaunchers": "Run `{repairCommand}` to point every launcher at Avibe {version}.",
@@ -2143,7 +2227,7 @@
       "safety": "The model stopped this reply for safety reasons.",
       "emptyResponse": "The model returned an empty reply. Try again or rephrase the request.",
       "interrupted": "{backend}'s run was interrupted before it finished.",
-      "contextExhausted": "This conversation has grown too long to continue reliably. Start a new session with /new.",
+      "contextExhausted": "This chat is too long for the current model, even after condensing. Switch to a model with a larger context to go on.",
       "toolOutputTooLarge": "The latest tool output does not fit this model's context, even shortened. Ask for a smaller part (a narrower command, or a file range with offset and limit), or switch to a model with a larger context.",
       "inputTooLarge": "This message does not fit this model's context. Send a shorter message, or switch to a model with a larger context.",
       "stepTooLarge": "The latest step is too large for this model's context window. Ask for the work in smaller steps, or switch to a model with a larger context.",
@@ -2163,8 +2247,14 @@
       "outputLimit": "The model reached its output limit before producing a usable answer or tool call. Ask for smaller steps, or choose a model with a larger output limit.",
       "internal": "{backend} stopped because of an internal error. Try again; if it happens again, the service log names the cause.",
       "modelHubRoute": "Model Hub could not route this step of {backend} to a model. Try again; if it happens again, the service log names the cause.",
-      "historyUnreadable": "This session's history can't be loaded, so {backend} can't continue it. Start a new session with /new.",
+      "historyUnreadable": "This chat's history can't be loaded, so {backend} can't continue it. Start a new chat (in a chat app, send /new).",
+      "historyUnreadablePartner": "This chat's history can't be loaded. Reset it, and it can go on chatting with you: it lets go of what you are talking about now; long-term memory, topics and messages stay.",
       "generic": "{backend}'s run failed."
+    },
+    "refusalNotice": {
+      "other": "{provider} refused to answer this message from {who}. It was skipped, and the chat goes on.",
+      "own": "{provider} refused to answer this message. It was skipped. Say it another way, or choose another model.",
+      "mixed": "{provider} refused to answer these messages. They were skipped together. Say it another way, or choose another model."
     }
   },
   "desktopMini": {
@@ -2407,15 +2497,25 @@
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
   },
+  "contextReturned": {
+    "topic": "{name} went back to the restore point from {time} and no longer remembers what was said here after it."
+  },
   "partnerTopic": {
-    "quota": "{source} quota used up. Your message has no answer yet. Send it again once it is back.",
-    "personStopped": "This run was stopped before it answered you. Send your message again if you still need it."
+    "end": {
+      "title": "End this topic?",
+      "yes": "End it",
+      "no": "Not yet"
+    },
+    "opened": "Opened a new topic",
+    "ended": "Ended a topic",
+    "notSent": "A message in a topic was not sent.",
+    "startFailed": "Couldn't start. A message in a topic was not sent."
   },
   "topicList": {
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",
       "projectArchived": "This project was archived, so no new topic can start in it.",
-      "sessionArchived": "This topic is archived and can no longer be changed.",
+      "sessionArchived": "This topic is archived.",
       "sessionArchiveUnavailable": "This topic cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
       "sessionFork": {
         "agentUnavailable": {

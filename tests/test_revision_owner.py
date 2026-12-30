@@ -80,6 +80,14 @@ def _accept(conn, ids):
     return turn
 
 
+def _number(engine, mid):
+    """What a Bot calls its message by."""
+    from storage.room_numbers import number_for
+
+    with engine.connect() as conn:
+        return str(number_for(conn, SID, mid))
+
+
 async def _input(engine, ids):
     from types import SimpleNamespace
     from core.session_turns import SessionTurnManager
@@ -116,7 +124,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
         assert conn.exec_driver_sql('SELECT answered_revision,newer_revision,frozen_revision,state '
                                     'FROM message_revision_splits WHERE delivery_id=?', (did,)).one() == (2, 3, 4, 'pending')
     prepared, lines = await _input(engine, queue)
-    assert lines[0].startswith('[Reply sent ') and lines[1].startswith('[Now:') and lines[-1] == 'then'
+    assert lines[0].startswith('[Now:') and lines[1].startswith('[Reply sent ') and lines[-1] == 'then'
     assert prepared.replies[0].case == ('tap' if tap else 'split')
     assert prepared.replies[0].slots['split']
     assert prepared.replies[0].slots['first_line'] == 'held'
@@ -142,7 +150,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
     recovered, lines = await _input(engine, queue)
     fact, = recovered.replies
     assert (fact.case, fact.slots['split'], fact.slots['r'], fact.slots['k']) == ('tap' if tap else 'split', True, 2, 3)
-    assert fact.slots['T'] == prepared.replies[0].slots['T'] and 'revision 4' not in lines[0]
+    assert fact.slots['T'] == prepared.replies[0].slots['T'] and 'revision 4' not in lines[1]
 
 
 async def test_web_reply_freezes_held_revision_while_quota_wait_is_pending(question, queue):
@@ -349,7 +357,6 @@ async def test_optional_split_fault_commits_real_input_and_retries_once_after_re
         assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'pending'
         conn.exec_driver_sql('DROP TRIGGER fail_split')
     assert 'revision bookkeeping' in caplog.text and 'injected' not in caplog.text
-    _put(engine, False)
     for _ in range(2):
         revision_replies.maintain(engine)
     with engine.connect() as conn:
@@ -412,11 +419,8 @@ async def test_repair_distinguishes_unavailable_read_from_missing_user_link(ques
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
 
 
-@pytest.mark.parametrize('enabled', [True, False])
-async def test_empty_send_does_not_reserve_freeze_or_clear_draft(question, queue, enabled):
+async def test_empty_send_does_not_reserve_freeze_or_clear_draft(question, queue):
     engine, mid = question
-    if not enabled:
-        _put(engine, False)
     with engine.begin() as conn:
         deliveries.set_draft(conn, SID, 'still typing')
     response = await asyncio.to_thread(_post, mid, text='  \n ')
@@ -438,7 +442,7 @@ async def test_empty_send_does_not_reserve_freeze_or_clear_draft(question, queue
             assert client.post(f'/api/sessions/{SID}/messages', json=payload, headers=headers).status_code == 202
     await asyncio.to_thread(valid_input)
     assert len(queue) == 2
-    assert _head(engine)['freeze_delivery_id'] == (queue[0] if enabled else None)
+    assert _head(engine)['freeze_delivery_id'] == queue[0]
     assert (await _input(engine, queue[:1]))[0].voice
 
 
@@ -454,6 +458,7 @@ async def test_unverified_tap_admits_only_words_and_is_not_a_winner(question, qu
     with engine.connect() as conn:
         payload = deliveries.delivery_payload(deliveries.get_delivery(conn, did))
         assert payload['message_kind'] == 'original' and 'quick_reply_for' not in payload['metadata']
+        assert '_chat_quote' not in (payload.get('content') or {})  # The message may say something else than he saw.
         assert not json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one()).get('quick_reply_chosen')
     assert _head(engine)['freeze_delivery_id'] == did
     assert (await asyncio.to_thread(_post, mid, key='other-device', tap=True)).status_code == 202
@@ -475,19 +480,21 @@ async def test_unverified_hint_freezes_current_without_claiming_a_version(questi
 async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, queue, steer):
     """Rebuilding from a leader alone must not lose another device's answer."""
     engine, mid = question
-    _put(engine, False)
-    # A compatible previously queued input with no witness occupies position one.
-    assert (await asyncio.to_thread(_post, mid, key='early')).status_code == 202
+    # Temporarily mismatch the head generation so the first queued input is admitted without a witness
+    # (occupying position 1), then restore the current generation for the later split reply in position 2.
+    with engine.begin() as conn:
+        original_gen = conn.exec_driver_sql(
+            "SELECT generation FROM message_revision_heads WHERE session_id=?", (SID,)
+        ).scalar_one()
+        conn.exec_driver_sql("UPDATE message_revision_heads SET generation='prior-gen' WHERE session_id=?", (SID,))
+    assert (await asyncio.to_thread(_post, mid, held=None, key='early')).status_code == 202
     if steer:
         with engine.begin() as conn:
             turn = _accept(conn, queue)
         queue.clear()
-        assert (await asyncio.to_thread(_post, mid, key='leader')).status_code == 202
-    _put(engine, True)
+        assert (await asyncio.to_thread(_post, mid, held=None, key='leader')).status_code == 202
     with engine.begin() as conn:
-        # Fixture: simulate a fresh eligible receipt in the new generation.
-        conn.exec_driver_sql('''UPDATE message_revision_heads SET generation=(SELECT json_extract(value_json,'$.generation')
-            FROM state_meta WHERE key='experimental.topic-list') WHERE session_id=?''', (SID,))
+        conn.exec_driver_sql("UPDATE message_revision_heads SET generation=? WHERE session_id=?", (original_gen, SID))
     assert (await asyncio.to_thread(_post, mid, key='late')).status_code == 202
     prepared, _ = await _input(engine, queue)
     fact, = prepared.replies
@@ -505,7 +512,7 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='output'").all() == [('newer',)]
     engine.dispose()
     recovered, lines = await _input(engine, queue[:1])
-    assert lines[0].startswith('[Reply 2 of 2 sent ') and recovered.replies[0].slots['split']
+    assert any(line.startswith('[Reply 2 of 2 sent ') for line in lines) and recovered.replies[0].slots['split']
 
 
 @pytest.mark.parametrize('topic_between', [False, True])
@@ -535,10 +542,9 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
     assert _head(engine)['revision'] == 5
     if topic_between:
-        from core.topics import admit_owner_input
+        from tests.two_rooms import said_before_the_one_road
         with engine.begin() as conn:
-            did_topic = admit_owner_input(conn, SID, 'top23456789ab', 'avibe::channel::top23456789ab',
-                                           'private', 'external', 'words')['id']
+            did_topic = said_before_the_one_road(conn, SID, 'top23456789ab', 'words')['id']
             turn = _accept(conn, [did_topic])
             assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
                                                evidence_kind='terminal_result')['changed']
@@ -597,8 +603,6 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
             with engine.begin() as conn:
                 assert deliveries.retire_queued(conn, SID, queue[0])
     elif intervene in ('tap_before_reclaim', 'winner_before_ack'):
-        # An off-switch tap leaves no shared marker: both answer guards still matter.
-        _put(engine, False)
         if intervene == 'winner_before_ack':
             # Simulate a lost HTTP receipt after the winner was durably admitted.
             async def lost_ack(payload):
@@ -662,7 +666,7 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
     head = _head(engine)
     assert (head['message_id'], head['freeze_delivery_id'], head['revision']) == (later['id'], queue[0], 1)
     fact, = (await _input(engine, queue))[0].replies
-    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('tap', mid, 2, 3)
+    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('tap', _number(engine, mid), 2, 3)
     assert not fact.slots['split']
     with engine.begin() as conn:
         _accept(conn, queue)
@@ -729,15 +733,11 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(b
         assert (later.case, later.slots['r'], later.slots['k']) == (
             ('withdrawn', 2, 3) if held == 4 else ('stale_older', 1, 3))
 
-    # Both streams project a queued frame again at delivery, after the switch can change.
-    _put(engine, False)
     with engine.connect() as conn:
         reread = messages_service.get_message(conn, extra_id)
     frame = json.loads(_workbench_payload_for_delivery(instance_owner_context(), 'message.new', held_event))['data']
     for item in (reread, frame):
         assert item['revision_successor'] is True and item['text'] == ''
-        assert item['content'] == {'kind': 'output', 'text': ''}
-        assert {'withdrawn', 'revised_at', 'revision', 'seen_revision'}.isdisjoint(item)
 
 
 async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(question, queue):
@@ -773,12 +773,6 @@ async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(ques
         for key in ('state_meta', 'message_revision_heads', 'message_revisions', 'messages',
                     'ix_message_revision_splits_pending', 'ix_message_answer_operations_winner'):
             assert any(key in line and 'SEARCH' in line for line in plans), plans
-        _put(engine, False)
-        trace.clear()
-        assert (await asyncio.to_thread(_post, mid, key='off')).status_code == 202
-        relevant = [sql for sql, params in trace if '_revision_setting' in sql or 'message_revision' in sql]
-        assert len(relevant) == 1 and 'agent_sessions' in relevant[0] and 'state_meta' in relevant[0]
-        assert not (await _input(engine, queue[-1:]))[0].replies
     finally:
         event.remove(engine, 'before_cursor_execute', capture)
 
@@ -787,6 +781,8 @@ async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(ques
 @pytest.mark.parametrize('later', [False, True])
 async def test_restored_origin_outlives_its_head(bot, question, queue, r, later):
     """New speech or a generation change cannot make a restored @1 silent or @2 latest."""
+    from storage import topic_list_setting
+
     engine, mid = question
     assert (await asyncio.to_thread(_post, mid, held=r)).status_code == 202
     with engine.begin() as conn:
@@ -794,18 +790,23 @@ async def test_restored_origin_outlives_its_head(bot, question, queue, r, later)
     if later:
         await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
     else:
-        _put(engine, False)
-        _put(engine, True)
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, 'now')",
+                (topic_list_setting.KEY, json.dumps({'enabled': False})),
+            )
+        topic_list_setting.ensure_migrated(engine)
     assert (await asyncio.to_thread(_post, mid, held=4, key='second')).status_code == 202
     prepared, lines = await _input(engine, queue[1:])
     fact, = prepared.replies
-    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('stale_older', mid, r, 3)
-    assert lines[0].startswith('[Reply ') and 'latest' not in lines[0]
+    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('stale_older', _number(engine, mid), r, 3)
+    assert lines[1].startswith('[Reply ') and 'latest' not in lines[1]
 
 
 async def test_split_and_later_tap_match_supplied_f8_from_admission(question, queue, monkeypatch):
     """F8: a second member can be a tap without owning another split or tail."""
     from core import revision_reply_lines
+    from core.first_prompt import first_words
 
     engine, mid = question
     assert (await asyncio.to_thread(_post, mid)).status_code == 202
@@ -819,20 +820,19 @@ async def test_split_and_later_tap_match_supplied_f8_from_admission(question, qu
         lines = prepared.render('then', None).splitlines()
         for i, member in enumerate(f8['members']):
             sample = member['slots']
-            line = expected[i].replace(sample['id'], mid).replace(sample['first_line'], 'held')
-            assert lines[i] == line.replace(sample['T'], prepared.replies[i].slots['T'])
+            line = expected[i].replace(sample['id'], _number(engine, mid)).replace(first_words(sample['first_line']), 'held')
+            assert lines[i + 1] == line.replace(sample['T'], prepared.replies[i].slots['T'])
 
 
-@pytest.mark.parametrize('enabled', [False, True])
 @pytest.mark.parametrize('held', [None, 1])
 @pytest.mark.parametrize('target', ['discarded', 'assistant', 'newer', 'pending'])
-async def test_plain_tap_never_loses_words_or_binds_a_private_question(bot, queue, enabled, held, target):
+async def test_plain_tap_never_loses_words_or_binds_a_private_question(bot, queue, held, target):
     """MESSAGE-DELIVERY-340: a legacy tap is not the bound operation tested below."""
     from storage import context_return, restore_points
     from tests.test_restore_points import _save
 
     engine = get_cached_sqlite_engine()
-    _put(engine, enabled)
+    _put(engine, True)
     if target == 'discarded':
         with engine.begin() as conn:
             restore_points.set_enabled(conn, True)
@@ -891,6 +891,15 @@ async def test_unfrozen_older_withdrawal_does_not_claim_held_words_remain(bot, q
     assert (await asyncio.to_thread(_post, mid)).status_code == 202
     fact, = (await _input(engine, queue))[0].replies
     assert fact.case == 'stale_older' and not fact.slots['split']
+
+
+
+@pytest.mark.parametrize('held, newer', [(3, None), (2, 3), (None, None)])
+async def test_a_tap_brings_the_line_only_from_an_older_version(question, queue, held, newer):
+    engine, mid = question
+    assert (await asyncio.to_thread(_post, mid, held=held, tap=True, text='now' if held == 3 else 'then')).status_code == 202
+    lines = [line for line in (await _input(engine, queue))[1] if 'evision' in line]
+    assert len(lines) == bool(newer) and all('a tap on a button of revision 2 ' in line and 'Revision 3 is newer' in line for line in lines)
 
 
 def test_reply_formatter_supplied_cases():

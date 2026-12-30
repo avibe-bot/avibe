@@ -3,14 +3,15 @@ import { useAppLaunch } from '../../apps/useAppLaunch';
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { ChevronDown, GitFork, Info, MessageSquare } from 'lucide-react';
+import { ChevronDown, GitFork, Info, MessageSquare, Undo2 } from 'lucide-react';
 import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
 import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isRetryDoneFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
-import { isRetryInput } from '../../lib/chatTrigger';
+import { isUnshownInput } from '../../lib/chatTrigger';
+import { canBeQuoted } from '../../lib/messageQuotes';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
 import { isEditableFile, isEditableMeta, previewOverlayKind } from '../../lib/filePreview';
 import { recentPathLabel } from '../../lib/editorRecents';
@@ -22,12 +23,15 @@ import { groupHarnessRuns, stableHarnessGroupKeys } from '../../lib/harnessGroup
 import { NoticeFoldBar } from './NoticeFoldBar';
 import { findFoldedNoticeId, groupNoticeRuns, stableNoticeGroupKeys } from '../../lib/noticeGroups';
 import { prefersReducedMotion } from '../../lib/motion';
+import { timestampOrderTimeMs, transcriptOrderTimeMs } from '../../lib/transcriptOrder';
 import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, type ScrollAnchor } from '../../lib/transcriptScrollAnchor';
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import type { ActiveFindMatch } from '../../lib/chatFind';
-import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
+import { MessageActions, type EmojiTarget, type MessageDeeds } from './MessageActions';
+import { SelectionQuoteToolbar, type SelectedWords } from './SelectionQuoteToolbar';
+import type { TodoChatPlace } from './todo/TodoMarks';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
 import { TranscriptSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
@@ -55,6 +59,8 @@ import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
+import { useSeenSign } from './useSeenSign';
+import { useQuoteJump } from './useQuoteJump';
 
 // Bounded retained transcript window: cap how many message rows stay mounted so a
 // long streaming session (or a deep upward scroll) doesn't keep thousands of full
@@ -205,6 +211,10 @@ interface TranscriptProps {
    *  ``whenSettled`` first, so they land, with the write that holds the reader's
    *  place, while the transcript is at rest. */
   onLoadOlder: (whenSettled: () => Promise<void>) => void | Promise<boolean>;
+  /** A screen that is not full does not load on by itself yet: another window is on its way. */
+  fillHeld?: boolean;
+  /** When the last row this chat leaves out came. */
+  lastDetailAt?: string | null;
   needsLatestReload: boolean;
   onReloadLatest: () => Promise<boolean>;
   onJumpToLatest?: () => void;
@@ -221,13 +231,18 @@ interface TranscriptProps {
     drawnRevision?: number | null,
   ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  /** His message in a partner's topic that never went out: send it again, or take it away. */
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
   provisionRequestsByMessage: Map<string, VaultRequest[]>;
   onVaultRequestResolved: () => void;
+  onRefreshMessages?: () => void | Promise<void>;
   // Chat-selection toolbar: quote the selection into the composer, or fork +
   // ask in a new session seeded with the quote.
-  onQuoteSelection: (text: string) => void;
+  onQuoteSelection: (words: SelectedWords, message?: WorkbenchMessage) => void;
+  /** Answer a whole message, or put an emoji on it. */
+  onQuoteMessage?: (message: WorkbenchMessage) => void;
+  onReact?: MessageDeeds['onReact'];
   onAskInNewSession?: (text: string) => void;
   // Archived session: the transcript stays fully readable, but every control
   // that would write to THIS session is withdrawn — an old quick reply would
@@ -250,6 +265,8 @@ interface TranscriptProps {
   // it here): only such rows enter with motion (lib/transcriptMotion). Without
   // it, every row new to the transcript counts as live.
   isLiveMessage?: (id: string) => boolean;
+  /** Go to a message of this chat, loading around it when it is far (a tap on a quote). */
+  onGoToMessage?: (messageId: string) => void;
   /** True when `(id, revision)` was raised by a live `message.updated` event (never a read). */
   isLiveRevision?: (id: string, revision: number) => boolean;
   /** Snapshot of pending live `(messageId -> revision)` raises for pre-commit motion capture. */
@@ -333,6 +350,8 @@ export const Transcript = memo(function Transcript({
   loadingOlder,
   historyGap,
   onLoadOlder,
+  fillHeld = false,
+  lastDetailAt = null,
   needsLatestReload,
   onReloadLatest,
   onJumpToLatest,
@@ -346,7 +365,10 @@ export const Transcript = memo(function Transcript({
   onResetConversation,
   provisionRequestsByMessage,
   onVaultRequestResolved,
+  onRefreshMessages,
   onQuoteSelection,
+  onQuoteMessage,
+  onReact,
   onAskInNewSession,
   readOnly,
   showHarnessMessages = true,
@@ -354,6 +376,7 @@ export const Transcript = memo(function Transcript({
   pendingIds = NO_PENDING_ROWS,
   sentRowFollow = 0,
   isLiveMessage = EVERY_ROW_LIVE,
+  onGoToMessage,
   isLiveRevision,
   getPendingLiveRevisions,
   skeleton = false,
@@ -379,7 +402,18 @@ export const Transcript = memo(function Transcript({
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
   const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
-  const conversationBot = botForSession(session.id);
+  // Who answers here: the Bot whose main chat this is, or whose topic.
+  const conversationBot = session.visibility === 'topic' ? botForHandle(session.partner) : botForSession(session.id);
+  const todoPlace = useMemo<TodoChatPlace>(() => ({
+    sessionId: session.id,
+    partner: session.visibility === 'topic' ? (session.partner ?? null) : (conversationBot?.handle ?? null),
+    topic: session.visibility === 'topic' ? (session.title ?? null) : null,
+    title: session.title ?? null,
+    agentBackend: agentBackend ?? session.agent_backend ?? null,
+    // Ended restorable partner topics keep the composer writable so sending restores them,
+    // but to-do mutations are rejected with 409 topic_ended while archived.
+    readOnly: Boolean(readOnly || sessionReadOnlyReason(session) !== null),
+  }), [agentBackend, conversationBot?.handle, readOnly, session]);
   const navigate = useNavigate();
   const launchApp = useAppLaunch('chat-attachment');
   const fileViewer = useFileViewer();
@@ -419,15 +453,18 @@ export const Transcript = memo(function Transcript({
     }
   }, [fileViewer, navigate, launchApp]);
   const selectionActions = transcriptSelectionActions(session, readOnly);
+  // Whoever may write here may also put an emoji on a message.
+  const react = !readOnly && selectionActions.quote ? onReact : undefined;
+  const [pickEmojiFor, setPickEmojiFor] = useState<EmojiTarget | null>(null);
   const latestRetryBoundary = useMemo(
     () => messages.reduce((last, message, index) =>
       message.type === 'user' || message.type === 'harness' || isRetryableFailureNotice(message)
         ? index : last, -1),
     [messages],
   );
+  const lastDetailTime = timestampOrderTimeMs(lastDetailAt ?? '');
   const latestResetFailureIndex = useMemo(() => latestResettableFailureIndex(messages), [messages]);
-  // Who answers here: the Bot whose conversation this is, or the partner a topic is with.
-  const replyBot = conversationBot ?? (session.visibility === 'topic' ? botForHandle(session.partner) : undefined);
+  const replyBot = conversationBot;
   const replyBotName = replyBot ? botDisplayName(replyBot) : null;
   const replyBotAvatar = replyBot?.avatar ?? null;
   const forkSourceSessionId =
@@ -479,8 +516,8 @@ export const Transcript = memo(function Transcript({
   const unreadChipEvaluatedForRef = useRef<string | null>(null);
   // Whether the transcript is actually scrollable. Measured by the same
   // ResizeObserver that owns the anchor restore, so it needs no observer of its
-  // own and is fresh in the commit that changes either side of the comparison.
-  const [historyOverflows, setHistoryOverflows] = useState(false);
+  // own and is fresh in the commit that changes either side of the comparison. Null: not on screen.
+  const [historyOverflows, setHistoryOverflows] = useState<boolean | null>(null);
   // Surfaces a failed older-page fetch. Without it the spinner simply vanishes,
   // which is indistinguishable from reaching the start of history — and a failure
   // adds no content, so nothing moves and the trigger below has no change to react
@@ -713,6 +750,12 @@ export const Transcript = memo(function Transcript({
   const liveActive = !!activity?.enabled && activity.liveRows.length > 0;
   const showActivityCard = shouldShowRunningCard(!!activity?.enabled, working, activity?.liveRows.length ?? 0);
   const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
+  const quoteJump = useQuoteJump({ sessionId: session.id, goTo: onGoToMessage, jumpTarget, scrollRef });
+  const { forget: forgetWayBack } = quoteJump;
+  // The eyes on the last message that went out to the model, and their way into the face that answers it.
+  const seenSign = useSeenSign({
+    sessionId: session.id, messages, toTheEnd: !needsLatestReload, working: showThinking, isLive: isLiveMessage, columnRef: contentRef,
+  });
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
   // to its message a chip is a transcript item of its own, keyed by its group for
@@ -843,6 +886,7 @@ export const Transcript = memo(function Transcript({
       set.add(messages[i].id);
     }
     for (const id of pendingIds) set.add(id);
+    if (seenSign.id) set.add(seenSign.id);
     if (highlightedId) set.add(highlightedId);
     if (jumpTarget) set.add(jumpTarget);
     if (unreadJumpTarget) set.add(unreadJumpTarget);
@@ -857,6 +901,7 @@ export const Transcript = memo(function Transcript({
   }, [
     messages,
     pendingIds,
+    seenSign.id,
     highlightedId,
     jumpTarget,
     unreadJumpTarget,
@@ -943,6 +988,23 @@ export const Transcript = memo(function Transcript({
     }
     return -1;
   }, [messages]);
+  // Which messages show what they point at: a chosen quote always, an answer when something the reader sees stands
+  // between the two. Above the first loaded row nobody knows what stands. It shows its quote, and keeps it for this
+  // visit when the page above lands: a line too many moves nothing under the reader's eyes, a line that goes would.
+  const [quotesAtSeam, setQuotesAtSeam] = useSessionIdSet(session.id);
+  const { quotesShown, seam } = useMemo(() => {
+    const shown = new Set<string>();
+    let unknown: string | null = null;
+    let above: string | null = null;
+    for (const message of messages) {
+      if (isUnshownInput(message) || (!showHarnessMessages && chatRowKind(message).kind === 'harness')) continue;
+      if (message.quote && (!message.quote.answers || message.quote.message_id !== above || quotesAtSeam.has(message.id))) shown.add(message.id);
+      if (above === null && hasOlder && message.quote?.answers) unknown = message.id;
+      above = message.id;
+    }
+    return { quotesShown: shown, seam: unknown };
+  }, [messages, hasOlder, showHarnessMessages, quotesAtSeam]);
+  if (seam && !quotesAtSeam.has(seam)) setQuotesAtSeam([seam], true);
   // One transcript row with the Activity chips positioned relative to it: 'before'
   // it (done/failed, hugging the reply from above) and 'after' it (interrupted, or
   // a Turn that did not reply, just below its trigger). A Harness group draws its
@@ -958,8 +1020,8 @@ export const Transcript = memo(function Transcript({
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     const showDividerHere = !options?.omitUnreadDivider && unreadDividerMessageId === message.id;
     const authorMeta = rowAuthorMetaById.get(message.id);
-    if (isRetryInput(message)) {
-      // The notice's button says "Retried"; the input it admitted draws no row of its own.
+    if (isUnshownInput(message)) {
+      // Input for the Agent alone draws no row of its own, only the steps that hang on it.
       return (
         <>
           {showDividerHere && <UnreadDivider />}
@@ -996,12 +1058,14 @@ export const Transcript = memo(function Transcript({
           }
           retryDisabled={
             isNotifyMessageType(message.type)
-            && (working || index < latestRetryBoundary || isRetryDoneFailureNotice(message))
+            && (working || index < latestRetryBoundary || transcriptOrderTimeMs(message) < lastDetailTime || isRetryDoneFailureNotice(message))
           }
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
+          onRefreshMessages={onRefreshMessages}
           onOpenLocalFile={openLocalFile}
           readOnly={readOnly}
+          endTopicReadOnly={Boolean(readOnly || sessionReadOnlyReason(session) !== null)}
           highlighted={message.id === highlightedId}
           findQuery={
             find?.query?.trim() && find.matchedMessageIds.has(message.id) ? find.query : undefined
@@ -1014,6 +1078,10 @@ export const Transcript = memo(function Transcript({
           harnessOpen={openRowIds.has(message.id)}
           onHarnessOpenChange={setHarnessRowOpen}
           pending={pendingIds.has(message.id)}
+          quoteShown={quotesShown.has(message.id)}
+          onOpenQuote={quoteJump.open}
+          onReact={react}
+          seen={message.id !== seenSign.id ? undefined : seenSign.live ? 'live' : 'still'}
           enterClassName={rowHandover}
           onDepart={motion.depart}
           offloadedHeight={rowOffloadedHeight}
@@ -1030,13 +1098,14 @@ export const Transcript = memo(function Transcript({
     );
   };
   // With Harness rows hidden, a conversation that holds nothing else reads as new.
-  const empty = !skeleton && (showHarnessMessages ? messages.length === 0 : transcriptItems.length === 0 && !hasOlder) && !working;
+  const empty = !skeleton && (showHarnessMessages ? messages.length === 0 : transcriptItems.length === 0 && !hasOlder) && !working
+    && !(activity?.enabled && activity.topGroups.length > 0);  // Work that a topic began, before a word was said here.
   // Rows that replace the skeleton fade in where it was (ui/design: system/skeleton).
   const rowHandover = useSkeletonHandover(skeleton);
   // The end-of-history line answers "why did paging stop?" — a question only a
   // reader who actually scrolled can have asked. A chat that fits the viewport
   // never paged, so there the same line is noise rather than an answer.
-  const atHistoryStart = !hasOlder && historyOverflows;
+  const atHistoryStart = !hasOlder && historyOverflows === true;
 
   // Capture the topmost (partly) visible row as the restore anchor. Viewport-
   // relative rects keep this correct regardless of the scroll container's padding;
@@ -1275,10 +1344,11 @@ export const Transcript = memo(function Transcript({
   // also from a scrolled-up position, the way a sent message lands in any chat.
   useEffect(() => {
     if (!sentRowFollow) return undefined;
+    forgetWayBack();
     stopGlideToLatest();
     const id = requestAnimationFrame(() => scrollToBottom('sent'));
     return () => cancelAnimationFrame(id);
-  }, [sentRowFollow, scrollToBottom, stopGlideToLatest]);
+  }, [sentRowFollow, forgetWayBack, scrollToBottom, stopGlideToLatest]);
 
   // Jump-to-latest handler behind the down-arrow button. A search result that
   // was not already loaded installs a centered historical window; its loaded
@@ -1355,6 +1425,7 @@ export const Transcript = memo(function Transcript({
   }, [isAtRest, scrollToBottom, setFollowingTail, stopGlideToLatest, whenSettled]);
 
   const jumpToLatest = useCallback(() => {
+    forgetWayBack();
     onJumpToLatest?.();
     if (!needsLatestReload) {
       glideToLatest();
@@ -1363,7 +1434,7 @@ export const Transcript = memo(function Transcript({
     void reloadLatestRef.current().then((installed) => {
       if (installed) requestAnimationFrame(() => glideToLatest());
     });
-  }, [needsLatestReload, glideToLatest, onJumpToLatest]);
+  }, [forgetWayBack, needsLatestReload, glideToLatest, onJumpToLatest]);
   useEffect(() => stopGlideToLatest, [stopGlideToLatest]);
 
   // The one path that starts an older-page load, so upward input and the
@@ -1432,7 +1503,23 @@ export const Transcript = memo(function Transcript({
     });
   }, [captureAnchor, hasOlder, jumpTarget, loadingOlder, pinnedRef, restoreScrollPosition, session.id, setFollowingTail, whenSettled]);
 
-  // Only upward input asks for another page. Settling a request or changing
+  // A screen that is not full has nothing to scroll, so it asks for the pages before it by itself, up to the window's
+  // cap: a page may draw as little as one folded line. The reader stays at the tail.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0 || historyOverflows || el.scrollHeight > el.clientHeight + 1) return;
+    if (skeleton || fillHeld || !hasOlder || loadingOlder || loadInFlightRef.current || olderLoadFailed || jumpTarget) return;
+    if (messages.length + OLDER_PAGE_SIZE > MAX_RETAINED_MESSAGES) return;
+    const requestingSession = session.id;
+    loadInFlightRef.current = true;
+    void Promise.resolve(loadOlderRef.current(whenSettled)).then((ok) => {
+      if (lastSessionRef.current !== requestingSession) return;
+      loadInFlightRef.current = false;
+      if (ok === false) setOlderLoadFailed(true);
+    });
+  }, [fillHeld, hasOlder, historyOverflows, jumpTarget, loadingOlder, messages, olderLoadFailed, session.id, skeleton, whenSettled]);
+
+  // Beyond that, only upward input asks for another page. Settling a request or changing
   // layout is not a new request, even if the viewport remains near the top.
   // At the retained-window cap, a page that lands drops the newest rows (see
   // ``loadOlderMessages``). Ahead of the top, a page is asked for only while
@@ -1773,8 +1860,9 @@ export const Transcript = memo(function Transcript({
   const handleUnreadChipClick = useCallback(() => {
     unreadChipDismissedRef.current = true;
     setUnreadChipVisible(false);
+    forgetWayBack();
     onJumpToUnread?.();
-  }, [onJumpToUnread]);
+  }, [forgetWayBack, onJumpToUnread]);
 
   // Scroll the frozen unread divider to the top of the transcript viewport (~16px
   // breathing room) when the user taps the top-right unread jump chip.
@@ -2046,7 +2134,7 @@ export const Transcript = memo(function Transcript({
       // content grows as pages load, and the viewport shrinks under a composer that
       // has expanded, an on-screen keyboard, or a resized window. Recomputed ahead
       // of the anchor branches below so no early return can leave it stale.
-      setHistoryOverflows(el.scrollHeight > el.clientHeight + 1);
+      setHistoryOverflows(el.clientHeight === 0 ? null : el.scrollHeight > el.clientHeight + 1);
       noteOpenResize(el);
       noteGeometry(el);
       restoreScrollPosition();
@@ -2101,16 +2189,33 @@ export const Transcript = memo(function Transcript({
     <div className="relative flex min-h-0 flex-1 flex-col">
       {findOverlay}
       <BeforeCommit onBefore={motion.capture} token={contentCommitToken} />
-      {!readOnly && (
-        <SelectionQuoteToolbar
-          containerRef={scrollRef}
-          // Both write actions are omitted rather than offered just to fail —
-          // see transcriptSelectionActions. Copy (and Select all, inside a bubble) stay.
-          onQuote={selectionActions.quote ? onQuoteSelection : undefined}
-          // Forking needs a bound native session (mirrors the sidebar's fork gate).
-          onAskInNew={selectionActions.askInNew ? onAskInNewSession : undefined}
-        />
-      )}
+      <SelectionQuoteToolbar
+        containerRef={scrollRef}
+        // Write actions are omitted when read-only; Copy, Select all, and 收藏 remain for every reader.
+        onReact={!readOnly && react ? (from, emoji, picked) => {
+          const message = messageById.get(from);
+          if (!canBeQuoted(message)) return;
+          // On these words of a partner's message. His own keep it as a whole.
+          const words = message.author === 'agent' ? picked : null;
+          if (emoji) react(message, emoji, words);
+          else setPickEmojiFor({ id: from, words });
+        } : undefined}
+        onQuote={!readOnly && selectionActions.quote ? (words, from) => onQuoteSelection(words, from ? messageById.get(from) : undefined) : undefined}
+        // Forking needs a bound native session (mirrors the sidebar's fork gate).
+        onAskInNew={!readOnly && selectionActions.askInNew ? onAskInNewSession : undefined}
+        newTopic={Boolean(conversationBot)}
+        todoPlace={todoPlace}
+        messageById={messageById}
+      />
+      <MessageActions
+        scrollRef={scrollRef}
+        messageById={messageById}
+        pickFor={pickEmojiFor}
+        onPickFor={setPickEmojiFor}
+        onQuote={!readOnly ? onQuoteMessage : undefined}
+        onReact={react}
+        todoPlace={todoPlace}
+      />
       <div
         ref={setScrollNode}
         data-testid="chat-transcript"
@@ -2369,6 +2474,19 @@ export const Transcript = memo(function Transcript({
           loading={unreadJumpLoading}
           onClick={handleUnreadChipClick}
         />
+      )}
+      {quoteJump.back && (
+        <Button
+          type="button"
+          variant="secondary"
+          size="icon"
+          onClick={quoteJump.back}
+          aria-label={t('chat.quote.back')}
+          // Left of the way to the latest, whether that one stands there or not.
+          className="motion-pop-in absolute bottom-3 left-1/2 size-9 -translate-x-[calc(50%+2.75rem)] rounded-full bg-popover shadow-elevation-2 hover:bg-popover active:bg-popover"
+        >
+          <Undo2 className="size-4" />
+        </Button>
       )}
       {/* Jump-to-latest: appears after scrolling up a clear distance, returns to
           the bottom on click. Centered just above the compose bar. */}

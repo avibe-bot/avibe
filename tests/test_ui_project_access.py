@@ -233,11 +233,12 @@ def test_on_screen_only_holds_the_readers_own_unread_reply(monkeypatch, tmp_path
         assert report(a, [replies[a], replies[b]]).get_json()['updated'] == 0
     owner = 'remote:user-viewer-alice@example.com'
     with engine.connect() as conn:
-        assert conn.execute(records).one()
+        assert len(conn.execute(records).all()) == 2  # His, and one that somebody has it before him.
         assert conn.scalar(select(messages.c.read_at).where(messages.c.id == replies[a])) is None
         assert push._on_screen(conn, a, replies[a], [owner, 'local'], '9999') == {owner}
         assert not push._on_screen(conn, a, replies[a], [owner], '1970')  # reported after the cutoff
         assert not push._on_screen(conn, b, replies[b], [owner], '9999')
+    assert push._left_on_screen(engine, a, replies[a]) > 0 and not push._left_on_screen(engine, b, replies[b])
     engine.dispose()
 
 
@@ -277,6 +278,16 @@ def test_mark_read_badge_change_schedules_best_effort_owner_reconciliation(
     assert calls[0][0] == "remote:user-viewer-alice@example.com"
     assert calls[0][1] is not None
     assert calls[0][1].subject == "user-viewer-alice@example.com"
+
+    def mark(sid):
+        return client.post(f'/api/sessions/{sid}/mark-unread', base_url=REMOTE_ORIGIN, environ_base=REMOTE_PEER,
+                           headers=csrf_headers(client, REMOTE_ORIGIN))
+
+    assert mark(ids['session_b']).status_code == 404
+    marked = mark(ids['session_a']).get_json()
+    assert marked['marked_unread'] == [ids['session_a']]
+    assert marked['unread_counts'] == {f"avibe::project::{ids['project_a']}": 1}
+    assert _get(client, '/api/inbox').get_json()['marked_unread'] == [ids['session_a']]
 
 
 @pytest.mark.asyncio
@@ -588,15 +599,11 @@ def test_session_bootstrap_uses_effective_project_chat_role(monkeypatch, tmp_pat
         message_deliveries.set_draft(
             conn,
             ids["session_a"],
-            "editor-only draft",
+            "owner-only draft",
         )
     with engine.connect() as conn:
         draft_state = message_deliveries.get_draft_state(conn, ids["session_a"])
-    expected_draft = {
-        "text": "editor-only draft",
-        "updated_at": draft_state["updated_at"],
-    }
-    assert expected_draft["updated_at"]
+    assert draft_state["updated_at"]
 
     monkeypatch.setattr(
         api,
@@ -666,7 +673,7 @@ def test_session_bootstrap_uses_effective_project_chat_role(monkeypatch, tmp_pat
     assert member_payload["agents"][0]["name"] == "member-agent"
     assert member_payload["default_agent_name"] == "member-agent"
     assert member_payload["queued"][0]["text"] == "editor-only queued prompt"
-    assert member_payload["draft"] == expected_draft
+    assert member_payload["draft"] == {"text": "", "updated_at": None}
     assert member_payload["config"]["runtime"]["default_cwd"] == "."
     assert "agents" in member_payload["config"]
     assert "memory" not in member_payload["config"]
@@ -692,14 +699,14 @@ def test_session_bootstrap_uses_effective_project_chat_role(monkeypatch, tmp_pat
         headers=csrf_headers(member, REMOTE_ORIGIN),
         json={
             "text": "remote overwrite",
-            "expected_updated_at": expected_draft["updated_at"],
+            "expected_updated_at": draft_state["updated_at"],
         },
     )
     assert draft_get.status_code == 200
-    assert draft_get.get_json() == expected_draft
+    assert draft_get.get_json() == {"text": "", "updated_at": None}
     assert draft_put.status_code == 200
     with engine.connect() as conn:
-        assert message_deliveries.get_draft(conn, ids["session_a"])["text"] == "remote overwrite"
+        assert message_deliveries.get_draft_state(conn, ids["session_a"]) == draft_state
     member_project = _get(member, f"/api/projects/{ids['project_a']}").get_json()
     assert member_project["capabilities"] == {"can_chat": True, "has_folder": True}
 

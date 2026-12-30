@@ -181,7 +181,11 @@ def test_migration_0115_upgrade_downgrade_reupgrade_preserves_data_and_index(tmp
 @pytest.mark.no_sqlite_template
 def test_unread_counts_covering_index_plan_and_parity(tmp_path: Path) -> None:
     db_path = tmp_path / "parity.sqlite"
-    migrations.run_migrations(db_path, revision=PARENT_REVISION)
+    # Exercise current readers on current schema, toggling just the index under test.
+    migrations.run_migrations(db_path)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        ddl = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (INDEX_NAME,)).fetchone()[0]
+        db.execute(f"DROP INDEX {INDEX_NAME}")
     ids = _seed_unread_fixture(db_path)
 
     cases = {
@@ -206,7 +210,7 @@ def test_unread_counts_covering_index_plan_and_parity(tmp_path: Path) -> None:
                     engine,
                     lambda conn, kw=kwargs: messages_service.unread_counts(conn, **kw),
                 )
-                assert all("HAVING" in sql for sql, _ in plans), name
+                assert all("HAVING" in sql for sql, _ in plans if "FROM messages" in sql), name
                 results[name] = res
                 plans_by_case[name] = [step for _sql, steps in plans for step in steps]
             return results, plans_by_case
@@ -223,7 +227,8 @@ def test_unread_counts_covering_index_plan_and_parity(tmp_path: Path) -> None:
     }
 
     dispose_cached_sqlite_engines(db_path)
-    migrations.run_migrations(db_path, revision=INDEX_REVISION)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(ddl)
     dispose_cached_sqlite_engines(db_path)
 
     # Verify both without ANALYZE and after ANALYZE so stats cannot flip the plan.
@@ -386,8 +391,10 @@ def test_sessions_mark_read_releases_write_lock_before_post_update_unread_querie
     assert probe_events == ["unread_summary"]
     assert body == {
         "updated": 2,
+        "marked_unread": [],
         "unread_counts": {proj_b["scope_id"]: 1},
         "unread_by_session": {"ses_b": 1, main_bot.session_id: 1},
+        "category_by_session": {"ses_b": "session", main_bot.session_id: "bot"},
         "unread_by_category": {"bot": 1, "session": 1},
         "badge_total": 2,
     }
@@ -398,8 +405,10 @@ def test_sessions_mark_read_releases_write_lock_before_post_update_unread_querie
                 "session_id": "ses_a",
                 "scope_id": proj_a["scope_id"],
                 "delta": -2,
+                "marked_unread": [],
                 "unread_counts": {proj_b["scope_id"]: 1},
                 "unread_by_session": {"ses_b": 1, main_bot.session_id: 1},
+                "category_by_session": {"ses_b": "session", main_bot.session_id: "bot"},
                 "unread_by_category": {"bot": 1, "session": 1},
                 "badge_total": 2,
             },
@@ -457,17 +466,17 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
     assert resp.status_code == 200
     assert resp.get_json() == {
         "updated": 1,
+        "marked_unread": [],
         "unread_counts": {proj["scope_id"]: 1},
         "unread_by_session": {"ses_edge": 1},
+        "category_by_session": {"ses_edge": "session"},
         "unread_by_category": {"bot": 0, "session": 1},
         "badge_total": 1,
     }
     assert len(published) == 1
     assert len(reconciled) == 1
 
-    # 2. Muted sessions preference: marking the remaining message read publishes
-    # SSE (updated == 1) but does not schedule badge reconciliation because
-    # previous_badge_total == current_badge_total == 0.
+    # 2. The local owner's muted category may still count on the phone.
     set_notification_preferences("local", {"sessions": False})
     published.clear()
     reconciled.clear()
@@ -480,13 +489,15 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
     assert resp.status_code == 200
     assert resp.get_json() == {
         "updated": 1,
+        "marked_unread": [],
         "unread_counts": {},
         "unread_by_session": {},
+        "category_by_session": {},
         "unread_by_category": {"bot": 0, "session": 0},
         "badge_total": 0,
     }
     assert len(published) == 1
-    assert reconciled == []
+    assert len(reconciled) == 1
 
     # 3. Repeat mark-read when already read (updated == 0): exact payload shape,
     # no SSE publish, no badge reconciliation.
@@ -501,8 +512,10 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
     assert resp.status_code == 200
     assert resp.get_json() == {
         "updated": 0,
+        "marked_unread": [],
         "unread_counts": {},
         "unread_by_session": {},
+        "category_by_session": {},
         "unread_by_category": {"bot": 0, "session": 0},
         "badge_total": 0,
     }

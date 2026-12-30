@@ -14,6 +14,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -160,6 +161,59 @@ def _settled_row(watch_id: str) -> dict:
 
 def _released(watch_id: str) -> bool:
     return all(row["id"] != watch_id for row in SQLiteBackgroundTaskStore().list_job_watch_targets())
+
+
+async def test_copied_job_watch_lets_go_without_stopping_or_reporting_the_original(tmp_path, monkeypatch):
+    store = ManagedWatchStore()
+    original = paths.get_vibe_remote_dir()
+    host = _host(original, store)
+    job = await _start_job(host, tmp_path, "sleep 60")
+    try:
+        watch_id = await host.hand_over(job)
+        copy = tmp_path / "copy"
+        shutil.copytree(original / "jobs", copy / "jobs")
+        with monkeypatch.context() as m:
+            m.setenv("AVIBE_HOME", str(copy))
+            from tests.process_helpers import deny_stamped_home
+
+            with m.context() as denied:
+                deny_stamped_home(denied, original)
+                for directory in (original, copy):
+                    observer = LocalJobHost(_jobs_dir(directory))
+                    await observer.kill(job)
+                    assert observer.stop_reason(job) is None
+                    assert observer.status(job).state == "running"
+                assert host.status(job).state == "running"
+            # Before relocation the stored path still matches the live wrapper's argv.
+            observer = LocalJobHost(_jobs_dir(original))
+            wrapper = int(Path(host.job_dir(job), "pid").read_text())
+            environ = psutil.Process.environ
+
+            def deny_wrapper(process):
+                if process.pid == wrapper:
+                    raise psutil.AccessDenied(wrapper)
+                return environ(process)
+
+            with m.context() as denied:
+                denied.setattr(psutil.Process, "environ", deny_wrapper)
+                assert observer._verify_for_kill(job, "killed") is None
+                assert observer.stop_reason(job) is None
+                assert observer.status(job).state == "running"
+            await observer.kill(job)
+            assert host.status(job).state == "running"
+            # After relocation the copied group marker still matches.
+            await LocalJobHost(_jobs_dir(copy)).kill(job)
+            assert host.status(job).state == "running"
+            watch = store.get_watch(watch_id)
+            watch.metadata["watch_target"]["state_dir"] = str(copy / "jobs" / job)
+            service = _service(store)
+            await service._commit_job_result_async(watch)
+        assert store.job_watch_settled(job)
+        assert not store.get_watch(watch_id).last_error
+        assert not _follow_ups(watch_id)
+        assert host.status(job).state == "running"
+    finally:
+        await host.kill(job)
 
 
 def test_restart_while_a_job_watch_waits_reattaches_and_reports_once(tmp_path: Path) -> None:
@@ -771,6 +825,71 @@ def test_a_job_watch_reads_as_its_command_and_stores_no_waiter(tmp_path: Path) -
     assert _sql("SELECT command_json, shell_command FROM run_definitions WHERE id = ?", watch_id) == [("[]", None)]
 
 
+@pytest.mark.parametrize('token', ['foreground', ''])
+def test_marked_job_recovers_only_the_owners_committed_command(tmp_path: Path, token):
+    from core.agent_core.messages import ToolCallBlock
+    from storage import messages_service
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from tests.agent_core.fakes import assistant, user
+    from vibe.authorization import AuthorizationContext, invocation_authority
+
+    command = 'sleep 60 # private_job_needle'
+    sqlite = SQLiteBackgroundTaskStore()
+
+    async def run():
+        store = ManagedWatchStore()
+        host = _host(tmp_path, store)
+        block = ToolCallBlock('toolu_1', 'bash', {'command': command, 'watch': not token})
+        transcript = SQLiteTranscriptStore(sqlite.engine)
+        with sqlite.engine.begin() as conn:
+            row = messages_service.append(conn, session_id=SESSION_ID, scope_id=None, platform='avibe',
+                                          author='user', message_type='user', text='go')
+        await transcript.consume_input(SESSION_ID, row['id'], user('go'))
+        entry = await transcript.append_response(SESSION_ID, assistant('', calls=(block,)), final=False)
+        call = CallInstance(SESSION_ID, entry.row_id, entry.context_seq, block.id)
+        job_id = await host.start(command, cwd=str(tmp_path), timeout_s=None, call=call,
+                                  env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'AVIBE_SPEECH_CALL': token})
+        try:
+            meta = host.meta(job_id)
+            assert meta['command'] == '' and meta['speaks_by_send'] is True
+            assert 'private_job_needle' not in json.dumps(meta)
+            return await hand_over_job(meta, store=store), entry.row_id
+        finally:
+            await host.kill(job_id)
+
+    watch_id, response = asyncio.run(run())
+    assert 'private_job_needle' not in str(_sql('SELECT * FROM run_definitions WHERE id=?', watch_id))
+    assert not sqlite.list_watches_page(page_request=None, query='private_job_needle').items
+    local = sqlite.get_watch(watch_id)
+    shown = cli._watch_projection_payload(local)
+    assert shown['shell_command'] == command
+    target = shown['metadata']['watch_target']
+    assert target['state_dir']
+    for metadata, allowed in [(local['metadata'], True), ({'resource_user_context': {'vibe_instance_role': 'member'}}, False)]:
+        watch = SimpleNamespace(id=watch_id, metadata=metadata, timeout_seconds=0)
+        report = watches_module._job_outcome(watch, target).report
+        assert (f'vibe watch show {watch_id}' in report) is allowed
+        assert target['state_dir'] not in report and 'private_job_needle' not in report
+    for role, source in [('member', 'email'), ('viewer', 'email'), ('owner', 'organization_group'), ('owner', 'owner')]:
+        context = AuthorizationContext(instance_role=role, subject=role, is_remote=True, instance_access_source=source)
+        reader = SQLiteBackgroundTaskStore(job_reader=context, include_private_metadata=False)
+        try:
+            listed = reader.list_watches_page(page_request=None).items
+            assert [item['id'] for item in listed] == [watch_id]
+            with invocation_authority(context):
+                for view in (reader.get_watch(watch_id), listed[0], cli._watch_projection_payload(local)):
+                    assert ('private_job_needle' in json.dumps(view, default=str)) == (role != 'viewer')
+                    if role == 'viewer':
+                        assert 'state_dir' not in json.dumps(view, default=str)
+                if role != 'viewer':
+                    assert cli._watch_projection_payload(listed[0], brief=True)['command_preview'] == command
+        finally:
+            reader.close()
+    _sql('DELETE FROM messages WHERE id=?', response)
+    assert sqlite.get_watch(watch_id)['shell_command'] == 'command not kept'
+    sqlite.close()
+
+
 _RELEASED_COMMAND_WATCHES = [
     pytest.param(
         {
@@ -1127,7 +1246,9 @@ def test_a_job_watch_polls_and_a_hand_over_do_their_file_and_database_work_off_t
     threads: dict[str, set[int]] = {"lease": set(), "host": set(), "load": set()}
     original_host, original_load = watches_module._job_host, ManagedWatchStore.load
 
-    def lease() -> bool:
+    def lease(*, cached=False) -> bool:
+        if cached:
+            return True
         threads["lease"].add(threading.get_ident())
         return True
 

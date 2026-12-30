@@ -141,7 +141,7 @@ describe('useFriendsCount', () => {
   it('reads only /api/mail/friends/count, retains count on later/broken 200, gathers events, and hides on 403', async () => {
     vi.useFakeTimers();
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+      initial: FRIENDS_SCENE_FIXTURES.waitingProposals,
     });
     const requestedPaths: string[] = [];
     apiFetchMock.mockImplementation(async (path, init) => {
@@ -158,20 +158,20 @@ describe('useFriendsCount', () => {
       await flushMicrotasks();
     });
     expect(result.current.loaded).toBe(true);
-    expect(result.current.waiting).toBe(3);
+    expect(result.current.waiting).toBe(2);
     expect(requestedPaths).toEqual(['/api/mail/friends/count']);
 
-    // Transient `reason: "later"` keeps last known count = 3.
+    // Transient `reason: "later"` keeps last known count = 2.
     server.setAvailable(false, 'later');
     await act(async () => {
       activeEventHandlers[0].onFriendsUpdated?.();
       vi.advanceTimersByTime(5_000);
       await flushMicrotasks();
     });
-    expect(result.current.waiting).toBe(3);
+    expect(result.current.waiting).toBe(2);
     expect(result.current.available).toBe(true);
 
-    // Broken 200 keeps last known count = 3.
+    // Broken 200 keeps last known count = 2.
     server.setAvailable(true);
     server.queueBroken200('count');
     await act(async () => {
@@ -179,7 +179,7 @@ describe('useFriendsCount', () => {
       vi.advanceTimersByTime(5_000);
       await flushMicrotasks();
     });
-    expect(result.current.waiting).toBe(3);
+    expect(result.current.waiting).toBe(2);
 
     // `available: false, reason: "not_paired"` clears waiting to 0 and reports reason.
     server.setAvailable(false, 'not_paired');
@@ -207,22 +207,22 @@ describe('useFriends', () => {
   it('loads big read, retains state on failure/later/broken 200, and drops older out-of-order GETs carrying stale data', async () => {
     vi.useFakeTimers();
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+      initial: FRIENDS_SCENE_FIXTURES.waitingProposals,
     });
-    const deliveredBodies: Array<{ friends: unknown[]; requests: unknown[] }> = [];
+    const deliveredBodies: Array<{ friends: unknown[]; proposals: unknown[] }> = [];
     apiFetchMock.mockImplementation(async (path, init) => {
       const res = (await server.handleRequest(path, init))!;
       if (path === '/api/mail/friends' && res.status === 200) {
         const clone = res.clone();
         const parsed = await clone.json().catch(() => null);
-        if (parsed && Array.isArray(parsed.friends) && Array.isArray(parsed.requests)) {
-          deliveredBodies.push({ friends: parsed.friends, requests: parsed.requests });
+        if (parsed && Array.isArray(parsed.friends) && Array.isArray(parsed.proposals)) {
+          deliveredBodies.push({ friends: parsed.friends, proposals: parsed.proposals });
         }
       }
       return res;
     });
 
-    // Hold initial GET #1 AFTER it captures the older 1-friend / 2-request snapshot.
+    // Hold initial GET #1 AFTER it captures the older 1-friend / 2-proposal snapshot.
     const slowFirst = server.pauseNext('list');
     const { result } = renderHook(() => useFriends(), {
       wrapper: createWrapper(),
@@ -230,16 +230,16 @@ describe('useFriends', () => {
     await slowFirst.entered;
     expect(result.current.loading).toBe(true);
 
-    // Server updates while GET #1 is held; refresh #2 resolves first with the 3-friend / 0-request state.
+    // Server updates while GET #1 is held; refresh #2 resolves first with the 3-friend / 0-proposal state.
     server.setState(FRIENDS_SCENE_FIXTURES.friendStates);
     await act(async () => {
       await result.current.refresh();
       await flushMicrotasks();
     });
     expect(result.current.friends).toHaveLength(3);
-    expect(result.current.requests).toHaveLength(0);
+    expect(result.current.proposals).toHaveLength(0);
 
-    // Release stale GET #1: confirm it actually delivered the older 1-friend / 2-request payload
+    // Release stale GET #1: confirm it actually delivered the older 1-friend / 2-proposal payload
     // and that the hook dropped it instead of overwriting the newer 3-friend state.
     await act(async () => {
       slowFirst.release();
@@ -248,9 +248,9 @@ describe('useFriends', () => {
     expect(deliveredBodies).toHaveLength(2);
     expect(deliveredBodies[0].friends).toHaveLength(3);
     expect(deliveredBodies[1].friends).toHaveLength(1);
-    expect(deliveredBodies[1].requests).toHaveLength(2);
+    expect(deliveredBodies[1].proposals).toHaveLength(2);
     expect(result.current.friends).toHaveLength(3);
-    expect(result.current.requests).toHaveLength(0);
+    expect(result.current.proposals).toHaveLength(0);
 
     // Later `reason: "later"` and broken 200 both keep the 3 loaded friends intact.
     server.setAvailable(false, 'later');
@@ -322,9 +322,9 @@ describe('useFriends', () => {
     expect(getCount).toBe(3);
   });
 
-  it('exercises add + 409 confirm + held_back, answerRequest, answerProposal + confirm, withdraw, again + confirm, remove offline, and single-flight double-tap deduplication', async () => {
+  it('exercises add + 409 confirm, answerProposal + confirm, remove, and single-flight double-tap deduplication', async () => {
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+      initial: FRIENDS_SCENE_FIXTURES.waitingProposals,
       keyChangedByTarget: {
         'team@cedar': '2026-12-22T00:00:00Z',
         'desk@atlas': '2026-12-23T00:00:00Z',
@@ -344,14 +344,14 @@ describe('useFriends', () => {
       await flushMicrotasks();
     });
 
-    // 1. Add with refusal codes: invalid_address, invalid_request (note >100 or newline), self, unknown_avibe, limit {retry_after}, confirm -> confirmed: true.
+    // 1. Add with refusal codes: invalid_address, invalid_request (a name too long or with a newline), self, unknown_avibe, limit {retry_after}, confirm -> confirmed: true.
     let res = await act(() => result.current.addFriend({ address: 'not-an-address' }));
     expect(res).toEqual({ ok: false, refusal: { error: 'invalid_address' } });
 
-    res = await act(() => result.current.addFriend({ address: 'team@cedar', note: 'a'.repeat(101) }));
+    res = await act(() => result.current.addFriend({ address: 'team@cedar', name: 'a'.repeat(65) }));
     expect(res).toEqual({ ok: false, refusal: { error: 'invalid_request' } });
 
-    res = await act(() => result.current.addFriend({ address: 'team@cedar', note: 'line1\nline2' }));
+    res = await act(() => result.current.addFriend({ address: 'team@cedar', name: 'line1\nline2' }));
     expect(res).toEqual({ ok: false, refusal: { error: 'invalid_request' } });
 
     res = await act(() => result.current.addFriend({ address: 'helper@studio' }));
@@ -364,21 +364,19 @@ describe('useFriends', () => {
     res = await act(() => result.current.addFriend({ address: 'team@cedar' }));
     expect(res).toEqual({ ok: false, refusal: { error: 'limit', retry_after: 3600 } });
 
-    res = await act(() => result.current.addFriend({ address: 'team@cedar', note: 'Hi' }));
+    res = await act(() => result.current.addFriend({ address: 'team@cedar', name: 'Hi' }));
     expect(res).toEqual({
       ok: false,
       refusal: { error: 'confirm', key_changed_on: '2026-12-22T00:00:00Z' },
     });
 
-    // With cannot_check=true, confirmed add succeeds with state `held_back` (no refusal).
-    server.setCannotCheck(true);
     // Pause add to prove double-tap sends strictly ONE POST.
     const heldAdd = server.pauseNext('add');
     let addPromise1!: ReturnType<typeof result.current.addFriend>;
     let addPromise2!: ReturnType<typeof result.current.addFriend>;
     act(() => {
-      addPromise1 = result.current.addFriend({ address: 'team@cedar', note: 'Hi', confirmed: true });
-      addPromise2 = result.current.addFriend({ address: 'team@cedar', note: 'Hi', confirmed: true });
+      addPromise1 = result.current.addFriend({ address: 'team@cedar', name: 'Hi', confirmed: true });
+      addPromise2 = result.current.addFriend({ address: 'team@cedar', name: 'Hi', confirmed: true });
     });
     await heldAdd.entered;
     expect(result.current.adding).toBe(true);
@@ -388,31 +386,23 @@ describe('useFriends', () => {
       const [r1, r2] = await Promise.all([addPromise1, addPromise2]);
       expect(r1.ok).toBe(true);
       expect(r2).toEqual(r1);
-      if (r1.ok) expect(r1.data.state).toBe('held_back');
+      if (r1.ok) expect(r1.data).toMatchObject({ address: 'team@cedar', name: 'Hi', state: 'friend' });
       await flushMicrotasks();
     });
     expect(postCounts['/api/mail/friends/add']).toBe(addCountBeforeRelease);
     expect(result.current.adding).toBe(false);
-    expect(result.current.cannotCheck).toBe(true);
-    const heldSentId = result.current.sent[0].id;
+    expect(result.current.friends[0].address).toBe('team@cedar');
 
-    // 2. Remove existing friend works at once even when `cannot_check` is true.
+    // 2. Remove.
     const removeRes = await act(() => result.current.removeFriend('fr_existing_1'));
     expect(removeRes).toEqual({ ok: true });
     expect(result.current.friends.find((f) => f.id === 'fr_existing_1')).toBeUndefined();
 
-    // 3. Answer request (agree -> becomes friend; dismiss -> removed).
-    server.setCannotCheck(false);
-    const agreeReqRes = await act(() => result.current.answerRequest({ id: 'req_1', answer: 'agree' }));
-    expect(agreeReqRes.ok).toBe(true);
-    if (agreeReqRes.ok) expect(agreeReqRes.data.kind).toBe('friend');
-    expect(result.current.friends.some((f) => f.address === 'books@nimbus')).toBe(true);
+    // 3. Answer a proposal: declined it goes; agreed (409 confirm, then confirmed: true) it stands in Contacts.
+    const declined = await act(() => result.current.answerProposal({ id: 'prop_2', answer: 'decline' }));
+    expect(declined).toEqual({ ok: true, data: { kind: 'empty' } });
+    expect(result.current.proposals).toHaveLength(1);
 
-    const dismissReqRes = await act(() => result.current.answerRequest({ id: 'req_2', answer: 'dismiss' }));
-    expect(dismissReqRes).toEqual({ ok: true, data: { kind: 'empty' } });
-    expect(result.current.requests).toHaveLength(0);
-
-    // 4. Answer proposal (agree -> 409 confirm, then confirmed: true -> sent entry).
     const propConfirm = await act(() => result.current.answerProposal({ id: 'prop_1', answer: 'agree' }));
     expect(propConfirm).toEqual({
       ok: false,
@@ -422,30 +412,14 @@ describe('useFriends', () => {
       result.current.answerProposal({ id: 'prop_1', answer: 'agree', confirmed: true }),
     );
     expect(propOk.ok).toBe(true);
-    if (propOk.ok) expect(propOk.data.kind).toBe('sent');
+    if (propOk.ok) expect(propOk.data.kind).toBe('friend');
     expect(result.current.proposals).toHaveLength(0);
-
-    // 5. `again` on a no_answer sent entry (with confirm), then `withdraw`.
-    server.setState({
-      sent: server.getState().sent.map((s) => (s.id === heldSentId ? { ...s, state: 'no_answer' } : s)),
-    });
-    const againConfirm = await act(() => result.current.againSent({ id: heldSentId }));
-    expect(againConfirm).toEqual({
-      ok: false,
-      refusal: { error: 'confirm', key_changed_on: '2026-12-22T00:00:00Z' },
-    });
-    const againOk = await act(() => result.current.againSent({ id: heldSentId, confirmed: true }));
-    expect(againOk.ok).toBe(true);
-    if (againOk.ok) expect(againOk.data.state).toBe('waiting');
-
-    const withdrawOk = await act(() => result.current.withdrawSent(heldSentId));
-    expect(withdrawOk).toEqual({ ok: true });
-    expect(result.current.sent.find((s) => s.id === heldSentId)).toBeUndefined();
+    expect(result.current.friends[0]).toMatchObject({ address: 'desk@atlas', added_by: { kind: 'bot', bot: 'product' } });
   });
 
   it('handles two windows acting concurrently (409 changed + unknown refetch) and stops follow-up reads if letters flips false during a pending POST', async () => {
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+      initial: FRIENDS_SCENE_FIXTURES.waitingProposals,
     });
     let getCount = 0;
     apiFetchMock.mockImplementation(async (path, init) => {
@@ -478,13 +452,13 @@ describe('useFriends', () => {
     await act(async () => {
       await flushMicrotasks();
     });
-    expect(result.current.requests).toHaveLength(2);
+    expect(result.current.proposals).toHaveLength(2);
 
-    // Window 2 silently agrees to `req_1`; Window 1 tries to dismiss `req_1` -> 409 changed + re-reads!
-    await server.client.answerRequest({ id: 'req_1', answer: 'agree' });
+    // Window 2 silently agrees to `prop_2`; Window 1 tries to decline it -> 409 changed + re-reads!
+    await server.client.answerProposal({ id: 'prop_2', answer: 'agree' });
     const getsBeforeChanged = getCount;
     const staleRes = await act(async () => {
-      const r = await result.current.answerRequest({ id: 'req_1', answer: 'dismiss' });
+      const r = await result.current.answerProposal({ id: 'prop_2', answer: 'decline' });
       await flushMicrotasks();
       return r;
     });
@@ -494,9 +468,9 @@ describe('useFriends', () => {
 
     // Unrecognized refusal (`unknown`) also triggers a re-read.
     const getsBeforeUnknown = getCount;
-    server.queueRefusal('withdraw', { error: 'unknown' });
+    server.queueRefusal('unblock', { error: 'unknown' });
     const unkRes = await act(async () => {
-      const r = await result.current.withdrawSent('any_id');
+      const r = await result.current.unblockFriend('any_id');
       await flushMicrotasks();
       return r;
     });
@@ -528,7 +502,7 @@ describe('useFriends', () => {
   it('defers initial read while hidden, surfaces 403 POST without hiding when GET stays valid, and synchronizes two mounted windows via fake server events', async () => {
     vi.useFakeTimers();
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+      initial: FRIENDS_SCENE_FIXTURES.waitingProposals,
     });
     const unsubscribe = server.subscribe(() => {
       for (const h of activeEventHandlers) h.onFriendsUpdated?.();
@@ -553,23 +527,23 @@ describe('useFriends', () => {
       await flushMicrotasks();
     });
     expect(listGets).toBe(1);
-    expect(winA.result.current.requests).toHaveLength(2);
+    expect(winA.result.current.proposals).toHaveLength(2);
 
-    // 2. Mount Window B (big read) and a count row; Window B agrees to `req_1` -> Window A + count converge IMMEDIATELY (P2-1, zero 5s lag).
+    // 2. Mount Window B (big read) and a count row; Window B agrees to `prop_2` -> Window A + count converge IMMEDIATELY (P2-1, zero 5s lag).
     const winB = renderHook(() => useFriends(), { wrapper: createWrapper() });
     const countHook = renderHook(() => useFriendsCount(), { wrapper: createWrapper() });
     await act(async () => {
       await flushMicrotasks();
     });
-    expect(countHook.result.current.waiting).toBe(3);
+    expect(countHook.result.current.waiting).toBe(2);
 
     await act(async () => {
-      const agreed = await winB.result.current.answerRequest({ id: 'req_1', answer: 'agree' });
+      const agreed = await winB.result.current.answerProposal({ id: 'prop_2', answer: 'agree' });
       expect(agreed.ok).toBe(true);
       await flushMicrotasks();
     });
     expect(winA.result.current.friends.some((f) => f.address === 'books@nimbus')).toBe(true);
-    expect(countHook.result.current.waiting).toBe(2);
+    expect(countHook.result.current.waiting).toBe(1);
 
     // 3. A 403 on POST surfaces `forbidden` + refetches GET, keeping `enabled: true` while GET succeeds.
     server.queueRefusal('remove', { error: 'forbidden' });
@@ -583,15 +557,15 @@ describe('useFriends', () => {
 
     // 4. Design-frame fixture helper exports both `/api/mail/friends` and `/api/mail/friends/count`.
     const designApi = server.toDesignApiFixtures();
-    expect(designApi['/api/mail/friends/count']).toEqual({ available: true, waiting: 2 });
+    expect(designApi['/api/mail/friends/count']).toEqual({ available: true, waiting: 1 });
     expect((designApi['/api/mail/friends'] as { friends: unknown[] }).friends.length).toBeGreaterThanOrEqual(2);
 
     unsubscribe();
   });
 
-  it('sends distinct addresses separately, serializes distinct actions on one id in tap order (again before withdraw), and keeps marks pending across both (P1)', async () => {
+  it('sends distinct addresses separately, serializes distinct actions on one id in tap order (edit before remove), and keeps marks pending across both (P1)', async () => {
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.sentStates,
+      initial: FRIENDS_SCENE_FIXTURES.friendStates,
     });
     const order: string[] = [];
     apiFetchMock.mockImplementation(async (path, init) => {
@@ -628,37 +602,37 @@ describe('useFriends', () => {
       await flushMicrotasks();
     });
     expect(result.current.adding).toBe(false);
-    expect(result.current.sent.some((s) => s.address === 'one@oak')).toBe(true);
-    expect(result.current.sent.some((s) => s.address === 'two@pine')).toBe(true);
+    expect(result.current.friends.some((s) => s.address === 'one@oak')).toBe(true);
+    expect(result.current.friends.some((s) => s.address === 'two@pine')).toBe(true);
 
-    // 2. `again` followed by `withdraw` on the same `id`: `withdraw` waits for `again`, never overtaking.
+    // 2. `edit` followed by `remove` on the same `id`: `remove` waits for `edit`, never overtaking.
     order.length = 0;
-    const heldAgain = server.pauseNext('again');
-    let againP!: ReturnType<typeof result.current.againSent>;
-    let withdrawP!: ReturnType<typeof result.current.withdrawSent>;
+    const heldEdit = server.pauseNext('edit');
+    let editP!: ReturnType<typeof result.current.editFriend>;
+    let removeP!: ReturnType<typeof result.current.removeFriend>;
     act(() => {
-      againP = result.current.againSent({ id: 'sent_no_answer' });
-      withdrawP = result.current.withdrawSent('sent_no_answer');
+      editP = result.current.editFriend({ id: 'fr_active', name: 'Nim' });
+      removeP = result.current.removeFriend('fr_active');
     });
-    await heldAgain.entered;
+    await heldEdit.entered;
     await flushMicrotasks();
-    expect(result.current.isPending('sent_no_answer')).toBe(true);
-    // Withdraw MUST NOT have been dispatched yet while `again` is still in flight.
-    expect(order).toEqual(['/api/mail/friends/again:{"id":"sent_no_answer"}']);
+    expect(result.current.isPending('fr_active')).toBe(true);
+    // Remove MUST NOT have been dispatched yet while `edit` is still in flight.
+    expect(order).toEqual(['/api/mail/friends/edit:{"id":"fr_active","name":"Nim"}']);
 
     await act(async () => {
-      heldAgain.release();
-      const [rAgain, rWithdraw] = await Promise.all([againP, withdrawP]);
-      expect(rAgain.ok).toBe(true);
-      expect(rWithdraw).toEqual({ ok: true });
+      heldEdit.release();
+      const [rEdit, rRemove] = await Promise.all([editP, removeP]);
+      expect(rEdit.ok).toBe(true);
+      expect(rRemove).toEqual({ ok: true });
       await flushMicrotasks();
     });
     expect(order).toEqual([
-      '/api/mail/friends/again:{"id":"sent_no_answer"}',
-      '/api/mail/friends/withdraw:{"id":"sent_no_answer"}',
+      '/api/mail/friends/edit:{"id":"fr_active","name":"Nim"}',
+      '/api/mail/friends/remove:{"id":"fr_active"}',
     ]);
-    expect(result.current.isPending('sent_no_answer')).toBe(false);
-    expect(result.current.sent.find((s) => s.id === 'sent_no_answer')).toBeUndefined();
+    expect(result.current.isPending('fr_active')).toBe(false);
+    expect(result.current.friends.find((s) => s.id === 'fr_active')).toBeUndefined();
   });
 
   it('does not invent an empty loaded list if an action runs before the first good read (P2-2) and retries failed/later reads at most 3 times (P2-3)', async () => {
@@ -699,7 +673,7 @@ describe('useFriends', () => {
       await flushMicrotasks();
     });
     expect(result.current.loaded).toBe(true);
-    expect(result.current.friends).toHaveLength(3);
+    expect(result.current.friends).toHaveLength(4); // With the one just added.
 
     server.setAvailable(false, 'later');
     const baseGets = getCount;
@@ -712,11 +686,11 @@ describe('useFriends', () => {
       }
     });
     expect(getCount - baseGets).toBe(4);
-    expect(result.current.friends).toHaveLength(3);
+    expect(result.current.friends).toHaveLength(4); // With the one just added.
 
     // Next event resets retry budget and picks up recovered data.
     server.setAvailable(true);
-    server.setState({ friends: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal.friends });
+    server.setState({ friends: FRIENDS_SCENE_FIXTURES.waitingProposals.friends });
     await act(async () => {
       activeEventHandlers[0].onFriendsUpdated?.();
       vi.advanceTimersByTime(5_000);
@@ -730,8 +704,7 @@ describe('useFriends', () => {
     vi.useFakeTimers();
     const server = createFakeFriendsServer({
       initial: {
-        ...FRIENDS_SCENE_FIXTURES.sentStates,
-        friends: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal.friends,
+        ...FRIENDS_SCENE_FIXTURES.friendStates,
       },
     });
     const calls: string[] = [];
@@ -746,29 +719,29 @@ describe('useFriends', () => {
     await act(async () => {
       await flushMicrotasks();
     });
-    expect(listHook.result.current.sent.find((s) => s.id === 'sent_no_answer')).toBeTruthy();
+    expect(listHook.result.current.friends.find((s) => s.id === 'fr_active')).toBeTruthy();
 
-    // 1. Hold `againSent`, queue `withdrawSent`, then unmount cardHook before `againSent` settles.
-    const heldAgain = server.pauseNext('again');
-    let againPromise!: ReturnType<typeof cardHook.result.current.againSent>;
-    let withdrawPromise!: ReturnType<typeof cardHook.result.current.withdrawSent>;
+    // 1. Hold `editFriend`, queue `removeFriend`, then unmount cardHook before `editFriend` settles.
+    const heldEdit = server.pauseNext('edit');
+    let editPromise!: ReturnType<typeof cardHook.result.current.editFriend>;
+    let removePromise!: ReturnType<typeof cardHook.result.current.removeFriend>;
     act(() => {
-      againPromise = cardHook.result.current.againSent({ id: 'sent_no_answer' });
-      withdrawPromise = cardHook.result.current.withdrawSent('sent_no_answer');
+      editPromise = cardHook.result.current.editFriend({ id: 'fr_active', name: 'Nim' });
+      removePromise = cardHook.result.current.removeFriend('fr_active');
     });
-    await heldAgain.entered;
+    await heldEdit.entered;
     cardHook.unmount();
 
-    // Releasing `againSent` MUST still send queued `withdrawSent` and refresh the mounted list immediately (no 5s wait).
+    // Releasing `editFriend` MUST still send queued `removeFriend` and refresh the mounted list immediately (no 5s wait).
     await act(async () => {
-      heldAgain.release();
-      const [r1, r2] = await Promise.all([againPromise, withdrawPromise]);
+      heldEdit.release();
+      const [r1, r2] = await Promise.all([editPromise, removePromise]);
       expect(r1.ok).toBe(true);
       expect(r2.ok).toBe(true);
       await flushMicrotasks(8);
     });
-    expect(calls).toEqual(['/api/mail/friends/again', '/api/mail/friends/withdraw']);
-    expect(listHook.result.current.sent.find((s) => s.id === 'sent_no_answer')).toBeUndefined();
+    expect(calls).toEqual(['/api/mail/friends/edit', '/api/mail/friends/remove']);
+    expect(listHook.result.current.friends.find((s) => s.id === 'fr_active')).toBeUndefined();
 
     // 2. Removing a friend on a card and leaving at once refreshes the list behind it immediately.
     const cardHook2 = renderHook(() => useFriends(), { wrapper: createWrapper() });
@@ -776,25 +749,25 @@ describe('useFriends', () => {
       await flushMicrotasks();
     });
     const heldRemove = server.pauseNext('remove');
-    let removePromise!: ReturnType<typeof cardHook2.result.current.removeFriend>;
+    let lateRemoval!: ReturnType<typeof cardHook2.result.current.removeFriend>;
     act(() => {
-      removePromise = cardHook2.result.current.removeFriend('fr_existing_1');
+      lateRemoval = cardHook2.result.current.removeFriend('fr_paused');
     });
     await heldRemove.entered;
     cardHook2.unmount();
 
     await act(async () => {
       heldRemove.release();
-      expect((await removePromise).ok).toBe(true);
+      expect((await lateRemoval).ok).toBe(true);
       await flushMicrotasks(8);
     });
-    expect(listHook.result.current.friends).toHaveLength(0);
+    expect(listHook.result.current.friends.map((f) => f.id)).toEqual(['fr_stopped']);
   });
 
   it('times out a hanging POST at 30s as later, re-reads immediately, and unblocks queued actions (P2-5)', async () => {
     vi.useFakeTimers();
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.sentStates,
+      initial: FRIENDS_SCENE_FIXTURES.friendStates,
     });
     let getCount = 0;
     const postCalls: string[] = [];
@@ -810,34 +783,34 @@ describe('useFriends', () => {
     });
     const baseGets = getCount;
 
-    // First POST hangs indefinitely; queue `withdrawSent` behind it on the same id.
-    const hangingAgain = server.pauseNext('again');
-    let againPromise!: ReturnType<typeof result.current.againSent>;
-    let withdrawPromise!: ReturnType<typeof result.current.withdrawSent>;
+    // First POST hangs indefinitely; queue `removeFriend` behind it on the same id.
+    const hangingEdit = server.pauseNext('edit');
+    let editPromise!: ReturnType<typeof result.current.editFriend>;
+    let removePromise!: ReturnType<typeof result.current.removeFriend>;
     act(() => {
-      againPromise = result.current.againSent({ id: 'sent_no_answer' });
-      withdrawPromise = result.current.withdrawSent('sent_no_answer');
+      editPromise = result.current.editFriend({ id: 'fr_active', name: 'Nim' });
+      removePromise = result.current.removeFriend('fr_active');
     });
-    await hangingAgain.entered;
-    expect(result.current.isPending('sent_no_answer')).toBe(true);
-    expect(postCalls).toEqual(['/api/mail/friends/again']);
+    await hangingEdit.entered;
+    expect(result.current.isPending('fr_active')).toBe(true);
+    expect(postCalls).toEqual(['/api/mail/friends/edit']);
 
-    // Advancing 30s times out `againSent` -> `later` + immediate re-read, then runs queued `withdrawSent`.
+    // Advancing 30s times out `editFriend` -> `later` + immediate re-read, then runs queued `removeFriend`.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS);
       await flushMicrotasks(8);
     });
-    expect(await againPromise).toEqual({ ok: false, refusal: { error: 'later' }, timedOut: true });
-    expect(await withdrawPromise).toEqual({ ok: true });
-    expect(postCalls).toEqual(['/api/mail/friends/again', '/api/mail/friends/withdraw']);
+    expect(await editPromise).toEqual({ ok: false, refusal: { error: 'later' }, timedOut: true });
+    expect(await removePromise).toEqual({ ok: true });
+    expect(postCalls).toEqual(['/api/mail/friends/edit', '/api/mail/friends/remove']);
     expect(getCount).toBeGreaterThan(baseGets);
-    expect(result.current.isPending('sent_no_answer')).toBe(false);
-    expect(result.current.sent.find((s) => s.id === 'sent_no_answer')).toBeUndefined();
+    expect(result.current.isPending('fr_active')).toBe(false);
+    expect(result.current.friends.find((s) => s.id === 'fr_active')).toBeUndefined();
   });
 
   it('clears pending marks when letters flips off and ignores late completions from earlier lifecycles (P2-6)', async () => {
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+      initial: FRIENDS_SCENE_FIXTURES.waitingProposals,
     });
     apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
 
@@ -867,16 +840,16 @@ describe('useFriends', () => {
 
     // Start an action in lifecycle 0, then flip `letters` off and back on while it is still pending.
     const heldOld = server.pauseNext('answer');
-    let oldPromise!: ReturnType<typeof result.current.answerRequest>;
+    let oldPromise!: ReturnType<typeof result.current.answerProposal>;
     act(() => {
-      oldPromise = result.current.answerRequest({ id: 'req_1', answer: 'agree' });
+      oldPromise = result.current.answerProposal({ id: 'prop_2', answer: 'agree' });
     });
     await heldOld.entered;
-    expect(result.current.isPending('req_1')).toBe(true);
+    expect(result.current.isPending('prop_2')).toBe(true);
 
     lettersFlag = false;
     rerender();
-    expect(result.current.isPending('req_1')).toBe(false);
+    expect(result.current.isPending('prop_2')).toBe(false);
 
     lettersFlag = true;
     rerender();
@@ -884,35 +857,35 @@ describe('useFriends', () => {
       await flushMicrotasks();
     });
     // Mark MUST stay cleared when `letters` comes back on!
-    expect(result.current.isPending('req_1')).toBe(false);
+    expect(result.current.isPending('prop_2')).toBe(false);
 
     // Start a NEW action in lifecycle 1 on the same id; settling lifecycle 0 MUST NOT clear lifecycle 1's mark.
     const heldNew = server.pauseNext('answer');
-    let newPromise!: ReturnType<typeof result.current.answerRequest>;
+    let newPromise!: ReturnType<typeof result.current.answerProposal>;
     act(() => {
-      newPromise = result.current.answerRequest({ id: 'req_1', answer: 'dismiss' });
+      newPromise = result.current.answerProposal({ id: 'prop_2', answer: 'decline' });
     });
     await heldNew.entered;
-    expect(result.current.isPending('req_1')).toBe(true);
+    expect(result.current.isPending('prop_2')).toBe(true);
 
     await act(async () => {
       heldOld.release();
       await oldPromise;
       await flushMicrotasks();
     });
-    expect(result.current.isPending('req_1')).toBe(true);
+    expect(result.current.isPending('prop_2')).toBe(true);
 
     await act(async () => {
       heldNew.release();
       await newPromise;
       await flushMicrotasks();
     });
-    expect(result.current.isPending('req_1')).toBe(false);
+    expect(result.current.isPending('prop_2')).toBe(false);
   });
 
-  it('supports second-reading find, add with name, edit, request block, and unblock', async () => {
+  it('supports second-reading find, edit, block, and unblock', async () => {
     const server = createFakeFriendsServer({
-      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+      initial: FRIENDS_SCENE_FIXTURES.waitingProposals,
       sameOwnerByAvibe: { studio2: true, harbor: false, mystery: null },
       unknownAvibes: ['nowhere'],
     });
@@ -963,17 +936,13 @@ describe('useFriends', () => {
       remark: 'On-call',
     });
 
-    // 3. block request moves it to blocked[], then unblock removes it.
-    const blocked = await act(() =>
-      result.current.answerRequest({ id: 'req_1', answer: 'block' }),
-    );
-    expect(blocked.ok).toBe(true);
-    expect(result.current.requests.some((r) => r.id === 'req_1')).toBe(false);
-    expect(result.current.blocked).toHaveLength(1);
+    // 3. block moves it to blocked[], then unblock takes it from there.
+    expect(await act(() => result.current.blockFriend('fr_existing_1'))).toEqual({ ok: true });
+    expect(result.current.friends).toHaveLength(0);
     const blockedId = result.current.blocked[0].id;
-    expect(await result.current.findFriend('books@nimbus')).toEqual({
+    expect(await result.current.findFriend('ops@harbor')).toEqual({
       ok: true,
-      data: { result: 'known', kind: 'blocked', id: blockedId, name: 'Nimbus Billing' },
+      data: { result: 'known', kind: 'blocked', id: blockedId, name: 'Harbor Ops' },
     });
 
     const unblocked = await act(() => result.current.unblockFriend(blockedId));
@@ -1035,5 +1004,30 @@ describe('useFriends', () => {
       last: '2026-12-24T14:55:00Z',
       with: [{ bot: 'product', name: '产品伙伴', letters: 7, last: '2026-12-24T14:55:00Z' }],
     });
+  });
+
+  it('keeps snapshotVersion strictly monotonic across enabled false -> true transitions', async () => {
+    const server = createFakeFriendsServer({ initial: FRIENDS_SCENE_FIXTURES.empty });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    const { result, rerender } = renderHook(({ enabled }: { enabled: boolean }) => useFriends({ enabled }), {
+      wrapper: createWrapper(),
+      initialProps: { enabled: true },
+    });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.snapshotVersion).toBe(1);
+
+    // Switching off (e.g. navigating from a partner chat to an ordinary chat on one ChatPage) must never reset to 0.
+    rerender({ enabled: false });
+    expect(result.current.snapshotVersion).toBe(1);
+
+    // Switching back on advances to 2 (> 1) when the fresh read succeeds.
+    rerender({ enabled: true });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.snapshotVersion).toBe(2);
   });
 });

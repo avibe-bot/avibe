@@ -1,4 +1,4 @@
-import type { AgentBotSummary, BotRooms, BotTurnError } from '../../bots';
+import type { AgentBotSummary, BotMatter, BotRooms, BotTurnError } from '../../bots';
 import type { HarnessDefinitionHealth, HarnessLifecycleState } from './harness';
 import type { SessionSpeed } from './settings';
 
@@ -242,7 +242,7 @@ export type RunningAgent = {
   scope_type: string | null;
   scope_display_name: string | null;
   /** The session's visibility; null for a process with no session row. */
-  visibility: 'foreground' | 'background' | 'system' | null;
+  visibility: 'foreground' | 'background' | 'system' | 'topic' | null;
   trigger_source: 'human' | 'agent' | 'scheduled' | 'watch' | 'webhook' | 'callback' | null;
   agent_name: string | null;
   openable_in_chat: boolean;
@@ -293,6 +293,21 @@ export type BotCardWait = {
  *  Carries activity and scoped card facts only (identity fields live on `GET /api/bots`).
  *  Fields omitted by the server (due to viewer permissions or older server versions)
  *  stay `undefined` ("not known"), never fabricated as empty or zero. */
+export type BotCardAddress = {
+  address: string;
+  writes_from: boolean;
+};
+
+/** A wait of its own: for a matter (`of`) of another partner or Session (`who`), or for the user's answer to a message of it. */
+export type BotCardNext = {
+  name: string;
+  /** What it wrote to itself for then. */
+  message: string;
+  of?: string;
+  who?: { handle?: string; display_name?: string; title?: string };
+  answer?: { session_id: string; message_id: string };
+};
+
 export type BotCard = {
   handle: string;
   session_id: string;
@@ -302,6 +317,8 @@ export type BotCard = {
   line?: string | null;
   /** ISO timestamp when `line` was set. Absent when not permitted or not known. */
   line_set_at?: string | null;
+  /** What it has in hand, the newest words first. `line` then holds only their names. Absent when not permitted or not known. */
+  matters?: BotMatter[];
   /** Whether the partner's latest settled turn failed. Absent when not permitted or not known. */
   last_turn_failed?: boolean;
   /** Error summary for the latest failed turn, or `null` when none. Absent when not permitted or not known. */
@@ -310,6 +327,8 @@ export type BotCard = {
   rooms?: BotRooms | null;
   /** Up to 3 upcoming waits for this partner. Absent when not known or not permitted. */
   waits?: BotCardWait[];
+  /** What it waits for by name, the newest first. Absent when not known or not permitted. */
+  next?: BotCardNext[];
   /** Total active waits for this partner. Absent when not known or not permitted. */
   wait_count?: number;
   /** Currently running Sessions spawned by this partner; `null` when controller is unreachable;
@@ -317,4 +336,6 @@ export type BotCard = {
   running_count?: number | null;
   /** Memory directory path (owner only). Absent when not permitted or not known. */
   directory?: string | null;
+  /** Open mailbox addresses of this partner (writer first), visible to every card reader when letters are released. */
+  addresses?: BotCardAddress[];
 };

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -73,6 +74,14 @@ def codex_failure_reason(error: Any) -> str | None:
     return "unclassified_error"
 
 
+def codex_history_refused(error: Any) -> bool:
+    """Whether OpenAI refused a history another account encrypted (openai/codex#13724). Codex hands on its answer."""
+    try:
+        return json.loads(error["message"])["error"]["code"] == "invalid_encrypted_content"
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _claude_subscription_reset(rejected: Any) -> datetime | None:
     from core.handlers.model_hub.retry import provider_quota_reset
 
@@ -81,7 +90,7 @@ def _claude_subscription_reset(rejected: Any) -> datetime | None:
     if (
         type(stamp) is not int
         or getattr(rejected, "rate_limit_type", None) not in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
-        or getattr(rejected, "overage_status", None) is not None
+        or getattr(rejected, "overage_status", None) not in (None, "rejected")
         or getattr(rejected, "is_using_overage", False)
         or (isinstance(raw, dict) and (raw.get("isUsingOverage") or raw.get("is_using_overage")))
     ):

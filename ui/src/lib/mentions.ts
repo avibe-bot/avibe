@@ -17,6 +17,7 @@
 // Rewriting a marker moves the text after it, so this pass reports what it
 // changed in the form the citation binding carries its measurements across.
 import type { EditedText, TextEdit } from './citations';
+import { isPartnerTopicId } from './partnerTopicId';
 
 export type AgentReference = {
   kind: 'agent';
@@ -31,7 +32,7 @@ export type AgentReference = {
 
 export type SessionReference = {
   kind: 'session';
-  /** Stable `vibe agent run --session-id <id>` handle; carried in the marker. */
+  /** The stable id `vibe send <id>` takes; carried in the marker. */
   session_id: string;
   /** Current title (or send-time snapshot for legacy rows) — the chip label. */
   title?: string | null;
@@ -42,21 +43,36 @@ export type SessionReference = {
 
 export type BotReference = {
   kind: 'bot';
-  /** The frozen handle — the marker and `vibe agent run --bot <handle>` target. */
+  /** The frozen handle: the marker, and what `vibe send <handle>` takes. */
   handle: string;
   /** Snapshot of the display name at send time — the chip's fallback label. */
   display_name?: string | null;
 };
 
-export type MentionReference = AgentReference | BotReference | SessionReference;
+export type MailReference = {
+  kind: 'mail';
+  /** The contact's address (`pm@example`, `wai@sample`, `alice@example.com`). */
+  address: string;
+  /** Owner-only display name (his name first, else its own); omitted for other readers. */
+  display_name?: string | null;
+};
 
-/** What a `@` marker points at. */
-export type MentionTarget = 'agent' | 'bot' | 'session';
+export type MentionReference = AgentReference | BotReference | MailReference | SessionReference;
+
+/** What a `@` or `#` marker points at. */
+export type MentionTarget = 'agent' | 'bot' | 'mail' | 'session';
+
+const MAIL_MENTION_ADDR_RE = /^[^\s<>@]+@[^\s<>@]+$/;
+
+export function isValidMailMentionAddress(value: string): boolean {
+  return Boolean(value) && MAIL_MENTION_ADDR_RE.test(value);
+}
 
 /** Split the inside of an `@<…>` marker into its kind and name. Untyped markers
  *  from before typed mentions mean an Agent. */
-export function parseAtMarker(inner: string): { target: 'agent' | 'bot'; name: string } {
+export function parseAtMarker(inner: string): { target: 'agent' | 'bot' | 'mail'; name: string } {
   if (inner.startsWith('bot:')) return { target: 'bot', name: inner.slice(4) };
+  if (inner.startsWith('mail:')) return { target: 'mail', name: inner.slice(5) };
   if (inner.startsWith('agent:')) return { target: 'agent', name: inner.slice(6) };
   return { target: 'agent', name: inner };
 }
@@ -68,11 +84,12 @@ export type MentionTrigger = (typeof MENTION_TRIGGERS)[number];
 // `>` are disallowed (enforced at insert time) and session ids are token-safe.
 export const MENTION_MARKER_RE = /([@#])<([^>\n]+)>/g;
 
-// Matches bracketed markers OR bare `#ses...` in Agent replies. Lookbehind keeps
-// URL fragments (`/#ses...`, `x#ses...`), doubled hashes, and backslash escapes
-// untouched while matching inside CJK prose and parentheses (`（#ses...）`).
+// Matches bracketed markers OR bare `#ses...` / `#top...` in Agent replies.
+// Lookbehind keeps URL fragments (`/#ses...`, `x#ses...`), doubled hashes, and
+// backslash escapes untouched while matching inside CJK prose and parentheses
+// (`（#ses...）`, `（#top...）`).
 const AGENT_MENTION_RE =
-  /([@#])<([^>\n]+)>|(?<![A-Za-z0-9_/:.?=&@#\\])#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))(?![A-Za-z0-9_-])/g;
+  /([@#])<([^>\n]+)>|(?<![A-Za-z0-9_/:.?=&@#\\])#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62})|top[23456789abcdefghjkmnpqrstuvwxyz]{10})(?![A-Za-z0-9_-])/g;
 
 /** The custom link scheme markers are rewritten to before markdown rendering. */
 export const MENTION_LINK_SCHEME = 'avibe-mention';
@@ -80,6 +97,7 @@ export const MENTION_LINK_SCHEME = 'avibe-mention';
 /** The inline text marker for a reference. */
 export function referenceToMarker(ref: MentionReference): string {
   if (ref.kind === 'bot') return `@<bot:${ref.handle}>`;
+  if (ref.kind === 'mail') return `@<mail:${ref.address}>`;
   if (ref.kind === 'agent') return `@<agent:${ref.name}>`;
   return `#<${ref.session_id}>`;
 }
@@ -93,7 +111,9 @@ export function dedupeReferences(refs: MentionReference[]): MentionReference[] {
       ? `agent:${ref.name}`
       : ref.kind === 'bot'
         ? `bot:${ref.handle}`
-        : `session:${ref.session_id}`;
+        : ref.kind === 'mail'
+          ? `mail:${ref.address.toLowerCase()}`
+          : `session:${ref.session_id}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(ref);
@@ -121,7 +141,7 @@ const INLINE_CODE_SPAN_RE = /(?<!`)(`+)(?!`)(?:(?!\r?\n\r?\n)[\s\S])*?(?<!`)\1(?
 const MARKER_LINK_DEST_RE = /^\(([#@])<([^>\n]+)>\)$/;
 const SINGLE_BRACKETED_MENTION_RE = /^([@#])<([^><\n]+)>$/;
 const SINGLE_BARE_SESSION_RE =
-  /^#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))$/;
+  /^#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62})|top[23456789abcdefghjkmnpqrstuvwxyz]{10})$/;
 
 type CodeSpanMention =
   | { kind: 'bracketed'; trigger: '@' | '#'; inner: string }
@@ -164,6 +184,10 @@ function extractSingleMentionCodeSpan(
       const handle = inner.slice(4).trim();
       return handle && !/\s/.test(handle) ? { kind: 'bracketed', trigger, inner } : null;
     }
+    if (inner.startsWith('mail:')) {
+      const address = inner.slice(5).trim();
+      return isValidMailMentionAddress(address) ? { kind: 'bracketed', trigger, inner } : null;
+    }
     if (inner.startsWith('agent:')) {
       const name = inner.slice(6).trim();
       return name ? { kind: 'bracketed', trigger, inner } : null;
@@ -189,6 +213,10 @@ function parseMarkerLinkDestination(linkDest: string): { kind: MentionTarget; va
   if (trigger === '@' && inner.startsWith('bot:')) {
     const handle = inner.slice(4).trim();
     return handle ? { kind: 'bot', value: handle } : null;
+  }
+  if (trigger === '@' && inner.startsWith('mail:')) {
+    const address = inner.slice(5).trim();
+    return isValidMailMentionAddress(address) ? { kind: 'mail', value: address } : null;
   }
   if (trigger === '@' && inner.startsWith('agent:')) {
     const name = inner.slice(6).trim();
@@ -238,25 +266,31 @@ export function linkifyMentions(
 ): EditedText {
   const agentReply = Boolean(options?.agentReply);
   const edits: TextEdit[] = [];
-  if (!text.includes('@<') && !text.includes('#<') && !(agentReply && text.includes('#ses'))) {
+  if (!text.includes('@<') && !text.includes('#<') && !(agentReply && (text.includes('#ses') || text.includes('#top')))) {
     return { text, edits };
   }
   const sessionRefs = new Map<string, SessionReference>();
   const botNames = new Map<string, string>();
   const botRefHandles = new Set<string>();
   const agentRefNames = new Map<string, string>();
+  const mailRefs = new Map<string, MailReference>();
   for (const ref of references ?? []) {
     if (ref.kind === 'session') {
       sessionRefs.set(ref.session_id, ref);
     } else if (ref.kind === 'bot') {
       botRefHandles.add(ref.handle);
       if (ref.display_name) botNames.set(ref.handle, ref.display_name);
+    } else if (ref.kind === 'mail') {
+      mailRefs.set(ref.address, ref);
+      mailRefs.set(ref.address.toLowerCase(), ref);
     } else if (ref.kind === 'agent') {
       agentRefNames.set(ref.name, ref.name);
       const norm = normalizeAgentKey(ref.name);
       if (norm) agentRefNames.set(norm, ref.name);
     }
   }
+  const resolveMailRef = (addr: string): MailReference | undefined =>
+    mailRefs.get(addr) ?? mailRefs.get(addr.toLowerCase());
   const resolveAgentName = (raw: string): string | undefined =>
     agentRefNames.get(raw) ?? agentRefNames.get(normalizeAgentKey(raw));
 
@@ -268,12 +302,27 @@ export function linkifyMentions(
       const marker = parseAtMarker(inner);
       kind = marker.target;
       value = marker.name;
-      // A Bot's chip shows its display name (the marker keeps the handle, so a
-      // rename never alters old messages); the renderer refreshes it from the
-      // live Bot when there is one.
-      label = escapeMarkdownLabel(`@${kind === 'bot' ? botNames.get(value) || value : value}`);
+      if (kind === 'mail') {
+        const addr = value.trim();
+        if (!isValidMailMentionAddress(addr)) return `${trigger}\\<${inner}>`;
+        const ref = resolveMailRef(addr);
+        value = ref?.address ?? addr;
+        // Private contact names come strictly from the server-scoped reference;
+        // other readers receive no display_name and render the address alone.
+        label = escapeMarkdownLabel(`@${ref?.display_name || value}`);
+      } else {
+        // A Bot's chip shows its display name (the marker keeps the handle, so a
+        // rename never alters old messages); the renderer refreshes it from the
+        // live Bot when there is one.
+        label = escapeMarkdownLabel(`@${kind === 'bot' ? botNames.get(value) || value : value}`);
+      }
     } else {
-      const sessionRef = sessionRefs.get(inner);
+      const sid = inner.trim();
+      const sessionRef = sessionRefs.get(inner) ?? sessionRefs.get(sid);
+      if (!sessionRef && isPartnerTopicId(sid)) {
+        return `${trigger}\\<${inner}>`;
+      }
+      if (sessionRef) value = sessionRef.session_id;
       label = escapeMarkdownLabel(`#${sessionRef?.title || inner}`);
     }
     return `[${label}](${MENTION_LINK_SCHEME}:${kind}:${encodeURIComponent(value)})`;
@@ -297,6 +346,13 @@ export function linkifyMentions(
       if (botRefHandles.has(handle)) {
         const label = escapeMarkdownLabel(`@${botNames.get(handle) || handle}`);
         return `[${label}](${MENTION_LINK_SCHEME}:bot:${encodeURIComponent(handle)})`;
+      }
+    } else if (marker.target === 'mail') {
+      const addr = marker.name.trim();
+      const ref = isValidMailMentionAddress(addr) ? resolveMailRef(addr) : undefined;
+      if (ref) {
+        const label = escapeMarkdownLabel(`@${ref.display_name || ref.address}`);
+        return `[${label}](${MENTION_LINK_SCHEME}:mail:${encodeURIComponent(ref.address)})`;
       }
     } else if (inner.startsWith('agent:')) {
       const agentName = resolveAgentName(marker.name.trim());
@@ -405,12 +461,17 @@ export function linkifyMentions(
       .join('\n');
   };
 
-  // Escape bracketed `<…>` markers inside a skipped Markdown link label in
-  // agentReply mode so CommonMark does not swallow `<ses...>` as raw inline
+  // Escape bracketed `<…>` markers inside a skipped Markdown link label so
+  // CommonMark does not swallow `<ses...>` / stripped `<top...>` as raw inline
   // HTML while keeping the outer link intact and leaving code spans untouched.
-  const escapeLinkLabel = (label: string, base: number): string => {
+  const escapeLinkLabel = (
+    label: string,
+    base: number,
+    shouldEscape: (trigger: string, inner: string) => boolean = () => true,
+  ): string => {
     const escapeSegment = (seg: string, segBase: number): string =>
       seg.replace(MENTION_MARKER_RE, (full: string, trigger: string, inner: string, at: number) => {
+        if (!shouldEscape(trigger, inner)) return full;
         const escaped = `${trigger}\\<${inner}>`;
         edits.push({ start: segBase + at, end: segBase + at + full.length, inserted: escaped.length });
         return escaped;
@@ -462,6 +523,12 @@ export function linkifyMentions(
             const label = escapeMarkdownLabel(`@${botNames.get(destTarget.value) || destTarget.value}`);
             replacedLink = `[${label}](${MENTION_LINK_SCHEME}:bot:${encodeURIComponent(destTarget.value)})`;
           }
+        } else if (destTarget?.kind === 'mail') {
+          const ref = resolveMailRef(destTarget.value);
+          if (ref) {
+            const label = escapeMarkdownLabel(`@${ref.display_name || ref.address}`);
+            replacedLink = `[${label}](${MENTION_LINK_SCHEME}:mail:${encodeURIComponent(ref.address)})`;
+          }
         } else if (destTarget?.kind === 'agent') {
           const agentName = resolveAgentName(destTarget.value);
           if (agentName) {
@@ -476,6 +543,11 @@ export function linkifyMentions(
       } else {
         result += escapeLinkLabel(linkLabel, m.index) + linkDest;
       }
+    } else if (!agentReply && linkLabel !== undefined && linkDest !== undefined && !onCodeLine && linkLabel.includes('#<top')) {
+      result += escapeLinkLabel(linkLabel, m.index, (trigger, inner) => {
+        const sid = inner.trim();
+        return trigger === '#' && !sessionRefs.has(inner) && !sessionRefs.has(sid) && isPartnerTopicId(sid);
+      }) + linkDest;
     } else if (codeSpanBt !== undefined && !onCodeLine) {
       const spanMention = extractSingleMentionCodeSpan(seg, codeSpanBt.length, agentReply);
       let replacement: string | null = null;
@@ -539,6 +611,7 @@ export function parseMentionHref(href: string): { kind: MentionTrigger; target: 
   }
   if (kindStr === 'agent') return { kind: '@', target: 'agent', value };
   if (kindStr === 'bot') return { kind: '@', target: 'bot', value };
+  if (kindStr === 'mail') return { kind: '@', target: 'mail', value };
   if (kindStr === 'session') return { kind: '#', target: 'session', value };
   return null;
 }
@@ -558,24 +631,28 @@ export function formatMentionsPlainText(
   untitledLabel?: string,
 ): string {
   if (!text || !references?.length) return text;
-  if (!text.includes('@<') && !text.includes('#<') && !text.includes('#ses')) return text;
+  if (!text.includes('@<') && !text.includes('#<') && !text.includes('#ses') && !text.includes('#top')) return text;
   const sessionRefs = new Map<string, SessionReference>();
   const botNames = new Map<string, string>();
   const botHandles = new Set<string>();
   const agentNames = new Map<string, string>();
+  const mailRefs = new Map<string, MailReference>();
   for (const ref of references) {
     if (ref.kind === 'session') {
       sessionRefs.set(ref.session_id, ref);
     } else if (ref.kind === 'bot') {
       botHandles.add(ref.handle);
       if (ref.display_name) botNames.set(ref.handle, ref.display_name);
+    } else if (ref.kind === 'mail') {
+      mailRefs.set(ref.address, ref);
+      mailRefs.set(ref.address.toLowerCase(), ref);
     } else if (ref.kind === 'agent') {
       agentNames.set(ref.name, ref.name);
       const norm = normalizeAgentKey(ref.name);
       if (norm) agentNames.set(norm, ref.name);
     }
   }
-  if (!sessionRefs.size && !botHandles.size && !agentNames.size) return text;
+  if (!sessionRefs.size && !botHandles.size && !agentNames.size && !mailRefs.size) return text;
 
   const formatTarget = (kind: MentionTarget, value: string): string | null => {
     if (kind === 'session') {
@@ -585,6 +662,10 @@ export function formatMentionsPlainText(
     }
     if (kind === 'bot') {
       return botHandles.has(value) ? `@${botNames.get(value) || value}` : null;
+    }
+    if (kind === 'mail') {
+      const ref = mailRefs.get(value) ?? mailRefs.get(value.toLowerCase());
+      return ref ? `@${ref.display_name || ref.address}` : null;
     }
     const agent = agentNames.get(value) ?? agentNames.get(normalizeAgentKey(value));
     return agent ? `@${agent}` : null;
@@ -604,6 +685,9 @@ export function formatMentionsPlainText(
         const marker = parseAtMarker(inner);
         if (marker.target === 'bot') {
           return formatTarget('bot', marker.name.trim()) ?? full;
+        }
+        if (marker.target === 'mail') {
+          return formatTarget('mail', marker.name.trim()) ?? full;
         }
         if (inner.startsWith('agent:')) {
           return formatTarget('agent', marker.name.trim()) ?? full;
@@ -635,6 +719,8 @@ export function formatMentionsPlainText(
           const marker = parseAtMarker(spanMention.inner);
           if (marker.target === 'bot') {
             formatted = formatTarget('bot', marker.name.trim());
+          } else if (marker.target === 'mail') {
+            formatted = formatTarget('mail', marker.name.trim());
           } else if (spanMention.inner.startsWith('agent:')) {
             formatted = formatTarget('agent', marker.name.trim());
           }

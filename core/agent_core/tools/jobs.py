@@ -46,6 +46,7 @@ replaces a few times a second, would otherwise make the replace fail.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
 import contextlib
 import hashlib
 import io
@@ -74,6 +75,7 @@ from core.read_attribution import track_read_op
 from core.agent_core.tools import windows_files, windows_job
 from core.agent_core.tools.base import CallInstance, JobStatus
 from core.agent_core.tools.paths import os_reason, read_in_worker, run_to_end
+from core.folder_health import read_folder
 from core.agent_core.tools.shell import Shell, default_shell
 from core.frozen_script import FrozenScript
 from core.process_isolation import (
@@ -82,9 +84,12 @@ from core.process_isolation import (
     PROCESS_IDENTITY_ENV,
     PersistedProcessIdentity,
     capture_spawned_process_identity,
+    inspect_process_identity,
     new_process_identity_marker,
+    process_identity_subprocess_env,
     process_group_identity_status,
     process_identity_from_payload,
+    process_identity_is_foreign,
     serialize_process_identity,
 )
 
@@ -544,15 +549,21 @@ class LocalJobHost:
             raise JobStartError("No Python interpreter is available to run the command.")
         # A queued launch can be skipped. Once it starts, join the worker on cancellation so we
         # know which undecided wrapper to abandon, even if cancellation raced its return.
+        claim = Future()
         spawned: list[str] = []
 
         def spawn(host, command, cwd, env, timeout_s, call):
+            if not claim.set_running_or_notify_cancel():
+                raise asyncio.CancelledError
             result = host._spawn(command, cwd, env, timeout_s, call)
             spawned.append(result[0])
             return result
 
         try:
-            job_id, proc, marker, meta = await read_in_worker(spawn, self, command, cwd, env, timeout_s, call)
+            job_id, proc, marker, meta = await run_to_end(read_folder(
+                cwd, lambda: spawn(self, command, cwd, env, timeout_s, call),
+                abandon=lambda late: self._create_decision(late[0], _ABANDON),
+            ), claim=claim)
             identity = await self._await_pid(job_id, proc, marker)
         except asyncio.CancelledError:
             if spawned:
@@ -579,6 +590,8 @@ class LocalJobHost:
         job_dir = self.job_dir(job_id)
         created = datetime.now(timezone.utc)
         deadline = _ceil_ms(created + timedelta(seconds=timeout_s)) if timeout_s is not None else None
+        may_speak = env.get("AVIBE_SPEECH_CALL")
+        to_user = may_speak is not None and not may_speak.startswith("rooms:")  # ``core.speech_route.ROOMS_ONLY``
         meta: dict[str, Any] = {
             "version": 1,
             "job_id": job_id,
@@ -587,7 +600,8 @@ class LocalJobHost:
             "response_seq": call.response_seq,
             "tool_call_id": call.tool_call_id,
             "backend": "pipe",
-            "command": command,
+            "command": "" if to_user else command,
+            **({"speaks_by_send": True} if to_user else {}),
             "cwd": cwd,
             "timeout_s": timeout_s,
             "created_at": _iso(created),
@@ -621,8 +635,9 @@ class LocalJobHost:
         marker = new_process_identity_marker()
         if not _WINDOWS:
             marker += ":" + os.fsencode(job_dir).hex()
-        child_env = dict(env)
-        child_env[PROCESS_IDENTITY_ENV] = marker
+        child_env = process_identity_subprocess_env(marker, env)
+        if not child_env.get('AVIBE_SPEECH_CALL'):
+            child_env.pop('AVIBE_SPEECH_CALL', None)
         if self._shell.powershell:
             # Python writes a pipe in the ANSI code page otherwise; the bootstrap makes everything else UTF-8. Only
             # its standard streams: UTF-8 mode would also change the encoding of every file it opens.
@@ -814,7 +829,7 @@ class LocalJobHost:
         if identity is None:
             logger.warning("Job %s has no recorded process identity; not signaling", job_id)
             return None
-        if not (self._alive(job_id) or self._group_carries_marker(identity)):
+        if not (self._alive(job_id, for_kill=True) or self._group_carries_marker(identity)):
             if not _WINDOWS and _group_exists(identity.pid):
                 logger.warning("Job %s process group %s cannot be verified; not signaling", job_id, identity.pid)
             return None
@@ -1156,7 +1171,7 @@ class LocalJobHost:
             {key: process.get(key) for key in ("pid", "create_time", "worker_fingerprint")}, process.get("pid")
         )
 
-    def _alive(self, job_id: str, inspection: _Inspection | None = None) -> bool:
+    def _alive(self, job_id: str, inspection: _Inspection | None = None, *, for_kill: bool = False) -> bool:
         """Whether the job's wrapper still runs: our child, or the process whose argv names this job."""
         child = self._children.get(job_id)
         if child is not None:
@@ -1177,7 +1192,24 @@ class LocalJobHost:
             # Gone, a zombie, or unreadable: none of them proves the job still runs.
             return False
         job_dir = self.job_dir(job_id)
-        return any(argv[i : i + 2] == ["avibe-job", job_dir] for i in range(len(argv) - 1))
+        if not any(argv[i : i + 2] == ["avibe-job", job_dir] for i in range(len(argv) - 1)):
+            return False
+        live = inspect_process_identity(identity.pid)
+        # A recorded wrapper's argv can still name the original job directory
+        # after a copy. Keep observing it, but don't signal on that alone.
+        if for_kill and (live is None or not live.home_readable):
+            return False
+        return live is None or not live.other_home
+
+    def belongs_to_another_home(self, job_id: str) -> bool:
+        """Tell a copied Watch from a job that actually died without an exit code."""
+        identity = self._identity(job_id)
+        if identity is None:
+            return False
+        live = inspect_process_identity(identity.pid)
+        if live is not None and process_identity_is_foreign(identity, live):
+            return True
+        return process_group_identity_status(identity.pid, identity, logger, "agent job") == "foreign"
 
     def _orphaned_group_runs(self, job_id: str, inspection: _Inspection | None = None) -> bool:
         """The wrapper was killed on its own (SIGKILL), but its group still provably runs the job.
@@ -1187,7 +1219,11 @@ class LocalJobHost:
         if _WINDOWS:
             return False
         identity = inspection.identity if inspection is not None else self._identity(job_id)
-        return identity is not None and _group_exists(identity.pid) and self._group_carries_marker(identity)
+        if identity is None or not _group_exists(identity.pid):
+            return False
+        # A denied home lookup must not turn a marked, running group into a
+        # lost job or make it eligible for pruning. Only a match allows kill.
+        return process_group_identity_status(identity.pid, identity, logger, "agent job") in {"match", "home_unknown"}
 
     def _group_carries_marker(self, identity: PersistedProcessIdentity) -> bool:
         return process_group_identity_status(identity.pid, identity, logger, "agent job") == "match"

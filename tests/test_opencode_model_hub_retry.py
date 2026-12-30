@@ -22,8 +22,8 @@ from modules.im import MessageContext
 from vibe.i18n import t
 
 
-def _context(channel="hub", backend="opencode"):
-    context = MessageContext(user_id="user", channel_id="channel", platform="slack")
+def _context(channel="hub", backend="opencode", platform="slack"):
+    context = MessageContext(user_id="user", channel_id="channel", platform=platform)
     if channel is not None:
         bind_launch(context, ModelHubLaunch(
             backend=backend,
@@ -95,7 +95,7 @@ def test_diagnostic_words_without_exact_wire_evidence_do_not_suppress_retry(body
     assert not _is_model_hub_recovery_exhausted(_context(), error)
 
 
-async def _poll(monkeypatch, *, channel="hub", error=None, baseline=False, busy=False, language="en"):
+async def _poll(monkeypatch, *, channel="hub", error=None, baseline=False, busy=False, language="en", platform="slack"):
     monkeypatch.setattr("modules.agents.opencode.poll_loop._POLL_INTERVAL_SECONDS", 0)
     controller = SimpleNamespace(
         config=SimpleNamespace(language=language),
@@ -133,7 +133,7 @@ async def _poll(monkeypatch, *, channel="hub", error=None, baseline=False, busy=
         prompt_async=AsyncMock(),
     )
     request = AgentRequest(
-        context=_context(channel),
+        context=_context(channel, platform=platform),
         message="original prompt",
         user_message="original prompt",
         working_path="/tmp/model-hub-fixture",
@@ -196,6 +196,39 @@ async def test_unrelated_hub_error_fails_immediately_with_backend_error(monkeypa
     assert [call.args[1] for call in calls] == ["notify", "result"]
     assert "APIError" in calls[0].args[2]
     assert calls[0].args[2] != t("modelHub.recovery.ended", "en")
+
+
+REFUSED = "Model m is unavailable: Work account: credential invalid or lacks permission. Open Models to resolve it."
+
+
+def _refused(status=424, code="mapping_target_unavailable"):
+    # As OpenCode reported it over Messages: its own words in front, the gateway's envelope in the body.
+    body = json.dumps({"error": {"type": code, "code": code, "message": REFUSED}})
+    return {"name": "APIError", "data": {
+        "statusCode": status, "isRetryable": False, "message": f"Failed Dependency: {body}", "responseBody": body}}
+
+
+@pytest.mark.parametrize("platform", ["avibe", "slack"])
+async def test_a_refusal_of_the_gateway_is_its_sentence_alone_with_the_step_to_models(monkeypatch, platform):
+    """MH-REFUSED-KEY-001: its words name a credential, but not one of OpenCode, so no sign-in is offered."""
+    result, server, agent, controller = await _poll(monkeypatch, error=_refused(), platform=platform)
+    assert result == (None, False)
+    controller.agent_auth_service.maybe_emit_auth_recovery_message.assert_not_awaited()
+    [notice, end] = controller.emit_agent_message.await_args_list
+    if platform == "avibe":
+        assert notice.args[2] == REFUSED
+        assert notice.kwargs["output"].metadata["failure_next_step"] == "models"
+    else:
+        assert notice.args[2].startswith(f"{REFUSED}\n") and "Models" in notice.args[2][len(REFUSED):]
+    assert end.kwargs["terminal_error"] == REFUSED
+
+
+@pytest.mark.parametrize("change", [{"channel": "direct"}, {"error": _refused(status=401)},
+                                    {"error": _refused(code="authentication_error")}])
+async def test_the_same_words_from_anyone_else_stay_an_error_of_opencode(monkeypatch, change):
+    _result, _server, _agent, controller = await _poll(monkeypatch, **{"error": _refused(), **change})
+    controller.agent_auth_service.maybe_emit_auth_recovery_message.assert_awaited_once()
+    assert controller.emit_agent_message.await_args_list[0].args[2].startswith("OpenCode error: APIError")
 
 
 @pytest.mark.parametrize("guard", ["baseline", "busy"])
@@ -274,7 +307,7 @@ async def test_restored_poll_hub_terminal_emits_recovery_ended(monkeypatch, lang
     server.list_messages.assert_awaited_once()
     agent.record_model_hub_native_failure.assert_awaited_once()
     calls = controller.emit_agent_message.await_args_list
-    assert [call.args[1] for call in calls] == ["notify", "notify", "result"]
-    assert calls[1].args[2] == t("modelHub.recovery.ended", language)
-    assert "APIError" not in calls[1].args[2]
+    assert [call.args[1] for call in calls] == ["notify", "result"]
+    assert calls[0].args[2] == t("modelHub.recovery.ended", language)
+    assert "APIError" not in calls[0].args[2]
     assert "APIError" in calls[-1].kwargs["terminal_error"]

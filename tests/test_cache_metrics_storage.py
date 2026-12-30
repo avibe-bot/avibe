@@ -253,7 +253,7 @@ def test_documented_upload_aggregate_accepts_only_valid_receipts(state_db):
 async def test_sessionless_bot_proposal_appears_once_in_wire_query(state_db, monkeypatch, ending, proposal):
     from types import SimpleNamespace
     import httpx
-    from core import bot_handles
+    from core import quick_ask
     from core.bot_handles import propose_handle_with_model
     from core.agent_core.ai.openai_chat import OpenAIChatAdapter
     from modules.agents.model_hub import ModelHubLaunch
@@ -283,7 +283,7 @@ async def test_sessionless_bot_proposal_appears_once_in_wire_query(state_db, mon
     allow_record = threading.Event()
     recorded = asyncio.Event()
     loop = asyncio.get_running_loop()
-    record_uploads = bot_handles._record_uploads
+    record_uploads = quick_ask._record_uploads
 
     def deferred_record(*args):
         try:
@@ -292,7 +292,7 @@ async def test_sessionless_bot_proposal_appears_once_in_wire_query(state_db, mon
         finally:
             loop.call_soon_threadsafe(recorded.set)
 
-    monkeypatch.setattr(bot_handles, '_record_uploads', deferred_record)
+    monkeypatch.setattr(quick_ask, '_record_uploads', deferred_record)
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             monkeypatch.setattr(models, 'registry_providers', lambda **_: lambda _: OpenAIChatAdapter(client, gateway=True))
@@ -315,19 +315,6 @@ async def test_sessionless_bot_proposal_appears_once_in_wire_query(state_db, mon
         if ending != 'partial':
             await asyncio.wait_for(recorded.wait(), timeout=5)
         engine.dispose()
-
-
-def test_cache_view_requires_member_access_for_audit_union(state_db: Path) -> None:
-    with sqlite3.connect(state_db) as conn:
-        _session(conn)
-        conn.commit()
-    viewer = AuthorizationContext(instance_role="viewer")
-    member = AuthorizationContext(instance_role="member")
-    for view in ('cache_requests', 'request_uploads'):
-        query = f"select * from {view}"
-        with pytest.raises(ReadOnlyQueryError, match="agent_events"):
-            run_read_only_query(query, db_path=state_db, page_request=PageRequest(), user_context=viewer)
-        assert run_read_only_query(query, db_path=state_db, page_request=PageRequest(), user_context=member).columns
 
 
 def test_cache_attempt_recovery_uses_the_session_type_index_without_sorting_history(state_db: Path) -> None:

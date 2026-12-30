@@ -9,13 +9,14 @@ from sqlite3 import Error as SQLiteError
 from anyio import CancelScope
 from fastapi import Request
 from sqlalchemy.exc import SQLAlchemyError
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import StreamingResponse
 
 from core import browser_channel_runtime, device_channel_release
+from core.json_response import JSONResponse, event_chunk
 from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, HoldProof, SnapshotResult
 from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
-from core.handlers.browser_channel import AccountGrant, BrowserChannel
+from core.handlers.browser_channel import AccountGrant, BrowserChannel, CustodyProjection
 from core.mobile_health_contract import MobileError, object_fields
 
 
@@ -56,12 +57,25 @@ async def _events(service, ticket):
                 with CancelScope(shield=True):
                     await asyncio.gather(next_frame, closed, return_exceptions=True)
             if frame["type"] == "handover.offer":
+                # Account offers have their own final writer. Let it retain
+                # the marker for retry when admission is temporarily unknown.
                 frame = await service.offer_frame(connection, frame["request_id"])
-            elif frame["type"] == "browser.read":
-                frame = await service.snapshot_frame(connection, frame)
-            if frame is not None and (connection.admission.account is None or await asyncio.to_thread(
-                device_channel_release.browser_account_channel_available, generation=generation,
-            )):
+            else:
+                available = connection.admission.account is None or await asyncio.to_thread(
+                    device_channel_release.browser_account_channel_available, generation=generation,
+                )
+                if isinstance(frame, CustodyProjection):
+                    frame = await service.custody_frame(connection, frame, stream_available=available)
+                elif not available:
+                    if frame["type"] in {"hold.ended", "hold.recovery"}:
+                        # A terminal or pause receipt cannot leave the peer
+                        # attached after the stream loses its release evidence.
+                        break
+                    continue
+                elif frame["type"] == "browser.read":
+                    frame = await service.snapshot_frame(connection, frame)
+            if frame is not None:
+                service.released_frame(connection, frame)
                 yield _frame(frame)
     finally:
         with CancelScope(shield=True):
@@ -72,7 +86,15 @@ async def _events(service, ticket):
 
 
 def _frame(data):
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+    return event_chunk(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def _text(data, key):
+    """An optional identifier."""
+    value = data.get(key)
+    if value is not None and not (isinstance(value, str) and 0 < len(value) <= 256):
+        raise MobileError("invalid_payload")
+    return value
 
 
 def _agent_caller(manager, env):
@@ -156,7 +178,7 @@ def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
             if operation == "chat" and account:
                 local = data.get("local_owner") is True
                 fields = {"local_owner"} if local else {"subject", "instance_id"}
-                object_fields(data, {"session_id"} | fields, {"hold_id"})
+                object_fields(data, {"session_id"} | fields, {"hold_id", "room"})
                 session_id = data["session_id"]
                 identifiers = (session_id,) if local else (session_id, data["subject"], data["instance_id"])
                 if not all(isinstance(value, str) and 0 < len(value) <= 256 for value in identifiers):
@@ -166,14 +188,14 @@ def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
                     resource_user_context={"sub": data["subject"], "vibe_instance_id": data["instance_id"]},
                 )
                 if "hold_id" not in data:
-                    return {"handovers": await service.chat_handovers(caller)}
+                    return {"handovers": await service.chat_handovers(caller, _text(data, "room"))}
                 hold_id = data["hold_id"]
                 if not isinstance(hold_id, str) or not hold_id or len(hold_id) > 256:
                     raise MobileError("invalid_payload")
                 await service.take_back_from_chat(caller, hold_id)
                 return {"ok": True}
             if operation == "agent":
-                object_fields(data, {"verb", "target", "caller_env"}, {"occurrence_id"})
+                object_fields(data, {"verb", "target", "caller_env"}, {"occurrence_id", "topic"})
                 verb, target = data["verb"], data["target"]
                 if not isinstance(target, str) or not target or len(target) > 256:
                     raise MobileError("invalid_payload")
@@ -183,7 +205,7 @@ def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
 
                     await asyncio.to_thread(reconcile, caller.turn_id)
                 if verb == "request":
-                    return await service.create(caller, target)
+                    return await service.create(caller, target, _text(data, "topic"))
                 if verb == "cancel":
                     return await service.cancel(caller, target)
                 if verb == "wait-for-user":
@@ -231,11 +253,9 @@ def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
 
 
 async def _account_admission(service, envelopes, operation, data):
-    import time
-
     from core.handlers.browser_account_channel import authenticate_browser_link, install_browser_link
     from vibe.browser_channel_identity import (
-        credential_digest, load_registered_browser_identity, require_current_registration,
+        credential_digest, load_registered_browser_identity,
     )
 
     fields = {"binding_id", "key_version", "receipt_id"}
@@ -259,16 +279,14 @@ async def _account_admission(service, envelopes, operation, data):
             install_browser_link, registration, data["assertion"], data["challenge"], data["digest"], decision=decision,
         )
         return {"ok": True}
-    checked_at = time.monotonic()
     digest = credential_digest(envelopes.open_once(data["recipient"], data["sealed_credential"]))
     result = await asyncio.to_thread(authenticate_browser_link, registration, digest, decision=decision)
     admission = replace(
         result.admission,
         account=AccountGrant(
             registration.binding_id, registration.key_version, registration.receipt_id,
-            result.account_session_id, result.authority, checked_at,
+            result.account_session_id, result.authority, result.checked_at,
             registration.key_fingerprint,
         ),
     )
-    await asyncio.to_thread(require_current_registration, registration)
     return {"ticket": await service.issue_admission_ticket(admission)}

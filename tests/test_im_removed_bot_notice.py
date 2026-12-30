@@ -165,6 +165,23 @@ async def test_removed_bot_sends_exact_notice_once_in_both_languages(env, langua
 
 
 @pytest.mark.asyncio
+async def test_stop_of_removed_partner_never_reaches_agent(env):
+    from core.handlers.command_handlers import CommandHandlers
+
+    env.store.update_user_fields('pat', is_admin=True, platform='telegram')
+    with BotService() as bots:
+        bots.remove_bot('research')
+    env.handler.sessions = env.tg.settings_manager.sessions
+    cmd = CommandHandlers(env.controller)
+    context = _tg_ctx()
+    context.platform_specific['raw_message'] = {'from': {'id': 'pat'}}
+    context.is_original_human_text = True
+    assert await cmd.handle_im_stop(context) is False
+    env.tg.send_message.assert_awaited_once_with(context, 'Research no longer answers here.', parse_mode='markdown')
+    assert _delivery_count(env.store) == 0
+
+
+@pytest.mark.asyncio
 async def test_removed_bot_notice_is_per_room_and_per_bound_topic(env):
     patch(DM, enabled=True, routing={"bot_handle": "research"})
     patch(

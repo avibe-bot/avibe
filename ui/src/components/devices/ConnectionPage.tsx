@@ -90,7 +90,8 @@ export function ConnectionPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { remote, capabilities, letters } = useInstanceAuthorization();
-  // How this Avibe is reached is the owner's: the instance answers nobody else on these routes.
+  // Connection and direct switches are Member-managed; address, unbinding, rebinding and host LAN stay the owner's.
+  const canManage = capabilities.can_manage_instance;
   const owner = capabilities.is_instance_owner;
   const lettersEnabledRef = useLatestRef(letters === true && owner);
   const unbindAbort = useRef<AbortController | null>(null);
@@ -358,26 +359,30 @@ export function ConnectionPage() {
   }, []);
 
   useEffect(() => {
-    if (!owner) navigate(DEVICES_PATH, { replace: true, state: location.state });
-  }, [location.state, navigate, owner]);
+    if (!canManage) navigate(DEVICES_PATH, { replace: true, state: location.state });
+  }, [canManage, location.state, navigate]);
 
   useEffect(() => {
     alive.current = true;
-    if (!owner) return () => { alive.current = false; };
+    if (!canManage) return () => { alive.current = false; };
     queueMicrotask(() => {
       void readConnection();
       void readStatus();
-      void readAddress();
-      void readRebind();
-      void readDevices();
+      if (owner) {
+        void readAddress();
+        void readRebind();
+        void readDevices();
+      }
     });
     const refresh = () => {
       if (document.visibilityState !== 'visible') return;
       void readConnection();
       void readStatus();
-      void readRebind();
-      void readAddress();
-      void readDevices();
+      if (owner) {
+        void readRebind();
+        void readAddress();
+        void readDevices();
+      }
     };
     const timer = window.setInterval(refresh, REFRESH_MS);
     const stop = onPageReactivated(refresh);
@@ -390,7 +395,7 @@ export function ConnectionPage() {
       window.clearInterval(timer);
       stop();
     };
-  }, [owner, readAddress, readConnection, readDevices, readRebind, readStatus]);
+  }, [canManage, owner, readAddress, readConnection, readDevices, readRebind, readStatus]);
 
   const onStatus = useCallback((next: RemoteAccessStatus) => setStatus((prev) => keepIfEqual(prev, next)), []);
   const { optimize, recovering, run: optimizeRoute } = useOptimizeRoute({ status, now, onStatus, refresh: readStatus });
@@ -729,7 +734,7 @@ export function ConnectionPage() {
         if (alive.current && asNewAbort.current === controller) {
           setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
         }
-        await readRebind();
+        void readRebind();
       } finally {
         if (asNewAbort.current === controller) {
           asNewAbort.current = null;
@@ -883,7 +888,7 @@ export function ConnectionPage() {
     void (async () => {
       try {
         const [confirmation, hasOpenMailbox] = await Promise.all([
-          api.unbindPreview().catch((err) => {
+          api.unbindPreview(controller.signal).catch((err) => {
             controller.abort();
             throw err;
           }),
@@ -904,7 +909,7 @@ export function ConnectionPage() {
       } catch {
         // Nothing was asked of avibe.bot. Said, never silent; the report read below says what stands.
         if (alive.current && unbindAbort.current === controller) setUnbindFailed(true);
-        await readDevices();
+        void readDevices();
       } finally {
         if (unbindAbort.current === controller) {
           unbindAbort.current = null;

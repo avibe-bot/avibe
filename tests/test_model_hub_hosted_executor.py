@@ -406,7 +406,7 @@ ANTIGRAVITY = "src_antigravity1"
 
 def _antigravity_source() -> ModelHubSourceConfig:
     source = _source(
-        ANTIGRAVITY, "Gemini subscription", vendor="gemini", protocol="openai_chat",
+        ANTIGRAVITY, "Gemini subscription", vendor="gemini", protocol="google",
         model_id="gemini-4-neon-high",
     )
     return replace(
@@ -1168,7 +1168,7 @@ async def test_failure_text_is_in_the_users_language(tmp_path):
         service, "x_search", {"arguments": {"query": "q"}}, language="zh",
     )
     assert status == 200
-    assert answer["record"]["error"] == "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 xAI 的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。"
+    assert answer["record"]["error"] == "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 xAI 的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。"
 
 
 @pytest.mark.asyncio

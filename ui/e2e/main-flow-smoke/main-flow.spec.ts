@@ -1,5 +1,5 @@
 import en from '../../src/i18n/en.json' with { type: 'json' };
-import { expect, stubVoiceWorklet, test, type Page, type Request, type Response } from '../support/browserTest';
+import { expect, stubVoiceWorklet, type Page, type Request, type Response } from '../support/browserTest';
 import {
   approveSyntheticIdpLogin,
   assertZeroLoopbackViolations,
@@ -669,12 +669,14 @@ async function readLiveMainDocKey(page: Page): Promise<string | null> {
   }
 }
 
+const harness = new ManagedHarness();
+const { test } = harness;
+
 test('BSMOKE-DIAG-CONTRACT: offline logout subresource diagnostics contract (no browser)', () => {
   runAllLogoutDiagnosticsChecks();
 });
 
 test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
-  const harness = new ManagedHarness();
   const evidence: EvidenceRecord[] = [];
   let origin = '';
   let tlsPort = 0;
@@ -750,7 +752,9 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
 
   test('BSMOKE-WS-GUARD-NEG: browser WebSocket loopback allowlist rejects and counts non-loopback wss without egress', async ({ browser }, testInfo) => {
     const engine = testInfo.project.name;
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
+    // Unlike the other cases this one has no Node-side context.request calls.
+    // Require Chromium to accept the proxy key without per-page error recovery.
+    const context = await browser.newContext({ ignoreHTTPSErrors: engine !== 'chromium', locale: 'en-US' });
     await stubVoiceWorklet(context);
     const browserViolations = await installBrowserLoopbackGuard(context);
     const page = await context.newPage();
@@ -1324,12 +1328,22 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       const projectLabel = sidebar.getByText('Smoke Workspace', { exact: true });
       await expect(projectLabel).toBeVisible({ timeout: 20_000 });
       await projectLabel.hover();
-      const addSessionButton = sidebar.getByRole('button', { name: en.workbench.addSession, exact: true }).first();
+      const newTopicLabel = en.topics.new.inProject.replace('{{name}}', 'Smoke Workspace');
+      const addSessionButton = sidebar.getByRole('button', { name: newTopicLabel, exact: true }).first();
       await expect(addSessionButton).toBeVisible({ timeout: 10_000 });
-      await Promise.all([
-        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 20_000 }),
-        addSessionButton.click(),
+      await addSessionButton.click();
+      const temporaryAgentOption = page.locator('[data-new-topic-with=""]').first();
+      const pickerOrChat = await Promise.race([
+        temporaryAgentOption.waitFor({ state: 'visible', timeout: 20_000 }).then(() => 'picker' as const),
+        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 20_000 }).then(() => 'direct' as const),
       ]);
+      if (pickerOrChat === 'picker') {
+        await temporaryAgentOption.click();
+      }
+      await page.waitForURL(
+        (url) => url.origin === origin && /^\/chat\/(?!__new_)[^/]+$/.test(url.pathname),
+        { timeout: 20_000 },
+      );
       const sessionId = new URL(page.url()).pathname.replace('/chat/', '');
       expect(sessionId.length).toBeGreaterThan(0);
 

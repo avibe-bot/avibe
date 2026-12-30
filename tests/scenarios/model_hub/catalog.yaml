@@ -6,6 +6,13 @@ capability:
     - tests/test_model_hub_api.py
     - tests/test_model_hub_balance.py
     - tests/test_model_hub_vibey_consumer.py
+    - tests/test_model_hub_needs_person_launch.py
+    - tests/test_codex_provider_change.py
+    - tests/test_codex_chat_stays_on_hub.py
+    - tests/test_model_hub_compacted_past.py
+    - tests/e2e/test_model_hub_foreign_history.py
+    - tests/test_model_hub_sign_in_cooling.py
+    - tests/test_model_hub_final_refusal.py
     - tests/test_model_hub_hosted_pinning.py
     - tests/test_model_hub_hosted_tools_resolution.py
     - tests/test_model_hub_hosted_tools_config.py
@@ -42,6 +49,7 @@ capability:
     - tests/test_model_hub_retry_lifecycle.py
     - tests/test_model_hub_streamed_overload.py
     - tests/test_model_hub_streamed_transport.py
+    - tests/test_model_hub_dropped_stream.py
     - tests/test_model_hub_streamed_overload_lifecycle.py
     - tests/test_model_hub_recovery_evidence.py
     - tests/test_model_hub_progress.py
@@ -56,6 +64,7 @@ capability:
     - tests/test_model_hub_hosted_executor.py
     - tests/test_model_hub_keenable.py
     - tests/test_model_hub_youcom.py
+    - tests/test_model_hub_searchapi.py
     - tests/test_model_hub_parallel.py
     - tests/test_model_hub_keyless_catalog.py
     - tests/test_model_hub_search_chain.py
@@ -122,6 +131,7 @@ capability:
     - tests/e2e/test_model_hub_migration_persisted.py
     - tests/e2e/test_model_hub_mock_upstream.py
     - tests/e2e/test_model_hub_routing.py
+    - tests/e2e/test_model_hub_refused_key.py
     - tests/e2e/test_model_hub_backend_settings.py
     - tests/e2e/test_model_hub_catalog_consumer.py
     - tests/e2e/test_codex_request_metadata.py
@@ -482,6 +492,7 @@ scenarios:
       - tests/agent_core/ai/test_hosted_pause_turn.py::test_a_continued_response_is_verified_only_when_every_response_in_it_was_from_one_origin
       - tests/agent_core/ai/test_hosted_pause_turn.py::test_a_counter_past_the_bound_in_any_pause_stays_absent_and_the_response_completes
       - tests/agent_core/ai/test_anthropic_deferred.py::test_mixed_pause_preserves_exact_assistant_and_result_only_user_group
+      - tests/agent_core/ai/test_anthropic_deferred.py::test_chained_search_keeps_tools_until_real_handback_without_repeating_client_calls
       - tests/agent_core/ai/test_anthropic_deferred.py::test_orphan_result_finishes_prior_call_without_repeating_use_and_keeps_usage_here
       - tests/agent_core/ai/test_anthropic_deferred.py::test_later_replay_pairs_once_but_preserves_native_response_boundaries
       - tests/agent_core/ai/test_anthropic_deferred.py::test_a_result_from_another_source_cannot_complete_the_previous_sources_call
@@ -676,6 +687,7 @@ scenarios:
     test: tests/test_model_hub_hosted_pinning.py::test_only_items_outside_the_in_flight_response_need_replay_evidence
     related_tests:
       - tests/test_model_hub_hosted_pinning.py::test_declarations_are_recognized_by_every_vendors_type
+      - tests/test_model_hub_hosted_pinning.py::test_only_linked_deferred_searches_travel_with_the_pinned_tail
   - id: MH-LIMITS-001
     name: Provider rows written before any models.dev copy was cached take its limits once one arrives, keeping every limit already set
     status: covered
@@ -716,6 +728,39 @@ scenarios:
     test: tests/test_model_hub_vibey_consumer.py::test_sequential_vibey_retry_replaces_route_and_retains_served_provenance
     related_tests:
       - tests/test_model_hub_vibey_consumer.py::test_vibey_route_replacement_refuses_overlap_without_poisoning_current_request
+  - id: MH-REFUSED-KEY-001
+    name: A refusal of the Model Hub is its own sentence with the step to Models and never offers a program's sign-in
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_failure_presentation.py::test_the_name_of_an_account_never_offers_the_sign_in_of_a_program
+    related_tests:
+      - tests/test_opencode_model_hub_retry.py::test_a_refusal_of_the_gateway_is_its_sentence_alone_with_the_step_to_models
+  - id: MH-REFUSED-KEY-003
+    name: A refusal that leaves only the person to help is answered once and keeps the provider's own words for the Turn
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_final_refusal.py::test_the_answer_that_finds_the_refusal_out_is_final_and_keeps_the_providers_words
+    related_tests:
+      - tests/test_model_hub_final_refusal.py::test_a_route_that_may_serve_again_without_the_person_still_asks_to_come_again
+      - tests/test_model_hub_final_refusal.py::test_a_turn_keeps_the_providers_words_for_a_later_request_refused_for_the_same_account
+  - id: MH-REFUSED-KEY-002
+    name: With one Source whose key is refused each real program says it once and soon, and answers once the key is right
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_refused_key.py::test_a_refused_key_is_said_once_and_soon_and_the_chat_goes_on
+  - id: MH-VIBEY-013
+    name: A chat whose only providers need the person hears it once per message and stays free for the next one
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_needs_person_launch.py::test_a_chat_whose_only_provider_needs_the_person_hears_it_once_and_stays_free
+    related_tests:
+      - tests/test_model_hub_needs_person_launch.py::test_a_topic_gives_the_message_back_after_one_try
+      - tests/test_model_hub_needs_person_launch.py::test_work_nobody_watches_fails_once_for_its_sender
+      - tests/test_model_hub_needs_person_launch.py::test_every_client_starts_and_gets_the_sentence_with_a_status_it_does_not_replay
   - id: MH-VIBEY-011
     name: A Vibey Turn that follows its Session to another model is routed and recorded under the model it asked for last
     status: covered
@@ -787,11 +832,27 @@ scenarios:
     kind: recovery
     layer: unit
     test:
+      - tests/test_model_hub_streamed_transport.py::test_first_output_flushes_prefix_and_blocks_replay
       - tests/test_model_hub_streamed_transport.py::test_transport_replay_scope
       - tests/test_model_hub_streamed_transport.py::test_stream_read_error_uses_private_replay_scope
       - tests/test_model_hub_streamed_transport.py::test_replacement_streams_live_and_cannot_replay_again
       - tests/test_model_hub_streamed_transport.py::test_replacement_refusal_settles_source_without_another_send
       - tests/test_model_hub_streamed_transport.py::test_stop_before_replacement_admission
+  - id: MH-RETRY-DROP-001
+    name: A stream that closes without an ending rests its Source as a lost connection, not as an outage
+    status: covered
+    kind: recovery
+    layer: unit
+    test:
+      - tests/test_model_hub_dropped_stream.py::test_a_dropped_answer_never_rests_its_source
+      - tests/test_model_hub_dropped_stream.py::test_a_source_that_cuts_every_answer_gives_way_to_a_backup
+      - tests/test_model_hub_dropped_stream.py::test_a_backup_that_cannot_answer_brings_no_wait_back
+      - tests/test_model_hub_dropped_stream.py::test_a_dropped_answer_does_not_hold_the_other_chats
+      - tests/test_model_hub_dropped_stream.py::test_a_drop_before_output_waits_like_a_lost_connection
+      - tests/test_model_hub_dropped_stream.py::test_a_verdict_of_the_provider_keeps_its_rest
+      - tests/test_model_hub_dropped_stream.py::test_a_refusal_with_the_code_follows_its_status
+      - tests/test_model_hub_dropped_stream.py::test_only_the_engines_own_report_is_a_lost_connection
+      - tests/test_model_hub_dropped_stream.py::test_a_whole_answer_that_is_an_error_is_no_stream
   - id: MH-RETRY-OVERLOAD-001
     name: Exact Responses overload discards the first body and replays once with independent accounting
     status: covered
@@ -803,11 +864,12 @@ scenarios:
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_vibey_overload_uses_backup_without_leaking_origin_or_pinned_content
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_other_protocols_still_stream_before_terminal_and_never_replay
   - id: MH-RETRY-OVERLOAD-002
-    name: Buffered Responses withhold output and retain spool and upstream ownership through cancellation
+    name: OpenCode Responses withhold output and retain spool and upstream ownership through cancellation
     status: covered
     kind: recovery
     layer: unit
     test:
+      - tests/test_model_hub_streamed_overload_lifecycle.py::test_opencode_replaces_a_private_tool_attempt_without_exposing_it
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_spool_io_failure_is_local_metered_and_never_replayed
       - tests/test_model_hub_streamed_overload_lifecycle.py::test_cancellation_during_replay_wait_keeps_only_the_metered_failed_attempt
@@ -1281,6 +1343,48 @@ scenarios:
     test: tests/e2e/test_model_hub_catalog_consumer.py::test_claude_hub_launch_applies_user_settings_but_not_their_connection
     related_tests:
       - tests/test_claude_cli_path.py::test_session_handler_pins_hub_connection_in_launch_settings
+  - id: MH-CODEX-MOVE-001
+    name: A Codex chat goes on in a copy of its thread when its provider changes, and a refused copy holds nothing
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_provider_change.py::test_the_chat_goes_on_in_a_copy_and_makes_another_only_for_another_change
+    related_tests:
+      - tests/test_codex_provider_change.py::test_a_refused_copy_is_said_once_and_the_message_goes_back_as_not_sent
+      - tests/test_codex_provider_change.py::test_a_cut_before_the_binding_keeps_the_chat_on_its_old_thread
+  - id: MH-CODEX-MOVE-002
+    name: A history condensed by one account goes only where it may be readable, and its place names the gap
+    status: covered
+    kind: routing
+    layer: contract
+    test: tests/test_model_hub_compacted_past.py::test_a_provider_that_cannot_read_it_gets_the_line_in_its_place
+    related_tests:
+      - tests/test_model_hub_compacted_past.py::test_another_accounts_block_is_refused_once_and_never_sent_again
+      - tests/test_model_hub_compacted_past.py::test_a_fall_over_inside_the_hub_from_the_account_that_wrote_it_names_the_gap
+  - id: MH-CODEX-MOVE-004
+    name: A ChatGPT subscription in the Hub is asked with the condensed history, and its refusal heals the chat
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_foreign_history.py::test_a_subscription_in_the_hub_is_asked_and_its_refusal_heals_the_chat
+  - id: MH-OWN-SIGN-IN-COOLING-001
+    name: A message sent while a program's own sign-in cools waits as a running Turn, and is told once if it stays away
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_sign_in_cooling.py::test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_themselves
+    related_tests:
+      - tests/test_model_hub_sign_in_cooling.py::test_after_three_rounds_it_is_told_once_and_the_chat_is_free
+      - tests/test_model_hub_sign_in_cooling.py::test_his_stop_ends_the_wait_at_once
+  - id: MH-CODEX-MOVE-003
+    name: A Codex chat its own sign-in refuses to read goes on through the Hub, and no other chat does
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_chat_stays_on_hub.py::test_after_one_refusal_the_chat_goes_on_through_the_hub_and_stays
+    related_tests:
+      - tests/test_codex_chat_stays_on_hub.py::test_a_person_who_chose_the_own_sign_in_is_not_overruled
+      - tests/test_codex_chat_stays_on_hub.py::test_the_hub_is_preferred_only_where_a_source_of_the_route_can_serve
   - id: MH-CODEX-LAUNCH-001
     name: Native Codex provider settings preserve the configured Hub Source and upstream model
     status: covered
@@ -1751,7 +1855,7 @@ scenarios:
       - tests/test_model_hub_background_discovery.py::test_background_refresh_never_removes_a_model_or_route_hop
       - tests/test_model_hub_background_discovery.py::test_unchanged_listing_writes_nothing_and_still_counts_as_a_listing
       - tests/test_model_hub_background_discovery.py::test_listing_for_a_source_changed_during_discovery_is_dropped
-      - tests/test_model_hub_background_discovery.py::test_schedule_covers_hub_sources_and_skips_native_and_waiting_credentials
+      - tests/test_model_hub_background_discovery.py::test_schedule_covers_hub_and_native_sources_and_skips_waiting_credentials
       - tests/test_model_hub_background_discovery.py::test_stale_sources_catch_up_together_then_refresh_at_different_times
       - tests/test_model_hub_background_discovery.py::test_listing_on_a_blocked_source_does_not_remove_nonexistent_supply
       - tests/test_model_hub_background_discovery.py::test_stop_retires_the_background_schedule_without_waiting_for_a_listing
@@ -2357,12 +2461,14 @@ scenarios:
     test:
       - tests/test_model_hub_balance.py::test_keys_on_one_wallet_are_one_balance_even_while_it_falls
   - id: MH-BALANCE-004
-    name: A failed read keeps the last figures with their age
+    name: A failed read keeps the last figures with their age, and one slow key does not hide what the others read
     status: covered
     kind: recovery
     layer: unit
     test:
       - tests/test_model_hub_balance.py::test_a_failed_read_keeps_the_last_figure_and_its_age
+      - tests/test_model_hub_balance.py::test_a_key_that_answers_too_slowly_does_not_hide_the_wallet_the_others_read
+      - tests/test_model_hub_balance.py::test_a_slow_answer_is_waited_for_and_then_blamed_on_the_key_alone
   - id: MH-BALANCE-005
     name: Hourly readings of the last seven days survive a restart and tell how long the balance lasts, top-ups left out
     status: covered
@@ -3303,6 +3409,9 @@ scenarios:
       - tests/test_model_hub_youcom.py::test_youcom_free_is_opt_in_and_dispatches_through_the_shared_mcp_client
       - tests/test_model_hub_youcom.py::test_youcom_keyed_adapter_posts_json_with_x_api_key
       - tests/test_model_hub_youcom.py::test_youcom_free_persisted_collision_blocks_dispatch
+      - tests/test_model_hub_searchapi.py::test_searchapi_is_absent_until_added_then_answers_through_the_chain
+      - tests/test_model_hub_searchapi.py::test_searchapi_adapter_sends_one_get_with_a_bearer_key
+      - tests/test_model_hub_searchapi.py::test_searchapi_unfinished_search_asks_the_next_service_and_logs_no_provider_words
       - tests/test_model_hub_parallel.py::test_parallel_opt_in_dispatch_headers_and_teardown
       - tests/test_model_hub_parallel.py::test_parallel_persisted_collision_blocks_registered_dispatch
       - tests/test_model_hub_parallel.py::test_parallel_ignores_environment_https_proxy

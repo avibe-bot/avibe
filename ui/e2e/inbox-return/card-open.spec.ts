@@ -7,7 +7,7 @@ import { copy } from '../support/copy';
 // the one pressed.
 
 const row = (page: Page, id: number) => page.locator(`[data-inbox-session-id="session-${id}"]`);
-const preview = (page: Page, id: number) => row(page, id).locator('.line-clamp-3');
+const preview = (page: Page, id: number) => row(page, id).locator('.text-scope-body');
 const open = async (page: Page) => {
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, json: { error: 'No backend in this fixture' } }));
   await page.goto('/e2e/inbox-return/fixture.html#/inbox');
@@ -28,7 +28,7 @@ test('Enter or Space on the card\'s link opens it, and its focus rings the card'
   await open(page);
   // Opening a conversation reads it, which takes it off the Unread tab: one card per key.
   for (const [key, id] of [['Enter', 3], [' ', 7]] as const) {
-    const link = row(page, id).getByRole('link', { name: `Conversation ${id}`, exact: true });
+    const link = row(page, id).getByRole('link', { name: new RegExp(`^Conversation ${id}`) });
     const unfocused = await row(page, id).evaluate((card) => getComputedStyle(card).boxShadow);
     await link.focus();
     // Reach it from the keyboard, so the browser treats the focus as visible.
@@ -47,15 +47,17 @@ test('Enter or Space on the card\'s link opens it, and its focus rings the card'
   }
 });
 
-test('「Mark read」 marks the card read and stays on the Inbox', async ({ page }) => {
+test('「Mark read」 marks the row read on desktop hover and stays on the Inbox', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'phone marks read by swipe (covered in swipe-read.spec.ts)');
   await open(page);
+  await row(page, 4).hover();
   await row(page, 4).getByRole('button', { name: copy('workbench.inbox.markRead') }).click();
-  // On the Unread tab, the read card leaves the list; nothing navigated.
+  // On the Unread tab, the read row leaves the list; nothing navigated.
   await expect(row(page, 4)).toHaveCount(0);
   await expect(page.getByTestId('chat-detail')).toHaveCount(0);
 });
 
-test('a drag that selects preview text selects, and does not open', async ({ page, isMobile }) => {
+test('a mouse drag across a row does not open it', async ({ page, isMobile }) => {
   test.skip(isMobile, 'a mouse drag; a long press on a touch screen fires no click');
   await open(page);
   await preview(page, 5).scrollIntoViewIfNeeded();
@@ -64,7 +66,6 @@ test('a drag that selects preview text selects, and does not open', async ({ pag
   await page.mouse.down();
   await page.mouse.move(box.x + box.width * 0.6, box.y + 6, { steps: 8 });
   await page.mouse.up();
-  expect(await page.evaluate(() => window.getSelection()?.toString().length ?? 0)).toBeGreaterThan(0);
   await page.waitForTimeout(200);
   await expect(page.getByTestId('chat-detail')).toHaveCount(0);
 });
@@ -88,7 +89,8 @@ test('the card sinks as a surface under the pointer, and stays still while 「Ma
     return scale;
   };
   expect(await scaleWhilePressing(preview(page, 6))).toBe('0.97');
-  // Not sunk (its press scale is held at 1) while the control inside is the one pressed.
+  // Hover reveals 「Mark read」 in the time's place; pressing it holds press-scale at 1.
+  await card.hover();
   expect(['none', '1']).toContain(await scaleWhilePressing(card.getByRole('button', { name: copy('workbench.inbox.markRead') })));
   await page.emulateMedia({ reducedMotion: 'reduce' });
   expect(await scaleWhilePressing(preview(page, 6))).toBe('none');

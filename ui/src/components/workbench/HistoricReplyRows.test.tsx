@@ -83,7 +83,6 @@ const inboxValue = {
   unreadLoaded: true,
   totalUnread: 0,
   unreadSessions: 0,
-  unreadByCategory: { bots: 0, sessions: 0 },
   badgeTotal: 0,
   nextCursor: null,
   feedStatus: 'loaded',

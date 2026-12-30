@@ -35,6 +35,10 @@ export const isAgentRenderedNotice = (message: {
 // becomes transcript-visible exactly once: when the flush mints it ``annotation``.
 export const isTranscriptMessage = (message: { type: string }): boolean => specFor(message.type).transcript;
 
+/** What woke an Agent, drawn as its trigger. A partner's main chat leaves it out with "Hide details" on; the server
+ *  counts its pages by the same line of the catalog (``storage/messages_service.py``: ``shown_types``). */
+export const isDetailMessage = (message: { type: string }): boolean => specFor(message.type).render === 'harness';
+
 type TerminalMessageCandidate = {
   type: string;
   metadata?: Record<string, unknown> | null;
@@ -81,6 +85,14 @@ export function isConversationResetNotice(message: {
   return isNotifyMessageType(message.type) && message.metadata?.event === 'conversation_reset';
 }
 
+/** In a partner's topic: it went back to a restore point and no longer remembers what was said here after it. */
+export function isContextReturnedNotice(message: {
+  type: string;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return isNotifyMessageType(message.type) && message.metadata?.event === 'context_returned';
+}
+
 export function isBotProfileChangedNotice(message: {
   type: string;
   author?: string | null;
@@ -90,6 +102,20 @@ export function isBotProfileChangedNotice(message: {
     isNotifyMessageType(message.type)
     && message.author === 'system'
     && message.metadata?.event === 'bot_profile_changed'
+  );
+}
+
+/** In a partner's main chat: a topic was opened or ended. The row names it in ``content.references``. */
+export function isTopicLifecycleNotice(message: {
+  type: string;
+  author?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  const event = message.metadata?.event;
+  return (
+    isNotifyMessageType(message.type)
+    && message.author === 'system'
+    && (event === 'topic_opened' || event === 'topic_ended')
   );
 }
 
@@ -105,10 +131,31 @@ export function isBackendFailureNotice(
     && !!metadata.failure_id;
 }
 
+export function isModelAuthExpiredNotice(
+  message: TerminalAgentMessageCandidate & { source?: string | null },
+): boolean {
+  return message.type === 'notify'
+    && message.author === 'agent'
+    && message.source === 'agent'
+    && message.metadata?.event === 'model_auth_expired';
+}
+
+/** Something about his Contacts for the owner: it waits for his answer, or an Avibe nobody here knows has written for the first time
+ *  (`core/mail_key_notices.py`). */
+export function isContactNotice(
+  message: TerminalAgentMessageCandidate & { source?: string | null },
+): boolean {
+  return message.type === 'notify'
+    && message.author === 'agent'
+    && message.source === 'agent'
+    && (message.metadata?.event === 'contact_request' || message.metadata?.event === 'first_letter');
+}
+
 // This is action eligibility, not transcript visibility. The server additionally
 // rechecks the durable failed-Turn boundary and current Session authority. A
 // Turn whose running commands continue as Watches (``watch_ids``) is not retried:
-// that would run them twice.
+// that would run them twice. A message that never reached the program
+// (``input_unsent``) stands in the chat as not sent and is sent again from there.
 export function isRetryableFailureNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {
@@ -117,6 +164,7 @@ export function isRetryableFailureNotice(
     && typeof metadata?.turn_id === 'string'
     && !!metadata.turn_id
     && !metadata.detached
+    && !metadata.input_unsent
     && !(Array.isArray(metadata.watch_ids) && metadata.watch_ids.length > 0);
 }
 

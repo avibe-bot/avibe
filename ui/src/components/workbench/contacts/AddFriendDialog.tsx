@@ -1,22 +1,22 @@
-// 「加为好友」 (Add friend) dialog (`spec-contacts.md`: add, add-not-found, add-off, add-already, add-own, add-mail).
-// Debounced 500 ms `find` lookup (one at a time, stale answers discarded, retry button on `later`/`limit`),
-// optional 64-char name, 100-char plain-text note, 「打开它」 for known entries, and address-bound
-// `confirm` round-trip so a late answer can never confirm or close a different draft.
+// 「加进通讯录」 (Add to Contacts) dialog. Debounced 500 ms `find` lookup (one at a time, stale answers discarded, retry button on
+// `later`/`limit`), optional 64-char name and 200-char note, 「打开它」 for known entries, and address-bound `confirm` round-trip so a late answer can
+// never confirm or close a different draft. One tap adds, whatever kind of address it is: nobody is asked, and nobody is told.
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Check, Info, TriangleAlert, UserPlus } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import {
   FRIEND_NAME_MAX_LENGTH,
-  FRIEND_NOTE_MAX_LENGTH,
+  FRIEND_REMARK_MAX_LENGTH,
   type FriendFindResult,
   type FriendKnownKind,
   type FriendsRefusal,
-  type LetterSentRequest,
+  type LetterFriend,
 } from '@/components/workbench/letters/friendsApi';
-import { PAIR_AVIBE_HREF } from '@/components/workbench/letters/partnerMailboxApi';
+import { AVIBE_MAIL_SUFFIX, PAIR_AVIBE_HREF } from '@/components/workbench/letters/partnerMailboxApi';
 import type {
   FriendsActionResult,
   FriendsFindActionResult,
@@ -28,7 +28,7 @@ import { ContactsActionLink } from './contactsPrimitives';
 import {
   formatFriendsRefusal,
   sanitizeFriendNameInput,
-  sanitizeFriendNoteInput,
+  sanitizeFriendRemarkInput,
   sanitizeStrangerName,
 } from './friendsModel';
 
@@ -50,16 +50,23 @@ type AddRefusalState = {
 
 export interface AddFriendDialogProps {
   open: boolean;
+  /** Filled in as it opens, e.g. from a stranger's letter. */
+  initialAddress?: string;
+  /** The letter it was opened from: he adds whoever wrote that one, and by now somebody else may have the address. */
+  letter?: string;
   onOpenChange: (open: boolean) => void;
   submitting?: boolean;
   onFindFriend?: (address: string, signal?: AbortSignal) => Promise<FriendsFindActionResult>;
   onAddFriend: (input: {
     address: string;
     name?: string;
-    note?: string;
+    remark?: string;
     confirmed?: boolean;
-  }) => Promise<FriendsActionResult<LetterSentRequest>>;
-  onAdded?: (entry: LetterSentRequest) => void;
+    letter?: string;
+  }) => Promise<FriendsActionResult<LetterFriend>>;
+  onAdded?: (entry: LetterFriend) => void;
+  /** Ordinary mail comes in here, so an ordinary address can be added. */
+  ordinary?: boolean;
   onOpenKnown?: (target: { kind: FriendKnownKind; id: string }) => void;
   /** SPA navigator (passes `settingsOverlayContinuationState` for Settings links). */
   onNavigate?: (href: string) => void;
@@ -68,8 +75,6 @@ export interface AddFriendDialogProps {
 const preventComposingEnter = (event: KeyboardEvent<HTMLInputElement>) => {
   if (event.key === 'Enter' && isComposingKey(event)) event.preventDefault();
 };
-
-const AVIBE_MAIL_SUFFIX = '.avibe.email';
 
 function splitAddressHalves(trimmed: string): { local: string; avibe: string; isEmail: boolean } | null {
   const at = trimmed.indexOf('@');
@@ -87,21 +92,24 @@ function splitAddressHalves(trimmed: string): { local: string; avibe: string; is
 
 export function AddFriendDialog({
   open,
+  initialAddress = '',
+  letter,
   onOpenChange,
   submitting = false,
   onFindFriend,
   onAddFriend,
   onAdded,
+  ordinary = false,
   onOpenKnown,
   onNavigate,
 }: AddFriendDialogProps) {
   const { t } = useTranslation();
   const addressId = useId();
   const nameId = useId();
-  const noteId = useId();
-  const [address, setAddress] = useState('');
+  const remarkId = useId();
+  const [address, setAddress] = useState(initialAddress);
   const [name, setName] = useState('');
-  const [note, setNote] = useState('');
+  const [remark, setRemark] = useState('');
   const [refusalState, setRefusalState] = useState<AddRefusalState | null>(null);
   const [findState, setFindState] = useState<FindLookupState>({ status: 'idle' });
   const [findRetryNonce, setFindRetryNonce] = useState(0);
@@ -111,6 +119,7 @@ export function AddFriendDialog({
   const findAbortRef = useRef<AbortController | null>(null);
   const submitSeqRef = useRef(0);
   const onFindRef = useRef(onFindFriend);
+  const ordinaryRef = useRef(ordinary);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -125,7 +134,8 @@ export function AddFriendDialog({
 
   useEffect(() => {
     onFindRef.current = onFindFriend;
-  }, [onFindFriend]);
+    ordinaryRef.current = ordinary;
+  }, [ordinary, onFindFriend]);
 
   // Debounced 500ms lookup: one in flight at a time, any late answer for older words is discarded.
   useEffect(() => {
@@ -157,7 +167,7 @@ export function AddFriendDialog({
         setFindState({ status: 'incomplete', query: trimmed });
         return;
       }
-      if (halves.isEmail) {
+      if (halves.isEmail && !ordinaryRef.current) {
         setFindState({ status: 'email', query: trimmed });
         return;
       }
@@ -197,7 +207,7 @@ export function AddFriendDialog({
       findAbortRef.current = null;
       setAddress('');
       setName('');
-      setNote('');
+      setRemark('');
       setRefusalState(null);
       setFindState({ status: 'idle' });
       setFindRetryNonce(0);
@@ -219,9 +229,12 @@ export function AddFriendDialog({
       : null;
   const isChecking = findState.status === 'checking' && findState.query === trimmedAddress;
 
-  const submitRequest = async (confirmed = false) => {
+  const person = currentFind?.result === 'outside' ? currentFind : null;
+  const canAdd = person !== null || currentFind?.result === 'found';
+
+  const submit = async (confirmed = false) => {
     if (!trimmedAddress || submitting) return;
-    if (onFindFriend && currentFind?.result !== 'found') return;
+    if (onFindFriend && !canAdd) return;
     // A changed-key confirmation belongs strictly to the exact address it was given for.
     const submittedAddress = confirmed ? activeRefusal?.address : trimmedAddress;
     if (!submittedAddress) return;
@@ -232,12 +245,13 @@ export function AddFriendDialog({
     const seq = ++submitSeqRef.current;
     setRefusalState(null);
     const cleanedName = sanitizeFriendNameInput(name).trim();
-    const cleanedNote = sanitizeFriendNoteInput(note).trim();
+    const cleanedRemark = sanitizeFriendRemarkInput(remark).trim();
     const res = await onAddFriend({
-      address: submittedAddress,
+      address: person?.address ?? submittedAddress,
       ...(cleanedName ? { name: cleanedName } : {}),
-      ...(cleanedNote ? { note: cleanedNote } : {}),
+      ...(cleanedRemark ? { remark: cleanedRemark } : {}),
       ...(confirmed ? { confirmed: true } : {}),
+      ...(letter && submittedAddress === initialAddress.trim() ? { letter } : {}),
     });
     if (!mountedRef.current || seq !== submitSeqRef.current) return;
     if (res.ok) {
@@ -260,30 +274,36 @@ export function AddFriendDialog({
       onOpenKnown(target);
       return;
     }
-    void submitRequest(false);
+    void submit(false);
   };
 
   // Compute live lookup status line under the address field.
-  let findLine: { text: string; tone: 'ok' | 'plain'; canRetry?: boolean } | null = null;
+  // What the look-up found, in the form of a letter's line of facts: a sign, then the words. Mint for a place
+  // that is there, gold for a warning; `sign: false` for what is no finding (still looking, or how to write it).
+  let findLine: { text: string; tone: 'ok' | 'plain' | 'warning'; sign?: false; canRetry?: boolean } | null = null;
   if (isChecking) {
-    findLine = { text: t('contacts.mailFriends.add.findChecking'), tone: 'plain' };
+    findLine = { text: t('contacts.mailFriends.add.findChecking'), tone: 'plain', sign: false };
   } else if (findState.status === 'incomplete' && findState.query === trimmedAddress) {
-    findLine = { text: t('contacts.mailFriends.add.findNeedBothHalves'), tone: 'plain' };
+    findLine = { text: t('contacts.mailFriends.add.findNeedBothHalves'), tone: 'plain', sign: false };
   } else if (findState.status === 'email' && findState.query === trimmedAddress) {
     findLine = { text: t('contacts.mailFriends.add.findEmailUnsupported'), tone: 'plain' };
   } else if (currentFind?.result === 'found') {
-    if (currentFind.same_owner === true) {
+    if (currentFind.former) {
+      findLine = {
+        text: t('contacts.mailFriends.add.formerAvibe', { avibe: currentFind.avibe }),
+        tone: 'warning',
+      };
+    } else if (currentFind.same_owner === true) {
       // Scene add-own: plain text (not green).
       findLine = { text: t('contacts.mailFriends.add.findOwn'), tone: 'plain' };
     } else {
       findLine = {
-        text: t('contacts.mailFriends.add.findFound', {
-          avibe: currentFind.avibe,
-          local: halves?.local ?? '',
-        }),
+        text: t('contacts.mailFriends.add.findFound', { avibe: currentFind.avibe }),
         tone: 'ok',
       };
     }
+  } else if (person) {
+    findLine = { text: t('contacts.mailFriends.add.findOutside'), tone: 'plain' };
   } else if (currentFind?.result === 'self') {
     findLine = { text: t('contacts.mailFriends.add.findSelf'), tone: 'plain' };
   } else if (currentFind?.result === 'known') {
@@ -295,10 +315,6 @@ export function AddFriendDialog({
         }),
         tone: 'plain',
       };
-    } else if (currentFind.kind === 'sent') {
-      findLine = { text: t('contacts.mailFriends.add.findKnownSent'), tone: 'plain' };
-    } else if (currentFind.kind === 'request') {
-      findLine = { text: t('contacts.mailFriends.add.findKnownRequest'), tone: 'plain' };
     } else {
       findLine = { text: t('contacts.mailFriends.add.findKnownBlocked'), tone: 'plain' };
     }
@@ -311,8 +327,13 @@ export function AddFriendDialog({
       }),
       tone: 'plain',
       canRetry,
+      // How an address is written is no finding, here as for an address with one half.
+      ...(currentFindRefusal.error === 'invalid_address' ? { sign: false as const } : {}),
     };
   }
+
+  const FindSign =
+    !findLine || findLine.sign === false ? null : findLine.tone === 'ok' ? Check : findLine.tone === 'warning' ? TriangleAlert : Info;
 
   const isConfirm = refusal?.error === 'confirm';
   const activePairRefusal =
@@ -324,12 +345,12 @@ export function AddFriendDialog({
 
   const isKnownWithOpener = currentFind?.result === 'known' && Boolean(onOpenKnown);
   const canSubmitAdd = onFindFriend
-    ? currentFind?.result === 'found' && !submitting
+    ? canAdd && !submitting
     : Boolean(trimmedAddress) && !submitting;
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-md" closeLabel={t('common.close')}>
         <DialogHeader>
           <DialogTitle>{t('contacts.mailFriends.add.title')}</DialogTitle>
         </DialogHeader>
@@ -356,15 +377,17 @@ export function AddFriendDialog({
               spellCheck={false}
               className="font-mono"
             />
-            {findLine ? (
+            {/* While the question below asks about the same thing, the line above it is silent: a warning stands once. */}
+            {findLine && !isConfirm ? (
               <div className="flex flex-wrap items-center gap-2">
                 <p
                   role="status"
                   className={cn(
-                    'text-xs leading-relaxed',
-                    findLine.tone === 'ok' ? 'text-mint-ink' : 'text-muted',
+                    'flex min-w-0 items-start gap-2 text-xs leading-relaxed [overflow-wrap:anywhere]',
+                    findLine.tone === 'ok' ? 'text-mint-ink' : findLine.tone === 'warning' ? 'text-gold-ink' : 'text-muted',
                   )}
                 >
+                  {FindSign ? <FindSign aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /> : null}
                   {findLine.text}
                 </p>
                 {findLine.canRetry ? (
@@ -381,6 +404,7 @@ export function AddFriendDialog({
                 ) : null}
               </div>
             ) : null}
+            {canAdd && !isConfirm ? <p className="text-xs leading-relaxed text-muted">{t('contacts.mailFriends.add.whatItDoes')}</p> : null}
           </div>
 
           <div className="flex flex-col gap-1.5">
@@ -397,26 +421,27 @@ export function AddFriendDialog({
                 if (refusal?.error === 'invalid_request') setRefusalState(null);
               }}
               onKeyDown={preventComposingEnter}
-              placeholder={t('contacts.mailFriends.add.namePlaceholder')}
+              placeholder={(person?.name && sanitizeStrangerName(person.name).trim()) || t('contacts.mailFriends.add.namePlaceholder')}
             />
           </div>
 
+          {/* The very note of 「改名字和备注」, by the same rules. */}
           <div className="flex flex-col gap-1.5">
-            <label htmlFor={noteId} className="text-xs font-medium text-muted">
-              {t('contacts.mailFriends.add.noteLabel')}
+            <label htmlFor={remarkId} className="text-xs font-medium text-muted">
+              {t('contacts.mailFriends.edit.remarkLabel')}
             </label>
             <Input
-              id={noteId}
-              value={note}
+              id={remarkId}
+              value={remark}
               disabled={submitting}
-              maxLength={FRIEND_NOTE_MAX_LENGTH}
+              maxLength={FRIEND_REMARK_MAX_LENGTH}
               onChange={(event) => {
-                setNote(sanitizeFriendNoteInput(event.target.value));
+                setRemark(sanitizeFriendRemarkInput(event.target.value));
                 if (refusal?.error === 'invalid_request') setRefusalState(null);
               }}
               onKeyDown={preventComposingEnter}
-              placeholder={t('contacts.mailFriends.add.notePlaceholder')}
             />
+            <p className="text-xs leading-relaxed text-muted">{t('contacts.mailFriends.edit.footnote')}</p>
           </div>
 
           {isConfirm ? (
@@ -424,8 +449,8 @@ export function AddFriendDialog({
               role="alert"
               className="flex flex-col gap-2.5 rounded-xl border border-gold/40 bg-field px-3.5 py-3"
             >
-              <p className="text-xs leading-relaxed text-gold-ink">
-                {t('contacts.mailFriends.add.confirmKeyChanged')}
+              <p className="whitespace-pre-line text-xs leading-relaxed text-gold-ink">
+                {formatFriendsRefusal(refusal, t, { context: 'add' })}
               </p>
               <div className="flex items-center gap-2">
                 <Button
@@ -433,7 +458,7 @@ export function AddFriendDialog({
                   variant="brand"
                   size="sm"
                   disabled={submitting}
-                  onClick={() => void submitRequest(true)}
+                  onClick={() => void submit(true)}
                 >
                   {t('contacts.mailFriends.add.confirmSubmit')}
                 </Button>
@@ -481,6 +506,7 @@ export function AddFriendDialog({
               className="w-full"
               disabled={isKnownWithOpener ? false : !canSubmitAdd}
             >
+              {isKnownWithOpener ? null : <UserPlus aria-hidden="true" />}
               {isKnownWithOpener
                 ? t('contacts.mailFriends.add.openExisting')
                 : submitting
@@ -489,9 +515,6 @@ export function AddFriendDialog({
             </Button>
           ) : null}
 
-          <p className="text-xs leading-relaxed text-muted">
-            {t('contacts.mailFriends.add.footer')}
-          </p>
         </form>
       </DialogContent>
     </Dialog>

@@ -221,6 +221,9 @@ async def test_busy_receipt_bounds_only_the_caller(managers, monkeypatch, person
             if person and accepted:
                 result = await manager.cancel(SID, person_stop=True)
                 assert result == {"ok": True, "session_id": SID, "status": "cancel_requested", "interrupt_accepted": True}
+            elif person:
+                result = await manager.cancel(SID, person_stop=True)
+                assert not result["ok"] and result["code"] == "stop_unknown"
             else:
                 with pytest.raises(OperationalError) as busy:
                     await manager.cancel(SID, person_stop=person)
@@ -421,6 +424,9 @@ async def test_not_active_during_shutdown_is_confirmed_and_consumed_on_restart(m
     await restarted.recover_durable_delivery_state(SID, service_restart=True)
     turn = _turn(engine, tid)
     assert (turn["state"], turn["terminal_outcome"], turn["settled_by"]) == ("terminal", "canceled", "adapter_not_active")
+    from tests.test_person_stop_row import _rows
+    with engine.connect() as conn:
+        assert len(_rows(conn)) == 1
     assert len(starts) == 1 and result["ok"] and result["status"] == "cancel_requested"
 
 

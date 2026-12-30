@@ -205,9 +205,12 @@ def test_no_creation_grant_on_import_reload_im_edits_or_ambient_authority(store,
     with pytest.raises(InstanceAuthorizationError):
         manager.set_channel_routing("prior", RoutingSettings(bot_handle="main"))
     # CLI/socket/tool invocation authority (even Owner) isn't an explicit Web principal.
+    from vibe.authorization import AuthorizationContext
+
+    viewer = AuthorizationContext(instance_role="viewer", is_remote=True, subject="sub-v")
     injected = {"platform": "slack", "new_dm_key": "slack::prior", "new_dm_keys": ["slack::prior"]}
     with invocation_authority(OWNER):
-        for caller in (None, MEMBER):
+        for caller in (None, viewer):
             with pytest.raises(InstanceAuthorizationError):
                 api.patch_scope_settings({**injected, "scope": "user", "id": "prior", "expected_agent_name": None,
                                           "expected_bot_handle": None, "changes": {"routing": {"bot_handle": "main"}}},

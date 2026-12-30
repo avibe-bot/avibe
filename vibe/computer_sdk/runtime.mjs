@@ -156,15 +156,15 @@ function validateEndpoint(endpoint) {
   if (
     endpoint.transport === "unix" &&
     typeof endpoint.socket_path === "string" &&
-    endpoint.socket_path
+    endpoint.socket_path &&
+    !endpoint.headers && !endpoint.instance_id && !endpoint.instance_header
   ) {
     return;
   }
   if (
-    endpoint.transport === "tcp" &&
-    typeof endpoint.host === "string" &&
-    Number.isInteger(endpoint.port) &&
-    endpoint.port > 0 &&
+    ((endpoint.transport === "unix" && typeof endpoint.socket_path === "string" && endpoint.socket_path) ||
+      (endpoint.transport === "tcp" && typeof endpoint.host === "string" &&
+        Number.isInteger(endpoint.port) && endpoint.port > 0)) &&
     endpoint.headers &&
     typeof endpoint.headers === "object" &&
     typeof endpoint.instance_id === "string" &&
@@ -408,7 +408,7 @@ async function postJson(requestPath, requestPayload, requestOptions = {}) {
   const encoded = Buffer.from(JSON.stringify(payload));
   const endpoint = state.endpoint;
   const headers = {
-    ...(endpoint.transport === "tcp" ? endpoint.headers : {}),
+    ...endpoint.headers,
     "Content-Type": "application/json",
     "Content-Length": String(encoded.length),
     Connection: "keep-alive",
@@ -446,7 +446,17 @@ async function postJson(requestPath, requestPayload, requestOptions = {}) {
     let request;
     try {
       request = http.request(transportOptions, (response) => {
-        if (endpoint.transport === "tcp") {
+        if (response.statusCode === 401) {
+          response.resume();
+          settle(
+            reject,
+            controllerFault("controller_unavailable", "The controller is unreachable.", {}, {
+              controllerPayload: { dispatched: false },
+            }),
+          );
+          return;
+        }
+        if (endpoint.instance_header) {
           const actual = response.headers[endpoint.instance_header.toLowerCase()];
           if (actual !== endpoint.instance_id) {
             response.resume();

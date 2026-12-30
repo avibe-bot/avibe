@@ -5,7 +5,7 @@ import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
 import { canBringDesktopAppForward, desktopDragRegion, isDesktopShell, isNativeAppWindow } from '../lib/desktopShell';
-import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, FolderTree, Grid2x2, Inbox, KeyRound, LayoutGrid, LoaderCircle, RotateCcw, RotateCw, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -20,6 +20,7 @@ import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { NewSessionSheetContext, type OpenNewSessionSheet } from '../context/NewSessionSheetContext';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus, type RuntimeManager } from '../context/ApiContext';
+import { WorkbenchInboxActionsContext } from '../context/WorkbenchInboxContext';
 import { useStatus } from '../context/StatusContext';
 import { PendingVaultRequestsProvider } from '../context/PendingVaultRequestsProvider';
 import { PendingDeviceRequestsProvider } from '../context/PendingDeviceRequestsProvider';
@@ -68,6 +69,7 @@ import { hasNativeCapability } from '../lib/native';
 import { onPageReactivated } from '../lib/pageActivity';
 import { adoptPersistedLanguage } from '../lib/useLanguageSelection';
 import { isInstanceOwnerOnlyPath, isOwnerOnlyPath } from '../lib/adminNavigation';
+import { firstAbilityPath, isAbilityPath, isAbilityRouteDenied } from '../lib/abilityEntries';
 import { useSettingsResumePath } from '../lib/settingsSectionMemory';
 import {
   closeSettingsOverlay,
@@ -667,8 +669,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     capabilities.is_instance_owner,
   );
   const api = useApi();
+  const inboxActions = useContext(WorkbenchInboxActionsContext);
   const location = useLocation();
   const navigate = useNavigate();
+  const lastPathnameRef = useRef(location.pathname);
+  useEffect(() => {
+    if (lastPathnameRef.current === location.pathname) return;
+    lastPathnameRef.current = location.pathname;
+    inboxActions?.commitMarkAllRead();
+  }, [inboxActions, location.pathname]);
   const settingsOverlayOrigin = useSettingsOverlayOrigin(location);
   // Settings owns the foreground surface, even while a retained Workbench
   // origin stays mounted behind it. Keep this distinction at the shell boundary
@@ -880,11 +889,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     && capabilities.can_use_show_pages;
   const localSystemPath = isOwnerOnlyPath(location.pathname);
   const instanceOwnerPath = isInstanceOwnerOnlyPath(location.pathname);
-  const resourceUseDenied =
-    (location.pathname.startsWith('/agents') && !capabilities.can_use_agents) ||
-    (location.pathname.startsWith('/harness') && !capabilities.can_chat) ||
-    (location.pathname.startsWith('/skills') && !capabilities.can_use_skills) ||
-    (location.pathname.startsWith('/vaults') && !capabilities.can_use_vault_secrets);
+  const resourceUseDenied = isAbilityRouteDenied(location.pathname, capabilities);
   const appAccessDenied = location.pathname.startsWith('/apps/') && !canUseDock && !canUseShowPageApp;
   if (
     (localSystemPath && !capabilities.can_manage_instance) ||
@@ -929,6 +934,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // is the main Bot for the Owner and the new-session ＋ for everyone else
   // (WorkbenchMobileTabBar). Capabilities routes to Agents and stays active
   // across the four capability pages.
+  const abilityTabTo = firstAbilityPath(capabilities);
   const workbenchTabs: ShellNavItem[] = [
     { to: '/inbox', label: t('nav.inbox'), icon: Inbox },
     {
@@ -937,11 +943,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       icon: FolderTree,
       match: (p: string) => isWorkbenchTabPath(p, topicListEnabled),
     },
-    ...(capabilities.can_use_agents || capabilities.can_use_skills || capabilities.can_use_vault_secrets ? [{
-      to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
+    ...(abilityTabTo ? [{
+      to: abilityTabTo,
       label: t('nav.capabilities'),
       icon: LayoutGrid,
-      match: (p: string) => ['/agents', '/balance', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
+      match: isAbilityPath,
     }] : []),
     // Apps (§7.1b): replaces the old 更多 route tab. Tapping toggles the Dock
     // drawer (the mobile Dock) rather than navigating; `grid-2x2` distinguishes
@@ -1026,18 +1032,32 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         On phones (< md), the page glow lives on this non-scrolling viewport shell rather
         than on the overflow-y-auto <main>: iOS WebKit repaints fixed backgrounds on an
         accelerated overflow scroller into its scrolled-contents layer sized to scrollHeight
-        and cropped to the padded content bounds, creating visible side seams. */}
+        and cropped to the padded content bounds, creating visible side seams.
+        On desktop (md+), console/settings glows render on a dedicated `-z-10` fixed
+        viewport backdrop below so `<main>` stays free of `background-attachment: fixed`;
+        keeping this outer shell transparent on `md+` when glowing lets that backdrop
+        shine through without creating a new stacking context. */}
     <div
       className={clsx(
         'flex h-[var(--app-shell-h)] flex-col overflow-hidden text-foreground',
         pageGlow === 'settings'
-          ? 'max-md:page-glow-settings md:bg-background'
+          ? 'max-md:page-glow-settings'
           : pageGlow === 'console'
-            ? 'max-md:page-glow-console md:bg-background'
+            ? 'max-md:page-glow-console'
             : 'bg-background',
         !chromeless && 'md:block md:h-auto md:min-h-screen md:overflow-visible'
       )}
     >
+      {(pageGlow === 'console' || pageGlow === 'settings') && (
+        <div
+          aria-hidden="true"
+          data-app-shell-glow={pageGlow}
+          className={clsx(
+            'pointer-events-none fixed inset-0 -z-10 hidden md:block',
+            pageGlow === 'settings' ? 'page-glow-settings' : 'page-glow-console',
+          )}
+        />
+      )}
       <ConfigRecoveryNotice config={config} />
       {/* Windows cover the sidebar (z-10 < z-20). AppsLauncher portals its button and Dock
           above the window layer so app switching remains reachable even when maximized. */}
@@ -1224,18 +1244,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           !chromeless && (bottomNavVisible ? 'pb-[var(--mobile-nav-clearance)]' : 'pb-0'),
           // The Workbench home draws on flat $--background. The console
           // aurora stays with the rest of its page family (Agents, Skills,
-          // Harness, Vaults, Inbox, chat), so this is scoped to `/` alone and
-          // repaints nothing else. `bg-background` rather than no class at all:
-          // the flatness is the decision, and a computed `background-image: none`
-          // is what a test can hold it to. Below md the non-scrolling shell
-          // above owns the aurora so `<main>` stays transparent while scrolling.
-          pageGlow === 'settings'
-            ? 'md:page-glow-settings'
-            : pageGlow === 'flat'
-              ? 'bg-background'
-              : pageGlow === 'console'
-                ? 'md:page-glow-console'
-                : undefined
+          // Harness, Vaults, Inbox, chat) via the fixed viewport backdrop above
+          // on desktop and the non-scrolling shell below md, so `<main>` stays
+          // transparent while scrolling and never uses `background-attachment: fixed`.
+          // `bg-background` on flat `/` rather than no class at all: the flatness
+          // is the decision, and a computed `background-image: none` is what a
+          // test can hold it to.
+          pageGlow === 'flat' ? 'bg-background' : undefined
         )}
       >
         <MacOSLoginSessionNotice

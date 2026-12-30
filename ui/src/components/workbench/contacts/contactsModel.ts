@@ -14,7 +14,7 @@ export const CONTACTS_ROSTER_RETRY_MS = 60_000;
 
 export type BotActivityFields = Pick<
   Bot,
-  'line' | 'line_set_at' | 'last_turn_failed' | 'last_turn_error'
+  'line' | 'line_set_at' | 'matters' | 'last_turn_failed' | 'last_turn_error'
 >;
 
 export type TimedBotCard = {
@@ -36,7 +36,6 @@ export type PartnerListRowModel = {
 };
 
 export type WaitsRowModel = {
-  alert?: string;
   value?: string;
   href: string;
   loading?: boolean;
@@ -52,9 +51,18 @@ export type PartnerCardOwnLine = {
   when: string | null;
 };
 
+/** One thing it has in hand: its name, where it stands, and since when these words stand. */
+export type PartnerCardMatter = { name: string; line: string; when: string | null };
+
+/** `shown`: how many of them stand there at once, the newest words first. The rest opens in place. */
+export type PartnerCardMattersModel = { items: PartnerCardMatter[]; shown: number };
+
 export type PartnerCardInterruptModel =
   | { kind: 'written'; text: string; when: string | null }
   | { kind: 'empty' };
+
+/** What it waits for by name: for whom in one line, its own words for then, and the way to the message he has to answer. */
+export type PartnerCardNextRow = { name: string; line: string; message: string; answerHref: string | null };
 
 export type PartnerCardWaitsModel = {
   items: BotCardWait[];
@@ -76,7 +84,9 @@ export type PartnerCardModel = {
   settingsHref: string | null;
   failedTurn: PartnerCardFailedTurn | null;
   doing: PartnerCardOwnLine | null;
+  matters: PartnerCardMattersModel | null;
   interrupt: PartnerCardInterruptModel | null;
+  next: PartnerCardNextRow[];
   waits: PartnerCardWaitsModel | null;
   running: PartnerCardRunningModel | null;
 };
@@ -94,6 +104,7 @@ const TURN_ERROR_CODE_KEYS: Readonly<Record<string, TranslationKey>> = {
   request_refused: 'chat.failureDetails.reason.request_refused',
   model_unavailable: 'chat.failureDetails.reason.model_unavailable',
   credential_revoked: 'chat.failureDetails.reason.credential_revoked',
+  credential_unreadable: 'chat.failureDetails.reason.credential_unreadable',
   balance_exhausted: 'chat.failureDetails.reason.balance_exhausted',
   account_banned: 'chat.failureDetails.reason.account_banned',
   plan_excludes_product: 'chat.failureDetails.reason.plan_excludes_product',
@@ -210,6 +221,8 @@ export function createGatheredRefresh(
   };
 }
 
+const MATTERS_AT_ONCE = 5;
+
 // ----- Shared activity reconciliation (row & card agree on the newer read) -----
 
 /**
@@ -227,6 +240,7 @@ export function selectNewerActivity(
   const cardHasActivity =
     card.line !== undefined ||
     card.line_set_at !== undefined ||
+    card.matters !== undefined ||
     card.last_turn_failed !== undefined ||
     card.last_turn_error !== undefined;
   if (!cardHasActivity) return partner;
@@ -234,6 +248,7 @@ export function selectNewerActivity(
     return {
       line: card.line !== undefined ? card.line : partner.line,
       line_set_at: card.line_set_at !== undefined ? card.line_set_at : partner.line_set_at,
+      matters: card.matters ?? partner.matters,
       last_turn_failed: card.last_turn_failed !== undefined ? card.last_turn_failed : partner.last_turn_failed,
       last_turn_error: card.last_turn_error !== undefined ? card.last_turn_error : partner.last_turn_error,
     };
@@ -323,7 +338,7 @@ function resolveVisiblePartnerRole(
  * 4. Nothing
  */
 export function resolvePartnerRowLine(
-  partner: Pick<Bot, 'role' | 'builtin' | 'line' | 'line_set_at' | 'last_turn_failed'>,
+  partner: Pick<Bot, 'role' | 'builtin' | 'line' | 'line_set_at' | 'matters' | 'last_turn_failed'>,
   t: TFunction,
   now: number,
   options?: { includeRole?: boolean },
@@ -335,15 +350,10 @@ export function resolvePartnerRowLine(
     };
   }
 
+  // Written more than a day ago, it is no longer what the partner is doing now: the row reads as if there were none.
+  // What it has in hand by name it has until it says otherwise.
   const ownLine = typeof partner.line === 'string' ? normalizeSingleLine(partner.line) : '';
-  if (ownLine) {
-    if (isOlderThanOneDay(partner.line_set_at, now)) {
-      const age = formatRelativeTimestamp(partner.line_set_at, t, now);
-      return {
-        text: age ? `${age} · ${ownLine}` : ownLine,
-        tone: 'default',
-      };
-    }
+  if (ownLine && (partner.matters?.length || !isOlderThanOneDay(partner.line_set_at, now))) {
     return { text: ownLine, tone: 'default' };
   }
 
@@ -382,30 +392,10 @@ export function buildPartnerListRows(
 }
 
 /**
- * Sentence under the Contacts title:
- * - Reader cannot read waits, count has not been read yet, or last re-read failed (`stale`): no line (`undefined`).
- * - At least one failing timer (`problem > 0`): "N 个定时出了问题。" / "N timers have a problem.".
- * - Count read with no failing timers (`problem === 0`): "没有新的事。" / "Nothing new.".
- */
-export function resolveContactsHeaderState(
-  counts: HarnessWaitsCounts | null | undefined,
-  canReadWaits: boolean,
-  t: TFunction,
-  options?: { stale?: boolean },
-): string | undefined {
-  if (!canReadWaits || options?.stale) return undefined;
-  const problem = counts?.problem;
-  if (typeof problem !== 'number' || !Number.isFinite(problem)) return undefined;
-  if (problem > 0) {
-    return t('contacts.header.problemWaits', { count: problem });
-  }
-  return t('contacts.header.nothingNew');
-}
-
-/**
  * Summary row for "定时和等待" at the bottom of the Contacts list.
  * Returns null when the reader may not read waits.
  * Missing counts stay unknown (`value: undefined`), never fabricated as "0" or "没有".
+ * How many timers have a problem is not said here (owner, 2026-12-27): the page behind the row shows it.
  */
 export function resolveWaitsRowSummary(
   counts: HarnessWaitsCounts | null | undefined,
@@ -414,18 +404,12 @@ export function resolveWaitsRowSummary(
   options?: { loading?: boolean },
 ): WaitsRowModel | null {
   if (!canReadWaits) return null;
-  const problem = counts?.problem;
   const waiting = counts?.waiting;
-  const alert =
-    typeof problem === 'number' && Number.isFinite(problem) && problem > 0
-      ? t('contacts.waitsRow.problem', { count: problem })
-      : undefined;
   let value: string | undefined;
   if (typeof waiting === 'number' && Number.isFinite(waiting)) {
     value = waiting === 0 ? t('contacts.none') : String(waiting);
   }
   return {
-    alert,
     value,
     href: allWaitsPath(),
     loading: Boolean(options?.loading && value === undefined),
@@ -490,8 +474,22 @@ export function resolvePartnerCardModel({
       }
     : null;
 
-  const doingText = typeof activity.line === 'string' ? normalizeMultilinePlainText(activity.line) : '';
-  const doing: PartnerCardOwnLine | null = doingText
+  const inHand = activity.matters ?? [];
+  const matters: PartnerCardMattersModel | null = inHand.length
+    ? {
+        items: inHand.map((matter) => ({
+          name: normalizeSingleLine(matter.name),
+          line: normalizeSingleLine(matter.line),
+          when: formatRelativeTimestamp(matter.set_at, t, now),
+        })),
+        // By age alone nothing goes: a partner can work on a thing for days under the same words.
+        shown: Math.min(MATTERS_AT_ONCE, inHand.length),
+      }
+    : null;
+
+  // Beside its matters that line has nothing to say: it holds their names.
+  const doingText = !matters && typeof activity.line === 'string' ? normalizeMultilinePlainText(activity.line) : '';
+  const doing: PartnerCardOwnLine | null = doingText && !isOlderThanOneDay(activity.line_set_at, now)
     ? {
         text: doingText,
         when: formatRelativeTimestamp(activity.line_set_at, t, now),
@@ -511,6 +509,20 @@ export function resolvePartnerCardModel({
       allHref: partnerWaitsPath(sessionId),
     };
   }
+
+  const next: PartnerCardNextRow[] = (canReadWaits ? card?.next ?? [] : []).map((wait) => {
+    const who = wait.who?.handle
+      ? botDisplayName({ handle: wait.who.handle, display_name: wait.who.display_name ?? '', builtin: wait.who.handle === 'main' }, mainDefault)
+      : wait.who?.title?.trim() || t('workbench.untitledSession');
+    return {
+      name: normalizeSingleLine(wait.name),
+      line: wait.answer ? t('contacts.card.nextHis') : t('contacts.card.nextOn', { who, matter: wait.of }),
+      message: normalizeMultilinePlainText(wait.message),
+      answerHref: wait.answer
+        ? `/chat/${encodeURIComponent(wait.answer.session_id)}?msg=${encodeURIComponent(wait.answer.message_id)}`
+        : null,
+    };
+  });
 
   let running: PartnerCardRunningModel | null = null;
   if (
@@ -537,8 +549,10 @@ export function resolvePartnerCardModel({
     settingsHref,
     failedTurn,
     doing,
+    matters,
     // Server contract sends `when: null`; section stays hidden until the server supports writing one.
     interrupt: null,
+    next,
     waits,
     running,
   };

@@ -1,7 +1,7 @@
 import { ADDRESS_RETIRED_EVENT, handleAddressRetiredFrame } from '../addressRetired';
 import { announceExperimentsChanged } from '../experimentsChanged';
 import { setLiveSessionTitle } from '../liveSessionTitles';
-import { applyLocalStoreSessionActivity, recordLocalStoreStreamRow } from '../localStore';
+import { applyLocalStoreBotsChanged, applyLocalStoreSessionActivity, recordLocalStoreStreamRow } from '../localStore';
 import { reportRemoteAuthorizationState, type RemoteAuthorizationState } from '../remoteAuth';
 import { refreshVoiceConsent } from '../voiceConsent';
 import type { ApiTransport } from './transport';
@@ -60,10 +60,17 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
   });
 
   source.addEventListener('bots.changed', (e: MessageEvent) => {
-    const envelope = parseEnvelope<{ handle?: string }>(e.data);
+    const envelope = parseEnvelope<{ handle?: string; order_only?: boolean }>(e.data);
     if (!envelope) return;
+    const orderOnly = envelope.data?.order_only === true;
     // A Bot is Agent metadata (D1), so the Agents reads carry it too.
-    transport.clearReadCacheMatching((path) => path.startsWith('/api/bots') || path.startsWith('/api/agents'));
+    // Recency-only reorders (`order_only: true`, from user messages) do not change
+    // routes, so keep cached session routes warm instead of flashing a skeleton.
+    transport.clearReadCacheMatching((path) =>
+      path.startsWith('/api/bots')
+      || (!orderOnly && (path.startsWith('/api/agents') || path.startsWith('/api/sessions'))),
+    );
+    if (!orderOnly) applyLocalStoreBotsChanged(envelope.data?.handle);
     dispatch((handlers) => {
       handlers.onAny?.(envelope);
       handlers.onBotsChanged?.(envelope.data ?? {});
@@ -77,6 +84,26 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
     dispatch((handlers) => {
       handlers.onAny?.(envelope);
       handlers.onNotificationPreferencesChanged?.();
+    });
+  });
+
+  source.addEventListener('todos.changed', (e: MessageEvent) => {
+    const envelope = parseEnvelope<{ session_id?: string }>(e.data);
+    if (!envelope) return;
+    transport.clearReadCacheMatching((path) => path.startsWith('/api/todos'));
+    dispatch((handlers) => {
+      handlers.onAny?.(envelope);
+      handlers.onTodosChanged?.(envelope.data ?? {});
+    });
+  });
+
+  source.addEventListener('keeps.changed', (e: MessageEvent) => {
+    const envelope = parseEnvelope<Record<string, never>>(e.data);
+    if (!envelope) return;
+    transport.clearReadCacheMatching((path) => path.startsWith('/api/keeps'));
+    dispatch((handlers) => {
+      handlers.onAny?.(envelope);
+      handlers.onKeepsChanged?.();
     });
   });
 
@@ -140,6 +167,9 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
       }
       if (envelope.data.event === 'archived') {
         clearSessionDraftCaches(envelope.data.session_id);
+      }
+      if (envelope.data.event === 'archived' || envelope.data.event === 'restored') {
+        transport.clearReadCacheMatching((path) => path.startsWith('/api/archived-chats'));
       }
       applyLocalStoreSessionActivity(envelope.data);
     } else {
@@ -285,7 +315,7 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
   source.addEventListener('mail.friends.updated', (e: MessageEvent) => {
     const envelope = parseEnvelope<Record<string, unknown>>(e.data);
     if (!envelope) return;
-    transport.clearReadCacheMatching((path) => path.startsWith('/api/mail/friends'));
+    transport.clearReadCacheMatching((path) => path.startsWith('/api/mail/friends') || path.startsWith('/api/inbox'));
     dispatch((handlers) => {
       handlers.onAny?.(envelope);
       handlers.onFriendsUpdated?.();

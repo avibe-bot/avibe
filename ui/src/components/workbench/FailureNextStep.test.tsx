@@ -10,6 +10,7 @@ import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizatio
 import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import en from '../../i18n/en.json';
 import { FailureNextStep } from './FailureNextStep';
+import { defaultFriendsClient, FriendsApiError } from './letters/friendsApi';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -28,10 +29,14 @@ function ModelsPage() {
 
 type StepProps = Omit<Parameters<typeof FailureNextStep>[0], 'message'>;
 
-function mount(message: WorkbenchMessage, canManage: boolean, props: StepProps = {}) {
+function ContactsPage() {
+  return <output data-testid="contacts-search">{useLocation().search}</output>;
+}
+
+function mount(message: WorkbenchMessage, canManage: boolean, props: StepProps = {}, owner = false) {
   const authorization = {
-    remote: true, instanceKind: null, instanceRole: null,
-    capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: canManage },
+    remote: true, instanceKind: null, instanceRole: null, letters: owner,
+    capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: canManage, is_instance_owner: owner },
   };
   return render(
     <I18nextProvider i18n={i18n}>
@@ -40,6 +45,7 @@ function mount(message: WorkbenchMessage, canManage: boolean, props: StepProps =
           <Routes>
             <Route path="/chat/session" element={<FailureNextStep message={message} {...props} />} />
             <Route path="/settings/models" element={<ModelsPage />} />
+            <Route path="/contacts" element={<ContactsPage />} />
           </Routes>
         </MemoryRouter>
       </InstanceAuthorizationContext.Provider>
@@ -73,6 +79,39 @@ describe('FailureNextStep', () => {
     expect(container.textContent).toBe('');
   });
 
+  it.each([
+    ['one question leads to it', { event: 'contact_request', contact_request: 'req 7' }, 'Open Contacts', '?ask=req%207'],
+    ['several to all of them', { event: 'contact_request', contact_request: '' }, 'Open Contacts', ''],
+    ['a first letter to that letter', { event: 'first_letter', letter: 'l-3', address: 'pm@alex' }, 'Read the letter', '?view=mail&tab=strangers&open=l-3'],
+    ['several first letters to where they all lie', { event: 'first_letter', letter: '' }, 'Read the letters', '?view=mail&tab=strangers'],
+  ])('leads from a notice about his Contacts: %s', async (_, metadata, name, search) => {
+    mount({ ...refusal, text: 'Product wants to add vibey@rk: “https://evil.example”', metadata }, false, {}, true);
+    const button = await screen.findByRole('button', { name });
+    expect(document.querySelector('a')).toBeNull();
+    expect(screen.queryAllByRole('button', { name: 'Add to Contacts' })).toHaveLength(metadata.address ? 1 : 0);
+    fireEvent.click(button);
+    expect(screen.getByTestId('contacts-search').textContent).toBe(search);
+  });
+
+  it('takes whoever wrote for the first time into Contacts where the notice stands, and asks once more where its key is another one', async () => {
+    const add = vi.spyOn(defaultFriendsClient, 'addFriend')
+      .mockRejectedValueOnce(new FriendsApiError(409, { error: 'confirm', key_changed_on: '2026-12-29' }))
+      .mockResolvedValueOnce({} as never);
+    mount({ ...refusal, metadata: { event: 'first_letter', letter: 'l-3', address: 'pm@alex' } }, false, {}, true);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Contacts' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Its key is not the one you knew before');
+    fireEvent.click(screen.getByRole('button', { name: 'Add anyway' }));
+    expect((await screen.findByRole('status')).textContent).toBe('In Contacts');
+    expect(add.mock.calls).toEqual([[{ address: 'pm@alex', letter: 'l-3' }], [{ address: 'pm@alex', letter: 'l-3', confirmed: true }]]);
+    expect(screen.queryByRole('button', { name: 'Add to Contacts' })).toBeNull();
+  });
+
+  it('leads nobody there who cannot answer it', async () => {
+    const { container } = mount({ ...refusal, metadata: { event: 'contact_request', contact_request: 'req-7' } }, true);
+    await import('./letters/ContactNoticeStep');
+    expect(container.textContent).toBe('');
+  });
+
   // The Agent the session runs on was disabled: the notice offers to move to Vibey.
   const agentOff = {
     ...refusal,
@@ -94,5 +133,20 @@ describe('FailureNextStep', () => {
     cleanup();
     mount({ ...agentOff, content: { failure_retry: { state: 'accepted' } } } as WorkbenchMessage, true, { onRetry: vi.fn() });
     expect(screen.getByRole('button', { name: 'Switched to Vibey' })).toHaveProperty('disabled', true);
+  });
+
+  it('opens the named source or Models page for model_auth_expired notices without requiring failure_id', () => {
+    const authExpired = {
+      id: 'auth-1', session_id: 'ses-workspace-notices', type: 'notify', author: 'agent', source: 'agent',
+      text: 'The sign-in for Claude has expired. Sign in again to use it.', content: {},
+      metadata: { event: 'model_auth_expired', failure_next_step: 'models', failure_source_id: 'src-sub' },
+    } as WorkbenchMessage;
+    mount(authExpired, true);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Models' }));
+    expect(screen.getByTestId('models-search').textContent).toBe('?source=src-sub');
+    cleanup();
+    mount({ ...authExpired, metadata: { event: 'model_auth_expired', failure_next_step: 'models' } }, true);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Models' }));
+    expect(screen.getByTestId('models-search').textContent).toBe('');
   });
 });

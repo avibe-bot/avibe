@@ -10,7 +10,7 @@ from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
 from storage import migrations
-from storage.agent_messages import WrongAnswer, enqueue_message_run
+from storage.agent_messages import WrongAnswer, enqueue_message_run, reserve_number
 from storage.background import SQLiteBackgroundTaskStore
 from storage.background_turn_runs import run_update_event_transaction
 from storage.db import create_sqlite_engine
@@ -55,6 +55,27 @@ def test_one_counter_and_record_per_run_not_per_prompt(engine):
         assert all(run.prompt == "same prompt" for run in runs)
         assert [json.loads(run.metadata_json)["message_number"] for run in runs] == [1, 2, 3, 4]
         assert json.loads(runs[1].metadata_json)["answers"] == 1
+
+
+def test_reserved_numbers_share_one_counter_without_creating_messages(engine):
+    first = _send(engine, "first")
+    with engine.begin() as conn:
+        reserved = reserve_number(conn)
+        assert conn.exec_driver_sql("SELECT number FROM agent_messages").scalars().all() == [first]
+    with pytest.raises(RuntimeError, match="abort letter"):
+        with engine.begin() as conn:
+            unpublished = reserve_number(conn)
+            raise RuntimeError("abort letter")
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT seq FROM sqlite_sequence WHERE name='agent_messages'").scalar_one() == reserved
+        second = reserve_number(conn)
+    assert unpublished == second
+    last = _send(engine, "last")
+    assert first < reserved < second < last
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT number FROM agent_messages ORDER BY number").scalars().all() == [first, last]
+        assert conn.exec_driver_sql("SELECT id FROM agent_runs ORDER BY id").scalars().all() == ["first", "last"]
+        assert not conn.exec_driver_sql("SELECT number FROM agent_message_bodies").all()
 
 
 def test_only_direct_messages_numbered(engine):
@@ -132,7 +153,7 @@ def test_message_tables_are_private_even_before_held_writes(engine):
             run_read_only_query(f"SELECT * FROM {table}", db_path=Path(engine.url.database), page_request=None)
 
 
-def test_numbering_is_one_extra_statement_with_bounded_seeks(engine):
+def test_numbering_is_one_extra_statement_with_bounded_seeks_and_an_answer_one_more(engine):
     _send(engine, "original")
     statements = []
 
@@ -142,8 +163,10 @@ def test_numbering_is_one_extra_statement_with_bounded_seeks(engine):
             statements.append((sql, params))
 
     _send(engine, "answer", "sesbob", "ses_alice", answers=1)
-    [(sql, params)] = statements
+    [(sql, params), words] = statements  # The second reads the first words of the letter it answers.
     with engine.connect() as conn:
+        plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + words[0], words[1]))
+        assert "SEARCH m USING INTEGER PRIMARY KEY" in plan and "SEARCH agent_runs" in plan and "SCAN a" not in plan, plan
         plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
         assert "SEARCH agent_messages USING INTEGER PRIMARY KEY" in plan and "SEARCH agent_runs" in plan, plan
         assert "SCAN agent_" not in plan and "TEMP B-TREE" not in plan

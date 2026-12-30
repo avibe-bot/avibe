@@ -48,6 +48,7 @@ from core.vibe_agents import (
     is_main_bot_agent,
     normalize_agent_name,
 )
+from core.bot_voices import BOT_VOICES, DEFAULT_BOT_VOICE, voice_in_force
 from core.inbox_events import publish_bots_changed, publish_definitions_updated, publish_mailboxes_updated
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
@@ -253,6 +254,8 @@ class Bot:
     #: When the user last sent this Bot a message (D13), read only for the display order (``list_bots_by_recent_use``).
     last_user_message_at: Optional[str] = None
     removal_counts: Optional[dict[str, int]] = None
+    #: The voice it speaks with (``core/bot_voices.py``): the one chosen, else the default.
+    voice: str = DEFAULT_BOT_VOICE
 
     @property
     def builtin(self) -> bool:
@@ -303,6 +306,7 @@ class Bot:
             "role": self.role,
             "agent_name": self.agent.name,
             "hide_details": self.hide_details,
+            "voice": self.voice,
             # The order Bots were added in, for a pick whose faces never move.
             "created_at": canonical_message_timestamp(self.agent.created_at),
             "last_user_message_at": self.last_user_message_at,
@@ -324,7 +328,16 @@ def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
         agent=agent,
         # Records written before the switch existed have no value: details stay hidden.
         hide_details=record.get("hide_details") is not False,
+        voice=voice_in_force(record.get("voice")),
     )
+
+
+def bot_voice(conn: Connection, handle: str) -> Optional[str]:
+    """The voice a Bot's words are read aloud in, wherever they are read; None when no such Bot is there."""
+    agent_id = visible_bot_session_agent_id(conn, bot_session_id(handle))
+    row = conn.execute(select(agents).where(agents.c.id == agent_id)).mappings().one_or_none() if agent_id else None
+    bot = bot_from_agent(VibeAgentStore._from_row(row)) if row else None
+    return bot.voice if bot else None
 
 
 def voice_target_refusal(agent: VibeAgent) -> Optional[str]:
@@ -620,12 +633,12 @@ class BotService:
         return BotService._avatar_file(BotService._require_bot(conn, handle))
 
     def list_bots(self, *, authorization_context: Any = None) -> list[Bot]:
-        require_instance_role(authorization_context, "owner")
+        require_instance_role(authorization_context, "member")
         with self.engine.connect() as conn:
             return list_bots_by_recent_use(conn)
 
     def get_bot(self, handle: str, *, authorization_context: Any = None) -> Bot:
-        require_instance_role(authorization_context, "owner")
+        require_instance_role(authorization_context, "member")
         with self.engine.connect() as conn:
             return self._require_bot(conn, handle)
 
@@ -668,7 +681,7 @@ class BotService:
         """Prepare the Bot's directory and Session, creating what is missing; returns the Session payload."""
         from storage import workbench_sessions_service
 
-        context = require_instance_role(authorization_context, "owner")
+        context = require_instance_role(authorization_context, "member")
         directory = bot_directory(bot.handle)
         if (
             directory.is_dir()
@@ -714,7 +727,7 @@ class BotService:
 
     def ensure_main_bot(self, *, authorization_context: Any = None) -> Bot:
         """The main Bot with its Agent, directory, and ``ses_main``, created or repaired on use."""
-        require_instance_role(authorization_context, "owner")
+        require_instance_role(authorization_context, "member")
         bot = bot_from_agent(self.store.ensure_main_bot_agent())
         if bot is None:
             raise BotError("bot_main_unavailable", "The main Bot's Agent is unavailable", status=409)
@@ -739,7 +752,7 @@ class BotService:
         The Agent is named after the handle. Its role is its description (D1). Without a model it follows the
         main Bot's model and effort (D5).
         """
-        context = require_instance_role(authorization_context, "owner")
+        context = require_instance_role(authorization_context, "member")
         # Said first, since nothing else about this request can succeed; decided again under the lock below.
         with self.engine.connect() as conn:
             require_room_for_bot(conn)
@@ -811,7 +824,7 @@ class BotService:
         Its handle is its Agent name, or the handle it had if it was a Bot before, which reconnects its Session and
         directory (D1).
         """
-        context = require_instance_role(authorization_context, "owner")
+        context = require_instance_role(authorization_context, "member")
         name = _clean_display_name(display_name, required=True)
         avatar_record = clean_emoji_avatar(avatar)
         try:
@@ -856,6 +869,8 @@ class BotService:
             # Setting a removed Bot again reconnects its conversation as the user left it.
             if isinstance(previous.get("hide_details"), bool):
                 record["hide_details"] = previous["hide_details"]
+            if previous.get("voice"):
+                record["voice"] = previous["voice"]
             self._write_record(conn, agent, record)
             self._sync_session_title(conn, bot_session_id(handle), name)
             from storage.bot_removal import resume_removed_work
@@ -882,11 +897,12 @@ class BotService:
         display_name: Any = ...,
         avatar: Any = ...,
         hide_details: Any = ...,
+        voice: Any = ...,
         caller_session_id: str | None = None,
         authorization_context: Any = None,
     ) -> Bot:
         """Change a Bot's profile or conversation settings (D5 ``PATCH``). Its place follows use (D13)."""
-        context = require_instance_role(authorization_context, "owner")
+        context = require_instance_role(authorization_context, "member")
         if caller_session_id:
             from core.mention_resolution import _configured_language
             from storage.message_revisions import optional
@@ -907,6 +923,13 @@ class BotService:
                 if not isinstance(hide_details, bool):
                     raise BotError("bot_hide_details_invalid", "Hide details is on or off")
                 record["hide_details"] = hide_details
+            if voice is not ...:
+                if voice is None:
+                    record.pop("voice", None)  # As if never chosen: the default, whichever it is then.
+                elif isinstance(voice, str) and voice in BOT_VOICES:
+                    record["voice"] = voice
+                else:
+                    raise BotError("bot_voice_invalid", f"No such voice; choose one of {', '.join(BOT_VOICES)}")
             self._write_record(conn, bot.agent, record)
             if display_name is not ...:
                 self._sync_session_title(conn, bot.session_id, record["display_name"])
@@ -927,7 +950,7 @@ class BotService:
     def removal_preview(self, handle: str, *, authorization_context: Any = None) -> dict[str, int]:
         from storage.bot_removal import removal_counts
 
-        context = require_instance_role(authorization_context, "owner")
+        context = require_instance_role(authorization_context, "member")
         with self.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
             return removal_counts(conn, self._removable(conn, handle, context))
@@ -938,7 +961,7 @@ class BotService:
         from storage.background_turn_runs import run_update_event_transaction
         from storage.bot_removal import removal_counts
 
-        context = require_instance_role(authorization_context, "owner")
+        context = require_instance_role(authorization_context, "member")
         with run_update_event_transaction(self.engine) as conn:
             reserve_write_lock(conn)
             bot = self._removable(conn, handle, context)

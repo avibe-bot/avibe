@@ -538,11 +538,15 @@ async def test_advertised_surface_requires_session_and_drops_output_schema(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("windows", [False, True])
 async def test_desktop_tools_require_the_switch_and_stay_off_standalone_mcp(
     tmp_path: Path,
     monkeypatch,
+    windows: bool,
 ) -> None:
-    snapshot = Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    monkeypatch.setattr(computer_server, "_windows_host", lambda: windows)
+    filename = "tools-windows-v0.31.0.json" if windows else "tools-v0.31.0.json"
+    snapshot = Path("desktop/cua-driver/desktop-control") / filename
     state_path, state = _state(tmp_path, snapshot_source=snapshot)
     upstream = FakeUpstream()
     enabled = False
@@ -557,6 +561,11 @@ async def test_desktop_tools_require_the_switch_and_stay_off_standalone_mcp(
     hidden = {tool["name"] for tool in await server.tools()}
     assert "get_avibe_desktop_state" not in hidden
     assert "avibe_desktop_input" not in hidden
+    if windows:
+        ordinary = json.loads((snapshot.parent.parent / filename).read_bytes())["tools"]
+        assert hidden == {tool["name"] for tool in ordinary}
+        from core.computer_use import COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
+        assert state.tool_snapshot.sha256 in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
 
     refused = await server.call_tool(
         "get_avibe_desktop_state",
@@ -637,6 +646,126 @@ async def test_desktop_cli_and_script_admit_active_turns_independent_of_source(t
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     assert sum(params["name"] == tool for _, params in upstream.calls) == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exit_kind",
+    ["stop", "turn_end", "archive", "archive_commit", "archive_rollback", "cancel", "write_failure", "no_input"],
+)
+async def test_desktop_input_interruption_rotates_only_the_active_session_policy(
+    tmp_path: Path, monkeypatch, exit_kind: str,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from config.v2_config import V2Config
+    from core import computer_desktop, session_turns
+    from modules.im import MessageContext
+
+    state_path, state = _state(
+        tmp_path, snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    )
+    cfg = tmp_path / "config.json"
+    cfg.write_text("{}", encoding="utf-8")
+    config = V2Config.default()
+    config.runtime.computer_use_desktop_enabled = True
+    monkeypatch.setattr(computer_desktop, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(computer_desktop, "get_config_path", lambda: cfg)
+    monkeypatch.setattr(computer_desktop.V2Config, "load", lambda *a, **kw: config)
+    monkeypatch.setattr(computer_desktop, "_protected_origins", lambda *_: [])
+    monkeypatch.setattr(computer_desktop, "_policy_revision_generation", 0)
+    policy = state_path.with_name(computer_desktop.DESKTOP_POLICY_FILE)
+    upstream = FakeUpstream()
+    upstream.block = asyncio.Event()
+    tool = "get_avibe_desktop_state" if exit_kind == "no_input" else "avibe_desktop_input"
+    upstream.blocked_tools = {tool}
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+    controller = SimpleNamespace(
+        computer_use_server=server,
+        command_handler=SimpleNamespace(handle_stop=AsyncMock(return_value=True)),
+        _session_id_from_context=lambda ctx: ctx.platform_specific["agent_session_id"],
+        _get_session_key=lambda ctx: "avibe::ses-a",
+        _get_turn_sink_key=lambda ctx: "avibe::ses-a",
+        set_agent_status=lambda *_: None,
+    )
+    manager = session_turns.SessionTurnManager(controller)
+    manager.flush_queue = AsyncMock(return_value=False)
+    context = MessageContext("user", "channel", platform="avibe", platform_specific={"agent_session_id": "ses-a"})
+    assert manager.register_agent_initiated_turn(context)
+    turn = manager.in_flight["ses-a"]
+    args = {"session": " ses-a "}
+    if exit_kind != "no_input":
+        args.update(frame_id="frame-1", action={"kind": "type", "text": "中🦀"})
+    pending = asyncio.create_task(server.call_tool(tool, args))
+    release_write = threading.Event()
+    try:
+        await _wait_until(lambda: pending.done() or upstream.inflight_by_tool.get(tool))
+        assert not pending.done(), pending.result()
+        before = json.loads(policy.read_text())
+        assert before["revision"] == ".".join(map(str, before["configuration_stamp"]))
+        assert not server.interrupt_desktop_input("ses-b")
+        original_write = computer_desktop._write_policy
+        writes = []
+        loop_thread = threading.get_ident()
+
+        def record_write(path, data):
+            writes.append(threading.get_ident())
+            if exit_kind == "write_failure":
+                release_write.wait(5)
+                raise OSError("fixture write failure")
+            original_write(path, data)
+
+        monkeypatch.setattr(computer_desktop, "_write_policy", record_write)
+        if exit_kind == "turn_end":
+            manager.get_turn_sink("avibe::ses-a")["done_event"].set()
+            await asyncio.wait_for(turn.task, 2)
+        elif exit_kind == "archive":
+            manager.mark_session_non_admitting("ses-a")
+        elif exit_kind == "archive_commit":
+            await manager.run_session_lifecycle("ses-a", lambda: asyncio.sleep(0))
+        elif exit_kind == "archive_rollback":
+            with pytest.raises(OSError):
+                await manager.run_session_lifecycle("ses-a", AsyncMock(side_effect=OSError))
+            assert not turn.computer_use_admission_closed
+        elif exit_kind == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            stopped = await asyncio.wait_for(manager._cancel_legacy_turn("ses-a", turn), 2)
+            assert stopped["ok"]
+            await asyncio.gather(turn.task, return_exceptions=True)
+        if exit_kind == "write_failure":
+            await _wait_until(lambda: writes)
+            release_write.set()
+        await server.close()  # drains any background policy write, never the Stop caller
+        if exit_kind in {"no_input", "archive_rollback"}:
+            assert writes == []
+            return
+        assert writes and loop_thread not in writes
+        after = json.loads(policy.read_text())
+        if exit_kind == "write_failure":
+            assert after == before
+            return
+        assert after["revision"] != before["revision"]
+        assert after["configuration_stamp"] == before["configuration_stamp"]
+        upstream.block.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        assert not server.interrupt_desktop_input("ses-a")
+        assert await asyncio.to_thread(computer_desktop.publish_desktop_policy, state_path)
+        assert json.loads(policy.read_text()) == after
+    finally:
+        release_write.set()
+        upstream.block.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        turn.task.cancel()
+        await asyncio.gather(turn.task, return_exceptions=True)
+        await server.close()
 
 
 @pytest.mark.asyncio
@@ -1973,6 +2102,15 @@ def test_result_folding_preserves_driver_error_code_params_and_detail(code, para
         "params": params,
     }
     assert result["structuredContent"] == payload
+
+
+@pytest.mark.parametrize(("code", "count"), [("desktop_mode_disabled", 4), ("desktop_input_failed", 0)])
+def test_desktop_type_failure_without_refresh_keeps_progress_in_error_params(code, count) -> None:
+    result = _fold_tool_result(
+        {"result": {"isError": True, "structuredContent": {"code": code, "characters_sent": count}}},
+        tool_name="avibe_desktop_input",
+    )
+    assert result["structuredContent"] == {"code": code, "params": {"characters_sent": count}}
 
 
 def test_result_folding_keeps_the_driver_not_dispatched_marker() -> None:

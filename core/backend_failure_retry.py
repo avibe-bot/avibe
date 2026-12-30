@@ -64,6 +64,8 @@ def notice_retryable(notice: dict[str, Any] | None) -> bool:
         or not metadata.get("failure_id")
         or not metadata.get("turn_id")
         or metadata.get("detached")
+        # The message itself stands in the chat as not sent, and is sent again from there.
+        or metadata.get("input_unsent")
         # The Turn's running commands continue as Watches: a retry would run them twice.
         or metadata.get("watch_ids")
     )
@@ -77,6 +79,17 @@ def _notice(conn: Connection, session_id: str, notice_id: str) -> dict[str, Any]
         raise RetryUnavailable("retry_not_available")
     assert notice is not None
     return notice
+
+
+def _private_retry(conn, notice):
+    from storage import turn_speech
+
+    meta = notice['metadata']
+    if meta.get('retry_owner_only') or turn_speech.private_retry(conn, meta['turn_id']):
+        if turn_speech.snapshot(conn, notice['session_id'], 'vibey') == '{}':
+            raise RetryUnavailable('retry_not_available')
+        return True
+    return False
 
 
 def _retained_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, Any]]:
@@ -398,7 +411,7 @@ def reserve_retry(
     notice_id: str,
     envelope: InputEnvelope,
     language: str = "en",
-    allow_retained_input: Callable[[dict[str, Any]], bool] | None = None,
+    authorization=None,
 ) -> dict[str, Any]:
     """Resolve duplicate clicks or reserve one canonical, draft-independent input.
 
@@ -406,19 +419,16 @@ def reserve_retry(
     is admitted through the input admission entry with its binding as the event.
     """
     notice = _notice(conn, session_id, notice_id)
+    from storage.project_access_service import manages
+
+    private = _private_retry(conn, notice)
+    if private and not manages(authorization):
+        raise RetryUnavailable('retry_not_available')
     existing = existing_retry(conn, session_id, notice_id, notice=notice)
     if existing is not None:
-        if allow_retained_input is not None:
-            binding = retry_binding(existing) or {}
-            for delivery_id in binding.get("delivery_ids") or [existing["id"]]:
-                row = deliveries.get_delivery(conn, delivery_id)
-                if row is None or not allow_retained_input(row):
-                    raise RetryUnavailable("retry_not_available")
         return existing
 
     original, carried = _retry_inputs(conn, session_id, str(notice["metadata"]["turn_id"]))
-    if allow_retained_input is not None and any(not allow_retained_input(row) for row in original):
-        raise RetryUnavailable("retry_not_available")
     turn = _validate_boundary(conn, notice, exclude_ids={row["id"] for row in original})
     if carried:
         delivery_id = original[0]["id"]
@@ -432,6 +442,8 @@ def reserve_retry(
         "source_turn_id": turn["id"],
         "delivery_ids": [row["id"] for row in original] or [delivery_id],
     }
+    if private:
+        binding['retry_owner_only'] = True
     if carried:
         # The Delivery is already admitted. This is a wake, not a new owner.
         binding["carry_wake"] = True
@@ -465,14 +477,21 @@ def reserve_retry(
 
 
 def admission_denial(
-    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None,
+    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None, backend="vibey",
 ) -> str | None:
     """Recheck before queue admission AND every queue-drain native start."""
+    # A previous not-written claim consumes the one-shot admission, not the privacy constraint.
+    prior = retry_binding(delivery) or {}
+    if prior.get('retry_owner_only') and not prior.get('carry_wake'):
+        from storage import turn_speech
+        if turn_speech.snapshot(conn, delivery['session_id'], backend) == '{}':
+            return 'retry_not_available'
     binding = binding or retry_binding(delivery, unclaimed_only=True)
     if binding is None:
         return None
     try:
         notice = _notice(conn, delivery["session_id"], binding["notice_id"])
+        _private_retry(conn, notice)
         if notice["metadata"]["turn_id"] != binding["source_turn_id"]:
             raise RetryUnavailable("retry_stale")
         if (notice["content"].get("failure_retry") or {}).get("delivery_id") not in binding["delivery_ids"]:

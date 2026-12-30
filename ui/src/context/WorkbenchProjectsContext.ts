@@ -7,6 +7,8 @@ import { useLatestRef } from '../lib/useLatestRef';
 // reads. `WorkbenchProjectsProvider.tsx` owns the cache, the SSE subscription
 // and the writes; keeping the handle in its own component-free module lets the
 // provider hot-reload on its own.
+export { UNSCOPED_SESSIONS_KEY } from '../lib/unscopedSessionsKey';
+
 export interface ProjectSessionsState {
   /** null = not loaded yet. [] = loaded-but-empty (or a first-page failure, with `error`). */
   sessions: WorkbenchSession[] | null;
@@ -78,7 +80,7 @@ export interface WorkbenchProjectsActions {
   /** Permanently archive a session: calls the API (which reclaims its bound
    *  tasks/watches/runs) then drops the row from the tree. Throws on failure.
    *  `null` project = standalone session (nothing to drop from the tree). */
-  archiveSession: (projectId: string | null, sessionId: string) => Promise<void>;
+  archiveSession: (projectId: string | null, sessionId: string) => Promise<WorkbenchSession | void>;
   /** Create a project AND place it in the shared tree (dedup-by-id, append new,
    *  expand, fetch sessions), then return it so the caller can navigate/select.
    *
@@ -107,6 +109,12 @@ export interface WorkbenchProjectsTree extends WorkbenchProjectsActions {
    *  that renders it is mounted — an admin route mounts none. Consumers get
    *  this for free from ``useWorkbenchProjectsTree``. */
   activate: () => () => void;
+  /** Refcounted activation for the legacy "Not in a Project" group (owners and
+   *  members only, while the topic-list switch is off). Callers pass
+   *  ``{ unscoped: !topicListEnabled && capabilities.can_manage_instance }`` to
+   *  ``useWorkbenchProjectsTree`` so viewers and topic-list-ON views issue zero
+   *  ``unscoped=1`` reads. */
+  activateUnscoped?: () => () => void;
 
   sessionsOf: (projectId: string) => ProjectSessionsState;
   expanded: ReadonlySet<string>;

@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import threading
 import sys
 import tempfile
 import unittest
@@ -10,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.reply_enhancer import FileLink, process_reply
 from modules.im import MessageContext
+from modules.im.base import SendRejected
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import media_objects
@@ -80,12 +83,59 @@ class _NoUploadIMClient:
 
 
 class _FailingImageUploadIMClient(_StubIMClient):
+    failure: Exception
+
     async def upload_image_from_path(self, context, file_path, title=None):
         self.image_uploads.append((context.channel_id, file_path, title))
-        raise RuntimeError("image endpoint timeout")
+        raise self.failure
 
 
 class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_silent_link_does_not_pin_the_loop_or_another_upload(self):
+        """A file:// path can park even at stat, before an adapter gets the file."""
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        import os
+
+        dispatcher = ConsolidatedMessageDispatcher(_StubController())
+        client = _StubIMClient()
+        context = MessageContext(user_id='U', channel_id='C1')
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        entered, release = asyncio.Event(), threading.Event()
+        loop_thread = threading.current_thread()
+        calls = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            slow, fast = (Path(tmpdir) / part / 'report.txt' for part in ('slow', 'fast'))
+            for file in (slow, fast):
+                file.parent.mkdir()
+                file.write_text('hello')
+            real = os.stat
+
+            def parked(path, *args, **kwargs):
+                if str(path) == str(slow):
+                    calls.append(threading.current_thread())
+                    loop.call_soon_threadsafe(entered.set)
+                    if calls[-1] is not loop_thread:
+                        release.wait(8)
+                return real(path, *args, **kwargs)
+
+            def send(file):
+                return dispatcher._upload_file_links(client, context, process_reply(f'[report]({file.as_uri()})').files)
+
+            with patch.object(os, 'stat', parked):
+                pending = [asyncio.create_task(send(slow)) for _ in range(20)]
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    self.assertNotIn(loop_thread, calls)
+                    await asyncio.wait_for(asyncio.gather(send(fast), asyncio.to_thread(lambda: None)), 2)
+                    await asyncio.wait_for(asyncio.gather(*pending), 5)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(client.file_uploads, [('C1', str(fast.resolve()), 'report.txt')])
+                finally:
+                    release.set()
+                    await asyncio.gather(*pending, return_exceptions=True)
+
     async def test_angle_wrapped_file_link_is_extracted_and_uploaded(self):
         dispatcher = ConsolidatedMessageDispatcher(_StubController())
         im_client = _StubIMClient()
@@ -286,6 +336,33 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["local_path"], resolved_path)
         self.assertEqual(rows[0]["file_name"], "report.xlsx")
 
+    async def test_wechat_silent_folder_gives_one_notice_without_retry_or_public_link(self):
+        from unittest.mock import AsyncMock, patch
+        from core.folder_health import FolderTimeout
+
+        dispatcher = ConsolidatedMessageDispatcher(_StubController(platform='wechat', language='en'))
+        context = MessageContext(user_id='wx-user', channel_id='wx-user', platform='wechat')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'report.png'
+            path.touch()
+            links = process_reply(f'![report.png]({path.as_uri()})').files
+            for at_check in [True, False]:
+                client = _FailingWechatIMClient()
+                timeout = FolderTimeout(root, started=True)
+                client.upload_image_from_path = AsyncMock(side_effect=timeout)
+                with patch.object(dispatcher, '_register_public_file_download_url') as register:
+                    if at_check:
+                        with patch('core.folder_health.read_folder', side_effect=timeout):
+                            await dispatcher._upload_file_links(client, context, links)
+                    else:
+                        await dispatcher._upload_file_links(client, context, links)
+                    register.assert_not_called()
+                self.assertEqual(client.upload_image_from_path.await_count, int(not at_check))
+                self.assertEqual(client.file_uploads, [])
+                self.assertEqual(len(client.sent_messages), 1)
+                self.assertIn('could not deliver report.png', client.sent_messages[0][1])
+                self.assertNotIn('/api/media/', client.sent_messages[0][1])
+
     async def test_wechat_successful_file_upload_does_not_send_failure_notice(self):
         ensure_sqlite_state()
         dispatcher = ConsolidatedMessageDispatcher(
@@ -360,9 +437,16 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(debugs), 1)
         self.assertEqual(im_client.file_upload_calls, 1)
 
-    async def test_image_upload_real_error_warns_and_falls_back_to_file_upload(self):
+    async def test_a_picture_the_app_refuses_goes_as_a_file(self):
+        await self._a_picture_fails(SendRejected("image endpoint refused"), as_a_file=True)
+
+    async def test_a_picture_the_app_may_have_is_not_shown_twice(self):
+        await self._a_picture_fails(RuntimeError("image endpoint timeout"), as_a_file=False)
+
+    async def _a_picture_fails(self, failure, *, as_a_file):
         dispatcher = ConsolidatedMessageDispatcher(_StubController())
         im_client = _FailingImageUploadIMClient()
+        im_client.failure = failure
         context = MessageContext(user_id="U1", channel_id="C1")
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -378,10 +462,10 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(len(logs.records), 1)
-        self.assertIn("Image upload failed", logs.records[0].getMessage())
-        self.assertIn("image endpoint timeout", logs.records[0].getMessage())
+        self.assertIn("Image upload failed" if as_a_file else "Failed to upload file", logs.records[0].getMessage())
+        self.assertIn(str(failure), logs.records[0].getMessage())
         self.assertEqual(im_client.image_uploads, [("C1", resolved_path, "preview.png")])
-        self.assertEqual(im_client.file_uploads, [("C1", resolved_path, "preview.png")])
+        self.assertEqual(im_client.file_uploads, [("C1", resolved_path, "preview.png")] if as_a_file else [])
 
 
 if __name__ == "__main__":

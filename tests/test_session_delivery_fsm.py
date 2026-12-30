@@ -19,6 +19,7 @@ from core.services.dispatch import TurnDispatchOutcome
 from core.native_dispatch_phase import (
     DISPATCH_PHASE_ATTEMPTING,
     DISPATCH_PHASE_PREWRITE,
+    claim_prewrite_stop_receipt,
     mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
     prewrite_user_stop_requested,
@@ -867,7 +868,7 @@ def test_fifo_segment_starts_one_turn_and_materializes_one_merged_message(manage
 def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
     """A batch is dictated or typed, never both: each Turn's input says how its words were entered, and a
     merged Message keeps the voice mark only for words that were spoken."""
-    from core.agent_input import VOICE_INPUT_LINE
+    from core.agent_input import VOICE_HOW
     from core.handlers.message_handler import MessageHandler
 
     manager, _other, engine, _engine_b, starts = managers
@@ -929,9 +930,9 @@ def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
         "spoken one\nspoken two", "typed three\ntyped four", "spoken five",
     ]
     assert rendered_inputs == [
-        f"[Alice<remote:alice>]\n{VOICE_INPUT_LINE}\n[Source: unknown]\nspoken one\nspoken two",
-        "[Alice<remote:alice>]\n[Source: unknown]\ntyped three\ntyped four",
-        f"[Alice<remote:alice>]\n{VOICE_INPUT_LINE}\n[Source: unknown]\nspoken five",
+        f"[Input: voice, from \"Alice\" <remote:alice>]\n{VOICE_HOW}\nspoken one\nspoken two",
+        "[Input: from \"Alice\" <remote:alice>]\ntyped three\ntyped four",
+        f"[Input: voice, from \"Alice\" <remote:alice>]\n{VOICE_HOW}\nspoken five",
     ]
 
     with engine.connect() as conn:
@@ -3986,13 +3987,25 @@ def test_empty_p0_uses_the_control_slot_without_creating_a_message_delivery(mana
 
 
 @pytest.mark.anyio
-async def test_stop_without_runtime_starts_the_same_unwritten_person_input_next(managers):
-    """MESSAGE-DELIVERY-022: a claimed input with no write must not disappear on Stop."""
+@pytest.mark.parametrize("person_stop", [True, False])
+async def test_cancel_without_runtime_resumes_only_eligible_input(managers, person_stop):
+    """MESSAGE-DELIVERY-022: Stop skips this input and starts the next, not a Session pause."""
     manager, _, engine, _, starts = managers
     first = await manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="please check"), context=_context())
+    if person_stop:
+        later = await manager.deliver(DeliveryRequest(
+            session_id="ses_fsm", priority="p3", content="next question",
+        ), context=_context())
+        assert _row(engine, later.delivery_id)["state"] == "queued"
     manager._active_identity = lambda *_: None
-    assert (await manager.cancel("ses_fsm"))["reason"] == "runtime_gone"
+    assert (await manager.cancel("ses_fsm", person_stop=person_stop))["reason"] == "runtime_gone"
     row = _row(engine, first.delivery_id)
+    if person_stop:
+        assert row["state"] == "retired"
+        successor = _row(engine, later.delivery_id)
+        assert successor["state"] == "claimed"
+        assert starts == [(first.turn_id, "please check"), (successor["turn_id"], "next question")]
+        return
     assert (row["state"], row["priority"]) == ("claimed", "p1")
     assert row["turn_id"] != first.turn_id
     assert starts == [(first.turn_id, "please check"), (row["turn_id"], "please check")]
@@ -4000,7 +4013,7 @@ async def test_stop_without_runtime_starts_the_same_unwritten_person_input_next(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("order", ["receipt_first", "terminal_first", "recovery", "intervening_fence"])
-async def test_refused_bot_input_starts_before_older_harness_work(managers, order):
+async def test_refused_bot_input_starts_before_older_harness_work(managers, monkeypatch, order):
     """MESSAGE-DELIVERY-339: a Turn ending during the steer can't give the next slot away."""
     manager, _, engine, _, starts = managers
     _seed_session(engine, "ses_main")
@@ -4032,17 +4045,34 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     ), context=_context("ses_main"))
     if order == "intervening_fence":
         assert await manager.terminalize_turn(first.turn_id)
+        with engine.connect() as conn:  # The next Turn cannot begin yet: it waits, and the page says so.
+            assert not delivery_store.starts_next_turn(conn, delivery_store.get_delivery(conn, person.delivery_id))
         assert starts == [(first.turn_id, "first")]
         await manager._finish_steer(fence.delivery_id, steer_result(SteerOutcome.REFUSED), context=None)
     elif order != "terminal_first":
         with engine.connect() as conn:
             assert delivery_store.ordering_head(conn, "ses_main")["id"] == person.delivery_id
             assert delivery_store.list_queued(conn, "ses_main")[0]["id"] == person.delivery_id
+            # The page is told that the next Turn begins with it, so it is not shown as undelivered. What waits is.
+            shown = {row["id"]: row for row in delivery_store.list_queued(conn, "ses_main", include_steering=True)}
+            assert (shown[person.delivery_id]["state"], shown[person.delivery_id].get("next_turn")) == ("queued", True)
+            assert "next_turn" not in shown[older.delivery_id]
+            row = delivery_store.get_delivery(conn, person.delivery_id)
+            assert delivery_store.public_delivery_payload(row, conn)["next_turn"] is True
+            # A later Turn that began without it is one it waits for.
+            passed_over = {**row, "delivery_history_json": row["delivery_history_json"].replace(first.turn_id, "trn_before")}
+            assert not delivery_store.starts_next_turn(conn, passed_over)
         if order == "recovery":
             await manager._terminalize_durable_turn_async(
                 first.turn_id, "completed", settled_by="terminal_result", evidence_kind="terminal_result",
                 resume_successors=False,
             )
+            with engine.connect() as conn:
+                row = delivery_store.get_delivery(conn, person.delivery_id)
+                assert delivery_store.starts_next_turn(conn, row)
+                with monkeypatch.context() as held:  # Held until its owner retries it: that is waiting.
+                    held.setattr(delivery_store, "explicit_start_retry_receipt", lambda _head: {"reason": "model_supply_refusal"})
+                    assert not delivery_store.starts_next_turn(conn, row)
             [observation], _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
             assert observation.delivery_id == person.delivery_id
             assert await manager.recover_runtime_delivery_observation(observation)
@@ -4055,9 +4085,43 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     assert _row(engine, older.delivery_id)["state"] == "queued"
 
 
-@pytest.mark.parametrize("source", ["user", "harness"])
-def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source) -> None:
-    """MESSAGE-DELIVERY-022: Stop ends this dispatch; only the person's input starts again."""
+@pytest.mark.parametrize("over", [False, True])
+@pytest.mark.parametrize("rows, begins", [
+    ([("a", {}), ("b", {})], ["a", "b"]),  # Both sent while it ended: one batch.
+    ([("older", None), ("a", {})], []),  # An older input goes first, as a Turn of its own.
+    ([("a", {}), ("other_room", {"room_id": "topk7m2x9qf4c"})], ["a"]),
+    ([("a", {"native_message_id": "im-1"}), ("b", {"native_message_id": "im-2"})], ["a"]),
+])
+def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begins, over):
+    """MESSAGE-DELIVERY-339: the page's answer is the batch the next Turn claims, whether or not the last one is over."""
+    from core.session_turns import _collect_delivery_segment
+
+    manager, _, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(manager))
+    with engine.begin() as conn:
+        for index, (key, given) in enumerate(rows):
+            person = given is not None
+            delivery_store.insert_delivery(
+                conn, delivery_id=key, session_id="ses_fsm", priority="p3", state="queued", dispatch_text=key,
+                now=f"2026-12-30T04:22:{index:02d}Z", snapshot=delivery_store.message_snapshot(
+                    scope_id=None, session_id="ses_fsm", platform="avibe", author="user" if person else "harness",
+                    source="user" if person else "harness", message_type="user" if person else "harness", text=key, **(given or {}),
+                ),
+                history_event={"kind": "steer", "outcome": "refused", "turn_id": turn, "receipt": {"reason": "run_closed"}} if person else None,
+            )
+        if over:
+            conn.execute(update(session_turns).where(session_turns.c.id == turn).values(
+                state="terminal", terminal_outcome="completed", terminal_at="2026-12-30T04:22:31Z",
+            ))
+    with engine.connect() as conn:
+        told = [row["id"] for row in delivery_store.list_queued(conn, "ses_fsm", include_steering=True) if row.get("next_turn")]
+        claimed = [row["id"] for row in _collect_delivery_segment(delivery_store.claimable_fifo_prefix(conn, "ses_fsm"))]
+    assert told == begins == [key for key in claimed if key != "older"]
+
+
+@pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])
+def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source, person_stop) -> None:
+    """MESSAGE-DELIVERY-022: a person's Stop never replays the unwritten input."""
 
     manager, _other, engine, _engine_b, starts = managers
     capture_successor = manager._run
@@ -4072,7 +4136,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         settle_agent_runs_without_result=settle_runs,
     )
     dispatch_entered = asyncio.Event()
-    stop_intent_seen: list[bool] = []
+    stop_intent_seen: list[tuple[bool, bool | None]] = []
 
     async def blocked_prewrite_dispatch(_controller, dispatch_context, *_args, **_kwargs):
         dispatch_evidence = set_dispatch_phase(
@@ -4083,9 +4147,9 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            stop_intent_seen.append(
-                prewrite_user_stop_requested(dispatch_context)
-            )
+            stop_intent_seen.append((
+                prewrite_user_stop_requested(dispatch_context), claim_prewrite_stop_receipt(dispatch_context),
+            ))
             # OpenCode absorbs cancellation after cleaning up its inner request
             # task, so lock that adapter behavior into the shared Stop contract.
             return TurnDispatchOutcome(
@@ -4115,7 +4179,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
         manager._run = capture_successor
         if source == "harness":
             manager.in_flight["ses_fsm"].context.platform_specific["task_execution_id"] = "run-stop-prewrite"
-        stopped = await manager.cancel("ses_fsm")
+        stopped = await manager.cancel("ses_fsm", person_stop=person_stop)
         return stopped, str(admitted.turn_id), str(admitted.delivery_id)
 
     stopped, turn_id, delivery_id = asyncio.run(run())
@@ -4129,7 +4193,7 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert "ses_fsm" not in manager.in_flight
     manager.controller.command_handler.handle_stop.assert_not_awaited()
     manager.controller.emit_agent_message.assert_not_awaited()
-    assert stop_intent_seen == [True]
+    assert stop_intent_seen == [(True, person_stop)]
     assert settle_calls == ([(["run-stop-prewrite"], SETTLED_BY_STOPPED)] if source == "harness" else [])
     with engine.connect() as conn:
         turn = delivery_store.get_turn(conn, turn_id)
@@ -4137,11 +4201,12 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert turn["state"] == "terminal"
     assert turn["terminal_outcome"] == "not_written"
     assert turn["settled_by"] == SETTLED_BY_STOPPED
-    if source == "user":
+    if source == "user" and not person_stop:
         successor = _row(engine, delivery_id)
         assert (successor["state"], successor["priority"]) == ("claimed", "p1")
         assert starts == [(successor["turn_id"], "stop before native write")]
         return
+    assert not starts
     retired = _row(engine, delivery_id)
     assert retired["state"] == "retired"
     history = json.loads(retired["delivery_history_json"])["events"]
@@ -7675,7 +7740,7 @@ def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellati
         with manager._runtime_start_owner("ses_fsm", "codex") as owner, engine.begin() as conn:
             turn_id = manager._claim_fifo_batch_in_transaction(conn, owner=owner, session_id="ses_fsm", backend="codex")
             assert turn_id
-    def deny_remote_delivery(_conn, _delivery, *, web_bot_revision=None):
+    def deny_remote_delivery(_conn, _delivery, *, web_bot_grant=None):
         return "remote_project_access_forbidden"
 
     monkeypatch.setattr(type(manager), "_remote_delivery_execution_denial", staticmethod(deny_remote_delivery))
@@ -8371,7 +8436,7 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     capture = restarted._run
 
     async def record_header(session_id, context, text, **kwargs):
-        hints.extend(context.platform_specific.get("harness_hints") or [])
+        hints.extend(late for _, _, late in context.platform_specific["harness_members"])
         await capture(session_id, context, text, **kwargs)
 
     restarted._run = record_header
@@ -8393,7 +8458,7 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     restarted.on_native_start(ctx, backend="codex", runtime_key="carry-key", runtime_turn_id=f"runtime-{carry_id}")
     assert asyncio.run(restarted.terminalize_turn(carry_id))
     assert len(starts) == 2 and "check status" in starts[1][1]
-    assert any("Scheduled for 2020-01-04T08:30:00+08:00; delivered " in hint for hint in hints)
+    assert any(hint.startswith("due 01-04 ") and hint.endswith(" late") for hint in hints)
     assert all("watch" not in text for _, text in starts)
 
 
@@ -9992,7 +10057,11 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
                     manager.in_flight["ses_fsm"].cancel_settled_by = SETTLED_BY_STOPPED
                 manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
                 result = await send_now(reply)
-                assert result.admission == "steered"
+                if case in {"other-account", "wrong-instance"}:  # Another person's words do not join this Turn at all.
+                    assert (result.state, result.reason) == ("refused", "ordering_fence")
+                    manager._steer.assert_not_awaited()
+                else:
+                    assert result.admission == "steered"
                 if case == "batch":
                     assert _row(engine, second_reply)["state"] == "accepted"
 
@@ -10088,11 +10157,13 @@ def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers,
     "account-channel-only",
 ])
 def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatch, case):
+    from dataclasses import replace
     from datetime import datetime, timedelta, timezone
 
     from core import device_channel_release
     from core.caller_context import CallerContext
-    from core.handlers import browser_channel
+    from core.handlers import browser_account_channel, browser_channel
+    from vibe.authorization import instance_owner_context
 
     manager, _other, engine, _writer, _starts = managers
 
@@ -10113,6 +10184,20 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
                 monkeypatch.setattr(browser_channel.receipts, "_owner_subject", lambda *_: "owner")
                 link = connection.admission.link
                 hold = connection.hold
+                account = browser_channel.AccountGrant(
+                    binding_id="binding", key_version=1, receipt_id="fixture-receipt", session_id="identity",
+                    authority=instance_owner_context(), checked_at=browser_channel.account_checked_at(),
+                    key_fingerprint="fixture-fingerprint",
+                )
+                connection.admission = replace(connection.admission, account=account)
+                channel._connections[connection.id] = connection
+
+                def require_fixture_admission(_db, *, admission, scope, **_evidence):
+                    # This delivery fixture starts after account authentication.
+                    # The browser continuity matrix exercises the real evidence.
+                    assert admission is connection.admission and scope == admission.scope
+
+                monkeypatch.setattr(browser_account_channel, "require_admission_current", require_fixture_admission)
                 with engine.begin() as conn:
                     browser_channel.grants.create(conn, {
                         "id": hold.id, "request_id": "fixture-request", "device_id": link.device_id,
@@ -10749,7 +10834,7 @@ async def test_terminal_commit_publishes_replyless_inbox_settlement(
     updates = [payload for event, payload in published if event == "inbox.session.updated"]
     assert updates
     assert updates[-1]["session_id"] == "ses_fsm"
-    assert updates[-1]["replied"] is False
+    assert updates[-1]["preview_text"] == "prior answer"
     with engine.connect() as conn:
         assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
 
@@ -11361,8 +11446,9 @@ def test_fifo_probes_read_an_admitted_layout_without_the_released_fifo_index(man
         assert delivery_store.ordering_head(conn, "ses_fsm")["id"] == first
         assert delivery_store.claimable_fifo_head(conn, "ses_fsm")["id"] == first
         assert [row["id"] for row in delivery_store.claimable_fifo_prefix(conn, "ses_fsm")] == [first, second]
-    # Unpinned on every layout: a session seek, never a scan.
-    assert plans and all("(session_id=?" in plan and "INDEXED BY" not in statement for plan, statement in plans), plans
+    # Unpinned on every layout: a session seek, never a scan. Two indexes hold state and session as equals.
+    assert plans and all("SCAN " not in plan and ("(session_id=?" in plan or "(state=? AND session_id=?" in plan)
+                         and "INDEXED BY" not in statement for plan, statement in plans), plans
     # The refused pinned statement leaves an open write transaction usable.
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE message_deliveries SET dispatch_text = 'edited' WHERE id = ?", (second,))
@@ -11900,7 +11986,7 @@ def test_queue_preserves_each_inputs_terminal_at_the_consumer(managers):
         manager.on_native_start(context, backend="codex", runtime_key=f"runtime-key-{previous}",
                                 runtime_turn_id=f"runtime-{previous}")
     assert seen == [
-        "[Source: mac_app; surface=main]\nfrom main",
-        "[Source: mac_app; surface=mini]\nfrom mini",
-        "[Source: iphone_app; surface=main]\nfrom phone",
+        "[Input: mac_app]\nfrom main",
+        "[Input: mac_app, surface=mini]\nfrom mini",
+        "[Input: iphone_app]\nfrom phone",
     ]

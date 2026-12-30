@@ -743,6 +743,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
           open={Boolean(returnTarget)}
           variant={variant}
           sessionId={sessionId}
+          name={sessionTitle}
           point={returnTarget}
           onOpenChange={(open) => {
             if (!open) setReturnTarget(null);
@@ -759,7 +760,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
         data-testid="restore-points-phone-page"
         className="page-glow-settings absolute inset-0 z-30 flex flex-col overflow-hidden"
       >
-        <header className="flex min-h-14 shrink-0 items-center gap-1.5 border-b border-border bg-surface/90 px-2 pb-2 pt-[calc(0.5rem+env(safe-area-inset-top))] backdrop-blur-xl">
+        <header className="flex min-h-14 shrink-0 items-center gap-1.5 border-b border-border bg-chrome/90 px-2 pb-2 pt-[calc(0.5rem+env(safe-area-inset-top))] backdrop-blur-xl">
           <Button
             type="button"
             variant="ghost"

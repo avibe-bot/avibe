@@ -174,6 +174,7 @@ const detail = (source: Source, serviceView = false, hosted = tools) => () => (
 );
 
 const tavilyRevoked: Source = { ...tavily, state: { status: 'needs_action', retry_at: null, detail_key: 'models.source.needs_action.credential_revoked' } };
+const relayUnreadable: Source = { ...relayGpt, state: { status: 'needs_action', retry_at: null, detail_key: 'models.source.needs_action.credential_unreadable' } };
 const chatgptExpired: Source = { ...chatgptPro, state: { status: 'needs_action', retry_at: null, detail_key: 'models.source.needs_action.oauth_expired' } };
 
 const designFrames = frames([
@@ -250,6 +251,15 @@ const designFrames = frames([
     status: 'shipped',
     fixtures: { api: baseApi },
     render: detail(chatgptExpired),
+  },
+  {
+    name: 'credential-unreadable',
+    title: '供应商详情 · 凭据读不出来（ai-relay-gpt）',
+    width: 720,
+    height: 624,
+    status: 'shipped',
+    fixtures: { api: baseApi },
+    render: detail(relayUnreadable),
   },
   {
     name: 'search-service',

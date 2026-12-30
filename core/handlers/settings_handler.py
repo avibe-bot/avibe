@@ -728,7 +728,7 @@ class SettingsHandler(BaseHandler):
         catalog = catalog if isinstance(catalog, dict) else None
         for model in {"", *ordered, *wanted}:
             menu.efforts[model] = _effort_options(
-                resolve_model_reasoning_options(catalog, model, build_claude_reasoning_options(model or None))
+                resolve_model_reasoning_options(catalog, model, build_claude_reasoning_options())
             )
 
     async def _load_codex_route_menu(

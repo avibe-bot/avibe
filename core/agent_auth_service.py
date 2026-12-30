@@ -28,7 +28,7 @@ from modules.agents.catalog import (
     is_builtin_backend,
 )
 
-from core.backend_failure import terminal_backend_failure_output
+from core.backend_failure import refused_by_model_hub, terminal_backend_failure_output
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
 from core.delivery_evidence import DeliveryEvidence, STAGE_PERSIST, STAGE_SEND
 from core.delivery_target import routed_delivery_context
@@ -54,8 +54,10 @@ from modules.agents.opencode.utils import (
     resolve_opencode_reasoning_effort,
 )
 from modules.im import InlineButton, InlineKeyboard, MessageContext
+from vibe.cli_paths import desktop_backend_for_cli
 from vibe.codex_launch_failure import CLI_NOT_FOUND, CodexLaunchError
 from vibe.i18n import t as i18n_t
+from vibe.logging_config import login_error_summary
 from vibe.opencode_config import remove_opencode_provider_api_key
 
 if TYPE_CHECKING:
@@ -625,11 +627,11 @@ class AgentAuthService:
             clients.append(flow.claude_client)
         return clients
 
-    def _acquire_native_lease(
+    async def _acquire_native_lease(
         self, backend: str, *, source_id: str | None = None, new_source: bool = False
     ) -> NativeCredentialLease:
         try:
-            lease = NativeCredentialLease((backend,)).acquire()
+            lease = await NativeCredentialLease((backend,)).claim()
         except NativeMigrationBlockedError as error:
             if error.reason != "native_auth_in_progress":
                 raise
@@ -1161,7 +1163,7 @@ class AgentAuthService:
                     self._t("command.setup.hubOwned", backend=resolved_backend),
                 )
                 return
-            logger.error("Agent auth setup failed to start for %s: %s", resolved_backend, err, exc_info=True)
+            logger.error("Agent auth setup failed to start for %s: %s", resolved_backend, login_error_summary(err))
             await self._send_setup_start_failure(context, resolved_backend, str(err))
             return
 
@@ -1321,7 +1323,8 @@ class AgentAuthService:
         auth_text = "\n".join(
             text for text in (error_text, terminal_error) if str(text or "").strip()
         )
-        if not classify_auth_error(backend, auth_text):
+        # The Hub's refusal names an account as a person called it: 「Work login」 is no word about this backend's sign-in.
+        if not classify_auth_error(backend, auth_text) or refused_by_model_hub(self.controller, context, backend):
             return False
 
         backend_config = self._resolve_backend_config(backend)
@@ -1598,7 +1601,7 @@ class AgentAuthService:
                     provider=provider,
                     owner_ref=owner_ref,
                 )
-            lease = self._acquire_native_lease(backend, source_id=owner_ref, new_source=new_source)
+            lease = await self._acquire_native_lease(backend, source_id=owner_ref, new_source=new_source)
 
             flow_id = uuid.uuid4().hex[:12]
             if context is None:
@@ -2060,6 +2063,7 @@ class AgentAuthService:
         doesn't lie about a partial sign-out. ``prepare_start`` persists
         pre-command state and may return a spawn-failure restoration.
         """
+        program = desktop_backend_for_cli(os.path.basename(cmd[0]) if cmd else "") or "custom CLI"
         restore_on_spawn_failure = (
             prepare_start()
             if prepare_start is not None
@@ -2077,22 +2081,17 @@ class AgentAuthService:
                 restore_on_spawn_failure()
             if prepare_start is not None:
                 raise
-            logger.info("Utility command raised for %s: %s", " ".join(cmd), err)
+            logger.info("Utility command raised for %s", program)
             return False, str(err)
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
             if process.returncode == 0:
                 return True, None
             output = (stdout or b"").decode("utf-8", errors="replace").strip()
-            logger.info(
-                "Utility command failed (exit=%s) for %s: %s",
-                process.returncode,
-                " ".join(cmd),
-                output[:400] or "<no output>",
-            )
+            logger.info("Utility command failed (exit=%s) for %s", process.returncode, program)
             return False, output[:400] or f"exit {process.returncode}"
         except Exception as err:  # noqa: BLE001
-            logger.info("Utility command raised for %s: %s", " ".join(cmd), err)
+            logger.info("Utility command raised for %s", program)
             return False, str(err)
         finally:
             await finish_native_operation(self._stop_native_auth_process(process))
@@ -2298,7 +2297,7 @@ class AgentAuthService:
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
-            logger.error("Agent auth flow failed for %s: %s", flow.backend, err, exc_info=True)
+            logger.error("Agent auth flow failed for %s: %s", flow.backend, login_error_summary(err))
             await self._send_message_with_button(
                 flow.context,
                 f"❌ {self._t('command.setup.failed', backend=flow.backend, detail=str(err))}",
@@ -2354,7 +2353,7 @@ class AgentAuthService:
             raise
         except Exception as err:  # noqa: BLE001
             await self._finish_claude_oauth_attempt(flow.claude_oauth_attempt, succeeded=False)
-            logger.error("Claude auth flow failed: %s", err, exc_info=True)
+            logger.error("Claude auth flow failed (%s)", login_error_summary(err))
             await self._send_message_with_button(
                 flow.context,
                 f"❌ {self._t('command.setup.failed', backend=flow.backend, detail=str(err))}",
@@ -3045,7 +3044,7 @@ class AgentAuthService:
         except (BackendLoginInProgressError, NativeMigrationBlockedError):
             raise
         except Exception as err:  # noqa: BLE001
-            logger.error("Web auth start failed for %s: %s", backend, err, exc_info=True)
+            logger.error("Web auth start failed for %s: %s", backend, login_error_summary(err))
             flow = WebAuthFlow(
                 flow_id=uuid.uuid4().hex[:12],
                 backend=backend,
@@ -3103,7 +3102,7 @@ class AgentAuthService:
                 if not await self._write_antigravity_code(flow, raw):
                     return {"ok": False, "error": "code_not_supported"}
             except Exception as err:  # noqa: BLE001
-                logger.error("Web Antigravity code submit failed: %s", err, exc_info=True)
+                logger.error("Web Antigravity code submit failed: %s", login_error_summary(err))
                 return {"ok": False, "error": "submit_failed", "detail": str(err)}
             flow.awaiting_code = False
             flow.state = "verifying"
@@ -3125,7 +3124,7 @@ class AgentAuthService:
         try:
             await self._send_claude_callback(flow.claude_client, auth_code, state_val)
         except Exception as err:  # noqa: BLE001
-            logger.error("Web Claude callback submit failed: %s", err, exc_info=True)
+            logger.error("Web Claude callback submit failed: %s", login_error_summary(err))
             return {"ok": False, "error": "submit_failed", "detail": str(err)}
 
         flow.awaiting_code = False
@@ -3236,7 +3235,7 @@ class AgentAuthService:
     async def remove_web_auth(self, backend: str) -> dict[str, Any]:
         if backend not in {"claude", "codex", "antigravity"}:
             return {"ok": False, "error": "unsupported_backend"}
-        lease = self._acquire_native_lease(backend)
+        lease = await self._acquire_native_lease(backend)
         try:
             return await finish_native_operation(self._remove_web_auth_owned(backend))
         finally:
@@ -3339,7 +3338,7 @@ class AgentAuthService:
     async def test_web_auth(self, backend: str, **kwargs: Any) -> dict[str, Any]:
         if backend not in NATIVE_CLI_BACKENDS:
             return {"ok": False, "error": "unsupported_backend"}
-        lease = self._acquire_native_lease(backend)
+        lease = await self._acquire_native_lease(backend)
         try:
             return await finish_native_operation(self._test_web_auth_owned(backend, **kwargs))
         finally:
@@ -3662,7 +3661,8 @@ class AgentAuthService:
             and str(getattr(live_config, "auth_mode", "oauth") or "oauth")
             == runtime_config.auth_mode
         )
-        direct_runtime = not callable(can_reuse) or bool(can_reuse(cwd))
+        from core.folder_health import read_folder
+        direct_runtime = not callable(can_reuse) or bool(await read_folder(cwd, lambda: can_reuse(cwd)))
         if callable(probe) and live_matches and direct_runtime:
             try:
                 return await probe(
@@ -3709,7 +3709,7 @@ class AgentAuthService:
     ) -> dict[str, Any]:
         # A native connectivity probe can refresh subscription credentials.
         # Hold the same ownership as login until its session cleanup settles.
-        lease = self._acquire_native_lease("opencode")
+        lease = await self._acquire_native_lease("opencode")
         try:
             return await finish_native_operation(
                 self._test_opencode_provider_owned(provider_id, model=model, timeout=timeout)
@@ -4228,10 +4228,7 @@ class AgentAuthService:
         try:
             await lease.server.forward_oauth_redirect(provider_id, callback_url)
         except Exception as err:  # noqa: BLE001
-            logger.error(
-                "Failed to forward OpenCode OAuth callback for %s: %s",
-                provider_id, err, exc_info=True,
-            )
+            logger.error("Failed to forward OpenCode OAuth callback: %s", login_error_summary(err))
             return {"ok": False, "error": "forward_failed", "detail": str(err)}
         # The blocking ``wait_provider_oauth`` task observes completion
         # on its own — the flow's state will flip to ``verifying`` then
@@ -4274,8 +4271,8 @@ class AgentAuthService:
             if callable(cancel_fn):
                 try:
                     await cancel_fn(provider_id, attempt_id)
-                except Exception:
-                    logger.debug("Could not cancel OpenCode OAuth attempt %s", attempt_id, exc_info=True)
+                except Exception as err:
+                    logger.debug("Could not cancel OpenCode OAuth attempt: %s", login_error_summary(err))
 
         try:
             # One start-time budget, including user input and server lookup.
@@ -4298,9 +4295,7 @@ class AgentAuthService:
             await _cancel_attempt()
             raise
         except Exception as err:  # noqa: BLE001
-            logger.error(
-                "Web OpenCode OAuth flow failed for %s: %s", provider_id, err, exc_info=True
-            )
+            logger.error("Web OpenCode OAuth flow failed: %s", login_error_summary(err))
             flow.state = "failed"
             flow.error = str(err)
         finally:
@@ -4335,7 +4330,7 @@ class AgentAuthService:
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
-            logger.warning("Codex web reader stopped: %s", err)
+            logger.warning("Codex web reader stopped: %s", login_error_summary(err))
 
     async def _wait_for_codex_completion_web(self, flow: WebAuthFlow) -> None:
         try:
@@ -4380,7 +4375,7 @@ class AgentAuthService:
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
-            logger.error("Web Codex auth flow failed: %s", err, exc_info=True)
+            logger.error("Web Codex auth flow failed (%s)", login_error_summary(err))
             flow.state = "failed"
             flow.error = str(err)
     async def _wait_for_claude_completion_web(self, flow: WebAuthFlow) -> None:
@@ -4421,7 +4416,7 @@ class AgentAuthService:
             raise
         except Exception as err:  # noqa: BLE001
             await self._finish_claude_oauth_attempt(flow.claude_oauth_attempt, succeeded=False)
-            logger.error("Web Claude auth flow failed: %s", err, exc_info=True)
+            logger.error("Web Claude auth flow failed (%s)", login_error_summary(err))
             flow.state = "failed"
             flow.error = str(err)
         finally:
@@ -4442,7 +4437,7 @@ class AgentAuthService:
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
-            logger.warning("Antigravity web reader stopped: %s", err)
+            logger.warning("Antigravity web reader stopped: %s", login_error_summary(err))
 
     @staticmethod
     def _consume_antigravity_text(
@@ -4502,7 +4497,7 @@ class AgentAuthService:
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
-            logger.error("Web Antigravity auth flow failed: %s", err, exc_info=True)
+            logger.error("Web Antigravity auth flow failed (%s)", login_error_summary(err))
             flow.awaiting_code = False
             flow.state = "failed"
             flow.error = str(err)
@@ -4889,7 +4884,7 @@ class AgentAuthService:
         self, *, lease: NativeCredentialLease | None = None
     ) -> dict[str, Any]:
         owned = lease is None
-        lease = self._acquire_native_lease("claude") if owned else lease
+        lease = await self._acquire_native_lease("claude") if owned else lease
         async def cleanup_and_reconcile() -> dict[str, Any]:
             result = await self._clear_claude_oauth_credentials_owned()
             # Standalone cleanup owns its runtime reconciliation. API-key saves

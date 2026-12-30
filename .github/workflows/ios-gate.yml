@@ -70,6 +70,8 @@ env:
       echo "::error::Expected pinned iOS Simulator SDK 27.2 on xcode-27 runner." >&2
       exit 1
     }
+  GIT_HTTP_LOW_SPEED_LIMIT: '1'
+  GIT_HTTP_LOW_SPEED_TIME: '45'
 
 jobs:
   prepare:
@@ -402,7 +404,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload failed or retried shard xcresult diagnostics
-        if: failure() || steps.collect.outputs.had_retry == 'true'
+        if: failure() || cancelled() || steps.collect.outputs.had_retry == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ios-gate-xcresult-${{ github.run_attempt }}-${{ matrix.shard }}
@@ -470,7 +472,12 @@ jobs:
         if: needs.prepare.outputs.source_sha != needs.prepare.outputs.workflow_sha
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "$SOURCE_SHA"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --depth=1 origin "$SOURCE_SHA" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           git cat-file -e "${SOURCE_SHA}^{commit}"
 
       - name: Download immutable gate-build plan and products receipt

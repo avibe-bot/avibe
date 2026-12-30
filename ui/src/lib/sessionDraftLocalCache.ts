@@ -1,3 +1,4 @@
+import { readStoredDraft, storedDraft, type QuoteTarget } from './draftWithQuote';
 import { getSafeLocalStorage } from './safeStorage';
 
 export type SessionDraftCacheRecord = {
@@ -49,7 +50,7 @@ function parseRecord(raw: string | null): SessionDraftCacheRecord | null {
     ) {
       return null;
     }
-    return value as SessionDraftCacheRecord;
+    return readStoredDraft(value as SessionDraftCacheRecord & { quote?: QuoteTarget });
   } catch {
     return null;
   }
@@ -89,6 +90,34 @@ export class SessionDraftLocalCache {
     } catch {
       return null;
     }
+  }
+
+  /** Session IDs in local storage whose latest cached draft is non-empty. */
+  listNonEmptySessionIds(): string[] {
+    const target = getSafeLocalStorage(this.storage);
+    if (!target) return [];
+    const candidates = new Set<string>();
+    try {
+      for (const key of this.keys(target)) {
+        if (key.startsWith(SESSION_DRAFT_STORAGE_PREFIX)) {
+          const encoded = key.slice(SESSION_DRAFT_STORAGE_PREFIX.length);
+          if (encoded) candidates.add(decodeURIComponent(encoded));
+        } else if (key.startsWith(SESSION_DRAFT_MUTATION_PREFIX)) {
+          const rest = key.slice(SESSION_DRAFT_MUTATION_PREFIX.length);
+          const sep = rest.indexOf(':');
+          if (sep > 0) candidates.add(decodeURIComponent(rest.slice(0, sep)));
+        }
+      }
+    } catch {
+      return [];
+    }
+    const result: string[] = [];
+    for (const sessionId of candidates) {
+      if ((this.read(sessionId)?.text ?? '').trim().length > 0) {
+        result.push(sessionId);
+      }
+    }
+    return result;
   }
 
   readInvalidation(sessionId: string): string | null {
@@ -179,7 +208,7 @@ export class SessionDraftLocalCache {
     };
     try {
       const target = getSafeLocalStorage(this.storage);
-      target?.setItem(this.mutationKey(sessionId, record.mutationId), JSON.stringify(record));
+      target?.setItem(this.mutationKey(sessionId, record.mutationId), JSON.stringify(storedDraft(record)));
       if (target && previousMutationId) {
         target.removeItem(this.mutationKey(sessionId, previousMutationId));
       }
@@ -221,28 +250,28 @@ export class SessionDraftLocalCache {
       const mutationKey = this.mutationKey(sessionId, mutationId);
       const mutation = this.readRecord(target, mutationKey);
       if (mutation?.dirty && mutation.mutationId === mutationId) {
-        target.setItem(mutationKey, JSON.stringify({
+        target.setItem(mutationKey, JSON.stringify(storedDraft({
           ...mutation,
           serverUpdatedAt,
           rebaseOnConflict: rebaseOnConflict || undefined,
           rebaseOnConflictServerText: rebaseOnConflict
             ? rebaseOnConflictServerText
             : undefined,
-        }));
+        })));
         return;
       }
       // Compatibility with dirty records created before mutations used
       // independent keys.
       const legacy = this.readRecord(target, this.key(sessionId));
       if (!legacy?.dirty || legacy.mutationId !== mutationId) return;
-      target.setItem(this.key(sessionId), JSON.stringify({
+      target.setItem(this.key(sessionId), JSON.stringify(storedDraft({
         ...legacy,
         serverUpdatedAt,
         rebaseOnConflict: rebaseOnConflict || undefined,
         rebaseOnConflictServerText: rebaseOnConflict
           ? rebaseOnConflictServerText
           : undefined,
-      }));
+      })));
     } catch {
       // Best-effort cache metadata; the live in-memory entry remains authoritative.
     }
@@ -259,20 +288,20 @@ export class SessionDraftLocalCache {
       const mutationKey = this.mutationKey(sessionId, mutationId);
       const mutation = this.readRecord(target, mutationKey);
       if (mutation?.dirty && mutation.mutationId === mutationId) {
-        target.setItem(mutationKey, JSON.stringify({
+        target.setItem(mutationKey, JSON.stringify(storedDraft({
           ...mutation,
           rebaseOnConflict: true,
           rebaseOnConflictServerText: serverText,
-        }));
+        })));
         return;
       }
       const legacy = this.readRecord(target, this.key(sessionId));
       if (!legacy?.dirty || legacy.mutationId !== mutationId) return;
-      target.setItem(this.key(sessionId), JSON.stringify({
+      target.setItem(this.key(sessionId), JSON.stringify(storedDraft({
         ...legacy,
         rebaseOnConflict: true,
         rebaseOnConflictServerText: serverText,
-      }));
+      })));
     } catch {
       // The live entry still carries the recovery marker in this tab.
     }
@@ -373,7 +402,7 @@ export class SessionDraftLocalCache {
 
   private write(sessionId: string, record: SessionDraftCacheRecord): SessionDraftCacheRecord {
     try {
-      getSafeLocalStorage(this.storage)?.setItem(this.key(sessionId), JSON.stringify(record));
+      getSafeLocalStorage(this.storage)?.setItem(this.key(sessionId), JSON.stringify(storedDraft(record)));
     } catch {
       // The in-memory persistence layer still protects this tab when storage is unavailable.
     }

@@ -31,19 +31,24 @@ import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { useLatestRef } from '@/lib/useLatestRef';
 
+import { ArchivedChatsRow } from '../ArchivedChatsRow';
 import { BotStrip } from '../bots/BotStrip';
 import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
 import { MobileProjectCardsSkeleton } from '../listSkeletons';
+import { closeActiveSwipe } from '../useCardSwipe';
 import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicGroup } from './TopicGroup';
 import { TopicMoreRow } from './TopicMoreRow';
 import { TopicPlusMenu } from './TopicPlusMenu';
-import { TopicRow, TopicRowsSkeleton } from './TopicRow';
+import { TopicRow } from './TopicRow';
+import { TopicRowLeaveHost } from './TopicRowLeaveHost';
+import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
-import { topicsTreeMotion } from './topicsTreeMotion';
+import { ARCHIVED_FLIP_ID, topicsTreeMotion } from './topicsTreeMotion';
+import { useMarkTopic } from './useMarkTopic';
 import { useTopicPaging } from './useTopicPaging';
 
 export interface TopicsHomeProps {
@@ -78,16 +83,26 @@ export function TopicsHome({
   const { capabilities } = useInstanceAuthorization();
   const topicList = useTopicList();
   const unread = useTopicUnread();
+  const markTopic = useMarkTopic();
   const { reorderProjects, isReorderingProjects } = useWorkbenchProjectsActions();
   const [menuState, setMenuState] = useState<{
     topic: TopicRowData;
     anchorEl: HTMLElement | null;
     mode: TopicMenuMode;
   } | null>(null);
+  const [leaveTopic, setLeaveTopic] = useState<TopicRowData | null>(null);
   const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
+
+  const handleLeaveTopic = useCallback((topic: TopicRowData) => {
+    setLeaveTopic(topic);
+  }, []);
+  const handleLeaveDone = useCallback((topicId: string) => {
+    setLeaveTopic((current) => (current?.id === topicId ? null : current));
+  }, []);
 
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
+      closeActiveSwipe();
       if (onTopicMenu) {
         onTopicMenu(topic, anchorEl, mode);
         return;
@@ -308,81 +323,92 @@ export function TopicsHome({
           </div>
         )}
 
-        {hasVisibleList && (
-          <FlipList ids={motion.ids} group={motion.group} className="flex flex-col gap-2">
-            {/* Root topics (in no Project): nothing is drawn on first day when there are none. */}
-            {rootRows.length > 0 && (
-              <div
-                data-topic-root=""
-                className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
-              >
-                <div className="flex flex-col gap-0.5 px-2 py-2">
-                  {rootRows.map((topic) => (
-                    <TopicRow
-                      key={topic.id}
-                      topic={topic}
-                      unread={unread.of(topic.id)}
-                      onMenu={effectiveOnTopicMenu}
-                      onOpen={captureListForReturn}
-                      renaming={effectiveRenamingId === topic.id}
-                      onRenameDone={effectiveOnRenameDone}
-                    />
-                  ))}
-                  {held.root.showAll && (liveRoot.loadingMore
-                    ? <TopicRowsSkeleton rows={2} />
-                    : <TopicMoreRow label={t('projects.loadMore')} flipId="more:root" onMore={() => loadMore(null)} />)}
-                </div>
+        <FlipList
+          ids={hasVisibleList ? motion.ids : []}
+          group={motion.group}
+          className="flex flex-col gap-2"
+        >
+          {/* Root topics (in no Project): nothing is drawn on first day when there are none. */}
+          {hasVisibleList && rootRows.length > 0 && (
+            <div
+              data-topic-root=""
+              className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
+            >
+              <div className="flex flex-col gap-0.5 px-2 py-2">
+                {rootRows.map((topic) => (
+                  <TopicRow
+                    key={topic.id}
+                    topic={topic}
+                    unread={unread.of(topic.id)}
+                    onMenu={effectiveOnTopicMenu}
+                    onLeave={handleLeaveTopic}
+                    onMark={markTopic}
+                    onOpen={captureListForReturn}
+                    renaming={effectiveRenamingId === topic.id}
+                    onRenameDone={effectiveOnRenameDone}
+                  />
+                ))}
+                {held.root.showAll && (liveRoot.loadingMore
+                  ? <TopicRowsSkeleton rows={2} />
+                  : <TopicMoreRow label={t('projects.loadMore')} flipId="more:root" onMore={() => loadMore(null)} />)}
               </div>
-            )}
+            </div>
+          )}
 
-            {heldProjects.length > 0 && (
-              <SortableProjectList
-                projects={heldProjects.map((entry) => entry.project)}
-                mobile
-                disabled={!capabilities.can_manage_projects || isReorderingProjects}
-                onReorder={handleReorderProjects}
-              >
-                {(project, dragHandle) => {
-                  const entry = heldByProjectId.get(project.id);
-                  const liveGroup = topicList.group(project.id);
-                  return (
-                    <TopicGroup
-                      key={project.id}
-                      className={projectsHandover}
-                      dragHandle={dragHandle}
-                      project={project}
-                      open={entry?.open ?? false}
-                      rows={entry?.slice.rows ?? null}
-                      loading={liveGroup.loading}
-                      loadingMore={liveGroup.loadingMore}
-                      error={liveGroup.error}
-                      showMore={entry?.slice.showAll ?? false}
-                      onToggle={handleToggleProject}
-                      onReload={topicList.reload}
-                      onLeaveToChat={captureListForReturn}
-                      onLoadMore={loadMore}
-                      onTopicMenu={effectiveOnTopicMenu}
-                      renamingSessionId={effectiveRenamingId}
-                      onRenameDone={effectiveOnRenameDone}
-                      onNewTopicInProject={effectiveOnNewTopicInProject}
-                    />
-                  );
-                }}
-              </SortableProjectList>
-            )}
-          </FlipList>
-        )}
+          {hasVisibleList && heldProjects.length > 0 && (
+            <SortableProjectList
+              projects={heldProjects.map((entry) => entry.project)}
+              mobile
+              disabled={!capabilities.can_manage_projects || isReorderingProjects}
+              onReorder={handleReorderProjects}
+            >
+              {(project, dragHandle) => {
+                const entry = heldByProjectId.get(project.id);
+                const liveGroup = topicList.group(project.id);
+                return (
+                  <TopicGroup
+                    key={project.id}
+                    className={projectsHandover}
+                    dragHandle={dragHandle}
+                    project={project}
+                    open={entry?.open ?? false}
+                    rows={entry?.slice.rows ?? null}
+                    loading={liveGroup.loading}
+                    loadingMore={liveGroup.loadingMore}
+                    error={liveGroup.error}
+                    showMore={entry?.slice.showAll ?? false}
+                    onToggle={handleToggleProject}
+                    onReload={topicList.reload}
+                    onLeaveToChat={captureListForReturn}
+                    onLoadMore={loadMore}
+                    onTopicMenu={effectiveOnTopicMenu}
+                    onTopicLeave={handleLeaveTopic}
+                    onTopicMark={markTopic}
+                    renamingSessionId={effectiveRenamingId}
+                    onRenameDone={effectiveOnRenameDone}
+                    onNewTopicInProject={effectiveOnNewTopicInProject}
+                  />
+                );
+              }}
+            </SortableProjectList>
+          )}
+          {hasVisibleList && (showProjectsError || showRootError) && (
+            <button
+              type="button"
+              onClick={() => topicList.reload(null)}
+              className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
+            >
+              <RotateCw className="size-3.5" />
+              {t('projects.loadFailed')}
+            </button>
+          )}
 
-        {hasVisibleList && (showProjectsError || showRootError) && (
-          <button
-            type="button"
-            onClick={() => topicList.reload(null)}
-            className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
-          >
-            <RotateCw className="size-3.5" />
-            {t('projects.loadFailed')}
-          </button>
-        )}
+          <ArchivedChatsRow
+            variant="phone"
+            flipId={hasVisibleList ? ARCHIVED_FLIP_ID : undefined}
+            onOpen={captureListForReturn}
+          />
+        </FlipList>
 
         <NewTopicPicker ref={pickerRef} presentation="sheet" onLeave={captureListForReturn} />
 
@@ -396,6 +422,8 @@ export function TopicsHome({
           onRenameStart={(topic) => setLocalRenamingId(topic.id)}
           onOpenSession={handleOpenSession}
         />
+
+        <TopicRowLeaveHost topic={leaveTopic} onDone={handleLeaveDone} />
       </div>
     </TopicListHoldProvider>
   );

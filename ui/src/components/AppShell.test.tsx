@@ -1,5 +1,7 @@
 /* @vitest-environment jsdom */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -83,7 +85,7 @@ const notifyStatus = () => {
   statusVersion += 1;
   for (const listener of statusListeners) listener();
 };
-const inbox = vi.hoisted(() => ({ totalUnread: 0 }));
+const inbox = vi.hoisted(() => ({ totalUnread: 0, badgeTotal: 0 }));
 const inboxListeners = vi.hoisted(() => new Set<() => void>());
 let inboxVersion = 0;
 const notifyInbox = () => {
@@ -156,7 +158,8 @@ vi.mock('../context/StatusContext', () => ({
     return { status, control: statusControl };
   },
 }));
-vi.mock('../context/WorkbenchInboxContext', () => ({
+vi.mock('../context/WorkbenchInboxContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../context/WorkbenchInboxContext')>()),
   useWorkbenchInbox: () => {
     useSyncExternalStore(
       (listener) => {
@@ -318,6 +321,7 @@ beforeEach(() => {
   });
   api.signOut.mockResolvedValue(undefined);
   inbox.totalUnread = 0;
+  inbox.badgeTotal = 0;
   workbenchSidebarMockState.renders = 0;
   workbenchSidebarMockState.lastOnOpenSearch = undefined;
   api.getVaultRequests.mockResolvedValue({ ok: true, requests: [] });
@@ -1980,11 +1984,11 @@ describe('AppShell remote Apps access', () => {
     }
   });
 
-  it('redirects a Member away from Owner-only Settings › Experimental routes without mounting them', async () => {
+  it('redirects a Member away from Owner-only Voicebox while allowing other Settings › Experimental routes, and blocks Viewers from all', async () => {
     instanceAuth.capabilities.can_manage_instance = true;
     instanceAuth.capabilities.is_instance_owner = false;
 
-    for (const path of ['/settings/experimental', '/settings/experimental/source-filter', '/settings/experimental/voicebox']) {
+    for (const path of ['/settings/experimental', '/settings/experimental/source-filter']) {
       cleanup();
       render(
         <MemoryRouter initialEntries={[path]}>
@@ -1997,9 +2001,39 @@ describe('AppShell remote Apps access', () => {
           </Routes>
         </MemoryRouter>,
       );
-      expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
-      expect(screen.queryByTestId('experimental-surface')).toBeNull();
+      expect(await screen.findByTestId('experimental-surface')).toBeTruthy();
     }
+
+    cleanup();
+    render(
+      <MemoryRouter initialEntries={['/settings/experimental/voicebox']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="settings/experimental/*" element={<div data-testid="experimental-surface" />} />
+            <Route path="settings/experimental" element={<div data-testid="experimental-surface" />} />
+            <Route index element={<div data-testid="workbench-surface" />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
+    expect(screen.queryByTestId('experimental-surface')).toBeNull();
+
+    instanceAuth.capabilities.can_manage_instance = false;
+    cleanup();
+    render(
+      <MemoryRouter initialEntries={['/settings/experimental']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="settings/experimental/*" element={<div data-testid="experimental-surface" />} />
+            <Route path="settings/experimental" element={<div data-testid="experimental-surface" />} />
+            <Route index element={<div data-testid="workbench-surface" />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
+    expect(screen.queryByTestId('experimental-surface')).toBeNull();
   });
 
   it('redirects lower roles away from Settings › Computer Use without mounting it, while allowing instance managers', async () => {
@@ -2182,7 +2216,7 @@ it('shows the startup disk-space refusal under Stopped in the Web sidebar and om
   }
 });
 
-it('keeps the mobile page glow on the non-scrolling shell instead of the scrolling main', () => {
+it('keeps the mobile page glow on the non-scrolling shell and desktop glow on a fixed backdrop instead of the scrolling main', () => {
   viewport.isDesktop = false;
   for (const path of ['/vaults', '/agents', '/inbox', '/projects']) {
     const view = render(
@@ -2196,10 +2230,21 @@ it('keeps the mobile page glow on the non-scrolling shell instead of the scrolli
     );
     const main = view.container.querySelector('main#app-shell-scroll')!;
     const shell = main.parentElement!;
+    const glow = shell.querySelector('[data-app-shell-glow="console"]')!;
     expect(shell.className.split(/\s+/)).toContain('max-md:page-glow-console');
-    expect(shell.className.split(/\s+/)).toContain('md:bg-background');
-    expect(main.className.split(/\s+/)).toContain('md:page-glow-console');
-    expect(main.className.split(/\s+/)).not.toContain('page-glow-console');
+    expect(shell.className.split(/\s+/)).not.toContain('md:bg-background');
+    expect(main.className).not.toContain('page-glow-');
+    expect(glow).toBeTruthy();
+    expect(glow.getAttribute('aria-hidden')).toBe('true');
+    expect(glow.className.split(/\s+/)).toEqual(expect.arrayContaining([
+      'pointer-events-none',
+      'fixed',
+      'inset-0',
+      '-z-10',
+      'hidden',
+      'md:block',
+      'page-glow-console',
+    ]));
     cleanup();
   }
 
@@ -2218,9 +2263,10 @@ it('keeps the mobile page glow on the non-scrolling shell instead of the scrolli
   expect(homeShell.className).not.toContain('page-glow-');
   expect(homeMain.className.split(/\s+/)).toContain('bg-background');
   expect(homeMain.className).not.toContain('page-glow-');
+  expect(homeShell.querySelector('[data-app-shell-glow]')).toBeNull();
   cleanup();
 
-  // Settings opened over Home must still take the settings glow on phones.
+  // Settings opened over Home must still take the settings glow on phones and desktop backdrop.
   const homeOrigin = {
     historyIndex: 0,
     location: { pathname: '/', search: '', hash: '', state: null, key: 'home-origin' },
@@ -2242,10 +2288,27 @@ it('keeps the mobile page glow on the non-scrolling shell instead of the scrolli
   );
   const settingsMain = settingsOverHome.container.querySelector('main#app-shell-scroll')!;
   const settingsShell = settingsMain.parentElement!;
+  const settingsGlow = settingsShell.querySelector('[data-app-shell-glow="settings"]')!;
   expect(settingsShell.className.split(/\s+/)).toContain('max-md:page-glow-settings');
-  expect(settingsShell.className.split(/\s+/)).toContain('md:bg-background');
-  expect(settingsMain.className.split(/\s+/)).toContain('md:page-glow-settings');
-  expect(settingsMain.className.split(/\s+/)).not.toContain('page-glow-settings');
+  expect(settingsShell.className.split(/\s+/)).not.toContain('md:bg-background');
+  expect(settingsMain.className).not.toContain('page-glow-');
+  expect(settingsGlow).toBeTruthy();
+  expect(settingsGlow.className.split(/\s+/)).toEqual(expect.arrayContaining([
+    'pointer-events-none',
+    'fixed',
+    'inset-0',
+    '-z-10',
+    'hidden',
+    'md:block',
+    'page-glow-settings',
+  ]));
+
+  // Guard against re-introducing `background-attachment: fixed` in source CSS,
+  // which forces macOS WKWebView to repaint all mounted rows on every scroll tick.
+  const indexCss = fs
+    .readFileSync(path.resolve(__dirname, '../index.css'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  expect(indexCss).not.toMatch(/background-attachment\s*:\s*fixed/i);
 });
 
 it('isolates StatusContext updates to SidebarStatusFooter without re-rendering AppShell or Outlet', async () => {
@@ -2347,6 +2410,7 @@ it('isolates totalUnread and pending vault/device request updates from AppShell,
 
   await act(async () => {
     inbox.totalUnread = 4;
+    inbox.badgeTotal = 4;
     notifyInbox();
     for (const listener of [...eventListeners]) {
       listener.onVaultsUpdated?.();
@@ -2363,9 +2427,10 @@ it('isolates totalUnread and pending vault/device request updates from AppShell,
   expect(workbenchSidebarMockState.lastOnOpenSearch).toBe(initialOnOpenSearch);
 });
 
-it('shows the combined totalUnread + pending vault + pending device badge on the mobile Inbox tab', async () => {
+it('shows the combined badgeTotal + pending vault + pending device badge on the mobile Inbox tab, ignoring muted unread', async () => {
   viewport.isDesktop = false;
-  inbox.totalUnread = 3;
+  inbox.totalUnread = 7;
+  inbox.badgeTotal = 3;
   api.getVaultRequests.mockResolvedValue({
     ok: true,
     requests: [
@@ -2390,16 +2455,28 @@ it('shows the combined totalUnread + pending vault + pending device badge on the
 
   await screen.findByTestId('mobile-home');
   const inboxTab = screen.getByRole('link', { name: /nav\.inbox/ });
+  // 3 loud unread + 2 vault + 1 device = 6 (4 muted unread excluded)
   await waitFor(() => {
     expect(inboxTab.textContent).toContain('6');
   });
 
   await act(async () => {
-    inbox.totalUnread = 5;
+    inbox.totalUnread = 9;
+    inbox.badgeTotal = 5;
     notifyInbox();
   });
   await waitFor(() => {
     expect(inboxTab.textContent).toContain('8');
+  });
+
+  // Muted-only unread leaves only the pending request count (0 + 2 + 1 = 3).
+  await act(async () => {
+    inbox.totalUnread = 4;
+    inbox.badgeTotal = 0;
+    notifyInbox();
+  });
+  await waitFor(() => {
+    expect(inboxTab.textContent).toContain('3');
   });
 });
 

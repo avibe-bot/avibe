@@ -22,16 +22,20 @@ export type InboxCategory = 'bot' | 'session';
 export const NOTIFICATIONS_SETTINGS_PATH = '/settings/notifications';
 
 /**
- * A Session is a Bot conversation while it is a current Bot's permanent Session,
- * the server's own definition (`core/notification_categories.py`). The caller
- * passes the Bot Sessions it knows, the live Bot list (`BotRosterContext`), not
- * an id pattern. (A removed Bot's Session is not here at all: the server hides it
- * from every Inbox read and event, docs/plans/bots.md D1.) One classifier serves
- * the feed rows and the unread map, so a row's section and the count it adds to
- * cannot disagree.
+ * Classify one Inbox destination from the server's declared category map (which
+ * covers both permanent Bot Sessions and partner topics under `bot`), falling
+ * back to the live Bot roster (`BotRosterContext`) only when a server payload
+ * omits the category. No client-side rule by ID shape.
  */
-export const inboxCategory = (sessionId: string, botSessionIds: ReadonlySet<string>): InboxCategory =>
-  (botSessionIds.has(sessionId) ? 'bot' : 'session');
+export const inboxCategory = (
+  sessionId: string,
+  botSessionIds: ReadonlySet<string>,
+  categoryBySession?: Readonly<Record<string, InboxCategory>>,
+): InboxCategory => {
+  const declared = categoryBySession?.[sessionId];
+  if (declared === 'bot' || declared === 'session') return declared;
+  return botSessionIds.has(sessionId) ? 'bot' : 'session';
+};
 
 export const isCategoryLoud = (preferences: NotificationPreferences, category: InboxCategory): boolean =>
   preferences.enabled && (category === 'bot' ? preferences.bots : preferences.sessions);
@@ -42,10 +46,11 @@ export type UnreadByCategory = Record<InboxCategory, number>;
 export function unreadByCategory(
   unreadBySession: Record<string, number>,
   botSessionIds: ReadonlySet<string>,
+  categoryBySession?: Readonly<Record<string, InboxCategory>>,
 ): UnreadByCategory {
   const counts: UnreadByCategory = { bot: 0, session: 0 };
   for (const [sessionId, count] of Object.entries(unreadBySession)) {
-    if (count > 0) counts[inboxCategory(sessionId, botSessionIds)] += count;
+    if (count > 0) counts[inboxCategory(sessionId, botSessionIds, categoryBySession)] += count;
   }
   return counts;
 }

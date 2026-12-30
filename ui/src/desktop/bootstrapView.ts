@@ -30,6 +30,7 @@ export type PlainNoticeCode =
   | 'workbench_navigation_failed'
   | 'database_disk_full'
   | 'database_disk_full_unconfirmed'
+  | 'interrupted_first_start'
   | 'takeover_stopping'
   | 'takeover_starting'
   | 'takeover_updating_cli'
@@ -239,6 +240,7 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'workbench_navigation_failed',
   'database_disk_full',
   'database_disk_full_unconfirmed',
+  'interrupted_first_start',
   'registry_link_target_missing',
   'registry_unreadable',
   'registry_recovery_files_present',
@@ -283,6 +285,7 @@ function formatDiskSpaceNeedGb(needBytes: number): string {
 }
 
 const PATH_NOTICE_CODES: ReadonlySet<NoticeCode> = new Set([
+  'interrupted_first_start',
   'registry_link_target_missing',
   'registry_unreadable',
   'registry_recovery_files_present',

@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 
 from core.process_isolation import (
     KILL_SIGNAL,
-    PROCESS_IDENTITY_ENV,
     PersistedProcessIdentity,
     capture_spawned_process_identity,
     fingerprint_process_marker,
@@ -183,8 +182,7 @@ class AcpClient:
         self._process_fingerprint = None
 
         marker = new_process_identity_marker()
-        env = dict(self._env) if self._env is not None else process_identity_subprocess_env(marker)
-        env[PROCESS_IDENTITY_ENV] = marker
+        env = process_identity_subprocess_env(marker, self._env)
 
         subprocess_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
@@ -281,6 +279,11 @@ class AcpClient:
         self._fail_pending(AcpTransportError("ACP client closed"))
         if require_reap and not confirmed:
             raise AcpTransportError("ACP process reap unconfirmed")
+
+    @property
+    def exited(self) -> bool:
+        """The process is known to have ended by itself, not merely to have stopped answering."""
+        return self._process is not None and self._process.returncode is not None
 
     @property
     def is_alive(self) -> bool:

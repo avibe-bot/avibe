@@ -156,6 +156,8 @@ describe('rendered Markdown Find matching parity', () => {
     // The input a Retry press admits draws no row, so Find never lands on it.
     const retryMsg = makeMsg('m4', 'Retried', { author: 'harness', type: 'harness', source: 'harness', author_name: 'retry' });
     expect(buildLocalFindMatches([retryMsg], 'Retried', true)).toEqual([]);
+    // Nor on what a Session goes on with by itself after a failed run.
+    expect(buildLocalFindMatches([{ ...retryMsg, author_name: 'failure_continuation' }], 'Retried', true)).toEqual([]);
   });
 
   it('keeps zero-false-negative prefilter parity on HTML entities, inline markup, image prefix, and contextual Greek sigma', () => {
@@ -213,6 +215,55 @@ describe('rendered Markdown Find matching parity', () => {
     expect(buildLocalFindMatches([makeMsg('m_fn_backref', footnoteText)], '↩', true)).toEqual([
       { message_id: 'm_fn_backref', count: 1 },
     ]);
+  });
+
+  it('excludes stripped leading ❌ from brokeOff notify Find counts while keeping inner and non-brokeOff ❌', () => {
+    const failedMeta = { event: 'backend_failure', backend: 'vibey', failure_id: 'turn:t1', turn_id: 't1' };
+    const brokeOffSingle = makeMsg('m_bo_1', '❌ 这个对话的历史记录打不开了。', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+    });
+    const brokeOffVs16 = makeMsg('m_bo_vs16', '❌\uFE0F  连接断了。', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+    });
+    const brokeOffInner = makeMsg('m_bo_inner', '❌ 第一句 ❌ 第二句', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+    });
+    const brokeOffEmpty = makeMsg('m_bo_empty', '❌   ', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+    });
+    const plainNotify = makeMsg('m_plain', '❌ 提醒事项', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: {},
+    });
+    const workspaceNotice = makeMsg('m_ws', '❌ 其他会话失败', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+      content: { failure_source: { session_id: 'ses_other' } },
+    });
+    const quotaNotice = makeMsg('m_quota', '❌ 额度用完了', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+      content: { quota_notice: { source: 'claude', waiting: true, reset_at: null } },
+    });
+    const replayedNotice = makeMsg('m_replayed', '❌ 重启前断了', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: { ...failedMeta, replayed: true },
+    });
+
+    const all = [
+      brokeOffSingle, brokeOffVs16, brokeOffInner, brokeOffEmpty,
+      plainNotify, workspaceNotice, quotaNotice, replayedNotice,
+    ];
+    expect(buildLocalFindMatches(all, '❌', true)).toEqual([
+      { message_id: 'm_bo_inner', count: 1 },
+      { message_id: 'm_plain', count: 1 },
+      { message_id: 'm_ws', count: 1 },
+      { message_id: 'm_quota', count: 1 },
+      { message_id: 'm_replayed', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([brokeOffSingle], '历史记录', true)).toEqual([
+      { message_id: 'm_bo_1', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([brokeOffVs16], '连接断了', true)).toEqual([
+      { message_id: 'm_bo_vs16', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([brokeOffEmpty], '❌', true)).toEqual([]);
   });
 });
 
@@ -317,6 +368,21 @@ describe('rehypeFindHighlights', () => {
       { state: 'match', text: 're' },
       { state: 'match', text: 'lease' },
       { state: 'active', text: 'release' },
+    ]);
+  });
+});
+
+describe('buildLocalFindMatches with plain-text fallback', () => {
+  it('counts matches directly in plain text for very large or deeply nested messages', () => {
+    const messages = [
+      makeMsg('large-table', `${'|a'.repeat(1_000)}|\n${'|-'.repeat(1_000)}|\n${'|\n'.repeat(2_000)}needle`),
+      makeMsg('deep-quotes', `${'>'.repeat(32_000)} needle and needle`),
+      makeMsg('deep-lists', `${'- '.repeat(16_000)}needle`),
+    ];
+    expect(buildLocalFindMatches(messages, 'needle', false)).toEqual([
+      { message_id: 'large-table', count: 1 },
+      { message_id: 'deep-quotes', count: 2 },
+      { message_id: 'deep-lists', count: 1 },
     ]);
   });
 });

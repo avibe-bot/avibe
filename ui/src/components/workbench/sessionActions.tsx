@@ -18,10 +18,16 @@ import { SESSION_ROW_ACTION_BUTTON_CLASS } from './sessionRowLayout';
 export type SessionActionId =
   | 'find' | 'move' | 'pin' | 'reference' | 'fork' | 'restorePoints' | 'contextRewrite' | 'pet' | 'rename' | 'visibility' | 'archive'
   // A Bot's conversation (docs/plans/bots.md D5): its profile, "Hide details" switch, and reset.
-  | 'profile' | 'details' | 'reset';
+  | 'profile' | 'details' | 'reset'
+  // Ends what the Session is doing now; there only while it works.
+  | 'stop'
+  // A topic's row: read or unread, as the Inbox marks it.
+  | 'mark'
+  // Closes a topic that is done with, or brings an ended one back without writing.
+  | 'end' | 'restore';
 
 /** Menu grouping — rendered with a hairline divider between groups. */
-export type SessionActionGroup = 'find' | 'organize' | 'continue' | 'lifecycle';
+export type SessionActionGroup = 'end' | 'find' | 'organize' | 'continue' | 'lifecycle' | 'stop';
 
 export interface SessionActionDescriptor {
   id: SessionActionId;
@@ -36,6 +42,8 @@ export interface SessionActionDescriptor {
   /** A write is in flight: the icon becomes a spinner and the row stops accepting clicks. */
   pending?: boolean;
   danger?: boolean;
+  /** Something done and good, in the page's own green. */
+  mint?: boolean;
   /** A setting rather than a command: the row is a switch showing this state, and
    *  choosing it flips the setting without closing the menu. */
   checked?: boolean;
@@ -88,7 +96,7 @@ export const SessionActionsTrigger = React.forwardRef<HTMLButtonElement, Session
 );
 SessionActionsTrigger.displayName = 'SessionActionsTrigger';
 
-const GROUP_ORDER: SessionActionGroup[] = ['find', 'organize', 'continue', 'lifecycle'];
+const GROUP_ORDER: SessionActionGroup[] = ['end', 'find', 'organize', 'continue', 'lifecycle', 'stop'];
 
 // The menu body. Shared by all trigger sites so the rows, the divider between
 // groups and the danger styling can't drift again.
@@ -178,14 +186,16 @@ export const SessionActionMenu: React.FC<{
                   ? 'cursor-not-allowed text-muted hover:bg-transparent'
                   : action.danger
                     ? 'text-pink-ink hover:bg-pink/[0.08]'
-                    : 'text-foreground hover:bg-wash',
+                    : action.mint
+                      ? 'text-mint-ink hover:bg-mint-soft'
+                      : 'text-foreground hover:bg-wash',
               )}
             >
               {action.pending ? (
                 <Loader2 className="size-3 shrink-0 animate-spin text-muted" aria-hidden="true" />
               ) : (
                 <Icon
-                  className={clsx('size-3 shrink-0', action.danger && !action.disabled ? '' : 'text-muted')}
+                  className={clsx('size-3 shrink-0', (action.danger || action.mint) && !action.disabled ? '' : 'text-muted')}
                   aria-hidden="true"
                 />
               )}

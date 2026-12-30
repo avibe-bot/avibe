@@ -43,6 +43,28 @@ def rehearsal_contract_route(scope: Scope | None) -> str:
     return "run" if not REHEARSAL_CONTRACT_FILES.isdisjoint(scope.verified_paths) else "skip"
 
 
+def is_desktop_rust_path(path: str) -> bool:
+    """Match desktop Rust sources, Cargo manifests/lockfile, or Rust toolchain/fmt config."""
+    if not well_formed(path):
+        return True
+    if not path.startswith("desktop/"):
+        return False
+    name = path.rsplit("/", 1)[-1]
+    return path.endswith(".rs") or name in {"Cargo.toml", "Cargo.lock", "rustfmt.toml", "rust-toolchain.toml"}
+
+
+def desktop_clippy_route(mode: str, scope: Scope | None, *, docs_only: bool = False) -> str:
+    """Run PR desktop Clippy (macOS + Windows) only when desktop Rust or its lockfile changes."""
+    if mode != "PR" or docs_only:
+        return "skip"
+    if scope is None or not scope.routable:
+        return "run"
+    paths = scope.verified_paths or scope.paths
+    if not paths:
+        return "run"
+    return "run" if any(is_desktop_rust_path(p) for p in paths) else "skip"
+
+
 MODES = ("PR", "MG_THIN", "MASTER_FULL")
 FAST_JOBS = (
     "ruff", "show-router-integration",
@@ -234,9 +256,9 @@ def heavy_routes(scope: Scope) -> dict[str, str]:
     install_shards = affected((*INSTALL_INPUTS, "vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py"))
     mac_fetch = affected(MAC_FETCH_INPUTS)
     lifecycle = affected((
-        "core/controller.py", "core/managed_runtime.py", "core/internal_server.py", "core/handlers/model_hub/",
+        "core/controller.py", "core/macos_desktop_wake.py", "core/managed_runtime.py", "core/internal_server.py", "core/handlers/model_hub/",
         "vibe/model_hub_runtime/", "vibe/api.py", "vibe/cli.py", "vibe/model_hub_client.py", "config/",
-        "tests/test_model_hub", "tests/model_hub_",
+        "tests/test_macos_desktop_wake.py", "tests/test_model_hub", "tests/model_hub_",
     ))
     return {
         "ui-browser-checks": scope.browser,
@@ -877,6 +899,7 @@ def main() -> int:
         desktop_bootstrap = desktop_bootstrap_route(
             mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
         )
+        desktop_clippy = desktop_clippy_route(mode, scope, docs_only=plan['docs_only'])
         if portfolio and not plan['docs_only'] and desktop_bootstrap == 'run':
             dispatch = {**dispatch, 'ui-checks': 'run'}
         rehearsal_contract = rehearsal_contract_route(scope)
@@ -926,6 +949,7 @@ def main() -> int:
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
+                stream.write(f"desktop_clippy={desktop_clippy}\n")
                 stream.write(f"rehearsal_contract={rehearsal_contract}\n")
                 stream.write(f"main_flow_smoke={main_flow_smoke}\nu1_update_check={u1_update_check}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")

@@ -42,6 +42,10 @@ class ConsultationFailed(ValueError):
     """A failed Vibey answer keeps the existing terminal sentence-path semantics."""
 
 
+class ChatStreamInterrupted(ConsultationFailed):
+    """An isolated Responses reply stopped after text had begun streaming."""
+
+
 def identifier(value: object) -> str:
     if not isinstance(value, str) or str(UUID(value)) != value:
         raise ValueError("invalid_device_identity")
@@ -70,7 +74,9 @@ class DeviceChat:
 
     def __init__(self, controller):
         from config.paths import get_state_dir
+        from core.handlers.device_realtime import RealtimeCooldown
 
+        self.realtime_cooldown = RealtimeCooldown()
         self.controller = controller
         self.root = get_state_dir() / "device-voice"
         self.active: Conversation | None = None
@@ -249,6 +255,19 @@ class DeviceChat:
         await self._save(conversation)
         await emit({**event, "segment_id": segment_id})
 
+    async def device_control(self, conversation_id, request_id, text, output):
+        if any(not isinstance(value, str) or not value.strip() or len(value) > 120 for value in (text, output)):
+            raise ValueError("invalid_device_request")
+        conversation, record = self._begin(conversation_id, request_id, fallback=True)
+        try:
+            segment_id = "s" + str(len(record["segments"]) + 1)
+            record.update(input=text, output=output, route="device_control", status="completed")
+            record["segments"].append({"id": segment_id, "text": output, "source": "device_control"})
+            await self._save(conversation)
+            return {"segment_id": segment_id}
+        finally:
+            conversation.task = None
+
     async def playback(self, conversation_id, request_id, segment_ids):
         conversation = self.active
         if (conversation is None or conversation.id != identifier(conversation_id) or conversation.closed
@@ -282,7 +301,7 @@ class DeviceChat:
 
     async def voice_turn(self, conversation_id, request_id, audio, emit):
         from core.handlers.device_realtime import RealtimeSession
-        from core.handlers.device_voice import MAX_AUDIO_BYTES, stream_answer
+        from core.handlers.device_voice import MAX_AUDIO_BYTES, VoiceUpstreamFailure, stream_answer
         from vibe.i18n import t
 
         if not isinstance(audio, str) or len(audio) > MAX_AUDIO_BYTES * 4 // 3 + 4:
@@ -312,6 +331,8 @@ class DeviceChat:
                     self, {"conversation_id": conversation_id, "request_id": request_id, "text": question},
                     projected, generate=generate,
                 )
+            except ChatStreamInterrupted:
+                raise
             except Exception:
                 raise ConsultationFailed("device_chat_unavailable") from None
 
@@ -343,6 +364,7 @@ class DeviceChat:
                     f"You are {conversation.display_name[:80]}. Speak concise, natural Chinese. "
                     "This isolated voice conversation can only chat and suggest. "
                     "It cannot execute actions, access files, grant approval or use shared memory.",
+                    cooldown=self.realtime_cooldown,
                 )
             text, value = await conversation.realtime.turn(request_id, wav, response, audio_segment)
             record["input"] = text
@@ -372,10 +394,16 @@ class DeviceChat:
             if conversation.realtime is not None:
                 await conversation.realtime.close()
             raise
-        except Exception:
+        except Exception as error:
             record["status"] = "fallback_pending"
             if conversation.realtime is not None:
                 await conversation.realtime.close()
+            if isinstance(error, VoiceUpstreamFailure):
+                raise
+            if isinstance(error, asyncio.TimeoutError):
+                raise VoiceUpstreamFailure("timeout") from None
+            if isinstance(error, OSError):
+                raise VoiceUpstreamFailure("network") from None
             raise ValueError("device_realtime_unavailable") from None
         finally:
             if consultation is not None:
@@ -402,7 +430,7 @@ class DeviceChat:
             conversation.messages.extend([("user", text), ("assistant", answer)])
             conversation.messages = conversation.messages[-16:]
             return answer
-        except ToolsForbidden:
+        except (ToolsForbidden, ChatStreamInterrupted):
             raise
         except Exception:
             # Provider/config errors never expose credentials or response bodies.
@@ -454,6 +482,9 @@ class DeviceChat:
                     if isinstance(event, (ToolCallStart, ToolCallDelta)):
                         raise ToolsForbidden("device_chat_tools_forbidden")
                     if isinstance(event, ProviderError):
+                        if (on_text is not None and streamed_chars and endpoint.protocol == "openai_responses"
+                                and event.kind in {"interrupted", "network", "overloaded"}):
+                            raise ChatStreamInterrupted("chat_interrupted")
                         raise ValueError("device_chat_response_refused")
                     if isinstance(event, TextDelta) and event.delta:
                         streamed_chars += len(event.delta)

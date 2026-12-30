@@ -1,32 +1,34 @@
 // Pure view-model helpers for the Friends slice of 通讯录 (Contacts):
-// friend sorting (newest `last`, then newest `since`), list rows, sent request rows,
-// blocked rows, partner card dealings, action-specific refusal copy, local calendar date
+// friend sorting (newest `last`, then newest `since`), list rows, blocked rows,
+// partner card dealings, action-specific refusal copy, local calendar date
 // formatting, bidi/zero-width sanitization, and combined header state.
 import type { TFunction } from 'i18next';
 
-import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
 import {
   FRIEND_NAME_MAX_LENGTH,
-  FRIEND_NOTE_MAX_LENGTH,
   FRIEND_REMARK_MAX_LENGTH,
   type FriendActor,
   type FriendsRefusal,
   type LetterBlockedEntry,
   type LetterFriend,
-  type LetterSentRequest,
+  type OwnAvibe,
+  type OwnPartner,
 } from '@/components/workbench/letters/friendsApi';
+import type { OutsideFacts, QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
+
+import { AVIBE_MAIL_SUFFIX } from '@/components/workbench/letters/partnerMailboxApi';
+import { nameHue } from '@/lib/bots';
 
 import {
   formatRelativeTimestamp,
   normalizeSingleLine,
-  resolveContactsHeaderState,
 } from './contactsModel';
 
 export type FriendListRowTone = 'default' | 'warning' | 'failed';
 
 export type FriendListRowModel = {
-  kind: 'friend' | 'sent';
   id: string;
+  address?: string;
   title: string;
   mono: boolean;
   aside?: string;
@@ -38,10 +40,25 @@ export type BlockedListRowModel = {
   id: string;
   title: string;
   mono: boolean;
+  aside?: string;
   line: string;
 };
 
+/** A partner on another Avibe of his, in 「我的实例」: one row for each name of each such Avibe. */
+export type OwnListRowModel = {
+  /** Unique in the list, and what `selectedOutsideKey` names when its card is open. */
+  key: string;
+  address?: string;
+  /** How he calls it, or its own name. */
+  title: string;
+  /** The Avibe it lives on. */
+  avibe: string;
+  line?: string | null;
+  tone?: FriendListRowTone;
+};
+
 export type PartnerDealingRowModel = {
+  /** Of 「我的实例」 the key of its row (`readOwnKey`). */
   friendId: string;
   name: string;
   address: string;
@@ -59,15 +76,17 @@ export type FriendsRefusalContext =
   | 'decline'
   | 'block'
   | 'unblock'
-  | 'withdraw'
   | 'remove';
 
-// Strip Unicode bidi overrides/isolates/marks and zero-width characters from untrusted display strings.
-const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+// Strip Unicode bidi overrides/isolates/marks and zero-width characters from stranger text.
+const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+// Visually empty filler characters (Hangul Filler U+3164/U+115F/U+1160/U+FFA0, Braille Blank U+2800)
+// stripped from names ONLY (never from letter body text) so blank-looking names count as none.
+const VISUALLY_EMPTY_NAME_CHARS_RE = /[\u115F\u1160\u2800\u3164\uFFA0]/g;
 // Strip quotation marks from stranger-provided names so they cannot close surrounding 「…」 / “…” frames.
 const STRANGER_NAME_QUOTES_RE = /[「」『』“”„"]/g;
 const BARE_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const JUST_AGREED_WINDOW_MS = 10 * 60_000;
+const JUST_ADDED_WINDOW_MS = 10 * 60_000;
 // `useMinute()` floors `now` to the current minute, so a just-created timestamp may sit up to 60 s ahead.
 const MINUTE_CLOCK_SLACK_MS = 60_000;
 
@@ -76,14 +95,41 @@ export function sanitizeDisplayText(raw: string): string {
   return raw.replace(UNSAFE_DISPLAY_CHARS_RE, '');
 }
 
-/** Sanitize a stranger-provided display name: strip bidi/zero-width marks and framing quotes. */
+/** Sanitize a stranger-provided display name: strip bidi/zero-width marks, visually empty fillers, and framing quotes. */
 export function sanitizeStrangerName(raw: string): string {
-  return sanitizeDisplayText(raw).replace(STRANGER_NAME_QUOTES_RE, '');
+  return sanitizeDisplayText(raw)
+    .replace(VISUALLY_EMPTY_NAME_CHARS_RE, '')
+    .replace(STRANGER_NAME_QUOTES_RE, '');
+}
+
+/** Canonicalize a contact or sender address for stable hue derivation:
+ *  trimmed, lowercase, `+tag` stripped from the local part, and `.avibe.email`
+ *  stripped so `name@avibe` and `name@avibe.avibe.email` yield the same colour. */
+export function canonicalContactAddress(address: string): string {
+  const trimmed = address.trim().toLowerCase();
+  const at = trimmed.lastIndexOf('@');
+  if (at < 0) {
+    return trimmed.endsWith(AVIBE_MAIL_SUFFIX)
+      ? trimmed.slice(0, -AVIBE_MAIL_SUFFIX.length)
+      : trimmed;
+  }
+  const rawLocal = trimmed.slice(0, at);
+  const plus = rawLocal.indexOf('+');
+  const local = plus > 0 ? rawLocal.slice(0, plus) : rawLocal;
+  const rawHost = trimmed.slice(at + 1);
+  const host = rawHost.endsWith(AVIBE_MAIL_SUFFIX)
+    ? rawHost.slice(0, -AVIBE_MAIL_SUFFIX.length)
+    : rawHost;
+  return `${local}@${host}`;
+}
+
+export function contactAddressHue(address: string): number {
+  return nameHue(canonicalContactAddress(address));
 }
 
 /** First grapheme uppercase for a friend/request monogram tile. */
 export function monogramInitial(text: string): string {
-  const trimmed = sanitizeDisplayText(text).trim();
+  const trimmed = sanitizeStrangerName(text).trim();
   if (!trimmed) return '?';
   return Array.from(trimmed)[0]?.toUpperCase() ?? '?';
 }
@@ -102,9 +148,6 @@ export function sanitizeSingleLineInput(raw: string, maxLength: number): string 
 
 export const sanitizeFriendNameInput = (raw: string): string =>
   sanitizeSingleLineInput(raw, FRIEND_NAME_MAX_LENGTH);
-
-export const sanitizeFriendNoteInput = (raw: string): string =>
-  sanitizeSingleLineInput(raw, FRIEND_NOTE_MAX_LENGTH);
 
 export const sanitizeFriendRemarkInput = (raw: string): string =>
   sanitizeSingleLineInput(raw, FRIEND_REMARK_MAX_LENGTH);
@@ -132,7 +175,50 @@ export function sortFriendsForList(friends: readonly LetterFriend[]): LetterFrie
 }
 
 /**
- * Format an ISO UTC timestamp or bare calendar date (`YYYY-MM-DD`) in the reader's local zone.
+ * Whole local calendar days remaining until a kept letter's deletion moment.
+ * Prefers the exact UTC ISO `gone_at` (converted to the reader's local calendar day) and
+ * falls back to bare calendar date `gone_on`.
+ */
+export function daysUntilExpiry(
+  goneAt: string | null | undefined,
+  goneOn: string | null | undefined,
+  now: number,
+): number | null {
+  if (goneAt) {
+    const parsed = new Date(goneAt.trim());
+    if (!Number.isNaN(parsed.getTime())) {
+      const targetDay = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+      const today = new Date(now);
+      const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+      const diffDays = Math.round((targetDay.getTime() - startOfToday.getTime()) / 86_400_000);
+      return diffDays > 0 ? diffDays : null;
+    }
+  }
+  return daysUntilLocalDate(goneOn, now);
+}
+
+/**
+ * Whole calendar days remaining until a bare `YYYY-MM-DD` expiry date in the reader's local zone,
+ * or `null` when the date cannot be parsed or is already today/past.
+ */
+export function daysUntilLocalDate(dateStr: string | null | undefined, now: number): number | null {
+  if (!dateStr) return null;
+  const match = BARE_DATE_RE.exec(dateStr.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const target = new Date(year, month - 1, day);
+  if (target.getFullYear() !== year || target.getMonth() !== month - 1 || target.getDate() !== day) {
+    return null;
+  }
+  const today = new Date(now);
+  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const diffDays = Math.round((target.getTime() - startOfToday.getTime()) / 86_400_000);
+  return diffDays > 0 ? diffDays : null;
+}
+
+/** Format an ISO UTC timestamp or bare calendar date (`YYYY-MM-DD`) in the reader's local zone.
  * A bare calendar date is interpreted as a local calendar day (never UTC midnight).
  * Includes the year when the date is in a different calendar year from `now`.
  */
@@ -190,10 +276,13 @@ export function resolvePartnerDisplayName(
   serverName: string | null | undefined,
   resolveBotName: (handle: string) => string,
 ): string {
+  // The roster's name first: it is the one the list shows, also for the main
+  // partner, whose unnamed row the server can only call by its handle. Empty
+  // for a partner that is not in the list any more.
+  const fromRoster = handle ? resolveBotName(handle) : '';
+  if (fromRoster) return fromRoster;
   const fromServer = serverName ? sanitizeDisplayText(serverName).trim() : '';
-  if (fromServer) return fromServer;
-  if (!handle) return '';
-  return resolveBotName(handle);
+  return fromServer || handle || '';
 }
 
 export function resolveActorPartnerName(
@@ -203,50 +292,10 @@ export function resolveActorPartnerName(
   return resolvePartnerDisplayName(actor.bot, actor.name, resolveBotName);
 }
 
-/**
- * Combined Contacts subtitle when `letters` is enabled:
- * joins failing timers (`problem > 0`) and waiting friend requests (`waitingRequests > 0`).
- * Shows 「没有新的事。」 / "Nothing new." ONLY when EVERY readable source has answered with 0
- * (never while timers or friend requests are unread/loading).
- */
-export function resolveContactsHeaderStateWithFriends(input: {
-  waitsCounts: HarnessWaitsCounts | null | undefined;
-  canReadWaits: boolean;
-  waitsStale?: boolean;
-  lettersEnabled: boolean;
-  waitingRequests: number | null;
-  t: TFunction;
-}): string | undefined {
-  const { waitsCounts, canReadWaits, waitsStale, lettersEnabled, waitingRequests, t } = input;
-  if (!lettersEnabled) {
-    return resolveContactsHeaderState(waitsCounts, canReadWaits, t, { stale: waitsStale });
-  }
-
-  const problemKnown =
-    canReadWaits && !waitsStale && typeof waitsCounts?.problem === 'number' && Number.isFinite(waitsCounts.problem);
-  const problem = problemKnown ? waitsCounts!.problem! : null;
-  const requestsKnown = typeof waitingRequests === 'number' && Number.isFinite(waitingRequests);
-  const requests = requestsKnown ? waitingRequests : null;
-
-  const parts: string[] = [];
-  if (problem !== null && problem > 0) {
-    parts.push(t('contacts.header.problemWaits', { count: problem }));
-  }
-  if (requests !== null && requests > 0) {
-    parts.push(t('contacts.header.waitingRequests', { count: requests }));
-  }
-
-  if (parts.length === 2) {
-    return t('contacts.header.bothParts', { first: parts[0], second: parts[1] });
-  }
-  if (parts.length === 1) {
-    return parts[0];
-  }
-  const waitsReady = !canReadWaits || problemKnown;
-  if (waitsReady && requestsKnown) {
-    return t('contacts.header.nothingNew');
-  }
-  return undefined;
+/** The line under the Contacts title: only while something waits for his answer, otherwise none. */
+export function resolveContactsHeaderState(waiting: number | null, lettersEnabled: boolean, t: TFunction): string | undefined {
+  if (!lettersEnabled || !waiting || !Number.isFinite(waiting)) return undefined;
+  return t('contacts.header.waiting', { count: waiting });
 }
 
 export function buildOutsideFriendRow(
@@ -261,7 +310,8 @@ export function buildOutsideFriendRow(
   const title = cleanedName || friend.address;
   const mono = !cleanedName;
   // 「我的另一台」 ONLY for `same_owner: true` (`null` writes nothing about ownership).
-  const aside =
+  // An ordinary address stands there whole: its domain alone names a provider, not a person.
+  const aside = friend.outside && cleanedName ? friend.address :
     friend.same_owner === true
       ? t('contacts.mailFriends.myOtherAvibe')
       : cleanedName
@@ -288,22 +338,22 @@ export function buildOutsideFriendRow(
         : t('contacts.mailFriends.row.dealing', { partner: partnerName });
     } else {
       const sinceMs = parseEpochMs(friend.since);
-      const justAgreed =
+      const justAdded =
         sinceMs !== Number.NEGATIVE_INFINITY
         && sinceMs - now <= MINUTE_CLOCK_SLACK_MS
-        && now - sinceMs <= JUST_AGREED_WINDOW_MS;
-      const sinceRel = justAgreed
+        && now - sinceMs <= JUST_ADDED_WINDOW_MS;
+      const sinceRel = justAdded
         ? formatRelativeTimestamp(friend.since, t, Math.max(now, sinceMs))
         : null;
       line = sinceRel
-        ? t('contacts.mailFriends.row.justBecameFriends', { time: sinceRel })
+        ? t('contacts.mailFriends.row.justAdded', { time: sinceRel })
         : t('contacts.mailFriends.row.noDealings');
     }
   }
 
   return {
-    kind: 'friend',
     id: friend.id,
+    address: friend.address,
     title,
     mono,
     aside,
@@ -312,61 +362,165 @@ export function buildOutsideFriendRow(
   };
 }
 
-export function buildSentRequestRow(
-  sent: LetterSentRequest,
-  t: TFunction,
-): FriendListRowModel {
-  const trimmedName = sent.name ? normalizeSingleLine(sanitizeDisplayText(sent.name)) : '';
-  const title = trimmedName || sent.address;
-  const mono = !trimmedName;
-  const aside = trimmedName ? sent.avibe : undefined;
-
-  let line: string;
-  let tone: FriendListRowTone = 'default';
-  if (sent.state === 'no_answer') {
-    line = t('contacts.mailFriends.row.sentNoAnswer');
-  } else if (sent.state === 'held_back') {
-    line = t('contacts.mailFriends.row.sentHeldBack');
-    tone = 'failed';
-  } else {
-    line = t('contacts.mailFriends.row.sentWaiting');
-  }
-
-  return {
-    kind: 'sent',
-    id: sent.id,
-    title,
-    mono,
-    aside,
-    line,
-    tone,
-  };
-}
-
-export function buildFriendAndSentRows(
+export const buildFriendRows = (
   friends: readonly LetterFriend[],
-  sent: readonly LetterSentRequest[],
   t: TFunction,
   now: number,
   resolveBotName: (handle: string) => string,
-): FriendListRowModel[] {
-  return [
-    ...sortFriendsForList(friends).map((friend) => buildOutsideFriendRow(friend, t, now, resolveBotName)),
-    ...sent.map((item) => buildSentRequestRow(item, t)),
-  ];
+): FriendListRowModel[] => sortFriendsForList(friends).map((friend) => buildOutsideFriendRow(friend, t, now, resolveBotName));
+
+/** One partner of 「我的实例」: its Avibe's number and the name it writes from. */
+export const ownKey = (id: string, name: string): string => `${id}:${name}`;
+export function readOwnKey(key: string): { id: string; name: string | null } {
+  const at = key.indexOf(':');
+  return at < 0 ? { id: key, name: null } : { id: key.slice(0, at), name: key.slice(at + 1) || null };
 }
 
-/** Blocked strangers stand under their verified address (`deals@bulk`), never under a self-claimed name. */
+/**
+ * A partner on another Avibe of his, as the friends' card and rows take one. Without `name`, or with one that Avibe no
+ * longer tells of: its first. An Avibe that has told no names yet stands under its own.
+ */
+/** Where one line has to tell it from everybody: his name for it, else its own with its Avibe's, for many a main partner has the same one. As the
+ *  server says it in 「邮件」 (`mail_own.called`). Null: it has none, and its address stands. */
+export const ownPartnerLabel = (own: OwnAvibe, partner: OwnPartner | null | undefined): string | null =>
+  partner?.called || (partner?.display && sanitizeStrangerName(partner.display).trim() ? `${sanitizeStrangerName(partner.display).trim()} · ${own.avibe}` : null);
+
+export type ContactMentionEntry = {
+  kind: 'mail';
+  address: string;
+  /** The name he gave it, else its own (for own Avibes: `display · avibe`), else the address. */
+  display_name: string;
+  /** False when unnamed (`display_name === address`), so the picker does not print the address twice. */
+  has_name: boolean;
+};
+
+/**
+ * Contacts offered in the `@` picker of partner chats: active Avibe friends,
+ * partners of his own other Avibes, and ordinary email addresses in Contacts.
+ * Ordered newest `last` then newest `since`, deduplicated strictly by address.
+ */
+export function buildContactMentionEntries(
+  friends: readonly LetterFriend[],
+  own: readonly OwnAvibe[],
+): ContactMentionEntry[] {
+  type Ranked = { entry: ContactMentionEntry; last: string | null; since: string };
+  const ranked: Ranked[] = [];
+  for (const avibe of own) {
+    for (const partner of avibe.names) {
+      const address = `${partner.name}@${avibe.avibe}`;
+      if (!address.includes('@') || /[>\s]/.test(address)) continue;
+      const label = ownPartnerLabel(avibe, partner);
+      ranked.push({
+        entry: {
+          kind: 'mail',
+          address,
+          display_name: label || address,
+          has_name: Boolean(label),
+        },
+        last: partner.last ?? null,
+        since: avibe.since,
+      });
+    }
+  }
+  for (const friend of friends) {
+    const address = friend.address.trim();
+    if (!address || !address.includes('@') || /[>\s]/.test(address)) continue;
+    const rawName = friend.name
+      ? normalizeSingleLine(friend.named ? friend.name : sanitizeDisplayText(friend.name))
+      : '';
+    ranked.push({
+      entry: {
+        kind: 'mail',
+        address,
+        display_name: rawName || address,
+        has_name: Boolean(rawName),
+      },
+      last: friend.last ?? null,
+      since: friend.since,
+    });
+  }
+  ranked.sort((a, b) => {
+    const lastDiff = compareEpochDesc(a.last, b.last);
+    if (lastDiff !== 0) return lastDiff;
+    return compareEpochDesc(a.since, b.since);
+  });
+  const seen = new Set<string>();
+  const out: ContactMentionEntry[] = [];
+  for (const { entry } of ranked) {
+    const key = entry.address.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+export function ownPartnerAsFriend(own: OwnAvibe, name: string | null): LetterFriend {
+  const partner = own.names.find((item) => item.name === name) ?? own.names[0];
+  return {
+    id: own.id,
+    avibe: own.avibe,
+    address: partner ? `${partner.name}@${own.avibe}` : own.avibe,
+    name: partner?.called ?? partner?.display ?? null,
+    named: Boolean(partner?.called),
+    remark: partner?.remark ?? null,
+    since: own.since,
+    added_by: { kind: 'owner', bot: null },
+    state: own.state,
+    key_changed: own.key_changed,
+    same_owner: true,
+    same_owner_claim: false,
+    with: partner?.with ?? [],
+    last: partner?.last ?? null,
+  };
+}
+
+/** Each partner of his other Avibes, whoever wrote last first. */
+const ownPartners = (own: readonly OwnAvibe[]): { key: string; friend: LetterFriend }[] =>
+  sortFriendsForList(
+    own.flatMap((avibe) =>
+      (avibe.names.length > 0 ? avibe.names.map((item) => item.name) : ['']).map((name) => ({
+        ...ownPartnerAsFriend(avibe, name),
+        id: ownKey(avibe.id, name),
+      })),
+    ),
+  ).map((friend) => ({ key: friend.id, friend }));
+
+export function buildOwnRows(
+  own: readonly OwnAvibe[],
+  t: TFunction,
+  now: number,
+  resolveBotName: (handle: string) => string,
+): OwnListRowModel[] {
+  return ownPartners(own).map(({ key, friend }) => {
+    // Nobody became friends here: without letters the row says that there are none yet.
+    const row = buildOutsideFriendRow({ ...friend, since: '' }, t, now, resolveBotName);
+    // Its Avibe stands beside it, so without a name of its own it is the name it writes from, not the whole address.
+    const { name } = readOwnKey(key);
+    return { key, address: friend.address, title: row.mono && name ? name : row.title, avibe: name ? friend.avibe : '', line: row.line, tone: row.tone };
+  });
+}
+
+/**
+ * Blocked entries: a blocked stranger (`was !== 'friend'`) stands strictly under its verified address
+ * (`deals@bulk`), never under a self-claimed name; a blocked friend shows its sanitized name or address.
+ */
 export function buildBlockedRows(
   blocked: readonly LetterBlockedEntry[],
   t: TFunction,
 ): BlockedListRowModel[] {
-  return blocked.map((entry) => ({
-    id: entry.id,
-    title: entry.address,
-    mono: true,
-    line: t('contacts.mailFriends.blocked.rowLine'),
-  }));
+  return blocked.map((entry) => {
+    const friendName =
+      entry.was === 'friend' && entry.name ? normalizeSingleLine(sanitizeStrangerName(entry.name)) : '';
+    return {
+      id: entry.id,
+      // 「不是我的」 was said of a whole Avibe, not of one of its partners.
+      title: friendName || (entry.was === 'own' ? entry.avibe : entry.address),
+      mono: !friendName,
+      aside: friendName ? entry.avibe : undefined,
+      line: t('contacts.mailFriends.blocked.rowLine'),
+    };
+  });
 }
 
 /**
@@ -378,9 +532,10 @@ export function buildPartnerDealings(
   friends: readonly LetterFriend[],
   t: TFunction,
   now: number,
+  own: readonly OwnAvibe[] = [],
 ): PartnerDealingRowModel[] {
   const rows: PartnerDealingRowModel[] = [];
-  for (const friend of friends) {
+  for (const friend of [...friends, ...ownPartners(own).map((item) => item.friend)]) {
     const dealings = friend.with;
     if (!dealings || dealings.length === 0) continue;
     const match = dealings.find((d) => d.bot === partnerHandle);
@@ -389,16 +544,12 @@ export function buildPartnerDealings(
       ? normalizeSingleLine(friend.named ? friend.name : sanitizeDisplayText(friend.name))
       : '';
     const rel = formatRelativeTimestamp(match.last, t, now);
-    const line = rel
-      ? t('contacts.card.dealingLineWithTime', {
-          address: friend.address,
-          count: match.letters,
-          time: rel,
-        })
-      : t('contacts.card.dealingLine', {
-          address: friend.address,
-          count: match.letters,
-        });
+    // A friend without a name already has its address as the title.
+    const keys = trimmedName
+      ? (['contacts.card.dealingLineWithTime', 'contacts.card.dealingLine'] as const)
+      : (['contacts.mailFriends.card.dealingLettersWithTime', 'contacts.mailFriends.card.dealingLetters'] as const);
+    const values = { address: friend.address, count: match.letters };
+    const line = rel ? t(keys[0], { ...values, time: rel }) : t(keys[1], values);
     rows.push({
       friendId: friend.id,
       name: trimmedName || friend.address,
@@ -430,8 +581,6 @@ function fallbackFailureForContext(context: FriendsRefusalContext, t: TFunction)
       return t('contacts.mailFriends.refusal.failedEdit');
     case 'remove':
       return t('contacts.mailFriends.refusal.failedRemove');
-    case 'withdraw':
-      return t('contacts.mailFriends.refusal.failedWithdraw');
     case 'block':
       return t('contacts.mailFriends.refusal.failedBlock');
     case 'unblock':
@@ -441,6 +590,13 @@ function fallbackFailureForContext(context: FriendsRefusalContext, t: TFunction)
     default:
       return t('contacts.mailFriends.refusal.failedGeneric');
   }
+}
+
+/** Up to three by name, more of them as the first two and how many. */
+function fewNames(names: readonly string[], t: TFunction): string {
+  const shown = names.map((name) => sanitizeDisplayText(name).trim());
+  const joined = (some: string[]) => some.join(t('contacts.mailFriends.add.othersJoin'));
+  return shown.length <= 3 ? joined(shown) : t('contacts.mailFriends.add.othersMore', { names: joined(shown.slice(0, 2)), count: shown.length, more: shown.length - 2 });
 }
 
 /** Map a server refusal code from `/api/mail/friends/*` to action-appropriate localized copy. */
@@ -466,8 +622,6 @@ export function formatFriendsRefusal(
       return t('contacts.mailFriends.refusal.self');
     case 'already_friend':
       return t('contacts.mailFriends.refusal.alreadyFriend');
-    case 'already_asked':
-      return t('contacts.mailFriends.refusal.alreadyAsked');
     case 'no_own_mailbox':
       return t('contacts.mailFriends.refusal.noOwnMailbox');
     case 'limit': {
@@ -482,7 +636,11 @@ export function formatFriendsRefusal(
         : t('contacts.mailFriends.refusal.limit');
     }
     case 'confirm':
-      return t('contacts.mailFriends.add.confirmKeyChanged');
+      return [
+        refusal.other_avibe && t('contacts.mailFriends.add.formerAvibe', { avibe: refusal.other_avibe }),
+        refusal.key_changed_on && t('contacts.mailFriends.add.confirmKeyChanged'),
+        refusal.others?.length && t('contacts.mailFriends.add.confirmOthers', { names: fewNames(refusal.others, t) }),
+      ].filter(Boolean).join('\n');
     case 'changed':
       return t('contacts.mailFriends.refusal.changed');
     case 'not_paired':
@@ -498,4 +656,64 @@ export function formatFriendsRefusal(
     default:
       return fallbackFailureForContext(context, t);
   }
+}
+
+/** Judged, and possibly wrongly: the owner can say 「不是垃圾」. */
+export const isJudgedJunk = (reason: QuietSenderReason) =>
+  reason === 'spam' || reason === 'advertising' || reason === 'scam';
+
+/** Why a sender lies in one of the two boxes, as one short line. */
+export function senderReasonKey(reason: QuietSenderReason, outside?: OutsideFacts) {
+  switch (reason) {
+    case 'no_name': return 'contacts.mailFriends.quiet.reasonNoName' as const;
+    case 'blocked': return 'contacts.mailFriends.quiet.reasonBlocked' as const;
+    case 'virus': return 'contacts.mailFriends.quiet.reasonVirus' as const;
+    case 'spam': return 'contacts.mailFriends.quiet.reasonSpam' as const;
+    case 'advertising': return 'contacts.mailFriends.quiet.reasonAdvertising' as const;
+    case 'scam': return 'contacts.mailFriends.quiet.reasonScam' as const;
+    case 'outside': return outside?.proven
+        ? 'contacts.mailFriends.strangers.outside.reason.proven' as const
+        : 'contacts.mailFriends.strangers.outside.reason.unproven' as const;
+    case 'outside_posing': return 'contacts.mailFriends.strangers.outside.reason.posing' as const;
+    case 'outside_unchecked': return 'contacts.mailFriends.strangers.outside.reason.unchecked' as const;
+    case 'outside_waits': return 'contacts.mailFriends.strangers.outside.reason.waits' as const;
+    default: return `contacts.mailFriends.strangers.reason.${reason}` as const;
+  }
+}
+
+/** What is known about one ordinary mail in either box. */
+export function outsideFactsKey(letter: { reason: QuietSenderReason; address: string; outside?: OutsideFacts }) {
+  switch (letter.reason) {
+    case 'virus': return 'contacts.mailFriends.quiet.letter.factsVirus' as const;
+    case 'spam': return 'contacts.mailFriends.quiet.letter.factsSpam' as const;
+    case 'advertising': return 'contacts.mailFriends.quiet.letter.factsAdvertising' as const;
+    case 'scam': return 'contacts.mailFriends.quiet.letter.factsScam' as const;
+    case 'blocked': return 'contacts.mailFriends.quiet.letter.factsBlockedOutside' as const;
+    case 'no_name': return 'contacts.mailFriends.quiet.letter.factsNoName' as const;
+    case 'outside_posing': return 'contacts.mailFriends.strangers.outside.facts.posing' as const;
+    case 'outside_unchecked': return 'contacts.mailFriends.strangers.outside.facts.unchecked' as const;
+    case 'outside_waits': return 'contacts.mailFriends.strangers.outside.facts.waits' as const;
+    default:
+      if (letter.address === NO_SENDER) return 'contacts.mailFriends.strangers.outside.facts.nobody' as const;
+      return letter.outside?.proven
+        ? 'contacts.mailFriends.strangers.outside.facts.proven' as const
+        : 'contacts.mailFriends.strangers.outside.facts.unproven' as const;
+  }
+}
+
+/** Stands where a mail named no sender that can be used (`core/mail_outside.py` NOBODY). */
+export const NO_SENDER = 'unknown@unknown.invalid';
+
+/** What a block takes. Where somebody else of that Avibe stands in Contacts it is this one address, and he reads who stays; else it is the
+ *  whole Avibe, for whoever runs it writes under the next name. `target`: how the page calls him, with his address. */
+export function blockQuestion(
+  t: TFunction,
+  language: string,
+  { address, avibe, target = address }: { address: string; avibe: string; target?: string },
+  friends: readonly { address: string; avibe: string; outside?: unknown }[],
+): string {
+  const others = friends.filter((item) => !item.outside && item.avibe === avibe && item.address !== address).map((item) => item.address);
+  return others.length
+    ? t('contacts.mailFriends.block.oneAddress', { target, others: new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(others) })
+    : t('contacts.mailFriends.block.wholeAvibe', { avibe });
 }

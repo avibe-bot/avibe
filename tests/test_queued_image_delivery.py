@@ -27,7 +27,8 @@ from tests.test_agent_steering import (
     _primary_request,
 )
 from tests.test_internal_server import _build_controller_double, _reserve_submission
-from tests.test_ui_session_stream import _make_session, isolated_state  # noqa: F401
+from tests.test_ui_session_stream import _make_session, conversation, isolated_state  # noqa: F401
+from tests.two_rooms import hearer, heard_id, in_every_room
 from tests.ui_server_test_helpers import csrf_headers
 from tests.codex_generation_support import init_generation_state, install_codex_transport
 
@@ -36,12 +37,15 @@ PNG = base64.b64decode(
 )
 
 
+@in_every_room
 def test_queue_and_bootstrap_project_all_unaccepted_steering_states(isolated_state, tmp_path):
     """The wider UI read must not change claimable queue semantics or ordering."""
     from vibe.ui_server import app
 
     scope_id, session_id = _make_session(tmp_path)
-    states = ["queued", "pending_steer", "steering", "reconciling_steer", "reserved", "retired"]
+    person = hearer(session_id)
+    states = ["queued", "pending_steer", "steering", "reconciling_steer", "reconciling_steer", "reserved", "retired"]
+    receipts = {3: "unknown", 4: "accepted"}
     attachment = {"token": "projection-image", "name": "队列图片.png", "mime": "image/png"}
     turn_id = message_deliveries.new_turn_id()
     with create_sqlite_engine().begin() as conn:
@@ -49,23 +53,24 @@ def test_queue_and_bootstrap_project_all_unaccepted_steering_states(isolated_sta
         for index, state in reversed(list(enumerate(states))):
             steering = state in {"pending_steer", "steering", "reconciling_steer"}
             message_deliveries.insert_delivery(
-                conn, delivery_id=f"msg_projection_{index}", session_id=session_id,
+                conn, delivery_id=heard_id(session_id, f"msg_projection_{index}"), session_id=person,
                 priority="p3" if state == "queued" else "p1", state=state,
                 snapshot=message_deliveries.message_snapshot(
-                    scope_id=scope_id, session_id=session_id, platform="avibe",
+                    scope_id=scope_id, session_id=person, platform="avibe",
                     author="user", source="user", content={"attachments": [attachment]},
+                    room_id=session_id if session_id != person else None,
                 ),
                 dispatch_text="", now="2026-09-20T00:00:00Z",
                 current_attempt_id=message_deliveries.new_attempt_id() if steering else None,
                 current_attempt_kind="steer" if steering else None,
                 current_target_turn_id=turn_id if steering else None,
                 current_expected_native_turn_id="native-turn" if state in {"steering", "reconciling_steer"} else None,
-                current_receipt_outcome="unknown" if state == "reconciling_steer" else None,
+                current_receipt_outcome=receipts.get(index),
             )
-        assert [row["state"] for row in message_deliveries.list_queued(conn, session_id)] == ["queued"]
-        initial = _reserve_submission(conn, scope_id=scope_id, session_id=session_id, text="claimed input")
+        assert [row["state"] for row in message_deliveries.list_queued(conn, person)] == ["queued"]
+        initial = _reserve_submission(conn, scope_id=scope_id, session_id=person, text="claimed input")
         message_deliveries.insert_turn(
-            conn, turn_id=turn_id, session_id=session_id,
+            conn, turn_id=turn_id, session_id=person,
             initial_delivery_id=initial["id"], state="starting", backend="claude",
         )
         assert message_deliveries.open_start_attempt(
@@ -78,8 +83,13 @@ def test_queue_and_bootstrap_project_all_unaccepted_steering_states(isolated_sta
     with patch("vibe.api.get_vibe_agents", return_value={"agents": [], "default_agent_name": None}):
         bootstrap = client.get(f"/api/sessions/{session_id}/bootstrap").get_json()["queued"]
     assert queued == bootstrap
-    assert [row["state"] for row in queued] == states[:4]
-    assert [row["id"] for row in queued] == [f"msg_projection_{index}" for index in range(4)]
+    # The receipt is in before the Message: for that moment the bubble must not leave the chat as one in doubt does.
+    assert [row["state"] for row in queued] == [*states[:4], "steering"]
+    assert [row["id"] for row in queued] == [f"msg_projection_{index}" for index in range(5)]
+    with create_sqlite_engine().connect() as conn:  # The same for the answer to a send, which reads one Delivery.
+        told = [message_deliveries.public_delivery_payload(
+            message_deliveries.get_delivery(conn, heard_id(session_id, f"msg_projection_{index}")))["state"] for index in (3, 4)]
+    assert told == ["reconciling_steer", "steering"]
     assert all(row["content"]["attachments"] == [attachment] for row in queued)
 
 

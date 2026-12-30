@@ -41,7 +41,6 @@ def _make_handler(
     cancel_result=None,
     owned_turn: bool = False,
     agent_stop=None,
-    skip_bot_room: bool = False,
 ) -> tuple[CommandHandlers, AsyncMock]:
     translator = get_translator(lang)
     gate = SimpleNamespace(
@@ -55,15 +54,14 @@ def _make_handler(
         session_turns=gate,
         session_handler=SimpleNamespace(
             get_base_session_id=lambda ctx: f"{ctx.platform}_{ctx.channel_id}",
-            get_working_path=lambda _ctx: "/tmp",
-            get_session_info=lambda ctx: (f"{ctx.platform}_{ctx.channel_id}", "/tmp", f"{ctx.platform}_{ctx.channel_id}:/tmp"),
         ),
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         agent_service=SimpleNamespace(handle_stop=agent_stop or AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "claude",
     )
     handler = CommandHandlers.__new__(CommandHandlers)
     handler.controller = controller
-    handler._skip_bot_room = AsyncMock(return_value=skip_bot_room)
+    handler._skip_bot_room = AsyncMock(return_value=None)
     handler._get_session_key = Mock(return_value="slack::C1")
     handler._get_channel_context = lambda ctx: ctx
     handler._t = lambda key, **kwargs: translator(key, **kwargs)
@@ -96,16 +94,19 @@ def _slack_slash_ctx(*, is_dm: bool = False, session_id: str | None = None, supp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lang", ["en", "zh"])
 @pytest.mark.parametrize("is_dm", [False, True], ids=["channel", "dm"])
-@pytest.mark.parametrize("path", ["direct", "not_in_flight"])
+@pytest.mark.parametrize("path", ["direct", "not_in_flight", "ended_during_stop"])
 async def test_slack_native_slash_stop_nothing_to_stop_sends_one_message(monkeypatch, lang, is_dm, path):
     import core.services.agent_run_target as target_mod
 
     monkeypatch.setattr(target_mod, "find_existing_session_for_context", Mock(return_value=None))
-    if path == "not_in_flight":
+    if path != "direct":
         handler, send = _make_handler(
             lang=lang,
             owned_turn=True,
-            cancel_result={"ok": False, "code": "not_in_flight"},
+            cancel_result=(
+                {"ok": False, "code": "not_in_flight"} if path == "not_in_flight"
+                else {"ok": True, "status": "stale_released", "successor_running": False}
+            ),
         )
         ctx = _slack_slash_ctx(is_dm=is_dm, session_id="ses_1")
     else:
@@ -179,7 +180,8 @@ async def test_slack_text_slash_stop_and_inline_stop_keep_existing_copy(monkeypa
         agent_service=SimpleNamespace(handle_stop=AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "claude",
     )
-    msg_handler.session_handler = SimpleNamespace(get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"))
+    msg_handler.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
+    msg_handler.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "slack_T1")
     msg_handler._get_session_key = Mock(return_value="slack::C123")
     msg_handler._t = lambda key, **kwargs: translator(key, **kwargs)
     inline_send = AsyncMock()
@@ -244,8 +246,8 @@ async def test_slack_slash_stop_that_stopped_something_adds_nothing(monkeypatch,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["stop_failed", "stop_unknown", "bot_room", "suppressed"])
-async def test_slack_slash_stop_failure_bot_room_and_suppressed_unchanged(monkeypatch, case):
+@pytest.mark.parametrize("case", ["stop_failed", "stop_unknown", "suppressed"])
+async def test_slack_slash_stop_failure_and_suppressed_unchanged(monkeypatch, case):
     import core.services.agent_run_target as target_mod
 
     monkeypatch.setattr(target_mod, "find_existing_session_for_context", Mock(return_value=None))
@@ -263,10 +265,6 @@ async def test_slack_slash_stop_failure_bot_room_and_suppressed_unchanged(monkey
         )
         assert await handler.handle_im_stop(_slack_slash_ctx(session_id="ses_1")) is False
         assert [c.args[1] for c in send.await_args_list] == [get_translator("en")("error.stopFailedShort")]
-    elif case == "bot_room":
-        handler, send = _make_handler(owned_turn=False, skip_bot_room=True)
-        assert await handler.handle_im_stop(_slack_slash_ctx()) is None
-        assert send.await_count == 0
     else:
         handler, send = _make_handler(owned_turn=False)
         assert await handler.handle_im_stop(_slack_slash_ctx(suppress=True)) is False
@@ -305,8 +303,9 @@ async def test_slack_mention_stop_in_thread_reaches_inline_stop(
         agent_auth_service=SimpleNamespace(maybe_consume_setup_reply=AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "claude",
     )
+    msg_handler.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     msg_handler.session_handler = SimpleNamespace(
-        get_session_info=lambda ctx: (f"slack_{ctx.thread_id}", "/tmp", f"slack_{ctx.thread_id}:/tmp"),
+        get_base_session_id=lambda ctx: f"slack_{ctx.thread_id}",
     )
     msg_handler._get_session_key = Mock(return_value=f"slack::{channel_id}")
     msg_handler._get_settings_manager = Mock(return_value=None)

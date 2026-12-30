@@ -5,22 +5,47 @@ import { useTranslation } from 'react-i18next';
 import { CapabilityTabs } from '@/components/workbench/CapabilityTabs';
 import { ContactsPageView } from '@/components/workbench/contacts/ContactsPageView';
 import { PartnerCardView } from '@/components/workbench/contacts/PartnerCardView';
+import { CardWaitRow } from '@/components/workbench/waits/CardWaitRow';
 import {
   buildPartnerListRows,
-  resolveContactsHeaderState,
   resolvePartnerCardModel,
   resolveWaitsRowSummary,
 } from '@/components/workbench/contacts/contactsModel';
-import type { BotCard, HarnessWaitsCounts } from '@/lib/apiClient/types';
-import type { Bot } from '@/lib/bots';
+import type { BotCard, BotCardWait, HarnessWaitsCounts } from '@/lib/apiClient/types';
+import type { Bot, BotMatter } from '@/lib/bots';
+import type { TopicRowData } from '@/lib/topicList/types';
 
 import { DESIGN_NOW } from '../../shell/clock';
 import { DesktopScreen } from '../../shell/DesktopScreen';
-import { bot } from '../../shell/fixtures';
+import { bot, session } from '../../shell/fixtures';
 
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
 const ago = (ms: number) => new Date(DESIGN_NOW - ms).toISOString();
+
+/** One open topic with a partner, as `/api/topic-list/page?partner=` answers it. */
+function partnerTopic(partner: string, id: string, title: string, said: string | null, agoMs: number, mine = false): TopicRowData {
+  const iso = ago(agoMs);
+  return {
+    ...session(id, '', title, {
+      scope_id: `avibe::topic::${id}`,
+      project_id: null,
+      agent_id: null,
+      agent_name: null,
+      agent_backend: null,
+      agent_variant: null,
+      model: null,
+      reasoning_effort: null,
+      visibility: 'topic',
+      updated_at: iso,
+      last_active_at: iso,
+    }),
+    partner,
+    sentence: said === null ? null : { text: said, message_id: `msg_${id}`, at: iso, ...(mine ? { speaker: { kind: 'you' as const } } : {}) },
+    sorted_at: iso,
+    capabilities: { can_chat: true, can_move: true, can_edit: true },
+  };
+}
 
 function useCast() {
   const { t, i18n } = useTranslation();
@@ -33,13 +58,20 @@ function useCast() {
     line_set_at: ago(5 * DAY_MS),
     last_turn_failed: false,
   };
+  const inHand: BotMatter[] = [
+    { name: pick('rc47 发布', 'rc47 release'), line: pick('已冻结，等签名；傍晚前装到你的 Mac', 'Frozen, waiting to be signed; on your Mac before evening'), set_at: ago(4 * 60_000) },
+    { name: pick('四平台更新说明', 'Notes for four platforms'), line: pick('中文写完，英文校对中', 'Chinese is done, English is being proofread'), set_at: ago(48 * 60_000) },
+    { name: pick('安装包校验值', 'Installer checksums'), line: pick('Windows 那份对不上，正在重打，打完再核一遍四个平台的大小和签名', 'The Windows one does not match; it is being built again, then all four are checked once more'), set_at: ago(4 * HOUR_MS) },
+    { name: pick('下周的发布日历', 'Next week’s calendar'), line: pick('等测试机空出来', 'Waits for the test machine'), set_at: ago(9 * HOUR_MS) },
+    { name: pick('苹果审核', 'App Store review'), line: '', set_at: ago(20 * HOUR_MS) },
+    { name: pick('旧版本下架', 'Retiring old versions'), line: pick('一月再说', 'Not before January'), set_at: ago(3 * DAY_MS) },
+    { name: pick('更新失败的统计', 'Failed updates, counted'), line: pick('等一周的数', 'Waits for a week of numbers'), set_at: ago(5 * DAY_MS) },
+  ];
   const release: Bot = {
     ...bot('release', pick('发布负责人', 'Release lead'), pick('版本发布与验收', 'Releases and sign-off'), { kind: 'emoji', emoji: '🚀', hue: 262 }),
-    line: pick(
-      '正在核对候选版安装包校验值与四平台说明，通过后推送给测试环境。',
-      'Verifying candidate installer checksums and platform notes before pushing to test.',
-    ),
-    line_set_at: ago(4 * HOUR_MS),
+    line: inHand.map((matter) => matter.name).join(' · '),
+    line_set_at: inHand[0].set_at,
+    matters: inHand,
     last_turn_failed: false,
   };
   const security: Bot = {
@@ -102,7 +134,6 @@ export function BookScene({ mode }: { mode: 'book' | 'first-day' | 'rows' }) {
   return (
     <ContactsPageView
       topStrip={<CapabilityTabs />}
-      headerState={resolveContactsHeaderState(counts, true, t)}
       partners={buildPartnerListRows(partners, t, DESIGN_NOW)}
       waitsRow={resolveWaitsRowSummary(counts, true, t)}
       selectedHandle={null}
@@ -111,7 +142,58 @@ export function BookScene({ mode }: { mode: 'book' | 'first-day' | 'rows' }) {
   );
 }
 
-export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
+function samplePartnerTopics(handle: string, pick: <T,>(zh: T, en: T) => T) {
+  return {
+    rows: [
+      partnerTopic(handle, 'top0000000001', pick('3.3 的发版清单', 'Release list for 3.3'), pick('校验值对过了，四个平台都一致。', 'Checksums match on all four platforms.'), 12 * 60_000),
+      partnerTopic(handle, 'top0000000002', pick('Windows 安装包的签名', 'Signing the Windows installer'), pick('证书下周到期，先续上。', 'The certificate expires next week, renew it first.'), 3 * HOUR_MS, true),
+      partnerTopic(handle, 'top0000000003', pick('回滚演练', 'Rollback drill'), null, 2 * DAY_MS),
+    ],
+    unreadOf: (id: string) => (id === 'top0000000001' ? 2 : 0),
+    hasMore: true,
+    loadingMore: false,
+    error: false,
+    onLoadMore: () => undefined,
+    onRetry: () => undefined,
+  };
+}
+
+function sampleWaits(pick: <T,>(zh: T, english: T) => T): Pick<BotCard, 'next' | 'waits' | 'wait_count'> {
+  const wait = (kind: 'task' | 'watch', id: string, name: string, next: number | null): BotCardWait => ({
+    kind, id, name, owner: null, lifecycle_state: 'waiting', health: 'healthy', consecutive_failures: 0, problem: false,
+    next_run_at: next === null ? null : ago(-next), waiting_since: ago(3 * HOUR_MS), finished_at: null, runtime: null,
+  });
+  return {
+    next: [
+      {
+        name: pick('更新说明的最后一句', 'The last sentence of the notes'),
+        message: pick('他选了哪句就写进四个平台的说明，再请首席安全官看一眼「权限」那段。', 'Put the one he chose into all four notes, then have the paragraph on permissions read once more.'),
+        answer: { session_id: 'top_demo', message_id: 'msg_demo' },
+      },
+      {
+        name: pick('签名好了就上传', 'Upload once it is signed'),
+        message: pick('签名好了就上传，核对四个平台的大小，然后告诉他可以装了。', 'Upload it, compare the four sizes, then tell him it can be installed.'),
+        of: pick('安装包签名', 'installer signing'),
+        who: { handle: 'cso', display_name: pick('首席安全官', 'Security lead') },
+      },
+    ],
+    waits: [
+      wait('task', 'task_1', pick('每天早上看一遍昨天的回归', 'Yesterday’s regressions, every morning'), 20 * HOUR_MS),
+      wait('watch', 'watch_1', pick('苹果审核有没有结果', 'A word from App Store review'), null),
+    ],
+    wait_count: 6,
+  };
+}
+
+export function PartnerCardScene({
+  failed = false,
+  topicsError = false,
+  waiting = false,
+}: {
+  failed?: boolean;
+  topicsError?: boolean;
+  waiting?: boolean;
+}) {
   const { t, pick, release, security } = useCast();
   const subject = failed
     ? {
@@ -129,10 +211,10 @@ export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
     when: null,
     line: subject.line,
     line_set_at: subject.line_set_at,
+    ...(subject.matters ? { matters: subject.matters } : {}),
     last_turn_failed: subject.last_turn_failed,
     last_turn_error: subject.last_turn_error ?? null,
-    waits: [],
-    wait_count: 0,
+    ...(waiting ? sampleWaits(pick) : { waits: [], wait_count: 0 }),
     running_count: failed ? 0 : 4,
     directory: `/Users/demo/.avibe/bots/${subject.handle}`,
   };
@@ -151,13 +233,36 @@ export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
       waitsRow={null}
       selectedHandle={subject.handle}
       detailOpen
-      detail={<PartnerCardView model={model} onBack={() => undefined} />}
+      detail={
+        <PartnerCardView
+          model={model}
+          onBack={() => undefined}
+          onOpenAllLetters={() => undefined}
+          newTopicHref="/chat"
+          renderWaitRow={(wait) => <CardWaitRow wait={wait} />}
+          topics={
+            failed || waiting
+              ? null
+              : topicsError
+                ? {
+                    rows: [],
+                    unreadOf: () => 0,
+                    hasMore: false,
+                    loadingMore: false,
+                    error: true,
+                    onLoadMore: () => undefined,
+                    onRetry: () => undefined,
+                  }
+                : samplePartnerTopics(subject.handle, pick)
+          }
+        />
+      }
     />
   );
 }
 
 export function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
-  const { t, main, release, security, pm } = useCast();
+  const { t, pick, main, release, security, pm } = useCast();
   const partners = [main, release, security, pm];
   const counts: HarnessWaitsCounts = { waiting: 274, problem: 2 };
   const card: BotCard = {
@@ -187,12 +292,19 @@ export function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
     <DesktopScreen
       page={
         <ContactsPageView
-          headerState={resolveContactsHeaderState(counts, true, t)}
           partners={buildPartnerListRows(partners, t, DESIGN_NOW)}
           waitsRow={resolveWaitsRowSummary(counts, true, t)}
           selectedHandle={opened ? release.handle : null}
           detailOpen={opened}
-          detail={opened ? <PartnerCardView model={model} /> : null}
+          detail={
+            opened ? (
+              <PartnerCardView
+                model={model}
+                newTopicHref="/chat"
+                topics={samplePartnerTopics(release.handle, pick)}
+              />
+            ) : null
+          }
         />
       }
     />

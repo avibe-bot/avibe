@@ -525,6 +525,7 @@ Interrupt the active backend execution for the current scope.
 
 - In threaded platforms, a plain `stop` or `/stop` in-thread may also be recognized by the message path.
 - This command does not change routing or clear historical state by itself.
+- In a chat bound to a partner, `/stop` stops the partner itself, as Stop on the page does, whichever room its work came from. What waits then goes on. Only people marked as Admin in this Avibe (the owner sets this in Settings, under Direct Messages) can do this, in a direct chat and in a group; everyone else gets a short answer that says so.
 
 ### `/bind <code>`
 
@@ -1029,7 +1030,7 @@ point back to this command.
 ### `vibe agent run`
 
 ```bash
-vibe agent run (--session-id <session_id> | --fork-session <session_id> | --fork-self)? (--message <text> | --message-file <file>) [options]
+vibe agent run (--fork-session <session_id> | --fork-self)? (--message <text> | --message-file <file>) [options]
 ```
 
 Applied by the running service; see
@@ -1038,8 +1039,6 @@ Applied by the running service; see
 Important options:
 
 - `--agent`
-- `--session-id`
-- `--queue`
 - `--fork-session`
 - `--fork-self`
 - `--same-scope`
@@ -1049,65 +1048,40 @@ Important options:
 - `--reasoning-effort`
 - `--title`
 - `--close-after`
-- `--no-reply`
-- `--callback`, `--callback-session-id`, `--no-callback` (deprecated no-ops)
-- `--sync`
 - `--message`
 - `--message-file <file|->` (`-` reads stdin)
 
-Without `--session-id` or a fork, the run creates a new Session for `--agent`.
+Without a fork, the run creates a new Session for `--agent`.
 It is background by default, which suits sub-agent style calls; `--visible`
 makes it user-facing, and `--same-scope` or `--scope-id` places it.
 
-Runs are asynchronous by default: the command queues the run and prints one
-`run` object with its `id` and `session_id`. Recipients are told how to report
-explicitly; if one handles a message without writing back and becomes idle with
-no pending work, Avibe sends the sender one read receipt. It quotes the Turn's
-last reply only if the Turn took no input from a person, including input that
-joined after it started. Otherwise the receipt confirms the message was read
-without sharing the reply.
-Failed, cancelled, or interrupted runs still notify the caller. For a Turn that
-took input from a person, a failure notice or legacy callback to another Session
-reports the outcome without sharing the reply. If the Turn or a steer has not
-settled one minute after the Run ends, Avibe sends the notice without the reply.
-Use `--sync` only when the terminal should wait for completion. If the Run's
-Turn also took a person's input, the CLI reports the outcome without returning
-the reply. A terminal Run can still be waiting for its Turn or a late steer:
-`--sync` waits for that to settle until the same one-minute limit or its own
-wait timeout, whichever comes first. If the Run already ended but its inputs
-are still uncertain, the CLI sets `run.result_withheld: true` and returns the
-status without the reply or a claim that the Turn held a message from the user.
+The command queues the run, prints one `run` object with its `id` and
+`session_id`, and returns. The result comes as a letter the new Session writes to
+its sender; a run that could not start, failed, was cancelled or was interrupted
+is told to the caller at once. Who owes an answer and does nothing any more is
+named to the sender once; see [`vibe agent run`](CLI.md#vibe-agent-run) for what
+counts. If the run's Turn took input from a person, a failure notice to another
+Session reports the outcome without sharing the reply. If the Turn or a steer has
+not settled one minute after the Run ends, Avibe sends the notice without the reply.
 
-Use `--no-reply` on an existing `--session-id` or `--bot` message for
-informational work: it creates no delegation or receipt, does not re-arm an
-existing pair, and closes an existing reverse pair while telling the receiver
-no reply is needed. It rejects `--sync`
-and new/forked Sessions. The three callback flags remain accepted no-ops with
-one stderr deprecation line; old pending callbacks are honored once.
+`--bot` and `--session-id` are old: they are `vibe send` now. Through 3.2.16 their
+words still arrive that way, and both sides are told the command to use. `--sync` and
+`--wait-timeout` are refused; `--callback`, `--callback-session-id` and
+`--no-callback` do nothing. See [`vibe agent run`](CLI.md#vibe-agent-run).
 
-`--close-after` applies to a new or forked Session. It releases that Agent
-runtime after the Run settles while keeping the Session, transcript, and Run
-record. It cannot target an existing `--session-id`.
-
-With an existing `--session-id`, the default is P1: steer the new Run into an
-active native Turn, start it when idle, or move the same Delivery to P3 after a
-definitive refusal/not-active receipt; it targets the new message and never
-promotes older queued work. `--queue` selects P3 without attempting a steer.
-`vibe session send-now --session-id <id>` is the content-free P1 operation that
-promotes the exact existing FIFO head without adding a message. Once the
-Controller consumes the request, `vibe runs show <run-id>` shows the persisted
-`metadata.delivery_outcome`.
+`--close-after` releases the new Session's Agent runtime after the Run settles
+while keeping the Session, transcript, and Run record.
 
 `--fork-session <session_id>` creates a new Agent Session by forking the source
 Session's native backend context. It is for alternate investigations or
 delegated work that should keep the source context without mutating the source
 Session. Forks keep the same backend as the source; `--agent`, `--model`, and
 `--reasoning-effort` may override the forked Session only when the backend does
-not change. Do not combine `--fork-session` with `--session-id`.
+not change.
 
 `--model` and `--reasoning-effort` set the model of any new Session the run
 creates (a blank new Session or a fork); the Session keeps
-it. They are refused with `--session-id` (`model_override_with_existing_session`).
+it.
 The pair the new Session will run on (each override over the default it would
 otherwise keep) is checked: a Vibey model or effort its Model Hub menu does not
 offer, or a menu that cannot be loaded, is refused (`session_model_unavailable`);
@@ -1123,7 +1097,10 @@ which inputs the Turn has accepted at the time of the read. If it already took
 a person's input, the CLI omits reply text; for a terminal Run it gives a short
 outcome instead. If a native steer is still unresolved and no person input
 is known, the CLI sets `run.result_withheld: true` without quoting the reply.
-Harness-only replies and the reason for a Run that never reached a Turn remain
+Every `vibe runs show` row also includes `result_withheld_reason`:
+`person_input` when accepted person input makes the reply private, `unknown`
+when safety is unresolved, and `null` when no result is withheld. Harness-only
+replies and the reason for a Run that never reached a Turn remain
 available. A read doesn't retract text shown before a later message arrives.
 The Web transcript and Runs view retain the full record.
 

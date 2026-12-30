@@ -5,7 +5,6 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import math
-import os
 from pathlib import Path
 import struct
 import tempfile
@@ -21,7 +20,9 @@ import uvicorn
 from core.handlers.device_voice import SentenceProjection, speech_projection
 from tests.fixtures.voice_codec import voice_codec  # noqa: F401
 from tests.test_device_chat import SyntheticHub, served_headers
-from tests.test_device_voice import audio, controller, plugin, site  # noqa: F401
+from tests.test_device_voice import audio, controller, legacy_host, plugin, site  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("legacy_host")
 
 FIRST = "第一句话。"
 SECOND = "第二句话。"
@@ -118,21 +119,27 @@ class Upstream:
 
 
 @asynccontextmanager
-async def serving(controller, monkeypatch, tmp_path, upstream):
+async def serving(controller, monkeypatch, tmp_path, upstream, *, protocol="openai_chat"):
     from avibe_device.host import Host
     from avibe_device.pairing import Pairing
     from avibe_device import server
+    from core.control_ipc import PosixUnixSocketHost
     from core.internal_server import create_app, _create_controller_loop_server
 
     cloud = web.Application()
     if hasattr(upstream, "voice"):
         cloud.router.add_get("/v1/voice/conversations", upstream.voice)
-    cloud.router.add_post("/v1/chat/completions", upstream.model)
+    cloud.router.add_post("/v1/responses" if protocol == "openai_responses" else "/v1/chat/completions", upstream.model)
     cloud.router.add_post("/v1/audio/speech", upstream.speech)
     cloud.router.add_post("/v1/audio/transcriptions",
                           getattr(upstream, "transcribe", lambda _: web.json_response({"text": "Synthetic question"})))
     cloud_runner, cloud_port = await site(cloud)
-    controller.model_hub_runtime = SyntheticHub(f"http://127.0.0.1:{cloud_port}/v1")
+
+    class Hub(SyntheticHub):
+        async def resolve_hop(self, model, **kwargs):
+            return {**(await super().resolve_hop(model, **kwargs)), "protocol": protocol}
+
+    controller.model_hub_runtime = Hub(f"http://127.0.0.1:{cloud_port}/v1")
     monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: SimpleNamespace(
         base_url=f"http://127.0.0.1:{cloud_port}", instance_id="synthetic", device_secret="synthetic"))
     records = []
@@ -144,16 +151,19 @@ async def serving(controller, monkeypatch, tmp_path, upstream):
     monkeypatch.setattr(server, "Conversation", recording)
     with tempfile.TemporaryDirectory(prefix="avpipe-", dir="/tmp") as directory:
         socket = Path(directory) / "ipc.sock"
+        host = PosixUnixSocketHost(socket)
+        bound = host.bind()
+        host.publish(bound)
         ipc = _create_controller_loop_server(uvicorn.Config(
-            create_app(controller), uds=str(socket), lifespan="off", log_config=None, log_level="critical"))
-        task = asyncio.create_task(ipc.serve())
+            create_app(controller, instance_id=host.instance_id, bearer_token=host.bearer_token),
+            lifespan="off", log_config=None, log_level="critical"))
+        task = asyncio.create_task(ipc.serve(sockets=[bound.listener]))
         device_runner = None
         try:
             async def ready():
                 while not ipc.started:
                     await asyncio.sleep(0.01)
             await asyncio.wait_for(ready(), 5)
-            os.chmod(socket, 0o600)
             monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(socket))
             pairing = Pairing(tmp_path / "plugin")
             token = pairing.pair("synthetic-board")
@@ -166,6 +176,7 @@ async def serving(controller, monkeypatch, tmp_path, upstream):
                 await device_runner.cleanup()
             ipc.should_exit = True
             await asyncio.wait_for(task, 5)
+            host.cleanup(bound)
             await cloud_runner.cleanup()
 
 
@@ -314,7 +325,7 @@ async def test_pipeline_termination_cancels_model_and_synthesis_before_any_late_
 
     original_cloud = device_voice.cloud_audio
 
-    async def pending_tts(config, action, value):
+    async def pending_tts(config, action, value, **_):
         if action != "speech":
             return await original_cloud(config, action, value)
         try:

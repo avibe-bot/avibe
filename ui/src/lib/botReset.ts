@@ -23,8 +23,18 @@ export function isSafetyRefusalProvenance(record: TurnProvenance | null | undefi
 }
 
 /**
+ * Failures whose sentence offers a partner the reset (`RESET_HELPS` in modules/agents/vibey/errors.py). No source
+ * failed then, so the Turn's provenance does not name them; the notice row itself does.
+ */
+const RESET_ERROR_KINDS: ReadonlySet<unknown> = new Set(['TranscriptError']);
+
+export function resetHelps(message: { metadata?: Record<string, unknown> | null }): boolean {
+  return RESET_ERROR_KINDS.has(message.metadata?.error_kind);
+}
+
+/**
  * Whether a transcript row represents a failed Turn that may carry the
- * in-transcript Reset action (subject to explicit refusal/safety provenance).
+ * in-transcript Reset action (subject to its recorded error kind).
  * Covers both `backend_failure` notify rows and failed final `error` rows
  * emitted by Vibey when a model refusal/safety stop ends a completed response.
  */
@@ -67,11 +77,11 @@ export function latestResettableFailureIndex(
  * (either statically via non-Vibey backend or dynamically after a 409 refusal).
  */
 export function isBotResetSupported(
-  session: { id: string; agent_backend?: string | null; agent_name?: string | null } | null | undefined,
+  session: { id: string; person_id?: string | null; agent_backend?: string | null; agent_name?: string | null } | null | undefined,
   agents: ReadonlyArray<{ name: string; backend: string }>,
   unsupportedSessionIds?: ReadonlySet<string> | null,
 ): boolean {
-  if (!session || !isBotSessionId(session.id)) return false;
+  if (!session || !isBotSessionId(session.person_id ?? session.id)) return false;
   if (unsupportedSessionIds?.has(session.id)) return false;
   const resolvedBackend =
     session.agent_backend

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Literal, Optional, Union, get_args
 
 from core.agent_core.ai.provider import ErrorKind
-from core.agent_core.messages import StopReason
+from core.agent_core.messages import RefusalNotice, StopReason
 
 RunEndReason = Literal["completed", "aborted", "error", "ended_by_hook", "context_exhausted"]
 CompactionReason = Literal["threshold", "overflow"]
@@ -114,6 +114,20 @@ class SteerApplied:
 
 
 @dataclass(frozen=True)
+class InputsSent:
+    """A request to the model leaves with these inputs, oldest first: every one no answer stands after yet.
+
+    A request sent again (a retry, a resumed run) names them again. ``at`` is taken here, not where the event is
+    handled: tools may answer before a slow consumer gets to it, and an answer is never older than its request.
+    """
+
+    turn_id: str
+    seq: int
+    message_ids: tuple[str, ...]
+    at: str
+
+
+@dataclass(frozen=True)
 class CompactionStarted:
     turn_id: str
     seq: int
@@ -162,6 +176,10 @@ class RunEnded:
     reason: RunEndReason
     #: The error that decided ``reason``, the first cause; None when no error did. A diagnostic never does.
     cause: Optional[AgentError] = None
+    #: In-process handoff if no response carried the notice for a committed omission.
+    refusal_notice: tuple[str, RefusalNotice] | None = None
+    #: A terminal overflow made room for the next request without replaying this one.
+    overflow_relieved: bool = False
 
 
 @dataclass(frozen=True)
@@ -187,6 +205,7 @@ AgentEvent = Union[
     ToolProgress,
     ToolFinished,
     SteerApplied,
+    InputsSent,
     CompactionStarted,
     CompactionFinished,
     CompactionFailed,

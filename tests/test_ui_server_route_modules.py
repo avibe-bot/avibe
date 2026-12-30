@@ -481,8 +481,8 @@ def test_backend_runtime_trusted_author_seam_works_via_ui_server(monkeypatch):
 def test_agents_and_bots_monkeypatch_seams_work_via_ui_server(monkeypatch):
     monkeypatch.setattr(
         ui_server,
-        "_bot_owner_context",
-        lambda: (_ for _ in ()).throw(PermissionError("owner required")),
+        "_bot_manager_context",
+        lambda: (_ for _ in ()).throw(PermissionError("a manager required")),
     )
 
     client = ui_server.app.test_client()
@@ -492,7 +492,7 @@ def test_agents_and_bots_monkeypatch_seams_work_via_ui_server(monkeypatch):
     assert response.get_json() == {
         "ok": False,
         "error": "instance_access_forbidden",
-        "required_role": "owner",
+        "required_role": "member",
     }
 
     seen: list[str] = []

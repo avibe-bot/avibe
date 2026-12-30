@@ -28,6 +28,13 @@ def _use_avibe_references() -> list[Path]:
     return [directory / target for target in targets]
 
 
+def _agent_prompt_audit_references() -> list[Path]:
+    directory = ROOT / "skills/agent-prompt-audit"
+    targets = re.findall(r"\]\((references/[^)]+\.md)\)", (directory / "SKILL.md").read_text())
+    assert targets, "the agent-prompt-audit Skill entry must route to its references"
+    return [directory / target for target in targets]
+
+
 def _embedded_cli_examples(body: str) -> list[str]:
     """Every embedded `vibe task/watch` example that carries at least one flag.
 
@@ -132,7 +139,7 @@ def test_avibe_skills_do_not_reintroduce_legacy_harness_guidance() -> None:
     for path in (
         "skills/use-avibe/SKILL.md",
         "skills/use-avibe-harness/SKILL.md",
-        "skills/choose-model/SKILL.md",
+        "skills/delegate-work/SKILL.md",
         "skills/background-watch-hook/SKILL.md",
         *(path.relative_to(ROOT).as_posix() for path in _use_avibe_references()),
     ):
@@ -284,11 +291,17 @@ def test_agent_prompt_audit_examples_parse_against_the_real_cli() -> None:
     fails here instead of in an audit run.
     """
 
-    body = _read("skills/agent-prompt-audit/SKILL.md")
+    paths = [ROOT / "skills/agent-prompt-audit/SKILL.md", *_agent_prompt_audit_references()]
+    body = "\n".join(path.read_text(encoding="utf-8") for path in paths)
     examples = sorted(
         {example for example in re.findall(r"`(vibe [^`]+)`", body) if "--" in example or "<" in example}
     )
     assert examples, "no embedded vibe examples found — did the regex drift?"
+    assert any("vibe task show" in ex for ex in examples), "reference CLI examples must remain parser-covered"
+    assert any("vibe watch show" in ex for ex in examples), "reference CLI examples must remain parser-covered"
+    assert any("vibe runs list --global --definition-id" in ex for ex in examples), (
+        "reference CLI examples must remain parser-covered"
+    )
 
     parser = cli.build_parser()
     for example in examples:
@@ -299,8 +312,8 @@ def test_agent_prompt_audit_examples_parse_against_the_real_cli() -> None:
             raise AssertionError(f"agent-prompt-audit teaches an unparseable command: {example!r}") from exc
 
 
-def test_guidance_teaches_receipts_and_no_reply_not_successful_callbacks() -> None:
-    """bots.md D4 (2026-11-09): explicit reports and receipts replace successful callbacks."""
+def test_guidance_teaches_letters_and_no_reply_not_results_carried_back() -> None:
+    """bots.md D4, changed 2026-12-28: a result is a letter; no callback, no receipt with the last reply, no waiting inline."""
     stale = (
         "return through callbacks",
         "callbacks return to this conversation by default",
@@ -308,6 +321,8 @@ def test_guidance_teaches_receipts_and_no_reply_not_successful_callbacks() -> No
         "is sent back to this conversation",
         "only with `--callback`",
         "callback policy",
+        "read receipt",
+        "已读回执",
         "callback 策略",
     )
     paths = [
@@ -315,6 +330,7 @@ def test_guidance_teaches_receipts_and_no_reply_not_successful_callbacks() -> No
         ROOT / "skills/use-avibe-harness/SKILL.md",
         ROOT / "skills/agent-prompt-audit/SKILL.md",
         *_use_avibe_references(),
+        *_agent_prompt_audit_references(),
         *(ROOT / "docs" / name for name in ("CLI.md", "CLI_ZH.md", "COMMANDS.md", "COMMANDS_ZH.md")),
     ]
     for path in paths:
@@ -325,7 +341,7 @@ def test_guidance_teaches_receipts_and_no_reply_not_successful_callbacks() -> No
     assert "--callback" not in roster and "--no-callback" not in roster
     for path in ("core/prompts/harness-agents.md", "skills/use-avibe-harness/SKILL.md"):
         body = _read(path)
-        assert "read receipt" in body and "--no-reply" in body
+        assert "--no-reply" in body
 
 
 def test_built_in_shell_examples_single_quote_free_text() -> None:

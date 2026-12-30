@@ -305,9 +305,9 @@ class _TurnExecution:
     # A large buffered JSON body whose headers have already left. A local disk
     # failure can no longer replace its HTTP status or append an SSE ending.
     buffered_response: web.StreamResponse | None = None
-    # An initial Responses stream is held until its terminal is known. This
-    # flag is armed only after the entire body is safely stored, never during
-    # cancellation or a failed spool write.
+    # Only a fully private, settled body can authorize replay. A live prefix
+    # transfers to downstream delivery together with the remaining iterator.
+    live_prefix: BinaryIO | None = None
     buffered_stream: BinaryIO | None = None
     allow_buffered_replay: bool = False
     replay_audits: list[_StreamReplayAudit] = field(default_factory=list)
@@ -464,6 +464,10 @@ class _RenderedTurnOutcome:
     message: str | None
 
 
+class _SpoolReadError(OSError):
+    """Local prefix storage failed independently of the live upstream."""
+
+
 class _DownstreamDisconnected(ConnectionError):
     pass
 
@@ -476,6 +480,15 @@ class _OwnedGatewayRequest:
     terminalizer: GatewayTurnTerminalizer | None
     execution: _TurnExecution | None
     done: asyncio.Future[None]
+
+
+_UNREADABLE_CREDENTIAL_DETAIL_KEY = "modelHub.errors.credential_storage_unreadable"
+
+
+def _local_credential_message_key(error: "ModelHubError") -> str | None:
+    if error.code == "credential_storage_unavailable" and error.detail == _UNREADABLE_CREDENTIAL_DETAIL_KEY:
+        return error.detail
+    return None
 
 
 class ModelHubTurnGateway:
@@ -767,6 +780,11 @@ class ModelHubTurnGateway:
         await self._ensure_started()
         assert self._base_url is not None
         return f"{self._base_url}/{backend}", token
+
+    @property
+    def base_url(self) -> str | None:
+        """Where this gateway listens, once something has started it."""
+        return self._base_url
 
     @asynccontextmanager
     async def hook_gateway_env(self) -> AsyncIterator[dict[str, str]]:
@@ -1299,9 +1317,10 @@ class ModelHubTurnGateway:
             )
         thread_calls = frozenset()
         execution.thread_receipt = bool(pin_source_id and endpoint == "messages" and thread_mode(payload) in ("create", "continue"))
+        recovery = request.headers.get(THREAD_RECOVERY_HEADER) if backend == "vibey" else None
+        portable = stream and not pin_source_id and recovery == "portable"
         execution.plain_thread_recovery = bool(
-            pin_source_id and endpoint == "messages" and "thread" not in payload
-            and request.headers.get(THREAD_RECOVERY_HEADER) == "1"
+            endpoint == "messages" and "thread" not in payload and (portable or (pin_source_id and recovery == "1"))
         )
         if pin_source_id and endpoint == "messages" and thread_mode(payload) == "continue":
             try:
@@ -1369,6 +1388,7 @@ class ModelHubTurnGateway:
 
         protocol = "google" if google_request else _REQUEST_PROTOCOLS[endpoint]
         buffer_responses = stream and protocol == "openai_responses" and self.service.recovery.window_seconds > 0
+        commit_on_output = stream and protocol == "openai_responses" and backend != "opencode"
         replayed = False
 
         def adopt(resolved: ResolvedInvocation) -> None:
@@ -1384,9 +1404,12 @@ class ModelHubTurnGateway:
             adopt(resolved)
             if replayed or resolved.outcome is not None or execution.handle is None:
                 return None
-            outcome, settlement = await self._buffer_responses_stream(
-                execution, terminalizer, resources, request_body=payload,
+            prepared = await self._buffer_responses_stream(
+                execution, terminalizer, resources, request_body=payload, commit_on_output=commit_on_output,
             )
+            if prepared is None:
+                return None
+            outcome, settlement = prepared
             if settlement.decision is None or settlement.decision.action != "fallback":
                 return None
             # The first partial text/tool calls never reached the consumer. Its
@@ -1413,6 +1436,10 @@ class ModelHubTurnGateway:
                 # A pinned or single-use handback cannot retry normally. Keep
                 # its full patience instead of cutting a healthy slow answer.
                 execution.vibey_stream = VibeyStream(patient=bool(pin_source_id or execution.plain_thread_recovery))
+                origin = terminalizer.primary_origin
+                execution.vibey_stream.watch_first_byte(origin.source if origin else None)
+                if portable and execution.plain_thread_recovery and terminalizer.primary_origin:
+                    execution.vibey_stream.last_source = terminalizer.primary_origin.source
             async with self._stream_kept_alive(request, execution, protocol=protocol, stream=stream):
                 resolved = await self.service.resolve_with_recovery(
                     backend=backend,
@@ -1465,6 +1492,8 @@ class ModelHubTurnGateway:
                 )
                 if execution.thread_receipt and execution.vibey_stream:
                     response.headers.update(execution.vibey_stream.headers())
+                    if exc.data.get("alternative") and terminalizer.primary_origin and pin_source_id == terminalizer.primary_origin.source:
+                        response.headers[THREAD_RECOVERY_HEADER] = "portable"
                 return response
             turn_outcome = exc.turn_outcome
             if turn_outcome is None and exc.code == "engine_down":
@@ -1511,6 +1540,7 @@ class ModelHubTurnGateway:
                     code=exc.code,
                     turn_outcome=turn_outcome,
                     thread_fields=exc.data.get("thread_error_fields"),
+                    message_key=_local_credential_message_key(exc),
                 )
             response.headers.update(_response_origin_headers(exc))
             if execution.vibey_stream:
@@ -1555,6 +1585,12 @@ class ModelHubTurnGateway:
         writes to the response.
         """
 
+        if execution.vibey_stream is not None:
+            try:
+                yield
+            finally:
+                execution.vibey_stream.stop_watching()
+            return
         if not stream or protocol != "anthropic" or request.match_info["backend"] == "vibey":
             yield
             return
@@ -1614,11 +1650,18 @@ class ModelHubTurnGateway:
         resources: AsyncExitStack,
         *,
         request_body: Mapping[str, Any],
-    ) -> tuple[RawCallOutcome, HandleSettlement]:
-        """Observe and settle one uncommitted stream; no content leaves here."""
+        commit_on_output: bool,
+    ) -> tuple[RawCallOutcome, HandleSettlement] | None:
+        """Return a settled private attempt or hand the live producer to delivery."""
 
         handle = execution.handle
         assert handle is not None and handle.stream is not None
+        # The production engine may already have read through the release
+        # boundary. Its iterator owns that whole prelude, including the first
+        # deliverable frame. Avoid spooling those bytes a second time.
+        observed = execution.upstream_observation
+        if commit_on_output and observed is not None and observed.responses_delivery_started:
+            return None
         payload = tempfile.SpooledTemporaryFile(max_size=_BUFFERED_RESPONSE_MEMORY_BYTES)
         execution.buffered_stream = payload
         resources.push_async_callback(run_owned_in_thread, payload.close)
@@ -1632,6 +1675,11 @@ class ModelHubTurnGateway:
                 if buffered_bytes > _MAX_REPLAY_BUFFER_BYTES:
                     raise OSError(errno.EFBIG, "Model Hub response replay buffer limit exceeded")
                 await run_owned_in_thread(payload.write, chunk)
+                if commit_on_output and wire_state.responses_delivery_started:
+                    await run_owned_in_thread(payload.seek, 0)
+                    execution.live_prefix = payload
+                    execution.buffered_stream = None
+                    return None
             execution.completed_at = self._now()
             # Match the bounded wire facts before the engine's display/code
             # sanitizers can elide an unknown code or normalize message text.
@@ -1672,8 +1720,11 @@ class ModelHubTurnGateway:
 
     @staticmethod
     async def _read_buffered_stream(payload: BinaryIO) -> AsyncIterator[bytes]:
-        while chunk := await run_owned_in_thread(payload.read, _RESPONSE_CHUNK_BYTES):
-            yield chunk
+        try:
+            while chunk := await run_owned_in_thread(payload.read, _RESPONSE_CHUNK_BYTES):
+                yield chunk
+        except OSError as exc:
+            raise _SpoolReadError(*exc.args) from exc
 
     async def _resolved_response(
         self,
@@ -1801,7 +1852,9 @@ class ModelHubTurnGateway:
                     outcome,
                     error_code=settlement.decision.error_code,
                     thread_receipt=execution.thread_receipt,
-                    status_override=settlement.decision.downstream_status,
+                    status_override=(413 if execution.vibey_stream and outcome.http_status == 413
+                                     and settlement.decision.error_code == "upstream_request_invalid"
+                                     else settlement.decision.downstream_status),
                     rendered=rendered,
                 )
                 response.headers.update(origin_headers)
@@ -1820,12 +1873,21 @@ class ModelHubTurnGateway:
         # whether a terminal is still owed or a partial frame needs invalidating.
         wire_state = ProtocolSSEState(protocol)
         execution.wire_state = wire_state
-        body = self._read_buffered_stream(buffered) if buffered is not None else handle.stream
+
+        async def delivery() -> AsyncIterator[bytes]:
+            prefix = execution.live_prefix if execution.live_prefix is not None else buffered
+            if prefix is not None:
+                async for chunk in self._read_buffered_stream(prefix):
+                    yield chunk
+            if buffered is None:
+                async for chunk in handle.stream:
+                    yield chunk
+
         tool_name_rewriter = StreamingToolNameRewriter(execution.response_tool_aliases)
         rendered: _RenderedTurnOutcome | None = None
         opaque_committed = False
         try:
-            async for chunk in body:
+            async for chunk in delivery():
                 if opaque_observer is not None and not opaque_committed:
                     await run_owned_in_thread(opaque_observer.feed, chunk)
                 output_started_before = wire_state.model_output_started
@@ -1844,13 +1906,15 @@ class ModelHubTurnGateway:
             trailing = tool_name_rewriter.finish()
             if trailing:
                 await self._downstream_io(response.write(trailing))
-        except OSError as exc:
+        except _SpoolReadError as exc:
             if opaque_observer is not None and not opaque_committed:
                 opaque_observer.finish(complete=False)
-            if buffered is None or isinstance(exc, _DownstreamDisconnected):
-                raise
-            # The producer was already settled/metered before local playback.
-            # Delivery loss must not turn its success into Source ill health.
+            # A private body has already settled. A live prefix still owns its
+            # producer, including any usage observed before local delivery failed.
+            if execution.live_prefix is not None:
+                await self._settle_metered_turn(
+                    execution, terminalizer, termination_origin="local_delivery_failure", defer_projection=True,
+                )
             detail = local_error_detail(exc)
             terminalizer.engine_down(local_error_detail=detail)
             rendered = self._commit_and_render_turn_outcome(
@@ -2091,6 +2155,7 @@ class ModelHubTurnGateway:
         turn_outcome: TurnOutcomeProjectionInput | None,
         *,
         fallback_code: str | None = None,
+        fallback_key: str | None = None,
     ) -> _RenderedTurnOutcome:
         """Commit terminal history before deriving any user-visible copy."""
 
@@ -2113,8 +2178,8 @@ class ModelHubTurnGateway:
             # Refine the local admission error without changing its turn outcome.
             key = "modelHub.errors.request_too_large"
             message = i18n_t(key, language, limit_mib=f"{_MAX_REQUEST_BYTES / (1024 * 1024):g}")
-        elif message is None and fallback_code is not None:
-            fallback_key = f"modelHub.errors.{fallback_code}"
+        elif message is None and (fallback_key is not None or fallback_code is not None):
+            fallback_key = fallback_key or f"modelHub.errors.{fallback_code}"
             fallback_message = i18n_t(fallback_key, language)
             if fallback_message == fallback_key:
                 fallback_key = "modelHub.errors.upstream_error"
@@ -2135,16 +2200,22 @@ class ModelHubTurnGateway:
         code: str,
         turn_outcome: TurnOutcomeProjectionInput | None,
         thread_fields: dict | None = None,
+        message_key: str | None = None,
     ) -> web.Response:
         rendered = self._commit_and_render_turn_outcome(
             execution,
             terminalizer,
             turn_outcome,
             fallback_code=code,
+            fallback_key=message_key,
         )
         delay = self._cooldown_retry_delay(turn_outcome)
         if delay is not None and status == 409:
             status = 503
+        facts = turn_outcome.supply_facts if turn_outcome is not None else None
+        if status == 409 and facts is not None and facts.supply_state == "interrupted" and not facts.source:
+            # No hop is cooling, so nothing clears this unattended, and every client replays a 409.
+            status = 400 if facts.backend == "codex" else 424
         return self._error_response(
             status=status,
             code=code,

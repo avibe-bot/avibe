@@ -282,6 +282,40 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Schedule-only drift notice: latest official CLIs move independently of
+  # releases. A missing id fails this job; an install or network failure says
+  # "could not look". workflow_dispatch is an RC gate and must never run it.
+  models-drift:
+    name: models-drift
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22.23.4"
+
+      - name: Install latest official Claude Code and Codex
+        shell: bash
+        run: |
+          if ! npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex; then
+            echo "::error::model-list drift could not look: installing the latest official CLIs failed"
+            exit 1
+          fi
+          if ! claude --version || ! codex --version; then
+            echo "::error::model-list drift could not look: an installed CLI could not report its version"
+            exit 1
+          fi
+
+      - name: Compare official model lists with tracked catalogs
+        run: python scripts/check_model_list_drift.py
+
   # The release verdict. It passes only when both shards succeeded in this run
   # attempt, at this commit, against the same agent CLI versions and the engine
   # this checkout pins; when between them they ran every case of the whole

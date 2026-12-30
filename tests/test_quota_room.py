@@ -496,7 +496,6 @@ async def test_two_room_tasks_after_slash_stop_stay_quiet_and_stoppable(room, ro
     two = await q.fire("scheduled", "Second report")
     q.queued(one, two)
     handler, _, send = _im_stop(q.gate, AsyncMock())
-    handler.controller.session_handler.get_session_info = lambda _: (SID, "/", SID)
     for press in (1, 2):
         assert await handler.handle_im_stop(_build_session_context(SID, user_id="U1"))
         await room.flush()
@@ -588,7 +587,6 @@ async def test_room_stop_before_handover_removes_wait_text_and_defeats_silence(r
     await room.cut(flush=False)
     interrupt = AsyncMock()
     handler, _, sent = _im_stop(room.gate, interrupt)
-    handler.controller.session_handler.get_session_info = lambda _: (SID, "/", SID)
     incoming = _build_session_context(SID, user_id="U1")
     assert await handler.handle_im_stop(incoming)
     assert not interrupt.await_count and sent.await_count == 1
@@ -681,7 +679,6 @@ async def test_room_defers_cut_during_busy_stop(room, entry, monkeypatch):
     gate = room.gate
     tid = room.current.platform_specific["turn_token"]
     handler, _, _ = _im_stop(gate, AsyncMock())
-    handler.controller.session_handler.get_session_info = lambda _: (SID, "/", SID)
     gate._interrupt_target = lambda *_: (None, room.current, None)
     before_release = []
     writer, resume = asyncio.Event(), asyncio.Event()
@@ -756,7 +753,7 @@ async def test_room_stop_fence_is_local_checked_after_claim_and_expires(room, mo
     async def stall(_):
         pressed.set()
         await release.wait()
-        return "stale_released"
+        return None
 
     monkeypatch.setattr(room.gate, "_early_person_stop", stall)
     claimed, hand_over = asyncio.Event(), asyncio.Event()
