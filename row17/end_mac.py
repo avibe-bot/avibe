@@ -30,6 +30,22 @@ def must(ok, what):
         bad.append(what)
 
 
+if os.environ.get("NEW_DMG"):  # Signed, stapled, but not public yet: taken from its own run instead of the release page.
+    real_digest, real_dmg = gate.base.signed_digest_for_tag, gate.intel_smoke.verified_dmg
+
+    def digest_of(tag, *args, **more):
+        return os.environ["NEW_SUM"] if tag == NEW_TAG else real_digest(tag, *args, **more)
+
+    def dmg_of(tag, target, digest, root):
+        if tag != NEW_TAG:
+            return real_dmg(tag, target, digest, root)
+        path = Path(shutil.copy(os.environ["NEW_DMG"], root))
+        gate.intel_smoke.require(gate.base.sha256_file(path) == digest)
+        return path
+
+    gate.base.signed_digest_for_tag, gate.intel_smoke.verified_dmg = digest_of, dmg_of
+
+
 def fetch(tag):
     return gate._extract_signed_app(gate.parse_release_tag(tag), downloads, WORK / "Applications", token=TOKEN, quarantine_mode="approved")
 

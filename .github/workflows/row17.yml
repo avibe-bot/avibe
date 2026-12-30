@@ -239,7 +239,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
-          source row17/mac.env
+          set -a; source row17/mac.env; set +a
+          if [ -n "${NEW_RUN:-}" ]; then
+            GH_TOKEN=$GITHUB_TOKEN gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n "$NEW_ARTIFACT" -D signed
+            export NEW_DMG=$(find "$PWD/signed" -name '*.dmg' | head -1); shasum -a 256 "$NEW_DMG"
+          fi
           python3 row17/end_mac.py "$RUNNER_TEMP/w" "$NEW_TAG" "$MODE"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -264,12 +268,18 @@ jobs:
       - shell: bash
         env:
           UV_PYTHON_INSTALL_DIR: C:\leg3\py
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
           source row17/win.env
           mkdir -p /c/leg3/w /c/leg3/way; cd /c/leg3
-          curl -fsSL -o old.exe "$OLD_URL"; curl -fsSL -o new.exe "$NEW_URL"
-          echo "$OLD_SUM *old.exe" | sha256sum -c -; echo "$NEW_SUM *new.exe" | sha256sum -c -
+          curl -fsSL -o old.exe "$OLD_URL"; echo "$OLD_SUM *old.exe" | sha256sum -c -
+          if [ -n "${NEW_RUN:-}" ]; then
+            gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n "$NEW_ARTIFACT" -D signed; find signed -type f | head
+            cp "$(find signed -name 'Avibe_*.exe' | head -1)" new.exe; sha256sum new.exe
+          else
+            curl -fsSL -o new.exe "$NEW_URL"; echo "$NEW_SUM *new.exe" | sha256sum -c -
+          fi
           cat "$GITHUB_WORKSPACE"/row17/{hands_win,end_win}.py > way/leg3win.py
           cp "$GITHUB_WORKSPACE"/row17/{scene.py,line.py,as-user.ps1,Native.cs} way/; cp -r "$GITHUB_WORKSPACE/halfb" way/halfb
           uv python install 3.12; uv venv --python 3.12 --python-preference only-managed v; uv pip install -q --python v/Scripts/python.exe websocket-client
