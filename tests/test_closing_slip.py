@@ -624,7 +624,7 @@ async def test_nothing_at_the_end_of_a_turn_reads_through_the_whole_past(engine,
         [Done(assistant('{"doing": {"a": {"done": "c"}}}'))]], session_id=SID)
 
     def note(_conn, _cursor, statement, parameters, _context, many):
-        if not many and re.match(r'\s*(?:SELECT|WITH|UPDATE|DELETE)\b', statement) and re.search(r'\bmessages\b', statement):
+        if not many and re.match(r'\s*(?:SELECT|WITH|UPDATE|DELETE)\b', statement) and re.search(r'\b(?:messages|message_deliveries)\b', statement):
             asked.setdefault(statement, parameters)
 
     event.listen(engine, 'before_cursor_execute', note)
@@ -634,6 +634,11 @@ async def test_nothing_at_the_end_of_a_turn_reads_through_the_whole_past(engine,
     ours = {statement: parameters for statement, parameters in asked.items() if "'doing'" in statement or 'closing' in statement or closing_slip.NET in repr(parameters)}
     assert any("'doing'" in statement for statement in ours)
     with engine.connect() as conn:
+        # Whoever names a Turn finds its inputs by it, and not among all the Avibe ever took in. Which index is taken differs from
+        # one version of SQLite to the next, so a `+` stands also where the one at hand does well without it.
+        plans = {statement: [str(row[3]) for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)]
+                 for statement, parameters in asked.items() if re.search(r'turn_id\s*=', statement)}
+        assert not {statement: plan for statement, plan in plans.items() if any('(state=?)' in step for step in plan)}
         for statement, parameters in ours.items():
             plan = [str(row[3]) for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)]
             past = [step for step in plan if re.search(r'SCAN (?:messages|m)\b|uq_messages_session_context_seq \(session_id=\?(?: AND context_seq>\?)?\)', step)]
