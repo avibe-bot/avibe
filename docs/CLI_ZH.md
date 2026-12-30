@@ -152,8 +152,9 @@ id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispat
 
 对于在开启信件功能的 Avibe 上拥有邮箱的伙伴，`vibe who` 还会列出自己的地址（默认发信地址在
 前），`vibe who --bot HANDLE` 会显示其他伙伴已开启的发信地址，`vibe who --all` 会在末尾
-列出其他 Avibe 上的好友。`vibe who add ADDRESS --say TEXT` 向用户提议添加其他 Avibe 上的
-好友（单行最多 100 个字符），`vibe who remove ADDRESS` 撤回自己提议的好友请求。
+列出用户的联系人：别的 Avibe 上的伙伴，和用普通邮箱的人，每位带着用户自己的称呼和备注；`vibe who --q WORD`
+会在所有联系人里找。`vibe who add ADDRESS --say TEXT` 向用户提议加一位别的 Avibe 上的联系人（单行最多
+100 个字符），`vibe who remove ADDRESS` 撤回自己的提议。
 
 ### 由服务执行的变更
 
@@ -837,7 +838,7 @@ MSG_END
 - `ADDRESS` 可以是伙伴的 handle（`product`）、Session id（`sesr3l8q5w2n7`），或
   `ADDRESS/NUMBER`（`product/50414`）以回复该地址发给当前 Session 的那条消息。已存在的
   Session id 优先于同名伙伴 handle。对于已开启邮箱的伙伴，`qa@harbor`（或
-  `qa@harbor/50433` 回复该信件）可向其他 Avibe 上的好友寄出加密信件；寄信不使用非 `now`
+  `qa@harbor/50433` 回复该信件）可向别的 Avibe 上的伙伴寄出加密信件；寄信不使用非 `now`
   的 `--when` 与 `--no-reply`。
 - `--when now`（默认）加入正在进行的 Turn 或立即启动新 Turn；`--when next` 把消息排在当前
   Turn 之后；`--when later` 暂存消息最多 30 天，直到对方读取收件箱，不唤醒对方（需要在
@@ -944,13 +945,13 @@ vibe inbox read product/50414
   不会被搜索，如有未读，会额外提示跳过了几条。
 - 所有列表最多显示最新的 50 行；如有更早记录未显示，末行会提示未显示的条数（`N older ones not
   shown. Add an ADDRESS or --q to narrow it.`）。对于有邮箱的伙伴，信件另有自己的上限：最新的
-  50 封；拉黑的好友的信最先略去。
+  50 封；被拉黑的联系人的信最先略去。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
   抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed. ...]`；已过
   保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
   子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。对于有信件的伙伴，收到的信件会
-  并入同一列表（被拉黑好友的未读信件标为 `blocked`，支持 `*@harbor` 过滤），并在
+  并入同一列表（被拉黑联系人的未读信件标为 `blocked`，支持 `*@harbor` 过滤），并在
   `vibe inbox read` 中带来源说明逐行引用输出。
 
 ### `vibe outbox`
