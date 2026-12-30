@@ -25,6 +25,7 @@ function frame(
   via: 'direct' | 'other',
   path: 'relay' | 'ipv4' | 'ipv6' = 'ipv6',
 ): FrameSpec {
+  const home = homeFactsApi({ model: true, push: false, computerUse: true, chatApps: true, paired: true });
   return {
     name,
     title,
@@ -35,7 +36,8 @@ function frame(
     wait: 300,
     fixtures: workbenchFixtures({
       ...agentsApi,
-      ...homeFactsApi({ model: true, push: false, computerUse: true, chatApps: true, paired: true }),
+      ...home,
+      '/api/config': { ...home['/api/config'], language: lang },
       '/api/session': { remote: true, authenticated: true, email: 'max@example.com' },
     }, {
       ...mainRunningFixtures,

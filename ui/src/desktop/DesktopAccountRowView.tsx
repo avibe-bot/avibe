@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RefreshCw, WifiOff } from 'lucide-react';
+import { DirectTag } from '../components/DirectTag';
 import { SidebarStatusRow, StatusDot } from '../components/SidebarStatusRow';
 import type { DesktopClientProjection, DesktopClientView } from './bridge';
 
@@ -44,6 +45,9 @@ export function DesktopAccountRowView({ state, onPresent, localUpdater, instance
         : <StatusDot tone="running" label={t('desktopClient.connected')} />}
     </span>
     <span data-account-label className="min-w-0 truncate">{label}</span>
+    {/* How this page reaches another computer's instance, beside its name as on the phone
+        (ui/design: desktop/direct-tag): 「直连」 or 「中继」, nothing for a tunnel or this computer. */}
+    {remote && signedIn && <DirectTag />}
   </button>;
   // The version beside a name is that instance's: this computer's updater beside this computer's instance,
   // the other instance's own version beside its name (ui/design: update/instance-and-app).
