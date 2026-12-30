@@ -365,6 +365,35 @@ def test_stop_and_shutdown_while_held_at_startup_gate(engine, tmp_path: Path):  
     assert kept_turn is not None and kept_turn["state"] == "active"
 
 
+def test_shutdown_before_first_runner_tick_skips_dispatch_and_keeps_turn_active(engine, tmp_path: Path):  # noqa: F811
+    """Even when shutdown releases the startup gate synchronously before a newly
+    created recovery runner gets its first event-loop turn, it must not dispatch."""
+    pairs = _seed_active_vibey_turns(engine, tmp_path, 1)
+    keep_sid, keep_tid = pairs[0]
+
+    async def scenario():
+        chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, []))
+        dispatched: list[tuple[str, str]] = []
+        _install_fake_dispatch(chat, dispatched)
+        chat.turns.hold_startup_dispatches()
+        recovered = await chat.turns.recover_durable_delivery_state(service_restart=True)
+        assert recovered == [keep_sid]
+        # No asyncio.sleep / yield between task creation and shutdown release:
+        # runner has not entered startup_gate.wait() yet when gate.set() runs.
+        chat.turns._shutting_down = True
+        chat.turns.release_startup_dispatches()
+        for turn in list(chat.turns.in_flight.values()):
+            await asyncio.wait_for(turn.task, timeout=5.0)
+        await chat.gateway.close()
+        return dispatched
+
+    dispatched = asyncio.run(scenario())
+    assert dispatched == []
+    with engine.connect() as conn:
+        kept_turn = deliveries.get_turn(conn, keep_tid)
+    assert kept_turn is not None and kept_turn["state"] == "active"
+
+
 @pytest.mark.asyncio
 async def test_vibey_tail_probe_defers_running_job_without_full_transcript_load(engine, session, tmp_path: Path, monkeypatch):  # noqa: F811
     """Startup T2 defers a running job owned by an open Turn via bounded tail lookup

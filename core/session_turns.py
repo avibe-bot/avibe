@@ -14986,14 +14986,15 @@ class SessionTurnManager:
             # turn ends, so nobody downstream can do it (Codex P1).
             settled_by: Optional[str] = None
             try:
-                if startup_gate is not None and not startup_gate.is_set():
-                    if logical_turn_id:
-                        self._startup_gated_turns.add(logical_turn_id)
-                    try:
-                        await startup_gate.wait()
-                    finally:
+                if startup_gate is not None:
+                    if not startup_gate.is_set():
                         if logical_turn_id:
-                            self._startup_gated_turns.discard(logical_turn_id)
+                            self._startup_gated_turns.add(logical_turn_id)
+                        try:
+                            await startup_gate.wait()
+                        finally:
+                            if logical_turn_id:
+                                self._startup_gated_turns.discard(logical_turn_id)
                     if self._shutting_down or getattr(self.controller, "shutdown_requested", False) is True:
                         durable_terminal_result = {"changed": False, "defer_queue_resume": True}
                         return
