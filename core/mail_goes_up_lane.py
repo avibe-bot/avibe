@@ -240,6 +240,8 @@ class GoesUp(Beside):
         """What becomes of a letter whose step did not end well. Its pause holds up nobody else."""
         why, wait, name = None, 0.0, None
         word = exc.word if isinstance(exc, NoFiles) else exc.code if isinstance(exc, MailError) else None
+        if isinstance(exc, RelayError) and exc.code == Failure.NO_MAILBOX:  # The directory says what `files/begin` would say.
+            word = "no_mailbox"
         if word in ENDS:
             self._end(scope, row, under, word, name=getattr(exc, "details", {}).get("name"))
             return

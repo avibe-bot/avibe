@@ -271,6 +271,13 @@ def test_who_cannot_take_files_gets_no_letter_that_names_some(up, small):
     assert up.state(letter) == "takes_no_files" and not up.puts
 
 
+def test_who_has_no_mailbox_any_more_ends_it_at_once(up, small, monkeypatch):
+    letter = up.write(("a.txt", b"x"))
+    monkeypatch.setattr(up.homes.relay, "live", lambda name: name != "Two")
+    up.run()
+    assert up.state(letter) == "no_mailbox" and not up.asked and not up.rows
+
+
 def test_seven_days_and_it_is_given_up(up, small):
     letter = up.write(("a.bin", _data(small)))
     up.says = [Answer.NOT_NOW] * 100
