@@ -295,6 +295,7 @@ from .revocations import CredentialRevocationJournal, PendingCredentialRevocatio
 from .retry import (
     ENGINE_MISSING,
     ENGINE_MISSING_RETRY_SECONDS,
+    ENGINE_SOON_SECONDS,
     RECOVERY_ADMISSION_MARGIN_SECONDS,
     RECOVERY_EXHAUSTED_CODE,
     RecoveryPolicy,
@@ -10470,23 +10471,30 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """On a new machine the engine is still being fetched. The request waits for it, however long the net is
         away, and says so; a Stop ends it like any other. What else keeps the engine down is the walk's to report."""
 
-        status = getattr(self.adapter, "status", None)
-        if not callable(status) or (await status()).installed_version is not None:
-            return
         waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_MISSING)
-        waiting.start()
-        waiting.publish("waiting")
         try:
             while True:
                 changed = self.recovery.changed
+                ready = asyncio.create_task(self._prepare_engine_for_demand())
                 try:
-                    return await self._prepare_engine_for_demand()
+                    if waiting.started is None:
+                        await asyncio.wait({ready}, timeout=ENGINE_SOON_SECONDS)
+                    if not ready.done() and (await self.adapter.status()).installed_version is None:
+                        waiting.start()
+                        waiting.publish("waiting")
+                    return await ready
                 except ModelHubError as exc:
                     if exc.data.get("reason") != ENGINE_DOWNLOAD_FAILED:
                         return
+                finally:
+                    ready.cancel()
+                    await asyncio.gather(ready, return_exceptions=True)
+                waiting.start()
+                waiting.publish("waiting")
                 await self.recovery.wait(ENGINE_MISSING_RETRY_SECONDS, changed)
         finally:
-            waiting.clear()
+            if waiting.started is not None:
+                waiting.clear()
 
     async def resolve_with_recovery(
         self, *, recovery_observer: Callable[[dict | None], None] | None = None,

@@ -844,7 +844,8 @@ def test_a_message_on_a_new_machine_waits_for_the_engine_however_long_the_net_is
         assert resolved.source_id == "src_recovery01" and len(service.adapter.invocations) == 1
         assert refused[0] == 40 and set(slept) == {30.0}
         assert (seen[0]["phase"], seen[0]["reason"], seen[0]["source_id"]) == ("waiting", "engine_missing", None)
-        assert seen[1] is None and service.recovery.annotations(service.store.load()) == {}
+        assert {each["reason"] for each in seen if each} == {"engine_missing"} and seen[-1] is None
+        assert service.recovery.annotations(service.store.load()) == {}
 
     asyncio.run(run())
 
