@@ -280,6 +280,20 @@ def calm(s, seconds=180):
     return still >= 4
 
 
+def timeline(t0, t1, sent):
+    """Where the time goes: every pause of the service between two statements, by process."""
+    import os
+    for f in Path(os.environ["HALFB_SQL"]).parent.glob(Path(os.environ["HALFB_SQL"]).name + ".*"):
+        mine = [(float(x.split(" ", 1)[0]), x.split(" ", 1)[1].strip()) for x in f.read_text(errors="replace").splitlines() if " " in x and re.match(r"\d+\.", x)]
+        mine = [(t, q) for t, q in mine if t0 <= t <= t1]
+        if not mine:
+            continue
+        print(f"      SQL {f.suffix}: {len(mine)} statements from {mine[0][0] - sent:+.2f} to {mine[-1][0] - sent:+.2f} s", flush=True)
+        gaps = sorted(((b[0] - a[0], a, b) for a, b in zip(mine, [*mine[1:], (t1, "THE REQUEST ARRIVES")])), key=lambda g: -g[0])[:9]
+        for wait, a, b in sorted(gaps, key=lambda g: g[1][0]):
+            print(f"        {a[0] - sent:+.2f} s, {wait * 1000:4.0f} ms: {a[1][:230]}  ->  {b[1][:90]}", flush=True)
+
+
 def long(s):
     """The reason for rc48: in a chat with some 60,000 entries, with the slip on, a message in the last second of a Turn and one right after its end."""
     import os
@@ -338,6 +352,8 @@ def long(s):
         sent = time.time()
         s.say(room, f"CASE-M-B{n}")
         b = read(f"M-B{n}", sent)
+        if os.environ.get("SQLLOG") and n in (1, 2):
+            timeline(sent - 0.2, sent + b, sent)
         s.idle(room)
         if n:
             took["A"].append(a), took["B"].append(b)
@@ -567,7 +583,7 @@ def main():
         import slackd
         slackd.redirect(VENV)
         slackd.serve()
-    if LANE == "tools":
+    if LANE == "tools" or os.environ.get("SQLLOG"):
         site = next(Path(VENV).glob("lib/python3*/site-packages"))
         (site / "halfb_sql.py").write_text(HOOK)
         (site / "halfb_sql.pth").write_text("import halfb_sql\n")

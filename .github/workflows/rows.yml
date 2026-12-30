@@ -22,8 +22,8 @@ jobs:
       matrix:
         round: [1]
         what: ["long rc47"]
-        mend: ["", "1"]
-        entries: ["60000 4000", "60000 40000"]
+        mend: ["1"]
+        entries: ["100 4000", "60000 4000"]
     name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
     env:
       WHAT: ${{ matrix.what }}
@@ -38,7 +38,7 @@ jobs:
           version: "0.13.7"
           enable-cache: false
       - run: halfb/wheel.sh "${WHAT#* }"
-      - run: ENTRIES="${SIZE% *}" CHARS="${SIZE#* }" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${WHAT#* }/bin/python" halfb/rows.py "${WHAT% *}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/${WHAT#* }"
+      - run: SQLLOG=1 ENTRIES="${SIZE% *}" CHARS="${SIZE#* }" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${WHAT#* }/bin/python" halfb/rows.py "${WHAT% *}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/${WHAT#* }"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
