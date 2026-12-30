@@ -725,7 +725,6 @@ def test_http_message_create_strips_mail_display_name_before_delivery_snapshot(
         origin, local = cloud.backend_url.strip().rstrip("/"), cloud.instance_id.strip()
         with db.begin() as conn:
             _seed_contacts(conn, origin, local)
-            topic_list_setting.update_settings(conn, {"enabled": True})
             shared_dir = tmp_path / "shared_proj"
             shared_dir.mkdir()
             proj = projects_service.create_project(conn, str(shared_dir))

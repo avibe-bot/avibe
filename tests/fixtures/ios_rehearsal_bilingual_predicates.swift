@@ -29,14 +29,14 @@ struct RehearsalBilingualPredicatesFixture {
         // 1. Center `+` labels (legacy "New"/"新建" + renamed "New chat"/"新建会话"), project-name
         //    exclusion via the exact center allowlist, dedicated-name direct allowlist
         //    ("New chat"/"新建会话" only, excluding legacy EN/ZH), and tight tab-bar geometry.
-        precondition(P.newSessionCenterDedicatedNames == ["New chat", "新建会话"])
-        for ok in ["New", "新建", "New chat", "新建会话"] {
+        precondition(P.newSessionCenterDedicatedNames == ["New chat", "新建会话", "New topic", "新建话题"])
+        for ok in ["New", "新建", "New chat", "新建会话", "New topic", "新建话题"] {
             checkLabel(P.newSessionCenterLabel, label: ok, expected: true, context: "center-new")
         }
         for bad in ["New project", "新建项目", "新项目", "New session", "Close", "New ", "New chat "] {
             checkLabel(P.newSessionCenterLabel, label: bad, expected: false, context: "center-new-reject")
         }
-        for ok in ["New chat", "新建会话"] {
+        for ok in ["New chat", "新建会话", "New topic", "新建话题"] {
             checkLabel(P.newSessionCenterDedicatedLabel, label: ok, expected: true, context: "center-dedicated")
         }
         for bad in ["New", "新建", "New project", "新建项目", "新项目", "New session", "Close", "New chat "] {
@@ -56,7 +56,7 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(!P.isCenterTabHorizontalPosition(candidateMidX: 340, inboxMidX: 45, barMinX: 0, barWidth: 390))
 
         // 2. NewSessionSheet title + error banners (EN & ZH) + false positives
-        for ok in ["New session", "新建会话"] {
+        for ok in ["New topic", "新建话题"] {
             checkLabel(P.newSessionTitleLabel, label: ok, expected: true, context: "sheet-title")
         }
         for bad in ["Session", "会话", "New session 2", "Close"] {
@@ -65,7 +65,7 @@ struct RehearsalBilingualPredicatesFixture {
         for ok in ["Couldn't load projects — close and reopen to retry.", "项目加载失败，关掉重开可重试。"] {
             checkLabel(P.newSessionLoadErrorLabel, label: ok, expected: true, context: "sheet-load-err")
         }
-        for ok in ["Couldn't start the session. Please try again.", "会话创建失败，请重试。"] {
+        for ok in ["Couldn't start the topic. Please try again.", "话题创建失败，请重试。"] {
             checkLabel(P.newSessionCreateFailedLabel, label: ok, expected: true, context: "sheet-create-err")
         }
         checkLabel(P.newSessionCreateFailedLabel, label: "Couldn't start the session.", expected: false, context: "sheet-create-err-reject")

@@ -9155,9 +9155,14 @@ def test_opencode_v2_oauth_attempt_completion_cancellation_and_readback(monkeypa
         async def cancel_second_attempt(h):
             second = await auth.start_web_setup("opencode", provider_id="test-provider", force_reset=False)
             assert second.url == "https://provider.invalid/v2/att_v2_2"
+            assert (await auth.submit_web_code(second.flow_id, "second-code"))["ok"]
+            # Cancel before the queued callback can dispatch. Only this attempt is revoked.
             cancel_res = await auth.cancel_web_flow(second.flow_id)
             assert cancel_res["ok"] is True
+            assert second.state == "cancelled"
             assert cancelled_calls == [("test-provider", "att_v2_2")]
+            assert len(completed_calls) == 1
+            renew.assert_awaited_once_with("opencode", False)
 
         try:
             await runner.run(

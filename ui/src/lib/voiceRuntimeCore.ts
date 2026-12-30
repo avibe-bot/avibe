@@ -1,3 +1,4 @@
+import { takeSound } from './oneSound';
 import { appVoiceEnabled } from './appVoice';
 import { hasNativeVoiceCapture } from './native';
 
@@ -83,6 +84,8 @@ const newBroadcastClaimId = (): string => {
  * BroadcastChannel when Web Locks is absent (e.g. WebKit Lockdown Mode).
  */
 export const claimVoiceCapture = (finish: () => void): VoiceCaptureClaim => {
+  // What sounds must not be heard as his words.
+  takeSound();
   const token = Symbol('voice-capture');
   let finished = false;
   const finishOnce = () => {

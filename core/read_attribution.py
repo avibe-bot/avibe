@@ -40,17 +40,19 @@ _WORKERS = frozenset({
     "request_artifact_io", "transcript_mutate", "turn_history", "person_input", "cli_admit",
     "delivery_tx", "terminal_tx", "run_output_tx", "mirror_tx", "watch_snapshot", "definition_compare",
     "tool_edit_io", "tool_write_io", "job_output", "prompt_save", "model_catalog_read", "hub_state_io", "db_commit",
+    "fts_maintenance", "wal_checkpoint", "tool_result_compaction", "sqlite_slimming",
+    "agent_events_retention", "folder_monitor_in_use",
 })
 _worker = local()
 _OPS = _WORKERS | frozenset({
-    "managed_runtime_verify", "fts_maintenance", "running_agents", "sessions_load_state",
+    "managed_runtime_verify", "running_agents", "sessions_load_state",
     "watch_store_reload", "task_store_reload",
     "job_watch_precheck", "job_watch_locked_check", "scheduler_enqueue", "scheduler_tick",
     "watch_cycle", "watch_reconcile", "transcript_load", "carry_projection",
     "controller_job_pruning", "session_runs_list", "session_runs_count", "who_snapshot",
     "recovery_reconcile", "ui_inbox_list", "ui_sessions_list", "ui_messages_tail",
     "ui_turn_summaries", "ui_runs_list", "ui_sse_enrichment", "ui_logs_read",
-    "runtime_work_item", "transcript_tool_settle", "tool_read_file", "prompt_snapshot_load", "wal_checkpoint",
+    "runtime_work_item", "transcript_tool_settle", "tool_read_file", "prompt_snapshot_load",
 })
 _LANE_FIELDS = ("scans", "occupied_placeholders", "skipped_backoff", "release_race_rewinds", "immediate_wakes",
                 "timer_wakes", "zero_delay_wakes", "workers_started", "backoffs", "cursor_only")

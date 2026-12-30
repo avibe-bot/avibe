@@ -333,5 +333,124 @@ describe('avibeFetch', () => {
     expect(links.filter((link) => link.isConnected)).toHaveLength(1);
     expect(head.appendChild).toHaveBeenCalledTimes(2);
   });
+
+  it('tops up an expired token and refreshes a stale preconnect on visibilitychange even when document.hasFocus() is false (iOS WKWebView)', async () => {
+    vi.useFakeTimers();
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    type FakeLink = {
+      rel: string;
+      href: string;
+      isConnected: boolean;
+      parentNode: unknown;
+      getAttribute: (name: string) => string | null;
+      remove: () => void;
+    };
+    const links: FakeLink[] = [];
+    const head = {
+      appendChild: vi.fn((node: FakeLink) => {
+        node.isConnected = true;
+        node.parentNode = head;
+        links.push(node);
+        return node;
+      }),
+      querySelectorAll: vi.fn((selector: string) => (
+        selector === 'link[rel="preconnect"]'
+          ? links.filter((link) => link.isConnected && link.rel === 'preconnect')
+          : []
+      )),
+    };
+    let visibilityState: DocumentVisibilityState = 'hidden';
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, fn: () => void) => {
+        let set = winListeners.get(type);
+        if (!set) { set = new Set(); winListeners.set(type, set); }
+        set.add(fn);
+      }),
+      removeEventListener: vi.fn((type: string, fn: () => void) => {
+        winListeners.get(type)?.delete(fn);
+      }),
+      dispatchEvent: vi.fn(),
+    });
+    vi.stubGlobal('document', {
+      head,
+      get visibilityState() { return visibilityState; },
+      hasFocus: () => false,
+      addEventListener: vi.fn((type: string, fn: () => void) => {
+        let set = docListeners.get(type);
+        if (!set) { set = new Set(); docListeners.set(type, set); }
+        set.add(fn);
+      }),
+      removeEventListener: vi.fn((type: string, fn: () => void) => {
+        docListeners.get(type)?.delete(fn);
+      }),
+      createElement: vi.fn((): FakeLink => {
+        const el: FakeLink = {
+          rel: '',
+          href: '',
+          isConnected: false,
+          parentNode: null,
+          getAttribute: (name: string) => (name === 'href' ? el.href : name === 'rel' ? el.rel : null),
+          remove: () => {
+            el.isConnected = false;
+            el.parentNode = null;
+          },
+        };
+        return el;
+      }),
+    });
+
+    const { apiFetch, primeCloudToken, CLOUD_PRECONNECT_REFRESH_IDLE_MS } = await loadModules();
+    const { noteVoiceStatus } = await import('./voiceConsent');
+    noteVoiceStatus({ available: true, consent: 'granted' });
+    apiFetch.mockReset();
+    apiFetch
+      // First prewarm fails (e.g. local server busy on cold start); listeners must STILL be bound!
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({
+        token: 'warm-1',
+        base_url: 'https://cloud.example.test',
+        expires_at: Math.floor(Date.now() / 1000) + 600,
+      }))
+      .mockResolvedValueOnce(Response.json({
+        token: 'warm-2',
+        base_url: 'https://cloud.example.test',
+        expires_at: Math.floor(Date.now() / 1000) + 1800,
+      }));
+
+    primeCloudToken();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+
+    // App returns to foreground on iOS WKWebView (`visibilityState === 'visible'`, `hasFocus() === false`):
+    // recovers from the failed initial prewarm immediately.
+    visibilityState = 'visible';
+    for (const listener of docListeners.get('visibilitychange') ?? []) listener();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(links.filter((l) => l.isConnected)).toHaveLength(1);
+    expect(head.appendChild).toHaveBeenCalledTimes(1);
+
+    // Calling primeCloudToken() on touch-down within 30 s does not churn the preconnect or mint again.
+    primeCloudToken();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(head.appendChild).toHaveBeenCalledTimes(1);
+
+    // After 30 s idle, returning to foreground or touching down refreshes the stale preconnect link
+    // (still keeping 1 connected link, 0 extra token mints while token is fresh).
+    vi.advanceTimersByTime(CLOUD_PRECONNECT_REFRESH_IDLE_MS);
+    primeCloudToken();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(links.filter((l) => l.isConnected)).toHaveLength(1);
+    expect(head.appendChild).toHaveBeenCalledTimes(2);
+
+    // Once the token expires in background, visibilitychange re-mints it before first tap.
+    vi.advanceTimersByTime(600_000);
+    for (const listener of docListeners.get('visibilitychange') ?? []) listener();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiFetch).toHaveBeenCalledTimes(3);
+  });
 });
 

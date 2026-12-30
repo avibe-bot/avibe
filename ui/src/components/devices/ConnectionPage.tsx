@@ -716,6 +716,7 @@ export function ConnectionPage() {
             healthConnected: answer.hasSyncedHealthData,
             hasOpenMailbox,
             damaged: true,
+            ...(currentRebind.canSignIn ? { canSignIn: true } : {}),
           });
         } catch (error) {
           if (alive.current && asNewAbort.current === controller) {

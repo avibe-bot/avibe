@@ -2104,6 +2104,9 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             logger.debug("Direct runtime-status response handoff failed")
         _replace_active_hostnames(config, result.get("active_hostnames"))
         instance_address.note_generation_hint(result.get("hostname_generation"))
+        from core import read_aloud
+
+        read_aloud.heard(request_instance_id, result.get("read_aloud") is True)
         reported_kind = _normalized_instance_kind(result.get("instance_kind"))
         if reported_kind is not None and not migrating and not runtime.database_migration_in_progress():
             # Capture-before-IO: overlapping heartbeats can arrive out of

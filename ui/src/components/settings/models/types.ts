@@ -462,6 +462,12 @@ export type SourceEligibility = {
   process_availability_reason?: ProcessAvailabilityReason | null;
 };
 
+export type SetAsideSource = {
+  id: string | null;
+  display_name: string | null;
+  reason: 'set_aside';
+};
+
 export type AgentSources = {
   /** Enabled source ids for THIS backend, position 0 = tried first. A subset:
    *  ids absent from it are not enabled here, not merely lower-priority. */
@@ -469,6 +475,10 @@ export type AgentSources = {
   /** Every source the hub holds, eligible or not — the drawer's 不适用 section
    *  reads its `reason_key` from here. */
   eligibility?: SourceEligibility[] | null;
+  /** Disk sources this version cannot interpret, preserved verbatim for upgrade. */
+  set_aside_sources?: SetAsideSource[];
+  /** Set-aside source ids retained in this backend's default order. */
+  set_aside_order?: string[];
 };
 
 export type RouteHop = {
@@ -487,9 +497,11 @@ export type CacheTtl = '5m' | '30m' | '1h' | '12h';
 export type AgentRoute = {
   hops: RouteHop[];
   cache_ttl?: CacheTtl | null;
+  set_aside_source_ids?: string[];
 };
 export type ManualRouteOverride = AgentRoute;
 export type RouteOrigin = 'automatic' | 'manual' | 'passthrough' | null;
+export type RouteReason = 'route_unconfigured' | 'set_aside';
 
 /** Agent-level supply rollup (§4.5). `waiting` = every enabled source is
  *  cooling and one will come back; `interrupted` = nothing can serve the
@@ -507,7 +519,7 @@ export type NamedAgentSupply = {
   supply_status: SupplyStatus | null;
   /** A configuration gap is distinct from a configured Route whose Sources
    *  are unavailable. */
-  route_reason?: 'route_unconfigured' | null;
+  route_reason?: RouteReason | null;
 };
 
 /** How many sources can currently serve a selectable model. `chain_length: 0`
@@ -515,6 +527,7 @@ export type NamedAgentSupply = {
 export type ModelSupply = {
   model_id: string;
   route_origin: RouteOrigin;
+  route_reason?: 'set_aside';
   chain_length: number;
   has_runnable_hop: boolean;
 };
@@ -638,6 +651,7 @@ export type ResolutionReason =
   | 'no_enabled_source'
   | 'no_eligible_source'
   | 'route_unconfigured'
+  | 'set_aside'
   | 'source_missing'
   | 'model_unsupported';
 export type BillingNote = null | 'entered_metered' | 'left_metered';
@@ -710,6 +724,7 @@ export type AgentChain = {
   model_id: string;
   manual_override: ManualRouteOverride | null;
   route_origin: RouteOrigin;
+  route_reason?: 'set_aside';
   current: RouteHop | null;
   chain: AgentChainLink[];
   /** v4 pins this to the array it summarises: `ok` iff some member is runnable,

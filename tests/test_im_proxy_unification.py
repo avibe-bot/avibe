@@ -208,6 +208,7 @@ def test_verification_accepts_local_and_authenticated_proxies(url):
 
 @pytest.mark.asyncio
 async def test_telegram_client_reports_stable_failures(caplog):
+    import asyncio
     import logging
     import traceback
     from unittest.mock import AsyncMock, MagicMock
@@ -224,6 +225,7 @@ async def test_telegram_client_reports_stable_failures(caplog):
         for original, expected in (
             (aiohttp.ContentTypeError(info, (), message=marker), ValueError),
             (TimeoutError(marker), TimeoutError),
+            (asyncio.TimeoutError(marker), TimeoutError),
             (aiohttp.ClientError(marker), ConnectionError),
         ):
             response.json = AsyncMock(side_effect=original)

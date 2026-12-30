@@ -7,15 +7,28 @@ import contextlib
 from dataclasses import dataclass
 import json
 import re
+import sys
 import time
 from uuid import uuid4
 
 from aiohttp import WSMsgType, web
 
+try:
+    import core.async_timeouts as async_timeouts
+except ModuleNotFoundError as exc:
+    # The standalone plugin also runs beside older hosts without this module.
+    if exc.name != "core.async_timeouts":
+        raise
+    if sys.version_info >= (3, 11):
+        async_timeouts = asyncio
+    else:
+        import async_timeout as async_timeouts
+
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .controls import DeviceControls
-from .host import OPEN_SECONDS, REASONS, Host, HostFailure, failure_detail
+from .farewell import is_farewell
+from .host import OPEN_SECONDS, REASONS, VOICE_SERVICE_REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -395,7 +408,7 @@ class Conversation:
         modern = "binding_id" in binding and self.scope.activate is not None
         status = None
         if modern and type(hello["features"].get("avibe_voice_idle")) is int and hello["features"]["avibe_voice_idle"] == 1:
-            async with asyncio.timeout(OPEN_SECONDS):
+            async with async_timeouts.timeout(OPEN_SECONDS):
                 status = await self.host.call("status")
             self.idle_link = status.get("execution_policy") == "device_voice_session_v1" and status.get("idle_link") is True
         if self.idle_link:
@@ -430,7 +443,7 @@ class Conversation:
     async def _open_host(self, binding, hello, status):
         self.phase = "open"
         open_until = time.monotonic() + OPEN_SECONDS
-        async with asyncio.timeout(OPEN_SECONDS):
+        async with async_timeouts.timeout(OPEN_SECONDS):
             if "binding_id" in binding:
                 status = status or await self.host.call("status")
                 policy = status.get("execution_policy")
@@ -548,7 +561,7 @@ class Conversation:
         return message
 
     async def _notify_terminal(self, control, states, timeout, wake=None):
-        async with asyncio.timeout(timeout):
+        async with async_timeouts.timeout(timeout):
             while True:
                 response = await self.incoming.get()
                 if self._is_detect(response):
@@ -581,7 +594,7 @@ class Conversation:
             await self.host.call("idle_release", conversation_id=cid, request_id=rid, retire=retire)
 
         async def prepare(until):
-            async with asyncio.timeout_at(until):
+            async with async_timeouts.timeout_at(until):
                 response = await self.host.call("speech", text=offer["text"])
                 frames = self.codec.output_frames(base64.b64decode(response["audio"], validate=True), reset=True)
                 if not frames:
@@ -615,6 +628,8 @@ class Conversation:
                                          segment_ids=segments, reason="invalid_speech")
                 else:
                     await release(retire=True)
+                    if error.reason in VOICE_SERVICE_REASONS:
+                        self.diagnostics("notify", outcome="failed", host_reason=error.reason, **log)
             except (ValueError, asyncio.TimeoutError):
                 await release(retire=True)
             else:
@@ -645,7 +660,7 @@ class Conversation:
             notify_until = loop.time() + 5
             while True:
                 withdrawn, replacement = False, None
-                async with asyncio.timeout_at(notify_until):
+                async with async_timeouts.timeout_at(notify_until):
                     sent = await self.scope.send_json({**control, "state": "start", "mode": "speak"},
                                                       authorize=may_notify, deadline=notify_until)
                 if sent:
@@ -663,7 +678,7 @@ class Conversation:
                 wake, frames = await prepare_offer(min(prepare_until, notify_until))
                 if frames is None:
                     return wake
-            async with asyncio.timeout_at(notify_until):
+            async with async_timeouts.timeout_at(notify_until):
                 self._timing("notify_start")
                 wake = None
                 while True:
@@ -722,7 +737,7 @@ class Conversation:
             return True
 
         try:
-            async with asyncio.timeout(4.5):
+            async with async_timeouts.timeout(4.5):
                 sent = await self.scope.send_json({"type": "tts", "state": "start", "session_id": self.session_id,
                     "request_id": rid, "playback_id": self.playback_id}, deadline=ready_deadline, authorize=may_play)
         except asyncio.TimeoutError:
@@ -893,7 +908,7 @@ class Conversation:
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
         if not words:
             return "", "not_heard"
-        if words == "先不聊了":
+        if is_farewell(text):
             return "", None
         return text, "played"
 
@@ -924,7 +939,7 @@ class Conversation:
             if event["event"] == "sentence":
                 chunks.append(event)
                 self._timing("first_sentence", event["at_ns"])
-        async with asyncio.timeout(max(0.0, deadline - 16 - time.monotonic())):
+        async with async_timeouts.timeout(max(0.0, deadline - 16 - time.monotonic())):
             reply = await self.controls.run(text) if text else None
             if reply is not None:
                 response = await self.host.call("device_control",
@@ -946,7 +961,7 @@ class Conversation:
         enter("tts")
         queue = asyncio.Queue()
         try:
-            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            async with async_timeouts.timeout(max(0.0, deadline - time.monotonic())):
                 for chunk in chunks:
                     try:
                         response = await self.host.call("speech", text=chunk["text"])

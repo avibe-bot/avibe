@@ -114,6 +114,7 @@ export function registerHubOwnershipTest(width: number) {
         }],
       });
       if (path === '/api/projects') return answer({ ok: true, projects: [] });
+      if (path === '/api/topic-list') return answer({ projects: [], root: { rows: [], total: 0, next: null, unread: 0 }, open: {}, unread_projects: {} });
       if (path === '/api/scopes') return answer({ ok: true, scopes: [] });
       if (path === '/api/inbox') return answer({
         sessions: [], next_cursor: null, unread_by_session: {},

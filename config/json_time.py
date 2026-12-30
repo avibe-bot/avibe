@@ -7,12 +7,14 @@ can import these primitives without circular dependencies.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timezone
 from typing import Any
 
 __all__ = [
     "json_dumps",
     "json_loads",
+    "parse_iso_datetime",
     "utc_now",
     "utc_now_iso",
     "utc_now_iso_z",
@@ -38,6 +40,20 @@ def utc_now_iso_z(*, timespec: str | None = None) -> str:
     now = datetime.now(timezone.utc)
     iso = now.isoformat() if timespec is None else now.isoformat(timespec=timespec)
     return iso.replace("+00:00", "Z")
+
+
+def parse_iso_datetime(value: str) -> datetime:
+    """Read ISO timestamps without imposing a timezone on naive values.
+
+    Python 3.10 needs the extended offset spelling even for our own Z stamps.
+    Leave date-only inputs, validation and exceptions to the native parser.
+    """
+    if sys.version_info < (3, 11) and isinstance(value, str):
+        if len(value) > 11 and value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+        elif len(value) > 15 and value[-5] in "+-" and value[-4:].isdigit():
+            value = value[:-2] + ":" + value[-2:]
+    return datetime.fromisoformat(value)
 
 
 def json_dumps(value: Any) -> str:

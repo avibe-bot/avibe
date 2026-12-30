@@ -315,7 +315,13 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
           <DialogHeader>
             <DialogTitle className="text-balance">{t('devices.rebind.asNewLocal.title')}</DialogTitle>
             <DialogDescription>
-              <KeptTail text={t(dialog.damaged ? 'devices.rebind.asNew.damagedLead' : 'devices.rebind.asNew.refusedLead')} />
+              <KeptTail
+                text={t(
+                  dialog.damaged
+                    ? (dialog.canSignIn ? 'devices.rebind.asNew.damagedSignInLead' : 'devices.rebind.asNew.damagedLead')
+                    : 'devices.rebind.asNew.refusedLead',
+                )}
+              />
             </DialogDescription>
           </DialogHeader>
           <UnbindConsequences

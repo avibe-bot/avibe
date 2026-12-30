@@ -11,7 +11,7 @@ import unicodedata
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass
 
-from sqlalchemy import case, func
+from sqlalchemy import case, func, select
 
 from core import mail_files
 from core.mail import MAX_BODY_BYTES, MailError
@@ -121,8 +121,12 @@ def unfetched(c):
 
 
 def words(c):
-    """The text of a letter without that end, in SQL, for whoever looks for words: a sum is none. SQL finds only the first such line. Where somebody quotes one in
-    his text there are two, and then all of it is looked through: a sum too many is found there, but no word is lost."""
+    """The text of a letter without that end and the names of its files, in SQL, for whoever looks for words: a sum is none. SQL finds only the first such line.
+    Where somebody quotes one in his text there are two, and then all of it is looked through: a sum too many is found there, but no word is lost."""
     at = func.instr(c.body, _HEAD)
     alone = func.instr(func.substr(c.body, at + len(_HEAD)), _HEAD) == 0
-    return case((c.enclosed.is_not(None) & (at > 0) & alone, func.substr(c.body, 1, at - 1)), else_=c.body)
+    text, names = case(((at > 0) & alone, func.substr(c.body, 1, at - 1)), else_=c.body), ""
+    for part in ("$.files", "$.later.files"):  # What lies beside it, and what is still to come.
+        each = func.json_each(case((func.json_valid(c.enclosed), c.enclosed)), part).table_valued("value")
+        names = select(func.coalesce(func.group_concat(func.json_extract(each.c.value, "$.name"), "\n"), "")).select_from(each).scalar_subquery() + "\n" + names
+    return case((c.enclosed.is_not(None), text + "\n" + names), else_=c.body)

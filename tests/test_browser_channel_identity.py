@@ -5150,7 +5150,7 @@ def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_soc
 def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(saved_socket, monkeypatch, role, named):
     from core.bots import BotService
     from core.vibe_agents import VibeAgentStore
-    from storage import message_deliveries as deliveries, topic_list_setting
+    from storage import message_deliveries as deliveries
     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY, metadata_with_resource_user_context
     from tests.test_partner_topic_talk import accept
     from tests.two_rooms import wait_here
@@ -5163,7 +5163,6 @@ def test_a_handover_is_shown_in_the_topic_its_partner_named_or_was_spoken_to_in(
         bots.ensure_main_bot()
         other = bots.create_bot(display_name="Research", handle="research")
         with settings_writer() as db:
-            topic_list_setting.update_settings(db, {"enabled": True})
             topic, foreign = (workbench_sessions_service.create_partner_topic(
                 db, agent_id=bot.agent.id, title="Private matter", project_id=None, opened_from=None,
             ) for bot in (next(bot for bot in bots.list_bots() if bot.handle == "main"), other))

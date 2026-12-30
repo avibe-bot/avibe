@@ -41,7 +41,7 @@ step. The empty slip and an empty text are not told.
 
 Where a person asked and was told nothing, the Session is asked about it once, as an input of the same Turn: `[The user has
 been told nothing since their last message: nobody reads the final message. Say it with vibe send ADDRESS; that is no tool
-use. If there is nothing to say, end again.]` What counts is what was accepted, not what was tried. ADDRESS is where the person of this Turn spoke last,
+use. If there is nothing to say, end again without a word.]` What counts is what was accepted, not what was tried. ADDRESS is where the person of this Turn spoke last,
 also in a room of a chat app.
 
 It does not matter whether the last text has words. "Without running any tools" was obeyed by Codex with a bare slip, and

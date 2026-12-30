@@ -166,4 +166,56 @@ describe('SourcesCard footer', () => {
 
     expect((screen.getByRole('button', { name: /^Retry$|^重试$/i }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it.each(['zh', 'en'] as const)('renders set-aside sources as quiet non-interactive rows in %s', (lng) => {
+    const locale = i18n.cloneInstance({ lng });
+    const view = render(
+      <I18nextProvider i18n={locale}>
+        <SourcesCard
+          read={readyRegion([retained])}
+          setAsideSources={[
+            { id: 'src_future01', display_name: 'Newer Provider', reason: 'set_aside' },
+            { id: 'src_future02', display_name: null, reason: 'set_aside' },
+          ]}
+          onRetry={vi.fn()}
+          onOpenSource={vi.fn()}
+          onAddApiKey={vi.fn()}
+          onAddSubscription={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+
+    const rows = view.container.querySelectorAll<HTMLElement>('[data-set-aside-source]');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('Newer Provider');
+    expect(rows[1].textContent).toContain(lng === 'zh' ? '未命名的供应商' : 'Unnamed provider');
+    const expectedNote = lng === 'zh'
+      ? '当前版本的 Avibe 用不了这个供应商，它可能是在更新的版本里设置的。设置已原样保留，更新 Avibe 后通常就能恢复。'
+      : "This version of Avibe can't use this provider. It may have been set up in a newer version. Its settings are kept as they are, and updating Avibe usually brings it back.";
+    for (const row of rows) {
+      expect(row.textContent).toContain(expectedNote);
+      expect(row.hasAttribute('data-source-id')).toBe(false);
+      expect(row.querySelector('button, [role="button"], [role="switch"], [role="menu"], svg')).toBeNull();
+    }
+    expect(screen.getByText(locale.t('settings.models.upstream.count', { count: 3 }))).toBeTruthy();
+  });
+
+  it('does not show the empty-list copy when only set-aside sources exist', () => {
+    const locale = i18n.cloneInstance({ lng: 'en' });
+    render(
+      <I18nextProvider i18n={locale}>
+        <SourcesCard
+          read={readyRegion([])}
+          setAsideSources={[{ id: 'src_future01', display_name: 'Newer Provider', reason: 'set_aside' }]}
+          onRetry={vi.fn()}
+          onOpenSource={vi.fn()}
+          onAddApiKey={vi.fn()}
+          onAddSubscription={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText('Newer Provider')).toBeTruthy();
+    expect(screen.queryByText(locale.t('settings.models.upstream.empty'))).toBeNull();
+  });
 });
