@@ -759,7 +759,9 @@ scenarios:
     layer: contract
     test:
       - tests/test_managed_restart.py::test_web_stays_online_and_durable_until_managed_supervisor_handoff
+      - tests/test_managed_restart.py::test_a_queued_start_held_at_startup_does_not_dispatch_after_drain
       - tests/test_restart_supervisor.py::test_restart_job_service_scope_keeps_ui
+      - tests/test_restart_supervisor.py::test_restart_job_without_confirmed_handoff
   - id: MESSAGE-DELIVERY-360
     name: A managed restart continues Vibey work and fences an old process from recommitting a delayed continuation
     status: covered

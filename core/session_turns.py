@@ -15174,10 +15174,17 @@ class SessionTurnManager:
             # turn ends, so nobody downstream can do it (Codex P1).
             settled_by: Optional[str] = None
 
-            deferred_managed_resume = False
+            deferred_dispatch = False
 
-            def defer_managed_resume() -> None:
-                nonlocal deferred_managed_resume, settled_by
+            def restart_blocks_dispatch() -> bool:
+                if managed_resume is not None:
+                    return self._resume_dispatch_fenced(managed_resume.restart_epoch)
+                # Startup can park a first dispatch as well as a continuation.
+                # Releasing the startup gate does not release the restart fence.
+                return startup_gate is not None and self._managed_restart is not None
+
+            def defer_restart_dispatch() -> None:
+                nonlocal deferred_dispatch, settled_by
                 current = self.in_flight.get(session_id)
                 if current is not None and current.task is asyncio.current_task():
                     if current.cancel_settled_by == SETTLED_BY_STOPPED:
@@ -15187,7 +15194,7 @@ class SessionTurnManager:
                     current.task.add_done_callback(
                         lambda _task: self._retry_restart_recovery(session_id, logical_turn_id)
                     )
-                deferred_managed_resume = True
+                deferred_dispatch = True
 
             admitted = False
             try:
@@ -15199,8 +15206,8 @@ class SessionTurnManager:
                     finally:
                         if logical_turn_id:
                             self._startup_gated_turns.discard(logical_turn_id)
-                if managed_resume is not None and self._resume_dispatch_fenced(managed_resume.restart_epoch):
-                    defer_managed_resume()
+                if restart_blocks_dispatch():
+                    defer_restart_dispatch()
                     return
                 if startup_gate is not None and (
                     self._shutting_down or getattr(self.controller, "shutdown_requested", False) is True
@@ -15211,8 +15218,8 @@ class SessionTurnManager:
                 if durable_turn_registered and logical_turn_id:
                     try:
                         allowed = await self._run_dispatch_allowed(logical_turn_id, attempt_id)
-                        if managed_resume is not None and self._resume_dispatch_fenced(managed_resume.restart_epoch):
-                            defer_managed_resume()
+                        if restart_blocks_dispatch():
+                            defer_restart_dispatch()
                             return
                         if not allowed:
                             durable_terminal_result = await self._terminalize_durable_turn_async(
@@ -15224,8 +15231,8 @@ class SessionTurnManager:
                             )
                             return
                     except Exception as exc:
-                        if managed_resume is not None and self._resume_dispatch_fenced(managed_resume.restart_epoch):
-                            defer_managed_resume()
+                        if restart_blocks_dispatch():
+                            defer_restart_dispatch()
                             return
                         if not _is_sqlite_busy(exc):
                             raise
@@ -15261,10 +15268,13 @@ class SessionTurnManager:
                 lifecycle_snapshot = None
                 async with bot_im_indicators(self.controller, context):
                     if managed_resume is not None:
-                        admitted = await self._admit_managed_resume(logical_turn_id, managed_resume)
-                        if not admitted:
-                            defer_managed_resume()
+                        if not await self._admit_managed_resume(logical_turn_id, managed_resume):
+                            defer_restart_dispatch()
                             return
+                    elif restart_blocks_dispatch():
+                        defer_restart_dispatch()
+                        return
+                    admitted = True
                     outcome = await dispatch()
                 settled_by = outcome.settled_by
                 definitive_prewrite_exit = outcome.backend_dispatch_attempted is False
@@ -15283,8 +15293,8 @@ class SessionTurnManager:
                     settled_by = SETTLED_BY_STOPPED
             except asyncio.CancelledError:
                 cancelled = True
-                if managed_resume is not None and not admitted:
-                    defer_managed_resume()
+                if not admitted and (managed_resume is not None or restart_blocks_dispatch()):
+                    defer_restart_dispatch()
                 # Do NOT decide the reason here: the canceller knows it, and it is
                 # recorded on the Turn (``cancel_settled_by``) which is only popped
                 # in the ``finally`` below. The Stop path sets ``stopped`` before
@@ -15292,8 +15302,8 @@ class SessionTurnManager:
                 # must not release queued work as though the user had stopped it.
                 raise
             except Exception:
-                if managed_resume is not None and not admitted and self._resume_dispatch_fenced(managed_resume.restart_epoch):
-                    defer_managed_resume()
+                if not admitted and restart_blocks_dispatch():
+                    defer_restart_dispatch()
                     return
                 # Preserve the exact boundary phase even when the handler's own
                 # terminal-error persistence raises. A proven pre-write failure is
@@ -15304,9 +15314,9 @@ class SessionTurnManager:
                 settled_by = SETTLED_BY_NO_TERMINAL_RESULT
                 logger.exception("internal async dispatch failed for session=%s", session_id)
             finally:
-                if deferred_managed_resume:
+                if deferred_dispatch:
                     # This projection never acquired dispatch. Leave all of
-                    # the original Turn's durable and backend owners alone.
+                    # the Turn's durable and backend owners alone.
                     entry = self.in_flight.get(session_id)
                     if entry is not None and entry.task is asyncio.current_task():
                         self.in_flight.pop(session_id, None)

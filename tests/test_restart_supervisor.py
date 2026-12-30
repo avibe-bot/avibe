@@ -1311,20 +1311,47 @@ def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path, trigger, onli
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix socket crash residue")
-@pytest.mark.parametrize("owner", ["dead", "alive", "replaced"])
-def test_restart_job_with_unreachable_controller(monkeypatch, tmp_path, owner):
+@pytest.mark.parametrize("owner, stop_fails", [
+    ("dead", False), ("listener_gone", False), ("listener_unread", False), ("listener_unread", True),
+])
+def test_restart_job_without_confirmed_handoff(monkeypatch, tmp_path, owner, stop_fails):
+    """MESSAGE-DELIVERY-359: a dead or hung controller cannot prevent ordinary restart."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     paths.ensure_data_dirs()
     calls = []
+    ipc_calls = []
+    transport_errors = []
+
+    def stop(**kwargs):
+        result = _fake_stop_runtime(calls)
+        if stop_fails:
+            raise RuntimeError("could not stop test service")
+        return result
+
+    class ShortReadTimeout(httpx.HTTPTransport):
+        def handle_request(self, request):
+            request.extensions["timeout"]["read"] = 0.1
+            try:
+                return super().handle_request(request)
+            except (httpx.ConnectError, httpx.ReadTimeout) as exc:
+                transport_errors.append(type(exc))
+                raise
+
+    drain = internal_client.managed_restart_drain_sync
+
+    def observed_drain(operation, *args, **kwargs):
+        result = drain(operation, *args, **kwargs)
+        ipc_calls.append((operation, result))
+        return result
+
+    monkeypatch.setattr(internal_client, "_sync_transport", lambda endpoint: ShortReadTimeout(uds=str(endpoint.socket_path)))
+    monkeypatch.setattr(internal_client, "managed_restart_drain_sync", observed_drain)
     monkeypatch.setattr(restart_supervisor, "_start_runtime_environment_prewarm", lambda: None)
-    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda **kwargs: _fake_stop_runtime(calls))
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", stop)
     monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda **kwargs: _fake_start_runtime(calls))
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 222)
     monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
     monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
-    if owner == "replaced":
-        monkeypatch.setattr(runtime, "service_instance_lock_available", lambda: (False, os.getpid()))
-
     # macOS has a short AF_UNIX path limit. Keep this socket in a test-owned
     # directory separate from pytest's longer AVIBE_HOME path.
     with tempfile.TemporaryDirectory() as root:
@@ -1333,36 +1360,43 @@ def test_restart_job_with_unreachable_controller(monkeypatch, tmp_path, owner):
         bound = host.bind()
         try:
             host.publish(bound)
+            if owner != "listener_unread":
+                bound.listener.close()
+            with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as process:
+                try:
+                    paths.get_runtime_pid_path().write_text(str(process.pid), encoding="utf-8")
+                    if owner == "dead":
+                        process.kill()
+                        process.wait(timeout=5)
+                    # Both endpoint records survive; the real IPC client gets
+                    # either a refused connection or a listening socket that
+                    # nobody accepts or reads.
+                    assert internal_client.resolve_control_endpoint().descriptor is not None
+                    rc = restart_supervisor._run_restart_job(
+                        job_id="job-unreachable", delay_seconds=0, vibe_path="/bin/vibe",
+                        trigger="web-ui", scope="service",
+                    )
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
         finally:
             bound.listener.close()
-        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as process:
-            try:
-                paths.get_runtime_pid_path().write_text(str(process.pid), encoding="utf-8")
-                if owner != "alive":
-                    process.kill()
-                    process.wait(timeout=5)
-                # Both on-disk endpoint records survive; the real IPC client
-                # sees a valid descriptor but cannot connect to its listener.
-                assert internal_client.resolve_control_endpoint().descriptor is not None
-                assert internal_client.managed_restart_drain_sync("prepare", "probe", expected_pid=process.pid) is False
-                rc = restart_supervisor._run_restart_job(
-                    job_id="job-unreachable", delay_seconds=0, vibe_path="/bin/vibe",
-                    trigger="web-ui", scope="service",
-                )
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=5)
 
     status = runtime.read_json(runtime.get_restart_status_path())
-    if owner == "dead":
+    if not stop_fails:
         assert rc == 0
         assert calls == ["stop_runtime", "start_runtime"]
         assert status["new_pid"] == 222
+        assert ipc_calls == [("prepare", False)]
     else:
-        assert rc == 3
-        assert calls == []
-        assert status["error"] == "live service refused restart handoff"
+        assert rc == 2
+        assert calls == ["stop_runtime"]
+        assert status["error"] == "stop runtime failed: could not stop test service"
+        assert ipc_calls == [("prepare", False), ("abort", False)]
+    expected_error = httpx.ReadTimeout if owner == "listener_unread" else httpx.ConnectError
+    assert transport_errors == [expected_error] * len(ipc_calls)
+    assert "not confirmed" in Path(status["log_path"]).read_text(encoding="utf-8")
 
 
 def test_failed_upgrade_restart_reports_terminal_failure_without_package_rollback(monkeypatch, tmp_path):

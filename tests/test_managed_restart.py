@@ -59,6 +59,50 @@ async def test_online_restart_drains_existing_work_but_keeps_new_messages(manage
             await asyncio.gather(draining, return_exceptions=True)
 
 
+@pytest.mark.anyio
+async def test_a_queued_start_held_at_startup_does_not_dispatch_after_drain(managers, monkeypatch):
+    """MESSAGE-DELIVERY-359: a queued first start still belongs to the successor."""
+    from core.services.dispatch import TurnDispatchOutcome
+    from tests.hang_guard import until
+
+    manager, successor, engine, _, successor_starts = managers
+    session_id = "ses_fsm"
+    old_starts = []
+
+    async def dispatch(_controller, _context, body, **kwargs):
+        old_starts.append(body)
+        return TurnDispatchOutcome(None, None, True)
+
+    monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+    monkeypatch.setattr(manager, "MANAGED_RESTART_GRACE", 0)
+    del manager._run  # Keep the real startup and dispatch gates in the outgoing controller.
+    manager.hold_startup_dispatches()
+    first = await manager.deliver(
+        DeliveryRequest(session_id=session_id, priority="p3", content="queued input"),
+        context=_context(session_id),
+    )
+    runner = manager.in_flight[session_id]
+    try:
+        await until(lambda: first.turn_id in manager._startup_gated_turns, "startup to park the queued input")
+        assert await manager.prepare_managed_restart("job")
+        manager.release_startup_dispatches()
+        await asyncio.wait_for(runner.task, 2)
+        assert old_starts == []
+        with engine.connect() as conn:
+            saved = deliveries.get_turn(conn, first.turn_id)
+            assert saved["state"] == "starting" and saved["start_receipt_outcome"] is None
+        await successor.recover_durable_delivery_state(session_id, service_restart=True)
+        # Ordinary start recovery may prefix its existing uncertainty advisory.
+        assert [body.rsplit("\n\n", 1)[-1] for _, body in successor_starts] == ["queued input"]
+    finally:
+        manager.release_startup_dispatches()
+        await manager.abort_managed_restart("job")
+        tasks = list(manager._restart_recovery_retries.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _accepted_vibey_turn(engine, tmp_path):
     from core.agent_core.messages import UserMessage, text
     from tests.test_vibey_agent import _Harness, _turn
