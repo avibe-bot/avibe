@@ -326,20 +326,20 @@ type LaunchOutcome = tokio::sync::watch::Sender<Option<Status>>;
 pub(crate) struct Document {
     resource: OnceLock<tauri::ResourceId>,
     generation: AtomicU64,
-    navigation: tokio::sync::Notify,
+    invalidated: tokio::sync::Notify,
     outcomes: Mutex<BTreeMap<(u64, String), LaunchOutcome>>,
 }
 impl tauri::Resource for Document {}
 impl Document {
     async fn wait_for_load(
         &self,
-        generation: u64,
+        current: impl FnOnce() -> bool,
         ready: &tokio::sync::Notify,
         deadline: tokio::time::Instant,
     ) -> bool {
-        // Subscribe before checking the generation so a reload cannot slip between them.
-        let navigation = self.navigation.notified();
-        if self.generation.load(Ordering::SeqCst) != generation {
+        // Subscribe before checking the source so a reload or retirement cannot slip between them.
+        let navigation = self.invalidated.notified();
+        if !current() {
             return true;
         }
         tokio::select! {
@@ -350,7 +350,7 @@ impl Document {
     fn begin_navigation(&self) {
         let mut outcomes = self.outcomes.lock().expect("outcomes");
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.navigation.notify_waiters();
+        self.invalidated.notify_waiters();
         // Dropping the senders wakes replays still waiting on this document.
         outcomes.clear();
     }
@@ -1535,7 +1535,7 @@ async fn launch_owned(
         let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(30));
         let timed_out = !source
             .document
-            .wait_for_load(source.generation, &entry.ready, deadline)
+            .wait_for_load(|| source.current(), &entry.ready, deadline)
             .await;
         if !source.current() || entry.retired.load(Ordering::SeqCst) {
             return discard(app, &label, entry, Status::Stale, strict).await;
@@ -1590,6 +1590,7 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
         reg.retired_work.register(label, entry, &entry.retired, &entry.cleanup);
     }
     entry.ready.notify_one();
+    entry.document.invalidated.notify_waiters();
     // Retirement hides the window before its store completes and it is
     // destroyed; its Mac App launcher stops standing for it now.
     crate::show_entry::detach(app, label);
@@ -1936,26 +1937,28 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn interrupted_load_releases_the_launch_without_waiting_for_the_deadline() {
-        for reload in [true, false] {
+        for interruption in ["reload", "source retirement", "target retirement"] {
             let source = Document::default();
+            let retired = AtomicBool::new(false);
             let ready = tokio::sync::Notify::new();
             let start = tokio::time::Instant::now();
-            let wait = source.wait_for_load(0, &ready, start + std::time::Duration::from_secs(30));
+            let deadline = start + std::time::Duration::from_secs(30);
+            let current = || !retired.load(Ordering::SeqCst) && source.generation.load(Ordering::SeqCst) == 0;
+            let wait = source.wait_for_load(current, &ready, deadline);
             let interrupt = async {
-                if reload {
-                    source.begin_navigation();
-                } else {
-                    ready.notify_one();
+                match interruption {
+                    "reload" => source.begin_navigation(),
+                    "source retirement" => {
+                        retired.store(true, Ordering::SeqCst);
+                        source.invalidated.notify_waiters();
+                    }
+                    _ => ready.notify_one(),
                 }
             };
             assert!(tokio::join!(wait, interrupt).0);
             assert_eq!(tokio::time::Instant::now(), start);
-            if reload {
-                assert!(
-                    source
-                        .wait_for_load(0, &ready, start + std::time::Duration::from_secs(30))
-                        .await
-                );
+            if !current() {
+                assert!(source.wait_for_load(current, &ready, deadline).await);
                 assert_eq!(tokio::time::Instant::now(), start);
             }
         }
