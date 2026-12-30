@@ -213,7 +213,9 @@
     },
     "startup": {
       "insufficientSpace": "Not enough free disk space, so Avibe didn't start. Free at least {need} on the disk that holds {path}, then retry.",
-      "insufficientSpaceUnchanged": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry."
+      "insufficientSpaceUnchanged": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry.",
+      "nativeLeaseUnsafe": "Avibe cannot start because it cannot safely use the path below. It may be a link, belong to another user, or be blocked by permissions or a disk problem. Leave it in place. To see what is there, type:\n{inspect_cmd}",
+      "nativeLeaseUnsafeWindows": "Avibe cannot start because it cannot safely use the path below. It may be a link, belong to another user, or be blocked by permissions or a disk problem. Leave it in place. To see what is there, type this in PowerShell:\n{inspect_cmd}"
     },
     "notice": {
       "epoch3BackupSkipped": "The disk is nearly full, so Avibe updated its database without keeping a backup copy. You can still go back to 3.2.6; 3.2.5 and older can no longer open this database. Freeing some disk space is recommended."
