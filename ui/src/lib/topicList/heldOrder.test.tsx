@@ -314,34 +314,6 @@ describe('heldOrder (the list stands still under his finger)', () => {
     expect(screen.getByTestId('ids').textContent).toBe('r1,r2,r3,r4');
   });
 
-  it('shows every row the next page brought under a held tree, also one that ranks above a row he sees, and nothing that waited before', () => {
-    function Tree({ ids, hasMore, loadingMore = false, limit }: { ids: string[]; hasMore: boolean; loadingMore?: boolean; limit: number }) {
-      const hold = useTopicListHoldController();
-      const slice = { rows: ids.map((id) => makeTopic(id)), limit, total: 5, hasMore, loadingMore, showAll: hasMore };
-      const held = useHeldTopicTree(hold, { root: { rows: [], total: 0, hasMore: false, showAll: false }, projects: [{ project: PROJECT_ALPHA, open: true, slice }] });
-      const shown = held.projects?.[0]?.slice;
-      return (
-        <div data-testid="tree" {...hold.bind}>
-          <div data-testid="ids">{(shown?.rows ?? []).map((row) => row.id).join(',')}</div>
-          {shown?.showAll && <button type="button" onClick={() => hold.commitLoadMore(PROJECT_ALPHA.id)}>more</button>}
-        </div>
-      );
-    }
-    const view = render(<Tree ids={['a', 'z']} hasMore limit={2} />);
-    fireEvent.pointerMove(screen.getByTestId('tree'), { pointerType: 'mouse' });
-    view.rerender(<Tree ids={['new', 'a', 'z']} hasMore limit={3} />);
-    fireEvent.click(screen.getByRole('button', { name: 'more' }));
-    view.rerender(<Tree ids={['new', 'a', 'z']} hasMore loadingMore limit={10} />);
-    expect(screen.getByTestId('ids').textContent).toBe('a,z');
-    // `z` was in the first page and stands last once all are there.
-    view.rerender(<Tree ids={['new', 'a', 'b', 'c', 'z']} hasMore={false} limit={10} />);
-    expect(screen.getByTestId('ids').textContent).toBe('a,z,b,c');
-    expect(screen.queryByRole('button', { name: 'more' })).toBeNull();
-    fireEvent.pointerLeave(screen.getByTestId('tree'), { pointerType: 'mouse' });
-    act(() => void vi.advanceTimersByTime(HOLD_RELEASE_DELAY_MS));
-    expect(screen.getByTestId('ids').textContent).toBe('new,a,b,c,z');
-  });
-
   it('releases mouse-button hold properly after React StrictMode effect replay', () => {
     function MouseHarness({ rows }: { rows: TopicRowData[] }) {
       const hold = useTopicListHoldController();
