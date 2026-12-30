@@ -291,3 +291,169 @@ describe('macOS Desktop native voice input listing and testing', () => {
     expect(readVoiceInputSelection()).toBe('webrtc-opaque-hash-123');
   });
 });
+
+describe('iOS native microphone test under Lockdown Mode and normal mode', () => {
+  const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+  const originalAudioContext = Object.getOwnPropertyDescriptor(globalThis, 'AudioContext');
+
+  afterEach(() => {
+    Reflect.deleteProperty(window, 'avibeNative');
+    noteAppVoice({ app_hold: true });
+    if (originalMediaDevices) Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices);
+    if (originalAudioContext) Object.defineProperty(globalThis, 'AudioContext', originalAudioContext);
+    else Reflect.deleteProperty(globalThis, 'AudioContext');
+  });
+
+  const pcmBase64 = (samples: number[]): string => {
+    const bytes = new Uint8Array(samples.length * 2);
+    samples.forEach((sample, i) => {
+      const value = sample < 0 ? sample + 0x10000 : sample;
+      bytes[i * 2] = value & 0xff;
+      bytes[i * 2 + 1] = (value >> 8) & 0xff;
+    });
+    return btoa(String.fromCharCode(...bytes));
+  };
+
+  const installIosBridge = (
+    capabilities: Record<string, number>,
+    handler: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+  ) => {
+    const listeners = new Map<string, Set<(payload: unknown) => void>>();
+    const call = vi.fn(handler);
+    Object.defineProperty(window, 'avibeNative', {
+      configurable: true,
+      writable: true,
+      value: {
+        contract: 1,
+        platform: 'ios',
+        shellVersion: '1.0 (102)',
+        capabilities,
+        call,
+        on: (event: string, fn: (payload: unknown) => void) => {
+          const set = listeners.get(event) ?? new Set();
+          set.add(fn);
+          listeners.set(event, set);
+          return () => { set.delete(fn); };
+        },
+      },
+    });
+    const emit = (event: string, payload: unknown) => {
+      for (const fn of listeners.get(event) ?? []) fn(payload);
+    };
+    return { call, emit };
+  };
+
+  it('requests permission natively, reads RMS from voice.captureStart PCM, and stops on stop/visibilitychange/pagehide without mediaDevices or AudioContext', async () => {
+    // Simulate WebKit Lockdown Mode: no navigator.mediaDevices, no AudioContext.
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+    Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: undefined });
+
+    let perm: 'prompt' | 'granted' | 'denied' = 'prompt';
+    const { call, emit } = installIosBridge(
+      { voice: 1, voicePermissionRequest: 1, voiceCapture: 2 },
+      async (method) => {
+        if (method === 'voice.permission') return { state: perm };
+        if (method === 'voice.requestPermission') {
+          perm = 'granted';
+          return { state: 'granted' };
+        }
+        if (method === 'voice.captureStart') return { sampleRate: 16_000, inputPort: 'built_in' };
+        if (method === 'voice.captureStop') return null;
+        return null;
+      },
+    );
+
+    const onStreamEnded = vi.fn();
+    const test = await startVoiceInputTest({ onStreamEnded });
+    expect(call).toHaveBeenCalledWith('voice.requestPermission', {});
+    const startCall = call.mock.calls.find(([m]) => m === 'voice.captureStart');
+    const take = String((startCall?.[1] as { take?: string })?.take ?? '');
+    expect(take).toMatch(/^m[a-z0-9]+$/i);
+
+    emit('voice.capture', { take, pcm: pcmBase64([16_384, -16_384, 16_384, -16_384]) });
+    expect(test.level.read()).toBeCloseTo(0.5, 2);
+
+    // Explicit stop calls voice.captureStop once.
+    test.stop();
+    test.stop();
+    expect(call.mock.calls.filter(([m]) => m === 'voice.captureStop')).toEqual([
+      ['voice.captureStop', { take }],
+    ]);
+
+    // Leaving via pagehide stops the native capture surely and calls onStreamEnded.
+    call.mockClear();
+    const onPageHideEnded = vi.fn();
+    const pageHideTest = await startVoiceInputTest({ onStreamEnded: onPageHideEnded });
+    const hideTake = String((call.mock.calls.find(([m]) => m === 'voice.captureStart')?.[1] as { take?: string })?.take ?? '');
+    window.dispatchEvent(new Event('pagehide'));
+    expect(call).toHaveBeenCalledWith('voice.captureStop', { take: hideTake });
+    expect(onPageHideEnded).toHaveBeenCalledOnce();
+    pageHideTest.stop();
+
+    // Leaving via visibilitychange while voice.captureStart is still in flight stops it as soon as start resolves.
+    call.mockClear();
+    let resolveStart!: (value: unknown) => void;
+    let notifyStartCalled!: () => void;
+    const startCalled = new Promise<void>((resolve) => { notifyStartCalled = resolve; });
+    call.mockImplementation(async (method) => {
+      if (method === 'voice.permission') return { state: 'granted' };
+      if (method === 'voice.captureStart') {
+        notifyStartCalled();
+        return new Promise((resolve) => { resolveStart = resolve; });
+      }
+      if (method === 'voice.captureStop') return null;
+      return null;
+    });
+    const onInFlightEnded = vi.fn();
+    const inFlightPromise = startVoiceInputTest({ onStreamEnded: onInFlightEnded });
+    await startCalled;
+    const inFlightTake = String((call.mock.calls.find(([m]) => m === 'voice.captureStart')?.[1] as { take?: string })?.take ?? '');
+    const vis = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      resolveStart({ sampleRate: 16_000, inputPort: 'built_in' });
+      await inFlightPromise;
+      expect(call).toHaveBeenCalledWith('voice.captureStop', { take: inFlightTake });
+      expect(onInFlightEnded).toHaveBeenCalledOnce();
+    } finally {
+      vis.mockRestore();
+    }
+  });
+
+  it('maps native permission denial to NotAllowedError without falling back to getUserMedia, and preserves old-App fallback', async () => {
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+    Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: undefined });
+
+    installIosBridge(
+      { voice: 1, voicePermissionRequest: 1, voiceCapture: 2 },
+      async (method) => {
+        if (method === 'voice.permission') return { state: 'prompt' };
+        if (method === 'voice.requestPermission') return { state: 'denied' };
+        return null;
+      },
+    );
+    await expect(startVoiceInputTest()).rejects.toMatchObject({ name: 'NotAllowedError' });
+
+    // Inactive/App Lock returning prompt throws a non-NotAllowedError (stays prompt, never starts capture).
+    const { call } = installIosBridge(
+      { voice: 1, voicePermissionRequest: 1, voiceCapture: 2 },
+      async (method) => {
+        if (method === 'voice.permission') return { state: 'prompt' };
+        if (method === 'voice.requestPermission') return { state: 'prompt' };
+        return null;
+      },
+    );
+    await expect(startVoiceInputTest()).rejects.toThrow('Microphone permission unavailable');
+    expect(call).not.toHaveBeenCalledWith('voice.captureStart', expect.anything());
+
+    // Old App (no voicePermissionRequest, permission prompt): falls back to WebKit getUserMedia.
+    const getUserMedia = vi.fn().mockRejectedValue(new DOMException('Denied', 'NotAllowedError'));
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+    installIosBridge(
+      { voice: 1, voiceCapture: 2 },
+      async (method) => (method === 'voice.permission' ? { state: 'prompt' } : null),
+    );
+    await expect(startVoiceInputTest()).rejects.toMatchObject({ name: 'NotAllowedError' });
+    expect(getUserMedia).toHaveBeenCalledOnce();
+  });
+});

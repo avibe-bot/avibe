@@ -13,6 +13,7 @@ import {
   hasNativeVoiceCapture,
   hasNativeVoiceHold,
   hasNativeVoiceHoldLive,
+  hasNativeVoicePermissionRequest,
   isAndroidCompatibility,
   isAndroidNativeShell,
   nativeHapticImpact,
@@ -21,6 +22,7 @@ import {
   nativeVoiceCapturePrepare,
   nativeVoiceHoldReject,
   nativeVoicePermission,
+  nativeVoiceRequestPermission,
   VOICE_HOLD_STARTING_CARD,
   type NativeImpactStyle,
 } from '../../lib/native';
@@ -555,6 +557,23 @@ const permissionState = async (): Promise<PermissionState | null> => {
   } catch {
     return null;
   }
+};
+
+/** Prompts the system for microphone access once: natively through the App whenever
+ *  `voicePermissionRequest` is advertised (one road regardless of Lockdown Mode), or
+ *  through WebKit's `getUserMedia` on older Apps and browsers. */
+const requestMicrophonePermission = async (): Promise<void> => {
+  if (hasNativeVoicePermissionRequest()) {
+    const state = await nativeVoiceRequestPermission();
+    if (state === 'granted') return;
+    if (state === 'denied') throw new DOMException('Microphone permission denied', 'NotAllowedError');
+    throw new TypeError('Microphone permission unavailable');
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new TypeError('Microphone capture unavailable');
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  stream.getTracks().forEach((track) => track.stop());
 };
 
 const microphoneFailure = (error: unknown): 'denied' | 'no-device' | 'mic-busy' | 'mic-failed' => {
@@ -1595,7 +1614,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       startTake(permission === 'granted', current.startedAt, undefined, { sendMetadata: current.sendMetadata });
       return;
     }
-    if (permission === 'prompt' && !allowedOnAsk) {
+    if (permission === 'prompt' && (hasNativeVoicePermissionRequest() || !allowedOnAsk)) {
       // The system's question takes this press; the next one records. The answer can come
       // long after the press ended: the stream it brings is only proof, and is closed at once.
       end('asking');
@@ -1605,17 +1624,13 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (current.holdStart) trace.holdStart(current.holdStart.ms, current.holdStart.source);
       if (!hasNativeVoiceCapture() && latest.current.holdSurface) trace.holdSurface(latest.current.holdSurface);
       const requestedAt = trace.mark();
-      const request = navigator.mediaDevices?.getUserMedia
-        ? navigator.mediaDevices.getUserMedia({ audio: true })
-        : Promise.reject(new TypeError('Microphone capture unavailable'));
-      void request.then(
-        (stream) => {
-          allowedOnAsk = true;
+      void requestMicrophonePermission().then(
+        () => {
+          if (!hasNativeVoicePermissionRequest()) allowedOnAsk = true;
           // The App's microphone is allowed with it: its surface can be named from here.
           askMicRef.current();
           trace.micSettled(requestedAt);
-          stream.getTracks().forEach((track) => track.stop());
-          // A permission probe records no audio; `mic: ok` is only a stream grant.
+          // A permission probe records no audio; `mic: ok` is only a grant.
           void trace.finishWithInputDevices('asking');
         },
         (error: unknown) => {
@@ -2311,18 +2326,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       startTake(permission === 'granted', Date.now(), undefined, { locked: true, sendMetadata: capturedSendMetadata });
       return;
     }
-    if (permission === 'prompt' && !allowedOnAsk) {
+    if (permission === 'prompt' && (hasNativeVoicePermissionRequest() || !allowedOnAsk)) {
       end('asking');
       const ask = Symbol('permission-ask');
       permissionAsk.current = ask;
-      const request = navigator.mediaDevices?.getUserMedia
-        ? navigator.mediaDevices.getUserMedia({ audio: true })
-        : Promise.reject(new TypeError('Microphone capture unavailable'));
-      void request.then(
-        (stream) => {
-          allowedOnAsk = true;
+      void requestMicrophonePermission().then(
+        () => {
+          if (!hasNativeVoicePermissionRequest()) allowedOnAsk = true;
           askMicRef.current();
-          stream.getTracks().forEach((track) => track.stop());
         },
         (error: unknown) => {
           reportHold(TELEMETRY_OUTCOME[microphoneFailure(error)], null);

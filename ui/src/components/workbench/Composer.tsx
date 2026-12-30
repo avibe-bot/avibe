@@ -1544,9 +1544,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     try {
       await captureClaim.ready;
       if (!desktopVoiceLock.current(lockToken)) return;
-      // In the iOS App the App records this take too, once its microphone is allowed
+      // In the iOS App the App records this take too, asking natively when supported
       // (lib/nativeVoiceCapture): one owner of the audio session, and no microphone of the page's.
-      const nativeCapture = await voiceRuntime.nativeCaptureAllowed();
+      const nativeCapture = await voiceRuntime.ensureNativeCapturePermission();
       if (!desktopVoiceLock.current(lockToken)) return;
       if (isAndroidCompatibility() && !nativeCapture) {
         captureClaim.release();

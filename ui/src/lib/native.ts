@@ -28,6 +28,7 @@ export type NativeCapability =
   | 'turnObservation'
   | 'viewport'
   | 'voice'
+  | 'voicePermissionRequest'
   | 'voiceCapture'
   | 'voiceHold';
 export type NativeImpactStyle = 'light' | 'medium' | 'heavy' | 'soft' | 'rigid';
@@ -880,6 +881,27 @@ export async function nativeVoicePermission(): Promise<NativeVoicePermission | n
     const result = await callNativeVoice<{ state: NativeVoicePermission }>(
       'voice',
       'voice.permission',
+    );
+    return result?.state ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The App can ask iOS for microphone permission natively (`voice.requestPermission`),
+ *  without needing WebKit's `navigator.mediaDevices.getUserMedia` (needed under Lockdown Mode). */
+export function hasNativeVoicePermissionRequest(): boolean {
+  return hasNativeCapability('voicePermissionRequest');
+}
+
+/** Asks the App for microphone permission if undetermined and returns the resulting state
+ *  (`granted` | `denied` | `prompt`), or `null` when unavailable or refused. */
+export async function nativeVoiceRequestPermission(): Promise<NativeVoicePermission | null> {
+  if (!hasNativeVoicePermissionRequest()) return null;
+  try {
+    const result = await callNative<{ state: NativeVoicePermission }>(
+      'voicePermissionRequest',
+      'voice.requestPermission',
     );
     return result?.state ?? null;
   } catch {

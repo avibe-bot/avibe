@@ -7,11 +7,13 @@ import { hasDesktopNativeVoiceCapture } from './desktopShell';
 import { desktopVoiceAdopt, sanitizeDesktopDeviceUid } from './desktopVoiceCapture';
 import { appRecordsEveryTake, VoiceTranscriptionError } from './voiceRuntimeCore';
 import {
+  hasNativeVoicePermissionRequest,
   isAndroidNativeShell,
   nativeVoiceCaptureStart,
   nativeVoiceCaptureStop,
   nativeVoiceHoldAdopt,
   nativeVoicePermission,
+  nativeVoiceRequestPermission,
   onNativeVoiceCapture,
   onNativeVoiceHold,
   type NativeVoiceCaptureEvent,
@@ -61,6 +63,28 @@ export const nativeCaptureAllowed = async (): Promise<boolean> => {
   if (!appRecordsEveryTake()) return false;
   // Android and macOS Desktop prompt during captureStart, where the shell can verify the caller.
   return isAndroidNativeShell() || hasDesktopNativeVoiceCapture() || (await nativeVoicePermission()) === 'granted';
+};
+
+/** Ensures microphone permission for native capture when the shell advertises
+ *  `voicePermissionRequest` (one road on iOS regardless of Lockdown Mode).
+ *  Returns `true` when native capture may start, `false` when an older shell
+ *  without `voicePermissionRequest` should fall back to WebKit, or throws
+ *  `NotAllowedError` / `TypeError` when denied or unavailable. */
+export const ensureNativeCapturePermission = async (): Promise<boolean> => {
+  if (!appRecordsEveryTake()) return false;
+  if (isAndroidNativeShell() || hasDesktopNativeVoiceCapture()) return true;
+  const current = await nativeVoicePermission();
+  if (current === 'granted') return true;
+  if (!hasNativeVoicePermissionRequest()) return false;
+  if (current === 'denied') {
+    throw new DOMException('Microphone permission denied', 'NotAllowedError');
+  }
+  const requested = await nativeVoiceRequestPermission();
+  if (requested === 'granted') return true;
+  if (requested === 'denied') {
+    throw new DOMException('Microphone permission denied', 'NotAllowedError');
+  }
+  throw new TypeError('Microphone permission unavailable');
 };
 
 /** The stream a take the App records stands on: no track of the page's own. */

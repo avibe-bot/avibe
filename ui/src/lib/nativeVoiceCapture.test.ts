@@ -8,6 +8,7 @@ import {
   adoptedCaptureFactory,
   desktopAdoptedCaptureFactory,
   emptyVoiceStream,
+  ensureNativeCapturePermission,
   isNativeHoldGone,
   NATIVE_CAPTURE_SAMPLE_RATE,
   NATIVE_HOLD_GONE,
@@ -846,6 +847,68 @@ describe('NativePcmCapture', () => {
       delete win.__AVIBE_DESKTOP_SHELL__;
       delete win.__AVIBE_DESKTOP_VOICE__;
       delete win.__TAURI_INTERNALS__;
+    }
+  });
+
+  it('ensureNativeCapturePermission asks natively when voicePermissionRequest is present and preserves old-App fallback', async () => {
+    let permission: 'granted' | 'denied' | 'prompt' = 'prompt';
+    let requestAnswer: 'granted' | 'denied' | 'prompt' = 'granted';
+    const makeBridge = (capabilities: Record<string, number>) => {
+      const call = vi.fn(async (method: string) => {
+        if (method === 'voice.permission') return { state: permission };
+        if (method === 'voice.requestPermission') {
+          permission = requestAnswer;
+          return { state: requestAnswer };
+        }
+        return null;
+      });
+      Object.defineProperty(window, 'avibeNative', {
+        configurable: true,
+        writable: true,
+        value: {
+          contract: 1,
+          platform: 'ios',
+          shellVersion: '1.0 (102)',
+          capabilities,
+          call,
+          on: () => () => undefined,
+        },
+      });
+      return call;
+    };
+
+    try {
+      const oldCall = makeBridge({ voice: 1, voiceCapture: 2 });
+      await expect(ensureNativeCapturePermission()).resolves.toBe(false);
+      expect(oldCall).not.toHaveBeenCalledWith('voice.requestPermission', {});
+
+      const newCall = makeBridge({ voice: 1, voicePermissionRequest: 1, voiceCapture: 2 });
+      permission = 'prompt';
+      requestAnswer = 'granted';
+      await expect(ensureNativeCapturePermission()).resolves.toBe(true);
+      expect(newCall).toHaveBeenCalledWith('voice.requestPermission', {});
+
+      newCall.mockClear();
+      await expect(ensureNativeCapturePermission()).resolves.toBe(true);
+      expect(newCall).not.toHaveBeenCalledWith('voice.requestPermission', {});
+
+      permission = 'prompt';
+      requestAnswer = 'denied';
+      await expect(ensureNativeCapturePermission()).rejects.toMatchObject({ name: 'NotAllowedError' });
+
+      newCall.mockClear();
+      await expect(ensureNativeCapturePermission()).rejects.toMatchObject({ name: 'NotAllowedError' });
+      expect(newCall).not.toHaveBeenCalledWith('voice.requestPermission', {});
+
+      permission = 'prompt';
+      requestAnswer = 'prompt';
+      await expect(ensureNativeCapturePermission()).rejects.toBeInstanceOf(TypeError);
+
+      noteAppVoice({ app_hold: false });
+      await expect(ensureNativeCapturePermission()).resolves.toBe(false);
+    } finally {
+      noteAppVoice({ app_hold: true });
+      Reflect.deleteProperty(window, 'avibeNative');
     }
   });
 });
