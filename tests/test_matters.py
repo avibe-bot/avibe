@@ -190,7 +190,7 @@ async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, a
     asked = await told(h)
     assert [(sid, above) for sid, above, _ in asked] == ([(LEAD, '1 is waiting for your rc36, which still says "signing"')] if asks else [])
     for _, _, words in asked:  # With the slip that ends it, as it would be read.
-        assert words.startswith('Where does it stand?') and closing_slip.read(words).facts['matters'] == {'rc36': {'done': '…'}}
+        assert words.startswith('Where does it stand?') and words.endswith('If not, write there how far it is.') and closing_slip.read(words).facts['matters'] == {'rc36': {'done': '…'}}
     with h.engine.begin() as conn:
         conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
         for n in range(20, 40):

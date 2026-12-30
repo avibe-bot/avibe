@@ -374,7 +374,7 @@
     "agentInitiatedContinuation": "Agent 主动发起的续接",
     "idleOwesAnswer": "它现在闲着，这边发给它的消息还没有回信。",
     "idleOwesWork": "它现在闲着，这边交给它的事还没有回信。",
-    "matterAsk": "它到哪一步了？已经结束的话，在 closing slip 里写它是怎么结束的：{slip}；不做了就把 done 换成 dropped。没结束就先放着。",
+    "matterAsk": "它到哪一步了？已经结束的话，在 closing slip 里写它是怎么结束的：{slip}；不做了就把 done 换成 dropped。没结束就在那里写到哪一步了。",
     "matterHis": "回话来了吗？来了就接着做，并在 closing slip 里结束那条等待：{slip}。没来就先放着。",
     "matterHisSeveral": "其中有哪条的回话来了吗？来了就接着做，并在 closing slip 里结束已经有回话的，比如：{slip}。没来的先放着。",
     "matterNobodyWaits": "这件事是这边交给它的。接着往下交，或者就放着。",
