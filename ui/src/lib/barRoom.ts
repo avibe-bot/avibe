@@ -12,3 +12,8 @@ export function barRoom(chat: { top: number; bottom: number }, height: number, c
   const highest = Math.max(top, Math.min(top + BAR_GAP, bottom - height));
   return { highest, lowest: Math.max(highest, bottom - height - BAR_GAP) };
 }
+
+/** The first of these places that has room; where none has, the end of the room away from `y`. */
+export function barTop({ highest, lowest }: { highest: number; lowest: number }, height: number, places: number[], y: number): number {
+  return places.find((top) => top >= highest && top <= lowest) ?? (y - highest > lowest + height - y ? highest : lowest);
+}

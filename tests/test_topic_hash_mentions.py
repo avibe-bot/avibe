@@ -46,7 +46,6 @@ def test_topic_list_search_offers_active_topics_and_chats_in_list_order(partner,
     db = get_cached_sqlite_engine()
 
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         main_agent_id = visible_bot_session_agent_id(conn, "ses_main")
         assert main_agent_id is not None
 
@@ -137,7 +136,6 @@ def test_one_visibility_rule_for_offering_and_resolution(partner, management_htt
     db = get_cached_sqlite_engine()
 
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         main_agent_id = visible_bot_session_agent_id(conn, "ses_main")
         assert main_agent_id is not None
 

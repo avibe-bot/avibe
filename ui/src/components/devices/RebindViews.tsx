@@ -105,7 +105,7 @@ export function RebindRow({ state, canReset, needsBrowser, open, actions }: {
             <KeptTail text={t('devices.rebind.damagedReason')} />
           </p>
           <p className="mt-1 max-w-3xl text-pretty text-[11px] leading-relaxed text-foreground">
-            <KeptTail text={t(state.organization ? 'devices.reach.held.damagedBodyOrganization' : 'devices.rebind.damagedBeforeAction')} />
+            <KeptTail text={t(state.organization ? 'devices.rebind.damagedBeforeActionOrganization' : 'devices.rebind.damagedBeforeAction')} />
           </p>
           {state.refusal && <Line tone="warning">{rebindRefusalText(t, state.refusal)}</Line>}
         </>
@@ -272,6 +272,24 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
     );
   }
   if (dialog.kind === 'resetDone') {
+    if (dialog.organization) {
+      return (
+        <Dialog open onOpenChange={close}>
+          <DialogContent className="max-w-lg" closeLabel={t('common.close')}>
+            <DialogHeader>
+              <DialogTitle className="text-balance">{t('devices.rebind.resetDoneTitle')}</DialogTitle>
+              <DialogDescription><KeptTail text={t('devices.rebind.resetDone')} /></DialogDescription>
+            </DialogHeader>
+            <p className="rounded-lg bg-field px-4 py-3 text-[12px] leading-relaxed text-muted">
+              <KeptTail fill text={t('devices.rebind.resetDoneOrganization')} />
+            </p>
+            <DialogFooter>
+              <Button variant="default" onClick={actions.onRebindClose}>{t('common.close')}</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      );
+    }
     const old = dialog.oldHost ?? t('devices.rebind.oldName');
     return (
       <Dialog open onOpenChange={close}>

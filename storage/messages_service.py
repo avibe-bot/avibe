@@ -25,6 +25,7 @@ from sqlalchemy.exc import DatabaseError
 
 from config.json_time import utc_now_iso_z
 from storage.agent_session_rows import (
+    BOT_SESSION_ID_PREFIX,
     INBOX_SESSION_VISIBILITIES,
     WORKSPACE_NOTICE_SESSION_ID,
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
@@ -458,14 +459,17 @@ def _attach_harness_provenance(
 
 
 def _marked_trigger(rows):
+    """What a partner was woken with is between it and who manages it. An ordinary chat shows everybody who may read it all of it."""
     # Probe the durable acceptance, not today's switch. A merged Delivery and
     # a steer both resolve through ix_message_deliveries_message. In a topic every
     # Turn speaks so, and a mark stands there on its own.
+    from storage.rooms import MAIN_CHATS_SQL
+
     d, t = message_deliveries, session_turns
-    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), select(1).select_from(
-        d.join(t, t.c.id == d.c.turn_id)
-    ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
-            ).correlate(rows).exists()))
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), and_(
+        rows.c.session_id.op('GLOB')(BOT_SESSION_ID_PREFIX + '*'), rows.c.session_id.op('IN')(literal_column(f'({MAIN_CHATS_SQL})')),
+        select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
+            d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1).correlate(rows).exists())))
 
 
 def _search_visibility(rows, context):
@@ -828,8 +832,8 @@ def search_messages(
     effective_limit = min(max(int(limit), 1), 200)
     # Search is narrower than the inbox. Project archive is independent of
     # session archive; legacy scopes without settings remain enabled.
-    from storage import project_access_service, topic_list_setting
-    context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
+    from storage import project_access_service
+    context = authorization_context
     visibility = project_access_service.chat_visibility_sql(context)
     if context and not project_access_service.manages(context) and scope_ids is None:
         visibility &= agent_sessions.c.visibility != 'topic'
@@ -3363,8 +3367,7 @@ def get_inbox_session(
     """Return one session's inbox row (or None if it has no agent ``result`` /
     terminal ``notify`` yet). Used to build realtime ``inbox.session.updated``
     payloads."""
-    from storage import topic_list_setting
-    topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
+    topics = is_partner_topic(session_id)
     options = dict(platform=platform, topics=topics, only_session=session_id, limit=1,
                    authorization_context=authorization_context, include_sentence=include_sentence)
     try:

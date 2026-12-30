@@ -5,6 +5,7 @@ by the store's own list.
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
 import re
 import threading
@@ -54,11 +55,12 @@ class _Clock:
 class _Body:
     """In small blocks, so that a line which stands still is noticed after a minute and not after fifty."""
 
-    def __init__(self, sealed: bytes, clock: _Clock):
-        self.left, self.clock = memoryview(sealed), clock
+    def __init__(self, sealed: bytes, clock: _Clock, moving):
+        self.left, self.clock, self.moving = memoryview(sealed), clock, moving
 
     def read(self, _size: int = -1) -> memoryview:
         self.clock.look()
+        self.moving()
         block, self.left = self.left[:_BLOCK], self.left[_BLOCK:]
         return block
 
@@ -73,34 +75,76 @@ def _dial(origin: str, deadline: float, handoff):
     return _reach(target, proxy, deadline, handoff)
 
 
-def put(address: str, sealed: bytes, stop: RelayStop) -> Said:
-    """One sealed piece to the one address that is made for it. No redirect is followed, and nothing is tried twice here."""
+def _talk(address: str, stop: RelayStop, method: str, more: dict[str, str], act, body=None) -> tuple[Said, object]:
+    """One question to the one address that is made for it. No redirect is followed, and nothing is tried twice here. ``act`` gets the answer to a yes."""
     where = _ADDRESS.fullmatch(address)
     if not where or len(address) > 2048:
-        return Said(Answer.NO_WAY, "an address that this version does not know")
+        return Said(Answer.NO_WAY, "an address that this version does not know"), None
     host, path = where.groups()
     try:
         conn, _ = _connection(f"https://{host}", time.monotonic() + _CONNECT, stop, slots=_DIALS, dial=_dial)
     except RelayError as exc:
-        return Said(Answer.UNKNOWN, f"no line: {exc.why or 'stopped'}")
+        return Said(Answer.UNKNOWN, f"no line: {exc.why or 'stopped'}"), None
     try:
         stop.on_stop(lambda sock=conn.sock: _interrupt(sock))
         conn.sock.settimeout(_STILL)
-        conn.request("PUT", path, _Body(sealed, _Clock()), {"Host": host, "Content-Length": str(len(sealed)), "If-None-Match": "*", "Connection": "close"})
+        conn.request(method, path, body, {"Host": host, **more, "Connection": "close"})
         # A minute for all of its answer, not for each line of it.
         late = threading.Timer(_STILL, _interrupt, args=(conn.sock,))
         late.daemon = True
         late.start()
         try:
-            status = conn.getresponse().status
+            response = conn.getresponse()
         finally:
             late.cancel()
+        # 401: the key that the address was signed with has ended. So the steward stops all of it at once.
+        said = Said({200: Answer.ASK, 412: Answer.ASK, 401: Answer.NOT_NOW, 403: Answer.NOT_NOW}.get(response.status, Answer.UNKNOWN), f"the store says {response.status}")
+        return said, act(response) if act and response.status == 200 else None
     except _TooSlow:
-        return Said(Answer.TOO_SLOW, "fifty minutes for one piece")
+        return Said(Answer.TOO_SLOW, "fifty minutes for one piece"), None
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        return Said(Answer.UNKNOWN, f"broken line: {type(exc).__name__}")
+        return Said(Answer.UNKNOWN, f"broken line: {type(exc).__name__}"), None
     finally:
         stop.on_stop(None)
         conn.close()
-    # 401: the key that the address was signed with has ended. So the steward stops all of it at once.
-    return Said({200: Answer.ASK, 412: Answer.ASK, 401: Answer.NOT_NOW, 403: Answer.NOT_NOW}.get(status, Answer.UNKNOWN), f"the store says {status}")
+
+
+def signs(tell, every: float = 60):
+    """``moving`` for the two below: they call it with each block, and it tells that no more than once in so many seconds. A piece may take fifty minutes on a
+    slow line, and only this tells it from one that hangs. It is a sign and no more: that it could not be given breaks nothing."""
+    last = time.monotonic()
+
+    def moving() -> None:
+        nonlocal last
+        if time.monotonic() - last >= every:
+            last = time.monotonic()
+            with contextlib.suppress(Exception):
+                tell()
+
+    return moving
+
+
+def put(address: str, sealed: bytes, stop: RelayStop, moving=lambda: None) -> Said:
+    """One sealed piece, and only where nothing lies yet."""
+    return _talk(address, stop, "PUT", {"Content-Length": str(len(sealed)), "If-None-Match": "*"}, None, _Body(sealed, _Clock(), moving))[0]
+
+
+def get(address: str, length: int, stop: RelayStop, moving=lambda: None) -> bytes | Said:
+    """One sealed piece of exactly that length. Whether it is the right one only its seal says."""
+    clock = _Clock()
+
+    def read(response) -> bytes | None:
+        data = bytearray()
+        while len(data) <= length:
+            clock.look()
+            moving()
+            block = response.read1(min(_BLOCK, length + 1 - len(data)))
+            if not block:
+                break
+            data += block
+        return bytes(data) if len(data) == length else None
+
+    said, data = _talk(address, stop, "GET", {"Accept-Encoding": "identity"}, read)
+    if data is not None:
+        return data
+    return Said(Answer.UNKNOWN, "a piece of another length") if said.answer == Answer.ASK else said

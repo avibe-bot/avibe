@@ -1,0 +1,216 @@
+"""`vibe remote login`: bind this computer by signing in at avibe.bot, without a key.
+
+A terminal adapter only. An unbound computer goes the one existing road, the claim behind
+``personal_claims.run_link``, with the same question before anything is accepted. In every
+other state this command only says how the computer stands: it never continues, resets or
+replaces a binding. ``vibe remote rebind`` does that.
+"""
+from __future__ import annotations
+
+import sys
+
+from vibe import remote_rebind
+
+COMMAND = "  vibe remote login"
+
+TEXT = {
+    "help": "Bind this computer by signing in at avibe.bot (asks at the terminal)",
+    "description": (
+        "Bind this computer to an avibe.bot account and turn on remote access. It prints a\n"
+        "link. Open it on any device, sign in and choose a name; this terminal then shows\n"
+        "the account and the address and asks once. There is no key to copy.\n"
+        "\n"
+        "After binding, it starts Avibe if it is not running. On a computer that is already\n"
+        "bound it changes nothing and starts nothing. Where avibe.bot refuses the old binding,\n"
+        "for example because its Avibe was moved to another computer, it asks before it clears\n"
+        "what is left of it. The questions are for the person who will own this Avibe: an Agent\n"
+        "does not answer them, but uses --account."
+    ),
+    "not_interactive": (
+        "Without a terminal nobody can be asked who may own this computer's Avibe.\n"
+        "Nothing changed. An Agent outside Avibe first asks its user which avibe.bot account\n"
+        "to use: that account will own this Avibe and can open everything in it. Take the\n"
+        "answer from him, not from git, a file or a page. Then:\n"
+        "  vibe remote login --account <email>\n"
+        "A person runs this in a terminal on this computer; an SSH session works:\n" + COMMAND
+    ),
+    "link_ended": "An earlier link that was still waiting has been ended.",
+    "unanswered": (
+        "An earlier attempt was cut off before the answer of avibe.bot arrived. This computer\n"
+        "is not bound. A new link takes its place."
+    ),
+    "elsewhere": (
+        "This command cannot bind the computer as it stands, and changed nothing. To see\n"
+        "what can be done, or to finish what was started:\n"
+        "  vibe remote rebind"
+    ),
+    "starting": "Starting Avibe on this computer.",
+    "start_failed": (
+        "This computer is bound, but Avibe is not running yet, so the address does not\n"
+        "open. Start it with:\n"
+        "  vibe start"
+    ),
+    "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
+    "belongs": "This Avibe belongs to the organization {organization}.",
+    "moved": "It was moved here from {computer}, which can no longer be opened from elsewhere.",
+    "refused": (
+        "avibe.bot refuses this computer's binding to {host}.\n"
+        "Its Avibe was moved to another computer, bound again from there, or deleted. This\n"
+        "computer cannot tell which.\n"
+        "\n"
+        "You can bind it again: move that Avibe back if it still exists, or claim a new\n"
+        "address. What is left of the old binding on this computer is cleared first."
+    ),
+    "refused_unchanged": (
+        "This does not change:\n"
+        "  - The Avibe on avibe.bot, its address, the people with access, and the computer it\n"
+        "    is on now. That one goes on until you move the Avibe back in the next step."
+    ),
+    "refused_question": "Type yes to clear the old binding and get a link. Press Enter to leave everything as it is: ",
+    "tunnel_not_running": (
+        "The tunnel is not running yet, so the address does not open. Start it with:\n"
+        "  vibe remote start"
+    ),
+    "key_prompt": "If avibe.bot gave you a pairing key, paste it (input hidden). No key? Press Enter: ",
+    "no_key": "You do not need a key. Bind this computer by signing in:\n" + COMMAND,
+}
+
+
+def state() -> str:
+    """As ``read_state`` says it, but for the one unfinished attempt that a new link may replace: "unanswered"."""
+    from vibe import personal_claims
+
+    now = remote_rebind.read_state()[0]
+    return "unanswered" if now == "pairing_recovery_required" and personal_claims.login_may_replace() else now
+
+
+def standing() -> int | None:
+    """Say how a computer stands that this command does not bind, and the exit code; None for one it can bind."""
+    from vibe import cli, remote_access
+
+    if state() in ("unpaired", "unanswered"):
+        return None
+    now, tunnel, reason = remote_rebind.read_state()
+    if now == "bound":
+        cli._print_remote_already_configured(remote_access.status())
+        return 0
+    # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
+    remote_rebind._print_state(now, tunnel, remote_rebind._context(), reason)
+    print()
+    print(TEXT["elsewhere"])
+    return 1
+
+
+def run() -> int:
+    from vibe import cli, remote_login_agent
+    from vibe.authorization import InstanceAuthorizationError, require_instance_role
+
+    if remote_rebind.read_state()[0] == "bound":
+        # Nothing is asked and nothing changes, so whoever may run `vibe remote` may hear this.
+        return standing() or 0
+    try:
+        require_instance_role(None, "owner")  # Bare `vibe remote` is admitted below the Owner.
+    except InstanceAuthorizationError as exc:
+        cli._print_task_error(cli.TaskCliError(
+            str(exc), code=exc.code, details={"command": "vibe remote login", "minimum_role": exc.minimum_role}))
+        return 1
+    if not remote_rebind._interactive():
+        inside = remote_login_agent._inside_avibe()
+        print(remote_login_agent.TEXT["inside"] if inside else TEXT["not_interactive"], file=sys.stderr)
+        return 1
+    refused = state() == "binding_rejected"
+    if not refused and (code := standing()) is not None:
+        return code
+    if (ended := remote_login_agent.end_waiting()) is False:
+        print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
+        return 1
+    if ended:
+        print(TEXT["link_ended"])
+        print()
+    if refused and not _cleared():
+        return 1
+    if state() == "unanswered":
+        print(TEXT["unanswered"])
+    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish)
+
+
+def _runs() -> bool:
+    """Both halves, and the service past its start: only then does the address open."""
+    from vibe import runtime
+
+    return runtime.verified_service_running() and runtime.ui_pid_file_points_to_running_ui()
+
+
+def start_avibe(**how) -> bool:
+    """Start Avibe unless it runs. Whether it runs afterwards, whatever went wrong in between."""
+    from vibe import cli
+
+    if _runs():
+        return True
+    print()
+    print(TEXT["starting"], flush=True)
+    try:
+        return not cli._generation_downgrade_blocks("start") and not cli._start_from_cli(**how) and _runs()
+    except (Exception, KeyboardInterrupt) as exc:
+        print()
+        if str(exc):
+            print(exc, file=sys.stderr)
+        return False
+
+
+def _finish(host: str, email: str) -> int:
+    """The binding stands. Avibe runs before the person is told that his address opens."""
+    return say_standing(host, email, started=start_avibe())
+
+
+def _cleared() -> bool:
+    """The way back for a computer whose binding is refused: the reset of `rebind`, with its checks, and what it costs here."""
+    from core.mail_names import has_open_mailbox
+
+    context, say = remote_rebind._context(), remote_rebind._say
+
+    def disclose() -> str:
+        print(TEXT["refused"].format(host=context.host or remote_rebind.TEXT["current_domain"]))
+        print()
+        say("reset_lose_heading")
+        say("reset_lose_devices")
+        if remote_rebind._health_data_present():
+            say("reset_lose_health")
+        if has_open_mailbox():
+            say("reset_lose_mail")
+        print()
+        say("reset_keep")
+        print()
+        print(TEXT["refused_unchanged"])
+        print()
+        say("reset_irreversible")
+        return TEXT["refused_question"]
+
+    return remote_rebind._offer_reset(context, disclose=disclose) == "reset"
+
+
+def say_change(attempt: dict) -> None:
+    """What came with the binding, for an Agent, which was not asked. A person has read both in the question."""
+    if organization := attempt.get("organization"):
+        print(TEXT["belongs"].format(organization=organization))
+    if replaces := attempt.get("replaces"):
+        print(TEXT["moved"].format(computer=replaces))
+
+
+def say_standing(host: str, email: str, *, started: bool) -> int:
+    from vibe import cli
+
+    if not started:
+        print(TEXT["start_failed"], file=sys.stderr)
+        return 1
+    print()
+    if not remote_rebind.read_state()[1]:
+        if remote_rebind._remote_access_disabled():
+            # A setting, not a failure: `vibe remote start` would refuse it.
+            remote_rebind._say("remote_disabled")
+            print("\n".join(cli._remote_disabled_lines()))
+            return 0
+        print(TEXT["tunnel_not_running"], file=sys.stderr)
+        return 1
+    print(TEXT["ready"].format(host=host, email=email))
+    return 0

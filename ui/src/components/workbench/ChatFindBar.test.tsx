@@ -32,7 +32,7 @@ describe('ChatFindBar', () => {
       />,
     );
 
-    const input = screen.getByLabelText('Find in chat');
+    const input = screen.getByLabelText('Find in conversation');
     expect(screen.getByTestId('chat-find-count').textContent).toBe('3 / 12');
 
     fireEvent.keyDown(input, { key: 'Enter' });
@@ -68,7 +68,7 @@ describe('ChatFindBar', () => {
       />,
     );
 
-    const input = screen.getByLabelText('Find in chat') as HTMLInputElement;
+    const input = screen.getByLabelText('Find in conversation') as HTMLInputElement;
     fireEvent.compositionStart(input);
     fireEvent.change(input, { target: { value: 'fa' } });
     fireEvent.change(input, { target: { value: 'fabu' } });
@@ -104,7 +104,7 @@ describe('ChatFindBar', () => {
     expect(prev.disabled).toBe(true);
     expect(next.disabled).toBe(true);
 
-    const input = screen.getByLabelText('Find in chat');
+    const input = screen.getByLabelText('Find in conversation');
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onStep).not.toHaveBeenCalled();
   });
@@ -131,7 +131,7 @@ describe('ChatFindBar', () => {
 
     expect(screen.queryByText('No matches')).toBeNull();
     expect(screen.getByRole('alert').textContent).toContain('Search failed');
-    const input = screen.getByLabelText('Find in chat') as HTMLInputElement;
+    const input = screen.getByLabelText('Find in conversation') as HTMLInputElement;
     expect(input.value).toBe('retention');
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));

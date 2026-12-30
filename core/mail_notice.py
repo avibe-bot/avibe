@@ -194,7 +194,8 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
         }),
     ))
     if failed:
-        text = mail_failure_notice_text(count)
+        arrived = mail_failures.arrived(conn, bot)
+        text = mail_failure_notice_text(count - arrived, arrived)
     else:
         outside, unproven = _unread_outside(conn, bot)
         text = mail_notice_text(count, outside=outside, unproven=unproven)

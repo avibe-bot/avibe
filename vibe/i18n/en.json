@@ -292,7 +292,7 @@
       "title": "Nothing here yet",
       "body": "Ask your agent in the chat to build this Show Page. It appears here automatically once it is ready.",
       "label": "Send this in the chat:",
-      "request": "Please visualize this session as a Show Page.",
+      "request": "Please visualize this conversation as a Show Page.",
       "copy": "Copy",
       "copied": "Copied"
     },
@@ -1736,6 +1736,7 @@
     "blockerJoiner": ", "
   },
   "remote_access": {
+    "boundByAgent": "This computer is now bound to the avibe.bot account {email}. On other devices, open https://{host} and sign in with that account. An Agent running on this computer, such as Claude Code, asked for this, and you were not asked again here. That account owns this Avibe and can open everything in it. If it is not your account, unbind it at once: in Devices, under Connection, or with vibe remote reset in this computer's terminal.",
     "browser_extension_device_name": "Browser extension",
     "address_retired": {
       "line": "This Avibe has a new address. People who can access it can open it after signing in at avibe.bot."

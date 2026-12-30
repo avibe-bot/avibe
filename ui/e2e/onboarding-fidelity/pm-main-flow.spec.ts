@@ -55,6 +55,7 @@ for (const [width,chosen] of [[1200,"claude"],[390,"claude"],[1200,"codex"]] as 
     return answer({ok:true,backend:b,enabled:b!=='opencode',installed:true,supply_mode:'hub',auth:'api_key',application:'applied',ready,entry_eligible:ready});
    }
    if(path==='/api/projects')return answer({ok:true,projects:[]});
+   if(path==='/api/topic-list')return answer({projects:[],root:{rows:[],total:0,next:null,unread:0},open:{},unread_projects:{}});
    if(path==='/api/scopes')return answer({ok:true,scopes:[]});
    if(path==='/api/inbox')return answer({sessions:[],next_cursor:null,unread_by_session:{},unread_total:0,unread_sessions:0});
    if(path==='/api/events')return route.fulfill({status:204});

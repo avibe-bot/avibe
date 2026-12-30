@@ -31,6 +31,8 @@ from typing import NamedTuple, Optional
 
 from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 
+from core.media_types import registered_image_formats
+
 #: The longest side an image is sent with: Anthropic's per-image limit for a request with more than 20 images, and
 #: the resize default of Pi's ``read``. Providers scale larger images down before the model reads them in any case.
 MAX_IMAGE_SIDE = 2000
@@ -65,7 +67,7 @@ def fit_image(raw: bytes, mime_type: str, jpeg_deadline: float | None = None) ->
     """``raw`` as a request sends it. Blocking: call it off the event loop."""
 
     try:
-        image = Image.open(io.BytesIO(raw))
+        image = Image.open(io.BytesIO(raw), formats=registered_image_formats())
     except Image.DecompressionBombError:
         return LoadedImage(None, mime_type, _omitted_note(None))
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError):
@@ -113,7 +115,7 @@ def png_upload(raw: bytes) -> tuple[bytes, str | None] | None:
         return None
     try:
         # Reading EXIF can decode the PNG. Keep that within the same peak-memory bound as fit_image.
-        with _DOWNSCALE_LOCK, Image.open(io.BytesIO(raw)) as source:
+        with _DOWNSCALE_LOCK, Image.open(io.BytesIO(raw), formats=("PNG",)) as source:
             if not _can_optimize_png(source, raw, "image/png", model_copy=True):
                 return None
             if source.getexif().get(ExifTags.Base.Orientation) not in (None, 1):
@@ -124,7 +126,7 @@ def png_upload(raw: bytes) -> tuple[bytes, str | None] | None:
         # Use exactly the pixels the existing provider fit chose, including its resize and alpha handling.
         with _DOWNSCALE_LOCK:
             fitted = base64.b64decode(baseline.data)
-            with Image.open(io.BytesIO(fitted)) as image:
+            with Image.open(io.BytesIO(fitted), formats=registered_image_formats(("PNG", "WEBP"))) as image:
                 mode = "RGBA" if image.has_transparency_data else "RGB"
                 with image.convert(mode) as pixels:
                     out = io.BytesIO()

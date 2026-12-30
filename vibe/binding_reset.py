@@ -385,6 +385,8 @@ def _advance(record, *, open_source=None):
                     cfg.save()
             journal.retire_version(record.get('connection_file'))
     elif phase == 'artifacts':
+        from core import binding_notice
+        from vibe import remote_login_agent
         from vibe.browser_channel_identity import _key_path as browser_key_path
         from vibe.mail_identity import mail_key_path
 
@@ -392,7 +394,8 @@ def _advance(record, *, open_source=None):
             cfg = local._config()
             _verify_stage(record, cfg)
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
-                         binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path()):
+                         binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path(),
+                         binding_notice._path(), remote_login_agent._path()):
                 path.unlink(missing_ok=True)
             for path in mail_key_path().parent.glob("mail-key-list-*"):  # Public, only large: no reset waits for it.
                 with suppress(OSError):
@@ -450,12 +453,13 @@ def _released_reset_health(release, store, path):
 
 
 def _require_local_terminal():
+    from core.caller_context import started_by_avibe
     from vibe.authorization import current_invocation_authority
     from vibe.cli import _cli_invocation_authority
     from vibe.ui_request_context import has_request_context
 
     if (current_invocation_authority() is not None or has_request_context() or _cli_invocation_authority() is not None
-            or not sys.stdin.isatty() or not sys.stdout.isatty()):
+            or started_by_avibe() or not sys.stdin.isatty() or not sys.stdout.isatty()):
         raise ClaimError('local_operator_required')
 
 

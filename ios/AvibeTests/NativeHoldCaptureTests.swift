@@ -3455,6 +3455,349 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(deactivations, 0)
         XCTAssertEqual(categoryRestores, 0)
     }
+
+    func testVoiceRequestPermissionCapabilityAndGate() async throws {
+        XCTAssertEqual(NativeShellMetadata.capabilities["voicePermissionRequest"], 1)
+        XCTAssertEqual(
+            NativeBridgeMethod(rawValue: "voice.requestPermission"),
+            .voiceRequestPermission
+        )
+
+        let marked = #"<!doctype html><meta name="avibe-voice-consent" content="1"><iframe id="child" srcdoc="<p>x</p>"></iframe>"#
+        let unmarkedWorkbench = #"<!doctype html><link rel="manifest" href="/manifest.webmanifest"><div id="root"></div>"#
+        let showPage = #"<!doctype html><title>Show</title>"#
+
+        var state: NativeVoicePermissionRequester.State = .prompt
+        var askCount = 0
+        let requester = NativeVoicePermissionRequester(
+            currentState: { state },
+            isActive: { true },
+            isCovered: { false },
+            askSystem: { completion in
+                askCount += 1
+                state = .granted
+                completion(true)
+            }
+        )
+
+        // Foreign origin, unmarked Workbench, Show Page, and subframe cannot ask.
+        for (base, html, expected) in [
+            ("https://elsewhere.example/chat", marked, "forbidden"),
+            ("https://instance-one.example/chat", unmarkedWorkbench, "consent"),
+            ("https://instance-one.example/show/demo", showPage, "consent"),
+        ] {
+            let webView = WKWebView(
+                frame: .zero,
+                configuration: NativeBridgeConfiguration.make(
+                    instanceOrigin: instance,
+                    setOuterScrollLocked: { _, _ in false },
+                    voicePermission: requester
+                )
+            )
+            let loader = FixtureDocumentLoadProbe()
+            webView.navigationDelegate = loader
+            try await loader.loadHTML(html, baseURL: URL(string: base)!, in: webView)
+            let result = try await webView.callAsyncJavaScript(
+                """
+                const raw = (method, params) => window.webkit.messageHandlers.avibeNative
+                  .postMessage({ method, params })
+                  .then((reply) => (reply.ok ? reply.result.state : (reply.error.code === "failed" ? reply.error.message : reply.error.code)));
+                if (!window.avibeNative) return await raw("voice.requestPermission", {});
+                try {
+                  const answer = await window.avibeNative.call("voice.requestPermission");
+                  return answer.state;
+                } catch (error) {
+                  return error.code === "failed" ? error.message : error.code;
+                }
+                """,
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            )
+            XCTAssertEqual(result as? String, expected, base)
+        }
+        XCTAssertEqual(askCount, 0)
+
+        // Marked instance document: rejects parameters, rejects subframes, allows parameterless call.
+        let webView = WKWebView(
+            frame: .zero,
+            configuration: NativeBridgeConfiguration.make(
+                instanceOrigin: instance,
+                setOuterScrollLocked: { _, _ in false },
+                voicePermission: requester
+            )
+        )
+        let loader = FixtureDocumentLoadProbe()
+        webView.navigationDelegate = loader
+        try await loader.loadHTML(marked, baseURL: URL(string: "https://instance-one.example/chat")!, in: webView)
+        let outcomes = try await webView.callAsyncJavaScript(
+            """
+            const call = (params) => window.avibeNative.call("voice.requestPermission", params).then(
+              (result) => result.state,
+              (error) => (error.code === "failed" ? error.message : error.code),
+            );
+            const badParams = await call({ extra: true });
+            const subframe = await document.getElementById("child").contentWindow.webkit.messageHandlers.avibeNative
+              .postMessage({ method: "voice.requestPermission", params: {} })
+              .then((reply) => (reply.ok ? reply.result.state : reply.error.code));
+            const cap = window.avibeNative.capabilities.voicePermissionRequest;
+            const granted = await window.avibeNative.call("voice.requestPermission").then((r) => r.state);
+            const again = await call({});
+            return JSON.stringify([cap, badParams, subframe, granted, again]);
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        XCTAssertEqual(outcomes as? String, #"[1,"invalid_argument","forbidden","granted","granted"]"#)
+        XCTAssertEqual(askCount, 1)
+    }
+
+    func testVoiceRequestPermissionRespectsStateForegroundAppLockAndCoalescing() async throws {
+        // 1. Already granted or denied never prompts.
+        var askCount = 0
+        for terminal in [NativeVoicePermissionRequester.State.granted, .denied] {
+            let requester = NativeVoicePermissionRequester(
+                currentState: { terminal },
+                isActive: { true },
+                isCovered: { false },
+                askSystem: { completion in
+                    askCount += 1
+                    completion(true)
+                }
+            )
+            let answer = await withCheckedContinuation { continuation in
+                requester.request { continuation.resume(returning: $0) }
+            }
+            XCTAssertEqual(answer, terminal)
+        }
+        XCTAssertEqual(askCount, 0)
+
+        // 2. Inactive or App-Lock-covered returns `.prompt` without asking.
+        var active = false
+        let appLock = FakeVoiceAppLockBridge()
+        appLock.isCovered = false
+        let stateBox = { NativeVoicePermissionRequester.State.prompt }
+        let gatedRequester = NativeVoicePermissionRequester(
+            currentState: stateBox,
+            isActive: { active },
+            isCovered: { false },
+            askSystem: { completion in
+                askCount += 1
+                completion(true)
+            }
+        )
+        let webView = WKWebView(
+            frame: .zero,
+            configuration: NativeBridgeConfiguration.make(
+                instanceOrigin: instance,
+                setOuterScrollLocked: { _, _ in false },
+                appLock: appLock,
+                voicePermission: gatedRequester
+            )
+        )
+        let loader = FixtureDocumentLoadProbe()
+        webView.navigationDelegate = loader
+        try await loader.loadHTML(
+            #"<!doctype html><meta name="avibe-voice-consent" content="1"><title>t</title>"#,
+            baseURL: instance.url,
+            in: webView
+        )
+        let inactiveResult = try await webView.callAsyncJavaScript(
+            #"return (await window.avibeNative.call("voice.requestPermission")).state;"#,
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        XCTAssertEqual(inactiveResult as? String, "prompt")
+
+        active = true
+        appLock.isCovered = true
+        let lockedResult = try await webView.callAsyncJavaScript(
+            #"return (await window.avibeNative.call("voice.requestPermission")).state;"#,
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        XCTAssertEqual(lockedResult as? String, "prompt")
+        XCTAssertEqual(askCount, 0)
+
+        // 3. Concurrent calls coalesce onto one question even after the App goes `.inactive`
+        //    and App Lock covers the snapshot while the system alert is presented.
+        for finalState in [NativeVoicePermissionRequester.State.granted, .denied] {
+            // 3a. Deterministic direct coalescing proof: second call joins while
+            //     `isActive == false` and `isCovered == true`, neither resolves until
+            //     the single system completion fires.
+            var directState: NativeVoicePermissionRequester.State = .prompt
+            var directActive = true
+            var directCovered = false
+            var directPrompts = 0
+            var directCompletion: (@Sendable (Bool) -> Void)?
+            let directCoalescer = NativeVoicePermissionRequester(
+                currentState: { directState },
+                isActive: { directActive },
+                isCovered: { directCovered },
+                askSystem: { completion in
+                    directPrompts += 1
+                    directActive = false
+                    directCovered = true
+                    directCompletion = completion
+                }
+            )
+            var firstAnswer: NativeVoicePermissionRequester.State?
+            var secondAnswer: NativeVoicePermissionRequester.State?
+            directCoalescer.request { firstAnswer = $0 }
+            XCTAssertEqual(directPrompts, 1)
+            XCTAssertFalse(directActive)
+            XCTAssertTrue(directCovered)
+            directCoalescer.request { secondAnswer = $0 }
+            XCTAssertEqual(directPrompts, 1, "second call during .inactive/.covered prompt must coalesce")
+            XCTAssertNil(firstAnswer)
+            XCTAssertNil(secondAnswer)
+            directState = finalState
+            directCompletion?(finalState == .granted)
+            for _ in 0..<50 where firstAnswer == nil || secondAnswer == nil {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(firstAnswer, finalState)
+            XCTAssertEqual(secondAnswer, finalState)
+
+            // 3b. End-to-end WKWebView bridge proof with concurrent JS calls.
+            var current: NativeVoicePermissionRequester.State = .prompt
+            var isAppActive = true
+            let lock = FakeVoiceAppLockBridge()
+            lock.isCovered = false
+            var prompts = 0
+            var pendingCompletion: (@Sendable (Bool) -> Void)?
+            let coalescer = NativeVoicePermissionRequester(
+                currentState: { current },
+                isActive: { isAppActive },
+                isCovered: { lock.isCovered },
+                askSystem: { completion in
+                    prompts += 1
+                    isAppActive = false
+                    lock.isCovered = true
+                    pendingCompletion = completion
+                }
+            )
+            let concurrentView = WKWebView(
+                frame: .zero,
+                configuration: NativeBridgeConfiguration.make(
+                    instanceOrigin: instance,
+                    setOuterScrollLocked: { _, _ in false },
+                    appLock: lock,
+                    voicePermission: coalescer
+                )
+            )
+            let concurrentLoader = FixtureDocumentLoadProbe()
+            concurrentView.navigationDelegate = concurrentLoader
+            try await concurrentLoader.loadHTML(
+                #"<!doctype html><meta name="avibe-voice-consent" content="1"><title>t</title>"#,
+                baseURL: instance.url,
+                in: concurrentView
+            )
+
+            _ = try await concurrentView.callAsyncJavaScript(
+                """
+                window.__firstReq = window.avibeNative.call("voice.requestPermission");
+                return "started";
+                """,
+                arguments: [:], in: nil, contentWorld: .page
+            )
+            for _ in 0..<50 where pendingCompletion == nil {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(prompts, 1)
+            XCTAssertFalse(isAppActive)
+            XCTAssertTrue(lock.isCovered)
+
+            let resolveTask = Task { @MainActor in
+                try await Task.sleep(nanoseconds: 300_000_000)
+                XCTAssertEqual(prompts, 1, "second bridge call during .inactive/.covered prompt must coalesce")
+                current = finalState
+                pendingCompletion?(finalState == .granted)
+            }
+
+            let joined = try await concurrentView.callAsyncJavaScript(
+                """
+                const second = window.avibeNative.call("voice.requestPermission");
+                const [a, b] = await Promise.all([window.__firstReq, second]);
+                return JSON.stringify([a.state, b.state]);
+                """,
+                arguments: [:], in: nil, contentWorld: .page
+            )
+            try await resolveTask.value
+            XCTAssertEqual(prompts, 1)
+            XCTAssertEqual(joined as? String, #"["\#(finalState.rawValue)","\#(finalState.rawValue)"]"#)
+        }
+    }
+
+    func testDebugLockdownModeHookSetsWebpagePreferencesAndPreservesNativeBridge() async throws {
+        #if DEBUG
+        let suiteName = "bot.avibe.ios.tests.lockdown.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let defaultConfig = WKWebViewConfiguration()
+        XCTAssertFalse(DebugLockdownMode.isEnabled(defaults: defaults))
+        DebugLockdownMode.apply(to: defaultConfig, defaults: defaults)
+        XCTAssertFalse(defaultConfig.defaultWebpagePreferences.isLockdownModeEnabled)
+
+        defaults.set(1, forKey: "AvibeLockdownMode")
+        XCTAssertTrue(DebugLockdownMode.isEnabled(defaults: defaults))
+        let lockedConfig = NativeBridgeConfiguration.make(
+            instanceOrigin: instance,
+            setOuterScrollLocked: { _, _ in false }
+        )
+        DebugLockdownMode.apply(to: lockedConfig, defaults: defaults)
+        XCTAssertTrue(lockedConfig.defaultWebpagePreferences.isLockdownModeEnabled)
+
+        // Verify on the real simulator WebKit engine that Lockdown Mode removes
+        // navigator.mediaDevices while window.avibeNative and voice.requestPermission stay intact.
+        let webView = WKWebView(frame: .zero, configuration: lockedConfig)
+        let loader = FixtureDocumentLoadProbe()
+        webView.navigationDelegate = loader
+        try await loader.loadHTML(
+            #"<!doctype html><meta name="avibe-voice-consent" content="1"><title>t</title>"#,
+            baseURL: instance.url,
+            in: webView
+        )
+        let probe = try await webView.callAsyncJavaScript(
+            """
+            return JSON.stringify({
+              mediaDevices: typeof navigator.mediaDevices !== "undefined",
+              audioContext: typeof window.AudioContext !== "undefined" || typeof window.webkitAudioContext !== "undefined",
+              locks: typeof navigator.locks !== "undefined",
+              indexedDB: typeof window.indexedDB !== "undefined",
+              mediaRecorder: typeof window.MediaRecorder !== "undefined",
+              cryptoSubtle: Boolean(window.crypto && window.crypto.subtle),
+              webSocket: typeof window.WebSocket !== "undefined",
+              nativeCap: window.avibeNative ? window.avibeNative.capabilities.voicePermissionRequest : 0,
+            });
+            """,
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        let json = try XCTUnwrap(probe as? String)
+        let dict = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        )
+        print(
+            "[lockdown-apis] mediaDevices=\(dict["mediaDevices"] ?? "?") "
+                + "audioContext=\(dict["audioContext"] ?? "?") "
+                + "locks=\(dict["locks"] ?? "?") "
+                + "indexedDB=\(dict["indexedDB"] ?? "?") "
+                + "mediaRecorder=\(dict["mediaRecorder"] ?? "?") "
+                + "cryptoSubtle=\(dict["cryptoSubtle"] ?? "?") "
+                + "webSocket=\(dict["webSocket"] ?? "?") "
+                + "nativeCap=\(dict["nativeCap"] ?? "?")"
+        )
+        XCTAssertEqual(dict["mediaDevices"] as? Bool, false)
+        XCTAssertEqual(dict["nativeCap"] as? Int, 1)
+        #endif
+    }
+}
+
+@MainActor
+private final class FakeVoiceAppLockBridge: AppLockBridging {
+    var isCovered = false
+    func status() -> [String: Any] { [:] }
+    func setPolicy(_ policy: AppLockPolicy) async -> [String: Any] { ["ok": true] }
 }
 
 @MainActor

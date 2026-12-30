@@ -358,14 +358,14 @@ describe('RoutingConfigPanel Bot binding selector', () => {
       requireBind: true,
       requireMention: true,
       expected:
-        '绑定用户在这个话题里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。',
+        '绑定用户在这个 Telegram 话题里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。',
     },
     {
       scopeKind: 'topic' as const,
       requireBind: false,
       requireMention: false,
       expected:
-        '这个话题里任何人说的话，都进阿橙的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。',
+        '这个 Telegram 话题里任何人说的话，都进阿橙的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。',
     },
   ])(
     'puts the live-value sentence behind the ⓘ popover beside 仅绑定用户 for $scopeKind with requireBind=$requireBind and requireMention=$requireMention',
@@ -1155,7 +1155,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
-        '绑定用户在这个话题里 @ 市场研究员的话，都进它的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。',
+        '绑定用户在这个 Telegram 话题里 @ 市场研究员的话，都进它的同一个对话；标为管理员的用户会被当作所有者。对其他人，它知道说话的不是你，帮到什么程度由它判断。请你教它该如何行事。',
       ),
     ).toBeTruthy();
     await userEvent.keyboard('{Escape}');
@@ -1164,7 +1164,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     api.patchScopeSettings.mockRejectedValueOnce(new ApiError('conflict', 409, 'settings_conflict'));
     await userEvent.click(screen.getAllByRole('radio', { name: 'Agent' })[1]);
     await waitFor(() =>
-      expect(toast).toHaveBeenCalledWith('这个话题的设置已在别处变更，已重新加载，请再选一次。', 'error'),
+      expect(toast).toHaveBeenCalledWith('这个 Telegram 话题的设置已在别处变更，已重新加载，请再选一次。', 'error'),
     );
   });
 

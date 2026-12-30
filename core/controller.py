@@ -26,6 +26,7 @@ from config.v2_config import (
     enabled_agent_backends,
 )
 from modules.im import BaseIMClient, MessageContext, IMFactory
+from modules.im.base import INBOUND_ROOM
 from modules.im.multi import MultiIMClient
 from modules.agent_router import AgentRouter
 from modules.agents.service import AgentService
@@ -486,6 +487,7 @@ class Controller:
         # binds the routing-context builder + exposes the gate endpoints; the gate,
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
+        from core.mail_comes_down import FromAvibes
         from core.mail_exchange_work import ExchangeWork
         from core.mail_fetch import LargeFiles
         from core.mail_goes_up_lane import GoesUp
@@ -520,6 +522,7 @@ class Controller:
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES, LargeFiles(self.mail_exchange)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_UP, GoesUp(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_DOWN, FromAvibes(self.mail_exchange)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_SENDING, OutgoingMail(self.mail_exchange)),
         ]
         # The internal server publishes the Session gate before waiting on this
@@ -1274,24 +1277,54 @@ class Controller:
 
         return _wrapped
 
+    def _behind_stops(self):
+        """Keep a message behind a Stop said just before it in the same room by the same person: taken into the Turn that is
+        being stopped, it could be lost. The adapter hands both over in their order and returns, so the order is kept here,
+        where neither hangs on the app's connection."""
+        stopping: dict[tuple[str, str], set[asyncio.Future]] = {}
+
+        async def _in_order(room, is_stop, work):
+            from core.session_turns import SessionTurnManager
+
+            if not is_stop:
+                ahead = tuple(stopping.get(room, ()))  # Those that came before it: a later Stop is meant for this one too.
+                await self._await_runtime_owner_recovery()  # A Stop may be waiting for it as well: its time counts from there.
+                if ahead:
+                    await asyncio.wait(ahead, timeout=SessionTurnManager.END_ANSWER_SECONDS)
+                return await work()
+            stopped = asyncio.get_running_loop().create_future()
+            stopping.setdefault(room, set()).add(stopped)
+            try:
+                return await work()
+            finally:
+                stopped.set_result(None)
+                stopping[room].discard(stopped)
+                if not stopping[room]:
+                    del stopping[room]
+
+        return _in_order
+
     def _dispatch_im_message_to_controller_loop(
         self,
         callback,
         *,
         wait_for_owner_recovery: bool = False,
     ):
-        tracked_platforms = {"telegram", "wechat"}
+        tracked_platforms = {"telegram", "wechat"}  # Their adapters wait for each message, and so keep the order themselves.
+        in_order = self._behind_stops()
 
-        async def _wrapped(context, *args, **kwargs):
+        async def _wrapped(context, text, *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    return await self._invoke_inbound(callback, context, *args, **kwargs)
-                return await callback(context, *args, **kwargs)
+                    return await self._invoke_inbound(callback, context, text, *args, **kwargs)
+                return await callback(context, text, *args, **kwargs)
 
             platform = self._platform_for_im_callback_context(context)
             if platform in tracked_platforms:
                 return await self._run_on_controller_loop(_invoke)
-            self._schedule_controller_callback(_invoke)
+            room = INBOUND_ROOM.get() or f"{context.channel_id}:{context.thread_id or ''}:{context.user_id}"
+            # The Stop is noted at its first step, before it waits for a recovery that the next message may find done.
+            self._schedule_controller_callback(in_order, (platform, room), BaseIMClient.is_stop_word(context, text), _invoke)
             return None
 
         return _wrapped
@@ -1594,37 +1627,49 @@ class Controller:
             self.folder_monitor = FolderMonitor(self)
         await self._restore_active_polls(workbench_platforms)
         self._log_startup_phase("restore_active_polls", restore_started_at)
-        recovery_started_at = time.monotonic()
+        session_turns = getattr(self, "session_turns", None)
+        hold_startup_dispatches = getattr(session_turns, "hold_startup_dispatches", None)
+        release_startup_dispatches = getattr(session_turns, "release_startup_dispatches", None)
+        if callable(hold_startup_dispatches):
+            hold_startup_dispatches()
         try:
-            await self._recover_runtime_owners()
-        except Exception:
-            self.request_shutdown("runtime owner recovery failed")
+            recovery_started_at = time.monotonic()
+            try:
+                await self._recover_runtime_owners()
+            except Exception:
+                self.request_shutdown("runtime owner recovery failed")
+                raise
+            self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
+
+            agent_service = getattr(self, "agent_service", None)
+            codex_agent = getattr(agent_service, "agents", {}).get("codex")
+            prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
+            if callable(prepare_codex_hub):
+                try:
+                    await prepare_codex_hub()
+                except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
+                    logger.warning("Codex Hub model catalog preparation failed: %s", exc)
+
+            # --- everything above must have succeeded for the service to be up ---
+            # A no-op in any process that does not hold the service lock, so the
+            # embedded and test paths that run a controller are unaffected.
+            # Recovery releases serve() to bind. Publishing immediately can beat
+            # uvicorn's registration of that socket on this very loop. IPC remains
+            # best effort: failure (or no listener at all) must not veto startup.
+            listener = getattr(self, "_internal_server_task", None)
+            if listener is not None and not listener.done():
+                try:
+                    await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
+                except Exception as exc:
+                    logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                if callable(release_startup_dispatches):
+                    release_startup_dispatches()
+                return
+        except BaseException:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
             raise
-        self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
-
-        agent_service = getattr(self, "agent_service", None)
-        codex_agent = getattr(agent_service, "agents", {}).get("codex")
-        prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
-        if callable(prepare_codex_hub):
-            try:
-                await prepare_codex_hub()
-            except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
-                logger.warning("Codex Hub model catalog preparation failed: %s", exc)
-
-        # --- everything above must have succeeded for the service to be up ---
-        # A no-op in any process that does not hold the service lock, so the
-        # embedded and test paths that run a controller are unaffected.
-        # Recovery releases serve() to bind. Publishing immediately can beat
-        # uvicorn's registration of that socket on this very loop. IPC remains
-        # best effort: failure (or no listener at all) must not veto startup.
-        listener = getattr(self, "_internal_server_task", None)
-        if listener is not None and not listener.done():
-            try:
-                await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
-            except Exception as exc:
-                logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
-        if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
-            return
 
         readiness_started_at = time.monotonic()
         self._publish_readiness_unless_im_runtime_failed()
@@ -1632,6 +1677,11 @@ class Controller:
             self._log_startup_phase("ready", readiness_started_at)
         except Exception:
             logger.exception("Failed to log startup readiness phase")
+        try:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
+        except Exception:
+            logger.exception("Failed to release startup recovery dispatches")
         try:
             # Accept, read and reply span multiple loop turns. Leave a probe
             # interval free of optional imports and first-tick work, without
@@ -1753,6 +1803,15 @@ class Controller:
                 self.storage_notice_task = asyncio.create_task(deliver_storage_notices(self._t))
         except Exception as e:
             logger.error("Failed to start the storage notice delivery: %s", e, exc_info=True)
+
+        try:
+            # Said once after an Agent outside Avibe had this computer bound, if it could not be said then.
+            if await self._startup_owner() and getattr(self, "binding_notice_task", None) is None:
+                from core import binding_notice
+
+                self.binding_notice_task = asyncio.create_task(binding_notice.deliver(self._t))
+        except Exception as e:
+            logger.error("Failed to start the binding notice delivery: %s", e, exc_info=True)
 
         try:
             if await self._startup_owner():

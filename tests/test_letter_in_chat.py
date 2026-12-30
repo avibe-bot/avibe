@@ -104,6 +104,21 @@ async def test_one_it_wrote_itself_and_a_strangers(talk, letters, kind, told):  
     assert not any(TITLE in line or WORDS in line for line in lines)
 
 
+@pytest.mark.parametrize("state, reason, told", [
+    ("files", None, "(not sent yet: `vibe outbox` says how far its files are, and why if they stopped)]"),
+    ("failed", "file_changed", "(not sent: `vibe outbox --all` says why)]"), ("taken", None, '"film.mov"]')])
+async def test_of_one_with_files_the_partner_hears_whether_it_went(talk, letters, state, reason, told):  # noqa: F811
+    from core.mail_enclosed import Enclosed, ours, sum43, written
+
+    engine, owner, wakes = talk[0], letters.people("owner"), talk[2]
+    quote = letters("L1", 57, sent=True, words=written("", [Enclosed("film.mov", 5, sum43(bytes(32)))]), enclosed=ours([("film.mov", 5)]))
+    with engine.begin() as conn:
+        conn.execute(models.mail_outbox.update().values(state=state, reason=reason))
+    _say(owner, "ses_main", "Look", "k", quote)
+    lines = await asyncio.to_thread(_read, engine, wakes[-1:])
+    assert 'quotes your letter wang@harbor/57 "film.mov"' in lines[0] and lines[0].endswith(told), lines[0]
+
+
 async def test_junk_another_partners_and_one_from_before_this_pairing_are_not_taken(talk, letters):  # noqa: F811
     engine, owner, wakes = talk[0], letters.people("owner"), talk[2]
     before = dict(letters.scope, local_instance_id="earlier")

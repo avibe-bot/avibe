@@ -57,7 +57,6 @@ import {
   updatePendingTopicRoute,
   updatePendingTopicStagedFiles,
 } from '@/lib/pendingTopicCreate';
-import { tellTopicListSwitch } from '@/lib/topicList/switchStore';
 import { ChatPage } from '../ChatPage';
 import { DeferredMentionEditor } from '../deferredMentionEditor';
 import { RedirectNewTopic } from './RedirectNewTopic';
@@ -315,20 +314,19 @@ describe('pendingTopicCreate + RedirectNewTopic', () => {
     expect(window.sessionStorage.getItem(storageKey)).toBeNull();
   });
 
-  it('redirects legacy /topics/new links into immediate /chat/<pending> creation, or / when disabled', async () => {
+  it('redirects legacy /topics/new links into immediate /chat/<pending> creation, or / when reader cannot chat', async () => {
     const createSession = vi.fn(async () => makeSession('top_from_link'));
     const discardEmptySession = vi.fn(async () => ({ ok: true, deleted: true }));
     const api = { createSession, discardEmptySession } as unknown as ApiContextType;
 
-    const wrap = (topicList: boolean, node: React.ReactNode) => (
+    const wrap = (canChat: boolean, node: React.ReactNode) => (
       <InstanceAuthorizationContext.Provider
         value={{
           remote: false,
           instanceKind: 'local',
           instanceRole: 'owner',
-          capabilities: FULL_CAPABILITIES,
+          capabilities: { ...FULL_CAPABILITIES, can_chat: canChat },
           readerPrincipal: 'local',
-          topicList,
           reviseLatest: false,
           letters: false,
         }}
@@ -398,7 +396,6 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     Range.prototype.getClientRects = () =>
       ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
     await DeferredMentionEditor.preload();
-    tellTopicListSwitch(true);
     await forgetLocalSnapshots();
     setLocalSnapshotPrincipal('local');
     document.cookie = 'vibe_csrf_token=test-csrf';
@@ -408,7 +405,6 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
   afterEach(async () => {
     cleanup();
     globalThis.fetch = realFetch;
-    tellTopicListSwitch(false);
     await forgetLocalSnapshots();
     vi.restoreAllMocks();
   });
@@ -422,7 +418,6 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
           instanceRole: 'owner',
           capabilities: FULL_CAPABILITIES,
           readerPrincipal: 'local',
-          topicList: true,
           reviseLatest: false,
           letters: false,
         }}

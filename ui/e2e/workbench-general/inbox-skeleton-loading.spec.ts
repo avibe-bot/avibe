@@ -68,6 +68,10 @@ test('home sidebar keeps its synchronous first-read skeleton', async ({ page }) 
     await pending;
     await route.fulfill({ json: { projects: [], sessions: {} } });
   });
+  await page.route('**/api/topic-list**', async (route) => {
+    await pending;
+    await route.fulfill({ json: { projects: [], root: { rows: [], total: 0, next: null, unread: 0 }, open: {}, unread_projects: {} } });
+  });
   await page.route('**/api/projects**', async (route) => {
     await pending;
     await route.fulfill({ json: { projects: [], sessions: {} } });

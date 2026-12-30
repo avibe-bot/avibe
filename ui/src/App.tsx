@@ -1,3 +1,6 @@
+import { AppBodyLoading } from './apps/AppBodyLoading';
+import { isStandaloneAppRoutePath, isStandaloneAppTab } from './apps/appLaunch';
+import { useStandaloneAppTab } from './context/StandaloneAppTabContext';
 import { useAppLaunch } from './apps/useAppLaunch';
 import {
   createBrowserRouter,
@@ -174,7 +177,6 @@ import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/s
 import { installNavigationMotion } from './lib/navigationMotion';
 import { VoiceInputFallbackNotice } from './components/voice/VoiceInputFallbackNotice';
 import { withCopy } from './i18n/surfaceCopy';
-import { applyTopicListCopySync, isTopicListCopyEnabled, preloadTopicListCopy } from './i18n/topicList';
 
 const LegacySettingsRedirectRoute = ({ to }: { to: string }) => {
   const { hash } = useLocation();
@@ -383,6 +385,9 @@ function authorityOf(session: SessionInfo | null): string {
     return JSON.stringify(session, (key, value: unknown) => {
         // Experimental UI switches turn over in the mounted shell, with what stands in an input.
         if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
+        // On a local owner session, clearing or changing a binding only updates instance_kind
+        // while local owner capabilities stay unchanged; update context in place without remounting open dialogs.
+        if (key === 'instance_kind' && !session.remote) return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
@@ -420,6 +425,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const startupGateTimedOutRef = useRef(false);
     const location = useLocation();
     const guardTarget = location.pathname + location.search;
+    const [standaloneAppTab] = useState(() => isNativeAppWindow() || isStandaloneAppTab(location.search));
     // A cold start with a recent confirmed outcome renders the shell from it
     // right away and lets the first check below confirm or tear it down
     // (docs/plans/web-ui-local-cache.md section 4.5). Without one, the guard
@@ -630,22 +636,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // flag as soon as the session answers, before the setup check).
         const behindReplay = provisionalRef.current;
 
-        const commitAuthorizationSession = (session: SessionInfo): Promise<void> | void => {
-            const applySession = () => {
-                provisionalRef.current = false;
-                setProvisional(false);
-                setAuthorizationSession(session);
-            };
-            const wantsTopicList = 'topic_list' in session && session.topic_list === true;
-            if (wantsTopicList && !isTopicListCopyEnabled()) {
-                return preloadTopicListCopy().then((loaded) => {
-                    if (superseded()) return;
-                    if (loaded) applyTopicListCopySync(true);
-                    applySession();
-                });
-            }
-            applyTopicListCopySync(wantsTopicList);
-            applySession();
+        const commitAuthorizationSession = (session: SessionInfo): void => {
+            provisionalRef.current = false;
+            setProvisional(false);
+            setAuthorizationSession(session);
         };
 
         checkRemoteAuthForPath(location.pathname, getAuthSession).then(async ({ session, loginRequired, checkSetup }) => {
@@ -653,11 +647,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             const unavailable = session.remote && session.authenticated && session.authorization_state === 'unavailable';
             // Behind a mounted shell, no verdict is not a new session: the shell keeps its own.
             if (!(behindShell && unavailable)) {
-                const pending = commitAuthorizationSession(session);
-                if (pending) {
-                    await pending;
-                    if (superseded()) return;
-                }
+                commitAuthorizationSession(session);
             } else {
                 provisionalRef.current = false;
                 setProvisional(false);
@@ -760,11 +750,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             const retryUnavailable = Boolean(authCheck?.session.remote && authCheck.session.authenticated
                 && authCheck.session.authorization_state === 'unavailable');
             if (authCheck?.session && !(behindShell && retryUnavailable)) {
-                const pending = commitAuthorizationSession(authCheck.session);
-                if (pending) {
-                    await pending;
-                    if (superseded()) return;
-                }
+                commitAuthorizationSession(authCheck.session);
             } else {
                 provisionalRef.current = false;
                 setProvisional(false);
@@ -971,7 +957,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     // show as a solid square for the whole recheck; leave the frame empty.
     const guardLoading = setupRedirectExempt
         ? null
-        : <BootSkeleton />;
+        : standaloneAppTab && isStandaloneAppRoutePath(location.pathname)
+            ? <div className="h-[var(--app-shell-h)]"><AppBodyLoading /></div>
+            : <BootSkeleton />;
 
     const effectiveGuardStatus: GuardStatus =
         guardStatus === 'service-starting' && observedReadiness.migrating
@@ -1070,6 +1058,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
 // loading state once mounted).
 const AppsRouteFallback = () => {
   const { t } = useTranslation();
+  if (useStandaloneAppTab()) return <AppBodyLoading />;
   return <div className="grid min-h-[40vh] place-items-center text-[12px] text-muted">{t('common.loading')}</div>;
 };
 

@@ -8,7 +8,7 @@ import re
 
 from sqlalchemy import case, func, select, tuple_, union_all
 
-from core import mail, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
+from core import mail, mail_comes_down, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
@@ -211,7 +211,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
         before &= theirs == conn.scalar(select(theirs).where(c.id == row.id))
     older = newest(before)
     more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
-    full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
+    full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.enclosed, c.stranger, c.subject, c.body, o.state, o.reason, o.attempted_at,
                                o.accepted_at, o.stranger.label("other_road"), not_added(book.scope).label("not_added")).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
     mine = full.route == "outgoing"
     address = (full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX)
@@ -223,8 +223,9 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
         name = mail_own.called(conn, book.scope)[friend.entry_id].get(address.split("@")[0])
     else:
         name = one.shown
+    text, files = (full.body, {}) if full.outside else mail_comes_down.on_page(conn, full, mine=mine)
     return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot), friend=dict(address=address, name=name),
-                address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
+                address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=text, **files,
                 **(sent_state(full, stranger=bool(full.other_road)) if mine else dict(state=None, reason=None, uncertain=False)),
                 older=older.id if older else None, more=more, **(dict(stranger=True) if abroad else {}),
                 **(dict(proof=json.loads(full.outside)["proof"], **mail_quiet._facts(conn, full)) if full.outside else {}))

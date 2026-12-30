@@ -505,8 +505,8 @@ never dropped.
   A provider's counter or `cost_in_usd_ticks` past its bound is refused where it is read
   (`core/agent_core/ai/hosted.py`), for the native and the proxied call alike, so it reads as absent and never
   fails a response (#2572).
-- **`TextBlock.citations`** (optional): `[{url, title?, cited_text?, start?, end?}]`, presentation only, never
-  replayed, materialized at delivery by `core/citations.py`.
+- **`TextBlock.citations`** (optional): `[{url, title?, cited_text?, start?, end?}]`, materialized at delivery by
+  `core/citations.py`. Citation objects never go back on the wire. Portable searches can use their passages (§5).
 - **`ToolResultMessage.hosted`** (optional): `{record, execution?, action?}` for a proxied search call and for every
   historical `image_generate` call (new turns write none; rows already stored still decode and render).
   - `execution` (`executor_origin`, `executor_source_id`, `executor_billing`, `cost?`) is present exactly when an
@@ -620,7 +620,7 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
 | History item | All three hold: the target hop is `native.source_id` under the identity that minted the payload (#2626); the target's origin equals the message's `origin`; and the hop's `replay` is `assumed` now | Any other target |
 | --- | --- | --- |
 | `HostedToolBlock` | `native.payload` verbatim, in place | a synthetic same-named call plus result, with the assistant message split around it. One record-to-text function renders the result. |
-| `TextBlock.citations` | not sent | not sent |
+| `TextBlock.citations` | not sent | only matching `cited_text` as plain search snippets, never citation objects |
 | Proxied search or image call (`ToolCallBlock` + `ToolResultMessage.hosted`) | ordinary tool call and result | same |
 
 - **Cross-response Anthropic completions** (§4.3) are joined before replay eligibility is decided. The earlier use
@@ -642,6 +642,15 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
   (the engine stripped xAI ciphertext for months without an error).
 - **What is lost across providers: page text.** Anthropic returns page content only as `encrypted_content`, which
   no other origin can read; OpenAI and xAI never return it. The target sees queries, titles, URLs and snippets.
+- **Portable search evidence.** For a completed `web_search` with sources but no snippets, both portable forms
+  put distinct nonblank `cited_text` passages under exact matching URLs in citation order and say whether any
+  were kept. Collapse whitespace to keep each snippet on one line. Use the response containing the result
+  (including a deferred completion) and the final answer reached through its chain of matching client results.
+  Never cross a user input or another answer, infer a passage from offsets, or add an unmatched source.
+  Existing snippets, empty results, failures and pending calls are unchanged. No stored row changes. A cached
+  older portable rendering diverges at the first affected result once per otherwise stable prefix. A search
+  already portable within a running turn can gain passages once when that answer finishes, not at each step.
+  Retained records then render identically across newer turns, reload, compaction and fork.
 - **The served-hop report carries `source`** (Model Hub contract v12), which tags `native.source_id`, authorizes
   replay, and pins in-flight continuations.
 

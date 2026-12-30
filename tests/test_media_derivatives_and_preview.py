@@ -2116,3 +2116,90 @@ def test_thumb_route_serves_converted_webp_for_avif_and_heic(tmp_path, monkeypat
             assert dl_heic.content == heic_path.read_bytes()
     finally:
         engine.dispose()
+
+
+def test_image_open_ignores_non_display_formats_across_callers(tmp_path, monkeypatch):
+    """Non-display image payloads are not opened in thumbnails, avatars, or model image helpers."""
+    import base64
+
+    from core import bots
+    from core.agent_core.ai import image_limits, image_recovery
+    from core.media_types import registered_image_formats
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    payload = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\nshowpage\n"
+    disguised = tmp_path / "picture.png"
+    disguised.write_bytes(payload)
+
+    # Confirm Pillow would otherwise identify this payload when formats= is omitted.
+    with Image.open(disguised) as raw_img:
+        assert raw_img.format == "EPS"
+
+    def _forbid_process(*_a, **_kw):
+        raise AssertionError("non-display format must not start a process")
+
+    monkeypatch.setattr(subprocess, "Popen", _forbid_process)
+    monkeypatch.setattr(subprocess, "run", _forbid_process)
+
+    # 1. Media derivative thumbnail skips non-display format without spawning anything.
+    assert media_derivatives.get_or_create_image_thumbnail(disguised, max_width=800) is None
+
+    # 2. Bot avatar upload rejects non-display format.
+    with pytest.raises(bots.BotError) as exc_info:
+        bots.scaled_avatar_png(payload)
+    assert exc_info.value.code == "bot_avatar_invalid"
+
+    # 3. Model image fitting does not decode non-display format (passes bytes through without load/spawn).
+    loaded = image_limits.fit_image(payload, "image/png")
+    assert loaded.data == base64.b64encode(payload).decode("ascii")
+    assert loaded.mime_type == "image/png"
+    assert image_limits.png_upload(payload * 600) is None
+
+    # 4. Image refusal check flags non-display format as unreadable without decoding it.
+    assert image_recovery._suspect(base64.b64encode(payload).decode("ascii"), "image/png", None, encoded_limit=False)
+
+    # 5. registered_image_formats ignores unregistered names without raising KeyError.
+    assert registered_image_formats(("PNG", "NOT_A_REGISTERED_FORMAT")) == ("PNG",)
+
+
+def test_sips_output_decoder_accepts_png_only(tmp_path, monkeypatch):
+    """The second Image.open on sips output strictly accepts PNG and rejects other formats."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
+    fake_sandbox = tmp_path / "fake_sandbox"
+    fake_sandbox.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sandbox.chmod(0o700)
+    fake_sips = tmp_path / "fake_sips"
+    fake_sips.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sips.chmod(0o700)
+    monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(fake_sandbox))
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
+
+    src = _copy_fixture("a.heic", tmp_path / "non_png_out.heic")
+    cache_dir = media_derivatives.get_media_derivatives_cache_dir()
+
+    class _OkProc:
+        def __init__(self, stdout: bytes = b""):
+            self.returncode = 0
+            self._stdout = stdout
+            self.stdout = None
+
+        def communicate(self, timeout=None):
+            return self._stdout, b""
+
+        def kill(self):
+            pass
+
+        def wait(self):
+            return 0
+
+    def _jpeg_out_popen(cmd, **_kwargs):
+        if "-g" in cmd:
+            return _OkProc(b"  pixelWidth: 240\n  pixelHeight: 120\n")
+        out_path = Path(cmd[cmd.index("--out") + 1])
+        Image.new("RGB", (240, 120), "teal").save(out_path, format="JPEG")
+        return _OkProc()
+
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _jpeg_out_popen)
+    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+    assert list(cache_dir.iterdir()) == []
