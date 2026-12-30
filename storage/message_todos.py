@@ -311,13 +311,15 @@ def _keep_time(at) -> str:
 
 
 def change(conn, context, room, mid, data, *, todo, tell=None):
-    """``tell``: says to the partner what a person has done here, given what it was before (``core.todos.changed``)."""
+    """``tell``: says to the partner what a person has done here, given what it was before (``core.todos.changed``).
+    What was taken out of the chat since can lose its mark, and gets no new one."""
     from core.reactions import target
 
     sessions.reserve_write_lock(conn)
     chat = _rooms(conn, [room], context, todo=todo).get(room)
-    if not chat or not (source := target(conn, room, mid)):
+    if not chat or not (source := target(conn, room, mid, gone=True)):
         raise LookupError
+    there = bool(target(conn, room, mid))
     if todo and chat['ended']:
         raise ValueError('topic_ended')
     if not isinstance(data, dict):
@@ -329,6 +331,8 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         if type(data.get('kept')) is not bool:
             raise ValueError('invalid_request')
         if data['kept']:
+            if not there:
+                raise LookupError
             from sqlalchemy.dialects.sqlite import insert
 
             stmt = insert(message_keeps).values(person=who, message_id=mid, place=place,
@@ -356,6 +360,8 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         if n is None:
             if not data.get('waits'):
                 return {'todo': None, 'changed': False}, False
+            if not there:
+                raise LookupError
             n = rows[-1].n+1 if rows else 1
     before = of(conn, mid, n)
     if 'hurry' in data:

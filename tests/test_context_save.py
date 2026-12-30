@@ -610,32 +610,77 @@ async def test_an_edited_call_keeps_what_was_said_until_it_goes_itself(ready, en
     assert gone['ok'] and _heard(engine, session) == []
 
 
+def _written_as_before(monkeypatch, engine):
+    """The writer of a version until 2026-12-30: it knew nothing of words, and left them all on the page."""
+    for module in (context_save, context_versions):
+        def before(head, document, tokens, pack=module.pack):
+            if document.get('rewrite', {}).pop('words', None) is not None:
+                with engine.connect() as conn:
+                    words = conn.exec_driver_sql("SELECT id FROM messages WHERE content_text LIKE 'word%'").scalars().all()
+                document['display'] = [*document['display'], *(mid for mid in words if mid not in document['display'])]
+            return pack(head, document, tokens)
+
+        monkeypatch.setattr(module, 'pack', before)
+
+
 @pytest.mark.parametrize('how', ['taken out', 'edited'])
 async def test_a_version_saved_before_words_were_asked_about_shows_none_without_its_call(ready, engine, session, transcript, monkeypatch, how):
     """They are there on somebody's machine, and nobody writes in them."""
     one, two = await _says(engine, transcript, session, 'word one'), await _says(engine, transcript, session, 'word two')
     await transcript.append_response(session, assistant('{}'), final=True)
-    pack = context_save.pack
-
-    def before(head, document, tokens):
-        if document.get('rewrite', {}).pop('words', None) is not None:
-            with engine.connect() as conn:
-                document['display'] = [*document['display'], *(mid for mid in conn.exec_driver_sql("SELECT id FROM messages WHERE content_text LIKE 'word%'").scalars().all() if mid not in document['display'])]
-        return pack(head, document, tokens)
-
-    monkeypatch.setattr(context_save, 'pack', before)
-    if how == 'taken out':
-        what = {'op': 'delete', 'id': two.row_id}
-    else:
-        what = change(two.row_id, 'Sent, and shortened.', 1)
-    saved = await save(ready, session, what)
+    with monkeypatch.context() as older:
+        _written_as_before(older, engine)
+        saved = await save(ready, session, {'op': 'delete', 'id': two.row_id} if how == 'taken out' else change(two.row_id, 'Sent, and shortened.', 1))
     assert saved['ok'], saved
-    monkeypatch.setattr(context_save, 'pack', pack)
-    assert 'words' not in json.loads(_capture(engine, session).body)['rewrite']
     left = ['word one'] if how == 'taken out' else ['word one', 'word two']
     assert _heard(engine, session) == left
     # The next edit writes it down, and the way back is what it was.
     assert (await save(ready, session, insert('something else')))['ok'] and _heard(engine, session) == left
+    assert (await back(ready, session, saved['saved_point_id']))['ok'] and _heard(engine, session) == ['word one', 'word two']
+
+
+@pytest.mark.parametrize('condensed', ['by this version', 'by the one before'])
+@pytest.mark.parametrize('how', ['taken out', 'edited'])
+async def test_a_memo_over_an_old_edit_costs_no_word_its_place(ready, engine, session, transcript, monkeypatch, how, condensed):
+    """An edited response leaves the units too, when a memo folds it. That is no proof that it was taken out."""
+    one, two = await _says(engine, transcript, session, 'word one'), await _says(engine, transcript, session, 'word two')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    with monkeypatch.context() as older:
+        _written_as_before(older, engine)
+        assert (await save(ready, session, {'op': 'delete', 'id': two.row_id} if how == 'taken out' else change(two.row_id, 'Sent, and shortened.', 1)))['ok']
+        left = ['word one'] if how == 'taken out' else ['word one', 'word two']
+        for n in range(3):
+            await _turn(engine, transcript, session, f'more {n}')
+        await _condense(transcript, session, 'the memo')
+        assert _heard(engine, session) == left
+        old = _save(engine, session) if condensed == 'by the one before' else None
+    later = await save(ready, session, insert('something else'))
+    assert later['ok'] and _heard(engine, session) == left
+    assert (await back(ready, session, later['saved_point_id']))['ok'] and _heard(engine, session) == left
+    if old:  # Here nobody can tell any more. A word too many is the smaller harm.
+        assert (await back(ready, session, old))['ok'] and _heard(engine, session) == ['word one', 'word two']
+
+
+async def test_the_memo_that_is_left_alone_keeps_nothing_said_after_it(ready, engine, session, transcript, monkeypatch):
+    """The very chat of 2026-12-30: all since the memo was taken out, and the memo alone is left."""
+    await _says(engine, transcript, session, 'word one')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    for n in range(3):
+        await _turn(engine, transcript, session, f'more {n}')
+    await _condense(transcript, session, 'the memo')
+    await _says(engine, transcript, session, 'word two')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    rest = [block['id'] for block in (await request(ready, session))['blocks'] if block['kind'] not in ('system', 'memo')]
+    with monkeypatch.context() as older:
+        _written_as_before(older, engine)
+        saved = await save(ready, session, *({'op': 'delete', 'id': key} for key in rest))
+    assert saved['ok'] and not json.loads(_capture(engine, session).body)['units'] and _heard(engine, session) == ['word one']
+    with engine.connect() as conn:  # What a return would take off the page is counted as the page shows it.
+        assert points_api._read(conn, session, saved['saved_point_id'], None)['messages_removed'] == 0
+    await _says(engine, transcript, session, 'word late')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    with engine.connect() as conn:
+        assert points_api._read(conn, session, saved['saved_point_id'], None)['messages_removed'] == 2  # The word, and the last message.
     assert (await back(ready, session, saved['saved_point_id']))['ok'] and _heard(engine, session) == ['word one', 'word two']
 
 

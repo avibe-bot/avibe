@@ -64,9 +64,10 @@ def _whose(key: str, entry: dict) -> str:
     return entry.get("who") or reactions.whose(key)  # A to-do is everybody's: the entry says who changed it last.
 
 
-def target(conn: Connection, chat: str, message_id: str) -> dict | None:
-    """A message somebody said in this chat, and has not taken back: the same ones that can be quoted."""
-    row = message_quotes.source(conn, chat, message_id)
+def target(conn: Connection, chat: str, message_id: str, *, gone: bool = False) -> dict | None:
+    """A message somebody said in this chat, and has not taken back: the same ones that can be quoted.
+    ``gone``: also one that was taken out of the chat since."""
+    row = message_quotes.source(conn, chat, message_id, gone=gone)
     return None if not row or json.loads(row["content_json"] or "{}").get("withdrawn") else row
 
 

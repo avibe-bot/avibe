@@ -22,7 +22,7 @@ from modules.agents.vibey.prompt_snapshot import revision
 from storage import agent_transcript, context_boundary, context_return, context_rewrite, message_deliveries, messages_service
 from storage import restore_points
 from storage.context_versions import PointError, capture, decode, pack, save_activity
-from storage.context_visibility import WORDS_AND_THEIR_CALLS, words_since_an_edit
+from storage.context_visibility import WORDS_AND_THEIR_CALLS
 from storage.models import messages
 
 
@@ -118,12 +118,11 @@ def _display(conn, sid, doc, altered, layout, now):
                 (mid, sid),
             ).scalars())
     # What it said with a call goes and stays with that call. An edited one has a new row, which the words follow.
-    said = conn.exec_driver_sql(WORDS_AND_THEIR_CALLS, (sid,)).all()
-    gone, followed = words_since_an_edit(doc, said) if previous and 'words' not in previous else (set(), previous.get('words', {}))
-    calls = {word: call for word, call, _ in said} | followed
+    followed = previous.get('words', {})
+    calls = {word: call for word, call, _ in conn.exec_driver_sql(WORDS_AND_THEIR_CALLS, (sid,))} | followed
     in_place = {old_id: lead['row_id'] for old_id, lead, _ in layout if lead and old_id in altered}
-    words = {word: in_place.get(call, call) for word, call in calls.items() if word not in gone and (call in in_place or word in followed)}
-    display = set(doc['display']).difference(gone, (word for word, call in calls.items() if call in altered and call not in in_place))
+    words = {word: in_place.get(call, call) for word, call in calls.items() if call in in_place or word in followed}
+    display = set(doc['display']).difference(word for word, call in calls.items() if call in altered and call not in in_place)
     stamps = {mid: (created, delivered or created) for mid, created, delivered in conn.exec_driver_sql(
         'SELECT id,created_at,delivered_at FROM messages WHERE session_id=?', (sid,),
     ) if mid in display}

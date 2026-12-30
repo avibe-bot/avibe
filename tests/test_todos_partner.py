@@ -115,6 +115,39 @@ async def test_a_to_do_stands_when_the_partner_goes_back_before_it(talk, here, t
         assert not message_todos.listed(conn, None)["todos"]
 
 
+async def test_what_was_taken_out_loses_its_mark_by_his_hand_and_gets_no_new_one(talk, turn):  # noqa: F811
+    """His lists still show it, so all he can do there works: strike it, hurry it, take it back, keep it no longer."""
+    from storage import context_return, restore_points
+    from tests.test_restore_points import _save
+
+    engine, owner, _ = talk
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+    point = _save(engine, PERSON)
+    async with turn(PERSON) as vibe:  # noqa: F811
+        await vibe("send", "main", "--todo", "choose A or B", words="Which one, A or B?")
+        await vibe("send", "main", words="Something else.")
+        row, plain = said(owner, PERSON)
+    await SQLiteTranscriptStore(engine).append_tool_result(PERSON, ToolResultMessage("call0", "bash", (text("ok"),)), details={}, turn_id="turn_0")
+
+    def press(message, kind, **body):
+        return owner("PUT", f"/api/sessions/{PERSON}/messages/{message['id']}/{kind}", payload=body).status_code
+
+    assert press(row, "keep", kept=True) == 200
+    context_return.switch(engine, PERSON, point, save_present=False)
+    assert not said(owner, PERSON)
+    assert press(plain, "keep", kept=True) == press(plain, "todo", waits=True) == 404
+    assert press(row, "todo", waits=True, words={"text": "A or B", "nth": 0}) in (400, 404)
+    assert press(row, "todo", hurry="urgent", n=0) == 200 and todo(engine, row)["hurry"] == "urgent"
+    for waits, state in ((False, "struck"), (True, "waits"), (False, "struck")):
+        assert press(row, "todo", waits=waits, n=0) == 200 and todo(engine, row)["state"] == state
+    with engine.connect() as conn:
+        assert [each["message_id"] for each in message_todos.keeps(conn, None)["keeps"]] == [row["id"]]
+    assert press(row, "keep", kept=False) == 200
+    with engine.connect() as conn:
+        assert not message_todos.keeps(conn, None)["keeps"] and not message_todos.listed(conn, None)["todos"]
+
+
 async def test_a_new_one_takes_the_place_of_the_one_it_names_and_of_no_other(talk, here, turn):  # noqa: F811
     engine, owner, _ = talk
     at = address(here)

@@ -38,13 +38,28 @@ def _moment(at):
     return round(datetime.fromisoformat(at.replace('Z', '+00:00')).timestamp() if isinstance(at, str) else at, 3)
 
 
-def words_since_an_edit(document, said):
-    """For a version saved before an edit asked about words (2026-12): those whose call it took out, and those whose call it only
-    edited, each with the row that stands for it now. That row has the very same time."""
-    removed = set(document['rewrite'].get('removed', ()))
+def words_of_an_edit(document, sid, ask):
+    """What a version knows of these words: those that went with their call, and those whose call was edited, each with the row that
+    stands for it now. ``ask``: runs a statement.
+
+    One saved before an edit asked about them (2026-12) says nothing, and only what is certain counts there. An edited call has a row
+    of the very same time in its place. One that is missing was taken out, unless a memo can have folded it: that is so for all
+    before the memo and before the first response it kept, and their words stay.
+    """
+    edit = document.get('rewrite')
+    if edit is None or 'words' in edit:
+        return set(), edit['words'] if edit else {}
+    removed, memo = set(edit.get('removed', ())), document['compaction']
     now = {_moment(row['created_at']): row['row_id'] for unit in document['units'] for row in unit if row['kind'] == 'response'}
-    edited = {word: now.get(_moment(at)) for word, call, at in said if call in removed}
-    return {word for word, row in edited.items() if row is None}, {word: row for word, row in edited.items() if row}
+    since = min((_moment(memo['created_at']), *now)) if memo else 0
+    gone, words = set(), {}
+    for word, call, at in ask(WORDS_AND_THEIR_CALLS, (sid,)):
+        if call in removed:
+            if row := now.get(_moment(at)):
+                words[word] = row
+            elif _moment(at) > since:
+                gone.add(word)
+    return gone, words
 
 
 def folded_before(document):
@@ -113,7 +128,8 @@ class Membership:
             edit = document['rewrite']
             self.rewrites[version] = (set(edit['turns']), {mid: i for i, mid in enumerate(edit['order'])}, edit['positions'])
             if 'words' not in edit:  # No bodies: only what the rule reads.
-                self.unasked[version] = {'rewrite': {'removed': edit.get('removed', ())}, 'units': [
+                self.unasked[version] = {'rewrite': {'removed': edit.get('removed', ())}, 'compaction': document['compaction'] and {
+                    'created_at': document['compaction']['created_at']}, 'units': [
                     [{key: r[key] for key in ('kind', 'row_id', 'created_at')} for r in unit] for unit in document['units']]}
         return set(document['display']), context
 
@@ -123,10 +139,9 @@ class Membership:
             return frozenset()
         self.lookup = True
         try:
-            said = self.db.execute(WORDS_AND_THEIR_CALLS, (sid,)).fetchall()
+            return words_of_an_edit(self.unasked[version], sid, self.db.execute)[0]
         finally:
             self.lookup = False
-        return words_since_an_edit(self.unasked[version], said)[0]
 
     def rewrite(self, sid):
         cut = self.cut(sid)
