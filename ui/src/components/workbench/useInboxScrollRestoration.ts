@@ -13,6 +13,23 @@ type Snapshot = {
 // One Inbox -> Chat return, tied to its history entry, not every future visit.
 // Keep only geometry and IDs; the Inbox provider already owns the loaded pages.
 let saved: Snapshot | null = null;
+// Entry key claimed by Inbox's row-anchored restoration so the parent AppShell
+// inner-scroll hook yields instead of overwriting it on Back from Chat.
+let claimedEntryKey: string | null = null;
+
+/**
+ * Returns `true` once if Inbox's own row-anchored restoration owns `entryKey`,
+ * signaling `AppShell` not to fight it with generic scrollTop restoration.
+ */
+export function consumeInboxScrollClaim(entryKey: string): boolean {
+  if (claimedEntryKey === entryKey) {
+    claimedEntryKey = null;
+    return true;
+  }
+  return saved !== null
+    && saved.entryKey === entryKey
+    && Date.now() - saved.savedAt <= POSITION_KEPT_MS;
+}
 /** An older position is no longer where the reader was: the list starts at its top. */
 export const POSITION_KEPT_MS = 60 * 60 * 1000;
 
@@ -55,8 +72,10 @@ export function useInboxScrollRestoration(
     if (snapshot.entryKey !== entryKey || snapshot.filter !== filter
       || Date.now() - snapshot.savedAt > POSITION_KEPT_MS) {
       pending.current = null;
+      if (claimedEntryKey === entryKey) claimedEntryKey = null;
       return;
     }
+    claimedEntryKey = entryKey;
     const root = rootRef.current;
     const owner = root && scrollOwner(root);
     if (!root || !owner) return;
@@ -90,12 +109,22 @@ export function useInboxScrollRestoration(
       observer?.disconnect();
       cancelAnimationFrame(frame);
     };
-    const inputs = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
-    inputs.forEach((event) => owner.addEventListener(event, stop, { passive: true, capture: true }));
+    const onDocKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Shift' || event.key === 'Control' || event.key === 'Alt' || event.key === 'Meta') return;
+      stop();
+    };
+    const ownerInputs = ['wheel', 'touchstart', 'pointerdown'] as const;
+    ownerInputs.forEach((event) => owner.addEventListener(event, stop, { passive: true, capture: true }));
+    // Listen for keydown on the document so Space / PageDown / arrows pressed
+    // while focus sits on document.body (outside <main id="app-shell-scroll">)
+    // cancel ResizeObserver re-anchoring immediately after Back.
+    const doc = owner.ownerDocument;
+    doc.addEventListener('keydown', onDocKeyDown, { passive: true, capture: true });
     return () => {
       cancelAnimationFrame(frame);
       observer?.disconnect();
-      inputs.forEach((event) => owner.removeEventListener(event, stop, true));
+      ownerInputs.forEach((event) => owner.removeEventListener(event, stop, true));
+      doc.removeEventListener('keydown', onDocKeyDown, true);
     };
   }, [entryKey, filter, rootRef, rows]);
 
