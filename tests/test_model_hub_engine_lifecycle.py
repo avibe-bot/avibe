@@ -560,8 +560,8 @@ def test_the_packaged_engine_is_no_update_to_offer_or_adopt_while_it_is_on_its_w
     assert (decision.action, decision.target, decision.offered) == (ResolutionAction.KEEP, None, None)
 
 
-@pytest.mark.parametrize("installed", [False, True])
-def test_a_withdrawn_packaged_engine_is_not_waited_for(tmp_path, monkeypatch, installed):
+@pytest.mark.parametrize("packaged", ["is not here", "is on the disk", "is installed"])
+def test_a_withdrawn_packaged_engine_is_not_waited_for(tmp_path, monkeypatch, packaged):
     from core.model_hub_engine_channel import Resolution, ResolutionAction
 
     owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
@@ -572,8 +572,10 @@ def test_a_withdrawn_packaged_engine_is_not_waited_for(tmp_path, monkeypatch, in
             return Resolution(ResolutionAction.BLOCKED, "engine_withdrawn_without_fallback")
         return Resolution(ResolutionAction.ADOPT, "newer_release", fix)
 
-    if installed:
+    if packaged != "is not here":
         _the_net_is_back(away)
+        assert owner.manager.fetch_packaged_archive() == "ready"
+    if packaged == "is installed":
         assert owner.manager.stage_manifest(owner.manager.bundled_manifest_bytes())["ok"]
     monkeypatch.setattr(owner.channel, "resolve", resolve)
     owner.recover()

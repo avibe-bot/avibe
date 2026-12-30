@@ -473,9 +473,8 @@ class EngineLifecycle:
                 # One that only has to be installed takes a second.
                 candidates = [target]
                 if self.package_transition_required(value):
-                    if (
-                        not self.manager.packaged_archive_is_here() if bundled is None
-                        else self._packaged_engine_is_refused(bundled, value)
+                    if self._packaged_engine_is_refused(bundled, value) or (
+                        bundled is None and not self.manager.packaged_archive_is_here()
                     ):
                         self.predecessor = target.document()
                     else:
