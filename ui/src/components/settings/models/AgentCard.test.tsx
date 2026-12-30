@@ -414,6 +414,32 @@ describe('AgentCard', () => {
     expect(screen.queryByRole('button', { name: new RegExp(instance.t('settings.models.gateway.agentIssues.summary', { count: 1 })) })).toBeNull();
   });
 
+  it.each(['zh', 'en'] as const)('labels a set-aside model and named Agent as not usable in this version in %s', async (lng) => {
+    const instance = localeInstance(lng);
+    const shortReason = lng === 'zh' ? '当前版本用不了' : 'Not usable in this version';
+    const agent = {
+      ...openCodeAgent,
+      menu: { view: 'featured' as const, checked: ['future-model'] },
+      model_supply: [{ model_id: 'future-model', route_origin: null, route_reason: 'set_aside' as const, chain_length: 0, has_runnable_hop: false }],
+      named_agents: [{ name: 'opencode', effective_model_id: 'future-model', supply_status: 'interrupted' as const, route_reason: 'set_aside' as const }],
+    };
+    const view = render(<I18nextProvider i18n={instance}><AgentCard agents={[agent]} sources={[]} chains={{}} pendingBackends={new Set()} switchFailures={new Set()} connectingBackend={null} onConnectHub={vi.fn()} onSwitchDirect={vi.fn()} onOpenOrder={vi.fn()} onOpenRoute={vi.fn()} onProbeSettled={vi.fn()} /></I18nextProvider>);
+
+    const mode = view.container.querySelector('.model-hub-agent-mode-trigger')!;
+    expect(mode.textContent).toContain(shortReason);
+    expect(mode.textContent).not.toContain(instance.t('settings.models.gateway.routeStatus.unconfigured'));
+    const row = view.container.querySelector('[data-route-model="future-model"]')!;
+    expect(row.textContent).toContain(shortReason);
+    expect(row.textContent).not.toContain(instance.t('settings.models.routing.origin.unconfigured'));
+    expect(row.textContent).not.toContain(instance.t('settings.models.gateway.group.status.unconfigured'));
+
+    const toggle = screen.getByRole('button', { name: instance.t('settings.models.gateway.agentIssues.summary', { count: 1 }) });
+    await userEvent.click(toggle);
+    const details = document.getElementById(toggle.getAttribute('aria-controls')!)!;
+    expect(within(details).getByText(shortReason)).toBeTruthy();
+    expect(details.textContent).not.toContain(instance.t('settings.models.gateway.agentIssues.routeMissing', { model: 'future-model' }));
+  });
+
   it('names the unresolved model in the reason and opens the Agent that has to change', async () => {
     const instance = localeInstance('zh');
     const onOpenAgent = vi.fn();

@@ -321,19 +321,6 @@ def get_enabled_projects_for_prompt() -> list[dict[str, str]]:
         return []
 
 
-def topics_have_names() -> bool:
-    """Whether a Session can name a topic so that it is a link: the interface shows one wherever this Avibe has topics."""
-    try:
-        from storage import topic_list_setting
-        from storage.db import get_cached_sqlite_engine
-
-        with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            return topic_list_setting.enabled(conn)
-    except Exception as exc:
-        logger.warning("Failed to read whether topics are on for prompt injection: %s", exc)
-        return False
-
-
 def _project_row_text(project: Any) -> str:
     if isinstance(project, dict):
         name = project.get("name") or project.get("display_name") or ""
@@ -429,7 +416,7 @@ def build_system_prompt_blocks(
     model: str = "",
     speaks_by_send: bool = False,
     topics: bool = False,
-    names_topics: bool = False,
+    names_topics: bool = True,
     slip: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
@@ -437,7 +424,7 @@ def build_system_prompt_blocks(
     ``bot`` is the Bot a Vibey Turn runs as (``bot_for_turn``); only then are the Bot sections rendered.
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
     ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
-    ``names_topics``: what a topic is called is among the mentions (``topics_have_names``), for every Session alike.
+    ``names_topics``: what a topic is called is among the mentions, for every Session alike.
     ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
     """
 

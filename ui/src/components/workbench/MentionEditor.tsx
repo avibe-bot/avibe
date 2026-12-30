@@ -72,7 +72,6 @@ import {
   type VoiceInsertionSnapshot,
 } from '../../lib/voiceCleanup';
 import { isComposingKey } from '@/lib/imeComposition';
-import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useLatestRef } from '@/lib/useLatestRef';
 
 export type AgentSearchResult = {
@@ -1026,7 +1025,6 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
     ref,
   ) => {
     const { t } = useTranslation();
-    const topicListEnabled = useTopicListEnabled();
     const data = (item.data ?? {}) as Record<string, string | number | boolean | null>;
     const isBot = item.trigger === '@' && data.kind === 'bot';
     const isMail = item.trigger === '@' && data.kind === 'mail';
@@ -1058,7 +1056,7 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
           </span>
         ) : item.trigger === '@' && data.backend != null ? (
           <BackendAvatar backend={String(data.backend) as BackendId} size={16} className="size-4 shrink-0 text-muted" />
-        ) : item.trigger === '#' && topicListEnabled ? (
+        ) : item.trigger === '#' ? (
           // ui/design: chat/topic-mention-picker/desktop
           <TopicFace
             topic={{
@@ -1073,7 +1071,7 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
         <span
           className={cn(
             'min-w-0 truncate',
-            item.trigger === '#' && topicListEnabled && 'max-w-80',
+            item.trigger === '#' && 'max-w-80',
             isMail && !mailHasName && 'font-mono text-[13px]',
           )}
         >
@@ -1162,7 +1160,6 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
 ) {
   const { t } = useTranslation();
   const tRef = useLatestRef(t);
-  const topicListEnabledRef = useLatestRef(useTopicListEnabled());
   const menuOpenRef = useRef(false);
   const searchSeqRef = useRef(0);
   const latestSearchPromiseRef = useRef<Promise<BeautifulMentionsItem[]>>(Promise.resolve([]));
@@ -1253,10 +1250,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
               agentBackend: s.agent_backend ?? null,
             };
             if (title) return { value: title, sessionId: s.session_id, ...face };
-            if (topicListEnabledRef.current) {
-              return { value: tRef.current('workbench.untitledSession'), sessionId: s.session_id, untitled: true, ...face };
-            }
-            return { value: s.session_id, sessionId: s.session_id, ...face };
+            return { value: tRef.current('workbench.untitledSession'), sessionId: s.session_id, untitled: true, ...face };
           });
         }
         return [];
@@ -1287,7 +1281,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
         throw error;
       }
     },
-    [onSearchAgentsRef, onSearchSessionsRef, tRef, topicListEnabledRef],
+    [onSearchAgentsRef, onSearchSessionsRef, tRef],
   );
 
   // Lexical reads `initialConfig` once, at mount; a fresh object on later

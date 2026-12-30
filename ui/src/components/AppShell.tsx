@@ -59,7 +59,6 @@ import {
   readAppShellScrollTop,
   readMobileProjectsListSnapshot,
 } from '../lib/mobileProjectsListMemory';
-import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
 import { useLatestRef } from '../lib/useLatestRef';
 import { useNativeOuterScrollLock } from '../lib/useNativeOuterScrollLock';
@@ -517,7 +516,6 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // implies visible, so the mount site has to carry the viewport too.
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
-  const topicListEnabled = useTopicListEnabled();
   const newTopicPickerRef = useRef<NewTopicPickerHandle>(null);
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
@@ -803,7 +801,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       to: '/projects',
       label: t('nav.workbench'),
       icon: FolderTree,
-      match: (p: string) => isWorkbenchTabPath(p, topicListEnabled),
+      match: isWorkbenchTabPath,
     },
     ...(abilityTabTo ? [{
       to: abilityTabTo,
@@ -1148,14 +1146,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           barHidden={!bottomNavVisible}
           onNewSession={
             capabilities.can_chat
-              ? () => (topicListEnabled ? newTopicPickerRef.current?.open({ project: null }) : openNewSessionSheet())
+              ? () => newTopicPickerRef.current?.open({ project: null })
               : undefined
           }
         />
       )}
 
       {/* The bar's ＋ is the list's own ＋: with whom, then the topic. */}
-      {showBottomNav && topicListEnabled && capabilities.can_chat && (
+      {showBottomNav && capabilities.can_chat && (
         <NewTopicPicker ref={newTopicPickerRef} presentation="sheet" offerNewProject onLeave={leaveListForNewTopic} />
       )}
 

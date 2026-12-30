@@ -184,14 +184,29 @@ function renderContacts({
       })),
   );
   const refreshBotsMock = vi.fn(async () => undefined);
+  const eventListeners: WorkbenchEventHandlers[] = [];
   const connectWorkbenchEvents = vi.fn((handlers: WorkbenchEventHandlers) => {
-    onConnectEvents?.(handlers);
-    return () => undefined;
+    eventListeners.push(handlers);
+    // Fan out events to every subscriber (ContactsPage + usePartnerTopics) through one proxy.
+    onConnectEvents?.({
+      onConnected: () => { for (const h of [...eventListeners]) h.onConnected?.(); },
+      onBotsChanged: (d) => { for (const h of [...eventListeners]) h.onBotsChanged?.(d); },
+      onSessionStatus: (d) => { for (const h of [...eventListeners]) h.onSessionStatus?.(d); },
+      onSessionActivity: (d) => { for (const h of [...eventListeners]) h.onSessionActivity?.(d); },
+      onTurnEnd: (d) => { for (const h of [...eventListeners]) h.onTurnEnd?.(d); },
+      onDefinitionsUpdated: () => { for (const h of [...eventListeners]) h.onDefinitionsUpdated?.(); },
+      onRunsUpdated: () => { for (const h of [...eventListeners]) h.onRunsUpdated?.(); },
+    });
+    return () => {
+      const idx = eventListeners.indexOf(handlers);
+      if (idx >= 0) eventListeners.splice(idx, 1);
+    };
   });
 
   const api = {
     getBotCard: getBotCardMock,
     getHarnessWaitsCounts: getHarnessWaitsCountsMock,
+    readPartnerTopicsPage: vi.fn(async () => ({ rows: [], next: null })),
     connectWorkbenchEvents,
   } as unknown as ApiContextType;
 

@@ -1230,12 +1230,17 @@ export const SettingsModelsPage: React.FC<{
       MODEL_HUB_BACKENDS,
     );
   }, [liveAgents, supplyRead.kind, switchedOffAgents]);
+  // Disk sources this version cannot interpret, preserved verbatim for upgrade.
+  const setAsideSources = React.useMemo(
+    () => agents.find((agent) => agent.sources?.set_aside_sources?.length)?.sources?.set_aside_sources ?? [],
+    [agents],
+  );
   // Before the first model provider (a search service supplies none), the Providers
   // card's add button is the page's one way forward.
   const sourcesReady = sourcesRead.kind === 'ready';
   const noModelProviders = React.useMemo(
-    () => sourcesReady && sources.every((source) => source.protocol === 'search'),
-    [sources, sourcesReady],
+    () => sourcesReady && sources.every((source) => source.protocol === 'search') && setAsideSources.length === 0,
+    [setAsideSources.length, sources, sourcesReady],
   );
   const canRetryRuntime = runtimeRead.kind === 'ready'
     && !runtimeRunning
@@ -1884,7 +1889,7 @@ export const SettingsModelsPage: React.FC<{
                           onOpenChange={(open) => { if (!open) closeSubscriptionPicker(); }}
                         >
                           <PopoverAnchor virtualRef={subscriptionAnchorRef} />
-                          <MemoSourcesCard read={sourcesDisplayRead} searchTool={searchTool} activeBackends={activeBackends} retryRef={sourcesRetryRef} retryDisabled={routeCommitStatus?.pending === true} readFailureCopy={routeCommitFailedSources ? t('settings.models.routeDialog.impact.refreshFail') : undefined} onRetry={handleSourcesRetry} onOpenSource={handleOpenSourceFromCard} onAddApiKey={handleAddApiKeyFromCard} onAddSubscription={toggleSubscriptionPicker} subscriptionPickerOpen={subscriptionPickerOpen} subscriptionTriggerRef={subscriptionTriggerRef} />
+                          <MemoSourcesCard read={sourcesDisplayRead} setAsideSources={setAsideSources} searchTool={searchTool} activeBackends={activeBackends} retryRef={sourcesRetryRef} retryDisabled={routeCommitStatus?.pending === true} readFailureCopy={routeCommitFailedSources ? t('settings.models.routeDialog.impact.refreshFail') : undefined} onRetry={handleSourcesRetry} onOpenSource={handleOpenSourceFromCard} onAddApiKey={handleAddApiKeyFromCard} onAddSubscription={toggleSubscriptionPicker} subscriptionPickerOpen={subscriptionPickerOpen} subscriptionTriggerRef={subscriptionTriggerRef} />
                           <PopoverContent
                             role="menu"
                             aria-label={t('settings.models.upstream.addSubscription')}

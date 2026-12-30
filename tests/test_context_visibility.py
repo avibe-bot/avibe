@@ -205,12 +205,11 @@ async def test_display_mask_before_windows_limits_index_fallback_and_fork(engine
     saved = context_return.switch(engine, session, first, save_present=True)['saved_point_id']
     # The stored clock/preview can still point outside the returned history.
     # Neither list nor a live card may quote the abandoned branch in its line.
-    from storage import topic_list, topic_list_setting
+    from storage import topic_list
     from tests.test_topic_list import _event
     from vibe.authorization import instance_owner_context
 
     owner = instance_owner_context()
-    topic_list_setting.apply(engine, {'enabled': True})
     with engine.connect() as conn:
         card = messages.get_inbox_session(conn, session)
         assert card['preview_message_id'] == late and card['summary'] is None

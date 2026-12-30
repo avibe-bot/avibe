@@ -10,7 +10,7 @@ import json
 
 from sqlalchemy import case, func, select, tuple_
 
-from core import mail, mail_fetch, mail_files, mail_key_notices
+from core import mail, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_key_notices
 from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
@@ -73,7 +73,7 @@ def trim(conn):
                                    (stays, c.thread_id, 500, 100 << 20), (stays, None, 5_000, 500 << 20)):
         order = dict(partition_by=each, order_by=(c.date.desc(), c.id.desc()))
         rows = select(c.id, func.row_number().over(**order).label("place"), func.sum(weight).over(**order).label("size")).join(
-            work, work.c.slot == c.id).filter_by(**_LOCAL).where(box).subquery().c
+            work, work.c.slot == c.id).where(box, *(work.c[key] == value for key, value in _LOCAL.items())).subquery().c
         while ids := list(conn.scalars(select(rows.id).where((rows.place > count) | (rows.size > size)).limit(500))):
             _delete(conn, ids)
 
@@ -139,7 +139,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
                *(case((f.added_by.is_not_distinct_from("@own") | (c.from_bot == f.name.concat("@").concat(f.instance_id)), column)).label(column.name)
                  for column in (f.nickname, f.display_name)), f.entry_id, f.blocked_at, f.state, b.id.label("block_id"), c.outside, p.payload_json.label("contact")]
     if uid is not None:
-        columns.extend((c.subject, c.body, work.c.due_at))
+        columns.extend((c.subject, c.body, c.enclosed, work.c.due_at))
     query = _current(book.scope, *columns, box=box).outerjoin(friends, (f.instance_id == c.peer_instance_id) &
         (f.backend_origin == refs.c.backend_origin) & (f.local_instance_id == refs.c.local_instance_id)).outerjoin(
         b.id.table, (b.kind == "blocked") & ((b.slot == c.peer_instance_id) | (b.slot == c.from_bot)) &
@@ -153,7 +153,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
         earlier = select(c.id).select_from(refs).where(refs.c.peer_instance_id == row.peer_instance_id,
             *(refs.c[k] == v for k, v in book.scope.items())).join(
             letters, c.id == refs.c.row_id).where(c.route == "incoming", tuple_(c.date, c.id) < (row.date, row.id))
-        facts = _facts(conn, row)
+        facts, (text, came) = _facts(conn, row), (row.body, {}) if row.outside else mail_comes_down.on_page(conn, row, mine=False)
         if facts:
             from core.mail_outside import NOBODY
             from core.mail_people import holds
@@ -167,10 +167,10 @@ def read(conn, book, names, uid=None, *, strangers=False):
         others = conn.scalar(_current(book.scope, func.count(), box=box).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id))
         return dict(id=uid, **_sender(row), to=_receiver(row, names), at=row.date, verified=True,
                     reason=row.stranger if strangers else row.quiet, friend=row.state in ("friend", "stopped"),
-                    first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
+                    first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=text,
                     older=older, more=others,
                     **(dict(gone_at=None, gone_on=None) if row.due_at == FOR_GOOD else dict(
-                        gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())), **facts)
+                        gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())), **facts, **came)
     senders, count = {}, 0
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
         count += 1
@@ -208,6 +208,8 @@ def _release(conn, rows, now, *, hand_over=False, befriended=False):
         for uid, facts in conn.execute(select(c.id, c.outside).where(
                 c.id.in_(ids), c.quiet.is_(None), c.stranger.is_(None), func.json_extract(c.outside, "$.later").is_not(None))).all():
             mail_fetch.by_itself(conn, uid, json.loads(facts), now)
+        for uid in conn.scalars(select(c.id).where(c.id.in_(ids), c.quiet.is_(None), c.stranger.is_(None), c.enclosed.is_not(None))).all():
+            mail_comes_down.arrived(conn, uid, now)
         # A stranger's letter goes back among the strangers', for what is left of its days.
         forget(conn, set(ids).difference(conn.scalars(select(letters.c.id).where(letters.c.id.in_(ids), letters.c.stranger.is_not(None)))))
         # Do not re-arm for a different, already announced unread letter.
@@ -282,7 +284,7 @@ def reported(conn, book, uid):
     from core.mail_outside import NOBODY
 
     c = letters.c
-    row = conn.execute(_current(book.scope, c.from_addr, c.peer_instance_id, c.date, c.subject, c.body, c.outside,
+    row = conn.execute(_current(book.scope, c.from_addr, c.peer_instance_id, c.date, c.subject, c.body, c.outside, c.enclosed,
                                 box=c.stranger.is_not(None)).where(c.id == uid)).first()
     if not row:
         raise mail.MailError("changed")
@@ -294,7 +296,8 @@ def reported(conn, book, uid):
         raise mail.MailError("invalid_request")  # Without a usable address it names nobody.
     who = dict(address=row.from_addr) if row.outside else dict(instance_id=row.peer_instance_id, name=name)
     # Our own number for it. The one it came with is its writer's, and could be words of his.
-    return {"letter_id": uid, "received_at": row.date, "from": who, "subject": row.subject, "text": row.body}
+    return {"letter_id": uid, "received_at": row.date, "from": who, "subject": row.subject,
+            "text": mail_enclosed.of(row.body, row.enclosed)[0]}
 
 
 def _hush(conn, scope, peer, who=None):

@@ -1,6 +1,14 @@
 /** On the document from a finger's press until it is lifted (styles: index.css). */
 export const FINGER_HELD_ATTRIBUTE = 'data-finger-held';
 
+/**
+ * For controls that open nothing when held: a finger resting on one selects nothing. iOS otherwise takes
+ * the nearest words, those of the message above the box, and lifts an icon like a picture. Both are
+ * inherited, so one row covers what is passed into it. Never around a field: iOS gives no focus to one
+ * whose text cannot be selected.
+ */
+export const UNSELECTABLE_CONTROLS = 'select-none [-webkit-touch-callout:none]';
+
 /** What a press is told by: a pointer event, the page's or React's. */
 type Press = { pointerType: string; pointerId: number; target: EventTarget };
 

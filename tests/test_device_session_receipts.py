@@ -19,6 +19,7 @@ import pytest
 from sqlalchemy import func, select
 
 from config import paths
+from core import async_timeouts
 from core.bots import BotService
 from core.control_requests import new_request
 from core.delivery_wakes import DeliveryWakes
@@ -335,7 +336,7 @@ async def test_recovery_cancels_a_blocked_read_at_the_absolute_reply_deadline(re
     # the event loop's monotonic clock alone so cancellation runs normally.
     monkeypatch.setattr(device_session, "time", SimpleNamespace(time=lambda: 103.5))
     monkeypatch.setattr(h.owner, "recovery_results", blocked_read)
-    async with asyncio.timeout(2):
+    async with async_timeouts.timeout(2):
         with pytest.raises(asyncio.TimeoutError):
             await h.owner.answer(h.peer, h.conversation.id, str(uuid4()), text, h.emit, deadline=100)
     assert entered.is_set() and cancelled.is_set()

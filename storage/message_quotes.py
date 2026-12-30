@@ -616,13 +616,15 @@ def _letter_told(conn, ref):
     in the letter. An address stands here only where it is proven; what a mail merely calls itself is said when it is read."""
     from core.first_prompt import first_words
     from core.mail import _SUFFIX
+    from core.mail_comes_down import way
+    from core.mail_enclosed import beginning
     from core.mail_list import quoted
     from storage.models import mail_letters as letters, mail_numbers
 
     if ref['letter']['id'] not in quoted(conn, [ref['letter']]):
         return 'a letter that is no longer there'
     c = letters.c
-    row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), mail_numbers.c.number,
+    row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), c.enclosed, mail_numbers.c.number,
                               func.json_extract(c.outside, '$.proof').label('proof'), c.outside.is_not(None).label('ordinary')).select_from(letters).outerjoin(
         mail_numbers, mail_numbers.c.row_id == c.id).where(c.id == ref['letter']['id'])).one()
     mine, number = row.route == 'outgoing', row.number
@@ -631,8 +633,10 @@ def _letter_told(conn, ref):
         address = None
     which = '/'.join(str(each) for each in (address, number) if each)
     if mine:  # It can look this one up nowhere once it has forgotten it. These words are its own.
-        words = first_words(row.subject or row.body)
-        return ' '.join(filter(None, ('your letter', which, words and f'"{words}"')))
+        words = first_words(row.subject or beginning(row.body, row.enclosed))
+        up = way(conn, ref['letter']['id']).get('up')
+        return ' '.join(filter(None, ('your letter', which, words and f'"{words}"', up and (
+            '(not sent: `vibe outbox --all` says why)' if up.get('ended') else '(not sent yet: `vibe outbox` says how far its files are, and why if they stopped)'))))
     return ' '.join(filter(None, ('the letter', which, number and f'(`vibe inbox read {number}`)')))
 
 

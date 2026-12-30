@@ -78,7 +78,6 @@ from modules.agents.vibey.tools import ToolSuite, local_tool_suite
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import ModelHubLaunch
 from modules.im import MessageContext
-from storage import topic_list_setting
 from storage import message_deliveries, messages_service
 from storage.agent_transcript import SQLiteTranscriptStore, resolve_fork_point
 from storage.db import create_sqlite_engine
@@ -2323,10 +2322,17 @@ async def test_explicit_search_refusal_survives_restart(engine, session, tmp_pat
     assert len(sent) == 4
     assert replay.RESULT in replay._history_items("anthropic", sent[1])
     assert sent[1].get("thread") == {"type": "create"}  # A speculative send must not consume the reason.
+    assert "v8 released today" not in json.dumps(sent[1])
+    portable = []
     for body in sent[2:]:
-        assert replay.RESULT not in replay._history_items("anthropic", body)
-        assert "https://avibe.bot/r" in json.dumps(body) and "sig-account-a" in json.dumps(body)
+        items = replay._history_items("anthropic", body)
+        assert replay.RESULT not in items
+        [record] = [item for item in items if item["type"] == "tool_result"]
+        portable.append(record["content"][0]["text"].encode())
+        assert "sig-account-a" in json.dumps(body)
         assert body["tools"] == sent[1]["tools"]
+    assert b"https://avibe.bot/r\n   v8 released today\n" in portable[0]
+    assert portable[0] == portable[1]
 
 
 @pytest.mark.usefixtures("the_old_way")
@@ -3995,7 +4001,6 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
         _insert_session(conn, sid, _SCOPES['avibe'])
         messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id=sid, platform='avibe',
                                 author='agent', message_type='result', text='earlier visible answer')
-        topic_list_setting.update_settings(conn, {'enabled': True})
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(''))] for _ in range(3)], session_id=sid)
     _wire_recovery_metadata(h, engine)
     trigger = 'watch' if watch_steer else 'scheduled'

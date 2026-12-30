@@ -14,7 +14,7 @@ from core.bots import bot_handle_for_session_id, bot_session_id, is_valid_handle
 from core.caller_context import caller_context_from_env
 from core.im_reply import Refused, parse_room
 from core.message_mirror import _publish_event
-from storage import message_quotes, messages_service, project_access_service as access, projects_service, rooms, topic_list, topic_list_setting
+from storage import message_quotes, messages_service, project_access_service as access, projects_service, rooms, topic_list
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.models import agent_sessions, scopes
@@ -75,8 +75,6 @@ def topic_operation(operation: str, args: Namespace, invocation):
     sid = context.session_id if context else None
     engine = invocation.stores.session_engine
     with engine.connect() as conn:
-        if not topic_list_setting.enabled(conn):
-            return {'ok': False, 'code': 'topics_off'}
         partner = bool(sid) and visible_bot_session_agent_id(conn, sid) is not None
     caller = _Caller(authority, sid, bot_handle_for_session_id(sid) if partner else None)
     if not partner and operation not in ('topic.list', 'topic.read'):

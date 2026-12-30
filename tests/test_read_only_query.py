@@ -84,12 +84,9 @@ def test_read_only_query_rejects_multiple_statements(tmp_path: Path) -> None:
     db_path = tmp_path / "state.sqlite"
     _seed_db(db_path)
 
-    try:
+    with pytest.raises(ReadOnlyQueryError, match="one statement") as exc_info:
         run_read_only_query("select 1; select 2", db_path=db_path, page_request=PageRequest())
-    except ReadOnlyQueryError as exc:
-        assert exc.code == "query_failed"
-    else:
-        raise AssertionError("multiple statements should be rejected")
+    assert exc_info.value.code == "query_failed"
 
 
 def test_read_only_query_notes_tool_results_view_for_agent_events(tmp_path: Path) -> None:

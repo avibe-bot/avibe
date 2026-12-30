@@ -5,6 +5,7 @@ unpacks, decodes or runs a file; whose it is and what it says is told where the 
 """
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -12,11 +13,13 @@ import shutil
 import struct
 import time
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 
 from sqlalchemy import select
 
 from config import paths
+from core.mail import MailError
 from core.mail_html import clean
 from core.private_fs import ensure_private_directory
 from storage.models import mail_letters as letters, mail_outbox as outbox
@@ -62,6 +65,15 @@ def outgoing_name(wanted: str) -> str:
         kept = stem.encode()[:99 - len(end.encode())].decode(errors="ignore").rstrip() + dot + end
     name = _name(kept, set())
     return name if name == wanted else outgoing_name(name)
+
+
+@contextmanager
+def copying():
+    """Around whatever is written beside a letter before it is one. That it could not be is a clear no: nothing has gone, and the partner hears what stood in the way."""
+    try:
+        yield
+    except OSError as exc:
+        raise MailError("no_room_here" if exc.errno in (errno.ENOSPC, errno.EDQUOT) else "not_copied") from exc
 
 
 def save(uid: str, files, text: str) -> tuple[list[dict], str | None]:

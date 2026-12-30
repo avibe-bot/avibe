@@ -120,6 +120,14 @@ class Mark:
 
 
 @dataclass(frozen=True)
+class Lying:
+    """The files that avibe.bot has for a letter: how long each is as it lies there, in the letter's order, and until when they can be fetched."""
+
+    lengths: tuple[int, ...]
+    until: str
+
+
+@dataclass(frozen=True)
 class Row:
     id: str
     lease_token: str
@@ -128,6 +136,7 @@ class Row:
     request: bool
     sender: Mark | None
     same_owner: bool | None
+    files: Lying | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +148,7 @@ class Stranger:
     key_id: str
     letter: dict[str, str] | None = field(repr=False)
     outside: bool = False
+    files: Lying | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +177,15 @@ class Returned:
     id: str
     letter_id: str
     receipt: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Unfetched:
+    """Files of a letter of ours, by their place in it, that lay at avibe.bot for seven days and were fetched by nobody. That somebody did is never told."""
+
+    id: str
+    letter_id: str
+    files: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -244,7 +263,28 @@ def _marks(values) -> set[Mark]:
     return result
 
 
-def _row(value, key_id: str) -> Row:
+def _lying(value) -> Lying:
+    _exact(value, "lengths", "until")
+    lengths, until = value["lengths"], value["until"]
+    _require(isinstance(lengths, list) and 0 < len(lengths) <= 100 and all(type(each) is int and 0 < each < 1 << 40 for each in lengths))
+    _require(isinstance(until, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", until))
+    try:  # Never longer than it can be: a clock that is wrong there must not keep them waiting for ever.
+        ends = min(datetime.fromisoformat(until[:19] + "+00:00"), mail._now() + timedelta(days=8))
+    except ValueError:
+        raise RelayError(Failure.PROTOCOL) from None
+    return Lying(tuple(lengths), ends.isoformat())
+
+
+def _with_files(value, can: bool) -> Lying | None:
+    """Only who says that it can take files is told of them. What is said of them is taken away here, so that the rest is looked at as before."""
+    if not can or not isinstance(value, _Object) or "files" not in value:
+        return None
+    _require("files" not in value.repeated)
+    return _lying(value.pop("files"))
+
+
+def _row(value, key_id: str, can: bool = False) -> Row:
+    files = _with_files(value, can)
     _require(isinstance(value, _Object) and type(value.get("request")) is bool)
     request = value["request"]
     outer = {"id", "lease_token", "key_id", "request", "same_owner" if request else "sender"}
@@ -253,10 +293,11 @@ def _row(value, key_id: str) -> Row:
     _require(value["key_id"] == key_id and (not request or type(value["same_owner"]) is bool))
     letter = None if value.repeated else custody.filter_untrusted_letter({k: value.get(k) for k in inner})
     return Row(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter, request,
-               None if request else _mark(value["sender"]), value.get("same_owner"))
+               None if request else _mark(value["sender"]), value.get("same_owner"), files)
 
 
-def _stranger(value, key_id: str, outside: bool) -> Stranger:
+def _stranger(value, key_id: str, outside: bool, can: bool = False) -> Stranger:
+    files = _with_files(value, can)
     outer, inner = {"id", "lease_token", "key_id"}, {"letter_id", "sealed"}
     _require(isinstance(value, _Object))
     mail = "outside" in value
@@ -266,7 +307,8 @@ def _stranger(value, key_id: str, outside: bool) -> Stranger:
     _require(outer <= value.keys() <= outer | inner and value.repeated <= inner)
     _require(value["key_id"] == key_id)
     letter = None if value.repeated else custody.filter_untrusted_letter({k: value.get(k) for k in inner})
-    return Stranger(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter, mail)
+    _require(not (mail and files))  # Those of ordinary mail are named in the letter that our gateway has sealed.
+    return Stranger(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter, mail, files)
 
 
 def _batch(obj, key):
@@ -705,6 +747,22 @@ class Relay:
         _exact(obj, "dropped")
         _require(obj["dropped"] is True)
 
+    def get_files(self, key_id: str, sender_id: str, letter_id: str, file: int, pieces: list[int]) -> dict[int, str]:
+        """An address for each of at most four pieces of a file that somebody sent us. `NoFiles("gone")`: nobody has them any more."""
+        _, obj = self._call("files/get", dict(key_id=key_id, letter_id=letter_id, file=file, pieces=pieces, **{"from": sender_id}))
+        _exact(obj, "pieces")
+        _require(isinstance(obj["pieces"], list) and len(obj["pieces"]) == len(pieces))
+        for each, piece in zip(obj["pieces"], pieces):
+            _exact(each, "piece", "url")
+            _require(type(each["piece"]) is int and each["piece"] == piece and type(each["url"]) is str)
+        return {each["piece"]: each["url"] for each in obj["pieces"]}
+
+    def done_files(self, key_id: str, sender_id: str, letter_id: str, file: int) -> None:
+        """This file is here, whole and looked at. It can be said twice."""
+        _, obj = self._call("files/done", dict(key_id=key_id, letter_id=letter_id, file=file, **{"from": sender_id}))
+        _exact(obj, "done")
+        _require(obj["done"] is True)
+
     def own(self) -> set[str]:
         """The other Avibes of the same person that have letters on. Their numbers: a key comes by the look-up alone."""
         _, obj = self._call("own")
@@ -742,7 +800,7 @@ class Relay:
         _require(_friends_state(obj["friends_state"]) == friends_state)
         delay = obj["poll_after_seconds"]
         _require(type(delay) is int and 10 <= delay <= 3600)
-        rows = tuple(_row(value, key_id) for value in _batch(obj, "letters"))
+        rows = tuple(_row(value, key_id, self.takes_files) for value in _batch(obj, "letters"))
         _require(len(rows) == len({row.id for row in rows}) == len({row.lease_token for row in rows}))
         return Pull(rows, delay)
 
@@ -768,7 +826,7 @@ class Relay:
         _require(state in ((None,) if outside is None else ("open", "closed", "taken")))
         delay = obj["poll_after_seconds"]
         _require(type(delay) is int and 10 <= delay <= 3600)
-        rows = tuple(_stranger(value, key_id, state == "open") for value in _batch(obj, "letters"))
+        rows = tuple(_stranger(value, key_id, state == "open", self.takes_files) for value in _batch(obj, "letters"))
         _require(len(rows) == len({row.id for row in rows}))
         return rows, delay, state
 
@@ -851,10 +909,10 @@ class Relay:
         _require((status == 409) == (len(stale) == len(rows)))
         return stale
 
-    def notes(self, kept: list[str]) -> list[Note | Returned]:
+    def notes(self, kept: list[str]) -> list[Note | Returned | Unfetched]:
         _, obj = self._call("notes", {"kept": kept})
-        _exact(obj, "notes", "receipts")
-        notes: list[Note | Returned] = []
+        _exact(obj, "notes", "receipts", *(("files",) if isinstance(obj, dict) and "files" in obj else ()))  # Those only for who has said that it takes files.
+        notes: list[Note | Returned | Unfetched] = []
         seen = set(kept)
         for item in _batch(obj, "receipts"):
             _exact(item, "id", "letter_id", "receipt")
@@ -869,4 +927,10 @@ class Relay:
             _require(row_id not in seen and isinstance(item["reason"], str) and item["reason"] in mail.RELAY_NOTES)
             seen.add(row_id)
             notes.append(Note(row_id, _uuid(item["letter_id"]), item["reason"]))
+        for item in _batch(obj, "files") if "files" in obj else ():
+            _exact(item, "id", "letter_id", "files")
+            row_id, ns = _uuid(item["id"]), item["files"]
+            _require(row_id not in seen and type(ns) is list and 0 < len(ns) <= 100 and all(type(n) is int and 0 <= n < 100 for n in ns) and len(set(ns)) == len(ns))
+            seen.add(row_id)
+            notes.append(Unfetched(row_id, _uuid(item["letter_id"]), tuple(ns)))
         return notes

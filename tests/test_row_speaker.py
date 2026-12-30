@@ -4,7 +4,7 @@ import json
 import pytest
 from sqlalchemy import select
 
-from storage import messages_service as service, topic_list, topic_list_setting
+from storage import messages_service as service, topic_list
 from storage.db import get_cached_sqlite_engine
 from storage.models import messages
 from tests.test_core_services_sessions import isolated_state  # noqa: F401
@@ -23,7 +23,6 @@ def _send(conn, sid, text, *, author='user', author_id='local', kind='user', **f
 def test_latest_words_do_not_move_the_unread_boundary(management_http, tmp_path):
     db = get_cached_sqlite_engine()
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         sid = _chat(conn, _create(conn, tmp_path / 'example'))
         reply = _answer(conn, sid, 'old', content={'revision': 2})
         last = _send(conn, sid, 'My question?\nExtra')
@@ -59,7 +58,6 @@ def test_latest_words_do_not_move_the_unread_boundary(management_http, tmp_path)
 def test_one_line_for_both_lists(isolated_state, kind, author, text, content, expected):
     owner = instance_owner_context()
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         sid = _chat(conn)
         _answer(conn, sid, 'before')
         mid = _send(conn, sid, text, author=author, kind=kind, content=content)
@@ -74,7 +72,6 @@ def test_one_line_for_both_lists(isolated_state, kind, author, text, content, ex
 def test_harness_previews_do_not_speak_or_admit_a_chat(isolated_state):
     owner = instance_owner_context()
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         sid, empty = _chat(conn), _chat(conn)
         mid = _answer(conn, sid, 'Visible')
         at = conn.scalar(select(messages.c.created_at).where(messages.c.id == mid))
@@ -128,7 +125,6 @@ def test_line_only_shows_the_readers_transcript(partner, tmp_path, case):
 
     db = get_cached_sqlite_engine()
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         project = _create(conn, tmp_path / 'examples')
         sid = _topic(conn, partner[0], project['id'])
         first = _answer(conn, sid, 'Earlier')
@@ -180,7 +176,6 @@ def test_live_base_event_survives_failed_list_projection(isolated_state, monkeyp
         raise RuntimeError('list unavailable')
 
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         sid = _chat(conn)
         _answer(conn, sid, 'Before')
         _send(conn, sid, 'My words')
@@ -203,7 +198,6 @@ def test_blank_filename_has_no_summary(isolated_state):
 
 def test_user_only_activity_has_a_sentence_not_an_inbox_card(isolated_state):
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         sid = _chat(conn)
         mid = _send(conn, sid, 'First')
         assert service.get_inbox_session(conn, sid) is None
@@ -225,7 +219,6 @@ def test_one_label_batch_and_two_readers_of_the_same_event(isolated_state, insta
     owner = instance_owner_context()
     amy = AuthorizationContext(instance_role='member', subject='amy', instance_id=INSTANCE_ID, is_remote=True)
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         project = _create(conn, isolated_state / 'team')
         ids = []
         for author_id in ('remote:amy', 'remote:gone', None):
@@ -279,7 +272,6 @@ def test_legacy_remote_owner_uses_paired_grant_without_snapshot(isolated_state, 
 @pytest.fixture
 def conversation(request, isolated_state):
     db = get_cached_sqlite_engine()
-    topic_list_setting.apply(db, {'enabled': True})
     if request.param == 'chat':
         with db.begin() as conn:
             return _chat(conn)

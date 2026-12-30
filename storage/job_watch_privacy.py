@@ -28,10 +28,11 @@ def _owner(context):
 
 def project(row, context=None):
     """A partner's command can hold what it says in a room somebody else may not read. An ordinary Session says all of it in its own
-    chat, which who sees this row may read."""
-    meta = row.get('metadata')
+    chat, which who sees this row may read. A row that names no Session is a partner's, for all we know;
+    a topic runs nothing, and its jobs stand under its partner's id."""
+    meta, sid = row.get('metadata'), row.get('session_id')
     target = watch_job_target(meta)
-    if target and target.get('speaks_by_send') and is_bot_session_id(row.get('session_id')) and not _owner(context):
+    if target and target.get('speaks_by_send') and (not sid or is_bot_session_id(sid)) and not _owner(context):
         return {**row, 'shell_command': None, 'metadata': without_command(meta)}
     return row
 

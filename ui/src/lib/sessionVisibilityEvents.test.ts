@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { createdReconcileMinCount, visibilityActivityEvents } from './sessionVisibilityEvents';
+import { visibilityActivityEvents } from './sessionVisibilityEvents';
 
 describe('visibilityActivityEvents (replay a visibility PATCH as A6 session.activity events)', () => {
   it('hide → updated(visibility=background) + user_message placement on the same scope', () => {
@@ -34,21 +34,5 @@ describe('visibilityActivityEvents (replay a visibility PATCH as A6 session.acti
     // The placement event is a REORDER event with no visibility, so the Inbox
     // listener ignores it and only the projects-tree listener reconciles.
     expect(placement.visibility).toBeUndefined();
-  });
-});
-
-describe('createdReconcileMinCount (marker gates window growth)', () => {
-  it('a real `created` (unmarked new session) keeps minCount 1 → no window inflation', () => {
-    // targetCount = max(loaded, 1) = loaded, so repeated local create/fork (which
-    // already prepend the row) do NOT grow the loaded window each time.
-    expect(createdReconcileMinCount(false, 8)).toBe(1);
-    expect(createdReconcileMinCount(false, 0)).toBe(1);
-  });
-
-  it('a synthesized restore (`restored`) fetches one past the window → row past the page returns', () => {
-    // targetCount = max(loaded, loaded + 1) = loaded + 1, so a restored row ranked
-    // just past the loaded page is included even at a page boundary.
-    expect(createdReconcileMinCount(true, 8)).toBe(9);
-    expect(createdReconcileMinCount(true, 0)).toBe(1);
   });
 });

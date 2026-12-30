@@ -95,6 +95,8 @@ window.fetch = async (input, init) => {
     return reply(project);
   }
   if (path === '/api/projects' || path === '/api/workbench/projects-bootstrap') return reply({ projects, sessions: {} });
+  if (path === '/api/topic-list') return reply({ projects, root: { rows: [], total: 0, next: null, unread: 0 }, open: {}, unread_projects: {} });
+  if (path === '/api/topic-list/page') return reply({ rows: [], total: 0, next: null, unread: 0 });
   if (path === '/api/browse') {
     // Compatibility resolution is separate from the Files listing. Held
     // navigation requests below intentionally block the listing phase only.
@@ -294,7 +296,7 @@ function UseNewSessionMediaHarness() {
 // The home's greeting reads the unread count; this fixture has none.
 const inbox = { unreadBySession: {}, totalUnread: 0, inboxSessions: [] } as unknown as InboxState;
 export function Fixture() {
-  return <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES, topicList: params.get('surface') !== 'sheet' }}>
+  return <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}>
     <ToastProvider><ApiProvider><UnsavedChangesProvider><WorkbenchProjectsProvider><WorkbenchInboxContext.Provider value={inbox}>
       <main className="mx-auto min-h-dvh max-w-6xl bg-background p-4 text-foreground md:p-8">
         {params.get('surface') === 'sheet' ? <SheetHarness /> : <SettingsOverlayRouteSurface fallbackElement={<div>Missing route</div>}>

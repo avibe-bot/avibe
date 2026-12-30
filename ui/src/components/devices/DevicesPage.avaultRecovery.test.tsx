@@ -262,7 +262,8 @@ describe('Remote access damaged binding · Devices & Connection', () => {
     mountConnection(false, 'organization');
 
     expect(await screen.findByText(said(zh.devices.rebind.damagedReason))).toBeTruthy();
-    expect(screen.getByText(said(zh.devices.reach.held.damagedBodyOrganization))).toBeTruthy();
+    expect(screen.getByText(said(zh.devices.rebind.damagedBeforeActionOrganization))).toBeTruthy();
+    expect(screen.queryByText(said(zh.devices.reach.held.damagedBodyOrganization))).toBeNull();
     expect(screen.queryByText(said(zh.devices.rebind.damagedBeforeAction))).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: zh.devices.rebind.asNewAction }));
@@ -274,7 +275,14 @@ describe('Remote access damaged binding · Devices & Connection', () => {
 
     fireEvent.click(screen.getByRole('button', { name: zh.devices.rebind.asNew.localAction }));
     await waitFor(() => expect(commitSpy).toHaveBeenCalledWith('conf_org_1'));
-    expect(await screen.findByText(zh.devices.rebind.resetDoneTitle)).toBeTruthy();
+
+    const doneDialog = await screen.findByRole('dialog');
+    expect(within(doneDialog).getByText(zh.devices.rebind.resetDoneTitle)).toBeTruthy();
+    expect(within(doneDialog).getByText(said(zh.devices.rebind.resetDone))).toBeTruthy();
+    expect(within(doneDialog).getByText(said(zh.devices.rebind.resetDoneOrganization))).toBeTruthy();
+    expect(within(doneDialog).queryByText(zh.devices.rebind.nameBack.title)).toBeNull();
+    expect(within(doneDialog).queryByRole('button', { name: zh.devices.rebind.toDevices })).toBeNull();
+    expect(within(doneDialog).getAllByRole('button', { name: zh.common.close }).length).toBeGreaterThanOrEqual(1);
   });
 
   it('renders the Devices page without waiting when /api/health never answers', async () => {

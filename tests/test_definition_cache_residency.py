@@ -53,7 +53,7 @@ def test_mirror_skips_unrelated_writes_but_observes_body_only_edits(kind, monkey
             raw.execute("UPDATE state_meta SET value_json = '3' WHERE key = 'unrelated-1'")
         raw.close()
         assert not store.maybe_reload()
-        assert len(reads) == 1  # ambiguous version, raw equality only
+        assert not reads  # external unrelated commit skips full run_definitions scan via definition_revisions
         statement = "UPDATE run_definitions SET name = ? WHERE id = 'paused'"
         for name in ("first", "again"):
             with engine.begin() as conn:
@@ -133,7 +133,9 @@ def test_reload_excludes_retirement_history_without_changing_by_id_or_lists(kind
         assert store.maybe_reload()
         assert len(resident()) == total - retired
         assert {item.id for item in resident()} == {f"{kind}-{i}" for i in range(retired, total)}
-        statement, parameters = statements[0]
+        run_def_statements = [(s, p) for s, p in statements if "FROM run_definitions" in s]
+        assert run_def_statements
+        statement, parameters = run_def_statements[0]
         with db.engine.connect() as conn:
             plan = "\n".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters))
         assert "SEARCH run_definitions USING INDEX ix_run_definitions_resident" in plan
@@ -280,3 +282,114 @@ def test_resident_index_upgrade_and_downgrade_preserve_retirement(monkeypatch):
             assert dict(conn.execute(select(run_definitions)).mappings().one()) == before
     finally:
         db.close()
+
+
+def test_partial_key_compare_does_not_advance_revision_past_sibling_edit(monkeypatch):
+    """A partial-key compare must not advance the shared revision over a concurrent sibling edit."""
+    store = ManagedWatchStore()
+    writer = SQLiteBackgroundTaskStore()
+    try:
+        watch_a = store.add_watch(
+            name="A", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        watch_b = store.add_watch(
+            name="B", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        store.load()
+        baseline = store._resident_rows
+        assert baseline is not None and baseline.revision is not None
+        initial_rev = baseline.revision
+
+        # Simulate another process editing watch_b after changed_keys() returned
+        # a local key set {watch_a.id} but before resident_changed opens its snapshot.
+        with sqlite3.connect(writer.db_path) as raw:
+            raw.execute("UPDATE run_definitions SET name = 'B-external' WHERE id = ?", (watch_b.id,))
+        raw.close()
+        monkeypatch.setattr(store.sqlite_backend._probe, "changed_keys", lambda: frozenset({watch_a.id}))
+        assert store.sqlite_backend.resident_changed("watch", baseline) is False
+        assert baseline.revision == initial_rev
+
+        # On the subsequent ambiguous-commit check (changed_keys -> None), the revision
+        # fast path must see the revision delta and detect watch_b's external edit.
+        monkeypatch.setattr(store.sqlite_backend._probe, "changed_keys", lambda: None)
+        assert store.sqlite_backend.resident_changed("watch", baseline) is True
+    finally:
+        store.sqlite_backend.close()
+        writer.close()
+
+
+def test_insert_or_replace_invalidates_replaced_resident_kind_under_default_sqlite():
+    """External INSERT OR REPLACE with default recursive_triggers=OFF must bump the replaced kind."""
+    watch_store = ManagedWatchStore()
+    task_store = ScheduledTaskStore()
+    try:
+        watch = watch_store.add_watch(
+            name="W", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        watch_store.load()
+        task_store.load()
+        db_path = watch_store.sqlite_backend.db_path
+        # Case 1: external INSERT OR REPLACE turns a resident watch into a retired row.
+        with sqlite3.connect(db_path) as raw:
+            assert raw.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+            row = dict(zip(
+                [col[0] for col in raw.execute("SELECT * FROM run_definitions WHERE id = ?", (watch.id,)).description],
+                raw.execute("SELECT * FROM run_definitions WHERE id = ?", (watch.id,)).fetchone(),
+            ))
+            row["retired_at"] = "2026-12-30T00:00:05Z"
+            cols = ", ".join(row.keys())
+            placeholders = ", ".join("?" for _ in row)
+            raw.execute(f"INSERT OR REPLACE INTO run_definitions ({cols}) VALUES ({placeholders})", tuple(row.values()))
+        raw.close()
+        assert watch_store.maybe_reload() is True
+        assert watch_store.list_watches() == []
+
+        # Case 2: external INSERT OR REPLACE turns a resident watch into a resident scheduled task.
+        watch2 = watch_store.add_watch(
+            name="W2", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        watch_store.load()
+        task_store.load()
+        with sqlite3.connect(db_path) as raw:
+            row2 = dict(zip(
+                [col[0] for col in raw.execute("SELECT * FROM run_definitions WHERE id = ?", (watch2.id,)).description],
+                raw.execute("SELECT * FROM run_definitions WHERE id = ?", (watch2.id,)).fetchone(),
+            ))
+            row2["definition_type"] = "scheduled"
+            cols = ", ".join(row2.keys())
+            placeholders = ", ".join("?" for _ in row2)
+            raw.execute(f"INSERT OR REPLACE INTO run_definitions ({cols}) VALUES ({placeholders})", tuple(row2.values()))
+        raw.close()
+        assert watch_store.maybe_reload() is True
+        assert watch_store.list_watches() == []
+        assert task_store.maybe_reload() is True
+
+        # Case 3: external UPDATE OR REPLACE displaces a resident watch via another row's PK collision.
+        watch3 = watch_store.add_watch(
+            name="W3", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        task3 = task_store.add_task(
+            name="T3", session_key="", prompt="hi", schedule_type="cron", cron="0 * * * *", run_at=None, timezone_name="UTC",
+        )
+        watch_store.load()
+        task_store.load()
+        with sqlite3.connect(db_path) as raw:
+            assert raw.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+            raw.execute("UPDATE OR REPLACE run_definitions SET id = ? WHERE id = ?", (watch3.id, task3.id))
+        raw.close()
+        assert watch_store.maybe_reload() is True
+        assert watch_store.list_watches() == []
+        assert task_store.maybe_reload() is True
+    finally:
+        watch_store.sqlite_backend.close()
+        task_store.sqlite_backend.close()

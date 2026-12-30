@@ -57,7 +57,8 @@ export function BuiltinAssistantRow({
   const note = block === 'gateway_off' ? t('onboarding.setup.noteGatewayOff', { name: label })
     : block === 'hub_disabled' ? t('onboarding.setup.noteHubDisabled', { name: label })
       : block === 'no_source' ? t('onboarding.setup.noteNoSource', { name: label })
-        : unset ? t('onboarding.setup.noteBuiltinUnset')
+        : block === 'set_aside' ? t('onboarding.setup.noteSetAside', { name: label })
+          : unset ? t('onboarding.setup.noteBuiltinUnset')
           : route?.kind === 'route' && !routeModel ? t('onboarding.setup.noteNoModels')
             : t('onboarding.setup.noteEnabled');
   const busy = !!picking || !!connectionPending;

@@ -17,7 +17,7 @@ from typing import NamedTuple
 
 from sqlalchemy import func, select
 
-from core import mail
+from core import mail, mail_enclosed
 from core.mail import transaction
 from core.mail_pins import Binding
 from storage.agent_session_rows import reserve_write_lock
@@ -157,14 +157,14 @@ def rows(conn) -> list[dict]:
     from core import mail_list, mail_names
 
     c = letters.c
-    found = conn.execute(select(work.c.id, work.c.created_at, c.id.label("letter"), c.from_addr, c.to_bot, c.date, func.substr(c.body, 1, 300).label("text")).join(
+    found = conn.execute(select(work.c.id, work.c.created_at, c.id.label("letter"), c.from_addr, c.to_bot, c.date, c.enclosed, func.substr(c.body, 1, 300).label("text")).join(
         letters, c.id == func.json_extract(work.c.payload_json, "$.uid")).filter(
         *(work.c[key] == value for key, value in ROWS.items()), c.stranger.is_not(None), c.quiet.is_(None)).order_by(work.c.created_at.desc())).all()
     if not found or not mail_names.letters_released(conn) or not mail_names.strangers_released(conn):
         return []
     new = _new_to_him(conn, [row.letter for row in found])
     return [dict(id=row.id, letter=row.letter, address=row.from_addr.removesuffix(mail._SUFFIX), partner=row.to_bot, name=mail_names._bots(conn).get(row.to_bot) or None,
-                 at=row.date, rang_at=row.created_at, text=" ".join(mail_list._spoken(row.text).split())[:160]) for row in found if row.letter in new]
+                 at=row.date, rang_at=row.created_at, text=" ".join(mail_list._spoken(mail_enclosed.beginning(row.text, row.enclosed)).split())[:160]) for row in found if row.letter in new]
 
 
 def settle(conn, scope, instance) -> None:

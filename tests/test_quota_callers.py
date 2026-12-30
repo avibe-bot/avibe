@@ -135,11 +135,10 @@ def test_completed_automation_does_not_answer_a_joined_question(callers, kind):
 @pytest.mark.parametrize("kind,marked", [("cli", False), ("agent", True)])
 def test_who_reads_the_final_message_still_gets_one_after_the_quota(callers, kind, marked):
     """A script has no address: its work goes on in a Turn that shows its final message, and is told nothing else."""
-    from storage import topic_list_setting, turn_speech
+    from storage import turn_speech
 
     h = callers
     with h.engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         turn_speech.set_every_session(conn, True)
     asked = dispatch(h)
     if kind == "cli":

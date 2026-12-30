@@ -292,7 +292,7 @@
       "title": "这里还没有内容",
       "body": "在对话里让 Agent 做出这个 Show Page，做好后会自动显示在这里。",
       "label": "在对话里发送：",
-      "request": "把这个会话做成 Show Page。",
+      "request": "把这个对话做成 Show Page。",
       "copy": "复制",
       "copied": "已复制"
     },
@@ -1692,6 +1692,7 @@
         "no_enabled_source": "没有已启用的供应商",
         "no_eligible_source": "没有适用的供应商",
         "route_unconfigured": "尚未配置路由",
+        "set_aside": "当前版本用不了",
         "source_missing": "已配置的供应商已不存在",
         "model_unsupported": "该供应商不提供此模型",
         "native_cli_unavailable": "当前进程无法使用 CLI 登录"
@@ -1721,6 +1722,8 @@
       "interrupted": "模型 {model} 当前不可用：{blockers}。请前往「模型」页处理。",
       "credential_unreadable": "{source}：{detail}",
       "route_unconfigured": "模型 {model} 尚未配置路由。请前往「模型」页配置。",
+      "route_set_aside": "模型 {model} 现在用不了：供应商 {source} 可能是在更新的 Avibe 里设置的，当前版本不认识它。更新 Avibe 通常就能恢复，也可以先换一个模型。",
+      "route_set_aside_many": "模型 {model} 现在用不了：供应商 {source} 可能是在更新的 Avibe 里设置的，当前版本不认识它们。更新 Avibe 通常就能恢复，也可以先换一个模型。",
       "last_upstream_failure": "供应商最后一次报错（{source}，HTTP {status}）：{detail}",
       "last_upstream_failure_without_status": "供应商最后一次报错（{source}）：{detail}",
       "last_connection_failure": "最后一次连接错误（{source}）：{detail}",
@@ -1733,9 +1736,11 @@
       "request_incompatible_detail": "供应商拒绝了此请求，切换模型供应商也无法解决。供应商返回：{detail}"
     },
     "blockerSeparator": "：",
-    "blockerJoiner": "；"
+    "blockerJoiner": "；",
+    "unnamedProvider": "未命名的供应商"
   },
   "remote_access": {
+    "boundByAgent": "这台电脑已绑定到 avibe.bot 账号 {email}，在别的设备上用这个账号登录 https://{host} 就能打开。这是在这台电脑上运行的一个 Agent（比如 Claude Code）申请的，当时没有在这台电脑上再问你。这个账号是这个 Avibe 的所有者，能打开里面的一切。如果这不是你的账号，请马上解除绑定：在「设备」的「连接方式」里，或在这台电脑的终端运行 vibe remote reset。",
     "browser_extension_device_name": "浏览器扩展",
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"

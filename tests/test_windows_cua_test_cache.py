@@ -342,6 +342,9 @@ def test_windows_driver_source_rejects_invalid_cargo_target_dir(tmp_path):
         timeout=30,
     )
     assert inside_desktop.returncode != 0
+    combined_output = inside_desktop.stdout + inside_desktop.stderr
+    assert "CargoTargetDir must stay outside desktop/." in combined_output
+    assert "Per-test JUnit is not a zero-failure, zero-skip result" not in combined_output
     artifact_roots = list(runner_temp.glob("avibe-windows-driver-security-*"))
     assert len(artifact_roots) == 1
     fatal_text = (artifact_roots[0] / "logs/fatal.txt").read_text(encoding="utf-8")
