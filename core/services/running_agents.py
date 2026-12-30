@@ -1517,6 +1517,13 @@ async def _end_active_agent(
     claude_pid = (
         _claude_pid_for(controller, composite_key, base_session_id) if backend == "claude" else None
     )
+    claude_process = None
+    if claude_pid is not None:
+        from modules.agents.claude_process_reaper import get_claude_client_process
+
+        handler = getattr(controller, "session_handler", None)
+        key = composite_key or _find_claude_composite_for_base(handler, base_session_id)
+        claude_process = get_claude_client_process((getattr(handler, "claude_sessions", None) or {}).get(key))
     # These adapters must release the Session even when Stop fails.
     end_session = None
     if backend == "codex":
@@ -1569,9 +1576,8 @@ async def _end_active_agent(
         # client, synchronously after a signal succeeds and before the receiver runs.
         from modules.agents.claude_process_reaper import (
             _reap_pid_set,
-            claude_tool_processes,
-            end_tools_of_killed_claude,
-            get_claude_client_process,
+            claude_commands,
+            end_commands_of_killed_claude,
         )
 
         handler = getattr(controller, "session_handler", None)
@@ -1590,13 +1596,13 @@ async def _end_active_agent(
         try:
             # Its commands stand in groups of their own and would outlive it. Claude
             # gets its signal first, so that it does not go on when they end.
-            tools = await claude_tool_processes(process)
-            reaped, _ = await asyncio.gather(
-                _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger, on_signal=mark_stop),
-                end_tools_of_killed_claude(process, tools, logger=logger),
-            )
-            if reaped:
-                stop_result["process_killed"] = True
+            commands = await claude_commands(claude_process)
+            if getattr(claude_process, "returncode", None) is None:  # Else its number may be somebody else's.
+                await asyncio.gather(
+                    _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger, on_signal=mark_stop),
+                    end_commands_of_killed_claude(claude_process, commands, logger=logger),
+                )
+            stop_result["process_killed"] = True
             # The reaper returns immediately after KILL, before the SDK observes exit.
             if marked and getattr(process, "returncode", None) is None:
                 await asyncio.wait_for(process.wait(), 0.5)

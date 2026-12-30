@@ -1,7 +1,8 @@
-"""A person's Stop also ends the shell command of a Claude CLI that had to be killed."""
+"""A Claude CLI that had to be killed leaves none of its commands running."""
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 import types
@@ -10,31 +11,47 @@ import psutil
 import pytest
 
 from core.handlers.session_handler import SessionHandler
-from modules.agents.claude_process_reaper import end_tools_of_killed_claude
+from core.services import running_agents
+from modules.agents import claude_process_reaper as reaper
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="SIGSTOP is POSIX only")
 
 # Stands in for the CLI: it starts one command in a session of its own, as Claude Code does, and
-# ends it when it is asked to leave. A frozen one is not able to.
+# ends it when it is asked to leave. A frozen one is not able to. Each command names the test's
+# folder: so the test finds it, and may signal it, after its CLI has gone.
 CLI = """
-import signal, subprocess, sys, time
-tool = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", sys.argv[2]],
-                        stdout=subprocess.DEVNULL, start_new_session=True)
+import os, signal, subprocess, sys, time
+kind, folder, code = sys.argv[1:]
+SLEEP = "import time; time.sleep(60)"
+env = dict(os.environ)
+command = [sys.executable, "-c", SLEEP, folder]
+if kind == "helper":
+    del env["AVIBE_SESSION_ID"]
+if kind in ("nested", "helper"):
+    command = [sys.executable, "-c", "import subprocess, sys; subprocess.run([sys.executable, '-c', '" + SLEEP + "', sys.argv[1]])", folder]
+elif kind == "refuses":
+    command = [sys.executable, "-c", "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); " + SLEEP, folder]
+elif kind == "goes on":
+    command = ["/bin/sh", "-c", 'sleep 0.6; "$1" -c "' + SLEEP + '" "$2"; true', "sh", sys.executable, folder]
+tool = subprocess.Popen(command, stdout=subprocess.DEVNULL, start_new_session=True, env=env)
 def leave(*_):
-    if sys.argv[1] == "ends":
+    if kind == "ends":
         tool.kill()
-    sys.exit(143)
+    sys.exit(int(code))
 signal.signal(signal.SIGTERM, leave)
-print(tool.pid, flush=True)
-time.sleep(120)
+time.sleep(0.3)
+print("ready", flush=True)
+time.sleep(60)
 """
 
 
-async def _cli(tmp_path, kind="ends"):  # Naming the folder makes the command this test's own after its CLI is gone.
+async def _cli(tmp_path, kind="ends", code=143):
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-c", CLI, kind, str(tmp_path), stdout=asyncio.subprocess.PIPE
+        sys.executable, "-c", CLI, kind, str(tmp_path), str(code), stdout=asyncio.subprocess.PIPE,
+        env={**os.environ, "AVIBE_SESSION_ID": "ses-claude"},
     )
-    return process, psutil.Process(int(await process.stdout.readline()))
+    assert await process.stdout.readline() == b"ready\n"
+    return process
 
 
 # The direct kill by End is tested in test_claude_forced_stop.py; here it is the SDK that closes the CLI.
@@ -50,84 +67,187 @@ def _client(process):
     return types.SimpleNamespace(_transport=types.SimpleNamespace(_process=process), disconnect=disconnect)
 
 
-async def _gone(tool):
-    for _ in range(100):
-        if not tool.is_running() or tool.status() == psutil.STATUS_ZOMBIE:
-            return True
-        await asyncio.sleep(0.05)
-    return False
+def _close(process, reason="user_stop"):
+    return SessionHandler._disconnect_client(object(), _client(process), "s:/w", reason=reason)
 
 
-async def _clean(process, tool):
-    for end in (process.kill, tool.kill):
-        try:
-            end()
-        except (ProcessLookupError, psutil.NoSuchProcess):
-            pass
-    await process.wait()
+def _commands(tmp_path, process):
+    found = []
+    for command in psutil.process_iter(["pid", "cmdline", "status"]):
+        if command.info["status"] != psutil.STATUS_ZOMBIE and str(tmp_path) in (command.info["cmdline"] or []):
+            if command.pid != process.pid:
+                found.append(command)
+    return found
 
 
-@pytest.mark.parametrize("reason", ["user_stop", "running_agent_end"])
-def test_the_command_of_a_frozen_cli_ends_with_a_persons_stop(tmp_path, reason):
+def _scene(tmp_path, run, kind="ends", code=143):
     async def scene():
-        process, tool = await _cli(tmp_path)
+        process = await _cli(tmp_path, kind, code)
         try:
-            process.send_signal(signal.SIGSTOP)
-            await SessionHandler._disconnect_client(object(), _client(process), "s:/w", reason=reason)
-            assert process.returncode == -signal.SIGKILL
-            assert await _gone(tool)
+            assert _commands(tmp_path, process)
+            await run(process)
         finally:
-            await _clean(process, tool)
+            for left in (process, *_commands(tmp_path, process)):
+                try:
+                    left.kill()
+                except (ProcessLookupError, psutil.NoSuchProcess):
+                    pass
+            await process.wait()
 
     asyncio.run(scene())
 
 
-@pytest.mark.parametrize(
-    ("kind", "freeze", "reason"),
-    [("keeps", False, "user_stop"), ("ends", True, "service_shutdown")],
-    ids=["left by itself and kept it", "closed by no person"],
-)
-def test_a_command_is_left_alone(tmp_path, kind, freeze, reason):
-    async def scene():
-        process, tool = await _cli(tmp_path, kind)
-        try:
-            if freeze:
-                process.send_signal(signal.SIGSTOP)
-            await SessionHandler._disconnect_client(object(), _client(process), "s:/w", reason=reason)
-            assert process.returncode is not None
-            await asyncio.sleep(0.3)
-            assert tool.is_running() and tool.status() != psutil.STATUS_ZOMBIE
-        finally:
-            await _clean(process, tool)
+@pytest.mark.parametrize("kind", ["ends", "nested", "refuses", "goes on"])
+def test_the_commands_of_a_frozen_cli_end_with_it(tmp_path, monkeypatch, kind):
+    async def run(process):
+        process.send_signal(signal.SIGSTOP)
+        await _close(process)
+        assert process.returncode == -signal.SIGKILL
+        await asyncio.sleep(0.2)
+        assert _commands(tmp_path, process) == []
 
-    asyncio.run(scene())
+    _scene(tmp_path, run, kind)
 
 
-def test_a_process_list_that_cannot_be_read_does_not_keep_the_cli(tmp_path, monkeypatch):
-    async def scene():
-        process, tool = await _cli(tmp_path)
-        monkeypatch.setattr(psutil.Process, "children", lambda *_, **__: 1 / 0)
-        try:
-            await SessionHandler._disconnect_client(object(), _client(process), "s:/w", reason="user_stop")
-            assert process.returncode == 143
-        finally:
-            await _clean(process, tool)
+def test_the_commands_of_a_cli_that_crashes_on_its_way_out_end_too(tmp_path):
+    async def run(process):
+        await _close(process)
+        assert process.returncode == 1
+        await asyncio.sleep(0.2)
+        assert _commands(tmp_path, process) == []
 
-    asyncio.run(scene())
+    _scene(tmp_path, run, "keeps", code=1)
+
+
+@pytest.mark.parametrize("code", [0, 143])
+def test_a_cli_that_left_by_itself_has_settled_its_commands(tmp_path, code):
+    async def run(process):
+        await _close(process)
+        assert process.returncode == code
+        await asyncio.sleep(0.2)
+        assert len(_commands(tmp_path, process)) == 1
+
+    _scene(tmp_path, run, "keeps", code=code)
+
+
+def test_avibes_own_job_under_a_command_stays_with_all_it_runs(tmp_path):
+    # An Agent that updates Avibe: the helper that restarts it still stands under the shell.
+    async def run(process):
+        process.send_signal(signal.SIGSTOP)
+        await _close(process)
+        assert process.returncode == -signal.SIGKILL
+        await asyncio.sleep(0.2)
+        assert len(_commands(tmp_path, process)) == 2
+
+    _scene(tmp_path, run, "helper")
+
+
+def test_the_cli_is_closed_when_its_commands_cannot_be_read(tmp_path, monkeypatch):
+    async def run(process):
+        monkeypatch.setattr(reaper, "_commands_under", lambda _roots: 1 / 0)
+        await _close(process)
+        assert process.returncode == 143
+
+    _scene(tmp_path, run)
+
+
+def test_the_cli_is_closed_when_the_look_hangs(tmp_path, monkeypatch):
+    async def run(process):
+        monkeypatch.setattr(reaper, "CLAUDE_COMMANDS_READ_SECONDS", 0.1)
+        monkeypatch.setattr(reaper, "_commands_under", lambda _roots: reaper.time.sleep(1.5) or [])
+        await asyncio.wait_for(_close(process), 1.2)
+        assert process.returncode == 143
+
+    _scene(tmp_path, run)
+
+
+def test_the_cli_is_closed_when_the_stop_is_cancelled_during_the_look(tmp_path, monkeypatch):
+    async def run(process):
+        monkeypatch.setattr(reaper, "_commands_under", lambda _roots: reaper.time.sleep(0.5) or [])
+        closing = asyncio.create_task(_close(process))
+        await asyncio.sleep(0.1)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert process.returncode == 143
+
+    _scene(tmp_path, run)
 
 
 def test_a_reused_pid_is_never_signalled(tmp_path):
+    async def run(process):
+        (command,) = _commands(tmp_path, process)
+        stale = psutil.Process(command.pid)
+        stale._create_time = stale.create_time() - 100
+        stale._ident = (stale.pid, stale._create_time)
+        killed = types.SimpleNamespace(pid=1, returncode=-9)
+        await reaper.end_commands_of_killed_claude(
+            killed, [stale], logger=logging.getLogger(__name__), terminate_timeout=0.2
+        )
+        await asyncio.sleep(0.2)
+        assert reaper._still_running(psutil.Process(command.pid))
+        command.kill()
+
+    _scene(tmp_path, run)
+
+
+def test_a_number_that_is_no_longer_our_cli_names_nothing(tmp_path):
     async def scene():
-        process, tool = await _cli(tmp_path)
+        # Somebody else's child, with a command of its own under it.
+        shell = await asyncio.create_subprocess_exec(
+            "/bin/sh", "-c", '"$@"; true', "sh", sys.executable, "-c", CLI, "ends", str(tmp_path), "143",
+            stdout=asyncio.subprocess.PIPE, env={**os.environ, "AVIBE_SESSION_ID": "ses-claude"},
+        )
         try:
-            stale = psutil.Process(tool.pid)
-            stale._create_time = stale.create_time() - 100
-            stale._ident = (stale.pid, stale._create_time)
-            await end_tools_of_killed_claude(
-                types.SimpleNamespace(pid=1, returncode=-9), [stale], logger=logging.getLogger(__name__), terminate_timeout=0.2
-            )
-            assert tool.is_running() and tool.status() != psutil.STATUS_ZOMBIE
+            assert await shell.stdout.readline() == b"ready\n"
+            (other,) = psutil.Process(shell.pid).children()
+            assert other.children()
+            assert await reaper.claude_commands(types.SimpleNamespace(pid=other.pid, returncode=None)) == []
         finally:
-            await _clean(process, tool)
+            for left in _commands(tmp_path, shell):
+                left.kill()
+            await shell.wait()
 
     asyncio.run(scene())
+
+
+def test_a_process_older_than_its_parent_is_somebody_elses():
+    # Windows keeps the number of a parent that has gone, and gives it out again.
+    class Fake:
+        def __init__(self, pid, ppid, born, under=()):
+            self.pid, self._ppid, self._born, self._under = pid, ppid, born, list(under)
+
+        ppid = lambda self: self._ppid
+        create_time = lambda self: self._born
+        children = lambda self, recursive: self._under
+        environ = lambda self: {"AVIBE_SESSION_ID": "ses-claude"}
+
+    shell, stranger = Fake(20, 10, 5.0), Fake(30, 20, 3.0)
+    strangers_child, own = Fake(40, 30, 6.0), Fake(50, 20, 7.0)
+    cli = Fake(10, 1, 1.0, [shell, stranger, strangers_child, own])
+    assert reaper._commands_under([cli]) == [shell, own]
+
+
+def test_end_does_not_signal_the_number_of_a_cli_that_has_gone(monkeypatch):
+    process = types.SimpleNamespace(pid=os.getppid(), returncode=None)
+    client = types.SimpleNamespace(_transport=types.SimpleNamespace(_process=process))
+    controller = types.SimpleNamespace(
+        session_handler=types.SimpleNamespace(claude_sessions={"b:/w": client}), session_turns=None
+    )
+
+    async def stop_and_close(*_args, **_kwargs):
+        process.returncode = 0
+        controller.session_handler.claude_sessions.clear()
+        return {"ok": True, "action": "stopped"}
+
+    signalled = []
+    monkeypatch.setattr(running_agents, "_stop_active_agent", stop_and_close)
+    monkeypatch.setattr(
+        "modules.agents.claude_process_reaper._signal_pid", lambda pid, sig, logger: signalled.append(pid)
+    )
+    result = asyncio.run(running_agents._end_active_agent(
+        controller, backend="claude", session_id=None, clicked_session_id=None,
+        composite_key="b:/w", base_session_id="b", base="b", owner_unknown=False,
+    ))
+    assert result["ok"] and result["process_killed"]
+    assert signalled == []

@@ -105,7 +105,7 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
         '    os.kill(os.getpid(), signal.SIGSTOP)\n'
         'print("ready", flush=True)\n'
         'select.select([r], [], [], 20)', case, case[4:] if case.startswith('code') else '1' if case == 'eof' else '143',
-        cwd=tmp_path, env={'HOME': str(tmp_path)}, stdout=asyncio.subprocess.PIPE,
+        cwd=tmp_path, env={'HOME': str(tmp_path), 'AVIBE_SESSION_ID': 'ses-claude'}, stdout=asyncio.subprocess.PIPE,
     )
 
     async def interrupt():
