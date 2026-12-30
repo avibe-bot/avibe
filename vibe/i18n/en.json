@@ -292,7 +292,7 @@
       "title": "Nothing here yet",
       "body": "Ask your agent in the chat to build this Show Page. It appears here automatically once it is ready.",
       "label": "Send this in the chat:",
-      "request": "Please visualize this session as a Show Page.",
+      "request": "Please visualize this conversation as a Show Page.",
       "copy": "Copy",
       "copied": "Copied"
     },
