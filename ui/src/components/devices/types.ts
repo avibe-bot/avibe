@@ -143,9 +143,9 @@ export type Reach =
   /** Bound, and this browser stopped being this computer the moment it was: it opened Avibe at a
    *  private-network address, which now needs a sign-in. `host` only when the local API said it. */
   | { state: 'moved'; host?: string }
-  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** Bound, switched off: the domain is kept. */
-  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; organization?: boolean; damagedSignIn?: DamagedSignInView }
+  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; damagedActionReady?: boolean; organization?: boolean; damagedSignIn?: DamagedSignInView }
   /** The state is being read for the first time. */
   | { state: 'loading' }
   /** The state could not be read. */

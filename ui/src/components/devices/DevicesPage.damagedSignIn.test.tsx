@@ -25,6 +25,7 @@ import i18n from '../../i18n';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { DevicesApiError, devicesApi } from './api';
+import { ConnectionPage } from './ConnectionPage';
 import { DevicesPage } from './DevicesPage';
 import { said } from './testText';
 import type { Device, RebindState, SignInAttempt } from './types';
@@ -405,5 +406,155 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     rerender(<AccessBlocked code="remote_access_credentials_corrupt" />);
     expect(screen.getByText(en.accessBlocked.remoteCredentialsCorrupt.hint)).toBeTruthy();
     expect(en.accessBlocked.remoteCredentialsCorrupt.hint).toContain('sign in again');
+  });
+
+  it('holds the damaged row body while GET /api/remote-access/rebind is pending so the old fallback never flashes', async () => {
+    let resolveRebind!: (state: RebindState) => void;
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(
+      () => new Promise<RebindState>((resolve) => { resolveRebind = resolve; }),
+    );
+
+    mountDevices('personal');
+    expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
+    // Neither the old clearing fallback nor the sign-in row flashes before overview answers.
+    expect(screen.queryByText(zh.devices.reach.held.damagedLead)).toBeNull();
+    expect(screen.queryByText(zh.devices.reach.held.damagedBody)).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.devices.reach.held.damagedAction })).toBeNull();
+
+    await act(async () => {
+      resolveRebind({ state: 'damaged', canSignIn: true });
+    });
+    expect(await screen.findByText('需要重新登录一次')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
+  });
+
+  it('keeps polling an active sign-in claim to bound even when a concurrent page refresh sees healthy credentials first', async () => {
+    let damaged = true;
+    let running = false;
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true, enabled: true, paired: true, running, pid_state: running ? 'cloudflared' : 'none', public_url: `https://${HOST}`,
+    }) as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'claim_race', userUrl: USER_URL });
+
+    let resolvePoll!: (attempt: SignInAttempt) => void;
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(
+      () => new Promise<SignInAttempt>((resolve) => { resolvePoll = resolve; }),
+    );
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+    const sessionCallsBefore = apiCtx.getAuthSession.mock.calls.length;
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+
+    // Returning from avibe.bot: tab goes hidden then visible, firing both page refresh and poll.
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    damaged = false;
+    running = true;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(screen.queryByText('需要重新登录一次')).toBeNull());
+
+    // Now the in-flight claim poll resolves with bound + health_reconnect: true -> must NOT be dropped.
+    await act(async () => {
+      resolvePoll({ claimId: 'claim_race', state: 'bound', healthReconnect: true });
+    });
+
+    expect(await screen.findByText(said('在 iPhone 上重新连接一次健康，之前的数据都在。'))).toBeTruthy();
+    await waitFor(() => expect(apiCtx.getAuthSession.mock.calls.length).toBeGreaterThan(sessionCallsBefore));
+  });
+
+  it('clears an older sign-in refusal on Connection when a subsequent clearing preview fails, and consumes health_reconnect once across navigation', async () => {
+    let damaged = true;
+    let running = false;
+    apiCtx.getConfig.mockResolvedValue({ mode: 'self_host', setup_state: { needs_setup: false } });
+    apiCtx.getAuthSession.mockResolvedValue({
+      remote: false as const,
+      instance_kind: 'personal' as const,
+      instance_role: 'owner' as const,
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+      author_id: 'local',
+    });
+    vi.spyOn(devicesApi, 'interfaces').mockResolvedValue([]);
+    vi.spyOn(devicesApi, 'connection').mockResolvedValue({
+      settings: {
+        transport_protocol: 'auto',
+        auto_recovery: true,
+        optimization_profile: 'balanced',
+        edge_ip_version: 'auto',
+        edge_bind_address: '',
+      },
+      interfaces: [],
+      direct: 'off',
+    });
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true, enabled: true, paired: true, running, pid_state: running ? 'cloudflared' : 'none', public_url: `https://${HOST}`,
+    }) as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+
+    const startSpy = vi.spyOn(devicesApi, 'startDamagedSignIn')
+      .mockRejectedValueOnce(new DevicesApiError(503, 'control_plane_unreachable', {}))
+      .mockResolvedValueOnce({ claimId: 'claim_conn_ok', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'previewDamagedReset').mockRejectedValue(
+      new DevicesApiError(409, 'operation_in_progress', {}),
+    );
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(async () => {
+      damaged = false;
+      running = true;
+      return { claimId: 'claim_conn_ok', state: 'bound', healthReconnect: true };
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
+        <AuthGuard>
+          <Routes>
+            <Route path="/settings/remote-access/connection" element={<ConnectionPage />} />
+            <Route path="/settings/remote-access" element={<DevicesPage />} />
+          </Routes>
+        </AuthGuard>
+      </MemoryRouter>,
+    );
+
+    // 1. Sign-in fails with unreachable.
+    fireEvent.click(await screen.findByRole('button', { name: '重新登录' }));
+    expect(await screen.findByText(said(zh.devices.reach.unreachable))).toBeTruthy();
+
+    // 2. Clearing preview fails with operation_in_progress: MUST replace the older sign-in refusal.
+    fireEvent.click(screen.getByRole('button', { name: '登不上原来的账号？清除绑定，当作一台新电脑' }));
+    expect(await screen.findByText(said(zh.devices.rebind.busy))).toBeTruthy();
+    expect(screen.queryByText(said(zh.devices.reach.unreachable))).toBeNull();
+
+    // 3. Sign-in succeeds from Connection with health_reconnect: true -> lands on Devices with notice.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(screen.getByRole('button', { name: '重新登录' }));
+    await waitFor(() => expect(startSpy).toHaveBeenCalledTimes(2));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    expect(await screen.findByText(said('在 iPhone 上重新连接一次健康，之前的数据都在。'))).toBeTruthy();
+
+    // 4. Dismiss notice, go to Connection, come back to Devices -> notice MUST NOT reappear.
+    vi.useRealTimers();
+    fireEvent.click(screen.getByRole('button', { name: zh.devices.notice.dismiss }));
+    expect(screen.queryByText(said('在 iPhone 上重新连接一次健康，之前的数据都在。'))).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: zh.devices.reach.connection }));
+    await screen.findByRole('button', { name: zh.devices.backToDevices });
+    fireEvent.click(screen.getByRole('button', { name: zh.devices.backToDevices }));
+
+    await screen.findByText(HOST);
+    expect(screen.queryByText(said('在 iPhone 上重新连接一次健康，之前的数据都在。'))).toBeNull();
   });
 });

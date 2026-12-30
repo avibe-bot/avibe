@@ -2,7 +2,7 @@
 // `binding_state: "needs_reentry"` with `can_sign_in: true`). Starts a login claim, opens
 // `user_url` in a new tab (or the system browser inside Avibe Desktop), follows an open attempt
 // across reloads/revisits, and reports `bound` (with optional `health_reconnect`) or a refusal.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
@@ -50,6 +50,7 @@ export function useDamagedSignIn({
   const [userUrl, setUserUrl] = useState<string | undefined>(undefined);
   const [refusal, setRefusal] = useState<RebindRefusal | undefined>(undefined);
   const [settledIds, setSettledIds] = useState<readonly string[]>([]);
+  const [adoptedId, setAdoptedId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const startingRef = useRef(false);
@@ -62,31 +63,29 @@ export function useDamagedSignIn({
     return () => { mountedRef.current = false; };
   }, []);
 
-  // Derive an open attempt rediscovered via `GET /api/remote-access/rebind` without synchronous
-  // setState in effects. Once a claim settles locally, it is never re-adopted from stale overview.
-  const adopted = enabled && claimId === null && phase === 'idle' && initialAttempt
+  // Adopt an open attempt rediscovered via `GET /api/remote-access/rebind` directly into `claimId`
+  // state so it keeps polling to its terminal result even if a later refresh sees healthy
+  // credentials first and clears `initialAttempt` / `enabled`.
+  const adoptable = enabled && claimId === null && phase === 'idle' && initialAttempt
     && !ENDED.has(initialAttempt.state) && !settledIds.includes(initialAttempt.claimId)
     ? initialAttempt
     : null;
+  if (adoptable && adoptable.claimId !== adoptedId) {
+    setAdoptedId(adoptable.claimId);
+    setClaimId(adoptable.claimId);
+    const nextPhase = phaseFromState(adoptable.state);
+    setPhase(nextPhase);
+    setUserUrl(nextPhase === 'waiting' || nextPhase === 'retrying' ? adoptable.userUrl : undefined);
+    setRefusal(undefined);
+  }
 
-  const activeClaimId = enabled ? (claimId ?? adopted?.claimId ?? null) : null;
-  const effectivePhase: DamagedSignInView['phase'] = !enabled
-    ? 'idle'
-    : claimId !== null
-      ? phase
-      : adopted
-        ? phaseFromState(adopted.state)
-        : phase;
-  const effectiveUserUrl = !enabled
-    ? undefined
-    : claimId !== null
-      ? (userUrl ?? (initialAttempt?.claimId === claimId && (effectivePhase === 'waiting' || effectivePhase === 'retrying') ? initialAttempt.userUrl : undefined))
-      : adopted && (effectivePhase === 'waiting' || effectivePhase === 'retrying')
-        ? adopted.userUrl
-        : undefined;
+  const effectivePhase: DamagedSignInView['phase'] = claimId !== null ? phase : enabled ? phase : 'idle';
+  const effectiveUserUrl = claimId !== null && (effectivePhase === 'waiting' || effectivePhase === 'retrying')
+    ? (userUrl ?? (initialAttempt?.claimId === claimId ? initialAttempt.userUrl : undefined))
+    : undefined;
   const effectiveRefusal = enabled && effectivePhase === 'idle' ? refusal : undefined;
 
-  const activeClaimIdRef = useLatestRef(activeClaimId);
+  const claimIdRef = useLatestRef(claimId);
   const effectivePhaseRef = useLatestRef(effectivePhase);
   const effectiveUserUrlRef = useLatestRef(effectiveUserUrl);
 
@@ -122,9 +121,10 @@ export function useDamagedSignIn({
     return false;
   }, [markSettled, onBoundRef]);
 
-  // Follow the active attempt until it ends; re-check immediately when the person returns from avibe.bot.
+  // Follow any active claim until its terminal result, independently of `enabled`, so a concurrent
+  // page refresh observing repaired credentials cannot drop `bound` / `health_reconnect`.
   useEffect(() => {
-    if (!enabled || !activeClaimId) return undefined;
+    if (!claimId) return undefined;
     let alive = true;
     let timer: number | undefined;
     let reading = false;
@@ -138,13 +138,13 @@ export function useDamagedSignIn({
       window.clearTimeout(timer);
       let done = false;
       try {
-        const next = await api.damagedSignInState(activeClaimId);
+        const next = await api.damagedSignInState(claimId);
         if (!alive) return;
         done = applyAttempt(next);
       } catch (error) {
         if (!alive) return;
         if (error instanceof DevicesApiError) {
-          markSettled(activeClaimId);
+          markSettled(claimId);
           setClaimId(null);
           setUserUrl(undefined);
           setPhase('idle');
@@ -165,7 +165,7 @@ export function useDamagedSignIn({
       window.clearTimeout(timer);
       stopReactivated();
     };
-  }, [activeClaimId, applyAttempt, enabled, markSettled]);
+  }, [applyAttempt, claimId, markSettled]);
 
   const start = useCallback(async () => {
     if (!enabled || startingRef.current || effectivePhaseRef.current !== 'idle') return;
@@ -217,10 +217,9 @@ export function useDamagedSignIn({
   }, [effectiveUserUrlRef, openUrlRef]);
 
   const cancel = useCallback(async () => {
-    const id = activeClaimIdRef.current;
+    const id = claimIdRef.current;
     const current = effectivePhaseRef.current;
     if (!id || (current !== 'waiting' && current !== 'retrying')) return;
-    setClaimId(id);
     setPhase('cancelling');
     setUserUrl(undefined);
     try {
@@ -228,14 +227,18 @@ export function useDamagedSignIn({
     } catch {
       // Polling reads the real end state (including if binding already started).
     }
-  }, [activeClaimIdRef, effectivePhaseRef]);
+  }, [claimIdRef, effectivePhaseRef]);
+
+  // Memoize `view` so callers (notably `DevicesPage`'s `reach` useMemo) keep referential stability
+  // across unrelated renders when no sign-in state changed.
+  const view = useMemo<DamagedSignInView>(() => ({
+    phase: effectivePhase,
+    ...(effectiveUserUrl ? { userUrl: effectiveUserUrl } : {}),
+    ...(effectiveRefusal ? { refusal: effectiveRefusal } : {}),
+  }), [effectivePhase, effectiveRefusal, effectiveUserUrl]);
 
   return {
-    view: {
-      phase: effectivePhase,
-      ...(effectiveUserUrl ? { userUrl: effectiveUserUrl } : {}),
-      ...(effectiveRefusal ? { refusal: effectiveRefusal } : {}),
-    },
+    view,
     start,
     openAgain,
     cancel,

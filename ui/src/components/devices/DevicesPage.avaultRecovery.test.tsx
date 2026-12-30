@@ -107,6 +107,8 @@ describe('Remote access damaged binding · Devices & Connection', () => {
       healthConnected: false,
     });
     vi.spyOn(devicesApi, 'rebindOffered').mockResolvedValue(true);
+    // Fallback tests exercise can_sign_in: false (overview answers damaged without canSignIn).
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged' });
   });
 
   afterEach(() => {

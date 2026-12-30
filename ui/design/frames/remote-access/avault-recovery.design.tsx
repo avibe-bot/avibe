@@ -124,6 +124,32 @@ const connection: ConnectionPageViewProps = {
 
 const connectionFrames = LANGS.flatMap((lang): FrameSpec[] => [
   {
+    name: `connection-damaged-sign-in${suffix(lang)}`,
+    title: titled(lang, '连接方式 · 绑定信息损坏（新路径）：重新登录按钮与下方小字清除入口'),
+    width: 1440, height: 1300, status: 'shipped', themes: themes(lang), route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView
+        {...connection}
+        rebind={{ state: 'damaged', canSignIn: true }}
+        damagedSignIn={{ phase: 'idle' }}
+      />
+    )),
+  },
+  {
+    name: `connection-damaged-sign-in-waiting${suffix(lang)}`,
+    title: titled(lang, '连接方式 · 绑定信息损坏（新路径 · 等待确认）：显示等待状态、重新打开登录页和取消'),
+    width: 1440, height: 1300, status: 'shipped', themes: ['light'], route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView
+        {...connection}
+        rebind={{ state: 'damaged', canSignIn: true }}
+        damagedSignIn={{ phase: 'waiting', userUrl: 'https://avibe.bot/connect/ABCD-1234' }}
+      />
+    )),
+  },
+  {
     name: `connection-damaged${suffix(lang)}`,
     title: titled(lang, '连接方式 · 绑定信息损坏：就在这一页恢复，不用终端。按钮前先说清会变什么、什么都在，按钮是已上线的「作为一台新电脑重新绑定」'),
     width: 1440, height: 1300, status: 'shipped', themes: ['light'], route: `${route}/connection`,

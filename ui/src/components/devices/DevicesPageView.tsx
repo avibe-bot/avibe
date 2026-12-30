@@ -464,7 +464,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           </div>
         );
       })()}
-      {damaged && !reach.damagedSignIn && (
+      {damaged && !reach.damagedSignIn && reach.damagedActionReady !== false && (
         <div
           role="alert"
           className="flex flex-col gap-3 border-t border-destructive/25 bg-destructive/[0.07] px-5 py-3.5 md:flex-row md:items-center md:gap-4"
