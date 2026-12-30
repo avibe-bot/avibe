@@ -1005,9 +1005,13 @@ def maintain_config_credentials(cancel_event=None) -> bool:
         # migrator must not make plaintext backups, even on a bad read.
         config = V2Config.load(store.config_path, recover=False)
         cloud = config.remote_access.vibe_cloud
-        if REMOTE_ACCESS_SEALING_ENABLED and _move_from() is None:
-            # The first confirmed start of a version that moves. What has moved already has nothing to wait for.
-            _write_move_note(0 if cloud.has_sealed_credentials() else int(time.time()) + REMOTE_ACCESS_MOVE_WAIT_SECONDS)
+        if REMOTE_ACCESS_SEALING_ENABLED:
+            start = _move_from()
+            if cloud.has_sealed_credentials():
+                if start != 0:  # It has moved: no clock set back makes it wait again.
+                    _write_move_note(0)
+            elif start is None:  # The first confirmed start of a version that moves.
+                _write_move_note(int(time.time()) + REMOTE_ACCESS_MOVE_WAIT_SECONDS)
         if (store.allow_remote_access_sealing and any(getattr(cloud, item.field) for item in REMOTE_FIELDS)
                 and all(cloud.has_credential(item.field) for item in REMOTE_FIELDS)):
             try:
