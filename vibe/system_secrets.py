@@ -27,7 +27,7 @@ from config.v2_config import (
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
 logger = logging.getLogger(__name__)
-REMOTE_ACCESS_SEALING_ENABLED = True
+REMOTE_ACCESS_SEALING_ENABLED = False
 REMOTE_FIELDS = tuple(item for item in FIELDS if item.group == 'remote.vibe_cloud')
 ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
 

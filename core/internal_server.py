@@ -1115,7 +1115,7 @@ def create_app(
         if isinstance(health, PlatformCredentialHealth):
             from vibe.system_secrets import controller_health
             payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
-            payload['remote_restart_proof'] = True  # Read by the command line of 3.2.15.
+            payload['remote_restart_proof'] = True  # Read by the command line of 3.3.0.
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):

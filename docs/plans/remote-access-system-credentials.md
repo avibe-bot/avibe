@@ -5,12 +5,14 @@ avault keeps the tunnel token, the instance secret and the session secret. `conf
 ## The form
 
 - The envelopes are in `state/vault/system/remote.vibe_cloud/`, sealed under **a key file of their own**, `state/vault/remote-access/machine.key`, written by avault with owner-only access (mode 0600; an owner-only ACL on Windows). Avibe opens them with avault's one-shot command and `--store file`. They never ask the macOS Keychain or a TPM, so the login session does not matter. The resident agent and the User Vault keep the host's default store.
-- What the key file protects: a copy of `config.json` opens nothing. A copy of the whole Avibe folder has the key as well.
+- What the key file protects: a `config.json` written after the move holds no key. A copy of the whole Avibe folder has the key as well, and goes on on another computer without binding again.
+- avault refuses a key file that others could read, which a copied folder can look like. Avibe then makes that folder and file private to this user and tries once more; a link, or a file this user may not change, stays refused.
 - The session credential is a document `{v, signing_key, filing_key, filing_key_verifies_until}`, or one secret for both uses. `signing_key` signs sign-ins, OAuth handshakes and private Show Page visits. `filing_key` is the name this pairing's devices, notifications, mail and Health data are filed under, and never changes with the signing key. Until `filing_key_verifies_until`, a sign-in signed with `filing_key` is still verified. Pairing, reset and rotation replace the document as a whole.
 - `state/vault/remote-access/binding.json` is the last good `remote_access` section: addresses and references. It follows every save and is removed when the binding is.
 
 ## The move
 
+- `REMOTE_ACCESS_SEALING_ENABLED` switches it, and it is off. Switched off, no credential moves and nothing is written beside `config.json`; a binding that a later release has moved is opened, saved and copied as below.
 - After a start the service has confirmed, it seals all three credentials of a plaintext binding in one transaction, or none. It draws a new signing key; the old session secret stays as the filing key and verifies sign-ins for 30 more days, the time after which an unused sign-in ends anyway.
 - It waits while a pairing, a reset or a restart is under way, and needs no login session. Without avault it stays as it is and is tried again.
 - The release before this one reads the form, so going back one version keeps Remote Access, sign-ins and linked devices.

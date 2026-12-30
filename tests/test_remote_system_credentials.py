@@ -254,8 +254,7 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, so
     if suppressed:
         monkeypatch.setattr(system.SystemSecretStore, 'prepare_live', lambda *a: {})
     from tests.test_remote_access_vibe_cloud import _pair_redeem_response
-    if not enabled:
-        monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', enabled)
     import ipaddress
     monkeypatch.setattr(remote, '_resolve_pairing_backend_addresses', lambda *a, **kw: (ipaddress.ip_address('93.184.216.34'),))
     monkeypatch.setattr(remote, '_json_request', lambda *a, **kw: _pair_redeem_response())

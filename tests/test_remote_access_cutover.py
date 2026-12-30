@@ -1,4 +1,4 @@
-"""Default-on cutover, including the return from a reader-only release."""
+"""The cutover switched on, the return to a release where it is off, and what off means."""
 from contextlib import ExitStack
 import json
 import time
@@ -13,6 +13,11 @@ from tests.test_system_secrets import custody  # noqa: F401
 from tests.test_system_secrets_migration import owner  # noqa: F401
 from vibe import api, binding_admission, desktop_bound_observation, personal_claims
 from vibe import remote_access as remote, restart_supervisor as supervisor, runtime, system_secrets as system
+
+
+@pytest.fixture(autouse=True)
+def switched_on(monkeypatch):
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
 
 
 @pytest.fixture
@@ -47,6 +52,37 @@ def _cookie(cloud, secret):
     return remote._encode_session_cookie(secret, {
         'sub': 'owner', 'email': 'owner@example.test', 'instance_id': cloud.instance_id, 'iat': now, 'exp': now + 300,
         'browser_session_id': 'a' * 32, 'authorization_ref': 'b' * 32})
+
+
+def test_switched_off_nothing_moves_and_nothing_is_written(ready, monkeypatch):
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
+    path, before = paths.get_config_path(), identities(ready)
+    V2Config.load().save()
+    content = path.read_bytes()
+    assert system.maintain_config_credentials() and path.read_bytes() == content
+    config = V2Config.load()
+    assert not config.remote_access.vibe_cloud.has_sealed_credentials() and identities(config) == before
+    remote.rotate_session_secret(config)
+    assert V2Config.load().remote_access.vibe_cloud.session_secret not in ('', 'fixture-session_secret')
+    assert supervisor.remote_restart_refusal() is None
+    path.write_bytes(content[:len(content) // 2])
+    assert supervisor.remote_restart_refusal() is None and not V2Config.load().has_saved_binding
+    assert not paths.get_remote_access_key_dir().exists()
+
+
+def test_switched_off_it_keeps_what_a_later_release_moved(ready, monkeypatch):
+    assert system.maintain_config_credentials()
+    before = identities(_sealed())
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.auto_recovery = False
+    config.save()
+    assert system.maintain_config_credentials()
+    assert identities(_sealed()) == before and supervisor.remote_restart_refusal() is None
+    paths.get_config_path().write_bytes(b'')
+    config = V2Config.load()
+    assert config.has_saved_binding and not config.remote_access.vibe_cloud.auto_recovery
+    assert identities(config) == before and supervisor.remote_restart_refusal() is None
 
 
 def test_the_move_signs_with_a_new_key_and_keeps_every_name(ready, monkeypatch):

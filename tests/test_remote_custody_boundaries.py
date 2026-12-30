@@ -464,6 +464,7 @@ def test_remote_migration_failure_does_not_stop_slack(paired, monkeypatch):
     paired.slack.bot_token = 'xoxb-fixture'
     paired.save()
     monkeypatch.setattr(runtime, 'service_credential_migration_ready', lambda: True)
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
     monkeypatch.setattr(system, '_automatic_sealing_allowed', lambda: True)
     original = system.SystemSecretStore.prepare
     attempts = []
