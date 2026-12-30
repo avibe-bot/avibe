@@ -1880,6 +1880,83 @@ def main() -> int:
                 ctrl.run_cmd("apply_ablation", mode="stock")
                 causal_out[pkey] = {"url": purl, "theme": ptheme, "page": nav.get("page"), "arms": page_arms}
             report["causal_ablations"] = causal_out
+
+            # Also record same-VM Baseline Contacts A/B reference (Light & Dark) when Candidate PR is provided!
+            if CANDIDATE_UI_SRC_DIR is not None:
+                _log(f"Phase 2b (Baseline {UI_REF[:10]}): Contacts A/B reference...")
+                ab_base: dict[str, Any] = {}
+                for bkey, burl in (
+                    ("contacts_partner", "/contacts/product"),
+                    ("contacts_mail_list", "/contacts?view=mail&open=thr_001"),
+                ):
+                    ab_base[bkey] = _measure_page(
+                        ctrl, key=f"ab_base_{bkey}", url=burl, selector="auto", themes=("light", "dark"), wheel_mode=chosen_mode
+                    )
+
+                try:
+                    ctrl.run_cmd("done", timeout=10.0)
+                except Exception:
+                    pass
+                base._stop_app_and_runtime(case_root, relaunch_proc.pid, owned_pids)
+                owned_pids.discard(relaunch_proc.pid)
+                base._stop_unmanaged_service(
+                    python_bin=hydrated_python,
+                    src_root=UI_SRC_DIR,
+                    desktop_env=desktop_env,
+                    avibe_home=avibe_home,
+                )
+
+                _log(f"Phase 3 (Same-VM Candidate {CANDIDATE_UI_REF[:10]}): Starting Candidate PR UI...")
+                _patch_src_tree_for_diag(
+                    src_root=CANDIDATE_UI_SRC_DIR,
+                    probe_port=probe_port,
+                    ui_ref=CANDIDATE_UI_REF,
+                    fixtures_json_path=fixtures_json_path,
+                )
+                base._start_unmanaged_service(
+                    python_bin=hydrated_python,
+                    src_root=CANDIDATE_UI_SRC_DIR,
+                    desktop_env=desktop_env,
+                    api=api,
+                )
+                with ctrl._owner_lock:
+                    ctrl.owner_probe_id = None
+                    ctrl.ready_payload = {}
+                ctrl.ready_event.clear()
+                subprocess.run(["/usr/bin/pkill", "-x", "Safari"], capture_output=True, check=False)
+                relaunch_proc = subprocess.Popen(
+                    [str(app_ref["binary"])],
+                    cwd=case_root,
+                    env=desktop_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                relaunch_pid_holder["app"] = relaunch_proc.pid
+                owned_pids.add(relaunch_proc.pid)
+                if not ctrl.ready_event.wait(timeout=60.0):
+                    raise TraceError("candidate_wkwebview_probe_never_connected")
+                cand_resize = _foreground_and_size_window()
+                ctrl.win_rect = cand_resize["rect"]
+
+                ab_cand: dict[str, Any] = {}
+                cand_specs = [
+                    ("contacts_partner_detail", "/contacts/product", "[data-split-detail-scroll]", ("light", "dark")),
+                    ("contacts_partner_list", "/contacts/product", "[data-split-list-scroll]", ("light", "dark")),
+                    ("contacts_mail_list", "/contacts?view=mail&open=thr_001", "[data-split-list-scroll]", ("light", "dark")),
+                    ("contacts_mail_detail", "/contacts?view=mail&open=thr_001", "[data-split-detail-scroll]", ("light", "dark")),
+                ]
+                for ckey, curl, csel, cthemes in cand_specs:
+                    ab_cand[ckey] = _measure_page(
+                        ctrl, key=f"ab_cand_{ckey}", url=curl, selector=csel, themes=cthemes, wheel_mode=chosen_mode
+                    )
+                report["ab_contacts"] = {
+                    "baseline_ref": UI_REF,
+                    "candidate_ref": CANDIDATE_UI_REF,
+                    "baseline": ab_base,
+                    "candidate": ab_cand,
+                }
         else:
             pages_matrix: dict[str, Any] = {}
             page_specs = [
@@ -1939,15 +2016,18 @@ def main() -> int:
             except Exception:
                 pass
         if hydrated_python is not None:
-            try:
-                base._stop_unmanaged_service(
-                    python_bin=hydrated_python,
-                    src_root=UI_SRC_DIR,
-                    desktop_env=desktop_env,
-                    avibe_home=avibe_home,
-                )
-            except Exception:
-                pass
+            for sroot in (CANDIDATE_UI_SRC_DIR, UI_SRC_DIR):
+                if sroot is None:
+                    continue
+                try:
+                    base._stop_unmanaged_service(
+                        python_bin=hydrated_python,
+                        src_root=sroot,
+                        desktop_env=desktop_env,
+                        avibe_home=avibe_home,
+                    )
+                except Exception:
+                    pass
         if ctrl is not None:
             try:
                 ctrl.close()

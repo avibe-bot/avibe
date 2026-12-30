@@ -50,8 +50,8 @@ jobs:
       - name: Checkout and build baseline + candidate ui/dist
         id: build_ui
         env:
-          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || 'c50f33c593b6e8bfb7c6ffd94da909741aeee5b4' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || 'none' }}
+          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || 'e299565a8adfcc7e719245a0537646497877eb9c' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '8b1eaa26cd9d7a1685a0964f93f28e8ec66314af' }}
         run: |
           set -euo pipefail
           git fetch --depth=50 origin "$INPUT_UI_REF" || true
@@ -63,7 +63,7 @@ jobs:
           ls -la "$RUNNER_TEMP/ui-base/ui/dist/index.html"
 
           if [ -n "$INPUT_CANDIDATE_UI_REF" ] && [ "$INPUT_CANDIDATE_UI_REF" != "none" ]; then
-            git fetch --depth=50 origin "$INPUT_CANDIDATE_UI_REF" || true
+            git fetch --depth=50 origin "$INPUT_CANDIDATE_UI_REF" || git fetch origin pull/7056/head || true
             git worktree add --detach "$RUNNER_TEMP/ui-cand" "$INPUT_CANDIDATE_UI_REF"
             CAND_SHA="$(git -C "$RUNNER_TEMP/ui-cand" rev-parse HEAD)"
             echo "cand_sha=$CAND_SHA" >> "$GITHUB_OUTPUT"
