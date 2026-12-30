@@ -63,8 +63,8 @@ type VoiceCaptureBroadcastMessage = {
 
 let activeVoiceCapture: ActiveVoiceCapture | null = null;
 const VOICE_CAPTURE_LOCK = 'avibe.voice-capture';
-const SIMULTANEOUS_CLAIM_WINDOW_MS = 500;
 let broadcastClaimSeq = 0;
+let lastSeenBroadcastAt = 0;
 
 const newBroadcastClaimId = (): string => {
   broadcastClaimSeq += 1;
@@ -127,10 +127,8 @@ export const claimVoiceCapture = (finish: () => void): VoiceCaptureClaim => {
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         const claimId = newBroadcastClaimId();
-        const startedAt = typeof performance !== 'undefined' ? performance.now() : 0;
-        const claimAt = typeof performance !== 'undefined' && typeof performance.timeOrigin === 'number'
-          ? performance.timeOrigin + startedAt
-          : Date.now();
+        const claimAt = Math.max(Date.now(), lastSeenBroadcastAt + 1);
+        lastSeenBroadcastAt = claimAt;
         channel = new BroadcastChannel(VOICE_CAPTURE_LOCK);
         entry.closeChannel = closeChannel;
         channel.onmessage = (event: MessageEvent<unknown>) => {
@@ -140,10 +138,11 @@ export const claimVoiceCapture = (finish: () => void): VoiceCaptureClaim => {
             return;
           }
           if (message.id === claimId) return;
-          const elapsed = (typeof performance !== 'undefined' ? performance.now() : 0) - startedAt;
+          if (message.at > lastSeenBroadcastAt) lastSeenBroadcastAt = message.at;
+          // Strict total order on (at, id) regardless of delivery delay, so two
+          // overlapping claims never both revoke even if messages arrive late.
           const incomingWins =
-            elapsed > SIMULTANEOUS_CLAIM_WINDOW_MS
-            || message.at > claimAt
+            message.at > claimAt
             || (message.at === claimAt && message.id > claimId);
           if (incomingWins) {
             revoked = true;

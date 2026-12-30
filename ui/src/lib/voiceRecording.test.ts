@@ -1744,6 +1744,8 @@ describe('voice capture ownership', () => {
     }
     Reflect.deleteProperty(navigator, 'locks');
     vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    let nowMs = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
     try {
       const main = await anotherRealm();
       const pet = await anotherRealm();
@@ -1754,6 +1756,7 @@ describe('voice capture ownership', () => {
       const oldOwner = main.claimVoiceCapture(finish);
       await oldOwner.ready;
 
+      nowMs += 50;
       const newOwner = pet.claimVoiceCapture(vi.fn());
       await newOwner.ready;
       await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
@@ -1768,6 +1771,7 @@ describe('voice capture ownership', () => {
       newOwner.release();
       expect(channels.size).toBe(0);
     } finally {
+      nowSpy.mockRestore();
       vi.stubGlobal('BroadcastChannel', previousChannel);
       if (previousDescriptor) Object.defineProperty(navigator, 'locks', previousDescriptor);
     }
@@ -1799,7 +1803,6 @@ describe('voice capture ownership', () => {
     }
     Reflect.deleteProperty(navigator, 'locks');
     vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
-    const perfSpy = vi.spyOn(performance, 'now').mockReturnValue(1_000);
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
     try {
       const main = await anotherRealm();
@@ -1818,7 +1821,63 @@ describe('voice capture ownership', () => {
       petClaim.release();
       expect(channels.size).toBe(0);
     } finally {
-      perfSpy.mockRestore();
+      nowSpy.mockRestore();
+      vi.stubGlobal('BroadcastChannel', previousChannel);
+      if (previousDescriptor) Object.defineProperty(navigator, 'locks', previousDescriptor);
+    }
+  });
+
+  it('keeps a single owner when overlapping BroadcastChannel claims are delivered after a long delay', async () => {
+    const previousDescriptor = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const previousChannel = globalThis.BroadcastChannel;
+    const channels = new Set<FakeBroadcastChannel>();
+    const queued: Array<() => void> = [];
+    class FakeBroadcastChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      closed = false;
+      constructor(public readonly name: string) {
+        channels.add(this);
+      }
+      postMessage(data: unknown) {
+        if (this.closed) return;
+        for (const peer of [...channels]) {
+          if (peer === this || peer.closed || peer.name !== this.name) continue;
+          queued.push(() => {
+            if (!peer.closed) peer.onmessage?.({ data } as MessageEvent<unknown>);
+          });
+        }
+      }
+      close() {
+        this.closed = true;
+        channels.delete(this);
+      }
+    }
+    Reflect.deleteProperty(navigator, 'locks');
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    let nowMs = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      const main = await anotherRealm();
+      const pet = await anotherRealm();
+      const finishMain = vi.fn();
+      const finishPet = vi.fn();
+      const mainClaim = main.claimVoiceCapture(finishMain);
+      const petClaim = pet.claimVoiceCapture(finishPet);
+      await Promise.all([mainClaim.ready, petClaim.ready]);
+
+      // Deliver both queued broadcasts 600 ms later (no short tie window can flip both to yield).
+      nowMs += 600;
+      while (queued.length > 0) {
+        const next = queued.shift()!;
+        next();
+      }
+
+      expect(Number(mainClaim.isCurrent()) + Number(petClaim.isCurrent())).toBe(1);
+      expect(finishMain.mock.calls.length + finishPet.mock.calls.length).toBe(1);
+      mainClaim.release();
+      petClaim.release();
+      expect(channels.size).toBe(0);
+    } finally {
       nowSpy.mockRestore();
       vi.stubGlobal('BroadcastChannel', previousChannel);
       if (previousDescriptor) Object.defineProperty(navigator, 'locks', previousDescriptor);
