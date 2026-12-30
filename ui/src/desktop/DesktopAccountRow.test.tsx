@@ -5,11 +5,14 @@ import userEvent from '@testing-library/user-event';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import en from '../i18n/en.json';
+import zh from '../i18n/zh.json';
 import { DESKTOP_OPEN_UPDATES_EVENT } from '../lib/desktopShell';
+import { beginRequestVia, noteRequestVia, setLiveStreamVia } from '../lib/liveStreamVia';
+import { nativeDirectBaselineState, type NativeDirectPathKind } from '../lib/native';
 import { DesktopAccountRow } from './DesktopAccountRow';
 
 const mock = vi.hoisted(() => ({
-  present: vi.fn(), connectionStatus: null as string | null, remote: false, phase: 'available', signedIn: true,
+  present: vi.fn(), connectionStatus: null as string | null, remote: false, name: 'Studio', phase: 'available', signedIn: true,
   invoke: vi.fn(), getVersion: vi.fn(), localUrl: null as string | null, localAccess: 'off', slug: undefined as string | null | undefined,
 }));
 vi.mock('../context/ApiContext', () => ({ useApi: () => ({ getVersion: mock.getVersion }) }));
@@ -19,16 +22,16 @@ vi.mock('./useDesktopClient', () => ({
   usePresentDesktopClient: () => mock.present,
   useDesktopClientProjection: () => ({
     account: { status: mock.signedIn ? 'signed_in' : 'signed_out', identity: { id: 'fixture', email: 'max@example.test' } },
-    connection: { status: mock.connectionStatus ?? (mock.remote ? 'remote_connected' : 'local'), committed: { kind: mock.remote ? 'remote' : 'local', name: 'Studio', instance_id: 'studio' }, pending: null },
+    connection: { status: mock.connectionStatus ?? (mock.remote ? 'remote_connected' : 'local'), committed: { kind: mock.remote ? 'remote' : 'local', name: mock.name, instance_id: 'studio' }, pending: null },
     local: { slug: mock.slug, name: '小麦的 Mac.local', remote_access: mock.localAccess, remote_access_url: mock.localUrl },
     desktop: { version: '3.2.6rc12', update: { phase: mock.phase, latest: '3.2.7' } },
     remote_auxiliary: 'disabled_incomplete',
   }),
 }));
 const i18n = createInstance();
-await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+await i18n.init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } } });
 beforeEach(() => {
-  mock.connectionStatus = null; mock.remote = false; mock.phase = 'available'; mock.signedIn = true; mock.localUrl = null; mock.localAccess = 'off'; mock.slug = undefined;
+  mock.connectionStatus = null; mock.remote = false; mock.name = 'Studio'; mock.phase = 'available'; mock.signedIn = true; mock.localUrl = null; mock.localAccess = 'off'; mock.slug = undefined;
   mock.getVersion.mockResolvedValue({ current: '3.2.6rc12', latest: '3.2.7', has_update: true, managed_by: 'desktop' });
   mock.invoke.mockImplementation(async (command: string) => command === 'desktop_update_state'
     ? {
@@ -40,7 +43,13 @@ beforeEach(() => {
   vi.stubGlobal('__AVIBE_DESKTOP_VERSION__', '3.2.6rc12');
   vi.stubGlobal('__TAURI_INTERNALS__', { invoke: mock.invoke });
 });
-afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
+afterEach(async () => {
+  cleanup();
+  setLiveStreamVia(null);
+  vi.clearAllMocks();
+  vi.unstubAllGlobals();
+  await i18n.changeLanguage('en');
+});
 function mount() { return render(<I18nextProvider i18n={i18n}><DesktopAccountRow /></I18nextProvider>); }
 const installed = () => mock.invoke.mock.calls.filter(([command]) => command === 'desktop_update_install');
 
@@ -221,4 +230,76 @@ it.each([
   fireEvent.mouseOver(trigger);
   expect(trigger.hasAttribute('title')).toBe(false);
   expect(trigger.querySelector('[title]')).toBeNull();
+});
+
+// Use the real tag with a desktop bridge reply and the page's own ingress evidence.
+let pathSequence = 0;
+let reportTransportChanged: ((status: unknown) => void) | undefined;
+async function reportConnection(path: NativeDirectPathKind, via: 'direct' | 'other' = 'direct') {
+  const status = { preferred: 'direct', sequence: ++pathSequence, closure: 0, path };
+  vi.stubGlobal('avibeNative', {
+    contract: 1,
+    platform: 'desktop',
+    shellVersion: '3.2.7',
+    capabilities: { direct: 3 },
+    call: async () => status,
+    on: (event: string, handler: (status: unknown) => void) => {
+      if (event === 'direct.transportChanged') reportTransportChanged = handler;
+      return () => {};
+    },
+  });
+  setLiveStreamVia(via);
+  noteRequestVia(beginRequestVia(), via);
+  await waitFor(() => expect(nativeDirectBaselineState()).toBe('ready'));
+  // The bridge tracker lives for the whole document, including between jsdom cases.
+  reportTransportChanged?.(status);
+}
+
+it.each([
+  ['en', 'ipv4', 'Direct'],
+  ['en', 'ipv6', 'Direct'],
+  ['en', 'relay', 'Relay'],
+  ['zh', 'ipv4', '直连'],
+  ['zh', 'ipv6', '直连'],
+  ['zh', 'relay', '中继'],
+] as const)('names the remote instance path in the footer (%s, %s)', async (lang, path, label) => {
+  mock.remote = true;
+  await i18n.changeLanguage(lang);
+  await reportConnection(path);
+  mount();
+
+  const name = screen.getByText('Studio');
+  expect(name.closest('button')?.hasAttribute('data-account-trigger')).toBe(true);
+  expect(name.nextElementSibling).toBe(screen.getByText(label));
+});
+
+it.each([
+  { state: 'Cloudflare tunnel', remote: true, signedIn: true, via: 'other' },
+  { state: 'local instance', remote: false, signedIn: true, via: 'direct' },
+  { state: 'signed out', remote: true, signedIn: false, via: 'direct' },
+] as const)('omits the footer path label for a $state', async ({ remote, signedIn, via }) => {
+  mock.remote = remote;
+  mock.signedIn = signedIn;
+  await reportConnection('ipv6', via);
+  mount();
+
+  const account = screen.getByRole('button', { name: /(?:Studio|This computer|Sign in \/ sign up)$/ });
+  expect(within(account).queryByText(/^(Direct|Relay)$/)).toBeNull();
+});
+
+it('lets a long remote instance name shrink before the path label and version', async () => {
+  mock.remote = true;
+  mock.name = 'a-very-long-remote-instance-name-that-the-sidebar-cannot-show-whole';
+  await reportConnection('ipv6');
+  mount();
+
+  const name = screen.getByText(mock.name);
+  const tag = screen.getByText('Direct');
+  const version = await screen.findByRole('button', { name: `${mock.name} is on v3.2.6rc12` });
+  // jsdom cannot measure flex layout. Check the truncation contract at each flex item.
+  expect(name.classList.contains('min-w-0')).toBe(true);
+  expect(name.classList.contains('truncate')).toBe(true);
+  expect(name.nextElementSibling).toBe(tag);
+  expect(tag.classList.contains('shrink-0')).toBe(true);
+  expect(version.closest('[data-version-trigger]')?.classList.contains('shrink-0')).toBe(true);
 });
