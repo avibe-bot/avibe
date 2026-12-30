@@ -61,6 +61,9 @@ bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --rest
 - The installer creates a separate managed environment and repoints the stable
   `vibe` launcher to it; the older `pip` environment stays separate and is not
   upgraded in place.
+- If you wrote a systemd unit whose `ExecStart` points directly at the old
+  virtual environment, it will still run the old version when the computer
+  restarts; update its `ExecStart` to the new stable `vibe` launcher separately.
 
 ## Windows 3.2.5 launcher recovery
 
