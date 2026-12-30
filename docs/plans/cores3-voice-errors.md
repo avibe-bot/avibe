@@ -17,10 +17,13 @@ and `/v1/audio/speech`. Require a small JSON object with exactly these fields:
 | 503 | Speech | `tts_not_configured` | `model_service_not_configured` | `voice_not_configured` |
 | 429 | Either | `model_quota_exhausted` | `model_quota_exhausted` | `voice_quota_exhausted` |
 
-Keep other failures generic. The existing IPC error message is localized by
-the host. The listener accepts only fixed reasons and records them in the
-private diagnostic log, including a failed background synthesis before the
-usual offer release. No Cloud response text reaches the device or the log.
+Read at most 1 KiB with one second for the entire error body, inside the
+existing request budget. A stalled, truncated or corrupt body keeps the
+known HTTP status and generic failure. Caller cancellation still propagates.
+The host localizes the existing IPC error message. The listener records only
+fixed reasons in the private diagnostic log. After failed background synthesis
+it releases the offer first, then records the failure. No Cloud response
+text reaches the device or the log.
 The existing board and Web UI have no turn-error display. This change adds
 no device frames, settings, or new UI. It leaves admission, playback and
 settlement with their existing owners.

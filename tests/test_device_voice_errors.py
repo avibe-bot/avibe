@@ -1,5 +1,7 @@
 """Cloud refusals through signed local WSS, the managed child and real UDS."""
+import asyncio
 import base64
+import gzip
 import json
 import os
 from types import SimpleNamespace
@@ -11,7 +13,7 @@ import pytest
 from config.v2_config import V2Config
 from core.bots import BotService
 from core.handlers.device_voice import cloud_audio
-from tests.test_device_host_compatibility import _capture, _durable_rows, _host_observer, _pair, _pending_window, _wake
+from tests.test_device_host_compatibility import _capture, _drain, _durable_rows, _host_observer, _pair, _pending_window, _wake
 from tests.test_device_idle_link_e2e import (
     SHORT, await_commit, begin_work, clocked, expect_badge, idle_hello, no_wire, playback, use_result, wake,
 )
@@ -38,7 +40,8 @@ async def cloud(monkeypatch):
             requests.append("transcribe")
         else:
             requests.append(await request.json())
-        return replies.pop(0)
+        reply = replies.pop(0)
+        return await reply(request) if callable(reply) else reply
 
     app = web.Application()
     app.router.add_post("/v1/audio/transcriptions", respond)
@@ -132,6 +135,102 @@ async def test_untrusted_cloud_errors_remain_generic(cloud, action, status, body
     with pytest.raises(ValueError, match="^voice_upstream_unavailable$") as failure:
         await cloud_audio(V2Config.default(), action, value)
     assert failure.value.detail == status and len(requests) == 1
+
+
+@pytest.mark.parametrize("status,mode", [(503, "stall"), (429, "truncated"), (503, "bad_gzip")])
+async def test_unreadable_error_body_keeps_the_known_http_status(cloud, status, mode):
+    requests, replies = cloud
+    release = asyncio.Event()
+
+    async def broken(request):
+        headers = {"Content-Type": "application/json", "Content-Length": "200"}
+        if mode == "bad_gzip":
+            headers["Content-Encoding"] = "gzip"
+        response = web.StreamResponse(status=status, headers=headers)
+        await response.prepare(request)
+        await response.write(b' {"error":' if mode != "bad_gzip" else b"not a gzip stream")
+        if mode == "stall":
+            # Keep the socket alive past the total deadline. A per-chunk timeout would restart here.
+            await asyncio.sleep(.8)
+            await response.write(b'"partial"')
+            await release.wait()
+        else:
+            request.transport.close()
+        return response
+
+    replies.append(broken)
+    try:
+        with pytest.raises(ValueError, match="^voice_upstream_unavailable$") as failure:
+            await asyncio.wait_for(cloud_audio(V2Config.default(), "speech", "Hello!"), 1.6)
+        assert failure.value.detail == status
+        assert requests == [{"text": "Hello!"}]
+    finally:
+        release.set()
+
+
+async def test_compressed_quota_error_is_still_classified(cloud):
+    requests, replies = cloud
+    replies.append(web.Response(status=429, body=gzip.compress(json.dumps(QUOTA).encode()),
+                                headers={"Content-Encoding": "gzip"}, content_type="application/json"))
+    with pytest.raises(ValueError, match="^voice_quota_exhausted$") as failure:
+        await cloud_audio(V2Config.default(), "speech", "Hello!")
+    assert failure.value.detail == 429 and requests == [{"text": "Hello!"}]
+
+
+async def test_cancelling_error_body_read_propagates_to_the_caller(cloud):
+    requests, replies = cloud
+    sent, release = asyncio.Event(), asyncio.Event()
+
+    async def stalled(request):
+        response = web.StreamResponse(status=503, headers={"Content-Type": "application/json"})
+        await response.prepare(request)
+        await response.write(b'{"error":')
+        sent.set()
+        await release.wait()
+        return response
+
+    replies.append(stalled)
+    task = asyncio.create_task(cloud_audio(V2Config.default(), "speech", "Hello!"))
+    try:
+        await asyncio.wait_for(sent.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert requests == [{"text": "Hello!"}]
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_short_clip_with_truncated_error_keeps_the_existing_single_retry_cue(device_runtime, monkeypatch, cloud):
+    requests, replies = cloud
+
+    async def truncated(request):
+        response = web.StreamResponse(status=503, headers={"Content-Type": "application/json", "Content-Length": "200"})
+        await response.prepare(request)
+        await response.write(b'{"error":')
+        request.transport.close()
+        return response
+
+    replies.extend([truncated, web.Response(body=audio(), content_type="audio/wav")])
+    observed = _host_observer(monkeypatch)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            await _wake(ws)
+            await _capture(ws, voiced_frames=4)
+            await _drain(ws)
+    await _until(lambda: not device_runtime.controller.device_sessions.conversations, "conversation cleanup")
+    [payload] = [payload for _, args, _, payload in observed["calls"] if args["action"] == "transcribe"]
+    assert payload["ok"] and payload["outcome"] == "not_heard" and payload["failure_detail"] == 503
+    # The next listen can also log a disconnected turn when the test closes the socket.
+    [turn] = [row for row in diagnostics() if row["action"] == "turn" and row["turn"] == 1]
+    assert (turn["outcome"], turn["stt_failure"]) == ("not_heard", 503)
+    assert len(requests) == 2 and requests[0] == "transcribe"
+    assert requests[1]["text"] == "I did not catch that. Please say it again."
+    assert _durable_rows(device_runtime) == ([], [])
 
 
 async def test_background_refusal_keeps_the_result_for_explicit_recovery(device_runtime, monkeypatch, cloud):

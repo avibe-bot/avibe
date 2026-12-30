@@ -21,6 +21,7 @@ from core.control_requests import ControlRequest, failure, result
 MAX_AUDIO_BYTES = 2_000_000
 MAX_SPEECH_CHARS = 120
 MAX_VOICE_ERROR_BYTES = 1024
+VOICE_ERROR_READ_SECONDS = 1
 VOICE_SERVICE_MESSAGES = {
     "voice_not_configured": "voiceNotConfigured",
     "voice_quota_exhausted": "voiceQuotaExhausted",
@@ -59,11 +60,22 @@ async def _cloud_audio_failure(response: aiohttp.ClientResponse, action: str) ->
         return generic
     if response.content_length is not None and response.content_length > MAX_VOICE_ERROR_BYTES:
         return generic
-    data = bytearray()
-    async for chunk in response.content.iter_chunked(MAX_VOICE_ERROR_BYTES):
-        if len(data) + len(chunk) > MAX_VOICE_ERROR_BYTES:
-            return generic
-        data.extend(chunk)
+    async def read_body():
+        data = bytearray()
+        async for chunk in response.content.iter_chunked(MAX_VOICE_ERROR_BYTES):
+            if len(data) + len(chunk) > MAX_VOICE_ERROR_BYTES:
+                return None
+            data.extend(chunk)
+        return data
+
+    # The status is already known. A slow or broken body cannot replace it
+    # with a network error or consume the remaining turn budget.
+    try:
+        data = await asyncio.wait_for(read_body(), VOICE_ERROR_READ_SECONDS)
+    except (asyncio.TimeoutError, aiohttp.ClientError):
+        return generic
+    if data is None:
+        return generic
     try:
         # Only a two-field object can match. Repeated keys cannot replace a field.
         body = json.loads(data.decode("utf-8"), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == 2 else None)
