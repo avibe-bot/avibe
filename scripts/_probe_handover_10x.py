@@ -809,6 +809,8 @@ def main() -> int:
             row3.gate._trigger_self_update_install(
                 v1_spec, v2_spec, plan["check_action"], s_v1["app_pid"], status_path, channel_path
             )
+            offered_status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {}
+            offered_latest = offered_status.get("latest") if isinstance(offered_status, dict) else None
 
             # Race ready(V2) vs HandoverFailed in bootstrap.log!
             outcome = "timeout"
@@ -962,6 +964,19 @@ def main() -> int:
             hop_rec["workload_and_opencode_ok"] = True
             hop_rec["opencode_cut_outcome"] = oc_res.get("cut_terminal_outcome") if oc is not None else "skipped"
             hop_rec["db_revision"] = s_v2.get("db_revision")
+            v2_bundle_ver = subprocess.run(
+                ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", str(app_dest / "Contents" / "Info.plist")],
+                capture_output=True, text=True, check=False,
+            ).stdout.strip()
+            hop_rec["offered_latest"] = offered_latest
+            hop_rec["v2_bundle_version"] = v2_bundle_ver
+            hop_rec["v2_api_version"] = s_v2.get("version")
+            if v2_bundle_ver != v2_spec.desktop_version:
+                raise RuntimeError(f"hop{hop}_bundle_version_mismatch:expected={v2_spec.desktop_version}:got={v2_bundle_ver!r}")
+            row3._log(
+                f"[h10x] HOP {hop} VERSION CHECK UP: offered={offered_latest!r} "
+                f"installed_bundle={v2_bundle_ver!r} api={s_v2.get('version')!r}"
+            )
             if row3.EXPECT_DB_SUBSTR and row3.EXPECT_DB_SUBSTR not in str(s_v2.get("db_revision") or ""):
                 raise RuntimeError(
                     f"hop{hop}_expected_db_{row3.EXPECT_DB_SUBSTR}_got_{s_v2.get('db_revision')!r}"
@@ -986,6 +1001,17 @@ def main() -> int:
                     tracker=tracker,
                     check_clean_env=False,
                     driver_children=driver_children,
+                )
+                v1_bundle_ver = subprocess.run(
+                    ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", str(app_dest / "Contents" / "Info.plist")],
+                    capture_output=True, text=True, check=False,
+                ).stdout.strip()
+                hop_rec["rollback_bundle_version"] = v1_bundle_ver
+                hop_rec["rollback_api_version"] = s_v1.get("version")
+                if v1_bundle_ver != v1_spec.desktop_version:
+                    raise RuntimeError(f"hop{hop}_rollback_bundle_version_mismatch:expected={v1_spec.desktop_version}:got={v1_bundle_ver!r}")
+                row3._log(
+                    f"[h10x] HOP {hop} VERSION CHECK BACK: installed_bundle={v1_bundle_ver!r} api={s_v1.get('version')!r}"
                 )
 
         # Optional post-update cron Task minute-firing check (Steward's tzlocal dependency check for rc48+)
