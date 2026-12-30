@@ -22540,10 +22540,7 @@ def _reconcile_remote_access_for_ui_start(config: V2Config | None) -> None:
     try:
         from vibe import remote_access
 
-        from vibe.system_secrets import record_remote_startup
         result = remote_access.restore_connector()
-        record_remote_startup(serving=bool(result.get('ok') and config.remote_access.vibe_cloud.enabled
-                                           and remote_access._connector_requested_path().is_file()))
         if isinstance(result, dict) and result.get("ok") is False:
             logger.warning("Remote access reconcile after UI start failed: %s", result.get("error"))
     except Exception:

@@ -1035,18 +1035,20 @@ def remote_restart_refusal() -> dict | None:
     """
     from config.v2_config import V2Config
 
+    def binding():
+        # As the next start reads it: of a damaged file, the last good binding.
+        return V2Config.read_network().remote_access.vibe_cloud
+
     def refused(reason, code='remote_access_outside_gui_session'):
         message = f'Restart refused before shutdown: cannot open Remote Access credentials ({reason}).'
         return {'ok': False, 'error': code, 'code': code, 'reason': reason, 'message': message}
 
     try:
-        cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+        cloud = binding()
     except FileNotFoundError:
         return None
-    except (OSError, ValueError):
-        # The next start recovers a damaged config. Without sealed credentials it has nothing to lose.
-        from vibe.system_secrets import REMOTE_ACCESS_SEALING_ENABLED
-        return refused('remote_access_config_unavailable') if REMOTE_ACCESS_SEALING_ENABLED else None
+    except OSError:
+        return refused('remote_access_config_unavailable')
     if not cloud.enabled or not cloud.has_sealed_credentials():
         return None
     from vibe import system_secrets
@@ -1056,9 +1058,10 @@ def remote_restart_refusal() -> dict | None:
     def prove():
         try:
             _, status = system_secrets.resolve_remote_access(cloud, bypass_agent=True)
-            if status.state in ('needs_mac_approval', 'outside_gui_session'):
+            # What this version cannot read is paused already; the way out is an update.
+            if status.state in ('needs_mac_approval', 'outside_gui_session') and status.reason != 'unsupported_credential':
                 result.append(refused(status.reason, status.error))
-            elif V2Config.read_network(recover=False).remote_access.vibe_cloud != cloud:
+            elif binding() != cloud:
                 result.append(refused('credential_changed'))
             else:
                 result.append(None)
@@ -1069,30 +1072,6 @@ def remote_restart_refusal() -> dict | None:
     worker.start()
     worker.join(timeout=5)
     return result[0] if result else refused('avault_timeout')
-
-
-def remote_upgrade_refusal(vibe_path: str | None) -> dict | None:
-    """Only upgrade preflight can delegate; actual restart gates always run locally."""
-    refusal = remote_restart_refusal()
-    if not refusal or not outside_desktop_session():
-        return refusal
-    generation = _job_generation(vibe_path, None)
-    identity = internal_client.health_identity_sync() if generation else None
-    if (identity and identity.get('macos_login_session_state') == 'healthy'
-            and identity.get('desktop_runtime_id') is None and identity.get('remote_restart_proof') is True
-            and internal_client.restart_ready_sync(generation)):
-        return None
-    return refusal
-
-
-def handover_ready(generation: str) -> bool:
-    """Read-only preflight in the service session. Never schedule from a probe."""
-    from vibe import api
-
-    launcher = get_running_vibe_path()
-    return bool(launcher and generation and _job_generation(launcher, None) == generation
-                and not is_desktop_managed_runtime() and api.macos_login_session_state() == 'healthy'
-                and remote_restart_refusal() is None)
 
 
 def outside_desktop_session() -> bool:
@@ -1154,18 +1133,6 @@ def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
         or identity.get("desktop_runtime_id") is not None
     ):
         return None
-    if identity.get('remote_restart_proof') is not True:
-        from config.v2_config import V2Config
-        try:
-            cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
-            if cloud.enabled and cloud.has_sealed_credentials():
-                return None  # Older services cannot prove the successor can open these.
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            from vibe.system_secrets import REMOTE_ACCESS_SEALING_ENABLED
-            if REMOTE_ACCESS_SEALING_ENABLED:
-                return None
     requested_offline_action = arguments.get("offline_action")
     if requested_offline_action is not None:
         # Check capability BEFORE sending the restart RPC: an older service that

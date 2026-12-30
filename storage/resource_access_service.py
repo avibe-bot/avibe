@@ -507,7 +507,7 @@ def _configured_resource_state(
                 or "root is not an object" in warning
             )
         )
-        if pairing_warnings:
+        if pairing_warnings and not loaded.has_saved_binding:
             return ConfiguredResourceState(
                 status=RESOURCE_BINDING_STATE_UNAVAILABLE,
                 instance_id=None,
