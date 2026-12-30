@@ -279,6 +279,7 @@ type ScreenOptions = {
   capability?: SetupCapability;
   gatewayEnabled?: boolean | null;
   runtimeRead?: RegionRead<RuntimeDependency>;
+  onRuntimeObserved?: (runtime: RuntimeDependency) => void;
   flow?: Partial<SetupFlowState>;
 };
 
@@ -288,6 +289,7 @@ const Harness: React.FC<ScreenOptions & { handle: React.RefObject<SetupScreenHan
   capability = 'enabled',
   gatewayEnabled = true,
   runtimeRead = readyRegion(runtimeOf('ok')),
+  onRuntimeObserved,
   flow,
 }) => {
   // The shell owns the flow state, so the test does too: a screen that kept its
@@ -306,6 +308,7 @@ const Harness: React.FC<ScreenOptions & { handle: React.RefObject<SetupScreenHan
         gatewayEnabled={gatewayEnabled}
         runtimeRead={runtimeRead}
         onRetrySetup={retrySetup}
+        onRuntimeObserved={onRuntimeObserved}
         flowState={flowState}
         setFlowState={setFlowState}
         onActionChange={(action) => { actions.push(action); }}
@@ -2134,5 +2137,220 @@ describe('ProvidersScreen — the engine', () => {
     expect(modelsApi.installRuntime).not.toHaveBeenCalled();
     expect(modelsApi.scanMigration).not.toHaveBeenCalled();
     expect(gatewayCard().dataset.state).toBe('idle');
+  });
+
+  it('shows live MB progress while fetching, even when startup fetch leaves health at not_installed', async () => {
+    const fetching = runtimeOf('not_installed', {
+      status: {
+        verified: false,
+        health: 'not_installed',
+        download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+      },
+    });
+    serve({ runtime: fetching });
+    renderScreen({ runtimeRead: readyRegion(fetching) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+    // Startup is already fetching: do not start a second install beside it.
+    expect(modelsApi.installRuntime).not.toHaveBeenCalled();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('正在下载模型要用的组件… 23 / 54 MB')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
+
+  it('shows downloading copy without numbers when total size is unknown', async () => {
+    const installing = runtimeOf('installing', {
+      status: {
+        verified: false,
+        health: 'installing',
+        download_progress: { downloaded_bytes: 12_000_000 },
+      },
+    });
+    serve({ runtime: installing });
+    renderScreen({ runtimeRead: readyRegion(installing) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need…')).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('正在下载模型要用的组件…')).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
+
+  it('shows the stopped-download copy with Retry when archive download fails, while keeping other failures distinct', async () => {
+    const stopped = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_progress: null,
+      },
+    });
+    const err = new ApiCallError('engine_down', 'down');
+    err.reason = 'model_hub_engine_archive_download_failed';
+    serve({ runtime: stopped });
+    vi.mocked(modelsApi.startRuntime).mockRejectedValue(err);
+    renderScreen({ runtimeRead: readyRegion(stopped) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(gatewayCard().dataset.failureKind).toBe('download-stopped');
+    expect(within(gatewayCard()).getByText('The download stopped. It goes on by itself when you are online.')).toBeTruthy();
+    expect(within(gatewayCard()).getByRole('button', { name: 'Retry' })).toBeTruthy();
+
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    try {
+      expect(within(gatewayCard()).getByText('没下载成。连上网以后会自己接着下。')).toBeTruthy();
+      expect(within(gatewayCard()).getByRole('button', { name: '重试' })).toBeTruthy();
+    } finally {
+      await act(async () => { await i18n.changeLanguage('en'); });
+    }
+  });
+
+  it('keeps existing copy for starting and non-download failures', async () => {
+    const starting = deferred<RuntimeDependency>();
+    serve({ runtime: runtimeOf('not_started') });
+    vi.mocked(modelsApi.startRuntime).mockReturnValueOnce(starting.promise);
+    renderScreen({ runtimeRead: readyRegion(runtimeOf('not_started')) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('starting'));
+    expect(within(gatewayCard()).getByText('Starting Model Hub…')).toBeTruthy();
+
+    await act(async () => { starting.reject(new ApiCallError('engine_down', 'start failed')); });
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(gatewayCard().dataset.failureKind).toBeUndefined();
+    expect(within(gatewayCard()).getByText('Model Hub is not ready. Try again.')).toBeTruthy();
+  });
+
+  it('recovers a red stopped-download card by itself when background retries fetch and start the engine', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const fetching = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
+        },
+      });
+      const ready = runtimeOf('ok', {
+        status: {
+          verified: true,
+          health: 'ok',
+          error_reason: null,
+          download_progress: null,
+        },
+      });
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus)
+        .mockResolvedValueOnce(stopped)
+        .mockResolvedValueOnce(fetching)
+        .mockResolvedValue(ready);
+
+      const onRuntimeObserved = vi.fn();
+      renderScreen({
+        runtimeRead: readyRegion(stopped),
+        onRuntimeObserved,
+      });
+
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(gatewayCard().dataset.state).toBe('failed');
+      expect(gatewayCard().dataset.failureKind).toBe('download-stopped');
+      expect(lastAction().disabled).toBe(true);
+
+      // Background retry starts downloading (5s passive poll).
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(gatewayCard().dataset.state).toBe('installing');
+      expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+
+      // Download finishes and engine comes up (2s progress poll): card turns ready and primary button unlocks.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(gatewayCard().dataset.state).toBe('running');
+      expect(within(gatewayCard()).queryByRole('button', { name: 'Retry' })).toBeNull();
+      expect(onRuntimeObserved).toHaveBeenLastCalledWith(ready);
+      expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps showing the fetch when Retry hits install_already_running', async () => {
+    const fetching = runtimeOf('not_installed', {
+      status: {
+        verified: false,
+        health: 'not_installed',
+        download_progress: { downloaded_bytes: 18_000_000, total_bytes: 54_000_000 },
+      },
+    });
+    const alreadyRunning = new ApiCallError('engine_down', 'already running');
+    alreadyRunning.reason = 'model_hub_engine_install_already_running';
+    serve({ runtime: runtimeOf('not_installed', { status: { verified: false, health: 'not_installed' } }) });
+    vi.mocked(modelsApi.installRuntime).mockRejectedValueOnce(alreadyRunning);
+    vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(fetching);
+
+    renderScreen({
+      runtimeRead: readyRegion(runtimeOf('not_installed', { status: { verified: false, health: 'not_installed' } })),
+    });
+
+    await waitFor(() => expect(within(gatewayCard()).getByText('Downloading what the models need… 18 of 54 MB')).toBeTruthy());
+    expect(gatewayCard().dataset.state).toBe('installing');
+  });
+
+  it('pauses passive recovery polling while the page is in the background', async () => {
+    vi.useFakeTimers();
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let visibility: DocumentVisibilityState = 'hidden';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    try {
+      const stopped = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
+      const err = new ApiCallError('engine_down', 'down');
+      err.reason = 'model_hub_engine_archive_download_failed';
+      serve({ runtime: stopped });
+      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.getRuntimeStatus).mockResolvedValue(stopped);
+
+      renderScreen({ runtimeRead: readyRegion(stopped) });
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      const callsAfterFailure = vi.mocked(modelsApi.getRuntimeStatus).mock.calls.length;
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+      expect(vi.mocked(modelsApi.getRuntimeStatus).mock.calls.length).toBe(callsAfterFailure);
+
+      visibility = 'visible';
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await Promise.resolve();
+      });
+      expect(vi.mocked(modelsApi.getRuntimeStatus).mock.calls.length).toBe(callsAfterFailure + 1);
+    } finally {
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
+      else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
+      vi.useRealTimers();
+    }
   });
 });

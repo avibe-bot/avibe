@@ -31,12 +31,15 @@ import { isImportableKey } from '@/components/settings/models/migrationScan';
 import type { GuardPlan } from '@/components/settings/models/GuardImpact';
 import { confirmGuardPlan, sendAgreed, unansweredRefusal } from '@/components/settings/models/guardedWrite';
 import { apiFailure, modelsApi, type SourceCreated } from '@/components/settings/models/modelsApi';
-import { foldRegionRead } from '@/components/settings/models/regionRead';
+import { foldRegionRead, readyRegion } from '@/components/settings/models/regionRead';
 import {
   installAndStartStep,
+  pollRuntimeStatus,
   resumeInstallAndStartRuntime,
+  runtimeDownloadStopped,
+  runtimeIsRunning,
 } from '@/components/settings/models/runtimeLifecycle';
-import type { AgentBackend, AgentSupply, RuntimeDependency, Source } from '@/components/settings/models/types';
+import type { AgentBackend, AgentSupply, RuntimeDependency, RuntimeDownloadProgress, Source } from '@/components/settings/models/types';
 
 import { useOnboardingMotion } from '../motion';
 import {
@@ -93,7 +96,7 @@ type GatewayRun =
   /** Nothing outstanding: either nothing has been attempted for the current
    *  authorization, or one is about to be armed for it. */
   | { kind: 'idle' }
-  | { kind: 'running'; step: 'install' | 'start' }
+  | { kind: 'running'; step: 'install' | 'start'; downloadProgress: RuntimeDownloadProgress | null }
   /**
    * Every step reported success, and the read this screen asked for on the strength
    * of that is outstanding. Kept apart from `idle` because success is not a claim
@@ -107,7 +110,7 @@ type GatewayRun =
    *  did, and is `null` where none did — every step reported success and the machine
    *  the shell then read still asks to be resumed. There is nothing to name there,
    *  and naming one would be a report of a failure that did not happen. */
-  | { kind: 'failed'; step: GatewayAdoptionFailure['step'] | null };
+  | { kind: 'failed'; step: GatewayAdoptionFailure['step'] | null; downloadStopped: boolean };
 
 /** Everything the shell hands down that decides whether an attempt is authorized at
  *  all: the runtime read and the two configuration facts beside it. A retry holds the
@@ -165,6 +168,9 @@ const formatNames = (names: readonly string[], separator: string): string =>
  */
 export type ProvidersScreenProps = SetupScreenProps & {
   agentReads?: CollectionReadAuthority<AgentSupply[]>;
+  /** Publish a fresh runtime snapshot observed by background status polling back to
+   *  the shell so the shared runtime region updates without reloading `/api/config`. */
+  onRuntimeObserved?: (runtime: RuntimeDependency) => void;
   /**
    * Finish setup now, without a provider: the way out for someone who has no
    * subscription or key yet. The Wizard owns what finishing means; absent, the
@@ -182,6 +188,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     gatewayEnabled,
     runtimeRead,
     onRetrySetup,
+    onRuntimeObserved,
     flowState,
     setFlowState,
     onActionChange,
@@ -220,6 +227,19 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     const [supplyToken, setSupplyToken] = React.useState(0);
     const [gatewayRun, setGatewayRun] = React.useState<GatewayRun>({ kind: 'idle' });
     const [gatewayToken, setGatewayToken] = React.useState(0);
+    // Latest runtime snapshot observed via passive status polling while waiting for
+    // a background fetch or retry to bring the engine up. Cleared whenever the shell
+    // hands down a new `runtimeRead` prop so the shell remains authoritative.
+    const [observedRuntime, setObservedRuntime] = React.useState<{
+      forRead: SetupScreenProps['runtimeRead'];
+      runtime: RuntimeDependency;
+    } | null>(null);
+    const activeObservedRuntime = observedRuntime?.forRead === runtimeRead
+      ? observedRuntime.runtime
+      : null;
+    const effectiveRuntimeRead = activeObservedRuntime !== null
+      ? readyRegion(activeObservedRuntime)
+      : runtimeRead;
     const [addDialog, setAddDialog] = React.useState<{ more: boolean; vendor: string | null } | null>(null);
     const [importOpen, setImportOpen] = React.useState(false);
     const [importFailed, setImportFailed] = React.useState(false);
@@ -235,7 +255,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
 
     const selection = flowState.providerSelection;
     const ready = setupNavigationReady(capability, gatewayEnabled);
-    const intent = gatewayIntent({ capability, gatewayEnabled, runtimeRead });
+    const intent = gatewayIntent({ capability, gatewayEnabled, runtimeRead: effectiveRuntimeRead });
 
     // One card per provider, and every key behind it is checked: the card stands for
     // the key that needs the person, so pressing it opens that key.
@@ -301,12 +321,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
      * standing. That is also how coming back to this screen brings current server facts
      * rather than the ones it left behind.
      */
-    const observation = observationOf(foldRegionRead(runtimeRead, {
+    const currentRuntime = foldRegionRead(effectiveRuntimeRead, {
       loading: () => null,
       ready: (runtime) => runtime,
       unread: () => null,
       degraded: (stale) => stale,
-    }));
+    });
+    const observation = observationOf(currentRuntime);
     React.useEffect(() => {
       if (!active || !ready) return;
       let cancelled = false;
@@ -398,6 +419,12 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // attempt that is still in flight.
     const refreshRuntimeRef = React.useRef(onRetrySetup);
     refreshRuntimeRef.current = onRetrySetup;
+    const runtimeObservedRef = React.useRef(onRuntimeObserved);
+    runtimeObservedRef.current = onRuntimeObserved;
+    const currentRuntimeRef = React.useRef<RuntimeDependency | null>(currentRuntime);
+    currentRuntimeRef.current = currentRuntime;
+    const runtimeReadRef = React.useRef(runtimeRead);
+    runtimeReadRef.current = runtimeRead;
 
     const resumeStep = intent.kind === 'resume' ? intent.step : null;
     // The snapshot the step was read from, held for the same reason the callbacks are:
@@ -418,7 +445,11 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       if (runtime === null) return;
       attemptedRef.current = gatewayToken;
       const superseded = () => attemptedRef.current !== gatewayToken;
-      setGatewayRun({ kind: 'running', step: resumeStep });
+      setGatewayRun({
+        kind: 'running',
+        step: resumeStep,
+        downloadProgress: runtime.status.download_progress ?? null,
+      });
       void (async () => {
         try {
           // The engine first, and on its own. `resumeGatewayAdoption` is named for
@@ -432,11 +463,21 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // Install and start are one press and two waits; the helper reports the
             // crossing, so the card can say which one it is in.
             const step = installAndStartStep(value);
-            if (!superseded() && step !== 'complete') setGatewayRun({ kind: 'running', step });
+            if (!superseded() && step !== 'complete') {
+              setGatewayRun({
+                kind: 'running',
+                step,
+                downloadProgress: value.status.download_progress ?? null,
+              });
+            }
           });
           if (superseded()) return;
           if (started.failedStep !== null) {
-            setGatewayRun({ kind: 'failed', step: started.failedStep });
+            setGatewayRun({
+              kind: 'failed',
+              step: started.failedStep,
+              downloadStopped: runtimeDownloadStopped(started.runtime, started.error),
+            });
             // A failed install or start changed supervisor health; the shell's read
             // still describes the health it had before the attempt.
             refreshRuntimeRef.current();
@@ -456,7 +497,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             // ends the attempt: the refresh below is this screen asking a question,
             // and the read it is asking about is by definition the next one.
             ? { kind: 'settled', against: evidenceRef.current }
-            : { kind: 'failed', step: outcome.failure.step });
+            : { kind: 'failed', step: outcome.failure.step, downloadStopped: false });
           // The engine moved; the shell's read still describes where it was. Asking
           // for that read again is what turns the card from 「正在启动」 to 「运行中」
           // and unblocks Continue — without it the attempt succeeds and the screen
@@ -465,7 +506,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           // And an engine that just came up can answer reads that failed before it did.
           if (outcome.ok) setSupplyToken((token) => token + 1);
         } catch {
-          if (!superseded()) setGatewayRun({ kind: 'failed', step: 'read' });
+          if (!superseded()) setGatewayRun({ kind: 'failed', step: 'read', downloadStopped: false });
         }
       })();
     }, [active, resumeStep, gatewayToken, agentReads]);
@@ -517,7 +558,9 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     React.useEffect(() => {
       if (gatewayRun.kind !== 'settled') return;
       if (!gatewayReadAnswered(gatewayRun.against, { runtimeRead, gatewayEnabled, capability })) return;
-      setGatewayRun(resumeStep === null ? { kind: 'idle' } : { kind: 'failed', step: null });
+      setGatewayRun(resumeStep === null
+        ? { kind: 'idle' }
+        : { kind: 'failed', step: null, downloadStopped: runtimeDownloadStopped(currentRuntimeRef.current) });
     }, [gatewayRun, runtimeRead, gatewayEnabled, capability, resumeStep]);
 
     // Supply recovers on its own, because its failures are reads: a source list or a
@@ -526,23 +569,70 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // mutation nobody asked for.
     const retrySupply = React.useCallback(() => setSupplyToken((token) => token + 1), []);
 
-    const gatewayBusy = gatewayRun.kind === 'running';
-    const gatewayPhase: GatewayPhase = gatewayBusy
-      ? (gatewayRun.step === 'install' ? 'installing' : 'starting')
-      : intent.kind === 'running'
-        ? 'running'
-        : gatewayRun.kind === 'failed'
-          ? 'failed'
-          : intent.kind === 'unsupported'
-            ? 'unsupported'
-            // A read this screen could not make wears the same not-ready line and the
-            // same retry as an attempt that failed. The contract asks for exactly
-            // that — the runtime-unread copy with retry, never the unsupported
-            // notice — and the alternative is the idle card, which says the engine is
-            // fine while Continue stays disabled for a reason nothing on screen gives.
-            : intent.kind === 'unreadable'
-              ? 'failed'
-              : 'idle';
+    const liveDownloadProgress = gatewayRun.kind === 'running'
+      ? gatewayRun.downloadProgress
+      : (currentRuntime?.status.download_progress ?? null);
+    // A non-null `download_progress` means a fetch is running on the server right now,
+    // whatever `status.health` says (the startup fetch keeps `health` unchanged so turns
+    // and updates do not stall on `installing`).
+    const gatewayBusy = gatewayRun.kind === 'running' || liveDownloadProgress !== null;
+    const gatewayPhase: GatewayPhase = liveDownloadProgress !== null
+      ? 'installing'
+      : gatewayRun.kind === 'running'
+        ? (gatewayRun.step === 'install' ? 'installing' : 'starting')
+        : intent.kind === 'running'
+          ? 'running'
+          : gatewayRun.kind === 'failed'
+            ? 'failed'
+            : intent.kind === 'unsupported'
+              ? 'unsupported'
+              // A read this screen could not make wears the same not-ready line and the
+              // same retry as an attempt that failed. The contract asks for exactly
+              // that — the runtime-unread copy with retry, never the unsupported
+              // notice — and the alternative is the idle card, which says the engine is
+              // fine while Continue stays disabled for a reason nothing on screen gives.
+              : intent.kind === 'unreadable'
+                ? 'failed'
+                : 'idle';
+    const gatewayDownloadStopped = gatewayPhase === 'failed' && (
+      (gatewayRun.kind === 'failed' && gatewayRun.downloadStopped)
+      || runtimeDownloadStopped(currentRuntime)
+    );
+
+    // Passive recovery polling: when the card is waiting or red (for example after an
+    // offline download stopped while the server keeps retrying in the background),
+    // reuse `pollRuntimeStatus` (paused when hidden) so the card follows live progress
+    // and turns ready with the primary action enabled as soon as the engine is up,
+    // without a click or a reload.
+    const shouldPollRuntime = active
+      && ready
+      && !resumeRequested
+      && gatewayRun.kind !== 'running'
+      && intent.kind !== 'running'
+      && intent.kind !== 'unsupported'
+      && currentRuntime?.enabled !== false;
+    const pollIntervalMs = liveDownloadProgress !== null ? 2_000 : 5_000;
+    React.useEffect(() => {
+      if (!shouldPollRuntime) return undefined;
+      return pollRuntimeStatus(modelsApi, (nextRuntime) => {
+        setObservedRuntime({ forRead: runtimeReadRef.current, runtime: nextRuntime });
+        runtimeObservedRef.current?.(nextRuntime);
+        if (runtimeIsRunning(nextRuntime)) {
+          setGatewayRun({ kind: 'idle' });
+        } else if (
+          nextRuntime.status.download_progress == null
+          && nextRuntime.status.health === 'not_started'
+          && nextRuntime.status.verified
+        ) {
+          setGatewayRun((previous) => (previous.kind === 'failed' ? { kind: 'idle' } : previous));
+          setGatewayToken((token) => token + 1);
+        } else if (nextRuntime.status.download_progress == null && runtimeDownloadStopped(nextRuntime)) {
+          setGatewayRun((previous) => (previous.kind === 'failed' && !previous.downloadStopped
+            ? { ...previous, downloadStopped: true }
+            : previous));
+        }
+      }, pollIntervalMs, { pauseWhenHidden: true });
+    }, [shouldPollRuntime, pollIntervalMs]);
 
     // ── Write admission ─────────────────────────────────────────────────────
 
@@ -581,7 +671,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // boundary is about installing one, and this is the only button behind which an
     // install is still waiting to happen.
     const migrationAdmitted = writeAdmitted
-      && setupCanAttemptInstall(capability, gatewayEnabled, runtimeRead);
+      && setupCanAttemptInstall(capability, gatewayEnabled, effectiveRuntimeRead);
 
     const openAdd = React.useCallback((more: boolean, vendor: string | null) => {
       if (!writeAdmitted || sourceRead !== 'read') return;
@@ -858,6 +948,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             <GatewayCard
               phase={gatewayPhase}
               failedStep={gatewayRun.kind === 'failed' ? gatewayRun.step : null}
+              downloadProgress={liveDownloadProgress}
+              downloadStopped={gatewayDownloadStopped}
               onRetry={gatewayPhase === 'failed' || gatewayPhase === 'unsupported' ? retryGateway : null}
             />
 

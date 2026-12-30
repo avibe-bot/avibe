@@ -224,4 +224,78 @@ describe('Model Hub runtime pill', () => {
       vi.useRealTimers();
     }
   });
+
+  it('pauses polling while hidden and resumes when visible again', async () => {
+    vi.useFakeTimers();
+    const hadDocument = 'document' in globalThis;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const listeners = new Set<() => void>();
+    let visibility: DocumentVisibilityState = 'hidden';
+    const fakeDocument = {
+      get visibilityState() { return visibility; },
+      addEventListener: (_type: string, fn: () => void) => { listeners.add(fn); },
+      removeEventListener: (_type: string, fn: () => void) => { listeners.delete(fn); },
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: fakeDocument });
+    try {
+      const api = {
+        getRuntimeStatus: vi.fn().mockResolvedValue(runtime('ok')),
+      };
+      const onRuntime = vi.fn();
+      const stop = pollRuntimeStatus(api, onRuntime, 100, { pauseWhenHidden: true });
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(api.getRuntimeStatus).not.toHaveBeenCalled();
+
+      visibility = 'visible';
+      for (const listener of listeners) listener();
+      await Promise.resolve();
+      expect(api.getRuntimeStatus).toHaveBeenCalledOnce();
+      stop();
+      expect(listeners.size).toBe(0);
+    } finally {
+      if (hadDocument) Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: originalDocument });
+      else delete (globalThis as { document?: unknown }).document;
+      vi.useRealTimers();
+    }
+  });
+
+  it('observes an active download_progress without calling installRuntime and does not start an unverified down runtime', async () => {
+    const downloading: RuntimeDependency = {
+      ...runtime('not_installed'),
+      status: {
+        installed_version: null,
+        verified: false,
+        listening: null,
+        health: 'not_installed',
+        last_check: null,
+        download_progress: { downloaded_bytes: 12_000_000, total_bytes: 54_000_000 },
+      },
+    };
+    const stopped: RuntimeDependency = {
+      ...runtime('down'),
+      status: {
+        installed_version: null,
+        verified: false,
+        listening: null,
+        health: 'down',
+        last_check: null,
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_progress: null,
+      },
+    };
+    const api = {
+      installRuntime: vi.fn(),
+      startRuntime: vi.fn(),
+      getRuntimeStatus: vi.fn().mockResolvedValue(stopped),
+    };
+    const observed: RuntimeDependency[] = [];
+
+    const result = await resumeInstallAndStartRuntime(api, downloading, (next) => observed.push(next), 0);
+
+    expect(api.installRuntime).not.toHaveBeenCalled();
+    expect(api.startRuntime).not.toHaveBeenCalled();
+    expect(result.failedStep).toBe('install');
+    expect(observed).toHaveLength(2);
+  });
 });

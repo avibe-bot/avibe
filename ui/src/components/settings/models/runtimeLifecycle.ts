@@ -22,11 +22,34 @@ export const freshRuntimeProjection = (
   degraded: () => null,
 });
 
+export const ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON = 'model_hub_engine_archive_download_failed' as const;
+export const ENGINE_INSTALL_ALREADY_RUNNING_REASON = 'model_hub_engine_install_already_running' as const;
+
+const errorReasonOf = (error: unknown): string | null => {
+  if (!error || typeof error !== 'object') return null;
+  const reason = (error as { reason?: unknown }).reason;
+  return typeof reason === 'string' && reason ? reason : null;
+};
+
 const runtimeIsInstalled = (runtime: RuntimeDependency): boolean =>
-  runtime.status.health !== 'not_installed' && runtime.status.health !== 'installing';
+  runtime.status.health !== 'not_installed'
+  && runtime.status.health !== 'installing'
+  && runtime.status.verified;
 
 export const runtimeIsRunning = (runtime: RuntimeDependency): boolean =>
   runtime.status.health === 'ok' || runtime.status.health === 'degraded';
+
+export const runtimeIsDownloading = (runtime: RuntimeDependency): boolean =>
+  runtime.status.health === 'installing' || runtime.status.download_progress != null;
+
+export const runtimeDownloadStopped = (
+  runtime: RuntimeDependency | null | undefined,
+  error?: unknown,
+): boolean => {
+  if (runtime && (runtimeIsRunning(runtime) || runtimeIsDownloading(runtime))) return false;
+  return runtime?.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
+    || errorReasonOf(error) === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON;
+};
 
 export type InstallAndStartStep = 'install' | 'start' | 'complete';
 
@@ -40,7 +63,9 @@ export const INSTALL_AND_START_STEP = {
 } as const satisfies Record<RuntimeDependency['status']['health'], InstallAndStartStep>;
 
 export const installAndStartStep = (runtime: RuntimeDependency): InstallAndStartStep =>
-  INSTALL_AND_START_STEP[runtime.status.health];
+  runtime.status.download_progress != null
+    ? 'install'
+    : INSTALL_AND_START_STEP[runtime.status.health];
 
 export const agentHasLiveChainProjection = (
   runtime: FreshRuntimeProjection | null,
@@ -60,32 +85,54 @@ export async function installRuntimeUntilSettled(
   onRuntime: (runtime: RuntimeDependency) => void = () => {},
   intervalMs = 2_000,
   initialRuntime?: RuntimeDependency,
-): Promise<{ runtime: RuntimeDependency | null; failed: boolean }> {
+): Promise<{ runtime: RuntimeDependency | null; failed: boolean; error?: unknown }> {
   let runtime: RuntimeDependency | null = initialRuntime ?? null;
+  let installError: unknown;
   if (!runtime) {
+    const stopPoll = intervalMs > 0
+      ? pollRuntimeStatus(api, onRuntime, intervalMs, { pauseWhenHidden: true })
+      : null;
     try {
       runtime = await api.installRuntime();
-    } catch {
+    } catch (error) {
+      installError = error;
       // The install request is not safe to repeat until supervisor state proves
       // it did not start. Reconcile the authoritative state first.
       runtime = await api.getRuntimeStatus().catch(() => null);
+      if (
+        runtime
+        && !runtimeIsDownloading(runtime)
+        && !runtimeIsInstalled(runtime)
+        && errorReasonOf(error) === ENGINE_INSTALL_ALREADY_RUNNING_REASON
+        && intervalMs > 0
+      ) {
+        await waitForPoll(intervalMs);
+        runtime = await api.getRuntimeStatus().catch(() => null);
+      }
+    } finally {
+      stopPoll?.();
     }
   }
 
-  if (!runtime) return { runtime: null, failed: true };
+  if (!runtime) return { runtime: null, failed: true, error: installError };
   onRuntime(runtime);
-  while (runtime.status.health === 'installing') {
+  while (runtimeIsDownloading(runtime)) {
     await waitForPoll(intervalMs);
     runtime = await api.getRuntimeStatus().catch(() => null);
     if (!runtime) return { runtime: null, failed: true };
     onRuntime(runtime);
   }
-  return { runtime, failed: !runtimeIsInstalled(runtime) };
+  return { runtime, failed: !runtimeIsInstalled(runtime), error: installError };
 }
 
 export async function startRuntimeWithStatusRefresh(
   api: Pick<ModelsApi, 'startRuntime' | 'getRuntimeStatus'>,
+  onRuntime?: (runtime: RuntimeDependency) => void,
+  pollIntervalMs = 0,
 ): Promise<{ runtime: RuntimeDependency | null; failed: boolean; error?: unknown }> {
+  const stopPoll = onRuntime && pollIntervalMs > 0
+    ? pollRuntimeStatus(api, onRuntime, pollIntervalMs, { pauseWhenHidden: true })
+    : null;
   try {
     const runtime = await api.startRuntime();
     return {
@@ -95,12 +142,24 @@ export async function startRuntimeWithStatusRefresh(
   } catch (error) {
     // A failed start changes supervisor health. Read that authoritative state
     // back so the persistent page does not keep presenting lazy-start idleness.
-    const runtime = await api.getRuntimeStatus().catch(() => null);
+    let runtime = await api.getRuntimeStatus().catch(() => null);
+    if (
+      runtime
+      && !runtimeIsDownloading(runtime)
+      && !runtimeIsRunning(runtime)
+      && errorReasonOf(error) === ENGINE_INSTALL_ALREADY_RUNNING_REASON
+      && pollIntervalMs > 0
+    ) {
+      await waitForPoll(pollIntervalMs);
+      runtime = await api.getRuntimeStatus().catch(() => null);
+    }
     return {
       runtime,
       failed: runtime?.status.health !== 'ok' && runtime?.status.health !== 'degraded',
       error,
     };
+  } finally {
+    stopPoll?.();
   }
 }
 
@@ -123,16 +182,32 @@ export async function resumeInstallAndStartRuntime(
       api,
       onRuntime,
       installPollIntervalMs,
-      runtime.status.health === 'installing' ? runtime : undefined,
+      runtimeIsDownloading(runtime) ? runtime : undefined,
     );
     if (!installed.runtime || installed.failed) {
-      return { runtime: installed.runtime, failedStep: 'install' };
+      return { runtime: installed.runtime, failedStep: 'install', error: installed.error };
     }
     runtime = installed.runtime;
   }
 
   if (installAndStartStep(runtime) === 'start') {
-    const started = await startRuntimeWithStatusRefresh(api);
+    let started = await startRuntimeWithStatusRefresh(api, onRuntime, installPollIntervalMs);
+    if (started.runtime && runtimeIsDownloading(started.runtime)) {
+      const waited = await installRuntimeUntilSettled(
+        api,
+        onRuntime,
+        installPollIntervalMs,
+        started.runtime,
+      );
+      if (!waited.runtime || waited.failed) {
+        return { runtime: waited.runtime, failedStep: 'install', error: waited.error };
+      }
+      runtime = waited.runtime;
+      if (runtimeIsRunning(runtime)) {
+        return { runtime, failedStep: null };
+      }
+      started = await startRuntimeWithStatusRefresh(api, onRuntime, installPollIntervalMs);
+    }
     if (started.runtime) onRuntime(started.runtime);
     if (!started.runtime || started.failed) {
       return { runtime: started.runtime, failedStep: 'start', error: started.error };
@@ -147,25 +222,58 @@ export function pollRuntimeStatus(
   api: Pick<ModelsApi, 'getRuntimeStatus'>,
   onRuntime: (runtime: RuntimeDependency) => void,
   intervalMs = 5_000,
+  options?: { pauseWhenHidden?: boolean },
 ): () => void {
+  const pauseWhenHidden = options?.pauseWhenHidden === true;
   let active = true;
+  let inFlight = false;
   let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const isHidden = (): boolean =>
+    pauseWhenHidden && typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  const clearTimer = () => {
+    if (timeout !== undefined) {
+      globalThis.clearTimeout(timeout);
+      timeout = undefined;
+    }
+  };
   const schedule = () => {
-    timeout = globalThis.setTimeout(() => void refresh(), intervalMs);
+    if (!active || isHidden() || inFlight || timeout !== undefined) return;
+    timeout = globalThis.setTimeout(() => {
+      timeout = undefined;
+      void refresh();
+    }, intervalMs);
   };
   const refresh = async () => {
+    if (!active || isHidden() || inFlight) return;
+    inFlight = true;
     try {
       const runtime = await api.getRuntimeStatus();
       if (active) onRuntime(runtime);
     } catch {
       // Keep the last authoritative snapshot and try again on the next tick.
     } finally {
+      inFlight = false;
       if (active) schedule();
     }
   };
+  const onVisibilityChange = () => {
+    if (!active) return;
+    if (isHidden()) {
+      clearTimer();
+    } else {
+      clearTimer();
+      void refresh();
+    }
+  };
+  if (pauseWhenHidden && typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
   schedule();
   return () => {
     active = false;
-    if (timeout !== undefined) globalThis.clearTimeout(timeout);
+    clearTimer();
+    if (pauseWhenHidden && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
   };
 }

@@ -266,6 +266,16 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
                 if status.health is EngineHealth.NOT_INSTALLED
                 else None
             ),
+            "error_reason": (
+                status.error_reason
+                if status.health in {EngineHealth.NOT_INSTALLED, EngineHealth.DOWN}
+                else None
+            ),
+            "download_progress": (
+                dict(status.download_progress)
+                if status.download_progress is not None
+                else None
+            ),
         },
     }
 
@@ -349,7 +359,11 @@ class _ModelHubUsageAndProbeMixin:
             EngineHealth.NOT_INSTALLED,
             EngineHealth.NOT_STARTED,
         }:
-            return replace(status, health=EngineHealth.DOWN)
+            return replace(
+                status,
+                health=EngineHealth.DOWN,
+                error_reason=self._engine_preparation_failure_reason or status.error_reason,
+            )
         return status
 
     async def reconcile_runtime_installation(self) -> EngineStatus | None:

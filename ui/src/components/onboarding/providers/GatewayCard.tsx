@@ -11,6 +11,7 @@ import { ExternalLink, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import type { GatewayAdoptionFailure } from '@/components/settings/models/gatewayAdoption';
+import type { RuntimeDownloadProgress } from '@/components/settings/models/types';
 import { Button } from '@/components/ui/button';
 import type { TranslationKey } from '@/i18n/types';
 
@@ -26,6 +27,28 @@ const PHASE_LINE = {
 } as const satisfies Record<GatewayPhase, TranslationKey>;
 
 const BUSY: ReadonlySet<GatewayPhase> = new Set<GatewayPhase>(['installing', 'starting']);
+
+const BYTES_PER_MB = 1_000_000;
+
+export const formatDownloadProgressMb = (
+  progress: RuntimeDownloadProgress | null | undefined,
+): { downloaded: number; total: number } | null => {
+  if (!progress) return null;
+  const { downloaded_bytes: downloadedBytes, total_bytes: totalBytes } = progress;
+  if (
+    typeof totalBytes !== 'number'
+    || !Number.isFinite(totalBytes)
+    || totalBytes <= 0
+    || typeof downloadedBytes !== 'number'
+    || !Number.isFinite(downloadedBytes)
+    || downloadedBytes < 0
+  ) {
+    return null;
+  }
+  const total = Math.max(1, Math.round(totalBytes / BYTES_PER_MB));
+  const downloaded = Math.min(total, Math.max(0, Math.round(downloadedBytes / BYTES_PER_MB)));
+  return { downloaded, total };
+};
 
 /** Where 「查看安装指南」 goes: the guide the contract names, in the language the
  *  person is reading. It ships a Chinese counterpart, and sending someone who is
@@ -53,17 +76,27 @@ const installGuideUrl = (language: string): string =>
 export const GatewayCard: FC<{
   phase: GatewayPhase;
   failedStep?: GatewayAdoptionFailure['step'] | null;
+  downloadProgress?: RuntimeDownloadProgress | null;
+  downloadStopped?: boolean;
   onRetry?: (() => void) | null;
-}> = ({ phase, failedStep, onRetry }) => {
+}> = ({ phase, failedStep, downloadProgress, downloadStopped = false, onRetry }) => {
   const { t, i18n } = useTranslation();
   const busy = BUSY.has(phase);
   const bad = phase === 'failed' || phase === 'unsupported';
+  const progressMb = phase === 'installing' ? formatDownloadProgressMb(downloadProgress) : null;
+  const stoppedDownload = phase === 'failed' && downloadStopped;
+  const statusLine = phase === 'installing' && progressMb !== null
+    ? t('onboarding.providers.gatewayInstallingProgress', progressMb)
+    : stoppedDownload
+      ? t('onboarding.providers.gatewayDownloadStopped')
+      : t(PHASE_LINE[phase]);
 
   return (
     <div
       className="setup-gateway"
       data-state={phase}
       {...(bad && failedStep ? { 'data-failed-step': failedStep } : {})}
+      {...(stoppedDownload ? { 'data-failure-kind': 'download-stopped' } : {})}
       // The whole card is one status: a reader should hear what the gateway is
       // doing, not a name and then, separately, a line that changed.
       role="status"
@@ -77,7 +110,7 @@ export const GatewayCard: FC<{
             aria-hidden="true"
           />
         )}
-        {t(PHASE_LINE[phase])}
+        {statusLine}
       </span>
       {bad && onRetry && (
         <Button
