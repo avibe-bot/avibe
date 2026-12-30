@@ -182,20 +182,6 @@ def test_a_locked_keychain_decides_nothing_and_friends_go_first(homes):  # noqa:
     assert _wakes(homes, "Two") == ["bob"] and not homes.relay.receipts
 
 
-def test_a_changed_key_of_a_friend_never_comes_in_as_a_stranger(homes):  # noqa: F811
-    homes.start()
-    _open(homes)
-    with homes.services["One"].engine.begin() as conn:
-        conn.execute(models.mail_friends.delete())
-    with homes.services["Two"].engine.begin() as conn:
-        conn.execute(models.mail_friends.update().values(key_id=custody.encode_field(b"1" * 32)))
-    _send(homes)
-    asked = homes.relay.calls["strangers/lookup"]
-    _pull(homes)
-    assert _rows(homes, "Two") == [] and not homes.relay.strangers
-    assert homes.relay.calls["strangers/lookup"] == asked
-
-
 def test_blocked_and_misaddressed_letters_are_kept_silently(homes):  # noqa: F811
     homes.start()
     _open(homes)
@@ -230,7 +216,8 @@ def _knows(homes, name, other, **values):
     f, p = models.mail_friends, models.mail_pins
     with homes.services[name].engine.begin() as conn:
         conn.execute(f.update().where(f.c.instance_id == other).values(**values))
-        conn.execute(p.update().where(p.c.instance_id == other).values(**{k: v for k, v in values.items() if k in ("seal_key", "sign_key", "key_id")}))
+        if pair := {k: v for k, v in values.items() if k in ("seal_key", "sign_key", "key_id")}:
+            conn.execute(p.update().where(p.c.instance_id == other).values(**pair))
 
 
 def _friend(homes, name, other):
@@ -247,19 +234,49 @@ def test_a_contact_who_writes_from_a_new_computer_is_heard_and_his_user_is_asked
 
     _open(homes)
     _api(homes, "One", "add", address="bob@two")
-    old = _pair()
-    _knows(homes, "One", "Two", **old, **(dict(state="stopped", key_changed="2026-12-29") if stopped else {}))
+    _knows(homes, "One", "Two", **_pair(), **(dict(state="stopped", key_changed="2026-12-29") if stopped else {}))
     for body in ("from my new computer", "did you get it?"):
         assert _send(homes, body, "Two", "alice").outcome == Outcome.ACCEPTED
         _pull(homes, "One")
-    assert [(r.stranger, r.quiet, r.body) for r in _rows(homes, "One")] == [("new_key", None, "from my new computer"), ("new_key", None, "did you get it?")]
-    assert _wakes(homes, "One") == [] and _friend(homes, "One", "Two")[0] == "stopped"
-    with homes.services["One"].engine.connect() as conn:
-        told = [r.content_text for r in conn.execute(models.messages.select()) if "bob@two" in (r.content_text or "")]
-    assert len(told) == (0 if stopped else 1), told  # Asked once, when it was first seen.
-    # He takes the new key: what lay there is a contact's from now on.
-    _api(homes, "One", "add", address="bob@two", confirmed=True)
+    lies = [("new_key", None, "from my new computer"), ("new_key", None, "did you get it?")]
+    assert [(r.stranger, r.quiet, r.body) for r in _rows(homes, "One")] == lies and _wakes(homes, "One") == []
+    assert _friend(homes, "One", "Two") == ("stopped", 0 if stopped else 1)  # Asked once, when it was first seen, and by nothing else.
+    # From the letter he takes the new key, with a second press. What lay there is a contact's from now on, and he stands there once.
+    letter = _rows(homes, "One")[0].id
+    said = _api(homes, "One", "add", status=409, address="bob@two", letter=letter)
+    assert said["error"] == "confirm" and said["key_changed_on"] and _friend(homes, "One", "Two")[0] == "stopped"
+    assert [r.stranger for r in _rows(homes, "One")] == ["new_key", "new_key"]
+    _api(homes, "One", "add", address="bob@two", letter=letter, confirmed=True, name="Bob at home")
     assert _friend(homes, "One", "Two") == ("friend", 0) and [r.stranger for r in _rows(homes, "One")] == [None, None]
+    assert [(f["address"], f["name"]) for f in _api(homes, "One")["friends"]] == [("bob@two", "Bob at home")]
+    _send(homes, "and one more", "Two", "alice")
+    _pull(homes, "One")
+    assert [r.stranger for r in _rows(homes, "One")] == [None] * 3 and _wakes(homes, "One") == ["alice"]
+
+
+def test_the_new_key_counts_for_everybody_of_that_avibe_and_so_do_their_letters(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    for address in ("carol@two", "bob@two"):
+        _api(homes, "One", "add", address=address)
+    _knows(homes, "One", "Two", **_pair())
+    _send(homes, "from bob", "Two", "alice")
+    _pull(homes, "One")
+    assert [r.stranger for r in _rows(homes, "One")] == ["new_key"]
+    said = _api(homes, "One", "add", status=409, address="carol@two")
+    assert said["error"] == "confirm" and said["others"] == ["bob@two"]
+    _api(homes, "One", "add", address="carol@two", confirmed=True)
+    assert [r.stranger for r in _rows(homes, "One")] == [None] and sorted(f["address"] for f in _api(homes, "One")["friends"]) == ["bob@two", "carol@two"]
+
+
+def test_a_partner_may_not_propose_the_new_key_of_a_contact(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api, _propose
+
+    _open(homes)
+    _api(homes, "One", "add", address="bob@two")
+    _knows(homes, "One", "Two", **_pair(), state="stopped", key_changed="2026-12-29")
+    assert _propose(homes)["code"] == "already_friend"
 
 
 def test_the_pair_that_he_knows_comes_back_and_so_does_the_friendship(homes):  # noqa: F811
@@ -289,11 +306,15 @@ def test_a_blocked_contact_stays_blocked_under_a_new_key(homes):  # noqa: F811
     from tests.test_mail_friend_settings import _api
 
     _open(homes)
-    _api(homes, "One", "add", address="bob@two")
-    _knows(homes, "One", "Two", **_pair(), blocked_at="2026-12-29T00:00:00+00:00")
+    card = _api(homes, "One", "add", address="bob@two")["id"]
+    _api(homes, "One", "block", id=card)
+    _knows(homes, "One", "Two", **_pair())
     _send(homes, "x", "Two", "alice")
     _pull(homes, "One")
-    assert [r.quiet for r in _rows(homes, "One")] == ["blocked"] and _friend(homes, "One", "Two")[1] == 0 and _wakes(homes, "One") == []
+    assert [(r.quiet, r.stranger) for r in _rows(homes, "One")] == [("blocked", "new_key")] and _friend(homes, "One", "Two")[1] == 0 and _wakes(homes, "One") == []
+    # He lets the contact go again. That is no yes to the other key: its letter lies with the strangers, and wakes nobody.
+    _api(homes, "One", "unblock", id=card)
+    assert [(r.quiet, r.stranger) for r in _rows(homes, "One")] == [(None, "new_key")] and _wakes(homes, "One") == []
 
 
 def test_a_copy_and_a_lost_answer_make_one_letter(homes):  # noqa: F811

@@ -39,12 +39,13 @@ def _line(text, limit, error="invalid_request"):
     return text
 
 
-def _check_label(conn, book, label, name=None):
-    """``name``: whom he wants there. Another partner of a friend's Avibe is not yet one of his."""
+def _check_label(conn, book, label, name=None, *, his=False):
+    """``name``: whom he wants there. Another partner of a friend's Avibe is not yet one of his. ``his``: he adds it himself, and may take the new
+    key of one that stands there. A partner does not propose that."""
     if grants._owner(conn, book.scope, label) == book.binding.local_instance_id:
         raise MailError("self")
     known = grants.resolve(conn, book.binding, label)
-    if known and not (name and (grants.beside(conn, book.binding, label, name) or grants.anew(conn, book.binding, label, name))):
+    if known and not (name and (grants.beside(conn, book.binding, label, name) or grants.anew(conn, book.binding, label, name, standing=his))):
         raise MailError("already_friend", avibe=label, state="blocked" if known.blocked_at else known.state)
 
 
@@ -420,7 +421,7 @@ def target(conn, book, action, data) -> Target | None:
         result = Target(*_address(json.loads(_work(conn, book, data["id"]).payload_json)["address"], book.label))
     else:
         return None
-    _check_label(conn, book, result.label, result.name)
+    _check_label(conn, book, result.label, result.name, his=action == "add")
     if grants.beside(conn, book.binding, result.label, result.name):
         return None  # Another one there stands in Contacts: the pair of keys is known, and avibe.bot need not be asked.
     if not mail_names.open_generation(conn):

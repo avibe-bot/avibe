@@ -94,11 +94,11 @@ class StrangerStore:
                 return Taken()
             peer, standing = self._pinned(conn, opened)
             there = directory if directory and directory.instance_id == opened.sender_id and directory.keys() == _keys(opened) else None
+            if standing == "ask" and there and mail_friends.observed(conn, self.binding, there, self.peers._friend(conn, opened.sender_id), mail._now()):
+                peer, standing = self._pinned(conn, opened)  # The pair that he knows is back.
             if standing == "ask":
                 # A new computer, most likely, and this letter may be the first that is heard of it: he is asked about the key, and the letter waits with the strangers'.
                 standing = "new_key"
-                if there and mail_friends.observed(conn, self.binding, there, self.peers._friend(conn, opened.sender_id), mail._now()):
-                    peer, standing = self._pinned(conn, opened)  # The pair that he knows is back.
             result = Taken()
             row_id = None
             if peer := peer or there:
@@ -132,9 +132,10 @@ class StrangerStore:
         quiet = stranger = None
         # Is it still his? Until that is known it is a stranger, and wakes nobody, also if this partner wrote to it once.
         away, changed, standing = standing == "away", standing == "new_key", None if standing in ("away", "new_key") else standing
+        friend = self.peers._friend(conn, peer.instance_id)
         if not bot:
             quiet = "no_name"
-        elif standing == "blocked" or blocked(conn, self.binding, peer.instance_id) or self.peers._shut(
+        elif (friend and friend.state != "ended" and friend.blocked_at) or blocked(conn, self.binding, peer.instance_id) or self.peers._shut(
                 conn, peer.instance_id, f"{value.from_name}@{peer.instance_id}"):
             quiet = "blocked"
         if standing is None:
