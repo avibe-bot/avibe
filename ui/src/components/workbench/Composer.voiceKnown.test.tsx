@@ -225,21 +225,16 @@ describe('Composer voice control from the last known status', () => {
     }
   });
 
-  it('does not show the Lockdown sentence in macOS Desktop native voice capture even when Lockdown Mode is on', async () => {
+  it('keeps the ordinary failure sentence in an older Desktop shell without native voice capture under Lockdown Mode', async () => {
     const lockdownSpy = vi.spyOn(lockdownMode, 'isLockdownMode').mockReturnValue(true);
+    const mediaDesc = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
     const win = window as Window & {
       __AVIBE_DESKTOP_SHELL__?: true;
       __AVIBE_DESKTOP_VOICE__?: 1;
-      __TAURI_INTERNALS__?: { invoke?: ReturnType<typeof vi.fn> };
     };
-    const invoke = vi.fn(async (cmd: string) => {
-      if (cmd === 'desktop_voice_permission') return { state: 'undetermined' };
-      if (cmd === 'desktop_voice_start') throw 'permission';
-      return null;
-    });
     win.__AVIBE_DESKTOP_SHELL__ = true;
-    win.__AVIBE_DESKTOP_VOICE__ = 1;
-    win.__TAURI_INTERNALS__ = { invoke };
+    delete win.__AVIBE_DESKTOP_VOICE__;
     know(true);
     noteVoiceStatus({ voice_consent: 'granted' });
     try {
@@ -257,9 +252,9 @@ describe('Composer voice control from the last known status', () => {
       expect(screen.queryByText(en.voice.lockdownBlocked)).toBeNull();
     } finally {
       lockdownSpy.mockRestore();
+      if (mediaDesc) Object.defineProperty(navigator, 'mediaDevices', mediaDesc);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
       delete win.__AVIBE_DESKTOP_SHELL__;
-      delete win.__AVIBE_DESKTOP_VOICE__;
-      delete win.__TAURI_INTERNALS__;
       answerVoiceConsent('denied');
       closeVoiceConsent();
     }

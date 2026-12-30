@@ -1552,7 +1552,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (isAndroidCompatibility() && !nativeCapture) {
         captureClaim.release();
         if (voiceCaptureClaimRef.current === captureClaim) voiceCaptureClaimRef.current = null;
-        showToast(t(isBrowserVoiceBlockedByLockdown() ? 'voice.lockdownBlocked' : 'voice.micFailed'), 'error');
+        showToast(t('voice.micFailed'), 'error');
         return;
       }
       micRequestedAt = trace.mark();

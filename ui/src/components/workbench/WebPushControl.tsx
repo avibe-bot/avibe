@@ -231,7 +231,7 @@ const BrowserOrIosPushControl: React.FC = () => {
       <Badge
         variant="secondary"
         className={lockdown
-          ? 'min-h-8 max-w-full items-start whitespace-normal rounded-lg px-3 py-1.5 text-left leading-snug'
+          ? 'min-h-8 max-w-full items-start whitespace-normal rounded-lg px-3 py-1.5 text-left leading-snug md:max-w-[320px]'
           : 'h-8 rounded-lg px-3'}
       >
         <BellOff className={lockdown ? 'mt-0.5 size-3 shrink-0' : 'size-3'} />

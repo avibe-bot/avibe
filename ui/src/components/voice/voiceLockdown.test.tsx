@@ -5,18 +5,20 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const lockdown = vi.hoisted(() => ({ active: false }));
-const nativeState = vi.hoisted(() => ({ iosCapture: false, desktopCapture: false }));
+const shellState = vi.hoisted(() => ({ nativeShell: false, desktopShell: false }));
 
 vi.mock('@/lib/lockdownMode', () => ({
   isLockdownMode: () => lockdown.active,
 }));
 vi.mock('@/lib/native', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/native')>(),
-  hasNativeVoiceCapture: () => nativeState.iosCapture,
+  isNativeShell: () => shellState.nativeShell,
+  hasNativeVoiceCapture: () => false,
 }));
 vi.mock('@/lib/desktopShell', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/desktopShell')>(),
-  hasDesktopNativeVoiceCapture: () => nativeState.desktopCapture,
+  isDesktopShell: () => shellState.desktopShell,
+  hasDesktopNativeVoiceCapture: () => false,
 }));
 
 import en from '@/i18n/en.json';
@@ -54,8 +56,8 @@ const sessionTarget = { kind: 'session' as const, label: 'Test' };
 
 beforeEach(() => {
   lockdown.active = false;
-  nativeState.iosCapture = false;
-  nativeState.desktopCapture = false;
+  shellState.nativeShell = false;
+  shellState.desktopShell = false;
 });
 
 afterEach(() => {
@@ -118,12 +120,12 @@ describe('Lockdown Mode voice copy in ComposerHoldCard and MainBotVoiceToast', (
   });
 
   it.each([
-    ['iOS App native capture', { iosCapture: true, desktopCapture: false }],
-    ['macOS Desktop native capture', { iosCapture: false, desktopCapture: true }],
+    ['an older iOS App shell without voiceCapture', { nativeShell: true, desktopShell: false }],
+    ['an older Desktop App shell without native voice capture', { nativeShell: false, desktopShell: true }],
   ])('keeps voice.micFailed when Lockdown Mode is on inside %s', (_label, flags) => {
     lockdown.active = true;
-    nativeState.iosCapture = flags.iosCapture;
-    nativeState.desktopCapture = flags.desktopCapture;
+    shellState.nativeShell = flags.nativeShell;
+    shellState.desktopShell = flags.desktopShell;
     const i18n = makeI18n('en');
 
     const { unmount } = render(

@@ -1,11 +1,12 @@
-import { hasDesktopNativeVoiceCapture } from '@/lib/desktopShell';
+import { isDesktopShell } from '@/lib/desktopShell';
 import { isLockdownMode } from '@/lib/lockdownMode';
-import { hasNativeVoiceCapture } from '@/lib/native';
+import { isNativeShell } from '@/lib/native';
 
 /**
- * True when Lockdown Mode stops this browser page from recording and no native
- * Avibe App (iOS or macOS Desktop) is taking over microphone capture.
+ * True when Lockdown Mode stops this browser page from recording and the page
+ * is not running inside an Avibe App shell (iOS or Desktop, even on an older
+ * shell version without native voice capture).
  */
 export function isBrowserVoiceBlockedByLockdown(): boolean {
-  return isLockdownMode() && !hasNativeVoiceCapture() && !hasDesktopNativeVoiceCapture();
+  return isLockdownMode() && !isNativeShell() && !isDesktopShell();
 }
