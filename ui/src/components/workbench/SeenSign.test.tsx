@@ -202,7 +202,7 @@ describe('the eyes on the last message of his that the instance has', () => {
     page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, working: true, seenLater: null });
     expect(listed()).toBe(false);
     // A topic does not tell whether its partner works: that stands in the main chat, and on its avatar.
-    for (const [dot, stands] of [[undefined, true], ['running', true], ['idle', false], ['failed', false]] as const) {
+    for (const [dot, stands] of [[undefined, false], ['running', true], ['idle', false], ['failed', false]] as const) {
       if (dot) dots.ses_ada = dot;
       const topic = { ...page.session, visibility: 'topic' as const, partner: 'ada' };
       page.show([his('one', 1, 2)], { session: topic, unreadHydrated: true, working: false });

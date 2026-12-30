@@ -760,10 +760,9 @@ export const Transcript = memo(function Transcript({
   const quoteJump = useQuoteJump({ sessionId: session.id, goTo: onGoToMessage, jumpTarget, scrollRef });
   const { forget: forgetWayBack } = quoteJump;
   // The eyes on his last message that the instance has, and their way into the face that answers it.
-  // In a topic nothing here tells of the partner's work, for it stands in its main chat; the dot on its avatar does. Not
-  // known yet counts as at work. Read in topics alone: every partner's start and end draws anew whoever reads it.
-  const partnerIs = session.visibility === 'topic' ? botsState.statusBySession[conversationBot?.session_id ?? ''] ?? 'running' : 'idle';
-  const atWork = working || partnerIs === 'running';
+  // In a topic nothing here tells of the partner's work, for it stands in its main chat; the dot on its avatar does. Read in
+  // topics alone: every partner's start and end draws anew whoever reads it.
+  const atWork = working || (session.visibility === 'topic' && botsState.statusBySession[conversationBot?.session_id ?? ''] === 'running');
   const seenSign = useSeenSign({
     sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, atWork, isLive: isLiveMessage, columnRef: contentRef,
   });
