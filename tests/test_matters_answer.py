@@ -172,6 +172,53 @@ async def test_his_words_are_read_in_portions_and_none_is_left_out(talk, here, t
         assert len(ids) == len(set(ids)) == 4 and ids == sorted(ids)
 
 
+async def test_a_look_has_a_bound_however_much_was_written(talk, here, turn, monkeypatch, management_http):  # noqa: F811
+    """Of a wait nobody will ever be asked about, as behind a Stop, the look comes again and again (Codex, 2026-12-30)."""
+    from sqlalchemy import event
+
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
+    monkeypatch.setattr(matters, 'PORTION', 2)
+    monkeypatch.setattr(matters, 'PORTIONS', 2)
+    monkeypatch.setattr(matters, 'HIS_WORDS', matters.HIS_WORDS.replace('LIMIT 50', 'LIMIT 2'))
+    asked = []
+    event.listen(engine, 'before_cursor_execute', lambda _c, _cur, statement, *_: asked.append(statement))
+
+    def look():
+        asked.clear()
+        with engine.begin() as conn:
+            return len(matters.he_wrote_since(conn, datetime.now(timezone.utc) + timedelta(seconds=2))), len(asked)
+
+    for n in range(5):
+        _say(owner, here, f'Word {n}', f'word{n}')
+        await takes(engine, wakes[-1], f'turn_word{n}')
+        due, cost = look()
+        assert due == (n < 2) and cost <= 5, (n, due, cost)  # Whoever has heard him oftener than that needs no reminder.
+    member = management_http('member')
+    with engine.begin() as conn:  # Written anew: what he said before does not count.
+        matters.wait(conn, PERSON, 'cards', {'after': ref, 'message': 'once more'}, datetime.now(timezone.utc))
+    for n in range(5):
+        _say(member, here, f'Theirs {n}', f'theirs{n}')
+        await takes(engine, wakes[-1], f'turn_theirs{n}')
+    _say(owner, here, 'Behind them all', 'behind')
+    await takes(engine, wakes[-1], 'turn_behind')
+    assert look()[0] == 0 and look()[1] <= 5
+
+
+async def test_two_who_wait_for_the_same_message_wait_each_for_its_own_person(talk, here, turn, management_http):  # noqa: F811
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    _say(management_http('member'), here, 'Mine is done', 'theirs')
+    await takes(engine, wakes[-1], 'turn_theirs')
+    with engine.begin() as conn:
+        theirs = conn.exec_driver_sql("SELECT json_extract(metadata_json, '$.resource_user_context') FROM messages WHERE content_text = 'Mine is done' AND json_extract(metadata_json, '$.resource_user_context') IS NOT NULL").scalar()
+        matters.wait(conn, PERSON, 'theirs', {'after': ref, 'message': 'go on with it'}, datetime.now(timezone.utc), authority=json.loads(theirs))
+        assert [each['name'] for each in matters.waits_on_the_page(conn, PERSON)] == ['cards']
+
+
 @pytest.mark.parametrize('broken', ['none', 'the shown one', 'the remembered one', 'no object'])
 async def test_however_much_he_has_written_he_is_compared_once_and_what_cannot_be_read_is_nobodys(talk, here, turn, monkeypatch, broken):  # noqa: F811
     """A person restored from his snapshot costs a quarter of a millisecond, and part of the look holds the writer's lock."""
