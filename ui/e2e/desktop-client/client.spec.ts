@@ -18,6 +18,7 @@ async function isolateAccount(page: Page) {
   });
   return denied;
 }
+const middle = (box: { top: number; bottom: number }) => (box.top + box.bottom) / 2;
 async function language(page: Page, lang: string) {
   await page.addInitScript((lng) => localStorage.setItem('i18nextLng', lng), lang);
 }
@@ -69,19 +70,22 @@ for (const viewport of [{ width: 1200, height: 800 }, { width: 880, height: 600 
           dot: { left: dot.left - box.left, top: dot.top - box.top, bottom: box.bottom - dot.bottom, width: dot.width },
           line: { left: line.left, right: line.right, height: line.height, top: line.top, bottom: line.bottom },
           sidebar: { left: sidebar.left, inner: sidebar.left + aside.clientLeft + aside.clientWidth },
+          toolsTop: tools.top, listBottom: node.previousElementSibling!.getBoundingClientRect().bottom,
           toolsBottom: tools.bottom, rowTop: row.top, pageWidth: document.documentElement.scrollWidth,
           version: rect('[data-version-chip]'), toolsGap: parseFloat(getComputedStyle(node.firstElementChild!).columnGap),
           labelGap: rect('[data-account-label]').x - rect('[data-status-indicator]').right,
           versionRight: rect('[data-version-trigger]').right, footerRight: node.getBoundingClientRect().right,
           above: row.top - tools.bottom, below: window.innerHeight - row.bottom };
       });
-      // The trigger's edge is flush with the tools above. Both buttons are 28 px, the instance's reading from
-      // the left: the dot, centred in the button and as far from its left edge as from its top and bottom,
-      // then the name (Max, 2026-11-22 12:51, 13:15). The version follows at the top row's gap.
+      // The trigger's edge is flush with the tools above. The instance's button is 28 px and reads from the
+      // left: the dot, centred in the button and as far from its left edge as from its top and bottom, then
+      // the name (Max, 2026-11-22 12:51, 13:15). The version follows at the top row's gap, the size it has on
+      // the Web and centred beside the button (owner, 2026-12-30).
       expect(measurements.tools).toBe(16);
       expect(measurements.trigger).toBe(measurements.tools);
       expect(measurements.box.height).toBe(28);
-      expect(measurements.version.height).toBe(28);
+      expect(measurements.version.height).toBeLessThan(24);
+      expect(Math.abs(middle(measurements.version) - middle(measurements.box))).toBeLessThanOrEqual(0.5);
       expect(measurements.dot).toEqual({ left: 10, top: 10, bottom: 10, width: 8 });
       expect(measurements.version.left - measurements.box.right).toBe(measurements.toolsGap);
       // A 1 px line between the tools and the row, across the whole sidebar and no further (Max, 2026-11-22
@@ -89,6 +93,8 @@ for (const viewport of [{ width: 1200, height: 800 }, { width: 880, height: 600 
       expect(measurements.line.left).toBe(measurements.sidebar.left);
       expect(measurements.line.right).toBe(measurements.sidebar.inner);
       expect(measurements.line.height).toBe(1);
+      // The list ends as far above the tools as the line runs below them (owner, 2026-12-30).
+      expect(measurements.toolsTop - measurements.listBottom).toBe(measurements.line.top - measurements.toolsBottom);
       expect(measurements.line.top).toBeGreaterThan(measurements.toolsBottom);
       expect(measurements.line.bottom).toBeLessThanOrEqual(measurements.rowTop);
       expect(measurements.pageWidth).toBe(viewport.width);
@@ -187,8 +193,9 @@ for (const lang of ['en', 'zh'] as const) for (const theme of ['light', 'dark'])
         right: box('[data-version-chip]').right - node.getBoundingClientRect().right,
         bottom: innerHeight - node.getBoundingClientRect().bottom };
     });
-    // 28 px buttons; the dot 10 px from the button's left, top and bottom edges (Max, 2026-11-22 13:15).
-    expect(geometry.left).toBe(16); expect(geometry.trigger.height).toBe(28); expect(geometry.version.height).toBe(28);
+    // A 28 px button, the version centred beside it; the dot 10 px from the button's left, top and bottom edges (Max, 2026-11-22 13:15).
+    expect(geometry.left).toBe(16); expect(geometry.trigger.height).toBe(28); expect(geometry.version.height).toBeLessThan(24);
+    expect(Math.abs(middle(geometry.version) - middle(geometry.trigger))).toBeLessThanOrEqual(0.5);
     expect(geometry.dot).toEqual({ left: 10, top: 10, bottom: 10 });
     expect(geometry.gap).toBeGreaterThanOrEqual(0);
     expect(geometry.gap).toBeLessThanOrEqual(8); expect(geometry.right).toBe(0); expect(geometry.bottom).toBe(8);
