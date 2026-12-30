@@ -176,19 +176,23 @@ export function DevicesPage() {
           void api.rebind()
             .then((rebindState) => {
               if (!current()) return;
-              if (rebindState.state === 'damaged') {
+              if (rebindState.state === 'damaged' && rebindState.canSignIn === true) {
                 setDamagedRebind((prev) => keepIfEqual(prev, rebindState));
-                setDamagedOverviewMode(rebindState.canSignIn === true ? 'signIn' : 'clearOnly');
+                setDamagedOverviewMode('signIn');
               } else {
+                // Any real answer that does not offer sign-in (can_sign_in: false, or
+                // next_action: null while an earlier pairing recovers) falls back to the row
+                // leading to Connection instead of leaving the card without an action.
                 setDamagedRebind(null);
-                setDamagedOverviewMode('pending');
+                setDamagedOverviewMode('clearOnly');
               }
             })
             .catch((error) => {
               if (!current()) return;
-              // Only an older server without the overview route (404) falls back to the clearing row;
-              // a transient error leaves the previous mode (or pending) without flashing wrong copy.
-              if (error instanceof DevicesApiError && error.status === 404) {
+              // Any real HTTP refusal from the instance (404 on an older build, 403
+              // direct_loopback_required through a trusted proxy, etc.) falls back to the row
+              // leading to Connection; only a lost/unreadable answer stays pending.
+              if (error instanceof DevicesApiError) {
                 setDamagedRebind(null);
                 setDamagedOverviewMode('clearOnly');
               }
@@ -516,13 +520,18 @@ export function DevicesPage() {
     if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
     const organization = instanceKind === 'organization';
-    const damagedSignInProp = damagedCanSignIn
+    // Keep showing the sign-in row while a sign-in claim is running (or surfacing its refusal),
+    // even if a concurrent overview refresh returns next_action: null during pairing.
+    const showDamagedSignIn = damaged && (
+      damagedCanSignIn || damagedSignIn.view.phase !== 'idle' || Boolean(damagedSignIn.view.refusal)
+    );
+    const damagedSignInProp = showDamagedSignIn
       ? (damagedResetBusy ? { ...damagedSignIn.view, clearing: true } : damagedSignIn.view)
       : undefined;
     const damagedFlags = damaged
       ? {
         damaged: true,
-        ...(damagedOverviewMode === 'pending' ? { damagedActionReady: false } : {}),
+        ...(damagedOverviewMode === 'pending' && !showDamagedSignIn ? { damagedActionReady: false } : {}),
         ...(organization ? { organization: true } : {}),
         ...(damagedSignInProp ? { damagedSignIn: damagedSignInProp } : {}),
       }

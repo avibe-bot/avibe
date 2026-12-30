@@ -83,7 +83,7 @@ export function useDamagedSignIn({
   const effectiveUserUrl = claimId !== null && (effectivePhase === 'waiting' || effectivePhase === 'retrying')
     ? (userUrl ?? (initialAttempt?.claimId === claimId ? initialAttempt.userUrl : undefined))
     : undefined;
-  const effectiveRefusal = enabled && effectivePhase === 'idle' ? refusal : undefined;
+  const effectiveRefusal = effectivePhase === 'idle' ? refusal : undefined;
 
   const claimIdRef = useLatestRef(claimId);
   const effectivePhaseRef = useLatestRef(effectivePhase);

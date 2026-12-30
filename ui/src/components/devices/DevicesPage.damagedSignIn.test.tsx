@@ -557,4 +557,63 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     await screen.findByText(HOST);
     expect(screen.queryByText(said('在 iPhone 上重新连接一次健康，之前的数据都在。'))).toBeNull();
   });
+
+  it.each([
+    ['403 direct_loopback_required', () => vi.spyOn(devicesApi, 'rebind').mockRejectedValue(new DevicesApiError(403, 'direct_loopback_required', {}))],
+    ['needs_reentry with next_action: null (unknown)', () => vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'unknown' })],
+  ] as const)('falls back to the Connection recovery row instead of staying empty on %s', async (_label, mockRebind) => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    mockRebind();
+
+    mountDevices('personal');
+    expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
+    expect(await screen.findByRole('button', { name: zh.devices.reach.held.damagedAction })).toBeTruthy();
+  });
+
+  it('keeps the sign-in finishing row and surfaces its refusal if overview returns next_action: null mid-pairing', async () => {
+    let overview: RebindState = { state: 'damaged', canSignIn: true };
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async () => overview);
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'claim_pair_null', userUrl: USER_URL });
+
+    let pollCount = 0;
+    let resolveRefusal!: (attempt: SignInAttempt) => void;
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(() => {
+      pollCount += 1;
+      if (pollCount === 1) return Promise.resolve({ claimId: 'claim_pair_null', state: 'pairing' });
+      return new Promise<SignInAttempt>((resolve) => { resolveRefusal = resolve; });
+    });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+
+    // Poll 1 -> pairing ("正在完成重新登录…")
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    expect(await screen.findByText('正在完成重新登录…')).toBeTruthy();
+
+    // Concurrent refresh during pairing gets next_action: null -> wire state 'unknown'.
+    overview = { state: 'unknown' };
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    // Row stays visible in finishing state instead of vanishing.
+    expect(screen.getByText('正在完成重新登录…')).toBeTruthy();
+
+    // Refusal arriving on the in-flight poll is surfaced right away instead of being hidden.
+    await act(async () => {
+      resolveRefusal({ claimId: 'claim_pair_null', state: 'error', code: 'local_binding_changed' });
+    });
+    expect(await screen.findByText(said(zh.devices.claim.problem.bindingChanged))).toBeTruthy();
+  });
 });
