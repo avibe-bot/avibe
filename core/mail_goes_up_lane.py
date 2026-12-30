@@ -14,16 +14,13 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from core import mail, mail_enclosed, mail_goes_up as store, mail_sources, mail_store
+from core import mail, mail_enclosed, mail_goes_up as store, mail_sources
 from core.mail import MailError
 from core.mail_fetch import Beside
 from core.mail_goes_up import KIND, STATE
-from core.mail_relay import Failure, NoFiles, RelayError, RelayStop
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import mail_friend_work as work, mail_letters as letters, mail_outbox as outbox
-from vibe import mail_custody as custody
-from vibe.mail_pieces import Piece
 
 logger = logging.getLogger(__name__)
 #: Two at a time. A slow letter does not stop a quick one: one hand is for the oldest that can go on, the other for the one with the least left.
@@ -33,8 +30,6 @@ _PAUSES, _LONG, _LONGEST = (5, 30, 120, 600), 600, 3600
 FULL = frozenset({"account_full", "too_many_letters", "receiver_full", "store_full", "day_full"})
 #: Nothing that anybody waits for would change it.
 ENDS = frozenset({"no_mailbox", "takes_no_files", "file_changed", "file_is_ours"})
-#: What the page says of an answer of the store, and how long it rests at least.
-_WHY = {mail_store.Answer.TOO_SLOW: ("too_slow", _LONG), mail_store.Answer.NOT_NOW: ("store_refuses", 0), mail_store.Answer.NO_WAY: ("store_unknown", _LONGEST)}
 _dials = threading.BoundedSemaphore(2)
 
 
@@ -63,12 +58,28 @@ class GoesUp(Beside):
 
     def __init__(self, exchange):
         super().__init__(exchange)
-        self.stops = {hand: RelayStop() for hand in HANDS}
+        self.stops: dict[str, object] = {}
+        self._closed = False
         self.guard = threading.Lock()
         self.known: dict[str, _Under] = {}
 
+    def _stop(self, hand: str):
+        with self.guard:
+            stop = self.stops.get(hand)
+            if stop is None:
+                from core.mail_relay import RelayStop
+
+                stop = RelayStop()
+                if self._closed:
+                    stop.set()
+                self.stops[hand] = stop
+            return stop
+
     def close(self) -> None:
-        for stop in self.stops.values():
+        with self.guard:
+            self._closed = True
+            stops = list(self.stops.values())
+        for stop in stops:
             stop.set()
 
     def _scope(self) -> dict | None:
@@ -169,6 +180,8 @@ class GoesUp(Beside):
         relay, turn = self._line(hand)
         key_id = turn.snapshot.current.key_id
         if job == "begin":
+            from core.mail_relay import NoFiles
+
             peer, can = relay.lookup_files(instance_id=row.target_id, stranger=row.stranger)
             turn.validate_target(peer)
             if not turn.commit(turn.store.may_go_up, row.letter_id, peer):
@@ -185,10 +198,13 @@ class GoesUp(Beside):
             self._piece(hand, scope, row, under, relay, turn, key_id, job)
 
     def _line(self, hand: str):
-        return self._relay(stop=self.stops[hand], dial_slots=_dials, takes_files=True)
+        return self._relay(stop=self._stop(hand), dial_slots=_dials, takes_files=True)
 
     def _whole(self, scope, row, under, relay, turn, key_id, *, first: bool) -> None:
         """The store's own list decides: what is missing goes up, and when nothing is, the letter goes."""
+        from core.mail_relay import Failure, NoFiles, RelayError
+        from vibe.mail_pieces import Piece
+
         try:
             relay.whole_files(key_id, row.letter_id)
         except NoFiles as no:
@@ -208,7 +224,9 @@ class GoesUp(Beside):
         self._forget(row.uid, under)
 
     def _piece(self, hand, scope, row, under, relay, turn, key_id, job) -> None:
+        from core import mail_store
         from vibe import mail_identity as identity
+        from vibe.mail_pieces import Piece
 
         n, place = job
         each = row.said["files"][n]
@@ -218,9 +236,14 @@ class GoesUp(Beside):
             data = mail_sources.read(row.source(n), place)
             sealed = identity.seal_piece(turn.snapshot, recipient=turn._recipient(under.peer), piece=piece, data=data, config=turn.config)
             del data
-            said = mail_store.put(address, sealed, self.stops[hand])
+            said = mail_store.put(address, sealed, self._stop(hand))
             if said.answer != mail_store.Answer.ASK:  # Unknown: the next try begins with the question whether it lies there.
-                raise _Break(*_WHY.get(said.answer, (None, 0)), said.why)
+                why = {
+                    mail_store.Answer.TOO_SLOW: ("too_slow", _LONG),
+                    mail_store.Answer.NOT_NOW: ("store_refuses", 0),
+                    mail_store.Answer.NO_WAY: ("store_unknown", _LONGEST),
+                }
+                raise _Break(*why.get(said.answer, (None, 0)), said.why)
         with self.guard:
             under.hands.discard(job)
         self._note(scope, row.uid, arrived=piece.length)
@@ -238,6 +261,9 @@ class GoesUp(Beside):
 
     def _stopped(self, scope, row, under, job, exc: Exception) -> None:
         """What becomes of a letter whose step did not end well. Its pause holds up nobody else."""
+        from core.mail_relay import Failure, NoFiles, RelayError
+        from vibe import mail_custody as custody
+
         why, wait, name = None, 0.0, None
         word = exc.word if isinstance(exc, NoFiles) else exc.code if isinstance(exc, MailError) else None
         if isinstance(exc, RelayError) and exc.code == Failure.NO_MAILBOX:  # The directory says what `files/begin` would say.
