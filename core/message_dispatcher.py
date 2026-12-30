@@ -1521,6 +1521,24 @@ class ConsolidatedMessageDispatcher:
             notify(RuntimeWorkLane.MATTER_NEWS)
         return ended
 
+    async def _bring_out(self, context: MessageContext, said: str) -> None:
+        """What a person waits for and the model wrote twice where nobody reads it is shown to him (``closing_slip.unsaid``). A fault
+        here never costs the Turn its end."""
+        from core import speech
+
+        def show():
+            engine, session_id, turn_id, _ = self._whose_slip(context)
+            return engine, closing_slip.bring_out(engine, session_id, turn_id, said)
+
+        try:
+            engine, row = await asyncio.to_thread(show)
+            if row:  # The Turn waits for the app, and his next message behind it.
+                became = await asyncio.wait_for(speech.send_to_room(self.controller, engine, row, *row[speech.TO_CARRY]), closing_slip.CARRY_SECONDS)
+                if not became["ok"]:
+                    logger.warning("The last words of Turn=%s did not reach the chat app: %s", row[speech.TO_CARRY][0], became.get("code"))
+        except Exception:
+            logger.warning("The last words of Turn=%s could not be shown", (context.platform_specific or {}).get("turn_token"), exc_info=True)
+
     async def _without_slip(self, context: MessageContext, said: str) -> str:
         """The words of a text that stands beside the work of another program than Vibey, which strips its own."""
         def part() -> str:
@@ -3298,13 +3316,16 @@ class ConsolidatedMessageDispatcher:
         kept = for_a_script = None
         said_something = bool(text and text.strip())
         last_text = text if another_program else output_semantics.metadata.get(closing_slip.SAID)
-        if last_text is not None and closing_slip.SAID in output_semantics.metadata:  # For here alone: it is no fact about the Turn.
-            output_semantics = replace(output_semantics, metadata={k: v for k, v in output_semantics.metadata.items() if k != closing_slip.SAID})
+        asked_again = another_program or output_semantics.metadata.get(closing_slip.CAME_BACK) is True
+        if ours := {closing_slip.SAID, closing_slip.CAME_BACK} & set(output_semantics.metadata):  # For here alone: they are no facts about the Turn.
+            output_semantics = replace(output_semantics, metadata={k: v for k, v in output_semantics.metadata.items() if k not in ours})
         if speech_end and not is_error and not a_script_reads_it and last_text is not None and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
             ended = await self._end_with_slip(context, last_text, goes_on=not another_program)
             if another_program:
                 text, in_vain = ended.words, ended.in_vain
                 last_words = len(text) or last_words or (0 if slips else False)  # An end on a bare slip may have told nobody anything.
+        if speech_end and not is_error and not a_script_reads_it and asked_again and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
+            await self._bring_out(context, text or '')
         elif speech_end and slips and another_program and not a_script_reads_it:
             text = closing_slip.read(text or '').prose  # He pressed Stop: nothing of it counts, and nobody is shown half of it.
         elif slips and another_program and not speech_end and '{' in (text or ''):
