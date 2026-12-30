@@ -96,18 +96,3 @@ check against the transcript, not verdicts.
 | Delegated work came back unusable | A brief missing goal, acceptance evidence, or report target; a callback or report that says "done" without the result |
 | Recurring Task or Watch runs drift or repeat themselves | The fire message restates loaded rules, names finished work, or asks for output the recipient cannot act on |
 | Stale commands, paths, or answers | Facts that no longer match the CLI or code; fossils like named-model workarounds or "now / no longer" phrasing |
-
-## Report
-
-Open with counts and up to three findings that matter most; zero findings is a valid report. For each
-finding: location, the evidence excerpt, which idea above it violates and why
-on which target, confidence (high: reproduced in transcripts or documented;
-medium: consistent known behavior; low: heuristic, flag only), and the
-proposed change — a file hunk, or a before/after payload plus the update
-command for text stored in Avibe state. Rewrite rather than delete when the
-concern is still live, and complete each removal across duplicates, tests, and
-mirrors.
-
-State each finding's confidence once and the audit's overall limits once;
-repeating caveats in every paragraph buries the findings. Read-only checks,
-such as `--help` or reading a file, settle a doubt faster than flagging it.
