@@ -400,15 +400,16 @@ def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapp
     return not (heard and _he_sees_it(conn, turns[-1], heard, length)), heard
 
 
-def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool = True, *, refused: str | None = None) -> tuple[str, str] | None:
-    """The line for words that are lost, and what the Session would sleep on in vain (``refused``), kept as an input of this very
-    Turn: its row and its text. None when there is neither. ``length``: 0 where there are no words.
+def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool | None = True, *, refused: str | None = None) -> tuple[str, str] | None:
+    """The line for an end that told a person who asked nothing, and what the Session would sleep on in vain (``refused``), kept as an
+    input of this very Turn: its row and its text. None when there is neither. ``length``: 0 where there are no words, None where
+    nobody is to be told.
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
     from storage import messages_service
 
-    gone, heard = lost(conn, turn_id, length) if length else (False, None)
+    gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
     # A process that died before the answer to it was written left one behind.
@@ -552,17 +553,31 @@ MAIL_ON_A_CARD = (
     "  AND w.kind = 'send_ask' AND w.slot = l.id AND json_extract(w.payload_json, '$.topic') IS :room)) LIMIT 1")
 
 
+#: Without a word: a card or a notice in the room since then, or a to-do of his that the Session struck with a reason.
+SOMETHING_NEW = (
+    "SELECT 1 FROM json_each(:types) t CROSS JOIN messages m ON m.session_id = :room AND m.type = t.value AND m.created_at > :since WHERE m.author <> 'user' "
+    "UNION ALL SELECT 1 FROM message_todos d JOIN json_each(:pages) p ON p.value = d.session_id WHERE d.struck_at > :since AND d.struck_by = 'agent' AND d.why <> '' LIMIT 1")
+
+
 def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length: int | bool) -> bool:
     """Whether what he wrote, the one thing in this Turn, has its answer before his eyes, and nothing is lost: the emoji of the
     Session on it, or the card with the mail he asked for. Not for who wrote in a chat app: the card is not there.
 
     Where that is not certain it is asked: once too often costs a silent request, once too little an answer. So not where
-    nobody knows how long the last message was, where more came in than this, and where he has asked a question.
+    nobody knows how long the last message was, where more came in than this, and where he has asked a question. A last message
+    without words (``length`` 0) has said nothing more than what he sees, whatever that is.
     """
     from core.bots import bot_handle_for_session_id
     from storage import message_reactions, rooms
+    from storage.messages_service import types_with
 
     message_id = heard["message_id"]
+    if type(length) is int and length == 0 and (
+            message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji")
+            or not heard["im_room"] and conn.execute(sql(SOMETHING_NEW), {
+                "types": json.dumps(types_with("inboxPreview")), "room": heard["room_id"] or heard["session_id"], "since": heard["heard_at"] or "9",
+                "pages": json.dumps([heard["session_id"], *rooms.topic_pages(conn, heard["session_id"])])}).first()):
+        return True
     if type(length) is not int or length > EMOJI_SAYS_IT:
         return False
     came_in, words = conn.execute(sql(
@@ -577,16 +592,18 @@ def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length
                 and conn.execute(sql(MAIL_ON_A_CARD), {"bot": bot, "since": heard["heard_at"], "room": heard["room_id"]}).first())
 
 
-def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool, *, in_vain: str | None = None) -> None:
+def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool | None, *, in_vain: str | None = None) -> None:
     """The same for a program whose Turn ends with its last message: the line is the next input of its Session, read and not
     shown. Its last words are his where he has asked for them. ``length``: how long they were, 0 without any, True where nobody
-    knows. ``in_vain``: the line for a wait nothing would end (``refused``), whoever began the Turn."""
+    knows, None where nobody is to be told. ``in_vain``: the line for a wait nothing would end (``refused``), whoever began the Turn."""
     from storage import message_deliveries as store
 
     session_id = turn["session_id"]
     asked, heard = _asked(conn, turn) if length else (None, None)
     gone = asked is not None and reached_nobody(conn, turn["id"], app_room=heard and heard["im_room"]) and not (
         heard and asked["id"] == turn["id"] and _he_sees_it(conn, turn["id"], heard, length))
+    if type(length) is int and length == 0:  # Of work that ran on in the background he was told when it began.
+        (gone, heard), asked = lost(conn, turn["id"], 0), turn
     if not (gone or in_vain):
         return
     his = conn.execute(sql(
