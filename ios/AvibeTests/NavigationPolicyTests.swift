@@ -5576,8 +5576,8 @@ final class FormAccessoryBarTests: XCTestCase {
         let cases: [(String, String, String, VoiceConsentMarker)] = [
             ("/chat", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"></div>", .marked),
             // Embedded Show Page inside a chat or /apps/show/ host keeps the Workbench's consent marker.
-            ("/chat/ses_1", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"><iframe src=\"/show/ses_1/?vibe-embed=1\"></iframe></div>", .marked),
-            ("/apps/show/ses_1", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"><iframe src=\"/show/ses_1/?vibe-embed=1\"></iframe></div>", .marked),
+            ("/chat/ses_1", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"><iframe srcdoc=\"<p>show</p>\"></iframe></div>", .marked),
+            ("/apps/show/ses_1", #"<meta name="avibe-voice-consent" content="1">"# + workbench, "<div id=\"root\"><iframe srcdoc=\"<p>show</p>\"></iframe></div>", .marked),
             ("/chat", workbench, "<div id=\"root\"></div>", .unmarkedWorkbench),
             ("/chat", #"<meta name="avibe-voice-consent" content="0">"# + workbench, "<div id=\"root\"></div>", .unmarkedWorkbench),
             ("/show/ses_1/", workbench, "<div id=\"root\"></div>", .other),

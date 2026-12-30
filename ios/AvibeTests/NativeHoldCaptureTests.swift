@@ -3525,7 +3525,7 @@ final class NativeHoldCaptureTests: XCTestCase {
         // /apps/show/): rejects parameters, rejects subframes, allows parameterless call.
         let embeddedHost = #"<!doctype html><meta name="avibe-voice-consent" content="1">"#
             + #"<iframe id="child" srcdoc="<p>x</p>"></iframe>"#
-            + #"<iframe id="show" src="/show/demo/?vibe-embed=1"></iframe>"#
+            + #"<iframe id="show" srcdoc="<p>show</p>"></iframe>"#
         let webView = WKWebView(
             frame: .zero,
             configuration: NativeBridgeConfiguration.make(
