@@ -55,6 +55,10 @@
       "title": "汇报方式（GPT 模型）",
       "hint": "仅用于 OpenAI GPT 模型：直白汇报并给出自己的判断，把不确定性当作信息，对结论负责，不一味含糊。"
     },
+    "deepseek-news-prompt": {
+      "title": "你说一声，不等于让它动手（DeepSeek 模型）",
+      "hint": "仅用于 DeepSeek 模型：你只是说某件事做好了时，提醒它可以看一看、说出哪里对不上，只改动、发布、发送或删除你要求的内容。"
+    },
     "bot-identity-prompt": {
       "title": "Bot 身份",
       "hint": "仅用于伙伴（Bot）：告诉它自己的名字、代号和唯一的永久对话，并说明其他 Agent 发来的消息不是你说的。"

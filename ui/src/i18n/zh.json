@@ -7945,6 +7945,16 @@
     },
     "pendingSend": {
       "sending": "发送中…"
+    },
+    "aloud": {
+      "read": "念出来",
+      "stop": "停下",
+      "waiting": "就要念了",
+      "speaking": "正在念",
+      "usedUp": "这个月念完了，{{date}}再来",
+      "failed": "没念出来，再点一次",
+      "recording": "你正在说话，说完再点",
+      "nothing": "这条没有能念的文字"
     }
   },
   "vaults": {
@@ -9717,7 +9727,14 @@
       "deny": "不允许",
       "saveFailed": "没能保存你的选择，请再试一次。",
       "settingTitle": "语音输入",
-      "settingDescription": "用第三方 AI 语音服务把你说的话转成文字，avibe.bot 不保存录音。只对你的账号在这个 Avibe 上生效。"
+      "settingDescription": "用第三方 AI 语音服务把你说的话转成文字，avibe.bot 不保存录音。只对你的账号在这个 Avibe 上生效。",
+      "both": {
+        "title": "开启语音？",
+        "body": "你说的话会交给第三方 AI 服务转成文字，会带上当前对话里的少量文字；你点「念出来」时，那条消息的文字会交给它变成声音，里面可能有健康数据等个人内容。",
+        "details": "录音和文字都经 avibe.bot 发给阿里云百炼（新加坡），在那里转成文字、整理，或变成声音。avibe.bot 不保存；服务商会保留一段时间，见隐私政策。随时可以在设置 › 常规里更改。",
+        "settingTitle": "语音",
+        "settingDescription": "用第三方 AI 服务把你说的话转成文字、把消息念出来，avibe.bot 不保存。只对你的账号在这个 Avibe 上生效。"
+      }
     }
   },
   "mcpHub": {
