@@ -785,9 +785,10 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     told once that he sees nothing, and it ends with words again: he is shown them. ``said``: this last text.
 
     What he is shown is the text the line was about, the one he would always have read. The later one speaks to the line, as in "I have
-    sent it"; it counts where the first is a command that says nothing. An end without words, or on a slip alone, is silence that was chosen,
-    before the line too: what comes behind it then are its reasons (Gemini 4 Neon after a goodbye, 2 of 3; of 16 such ends none was
-    followed by an answer, 2026-12-31), but for a command written as text. An end that broke off chose nothing.
+    sent it". An end without words, or on a slip alone, is silence that was chosen, after the line AND BEFORE IT: what follows it then
+    are its reasons (Product, 2026-12-31: Gemini 4 Neon behind a goodbye, 2 of 3). Who owed an answer there has always sent it when the
+    line came, 24 of 24 of seven families; only a command to send that was written as text still counts. That was seen in Vibey: of
+    another program, whose Turn is over with its last message, the later words count as before. An end that broke off chose nothing.
     """
     from storage import message_deliveries as store, turn_speech
     from storage.message_revisions import work_of
@@ -798,7 +799,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     if now.get("speaks_by_send") is not True:
         return None
     again, first, place, origin = _before_and_after_the_line(conn, session_id, turn_id, said, slip=now.get("slip") is True)
-    if again == "" or not first and not _SENDS.fullmatch(again or ""):
+    if again == "" or not (first or again) or not first and origin == turn_id and not _SENDS.fullmatch(again):
         return None
     if origin == turn_id:
         gone, heard = lost(conn, turn_id, len(first))

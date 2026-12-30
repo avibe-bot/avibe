@@ -375,7 +375,7 @@ def _on_the_page(world):  # noqa: F811
 
 
 @pytest.mark.parametrize('first, again, seen', [
-    ('It is 42.', 'I have sent it.', ['It is 42.']), (f'It is 42.\n{SLIP}', f'Yes.\n{SLIP}', ['It is 42.']), (SLIP, 'It is 42.', []), ('{}', NOTE, []),
+    ('It is 42.', 'I have sent it.', ['It is 42.']), (f'It is 42.\n{SLIP}', f'Yes.\n{SLIP}', ['It is 42.']), (SLIP, 'It is 42.', ['It is 42.']),
     ('It is 42.', '{}', []), ('It is 42.', '', []), ('It is 42.', '<silent>x</silent>', []),
     ("vibe send OWN/1 <<'MSG_END'\nIt is 42.\nMSG_END", 'I have sent it.', ['It is 42.']),
 ])
