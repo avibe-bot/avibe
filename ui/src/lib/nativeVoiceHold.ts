@@ -6,6 +6,7 @@
 // The page's own recognition remains the fallback: a place the App does not follow (an older App,
 // a popup, a document that is not `viewport-fit=cover`, a list not yet answered) holds as before.
 import { appHoldPreparesAtTouch, appHoldStartMs, appVoiceEnabled, subscribeAppVoice } from './appVoice';
+import { onPageReactivated } from './pageActivity';
 import {
   hasNativeVoiceHold,
   hasNativeVoiceHoldStart,
@@ -286,6 +287,15 @@ const listen = (): (() => void) => {
     }
   });
   const unsubscribe = subscribeAppVoice(refreshHoldSurfaces);
+  // On iOS WKWebView `document.hasFocus()` can stay false after returning from background until
+  // the user's first tap, so listen to `visibilitychange` and `pageshow` directly alongside
+  // `onPageReactivated` to re-register surfaces before the first press.
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'visible') refreshAndSettle();
+  };
+  const stopReactivated = onPageReactivated(refreshAndSettle);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('pageshow', refreshAndSettle);
   const viewport = window.visualViewport;
   const meta = document.querySelector('meta[name="viewport"]');
   // The App's shell makes the document cover the viewport, or not, by rewriting this tag.
@@ -303,6 +313,9 @@ const listen = (): (() => void) => {
   return () => {
     off?.();
     unsubscribe();
+    stopReactivated();
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('pageshow', refreshAndSettle);
     observer?.disconnect();
     overlays?.disconnect();
     if (afterScroll) clearTimeout(afterScroll);

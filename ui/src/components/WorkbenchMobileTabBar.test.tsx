@@ -12,6 +12,7 @@ import type { Bot } from '../lib/bots';
 import type { InstanceCapabilities } from '../lib/sessionInfo';
 import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
 import { FINGER_HELD_ATTRIBUTE } from '../lib/fingerHold';
+import { noteVoiceStatus } from '../lib/voiceConsent';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { noteAppVoice } from '../lib/appVoice';
 
@@ -21,6 +22,7 @@ const hold = vi.hoisted(() => ({
   options: null as null | {
     send: (text: string, metadata: object) => Promise<boolean>;
     onTap?: () => void;
+    onRingStart?: () => void;
     context?: () => unknown;
     startsAtRecognition?: () => boolean;
   },
@@ -379,5 +381,26 @@ describe('WorkbenchMobileTabBar', () => {
       text: 'Quick note',
       metadata: { input: 'voice' },
     });
+  });
+
+  it('prefetches loadVoiceContext once on onRingStart when granted and reuses that promise in context()', async () => {
+    noteVoiceStatus({ available: true, consent: 'granted' });
+    api.listSessionMessages.mockResolvedValue({
+      messages: [
+        { id: 'm_1', author: 'agent', type: 'result', text: 'Prefetched reply', content: {} },
+      ],
+      next_after_id: null,
+    });
+    renderBar(bots({}), {}, vi.fn());
+
+    expect(api.listSessionMessages).not.toHaveBeenCalled();
+
+    hold.options?.onRingStart?.();
+    hold.options?.onRingStart?.();
+    expect(api.listSessionMessages).toHaveBeenCalledTimes(1);
+
+    const ctx = await hold.options?.context?.();
+    expect(api.listSessionMessages).toHaveBeenCalledTimes(1);
+    expect(ctx).toMatchObject({ reply: 'Prefetched reply' });
   });
 });

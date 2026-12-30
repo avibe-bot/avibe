@@ -1,5 +1,5 @@
 import { desktopVoiceLock } from '../../lib/desktopVoiceLock';
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { flushSync } from 'react-dom';
 
 import { apiFetch } from '../../lib/apiFetch';
@@ -101,6 +101,39 @@ export type HoldInterruptReason = 'dropped' | 'failed' | 'system' | 'send-failed
 /** What a settling take is finishing for: sending immediately, landing tidied text to edit, or
  *  sending the user's edited text from the avatar inline edit card. */
 export type HoldSettleFor = 'send' | 'edit' | 'edit-send';
+
+/** High-frequency hold state (`text`, `stash`, `seconds`, `over`) exposed via an external
+ *  subscription store so heavy hosts such as `Composer` can opt out of per-preview / per-second
+ *  / per-slide React re-renders while active overlay components stay live. */
+export type HoldLiveSnapshot = {
+  text: string;
+  stash: string;
+  seconds: number;
+  over: HoldOver;
+};
+
+export type HoldLiveStore = {
+  getSnapshot: () => HoldLiveSnapshot;
+  subscribe: (listener: () => void) => () => void;
+};
+
+const NOOP_LIVE_SUBSCRIBE = () => () => undefined;
+const EMPTY_LIVE_SNAPSHOT: HoldLiveSnapshot = { text: '', stash: '', seconds: 0, over: 'home' };
+const getEmptyLiveSnapshot = (): HoldLiveSnapshot => EMPTY_LIVE_SNAPSHOT;
+
+/** Subscribes to `store` when present, else falls back to the caller-supplied props (static
+ *  design frames and mocked hook tests). */
+export function useHoldLive(
+  store: HoldLiveStore | undefined,
+  fallback: HoldLiveSnapshot,
+): HoldLiveSnapshot {
+  const snapshot = useSyncExternalStore(
+    store ? store.subscribe : NOOP_LIVE_SUBSCRIBE,
+    store ? store.getSnapshot : getEmptyLiveSnapshot,
+    store ? store.getSnapshot : getEmptyLiveSnapshot,
+  );
+  return store ? snapshot : fallback;
+}
 
 /** How the last press ended, for the surface's toast or note. `kept`: cancelled while its words
  *  were finalized, and its recording kept on the device for the pending voice items. `too-short`:
@@ -216,6 +249,9 @@ export type HoldToTalkOptions = {
   /** Which page press-and-hold surface this hook serves, so its click and hold measurements stay
    *  separable in the capture trace (lib/voiceCaptureTrace). */
   holdSurface?: VoiceHoldSurface;
+  /** When true, high-frequency live updates (`text`, `stash`, `seconds`, `over`) publish through
+   *  `liveStore` without re-rendering the calling host component on every preview or tick. */
+  isolateLiveState?: boolean;
 };
 
 /** Whether an avatar hold is in its in-place edit flow (hides the phone tab bar). */
@@ -397,6 +433,16 @@ const reportHold = (
       event.attemptCount = current.reports;
       event.retry = current.reports > 1;
       if (current.started) event.totalDurationMs = Math.max(0, Date.now() - current.startedAt);
+      const metrics = current.dictation.metrics?.();
+      if (metrics) {
+        if (metrics.stopToFinalMs !== undefined) {
+          event.realtime = metrics.realtime;
+          event.stopToFinalMs = metrics.stopToFinalMs;
+        }
+        if (metrics.firstPreviewMs !== undefined) {
+          event.firstPreviewMs = metrics.firstPreviewMs;
+        }
+      }
     }
     emitVoiceTelemetry(event);
   } catch {
@@ -587,6 +633,33 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const textRef = useRef('');
   const stashRef = useRef('');
   const editTextRef = useRef('');
+  const liveSnapshotRef = useRef<HoldLiveSnapshot>({ text: '', stash: '', seconds: 0, over: 'home' });
+  const liveListenersRef = useRef(new Set<() => void>());
+  const [liveStore] = useState<HoldLiveStore>(() => ({
+    getSnapshot: () => liveSnapshotRef.current,
+    subscribe: (listener) => {
+      liveListenersRef.current.add(listener);
+      return () => {
+        liveListenersRef.current.delete(listener);
+      };
+    },
+  }));
+  const notifyLive = useCallback(() => {
+    const prev = liveSnapshotRef.current;
+    if (
+      prev.text === textRef.current
+      && prev.stash === stashRef.current
+      && prev.seconds === secondsRef.current
+      && prev.over === overRef.current
+    ) return;
+    liveSnapshotRef.current = {
+      text: textRef.current,
+      stash: stashRef.current,
+      seconds: secondsRef.current,
+      over: overRef.current,
+    };
+    for (const listener of [...liveListenersRef.current]) listener();
+  }, []);
   const liveUnavailableRef = useRef(false);
   const undoRef = useRef<UndoSnapshot | null>(null);
   const press = useRef<Press | null>(null);
@@ -616,9 +689,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (mounted.current) setPhase(next);
   }, []);
   const setOver = useCallback((next: HoldOver) => {
+    if (overRef.current === next) return;
     overRef.current = next;
-    if (mounted.current) setOverState(next);
-  }, []);
+    notifyLive();
+    if (mounted.current && !latest.current.isolateLiveState) setOverState(next);
+  }, [notifyLive]);
   const setSettleFor = useCallback((next: HoldSettleFor | null) => {
     if (mounted.current) setSettleForState(next);
   }, []);
@@ -627,21 +702,27 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (mounted.current) setGeoState(next);
   }, []);
   const updateText = useCallback((next: string) => {
+    if (textRef.current === next) return;
     textRef.current = next;
-    if (mounted.current) setText(next);
-  }, []);
+    notifyLive();
+    if (mounted.current && !latest.current.isolateLiveState) setText(next);
+  }, [notifyLive]);
   const updateStash = useCallback((next: string) => {
+    if (stashRef.current === next) return;
     stashRef.current = next;
-    if (mounted.current) setStash(next);
-  }, []);
+    notifyLive();
+    if (mounted.current && !latest.current.isolateLiveState) setStash(next);
+  }, [notifyLive]);
   const updateEditText = useCallback((next: string) => {
     editTextRef.current = next;
     if (mounted.current) setEditText(next);
   }, []);
   const updateSeconds = useCallback((next: number) => {
+    if (secondsRef.current === next) return;
     secondsRef.current = next;
-    if (mounted.current) setSeconds(next);
-  }, []);
+    notifyLive();
+    if (mounted.current && !latest.current.isolateLiveState) setSeconds(next);
+  }, [notifyLive]);
   const finalizingRef = useRef(false);
   const setFinalizing = useCallback((next: boolean) => {
     finalizingRef.current = next;
@@ -825,12 +906,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     clearLiveTimers();
     level.reset();
     armed.current = false;
-    overRef.current = 'home';
+    setOver('home');
     geoRef.current = null;
     liveUnavailableRef.current = false;
     setFinalizing(false);
     if (!mounted.current) return;
-    setOverState('home');
     setSettleForState(null);
     setGeoState(null);
     updateText('');
@@ -845,7 +925,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setMicStarting(false);
     setAwaitingLiveState(false);
     setCaptureState('live');
-  }, [clearLiveTimers, level, setFinalizing, stopClock, updateEditText, updateSeconds, updateStash, updateText]);
+  }, [clearLiveTimers, level, setFinalizing, setOver, stopClock, updateEditText, updateSeconds, updateStash, updateText]);
 
   /** The press is over with nothing to keep: back to rest, saying how it ended. */
   const end = useCallback((
@@ -2785,6 +2865,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   return {
     phase,
     over,
+    liveStore,
     retarget,
     settleFor,
     interruptReason,

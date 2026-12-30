@@ -2,6 +2,9 @@ import { appVoiceEnabled } from './appVoice';
 import { hasNativeVoiceCapture } from './native';
 
 export const VOICE_SEGMENT_MS = 60_000;
+/** Shorter WAV segment length once realtime streaming has permanently failed, so fallback
+ *  uploads run in parallel while the user is still speaking instead of waiting until release. */
+export const VOICE_FALLBACK_SEGMENT_MS = 15_000;
 export const VOICE_TRANSCRIPTION_CONCURRENCY = 2;
 /** After a release, no new automatic attempt starts this long after the first one: the take is
  *  then left for the user to retry, its audio kept, instead of 「正在整理」 waiting on a network

@@ -11,6 +11,7 @@ import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { ErrorBoundary } from '../ui/error-boundary';
 import {
   UNDO_CANCEL_WINDOW_MS,
+  type HoldLiveStore,
   type HoldOutcome,
   type HoldOver,
   type HoldSettleFor,
@@ -39,6 +40,8 @@ export type ComposerHoldView = Pick<
   ReturnType<typeof useHoldToTalk>,
   'phase' | 'interruptReason' | 'text' | 'stash' | 'seconds' | 'progress' | 'outcome' | 'canRetry' | 'sendInterrupted' | 'retry' | 'discard' | 'dismiss'
 > & {
+  /** Live store for isolated high-frequency hold updates (`text`, `stash`, `seconds`, `over`). */
+  liveStore?: HoldLiveStore;
   /** Remaining ms for the CSS-driven press ring animation, or null when static. */
   ringDurationMs?: number | null;
   /** Which target the pointer is over while holding. */
@@ -293,6 +296,7 @@ export function ComposerHoldSurface({
   over = 'home',
   seconds = 0,
   level,
+  liveStore,
   starting = false,
   canSend = true,
   onSendLocked,
@@ -308,6 +312,7 @@ export function ComposerHoldSurface({
   over?: HoldOver;
   seconds?: number;
   level?: VoiceLevelSource | null;
+  liveStore?: HoldLiveStore;
   starting?: boolean;
   canSend?: boolean;
   onSendLocked?: () => void;
@@ -354,6 +359,7 @@ export function ComposerHoldSurface({
           over={over}
           seconds={seconds}
           level={level}
+          liveStore={liveStore}
           starting={starting}
           canSend={canSend}
           onSendLocked={onSendLocked}
