@@ -2668,6 +2668,13 @@ def _stop_runtime_pid(
                 pid, timeout=timeout, process=target, shutdown_reason=shutdown_reason,
                 **({"on_signaled": on_signaled} if on_signaled else {}),
             )
+            if not stopped and os.name == "nt" and role in {"service-owner", "service-extra"}:
+                # After restart the venv launcher and its child can both be
+                # selected. Stopping either can end the other between target
+                # validation and stop_pid's liveness check. Confirm exit on
+                # the selected process without sending another signal.
+                target.wait(timeout=min(timeout, 0.5))
+                stopped = True
     except psutil.NoSuchProcess:
         stopped = True  # The intended execution is already gone.
     except (psutil.Error, OSError):
