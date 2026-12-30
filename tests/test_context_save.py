@@ -661,6 +661,24 @@ async def test_a_memo_over_an_old_edit_costs_no_word_its_place(ready, engine, se
         assert (await back(ready, session, old))['ok'] and _heard(engine, session) == ['word one', 'word two']
 
 
+async def test_what_was_taken_out_of_the_part_a_memo_kept_is_gone_for_certain(ready, engine, session, transcript, monkeypatch):
+    """Older than the memo, and later than a response the memo kept: no memo has folded it."""
+    await _says(engine, transcript, session, 'word one')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    for n in range(3):
+        await _turn(engine, transcript, session, f'more {n}')
+    first = await transcript.append_response(session, assistant('kept'), final=False)
+    two = await _says(engine, transcript, session, 'word two')
+    await _condense(transcript, session, 'the memo')
+    await transcript.append_response(session, assistant('{}'), final=True)
+    responses = [row['row_id'] for unit in json.loads(_capture(engine, session).body)['units'] for row in unit if row['kind'] == 'response']
+    assert responses[:2] == [first.row_id, two.row_id]
+    with monkeypatch.context() as older:
+        _written_as_before(older, engine)
+        assert (await save(ready, session, {'op': 'delete', 'id': two.row_id}))['ok']
+    assert _heard(engine, session) == ['word one']
+
+
 async def test_the_memo_that_is_left_alone_keeps_nothing_said_after_it(ready, engine, session, transcript, monkeypatch):
     """The very chat of 2026-12-30: all since the memo was taken out, and the memo alone is left."""
     await _says(engine, transcript, session, 'word one')
