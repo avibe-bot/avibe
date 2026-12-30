@@ -111,6 +111,10 @@ export type ShowPageVoiceDictationInput = {
  *  do not prematurely kill healthy realtime streams. */
 export const VOICE_LIVE_SILENT_SPEECH_MS = 6_000;
 
+/** Total speech time tolerated while realtime is still connecting (across initial connect and
+ *  reconnect) before falling back to progressive HTTP so a hanging socket cannot stall a take. */
+export const VOICE_LIVE_CONNECT_SPEECH_MS = 8_000;
+
 /** Maximum PCM retained in memory (12 s at 16 kHz = 120 x 100 ms frames, within the 128-frame
  *  realtime buffer cap) so one transient early socket drop can reconnect and replay from frame 0
  *  without losing iOS touch-down audio or duplicating frames. */
@@ -120,7 +124,6 @@ const MAX_REALTIME_RECONNECTS = 1;
 const RETRYABLE_REALTIME_ERRORS = new Set([
   'realtime_closed',
   'realtime_socket_error',
-  'realtime_timeout',
   'upstream_unavailable',
   'upstream_closed',
   'upstream_timeout',
@@ -195,6 +198,7 @@ export class ShowPageVoiceDictation {
   private realtimeState: 'connecting' | 'active' | 'failed' = 'connecting';
   private realtimeGeneration = 0;
   private realtimeRetries = 0;
+  private connectingSpeechMs = 0;
   private replayPcm: Int16Array<ArrayBuffer>[] = [];
   private replaySamples = 0;
   private replayOverflow = false;
@@ -376,7 +380,24 @@ export class ShowPageVoiceDictation {
                 this.clearReplayBuffer(true);
               }
             }
-            this.realtime?.sendPcm(samples);
+            const realtime = this.realtime;
+            if (realtime) {
+              const generation = this.realtimeGeneration;
+              const accepted = realtime.sendPcm(samples);
+              // A full pre-start queue (`sendPcm` returning false without raising an error)
+              // would silently drop mid-take audio if the socket later opened and finished.
+              // Fail over immediately so the full recording transcribes over HTTP with zero loss.
+              if (
+                accepted === false
+                && this.realtimeGeneration === generation
+                && !this.abortController.signal.aborted
+                && !this.stopped
+              ) {
+                this.realtimeGeneration += 1;
+                realtime.abort();
+                this.realtimeFailed();
+              }
+            }
           }
         },
         onLevel: (rms) => {
@@ -712,6 +733,7 @@ export class ShowPageVoiceDictation {
           || !desktopVoiceLock.current(this.lockToken)
           || this.abortController.signal.aborted
         ) return;
+        this.connectingSpeechMs = 0;
         this.speechWithoutPreviewMs = 0;
         const combined = `${preview.text}${preview.stash}`.trim();
         if (combined) {
@@ -773,7 +795,7 @@ export class ShowPageVoiceDictation {
     const replay = this.replayPcm;
     this.clearReplayBuffer(true);
     for (const frame of replay) {
-      if (!nextRealtime.sendPcm(frame)) {
+      if (nextRealtime.sendPcm(frame) === false) {
         this.realtimeGeneration += 1;
         nextRealtime.abort();
         this.realtimeFailed();
@@ -797,11 +819,20 @@ export class ShowPageVoiceDictation {
     this.setLive(false);
   }
 
-  /** Speech that produces no live preview for a while once realtime is ready means the socket is
-   *  open but stalled: stop waiting on it and switch to progressive HTTP fallback. */
+  /** Speech that produces no live preview for a while once realtime is ready — or speech while
+   *  still connecting past the single connect budget — means the socket is stalled: stop waiting
+   *  on it and switch to progressive HTTP fallback. */
   private watchLiveness(rms: number): void {
-    if (this.realtimeState !== 'active' || this.stopped) return;
+    if (this.stopped || this.realtimeState === 'failed') return;
     if (!(rms >= VOICE_SPEECH_RMS)) return;
+    if (this.realtimeState === 'connecting') {
+      this.connectingSpeechMs += VOICE_LEVEL_INTERVAL_MS;
+      if (this.connectingSpeechMs < VOICE_LIVE_CONNECT_SPEECH_MS) return;
+      this.realtimeGeneration += 1;
+      this.realtime?.abort();
+      this.realtimeFailed();
+      return;
+    }
     this.speechWithoutPreviewMs += VOICE_LEVEL_INTERVAL_MS;
     if (this.speechWithoutPreviewMs < VOICE_LIVE_SILENT_SPEECH_MS) return;
     this.realtimeGeneration += 1;

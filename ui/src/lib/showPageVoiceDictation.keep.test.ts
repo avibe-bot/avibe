@@ -9,10 +9,15 @@ import { ShowPageVoiceHost, ANNOTATION_VOICE_REQUEST_MESSAGE, type ShowPageVoice
 import * as transcription from './voiceTranscription';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { AvibeWebSocket } from './avibeFetch';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import { ShowPageVoiceDictation, type ShowPageVoiceDictationInput } from './showPageVoiceDictation';
 import { isVoiceCaptureActive, VOICE_LEVEL_INTERVAL_MS, type VoiceRecordingPipelineOptions } from './voiceRecording';
-import type { VoiceRealtimeOptions } from './voiceRealtime';
+import {
+  VOICE_REALTIME_PROTOCOL,
+  VoiceRealtimeSession,
+  type VoiceRealtimeOptions,
+} from './voiceRealtime';
 import { deleteVoiceTake, isVoiceTakeLive, readVoiceTakeAudio, readVoiceTakes } from './voiceTakeStore';
 import { finalizeVoiceDictation, VoiceTranscriptionError } from './voiceTranscription';
 
@@ -521,6 +526,160 @@ describe('ShowPageVoiceDictation says when live recognition is not working', () 
     d.shelve();
     sessions[0]!.onError?.(new Error('realtime_closed'));
     expect(sessions).toHaveLength(1);
+  });
+
+  it('falls back cleanly to HTTP with zero word loss when a slow reconnect fills the real VoiceRealtimeSession queue', async () => {
+    setLocalSnapshotPrincipal(null);
+    noteVoiceStatus({ available: true, consent: 'granted' });
+    const makeFakeSocket = () => {
+      const listeners = new Map<string, Set<(event: unknown) => void>>();
+      const sent: string[] = [];
+      const socket = {
+        readyState: WebSocket.CONNECTING as number,
+        send: vi.fn((data: string) => { sent.push(data); }),
+        close: vi.fn(() => { socket.readyState = WebSocket.CLOSED; }),
+        addEventListener: (type: string, listener: (event: unknown) => void) => {
+          const set = listeners.get(type) ?? new Set();
+          set.add(listener);
+          listeners.set(type, set);
+        },
+        removeEventListener: (type: string, listener: (event: unknown) => void) => {
+          listeners.get(type)?.delete(listener);
+        },
+      };
+      const emit = (type: string, event: unknown = {}) => {
+        for (const listener of [...(listeners.get(type) ?? [])]) listener(event);
+      };
+      return { socket, sent, emit };
+    };
+    const sockets: Array<ReturnType<typeof makeFakeSocket>> = [];
+    const onLiveChange = vi.fn();
+    const enableProgressiveFallback = vi.fn();
+    const enqueued: number[] = [];
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const finalize = vi.fn(async () => ({ text: 'full 20s HTTP transcript', cleanup: 'success' as const }));
+
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => new VoiceRealtimeSession({
+        ...options,
+        openSocket: async () => {
+          const fake = makeFakeSocket();
+          sockets.push(fake);
+          return { socket: fake.socket as unknown as AvibeWebSocket, capabilities: [] };
+        },
+      }),
+      createQueue: () => ({
+        enqueue: async (segment) => { enqueued.push(segment.sequence); },
+      }),
+      createPipeline: (pipelineOptions) => {
+        pipeline = pipelineOptions;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          enableProgressiveFallback,
+          finish: () => {
+            pipeline.onSegment(new Blob(['seg-0'], { type: 'audio/wav' }), { durationMs: 15_000, final: false });
+            pipeline.onSegment(new Blob(['seg-1'], { type: 'audio/wav' }), { durationMs: 5_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 2 });
+          },
+        };
+      },
+      finalize,
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    // Socket #1 opens and becomes ready, streams 11 s (110 x 100 ms frames), then drops.
+    sockets[0]!.socket.readyState = WebSocket.OPEN;
+    sockets[0]!.emit('open');
+    await vi.waitFor(() => expect(sockets[0]!.sent.some((raw) => raw.includes('"type":"start"'))).toBe(true));
+    sockets[0]!.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+    await Promise.resolve();
+    for (let i = 0; i < 110; i += 1) {
+      pipeline.onPcm?.(new Int16Array(1_600).fill(500));
+    }
+    sockets[0]!.socket.readyState = WebSocket.CLOSED;
+    sockets[0]!.emit('close');
+
+    // Socket #2 is created and still connecting; 110 replayed frames are already buffered in it.
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    expect(onLiveChange).not.toHaveBeenCalled();
+
+    // 18 more live frames fill the 128-frame pre-start buffer; frame 129 makes sendPcm return false.
+    for (let i = 0; i < 18; i += 1) {
+      pipeline.onPcm?.(new Int16Array(1_600).fill(500));
+    }
+    expect(onLiveChange).not.toHaveBeenCalled();
+    pipeline.onPcm?.(new Int16Array(1_600).fill(500));
+
+    // Overflow aborts socket #2 immediately and hands the entire recording to progressive HTTP.
+    expect(onLiveChange).toHaveBeenCalledExactlyOnceWith(false);
+    expect(enableProgressiveFallback).toHaveBeenCalledOnce();
+    expect(sockets[1]!.socket.close).toHaveBeenCalled();
+
+    // Even if socket #2 later tried to open, dictation must finalize over HTTP with zero word loss.
+    sockets[1]!.socket.readyState = WebSocket.OPEN;
+    sockets[1]!.emit('open');
+    dictation.finish();
+    await expect(dictation.done).resolves.toBe('full 20s HTTP transcript');
+    expect(finalize).toHaveBeenCalledOnce();
+    expect(enqueued).toEqual([0]);
+    expect(dictation.metrics().realtime).toBe(false);
+  });
+
+  it('bounds a hanging realtime connection without retrying a handshake timeout', async () => {
+    setLocalSnapshotPrincipal(null);
+    noteVoiceStatus({ available: true, consent: 'granted' });
+
+    // 1. Handshake timeout (`realtime_timeout`) falls back immediately without a second 8 s attempt.
+    const onLiveChange1 = vi.fn();
+    const enableProgressiveFallback1 = vi.fn();
+    const sessions1: VoiceRealtimeOptions[] = [];
+    const d1 = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange: onLiveChange1 }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        sessions1.push(options);
+        return { start: async () => undefined, sendPcm: vi.fn(() => true), finish: vi.fn(), abort: vi.fn() };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn(), enableProgressiveFallback: enableProgressiveFallback1 }),
+    });
+    testDictations.add(d1);
+    await d1.start();
+    sessions1[0]!.onError?.(new Error('realtime_timeout'));
+    expect(sessions1).toHaveLength(1);
+    expect(onLiveChange1).toHaveBeenCalledExactlyOnceWith(false);
+    expect(enableProgressiveFallback1).toHaveBeenCalledOnce();
+
+    // 2. Continuous speech while still connecting crosses the 8 s connect speech cap and falls back.
+    const onLiveChange2 = vi.fn();
+    const enableProgressiveFallback2 = vi.fn();
+    const realtimeAbort2 = vi.fn();
+    let pipeline2!: VoiceRecordingPipelineOptions;
+    const d2 = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange: onLiveChange2 }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: () => ({
+        start: () => new Promise(() => undefined),
+        sendPcm: vi.fn(() => true),
+        finish: vi.fn(),
+        abort: realtimeAbort2,
+      }),
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (pipelineOptions) => {
+        pipeline2 = pipelineOptions;
+        return { start: async () => true, abort: vi.fn(), finish: vi.fn(), enableProgressiveFallback: enableProgressiveFallback2 };
+      },
+    });
+    testDictations.add(d2);
+    await d2.start();
+    speak(pipeline2, 7_500);
+    expect(onLiveChange2).not.toHaveBeenCalled();
+    speak(pipeline2, 600);
+    expect(onLiveChange2).toHaveBeenCalledExactlyOnceWith(false);
+    expect(realtimeAbort2).toHaveBeenCalledOnce();
+    expect(enableProgressiveFallback2).toHaveBeenCalledOnce();
   });
 });
 

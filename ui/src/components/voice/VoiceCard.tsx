@@ -128,7 +128,7 @@ export function VoiceCard({
       <div className="voice-card-halo" aria-hidden="true" />
       <div
         className={clsx(
-          'flex w-full flex-col gap-3 rounded-3xl border bg-surface p-4 transition-colors',
+          'flex w-full flex-col gap-3 rounded-3xl border bg-surface p-4 transition-[color,background-color,border-color,box-shadow]',
           armed && 'border-destructive/40',
           (interrupted || nearCap) && 'border-gold/45',
           // Listening / locked, the card is floating and live at once: both shadows.
@@ -281,7 +281,7 @@ export function VoiceCancelTarget({ armed, hint }: { armed: boolean; hint?: Reac
       <div className="flex flex-col items-center gap-2">
         <span
           className={clsx(
-            'grid size-14 place-items-center rounded-full border transition-[transform,background-color,border-color,color,box-shadow]',
+            'grid size-14 place-items-center rounded-full border transition-[transform,scale,background-color,border-color,color,box-shadow]',
             armed ? 'scale-110 border-destructive bg-destructive text-primary-foreground shadow-elevation-2' : 'border-edge bg-field text-muted',
           )}
         >

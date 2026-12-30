@@ -206,6 +206,7 @@ export class VoiceRealtimeSession {
     // that rejection observed until the sequential handshake awaits it.
     void readyPromise.catch(() => undefined);
     try {
+      const handshakeDeadline = Date.now() + VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS;
       await waitWithTimeout(openPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
       const { reply, userPrevious, vocabulary } = await contextPromise;
       if (this.aborted) throw asError('realtime_aborted');
@@ -225,7 +226,7 @@ export class VoiceRealtimeSession {
       // round-trip for `ready`: avibe.bot buffers post-start frames until upstream ASR opens.
       this.startSent = true;
       this.flushPendingAudio();
-      await waitWithTimeout(readyPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
+      await waitWithTimeout(readyPromise, Math.max(1, handshakeDeadline - Date.now()));
       this.flushPendingAudio();
     } catch (error) {
       // A socket that never became ready may have been refused for its token: the next one
