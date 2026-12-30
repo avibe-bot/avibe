@@ -115,7 +115,10 @@ def running():
 for n in range(400):
     tape.SCRIPT[f"M-N{n}"] = [("text", f"Answer {n} of the tape.")]
 s = kit.start(WORK / "home/.local", WORK)
-chat = s.new_chat("Update")
+(WORK / "project").mkdir()
+made = s.api("projects", {"folder_path": str(WORK / "project"), "display_name": "Update"})
+made = made.get("project", made)
+chat = s.api("sessions", {"project_id": made["id"], "agent_name": "vibey", "model": kit.MODEL, "title": "Update"})["id"]
 begin = [None]
 seen, rows, stop = [], [], threading.Event()
 

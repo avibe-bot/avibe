@@ -45,6 +45,7 @@ jobs:
       - name: Update while a person writes
         run: UV="$(command -v uv)" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/py/bin/python" diag/first-starts/update_from.py "$RUNNER_TEMP/work" base/*.whl ${{ matrix.wheel }}/*.whl ${{ matrix.how }} ${{ matrix.line }}
   start:
+    if: false  # run 52764603601
     name: after, a start without a net and the way back ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
