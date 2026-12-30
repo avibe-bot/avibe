@@ -613,6 +613,17 @@ async def test_who_ends_a_turn_as_ever_is_told_of_the_slip_once_in_its_life(engi
     assert len(harness.provider.requests) == 3 and not any(t['is_error'] for t in harness.controller.terminals)  # It costs no step.
 
 
+@pytest.mark.parametrize('line', ['Your next "a" was not kept: x.', closing_slip.NEWS])
+def test_what_the_version_before_kept_with_a_text_is_still_told_once(engine, speech_partner, line):  # noqa: F811
+    _wrote_slips(engine, SID, 7, json.dumps({'turn_id': 'turn_before', 'closing': {'told': [line]}}))
+    with engine.begin() as conn:
+        assert closing_slip.untold(conn, SID, None) == [line]
+        closing_slip.told_with(conn, SID, 'msg_1')
+        closing_slip.told_with(conn, SID, 'msg_joined')
+        assert closing_slip.untold(conn, SID, 'msg_1') == [line] and closing_slip.untold(conn, SID, None) == closing_slip.untold(conn, SID, 'msg_joined') == []
+        assert closing_slip.heard_the_news(conn, SID) is (line == closing_slip.NEWS)
+
+
 def test_a_damaged_record_of_the_session_costs_no_input_its_way(engine, session):  # noqa: F811
     with engine.begin() as conn:
         assert not closing_slip.heard_the_news(conn, session)

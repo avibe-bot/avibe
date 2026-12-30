@@ -651,6 +651,8 @@ def end_of_turn(engine: Engine, session_id: str, turn_id: str, said: str, *, aut
             goes_on = goes_on or _began_with_the_line(conn, turn_id)
         with engine.begin() as conn:
             reserve_write_lock(conn)
+            if _running(conn, turn_id).get("slip") is not True:
+                return ended  # He pressed Stop while this waited for the lock.
             if as_ever:
                 tell_news(conn, turn_id)
                 return ended
@@ -753,24 +755,38 @@ def _who(conn: Connection, session_id: str, turn_id: str, facts: Mapping[str, An
         who.set_line(conn, session_id, (line if len(line) <= who.LINE_LIMIT else line[:who.LINE_LIMIT - 1] + "…") or None, now)
 
 
-#: The newest slip of the Session, over a few Turns that had none.
-_NEWEST = (f"(SELECT id FROM (SELECT id, created_at, terminal_evidence_json FROM session_turns WHERE session_id = :sid ORDER BY created_at DESC, id DESC LIMIT 20) "
-           f"WHERE json_type(terminal_evidence_json, '$.{TAKEN}') IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1)")
+#: Where the newest slip of a Session is kept: with its Turn, over a few that had none; before 3.2.15rc47 with its text.
+_NEWEST = {
+    ("session_turns", "terminal_evidence_json"):
+        "SELECT id FROM (SELECT id, created_at, terminal_evidence_json FROM session_turns WHERE session_id = :sid ORDER BY created_at DESC, id DESC LIMIT 20) "
+        f"WHERE json_type(terminal_evidence_json, '$.{TAKEN}') IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
+    ("messages", "metadata_json"):
+        "SELECT id FROM messages WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1",
+}
+
+
+def _newest(conn: Connection, session_id: str) -> tuple[Mapping[str, Any], tuple[str, str] | None]:
+    for (table, facts), which in _NEWEST.items():
+        slip = json.loads(conn.execute(sql(f"SELECT {facts} FROM {table} WHERE id = ({which})"), {"sid": session_id}).scalar() or "{}").get(TAKEN)
+        if slip is not None:
+            return slip, (table, facts)
+    return {}, None
 
 
 def untold(conn: Connection, session_id: str, message_id: str | None) -> list[str]:
     """Those lines, for the next input. Once a Turn has accepted one as a message they are its own, also when it is read again."""
-    row = conn.execute(sql(f"SELECT terminal_evidence_json FROM session_turns WHERE id = {_NEWEST}"), {"sid": session_id}).scalar()
-    slip = json.loads(row or "{}").get(TAKEN) or {}
+    slip, _ = _newest(conn, session_id)
     return slip.get("told", []) if slip.get("told_with") == message_id else []
 
 
 def told_with(conn: Connection, session_id: str, message_id: str) -> None:
     """In the transaction that accepts the input as this message."""
-    if not (told := untold(conn, session_id, None)):
+    slip, where = _newest(conn, session_id)
+    if not (told := slip.get("told")) or slip.get("told_with"):
         return
     if told == [NEWS]:
         conn.execute(sql(f"UPDATE agent_sessions SET metadata_json = json_set(coalesce(metadata_json, '{{}}'), '$.slip_news', json('true')) WHERE {_NOT_HEARD}"),
                      {"sid": session_id})
-    conn.execute(sql(f"UPDATE session_turns SET terminal_evidence_json = json_set(terminal_evidence_json, '$.{TAKEN}.told_with', :input) WHERE id = {_NEWEST}"),
+    table, facts = where
+    conn.execute(sql(f"UPDATE {table} SET {facts} = json_set({facts}, '$.{TAKEN}.told_with', :input) WHERE id = ({_NEWEST[where]})"),
                  {"input": message_id, "sid": session_id})

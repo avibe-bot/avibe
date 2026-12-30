@@ -581,7 +581,7 @@ async def test_a_fault_in_here_costs_no_archive_and_whoever_waits_is_told_later(
 
 def _plan(h, ask):
     """The last statement this asks, and how SQLite goes about it."""
-    from sqlalchemy import event
+    from sqlalchemy import event, text
 
     asked = []
 
@@ -600,12 +600,14 @@ def _plan(h, ask):
 def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     """Through all of one the first took 13 to 15 seconds on the owner's data, with the writer's lock in hand."""
     from core import closing_slip
+    from sqlalchemy import text
 
     statement, plan = _plan(h, lambda conn: closing_slip._writes_before(conn, LEAD, 'this one'))
     assert 'uq_messages_session_context_seq' in plan and 'LIMIT 400' in statement
     assert 'ix_session_turns_session_created (session_id=?)' in plan and 'LIMIT 100' in statement
-    statement, plan = _plan(h, lambda conn: closing_slip.untold(conn, LEAD, None))
-    assert 'ix_session_turns_session_created (session_id=?)' in plan and 'LIMIT 20' in statement and 'SCAN session_turns' not in plan
+    for which, index in zip(closing_slip._NEWEST.values(), ('ix_session_turns_session_created', 'uq_messages_session_context_seq'), strict=True):
+        statement, plan = _plan(h, lambda conn: conn.execute(text(which), {'sid': LEAD}).all())
+        assert f'{index} (session_id=?' in plan and 'LIMIT' in statement and 'SCAN session_turns' not in plan, plan
     with h.engine.begin() as conn:
         turn_speech.set_slip(conn, False)  # With it on nothing is looked up.
     _, plan = _plan(h, lambda conn: closing_slip._writes_slips(conn, LEAD))

@@ -225,3 +225,21 @@ async def test_a_turn_it_begins_by_itself_is_asked_as_the_one_before(world):
     with world.chat.engine.connect() as conn:
         assert turn_speech.facts(conn, 'turn_one')['slip'] is True  # It is still known when the Turn is over.
         assert json.loads(turn_speech._as_before(conn, world.chat.sid)) == {'speaks_by_send': True, 'slip': True}
+
+
+async def test_a_stop_while_it_waits_for_the_lock_takes_the_slip_with_it(world, monkeypatch):
+    """The Turn is asked again under the writer's lock: with a busy database a Stop can be written in between."""
+    from storage import agent_session_rows
+
+    world.turn()
+    lock, stops = agent_session_rows.reserve_write_lock, [1]
+
+    def stopped_first(conn):
+        lock(conn)
+        if stops:
+            stops.pop()
+            store.terminalize_turn(conn, 'turn_one', outcome='canceled', settled_by='stopped', evidence_kind='terminal_result', evidence={})
+
+    monkeypatch.setattr(agent_session_rows, 'reserve_write_lock', stopped_first)
+    closing_slip.end_of_turn(world.chat.engine, world.chat.sid, 'turn_one', DONE)
+    assert world.woken() == [] and world.in_hand() == {'machine': 'taken'} and world.told() == []
