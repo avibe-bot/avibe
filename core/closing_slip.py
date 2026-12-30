@@ -262,11 +262,13 @@ def _writes_slips(conn: Connection, session_id: str) -> bool:
 
 
 def _slips(conn: Connection, session_id: str, turn_id: str) -> list[Slip]:
+    """``+``: by the Turn. Else SQLite takes the index that saves it the sorting and reads all the Session ever wrote: 15 s at the
+    end of each Turn of a long chat, twice, the first time while nothing can join it (owner's data, 2026-12-30)."""
     from core.agent_core.messages import message_from_dict
     from storage.agent_transcript import render_text
 
     raw = conn.execute(sql(
-        f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND session_id = :sid AND author = 'agent' "
+        f"SELECT content_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND +session_id = :sid AND author = 'agent' "
         "AND context_seq IS NOT NULL AND (instr(content_json, 'doing') OR instr(content_json, 'did') OR instr(content_json, 'next') "
         " OR NOT instr(content_json, '\"tool_call\"')) "  # One that ends in the middle of its first key.
         "ORDER BY context_seq"), {"turn": turn_id, "sid": session_id}).scalars().all()
