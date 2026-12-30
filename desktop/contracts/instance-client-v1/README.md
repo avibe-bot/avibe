@@ -18,6 +18,12 @@ pass.
   explicit backend `status:409`. Consumers recognize the error and bounded
   integer delay, never bare HTTP status. All responses are no-store.
 
+Each catalog instance (including `current_instance` where present) may carry
+`version: string | null`, the last Runtime version reported in the directory.
+Availability is independent of this value. Missing, null, blank, non-string,
+over-80-UTF-16-unit and unsafe control/format/separator values decode to null.
+The field is display metadata only, and older shells may omit it.
+
 The local mutation header is `X-Vibe-CSRF-Token`, obtained from `csrf_token`
 and the `vibe_csrf_token` cookie with the exact local Origin. Bundled entry is
 `account/index.html?view=account|instances|setup-complete|sign-out|updates`; `view`

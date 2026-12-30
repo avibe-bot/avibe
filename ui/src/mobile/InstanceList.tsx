@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 
 import { accountHeaderAvatarClassName, accountInitialFor } from '@/components/AccountAvatar';
 import { LineGlyph, StatusDot } from '@/components/SidebarStatusRow';
+import { InstanceVersion } from '@/components/InstanceVersion';
 import { Button } from '@/components/ui/button';
 import type { TranslationKey } from '@/i18n/types';
 import { cn } from '@/lib/utils';
@@ -95,7 +96,10 @@ export function CurrentInstance({
           <StatusDot tone={tone} label={tone === 'running' ? t('mobileApp.instances.online') : undefined} />
         </LineGlyph>
         <span className="min-w-0 flex-1">
-          <span className={cn('block break-words', CURRENT_NAME)}>{instance.name}</span>
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+            <span className={cn('min-w-0 break-words [overflow-wrap:anywhere]', CURRENT_NAME)}>{instance.name}</span>
+            <InstanceVersion version={instance.version} />
+          </span>
           {status.kind === 'opening' ? (
             <span role="status" className="mt-0.5 block text-xs leading-5 text-gold-ink">{t('mobileApp.sheet.opening')}</span>
           ) : status.kind === 'failed' ? (
@@ -201,8 +205,9 @@ export function InstanceListRow({
           <StatusDot tone={opening ? 'connecting' : offline ? 'stopped' : 'running'} label={!opening && !offline ? t('mobileApp.instances.online') : undefined} />
         </LineGlyph>
         <span className="min-w-0 flex-1">
-          <span className={cn('block break-words', ROW_NAME, offline && 'text-muted')}>
-            {instance.name}
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+            <span className={cn('min-w-0 break-words [overflow-wrap:anywhere]', ROW_NAME, offline && 'text-muted')}>{instance.name}</span>
+            <InstanceVersion version={instance.version} />
           </span>
           {status.kind === 'opening' ? (
             <span role="status" className="mt-0.5 block text-xs leading-5 text-gold-ink">

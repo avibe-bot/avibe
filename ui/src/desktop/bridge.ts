@@ -5,6 +5,9 @@ export type Account = { id: string; email: string };
 export type Instance = {
   id: string; name: string; host: string; url: string;
   relationship: 'owner' | 'shared'; owner_email: string | null; available: boolean;
+  /** The Runtime version the instance last reported, kept while it is offline; absent until it has
+   *  reported one, and from older shells. Display only. */
+  version?: string | null;
 };
 export type ClientTarget =
   | { kind: 'local'; name: string; instance_id: string | null }
