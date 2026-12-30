@@ -1501,10 +1501,11 @@ def test_prefetch_assignments_uses_covering_indexes_without_messages_table_looku
         assert any("COVERING INDEX ix_who_messages_legacy" in step for step in plan), plan
         assert any("COVERING INDEX ix_delegations_recipient_message" in step for step in plan), plan
         assert not any("USING INDEX sqlite_autoindex_messages_1" in step for step in plan), plan
+        assert not any("TEMP B-TREE" in step for step in plan), plan
 
 
 def test_prefetch_assignments_stays_bounded_with_sparse_delegation_and_deep_harness_history(db):
-    """Sparse delegations followed by thousands of unrelated Harness messages stay bounded."""
+    """Sparse delegations, deep Harness history, and tied timestamps stay bounded without temp sorts."""
     from core.services import who as who_service
 
     session(db, "sparse")
@@ -1575,3 +1576,80 @@ def test_prefetch_assignments_stays_bounded_with_sparse_delegation_and_deep_harn
     assert any(
         f"LIMIT {who_service._ASSIGNMENT_RECENT_HARNESS_WINDOW})" in s for s, _ in stmts
     ), "busy coordinator should bound its Harness scan window"
+
+    # Tied delivered_at stress: even when thousands of Harness rows share the exact same
+    # delivered_at timestamp, the bounded window uses ix_who_messages_legacy in index order
+    # with zero TEMP B-TREE and O(1) VM work regardless of tied-group size, while preserving
+    # exact max((delivered_at, id)) tie-breaking when a delegation with a larger id sits
+    # past the 128-row window due to an earlier created_at.
+    session(db, "busy_tied")
+    tied_ts = "2026-11-29T11:30:00Z"
+    for idx in range(10):
+        sender = f"tied_s_{idx:02d}"
+        session(db, sender)
+        mid = f"msg_td_{idx:02d}"
+        ts = f"2026-11-29T07:{idx:02d}:00Z"
+        message(db, "busy_tied", mid, "harness", f"Old tied goal {idx:02d}", ts)
+        db.exec_driver_sql("UPDATE messages SET delivered_at=? WHERE id=?", (ts, mid))
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES(?,?,?,'r','answered',NULL,?)",
+            (sender, "busy_tied", mid, ts),
+        )
+    # Delegation with larger id ("msg_td_zz_winner") but earlier created_at at tied_ts.
+    session(db, "tied_s_winner")
+    message(db, "busy_tied", "msg_td_zz_winner", "harness", "Tied winner past boundary", "2026-11-29T10:00:00Z")
+    db.exec_driver_sql("UPDATE messages SET delivered_at=? WHERE id='msg_td_zz_winner'", (tied_ts,))
+    db.exec_driver_sql(
+        "INSERT INTO session_delegations VALUES('tied_s_winner','busy_tied','msg_td_zz_winner','r','answered',NULL,?)",
+        (tied_ts,),
+    )
+
+    def seed_tied_ticks(start: int, end: int) -> None:
+        db.exec_driver_sql(
+            "INSERT INTO messages (id, scope_id, session_id, platform, author, type, source, "
+            "content_text, content_json, metadata_json, created_at, updated_at, delivered_at) "
+            "VALUES (?, NULL, 'busy_tied', 'avibe', 'harness', 'harness', 'harness', 'tied tick', '{}', '{}', ?, ?, ?)",
+            [
+                (
+                    f"msg_tied_{i:05d}",
+                    f"2026-11-29T11:{i // 3600:02d}:{(i % 3600) // 60:02d}.{i % 60:02d}Z",
+                    tied_ts,
+                    tied_ts,
+                )
+                for i in range(start, end)
+            ],
+        )
+
+    def count_ticks() -> tuple[dict, int]:
+        raw = db.connection.driver_connection
+        ticks = 0
+
+        def _handler():
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        raw.set_progress_handler(_handler, 10)
+        try:
+            res = Roster(db, "busy_tied", NOW).snapshot()
+        finally:
+            raw.set_progress_handler(None, 0)
+        return res, ticks
+
+    seed_tied_ticks(0, 300)
+    stmts.clear()
+    out_300, ticks_300 = count_ticks()
+    assert out_300["you"]["doing"] == "Tied winner past boundary"
+    for sql, params in list(stmts):
+        if not sql.startswith("EXPLAIN") and "FROM messages" in sql and "ix_delegations_recipient_message" in sql:
+            plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+            assert not any("TEMP B-TREE" in step for step in plan), plan
+
+    seed_tied_ticks(300, 3300)
+    out_3300, ticks_3300 = count_ticks()
+    assert out_3300["you"]["doing"] == "Tied winner past boundary"
+    # Adding 3,000 more rows at the exact same delivered_at must keep VM ticks flat
+    # (no unbounded timestamp-group scan or temp sort).
+    assert ticks_3300 < ticks_300 * 2 + 200, (
+        f"tied delivered_at scan grew unexpectedly: {ticks_300} -> {ticks_3300}"
+    )

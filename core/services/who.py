@@ -549,11 +549,12 @@ class Roster:
 
         if busy:
             # For busy coordinators (>8 historical delegations), probe a hard-bounded
-            # window of the newest Harness messages via covering indexes only
-            # (``ix_who_messages_legacy`` + ``ix_delegations_recipient_message``),
-            # avoiding hundreds of random ``messages`` table lookups while never
-            # walking unbounded non-delegation message history. Any coordinator whose
-            # arm overflows the window without a match falls back to exact PK lookups.
+            # window of the newest Harness messages strictly in ``ix_who_messages_legacy``
+            # order ``(session_id, author, type, delivered_at, created_at, id)`` so SQLite
+            # never builds a ``TEMP B-TREE`` even when thousands of rows share a timestamp.
+            # A 129th-row sentinel proves whether any tie or unmatched row crosses the
+            # window boundary; only sessions that overflow or tie at the boundary fall
+            # back to exact ``session_delegations CROSS JOIN messages`` PK lookups.
             win = _ASSIGNMENT_RECENT_HARNESS_WINDOW
             exists_del = (
                 "EXISTS (SELECT 1 FROM session_delegations d "
@@ -565,8 +566,17 @@ class Roster:
                 "SELECT recent.session_id, recent.id, recent.at, 1 AS arm FROM ("
                 "SELECT session_id, id, delivered_at AS at "
                 "FROM messages WHERE author='harness' AND session_id=? AND type='harness' "
-                "AND delivered_at IS NOT NULL ORDER BY delivered_at DESC, id DESC "
-                f"LIMIT {win}) recent WHERE {exists_del} LIMIT 1)"
+                "AND delivered_at IS NOT NULL "
+                "ORDER BY delivered_at DESC, created_at DESC, id DESC "
+                f"LIMIT {win}) recent WHERE {exists_del})"
+            )
+            sentinel_not_null = (
+                "SELECT * FROM ("
+                "SELECT session_id, id, delivered_at AS at, 2 AS arm "
+                "FROM messages WHERE author='harness' AND session_id=? AND type='harness' "
+                "AND delivered_at IS NOT NULL "
+                "ORDER BY delivered_at DESC, created_at DESC, id DESC "
+                f"LIMIT 1 OFFSET {win})"
             )
             arm_null = (
                 "SELECT * FROM ("
@@ -577,53 +587,61 @@ class Roster:
                 f"LIMIT {win}) recent WHERE {exists_del} LIMIT 1)"
             )
             hit_arms: dict[str, set[int]] = defaultdict(set)
-            for chunk in _chunks(busy, max(1, _UNION_BATCH_SIZE // 2)):
+            not_null_best: dict[str, tuple[str, str]] = {}
+            not_null_sentinel: dict[str, str] = {}
+            for chunk in _chunks(busy, max(1, _UNION_BATCH_SIZE // 3)):
                 subqueries: list[str] = []
                 params: list[str] = []
                 for sid in chunk:
                     subqueries.append(arm_not_null)
                     params.append(sid)
+                    subqueries.append(sentinel_not_null)
+                    params.append(sid)
                     subqueries.append(arm_null)
                     params.append(sid)
                 for row in self.query(" UNION ALL ".join(subqueries), *params):
                     sid = row["session_id"]
-                    hit_arms[sid].add(int(row["arm"]))
+                    arm_flag = int(row["arm"])
+                    if arm_flag == 2:
+                        not_null_sentinel[sid] = row["at"]
+                        continue
+                    hit_arms[sid].add(arm_flag)
                     cand = (row["at"], row["id"])
+                    if arm_flag == 1:
+                        prev_nn = not_null_best.get(sid)
+                        if prev_nn is None or cand > prev_nn:
+                            not_null_best[sid] = cand
                     prev = best_by_sid.get(sid)
                     if prev is None or cand > prev:
                         best_by_sid[sid] = cand
 
-            # Verify whether any missed arm actually overflowed the bounded window.
-            missed_arms: list[tuple[str, int]] = []
+            # Determine which busy sessions need exact PK fallback:
+            # - arm_not_null overflowed with no match, or tied at its 129th-row boundary
+            # - arm_null missed AND has >win undelivered Harness rows
+            fallback_set: set[str] = set()
+            missed_null: list[str] = []
             for sid in busy:
                 seen_arms = hit_arms.get(sid, set())
-                if not seen_arms:
-                    fallback.append(sid)
-                    continue
-                for arm_flag in (1, 0):
-                    if arm_flag not in seen_arms:
-                        missed_arms.append((sid, arm_flag))
-            if missed_arms:
-                overflow_not_null = (
-                    "SELECT * FROM (SELECT session_id FROM messages "
-                    "WHERE author='harness' AND session_id=? AND type='harness' "
-                    f"AND delivered_at IS NOT NULL LIMIT 1 OFFSET {win})"
-                )
+                sentinel_at = not_null_sentinel.get(sid)
+                if 1 not in seen_arms:
+                    if sentinel_at is not None:
+                        fallback_set.add(sid)
+                elif sentinel_at is not None and sentinel_at >= not_null_best[sid][0]:
+                    fallback_set.add(sid)
+                if sid not in fallback_set and 0 not in seen_arms:
+                    missed_null.append(sid)
+            if missed_null:
                 overflow_null = (
                     "SELECT * FROM (SELECT session_id FROM messages "
                     "WHERE author='harness' AND session_id=? AND type='harness' "
-                    f"AND delivered_at IS NULL LIMIT 1 OFFSET {win})"
+                    "AND delivered_at IS NULL ORDER BY created_at DESC, id DESC "
+                    f"LIMIT 1 OFFSET {win})"
                 )
-                overflowed: set[str] = set()
-                for chunk in _chunks(missed_arms, _UNION_BATCH_SIZE):
-                    subqueries = [
-                        overflow_not_null if arm_flag else overflow_null
-                        for _sid, arm_flag in chunk
-                    ]
-                    params = [sid for sid, _arm_flag in chunk]
-                    for row in self.query(" UNION ALL ".join(subqueries), *params):
-                        overflowed.add(row["session_id"])
-                fallback.extend(sorted(overflowed))
+                for chunk in _chunks(missed_null, _UNION_BATCH_SIZE):
+                    subqueries = [overflow_null for _sid in chunk]
+                    for row in self.query(" UNION ALL ".join(subqueries), *chunk):
+                        fallback_set.add(row["session_id"])
+            fallback.extend(sorted(fallback_set))
 
         if fallback:
             for chunk in _chunks(fallback, _IN_BATCH_SIZE):
