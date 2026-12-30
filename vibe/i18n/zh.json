@@ -56,8 +56,8 @@
       "hint": "仅用于 OpenAI GPT 模型：直白汇报并给出自己的判断，把不确定性当作信息，对结论负责，不一味含糊。"
     },
     "deepseek-news-prompt": {
-      "title": "告知不是请求（DeepSeek 模型）",
-      "hint": "仅用于 DeepSeek 模型：你只是告诉它某件事做好了时，它可以看一看、说出哪里对不上，但只改动、发布、发送或删除你要求的内容。"
+      "title": "你说一声，不等于让它动手（DeepSeek 模型）",
+      "hint": "仅用于 DeepSeek 模型：你只是说某件事做好了时，提醒它可以看一看、说出哪里对不上，只改动、发布、发送或删除你要求的内容。"
     },
     "bot-identity-prompt": {
       "title": "Bot 身份",

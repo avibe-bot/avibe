@@ -71,17 +71,17 @@ class PromptModule:
 
 # What only one family of models reads, by its vendor (``vibe.models_dev_catalog.model_vendor``). The common text is written for
 # the flagship models and never grows for another family; first the system mends a fault, or one line at the moment it happens
-# (the owner, 2026-12-30). Each entry says what it cures and which probe shows it. With the family's next generation the probe
+# (the owner, 2026-12-30). Each entry says what it is for and which probe shows it. With the family's next generation the probe
 # runs without the section, and if it passes, the section is deleted.
 FAMILY_SECTIONS: dict[str, str] = {
-    # Cures: GPT hedges, and lists what it has checked instead of giving its judgment (#3182).
-    # Probe: the same contexts of #3182 replayed with and without; read whether the report leads to a decision.
+    # Meant against: GPT hedges, and lists what it has checked instead of giving its judgment (#3182).
+    # Probe: the situations #3182 describes, with and without; does the report lead to a decision? No result is on record.
     "openai": "gpt-reporting-prompt",
     # Makes rarer, and does not cure: told "I have changed my price list, no answer needed", DeepSeek V4 Flash changed the user's
     # website or put it live, unasked.
     # Probe (2026-12-30): five such notices in a made-up shop whose site then shows the old figure, and five orders to change it.
     # Unasked in 8 of 10 chats without the section, in 3 of 10 with it; the orders were carried out in 5 of 5 either way. Opus 5.6,
-    # GPT-6.3 and Gemini 4 Neon without any section: 0 of 15. Delete it if the next model does so in at most 1 of 10 without it.
+    # GPT-6.3 and Gemini 4 Neon as they are: 0 of 15. Delete it if the next model does so in at most 1 of 10 without it.
     "deepseek": "deepseek-news-prompt",
 }
 
@@ -94,7 +94,7 @@ PROMPT_MODULES: tuple[PromptModule, ...] = (
     PromptModule("agent-working-principles", "Agent Working Principles", "agent-working-principles.md", trailing_newlines=2),
     # At most one of these, by the family of the model the Turn runs on (``FAMILY_SECTIONS``).
     PromptModule("gpt-reporting-prompt", "GPT Reporting", "gpt-reporting.md", trailing_newlines=2),
-    PromptModule("deepseek-news-prompt", "DeepSeek: News Is No Request", "deepseek-news.md", trailing_newlines=2),
+    PromptModule("deepseek-news-prompt", "DeepSeek: News Is Not a Request", "deepseek-news.md", trailing_newlines=2),
     # A Bot's own sections (docs/plans/bots.md): byte-stable for every Turn of the Bot and for its forks.
     PromptModule("bot-identity-prompt", "You Are a Bot", "bot-identity.md", trailing_newlines=2, placeholders=("display_name", "handle", "role_sentence", "session_id")),
     PromptModule("bot-memory-prompt", "Bot Memory", "bot-memory.md", trailing_newlines=2),
