@@ -109,7 +109,7 @@ must(ask(0) is not None, "the old version answers")
 s.stop()
 start(NEW, True)
 threading.Thread(target=look, daemon=True).start()
-n, waits, since_new = 1, [], 0
+n, waits, since_new, restarted = 1, [], 0, LINE != "1000"
 while since_new < 4 and at() < 1700:
     sent, took = at(), ask(n)
     waits.append((sent, took))
@@ -118,6 +118,14 @@ while since_new < 4 and at() < 1700:
     since_new += running() == "new"
     n += 1
     time.sleep(1)
+    if not restarted and at() > 60:  # He restarts Avibe while it still fetches.
+        restarted, asked = True, at()
+        s.vibe("stop")
+        off = at()
+        must(running() is None, f"stopped in the middle of the fetch in {off - asked:.1f} s, no engine left behind: {running()}")
+        s.vibe("start")
+        s.until(lambda: s.api("version")["current"], 120, "the service answers")
+        print(f"  {at():6} s  started again {at() - off:.1f} s later; the engine that runs: {running()}", flush=True)
 time.sleep(8)
 stop.set()
 others = [r.get("text") for r in s.page(chat) if r["author"] != "user" and "of the tape." not in (r.get("text") or "")]
