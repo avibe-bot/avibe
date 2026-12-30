@@ -12,6 +12,7 @@ import httpx
 import pytest
 from sqlalchemy import update
 
+from core import async_timeouts
 from core.agent_core.agent.loop import Agent
 from core.agent_core.ai.anthropic import wire_request
 from core.agent_core.ai.provider import Done, ProviderError
@@ -761,7 +762,7 @@ async def test_unread_words_run_once_after_a_stop_and_a_reset(engine, session, t
             assert (await manager.cancel(bot_id, person_stop=True))["ok"]
         if stop_order == "manual":
             await asyncio.wait_for(running, 3)
-            async with asyncio.timeout(3):
+            async with async_timeouts.timeout(3):
                 while len(bot.provider.requests) == 1:
                     await asyncio.sleep(0.01)
             _wire, new_wire = map(_wire_bytes, bot.provider.requests)

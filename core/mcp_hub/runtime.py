@@ -1070,7 +1070,7 @@ class McpRuntime:
             self._oauth_tasks[name] = task
             try:
                 url = await asyncio.wait_for(url_future, 30)
-            except TimeoutError:
+            except (asyncio.TimeoutError, TimeoutError):
                 raise McpHubError("oauth", "OAuth authorization URL was not created.") from None
         return _dumps({"ok": True, "name": name, "authorizeUrl": url, "mode": mode})
 

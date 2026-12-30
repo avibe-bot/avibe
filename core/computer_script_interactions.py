@@ -9,6 +9,7 @@ import logging
 from typing import Any, Callable
 from weakref import ReferenceType, ref
 
+from core import async_timeouts
 from core.computer_cli import dialog_identity
 from core.computer_script_handles import AppHandleDescriptor, WindowHandleDescriptor, parse_handle_descriptor
 from core.computer_script_sessions import (
@@ -216,7 +217,7 @@ class ComputerScriptInteractionManager:
             self._remember(self._noticed, notice_key, receipt)
             delivered = False
             try:
-                async with asyncio.timeout(5):
+                async with async_timeouts.timeout(5):
                     owner = evidence.get("owner")
                     if kind == "app_dialog" and isinstance(owner, str) and owner.strip():
                         app_name = owner
@@ -230,7 +231,7 @@ class ComputerScriptInteractionManager:
                         failure_code="computer_script_notify_failed",
                     )
                 delivered = True
-            except TimeoutError as exc:
+            except (asyncio.TimeoutError, TimeoutError) as exc:
                 raise ComputerScriptInteractionError("computer_script_notify_failed") from exc
             finally:
                 # A failed receipt may follow an uncertain send. Avoid a second
@@ -278,7 +279,7 @@ class ComputerScriptInteractionManager:
         dialog.waiting = True
         self._waiting[token] = asyncio.current_task()
         try:
-            async with asyncio.timeout(_DIALOG_WAIT_SECONDS):
+            async with async_timeouts.timeout(_DIALOG_WAIT_SECONDS):
                 observation = await self._poll_dialog(token, server, arguments, descriptor, dialog)
                 self._script_sessions.admit(token)
                 if server.dialog_generation(binding.session_id) != dialog.generation:
@@ -288,7 +289,7 @@ class ComputerScriptInteractionManager:
                 asyncio.get_running_loop().time() + _DIALOG_READBACK_SECONDS,
             )
             return {"structuredContent": _without_element_tokens(observation["structuredContent"])}
-        except TimeoutError as exc:
+        except (asyncio.TimeoutError, TimeoutError) as exc:
             raise ComputerScriptInteractionError("dialog_wait_timeout") from exc
         except asyncio.CancelledError:
             self._script_sessions.admit(token)
@@ -314,7 +315,7 @@ class ComputerScriptInteractionManager:
             )
         self._waiting[token] = asyncio.current_task()
         try:
-            async with asyncio.timeout_at(readback.expires_at):
+            async with async_timeouts.timeout_at(readback.expires_at):
                 if not await server.admit_dialog_observation(
                     arguments, readback.observation, readback.generation,
                     lambda: self._script_sessions.admit(token),
@@ -329,7 +330,7 @@ class ComputerScriptInteractionManager:
                     raise ComputerScriptInteractionError("dialog_runtime_changed")
             self._noticed.pop(readback.notice_key, None)
             return readback.observation
-        except TimeoutError as exc:
+        except (asyncio.TimeoutError, TimeoutError) as exc:
             raise ComputerScriptInteractionError("dialog_readback_unavailable") from exc
         except asyncio.CancelledError:
             self._script_sessions.admit(token)
