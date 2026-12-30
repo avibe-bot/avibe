@@ -20,18 +20,22 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from tests.e2e.drivers import browser_main_flow_harness
 from tests.e2e.drivers.browser_main_flow_harness import (
     LOOPBACK_GUARD_SITE,
     REPO_ROOT,
     BrowserMainFlowHarness,
+    IsolatedAvibeInstance,
 )
 
 pytestmark = pytest.mark.reap_processes
@@ -204,6 +208,65 @@ print(json.dumps(results))
     entries = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(entries) == 2
     assert {e["host"] for e in entries} == {"example.invalid", "198.51.100.1"}
+
+
+@pytest.fixture(autouse=True)
+def _show_seed_timings(capsys, monkeypatch) -> None:
+    # CI uses pytest -q: let just the timing line through on passing tests.
+    report = browser_main_flow_harness._report_seed_time
+
+    def show(tag: str, elapsed: float) -> None:
+        with capsys.disabled():
+            report(tag, elapsed)
+
+    monkeypatch.setattr(browser_main_flow_harness, "_report_seed_time", show)
+
+
+@pytest.fixture
+def unstarted_instance(tmp_path: Path):
+    # These tests never bind a socket, so don't need the harness's short socket directory.
+    with patch.object(tempfile, "TemporaryDirectory", return_value=tempfile.TemporaryDirectory(dir=tmp_path)):
+        harness = BrowserMainFlowHarness(root_dir=tmp_path / "harness")
+    try:
+        yield harness.instances["a"]
+    finally:
+        harness.stop()
+
+
+def test_seed_timeout_reports_threads_and_output_tails(unstarted_instance: IsolatedAvibeInstance) -> None:
+    code = """
+import sys, threading, time
+def sleeping_worker():
+    time.sleep(30)
+threading.Thread(target=sleeping_worker).start()
+print('discard-me' + 'x' * 131072 + 'stdout end')
+print('stderr end', file=sys.stderr)
+time.sleep(30)
+"""
+    with pytest.raises(RuntimeError, match="Timed out seeding isolated state for a") as error:
+        unstarted_instance._run_seed(code, timeout=0.6)
+    message = str(error.value)
+    assert "in sleeping_worker" in message and "in <module>" in message
+    assert "stdout end" in message and "stderr end" in message
+    assert "discard-me" not in message and len(message) < 10000
+
+
+def test_ready_timeout_reports_missing_socket_and_child_output(unstarted_instance: IsolatedAvibeInstance) -> None:
+    inst = unstarted_instance
+    for role in ("controller", "ui_server"):
+        inst._spawn([sys.executable, "-c", "import time; time.sleep(30)"], role)
+        (inst.root_dir / f"{role}.log").write_text(f"{inst._instance_secret} {role} starting")
+    logs = inst.avibe_home / "logs"
+    logs.mkdir()
+    (logs / "vibe_remote.log").write_text(f"{inst._session_secret} controller progress")
+    with pytest.raises(RuntimeError, match="did not become ready") as error:
+        inst._wait_ready(timeout=0.1)
+    message = str(error.value)
+    assert "waiting for dispatch socket" in message
+    assert message.count("alive") == 2
+    assert "controller starting" in message and "ui_server starting" in message
+    assert "controller progress" in message
+    assert inst._instance_secret not in message and inst._session_secret not in message
 
 
 @pytest.mark.reap_processes
