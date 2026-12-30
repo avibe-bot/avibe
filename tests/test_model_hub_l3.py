@@ -8354,6 +8354,13 @@ _RELAY_CHAT_READS_THE_REQUEST = {
         "error": {"type": "invalid_request_error", "param": "messages", "message": "messages is required"},
     },
 }
+# One that speaks both, and asks for the model first on Responses, as OpenAI does.
+_RELAY_BOTH_READ_THE_REQUEST = {
+    **_RELAY_CHAT_READS_THE_REQUEST,
+    "/v1/responses": {
+        "error": {"type": "invalid_request_error", "param": "model", "message": "Missing required parameter: 'model'."},
+    },
+}
 
 
 _ALL_FORMATS = ("anthropic", "openai_responses", "openai_chat")
@@ -8375,6 +8382,7 @@ _OPENAI = ("gpt-5", "o4-mini", "claude-sonnet-4-5")
         (("anthropic", "openai_chat"), _MIXED, "relay-live-key", True, "openai_chat"),
         (("openai_chat",), _CLAUDE, "relay-live-key", True, "openai_chat"),
         (_RELAY_CHAT_READS_THE_REQUEST, _MIXED, "relay-live-key", True, "openai_chat"),
+        (_RELAY_BOTH_READ_THE_REQUEST, _MIXED, "relay-live-key", True, "openai_responses"),
         (("anthropic",), _MIXED, "relay-live-key", True, "anthropic"),
         # Responses is enough on its own, as Chat Completions is.
         (("anthropic", "openai_responses"), _MIXED, "relay-live-key", True, "openai_responses"),
