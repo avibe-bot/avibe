@@ -62,6 +62,10 @@ _TODOS = (
     "`vibe send --done {handle}/50434` strikes your to-do off the list; the user can read why, which you give on stdin."
 )
 
+#: Only a partner has a page that says what it has in hand (Contacts). That its user reads it was not enough: with a memory full of
+#: English names it went on in English in 3 of 6 chats, and in none of 6 where the language was named (trial, 2026-12-30).
+_BY_NAME, _HE_READS_IT = "by name. It stands", "by name, in your user's language; they read this and next on your page. It stands"
+
 #: The same for a Session that is no partner. It never names the Session's own id: thousands of Sessions share this
 #: prompt, and its cache. Behind an internal key.
 T03_SESSION_SECTION = (
@@ -128,7 +132,7 @@ def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = F
     if backend == "claude":
         section = section.replace(_FINAL_IS_LOST, _FINAL_IS_LOST + _CLAUDE_SHOWS_NOTHING)
     if slip:
-        section = section.replace(_FINAL_IS_LOST, "") + "\n" + CLOSING_SLIP
+        section = section.replace(_FINAL_IS_LOST, "") + "\n" + (CLOSING_SLIP if handle is None else CLOSING_SLIP.replace(_BY_NAME, _HE_READS_IT))
     return section.format(handle=str(handle or "sesabc1234567").strip())
 
 
