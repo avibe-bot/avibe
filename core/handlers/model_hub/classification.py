@@ -209,6 +209,7 @@ _CREDIT_EXHAUSTED_402_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 _IN_FLIGHT_CREDIT_RETRY_DELAYS: Final[tuple[int, ...]] = (2, 4, 8, 16, 30)
+_DROPPED_STREAM_RETRY_DELAYS: Final[tuple[int, ...]] = (1, 2, 4, 8, 16, 30)
 
 
 @dataclass(frozen=True)
@@ -463,6 +464,15 @@ def classify_outcome(
         # relay encodes a model refusal as a server error. Named auth/quota
         # failures retain their taxonomy; actual transport failures do too.
         return ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
+    if decision.reason == "server_error" and outcome.dropped_stream:
+        # A dropped connection is not a provider outage: rest the Source only as after any other lost
+        # connection, briefly before output and not at all after it (``_settle_fallback_source``).
+        decision = replace(
+            decision,
+            cooldown_seconds=_DROPPED_STREAM_RETRY_DELAYS[0],
+            retry_delays=_DROPPED_STREAM_RETRY_DELAYS,
+            write_health=False,
+        )
     if decision.reason == "rate_limited":
         retry_at = claude_subscription_reset(outcome)
         if retry_at is not None:
