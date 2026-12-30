@@ -1342,6 +1342,22 @@ class BotService:
                          )""",
                     (bot.session_id,),
                 )
+                # Fence any queued partner-topic deliveries before the chat returns to a
+                # Viewer-readable Project so they cannot later drain without speaks_by_send.
+                from storage import message_deliveries as md_store
+
+                queued_topic_ids = [
+                    str(row[0])
+                    for row in conn.exec_driver_sql(
+                        """SELECT id FROM message_deliveries
+                           WHERE session_id = ?
+                             AND state = 'queued'
+                             AND (room_id IS NOT NULL OR id LIKE 'topic:%')""",
+                        (bot.session_id,),
+                    ).all()
+                ]
+                for queued_did in queued_topic_ids:
+                    md_store.retire_queued_with_run(conn, bot.session_id, queued_did)
                 conn.exec_driver_sql(
                     """UPDATE run_definitions
                        SET metadata_json = json_set(

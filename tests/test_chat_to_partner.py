@@ -1641,4 +1641,57 @@ def test_promoted_history_redacts_inaccessible_project_scope_id_for_viewer(servi
     assert json.loads(owner_sse)["data"]["scope_id"] == scope_id
 
 
+def test_remove_bot_fences_queued_topic_deliveries_and_preserves_topic_privacy(service, home):
+    """Codex P1: queued partner-topic Deliveries are atomically retired on return and topic snapshots stay partner_private."""
+    from storage import message_deliveries, messages_service, turn_speech
+    from storage.models import message_deliveries as md_table
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / "proj-queued-topic")
+    (home / "proj-queued-topic").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-queued-topic", "Queued Topic", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Queued topic chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="TopicQueueBot", authorization_context=owner)
+    now = "2026-12-30T10:00:00Z"
+    topic_did = "topic:top23456789ab:msg_queued_1"
+    with service.engine.begin() as conn:
+        ordinary_q = message_deliveries.enqueue_queued(
+            conn, scope_id=None, session_id=sid, text="ordinary main queued", author_id="local", message_kind="original",
+        )
+        conn.execute(
+            md_table.insert().values(
+                id=topic_did,
+                session_id=sid,
+                room_id="top23456789ab",
+                message_id=None,
+                state="queued",
+                priority="p1",
+                snapshot_json=json.dumps({"text": "private topic queued"}),
+                snapshot_sha256="snap_qt_1",
+                dispatch_sha256="disp_qt_1",
+                submitted_at=now,
+                updated_at=now,
+            )
+        )
+
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    with service.engine.connect() as conn:
+        topic_row = message_deliveries.get_delivery(conn, topic_did)
+        ordinary_row = message_deliveries.get_delivery(conn, ordinary_q["id"])
+        assert topic_row is not None and topic_row["state"] == "retired"
+        assert ordinary_row is not None and ordinary_row["state"] == "queued"
+        # Defense in depth: any topic delivery reaching turn_speech.snapshot on a returned chat marks partner_private,
+        # while ordinary turns on the returned chat do not speak by send.
+        assert json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[topic_did], topic=True)) == {
+            "partner_private": True,
+        }
+        assert json.loads(turn_speech.as_it_goes_on({"partner_private": True})) == {"partner_private": True}
+        assert turn_speech.speaks(conn, sid) is False
+
+
+
 
