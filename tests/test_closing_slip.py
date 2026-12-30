@@ -198,6 +198,16 @@ async def test_who_has_not_read_the_words_yet_is_left_alone(engine, slip, tmp_pa
 
 
 @pytest.mark.parametrize('topics', [False, True])
+def test_a_partner_reads_that_its_user_reads_the_names(topics):
+    """Any other Session has no page that says what it has in hand."""
+    partner, other = (speaking_texts.speaking_section(handle, topics=topics, slip=True) for handle in ('product', None))
+    clause = '; your user reads the names on your page'
+    assert partner.count(f'doing: each matter you have in hand, by name{clause}. It stands until') == 1
+    assert clause not in other and 'doing: each matter you have in hand, by name. It stands until' in other
+    assert clause not in speaking_texts.speaking_section('product', topics=topics)
+
+
+@pytest.mark.parametrize('topics', [False, True])
 def test_the_words_take_the_place_of_two_sentences_and_change_nothing_else(topics):
     from core.system_prompt_injection import BotPromptInfo, build_system_prompt_blocks
 
