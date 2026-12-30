@@ -123,7 +123,7 @@ for (const cards of [2, 4, 20]) {
     await expect(page.locator('.pet-mini-layer')).toHaveCount(Math.min(cards - 1, 3));
     await expect(page.locator('.pet-mini-collapsed')).toHaveAttribute(
       'aria-label',
-      `Expand ${cards} conversation cards`,
+      `Expand ${cards} session cards`,
     );
   });
 }
@@ -137,7 +137,7 @@ for (const cards of [2, 12, 120]) {
     await expect(page.locator('.pet-mini-stack-count')).toHaveText(`${displayCount} items`);
     await expect(page.locator('.pet-mini-collapsed')).toHaveAttribute(
       'aria-label',
-      `Expand ${displayCount} conversation cards`,
+      `Expand ${displayCount} session cards`,
     );
   });
 }
