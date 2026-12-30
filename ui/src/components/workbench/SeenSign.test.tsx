@@ -17,7 +17,7 @@ import { normalizeSessionInfo } from '../../lib/sessionInfo';
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => ({}) }));
 vi.mock('../../context/BotsContext', () => ({
-  useBots: () => ({ botForSession: () => undefined, displayName: () => '' }),
+  useBots: () => ({ botForSession: () => undefined, botForHandle: () => undefined, displayName: () => '' }),
 }));
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../context/WindowManagerContext')>()),
@@ -195,6 +195,69 @@ describe('the eyes on the last message of his that the instance has', () => {
     expect(listed()).toBe(true);
     page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, working: true, seenLater: null });
     expect(listed()).toBe(false);
+    // A topic does not tell whether its partner works: that stands in the main chat.
+    const topic = { ...page.session, visibility: 'topic' as const };
+    page.show([his('one', 1, 2)], { session: topic, unreadHydrated: true, working: false });
+    expect(listed()).toBe(true);
+  });
+
+  describe('its pupils', () => {
+    /** When they go round, by the clock of the page: each element that turned, and how far into it. */
+    let turned: { on: Element; from: number }[] = [];
+    beforeEach(() => {
+      turned = [];
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(18);
+      Element.prototype.animate = function animated(this: Element, _: unknown, timing: KeyframeAnimationOptions) {
+        if (this.matches('[data-pupils]')) turned.push({ on: this, from: -(timing.delay ?? 0) });
+        return { finished: new Promise(() => undefined), cancel: vi.fn(), id: '', playState: 'running' } as unknown as Animation;
+      } as typeof Element.prototype.animate;
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it('go round when any backend has taken it in, and again for as long as it is at it', () => {
+      const page = open([waits('one', 1)], { working: true });
+      vi.advanceTimersByTime(60_000);
+      expect(turned).toHaveLength(0);
+      page.show([his('one', 1, 2)], { working: true }); // As Claude Code, Codex and the others tell it: no `seen_read`.
+      expect(turned).toHaveLength(1);
+      vi.advanceTimersByTime(4300);
+      expect(turned).toHaveLength(2);
+      vi.advanceTimersByTime(60_000);
+      expect(turned.length).toBeGreaterThan(12);
+      const had = turned.length;
+      page.show([his('one', 1, 2)], { working: false });
+      vi.advanceTimersByTime(60_000);
+      expect(turned).toHaveLength(had);
+    });
+
+    it('go round in a topic too, where nothing tells of its work', () => {
+      const page = open([his('one', 1, 2)], { isLiveMessage: () => false });
+      vi.advanceTimersByTime(60_000);
+      expect(turned).toHaveLength(0);
+      page.show([his('one', 1, 2)], { session: { ...page.session, visibility: 'topic' } });
+      vi.advanceTimersByTime(3000);
+      expect(turned).toHaveLength(1);
+    });
+
+    it('finish the turn they are in on the way into the answer', () => {
+      const page = open([waits('one', 1)], { working: true });
+      page.show([his('one', 1, 2)], { working: true });
+      vi.advanceTimersByTime(630);
+      page.show([his('one', 1, 2), its('answer', 5)], { working: true });
+      expect(turned).toHaveLength(2);
+      expect([turned[1].on.closest('.z-20') !== null, turned[1].from]).toEqual([true, 500]);
+      cleanup();
+      const other = open([waits('one', 1)], { working: true });
+      other.show([his('one', 1, 2)], { working: true });
+      vi.advanceTimersByTime(2000);
+      other.show([his('one', 1, 2), its('answer', 5)], { working: true });
+      expect([other.travelling(), turned.length]).toEqual([1, 3]); // At rest: only the one it began with.
+    });
   });
 
   it('stays under a failure notice, which is nobody’s face', () => {

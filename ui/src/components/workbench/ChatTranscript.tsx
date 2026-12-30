@@ -759,8 +759,10 @@ export const Transcript = memo(function Transcript({
   const quoteJump = useQuoteJump({ sessionId: session.id, goTo: onGoToMessage, jumpTarget, scrollRef });
   const { forget: forgetWayBack } = quoteJump;
   // The eyes on his last message that the instance has, and their way into the face that answers it.
+  // In a topic nothing here tells of the partner's work: it stands in its main chat.
+  const atWork = working || session.visibility === 'topic';
   const seenSign = useSeenSign({
-    sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, atWork: working, isLive: isLiveMessage, columnRef: contentRef,
+    sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, atWork, isLive: isLiveMessage, columnRef: contentRef,
   });
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
@@ -1088,6 +1090,7 @@ export const Transcript = memo(function Transcript({
           onOpenQuote={quoteJump.open}
           onReact={react}
           seen={message.id !== seenSign.id ? undefined : seenSign.live ? 'live' : 'still'}
+          seenAtWork={message.id === seenSign.id && atWork}
           enterClassName={rowHandover}
           onDepart={motion.depart}
           offloadedHeight={rowOffloadedHeight}
