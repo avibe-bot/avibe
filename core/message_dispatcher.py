@@ -3304,6 +3304,8 @@ class ConsolidatedMessageDispatcher:
             ended = await self._end_with_slip(context, last_text, goes_on=not another_program)
             if another_program:
                 text, last_words, in_vain = ended.words, len(ended.words) or last_words is True, ended.in_vain
+        elif speech_end and slips and another_program and not a_script_reads_it:
+            text = closing_slip.read(text or '').prose  # He pressed Stop: nothing of it counts, and nobody is shown half of it.
         elif slips and another_program and not speech_end and '{' in (text or ''):
             text = await self._without_slip(context, text)
             if canonical_type == 'assistant' and not text.strip():
