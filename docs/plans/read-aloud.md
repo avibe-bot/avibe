@@ -1,7 +1,7 @@
 # Read aloud (「念出来」)
 
 A partner's message is read from beginning to end when somebody presses 「念出来」 on it. Nothing is ever read by
-itself. Decided by the owner on 2026-12-30; the form is `ui/design` (chat/read-aloud) once the page is in.
+itself. Decided by the owner on 2026-12-30; the form is `ui/design`: chat/read-aloud/*.
 
 ## Who holds what
 
@@ -9,6 +9,8 @@ itself. Decided by the owner on 2026-12-30; the form is `ui/design` (chat/read-a
   avibe-backend `READ_ALOUD_INSTANCES`). A missing word is a no. `core/read_aloud.py` keeps the last answer for this
   instance, `GET /api/asr/status` tells the page (`read_aloud`, absent while it is not offered), and the route refuses
   without it. So it is opened and shut for everybody without a new version.
+- **The owner can say no** with the switch for voice that stands in Settings › Messages (`audio_asr.enabled`): off is off
+  for both ways, what is said to Avibe and what it says.
 - **The host holds who may**: `POST /api/sessions/{id}/messages/{id}/aloud` with `{"piece": n}`. Whoever may write in
   that chat, for what a partner said there, asked again on every piece. The page never sends words.
 - **The account is asked once** where the text goes (`core/voice_consent.py`, `about`). One question covers one's own
@@ -25,6 +27,13 @@ as code are said.
 A 502 is tried once more after a second (the provider's limit counts by the second, for all Avibes together). A 429 is
 the month's limit: reading may use a part of it, which the header `X-Avibe-Speech-Use: read-aloud` tells avibe.bot, and
 the rest stays for the voice box. The answer names the first day of the next month in UTC, when it begins anew.
+
+## The page
+
+`ui/src/lib/readAloud.ts` holds the one reading of the page. The tap opens one player on silence, and every piece is given to
+that player, because a phone lets a sound out a second later only from a player the tap has opened. Should it refuse all the
+same, the piece is kept and the next tap plays it. One sound at a time (`oneSound.ts`): the microphone, a voice's sample, a
+film, a call, or leaving the chat ends the reading, and the host then breaks off what it still asks avibe.bot for.
 
 ## Known by design
 

@@ -685,6 +685,7 @@
     "dashboard.port",
     "dashboard.uiRestartMessage",
     "dashboard.audioTranscriptionDisclosure",
+    "dashboard.audioTranscriptionReadAloud",
     "doctor",
     "logs",
     "wechat",

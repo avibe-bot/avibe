@@ -108,6 +108,8 @@ async function askFor(room: string, id: string, piece: number, signal: AbortSign
   if (!answer.ok) {
     const body = (await answer.json().catch(() => null)) as { code?: string; again_on?: string } | null;
     if (body?.code === 'read_aloud_consent_required') throw new Refused('ask');
+    // Switched off since this page last looked: its buttons go.
+    if (body?.code === 'voice_unavailable') void refreshVoiceConsent();
     if (body?.code === 'voice_used_up') throw new Refused({ why: 'usedUp', again: body.again_on ?? '' });
     throw new Refused({ why: body?.code === 'nothing_to_read' ? 'nothing' : 'failed' });
   }

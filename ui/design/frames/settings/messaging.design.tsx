@@ -28,6 +28,16 @@ const designFrames = frames([
     fixtures: settingsFixtures(),
     render: page,
   },
+  {
+    name: 'read-aloud',
+    title: '设置 · 消息 · 消息能念出来的 Avibe：这个开关也管念',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({ '/api/asr/status': { available: true, max_file_bytes: null, consent: 'granted', read_aloud: { consent: 'granted' } } }),
+    render: page,
+  },
 ]);
 
 export default designFrames;

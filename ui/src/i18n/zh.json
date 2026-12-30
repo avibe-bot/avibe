@@ -6064,7 +6064,8 @@
     "desktopRemoteUpdateLocalRequest": "有人远程请求更新到 {{target}}。你可以立即安装或忽略此请求。",
     "desktopRemoteUpdateIgnore": "忽略此请求",
     "runtimeVersionSkew": "本应用为 v{{app}}，但连接的 Avibe 运行时为 v{{runtime}}",
-    "audioTranscriptionDisclosure": "开启后，聊天平台里的语音消息会交给第三方 AI 语音服务转成文字，avibe.bot 不保存录音。"
+    "audioTranscriptionDisclosure": "开启后，聊天平台里的语音消息会交给第三方 AI 语音服务转成文字，avibe.bot 不保存录音。",
+    "audioTranscriptionReadAloud": "关掉后，消息也不能念出来。"
   },
   "doctor": {
     "title": "系统状态",

@@ -11,6 +11,7 @@ import {
   type InstanceAuthorizationValue,
 } from '../../context/InstanceAuthorizationContext';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
+import { noteVoiceStatus } from '../../lib/voiceConsent';
 import {
   configMutationsToPayload,
   type ConfigMutation,
@@ -129,6 +130,30 @@ function mutationPayload(callIndex = 0) {
     | undefined;
   return mutations ? configMutationsToPayload(mutations) : undefined;
 }
+
+describe('the switch for voice', () => {
+  beforeEach(() => {
+    api.getConfig.mockResolvedValue(baseConfig);
+    api.mutateConfig.mockResolvedValue(baseConfig);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([[true], [false]])('says that it ends reading messages aloud too, where they can be read (%s), and looks again once turned', async (offered) => {
+    const status = { available: true, consent: null, ...(offered ? { read_aloud: { consent: null } } : {}) };
+    const fetch = vi.fn(async () => new Response(JSON.stringify(status), { headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetch);
+    noteVoiceStatus(status);
+    renderPage(localOwner);
+    await screen.findByText('dashboard.audioTranscriptionDisclosure');
+    expect(screen.queryByText('dashboard.audioTranscriptionReadAloud') !== null).toBe(offered);
+    const before = fetch.mock.calls.length;
+    await userEvent.click(asrToggle()!);
+    await vi.waitFor(() => expect(fetch.mock.calls.length).toBeGreaterThan(before));
+  });
+});
 
 describe('SettingsMessagingPage locality gating', () => {
   beforeEach(() => {

@@ -27,6 +27,7 @@ import {
   normalizeChatMessageFontSize,
 } from '@/lib/chatDisplay';
 import { configChanges } from '@/lib/configMutations';
+import { refreshVoiceConsent, useReadAloudConsent } from '@/lib/voiceConsent';
 
 function formatSavedAt(value: number | null, t: TFunction) {
   if (!value) return t('settings.messagingStatusIdle');
@@ -53,7 +54,9 @@ export const SettingsMessagingPage: React.FC = () => {
 
   useEffect(() => {
     api.getConfig().then(setConfig).catch(() => {});
+    void refreshVoiceConsent();
   }, [api]);
+  const readsAloud = useReadAloudConsent().offered;
 
   useEffect(() => {
     if (!config) return;
@@ -217,6 +220,8 @@ export const SettingsMessagingPage: React.FC = () => {
                   {t('dashboard.audioTranscriptionHint')}
                   {/* Where chat-app voice messages go (App Store guideline 5.1.2(i)). */}
                   <span className="block">{t('dashboard.audioTranscriptionDisclosure')}</span>
+                  {/* The one switch for voice, both ways. */}
+                  {readsAloud && <span className="block">{t('dashboard.audioTranscriptionReadAloud')}</span>}
                 </>
               )
               : t('dashboard.audioTranscriptionRequiresVibeCloud')
@@ -238,7 +243,7 @@ export const SettingsMessagingPage: React.FC = () => {
                     enabled: !audioAsrEnabled,
                     enabled_configured: true,
                   },
-                })
+                }).then(refreshVoiceConsent)
               }
             />
           }

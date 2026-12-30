@@ -239,6 +239,21 @@ describe('reading', () => {
   });
 });
 
+describe('voice switched off for this Avibe', () => {
+  it('takes the buttons away at the next press', async () => {
+    noteVoiceStatus({ available: true, consent: 'granted', read_aloud: { consent: 'granted' } });
+    const answered = net.fetch.getMockImplementation()!;
+    net.fetch.mockImplementation(async (path: string, init?: RequestInit) => (path === '/api/asr/status'
+      ? { ok: true, json: async () => ({ available: false, consent: 'granted' }) } : answered(path, init)));
+    answer = () => ({ status: 503, body: { code: 'voice_unavailable' } });
+    render(<Chat />);
+    await press();
+    expect([sign(), line()]).toEqual([null, 'chat.aloud.failed']);
+    openBar();
+    expect(button()).toBeNull();
+  });
+});
+
 describe('whether its text may go to the service that speaks it', () => {
   const says = (name: string) => screen.queryByText(`voice.consent.both.${name}`);
   const choose = async (name: string) => {
