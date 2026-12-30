@@ -198,12 +198,25 @@ export const NATIVE_LIVE_GRACE_MS = 300;
  *  clock starts running from `recognised`. The take does not end by itself. */
 export const NATIVE_NO_SOUND_MS = 5_000;
 
+export type HoldToTalkPreparedSend =
+  | ((text: string, metadata: VoiceMessageMetadata) => Promise<boolean>)
+  | {
+      send: (text: string, metadata: VoiceMessageMetadata) => Promise<boolean>;
+      cancel?: () => void;
+    };
+
 export type HoldToTalkOptions = {
   /** Sends the final text; resolves true once the message is accepted. */
   send: (text: string, metadata: VoiceMessageMetadata) => Promise<boolean>;
-  /** Optional synchronous snapshot of the send target captured when delivery begins (before any
-   *  FIFO queue wait behind an earlier in-flight send), for multi-target surfaces like BotHold. */
-  prepareSend?: () => (text: string, metadata: VoiceMessageMetadata) => Promise<boolean>;
+  /** Optional synchronous snapshot of the send target/attachments captured when delivery begins
+   *  (before any FIFO queue wait behind an earlier in-flight send). */
+  prepareSend?: () => HoldToTalkPreparedSend;
+  /** Called synchronously inside `onPointerDown` only after all refusal guards pass, right before
+   *  measuring `arcAnchor`, so multi-target surfaces bind their target only for accepted presses. */
+  onPressAccepted?: () => void;
+  /** Called if a press started over an in-flight background send ends as a tap/scroll/cancel
+   *  before hold recognition and re-attaches the earlier send. */
+  onPressReattached?: () => void;
   /** Extra metadata captured when a press is accepted (before the hold threshold) and carried
    *  on every send of that take (release, lock, interruption, retry, and undo-resume). */
   sendMetadata?: () => Record<string, unknown> | null | undefined;
@@ -302,6 +315,18 @@ type Press = {
   holdStart: HoldStartApplied | null;
   /** Extra send metadata captured when this press was accepted (before `holdMs`). */
   sendMetadata: Record<string, unknown> | null;
+  /** An earlier in-flight background send suspended during `'pressing'`; detached only if this
+   *  press becomes a real hold, or re-attached if it ends as a tap/scroll/slop. */
+  overSend: InFlightSend | null;
+};
+
+type InFlightSend = {
+  take: Take | null;
+  detachedPriors: Take[];
+  detachable: boolean;
+  detached: boolean;
+  suspended: boolean;
+  pendingOutcome?: { ok: boolean; words: string; blockedByLock: boolean };
 };
 
 /** What the gesture reads from a pointer event, React's or the window's. */
@@ -309,6 +334,8 @@ type PointerAt = { pointerId: number; clientX: number; clientY: number };
 
 type Take = {
   dictation: ShowPageVoiceDictation;
+  /** True when this take was started with a `keep` target (voiceTakeStore / PendingVoiceTakes). */
+  hasKeep: boolean;
   startedAt: number;
   /** The microphone is open and the pipeline running. */
   started: boolean;
@@ -595,6 +622,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const [over, setOverState] = useState<HoldOver>('home');
   const [settleFor, setSettleForState] = useState<HoldSettleFor | null>(null);
   const settleForRef = useRef<HoldSettleFor | null>(null);
+  const [canDetachSend, setCanDetachSend] = useState(false);
   const [interruptReason, setInterruptReason] = useState<HoldInterruptReason | null>(null);
   const [text, setText] = useState('');
   const [stash, setStash] = useState('');
@@ -740,11 +768,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const detachedSendMetadataRef = useRef<Record<string, unknown> | null>(null);
   const pendingPriorRef = useRef<{ promise: Promise<string | null>; token: symbol } | null>(null);
   const restoredSettleRef = useRef<symbol | null>(null);
-  type InFlightSend = {
-    take: Take | null;
-    detachedPriors: Take[];
-    detached: boolean;
-  };
   const activeSendRef = useRef<InFlightSend | null>(null);
   const inFlightSendsRef = useRef<Set<InFlightSend>>(new Set());
   const sendQueueRef = useRef<Promise<void> | null>(null);
@@ -925,6 +948,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     settleForRef.current = null;
     if (!mounted.current) return;
     setSettleForState(null);
+    setCanDetachSend(false);
     setGeoState(null);
     updateText('');
     updateStash('');
@@ -940,11 +964,91 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setCaptureState('live');
   }, [clearLiveTimers, level, setFinalizing, setOver, stopClock, updateEditText, updateSeconds, updateStash, updateText]);
 
+  /** Permanently detaches a suspended or active background send once a genuine new hold begins
+   *  (or an explicit non-tap outcome replaces the surface). */
+  const commitDetachedSend = useCallback((sending: InFlightSend | null) => {
+    if (!sending) return;
+    sending.suspended = false;
+    sending.detached = true;
+    if (activeSendRef.current === sending) {
+      activeSendRef.current = null;
+      if (mounted.current) setCanDetachSend(false);
+    }
+    if (sending.pendingOutcome) {
+      const { ok } = sending.pendingOutcome;
+      sending.pendingOutcome = undefined;
+      if (!ok) {
+        for (const prior of sending.detachedPriors) prior.dictation.detach();
+        sending.take?.priorTakes?.forEach((prior) => prior.dictation.detach());
+        if (sending.take) sending.take.priorTakes = undefined;
+        sending.take?.dictation.detach();
+      }
+    }
+    detachedSendMetadataRef.current = null;
+    pendingPriorRef.current = null;
+    restoredSettleRef.current = null;
+  }, []);
+
+  /** Re-attaches an earlier in-flight send when a press started over it ends as a tap, scroll, or
+   *  pre-hold cancel, replaying any outcome that arrived while the finger was down. */
+  const reattachSuspendedSend = useCallback((sending: InFlightSend | null): boolean => {
+    if (!sending || sending.detached) return false;
+    sending.suspended = false;
+    latest.current.onPressReattached?.();
+    if (sending.pendingOutcome) {
+      const { ok, words, blockedByLock } = sending.pendingOutcome;
+      sending.pendingOutcome = undefined;
+      if (!mounted.current) return true;
+      if (ok) {
+        take.current = null;
+        detachedSendMetadataRef.current = null;
+        reset();
+        updateText(words);
+        toPhase('idle');
+        setOutcome('sent');
+        return true;
+      }
+      if (blockedByLock) {
+        for (const prior of sending.detachedPriors) prior.dictation.detach();
+        sending.take?.priorTakes?.forEach((prior) => prior.dictation.detach());
+        if (sending.take) sending.take.priorTakes = undefined;
+        sending.take?.dictation.detach();
+        take.current = null;
+        reset();
+        toPhase('idle');
+        return true;
+      }
+      take.current = sending.take;
+      if (sending.detachedPriors.length) detachedPriorsRef.current.push(...sending.detachedPriors);
+      setFinalizing(false);
+      setSettleFor(null);
+      setMicStarting(false);
+      setAwaitingLiveState(false);
+      setInterruptReason('send-failed');
+      updateText(words);
+      updateStash('');
+      setCanRetry(false);
+      toPhase('interrupted');
+      return true;
+    }
+    if (activeSendRef.current === sending && mounted.current) {
+      take.current = sending.take;
+      setFinalizing(false);
+      setSettleFor('send');
+      setCanDetachSend(sending.detachable);
+      toPhase('settling');
+      return true;
+    }
+    return false;
+  }, [reset, setFinalizing, setSettleFor, toPhase, updateStash, updateText]);
+
   /** The press is over with nothing to keep: back to rest, saying how it ended. */
   const end = useCallback((
     how: HoldOutcome | null,
     telemetry?: { outcome: VoiceTelemetryOutcome; interruptReason?: VoiceTelemetryEvent['interruptReason'] },
   ) => {
+    const stashedSend = press.current?.overSend ?? null;
+    if (press.current) press.current.overSend = null;
     if (how !== 'asking') permissionAsk.current = null;
     if (telemetry) {
       reportHold(
@@ -988,9 +1092,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     retainedRetryText.current = null;
     releasePointer();
     reset();
+    if (how === null && stashedSend && !stashedSend.detached) {
+      if (reattachSuspendedSend(stashedSend)) return;
+    } else if (stashedSend) {
+      commitDetachedSend(stashedSend);
+    }
     toPhase('idle');
     if (how && mounted.current) setOutcome(how);
-  }, [abortDetachedPriors, releasePointer, reset, toPhase]);
+  }, [abortDetachedPriors, commitDetachedSend, reattachSuspendedSend, releasePointer, reset, toPhase]);
 
   useEffect(() => desktopVoiceLock.onInvalidate(() => {
     // Retrying an already kept take owns no microphone; preserve that take but
@@ -1038,30 +1147,34 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     toPhase('interrupted');
   }, [clearLiveTimers, level, releasePointer, setFinalizing, setOver, setSettleFor, stopClock, toPhase, updateStash, updateText]);
 
-  /** True once a take's words have left for the server (`deliver(..., 'send')` awaiting `send`)
+  /** True once a take's words have left for the server (`deliver(..., 'send')` awaiting `send`),
+   *  are fully backed by its own durable `keep` take (no memory-only Cancel+Undo prefix/prior),
    *  and no longer own transcription or inline editing: a new hold is accepted immediately so a
-   *  slow `POST /messages` never deadlocks the microphone. */
+   *  slow `POST /messages` never deadlocks the microphone without risking word loss. */
   const isSendingInBackground = useCallback(() => (
     phaseRef.current === 'settling'
     && !finalizingRef.current
     && settleForRef.current === 'send'
+    && Boolean(activeSendRef.current?.detachable)
   ), []);
 
-  /** Releases the surface from a still-in-flight `send()` so a new hold can begin at once while
-   *  the earlier send finishes independently in the background. */
-  const detachInFlightSend = useCallback(() => {
+  /** Suspends the active background send during `'pressing'` without detaching it yet, so a tap
+   *  or scroll that never becomes a hold seamlessly restores its `'settling'` / outcome state. */
+  const suspendInFlightSend = useCallback((): InFlightSend | null => {
     const sending = activeSendRef.current;
-    if (sending) {
-      sending.detached = true;
-      activeSendRef.current = null;
-    }
+    if (!sending || !sending.detachable) return null;
+    sending.suspended = true;
     take.current = null;
-    detachedSendMetadataRef.current = null;
-    pendingPriorRef.current = null;
-    restoredSettleRef.current = null;
+    return sending;
+  }, []);
+
+  /** Releases the surface immediately for a hands-free (`startLocked`) hold over an in-flight send. */
+  const detachInFlightSend = useCallback(() => {
+    commitDetachedSend(activeSendRef.current);
+    take.current = null;
     reset();
     toPhase('idle');
-  }, [reset, toPhase]);
+  }, [commitDetachedSend, reset, toPhase]);
 
   const deliver = useCallback(async (words: string, mode: 'send' | 'edit-send' = 'send') => {
     const current = take.current;
@@ -1070,19 +1183,39 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       ? { ...extraMetadata, ...VOICE_MESSAGE_METADATA }
       : VOICE_MESSAGE_METADATA;
     const ownedDetachedPriors = detachedPriorsRef.current.splice(0);
+    // Only allow a follow-up hold to detach this send when its own durable keeper holds 100% of
+    // `words` (never when Cancel+Undo prefixText, prior takes, or a keep-less pending topic own
+    // words that `dictation.detach()` alone would not preserve).
+    const detachable = mode === 'send'
+      && current !== null
+      && current.hasKeep
+      && !current.prefixText.trim()
+      && !current.priorPromise
+      && !(current.priorTakes?.length)
+      && ownedDetachedPriors.length === 0;
     const inFlight: InFlightSend = {
       take: current,
       detachedPriors: ownedDetachedPriors,
+      detachable,
       detached: false,
+      suspended: false,
     };
     inFlightSendsRef.current.add(inFlight);
-    if (mode === 'send') activeSendRef.current = inFlight;
+    if (mode === 'send') {
+      activeSendRef.current = inFlight;
+      if (mounted.current) setCanDetachSend(detachable);
+    } else if (mounted.current) {
+      setCanDetachSend(false);
+    }
     // The words are on their way as a message: a cancel could no longer take it back.
     setFinalizing(false);
     setSettleFor(mode);
     toPhase('settling');
-    // Snapshot multi-target send recipients synchronously before any FIFO queue wait.
-    const sendBound = latest.current.prepareSend?.();
+    // Snapshot multi-target send recipients and staged composer attachments synchronously before
+    // any FIFO queue wait.
+    const prepared = latest.current.prepareSend?.();
+    const sendFn = typeof prepared === 'function' ? prepared : prepared?.send;
+    const cancelPrepared = typeof prepared === 'function' ? undefined : prepared?.cancel;
     // Serialize outgoing voice sends in strict FIFO order so a fast second take can never
     // overtake a slow earlier send on the wire, while keeping hold capture free immediately.
     const priorSend = sendQueueRef.current;
@@ -1090,17 +1223,26 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const queueSlot = new Promise<void>((resolve) => { releaseSendQueue = resolve; });
     sendQueueRef.current = queueSlot;
     let ok = false;
+    let blockedByLock = false;
+    let invoked = false;
     try {
       if (priorSend) await priorSend;
       if (mounted.current && desktopVoiceLock.allowed()) {
-        ok = await (sendBound ?? latest.current.send)(words, metadata).catch(() => false);
+        invoked = true;
+        ok = await (sendFn ?? latest.current.send)(words, metadata).catch(() => false);
+      } else if (mounted.current && !desktopVoiceLock.allowed()) {
+        blockedByLock = true;
       }
     } finally {
+      if (!invoked) cancelPrepared?.();
       if (sendQueueRef.current === queueSlot) sendQueueRef.current = null;
       releaseSendQueue();
     }
     inFlightSendsRef.current.delete(inFlight);
-    if (activeSendRef.current === inFlight) activeSendRef.current = null;
+    if (activeSendRef.current === inFlight) {
+      activeSendRef.current = null;
+      if (mounted.current) setCanDetachSend(false);
+    }
     // The words landed: the kept copy goes, whether or not this surface is still here.
     if (ok) {
       for (const prior of inFlight.detachedPriors) settlePriorTake(prior);
@@ -1108,6 +1250,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (current) current.priorTakes = undefined;
       current?.dictation.landed();
       reportHold('sent', current);
+      if (inFlight.suspended && !inFlight.detached) {
+        inFlight.pendingOutcome = { ok: true, words, blockedByLock: false };
+        return;
+      }
       if (!mounted.current || inFlight.detached || take.current !== current) return;
       take.current = null;
       detachedSendMetadataRef.current = null;
@@ -1117,14 +1263,24 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       setOutcome('sent');
       return;
     }
-    // If a new hold took over (or the surface unmounted) while this send was in flight, never
-    // clobber the active take: release the kept voice take(s) into pending voice messages so the
-    // words remain recoverable on their own.
-    if (inFlight.detached || !mounted.current || take.current !== current) {
+    if (inFlight.suspended && !inFlight.detached) {
+      inFlight.pendingOutcome = { ok: false, words, blockedByLock };
+      return;
+    }
+    // If App Lock blocked a queued send, or a new hold took over (or the surface unmounted) while
+    // this send was in flight, never clobber the active take or show an error card over a locked
+    // screen: release the kept voice take(s) into pending voice messages.
+    if (blockedByLock || inFlight.detached || !mounted.current || take.current !== current) {
       for (const prior of inFlight.detachedPriors) prior.dictation.detach();
       current?.priorTakes?.forEach((prior) => prior.dictation.detach());
       if (current) current.priorTakes = undefined;
       current?.dictation.detach();
+      if (blockedByLock && !inFlight.detached && mounted.current && take.current === current) {
+        take.current = null;
+        detachedSendMetadataRef.current = null;
+        reset();
+        toPhase('idle');
+      }
       return;
     }
     // Still attached to this surface: restore prior takes so "Send again" settles them on retry.
@@ -1351,6 +1507,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     adopt?: string,
     extra: StartTakeExtra = {},
   ) => {
+    const overSend = press.current?.overSend ?? null;
+    if (press.current) press.current.overSend = null;
+    if (overSend) commitDetachedSend(overSend);
     const startupAsk = isDesktopShell() ? Symbol('capture-start') : null;
     if (startupAsk) permissionAsk.current = startupAsk;
     const keep = latest.current.keep?.();
@@ -1442,6 +1601,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     });
     const current: Take = {
       dictation,
+      hasKeep: Boolean(keep),
       startedAt: recognisedAt,
       started: false,
       ending: 'none',
@@ -1565,7 +1725,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       fail(current, error);
       dictation.abort();
     });
-  }, [clearLiveTimers, fail, level, markTakeLive, settle, startClockFor, stopClock, toPhase, updateSeconds, updateStash, updateText]);
+  }, [clearLiveTimers, commitDetachedSend, fail, level, markTakeLive, settle, startClockFor, stopClock, toPhase, updateSeconds, updateStash, updateText]);
   const startTake = useCallback((granted: boolean, pressedAt: number, adopt?: string, extra: StartTakeExtra = {}) => {
     const loaded = getLoadedVoiceRuntime();
     if (loaded) {
@@ -2502,6 +2662,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     detachedSendMetadataRef.current = null;
     activeSendRef.current = null;
     for (const sending of inFlightSendsRef.current) {
+      sending.suspended = false;
       sending.detached = true;
       for (const prior of sending.detachedPriors) prior.dictation.detach();
       sending.take?.priorTakes?.forEach((prior) => prior.dictation.detach());
@@ -2711,9 +2872,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // While locked or interrupted, tapping the avatar sends rather than starting a new hold;
     // let its click reach the button handler without spending it here.
     if (phaseRef.current === 'locked' || phaseRef.current === 'interrupted') return;
-    // A take still finalizing, editing, or edit-sending owns the element: its click must not
-    // navigate away and drop it. Once a plain send's words have left for the server, accept the
-    // next press immediately and let the earlier send settle independently in the background.
+    // A take still finalizing, editing, edit-sending, or not durably backed by its own keeper owns
+    // the element: its click must not navigate away and drop it. Once a kept plain send's words
+    // have left for the server, suspend it during 'pressing' and detach only if this press becomes
+    // a real hold (so taps and scrolls never swallow its outcome).
+    let overSend: InFlightSend | null = null;
     if (phaseRef.current !== 'idle') {
       if (!isSendingInBackground()) {
         handled.current = true;
@@ -2721,7 +2884,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       }
       if (latest.current.canHold && !latest.current.canHold(event.pointerType)) return;
       if (isAnyVoiceCaptureActive()) return;
-      detachInFlightSend();
+      overSend = suspendInFlightSend();
     }
     if (latest.current.canHold && !latest.current.canHold(event.pointerType)) return;
     // A tap dictation (or another hold) has the microphone: this press is the system's.
@@ -2729,6 +2892,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     clearUndo(true);
     permissionAsk.current = null;
     handled.current = true;
+    latest.current.onPressAccepted?.();
     const capturedSendMetadata = normalizeSendMetadata(latest.current.sendMetadata?.());
     const element = event.currentTarget;
     const isMouse = event.pointerType === 'mouse';
@@ -2818,6 +2982,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       micTimer: null,
       holdStart: null,
       sendMetadata: capturedSendMetadata,
+      overSend,
     };
     press.current = current;
     // The App records its own takes; in a page (or on macOS Desktop with early native capture),
@@ -2857,7 +3022,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         latest.current.onRingStart?.();
       }, ringDelayMs);
     }
-  }, [clearUndo, detachInFlightSend, holdReached, isSendingInBackground, onPointerCancel, onPointerMove, onPointerUp, openEarlyNative, openMic, setGeo, setOver, surfaceId, toPhase]);
+  }, [clearUndo, holdReached, isSendingInBackground, onPointerCancel, onPointerMove, onPointerUp, openEarlyNative, openMic, setGeo, setOver, surfaceId, suspendInFlightSend, toPhase]);
 
   const onLostPointerCapture = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (releasing.current) return;
@@ -2963,7 +3128,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setAsideDictationsRef.current.clear();
   }, []);
 
-  const acceptsPress = phase === 'idle' || (phase === 'settling' && !finalizing && settleFor === 'send');
+  const acceptsPress = phase === 'idle' || (phase === 'settling' && !finalizing && settleFor === 'send' && canDetachSend);
 
   return {
     phase,

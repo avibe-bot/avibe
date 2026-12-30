@@ -101,6 +101,10 @@ function ActiveBotHold({
   const api = useApi();
   const navigate = useNavigate();
   const { enabled, botForHandle, displayName } = useBots();
+  const botForHandleRef = useRef(botForHandle);
+  useEffect(() => {
+    botForHandleRef.current = botForHandle;
+  }, [botForHandle]);
   const [target, setTarget] = useState<Target | null>(null);
   const targetRef = useRef<Target | null>(null);
   const tapRef = useRef<(() => void) | null>(null);
@@ -108,6 +112,8 @@ function ActiveBotHold({
   const pendingFocusRef = useRef(false);
   const availableRef = useRef<boolean | null>(null);
   const prefetchedContextRef = useRef<{ sessionId: string; promise: Promise<VoiceContext> } | null>(null);
+  const pendingPressRef = useRef<{ target: Target; onTap: () => void; prevTarget: Target | null } | null>(null);
+  const previousTargetRef = useRef<Target | null>(null);
   const hold = useHoldToTalk({
     send: async (text, metadata) => {
       const bot = botForHandle(targetRef.current?.handle);
@@ -116,12 +122,34 @@ function ActiveBotHold({
       return true;
     },
     prepareSend: () => {
-      const sessionId = botForHandle(targetRef.current?.handle)?.session_id;
+      // Capture handle synchronously before any FIFO queue wait, and re-check live roster at send
+      // time via ref so a Bot removed while queued is never posted to.
+      const handle = targetRef.current?.handle;
       return async (text, metadata) => {
-        if (!sessionId) return false;
-        await api.sendSessionMessage(sessionId, { text, metadata });
+        const bot = botForHandleRef.current(handle);
+        if (!bot) return false;
+        await api.sendSessionMessage(bot.session_id, { text, metadata });
         return true;
       };
+    },
+    onPressAccepted: () => {
+      const pending = pendingPressRef.current;
+      if (!pending) return;
+      prefetchedContextRef.current = null;
+      previousTargetRef.current = pending.prevTarget;
+      targetRef.current = pending.target;
+      tapRef.current = pending.onTap;
+      setTarget(pending.target);
+    },
+    onPressReattached: () => {
+      // Press over a slow send ended as a tap/scroll/cancel before hold recognition: restore the
+      // earlier send's Bot target so its retry card still names and retries the original Bot,
+      // while leaving `tapRef` intact so a tap still opens the Bot that was tapped.
+      const prev = previousTargetRef.current;
+      previousTargetRef.current = null;
+      if (!prev) return;
+      targetRef.current = prev;
+      setTarget(prev);
     },
     onTap: () => tapRef.current?.(),
     onRingStart: () => {
@@ -200,23 +228,23 @@ function ActiveBotHold({
     };
   }, [hold.available]);
 
-  const { acceptsPress, bind: gesture, phase, sendLocked } = hold;
+  const { bind: gesture, phase, sendLocked } = hold;
   useEffect(() => {
     if (phase === 'idle') prefetchedContextRef.current = null;
   }, [phase]);
   const bind = useCallback((bot: { handle: string }): BotAvatarHold => ({
     onPointerDown: (event, onTap) => {
-      // The press a hold may take decides who the take goes to; a press while a take is pending
-      // (or with another button) leaves it as it is.
-      if ((acceptsPress ?? phase === 'idle') && event.button === 0) {
-        prefetchedContextRef.current = null;
-        const next: Target = { handle: bot.handle, pointer: event.pointerType === 'mouse' ? 'mouse' : 'touch' };
-        targetRef.current = next;
-        tapRef.current = onTap;
-        setTarget(next);
-      }
+      // Offer the candidate target only if the hook actually accepts this press (`onPressAccepted`),
+      // so refused presses (e.g. macOS Ctrl-click or another active capture) never redirect a
+      // pending send or its retry card to another Bot.
+      const candidate: Target = { handle: bot.handle, pointer: event.pointerType === 'mouse' ? 'mouse' : 'touch' };
+      pendingPressRef.current = { target: candidate, onTap, prevTarget: targetRef.current };
       if (event.button === 0) selectNothingWhileHeld(event);
-      gesture.onPointerDown(event);
+      try {
+        gesture.onPointerDown(event);
+      } finally {
+        pendingPressRef.current = null;
+      }
     },
     onPointerMove: gesture.onPointerMove,
     onPointerUp: gesture.onPointerUp,
@@ -233,7 +261,7 @@ function ActiveBotHold({
     },
     onContextMenu: gesture.onContextMenu,
     style: AVATAR_HOLD_STYLE,
-  }), [acceptsPress, gesture, phase, sendLocked]);
+  }), [gesture, phase, sendLocked]);
 
   useEffect(() => {
     bindImplRef.current = bind;

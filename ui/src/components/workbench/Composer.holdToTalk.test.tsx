@@ -572,30 +572,54 @@ describe('one send at a time', () => {
     expect(onSend).toHaveBeenCalledTimes(1);
   });
 
-  it('allows a follow-up plain voice hold and send while an earlier attachment-less voice send awaits the server', async () => {
+  it('allows a follow-up plain voice hold while blocking typed submits and snapshotting attachments via prepareSend', async () => {
     let releaseFirst!: (value: boolean) => void;
     let releaseSecond!: (value: boolean) => void;
     const onSend = vi.fn()
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { releaseFirst = resolve; }))
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { releaseSecond = resolve; }));
-    renderComposer({ onSend });
+    const { container } = renderComposer({ onSend, stageMedia: true, sessionId: undefined });
     await asrAvailable();
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:later');
+    globalThis.URL.revokeObjectURL = vi.fn();
+
     let first!: Promise<boolean>;
-    let second!: Promise<boolean>;
     act(() => {
       first = hookMock.options!.send('First', VOICE_MESSAGE_METADATA);
     });
     expect(hookMock.options!.canHold?.('touch')).toBe(true);
+
+    // Typed Enter/Send must wait while voice sends are in flight so typed input never jumps ahead.
+    fireEvent.change(textarea(), { target: { value: 'Typed three' } });
+    expect(screen.getByRole('button', { name: en.chat.compose.send })).toHaveProperty('disabled', true);
+    fireEvent.keyDown(textarea(), { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledTimes(1);
+
+    // Take 2 snapshots its empty attachments at prepareSend time; a file staged afterward must NOT
+    // leave with take 2.
+    const preparedSecond = hookMock.options!.prepareSend!();
+    const sendSecond = typeof preparedSecond === 'function' ? preparedSecond : preparedSecond.send;
+    fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, {
+      target: { files: [new File(['png'], 'later.png', { type: 'image/png' })] },
+    });
+    await screen.findByText('later.png');
+
+    let second!: Promise<boolean>;
     act(() => {
-      second = hookMock.options!.send('Second', VOICE_MESSAGE_METADATA);
+      second = sendSecond('Second', VOICE_MESSAGE_METADATA);
     });
     expect(onSend).toHaveBeenCalledTimes(2);
+    expect(onSend.mock.calls[1][1]).toEqual([]);
+
     await act(async () => {
-      releaseSecond(true);
-      await expect(second).resolves.toBe(true);
       releaseFirst(true);
       await expect(first).resolves.toBe(true);
+      releaseSecond(true);
+      await expect(second).resolves.toBe(true);
     });
+    // later.png stays staged for the next send and typed Submit re-enables once voice sends settle.
+    expect(screen.getByText('later.png')).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.chat.compose.send })).toHaveProperty('disabled', false);
   });
 });
 

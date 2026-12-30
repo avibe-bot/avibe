@@ -2417,7 +2417,7 @@ describe('a hold the iOS App recognises', () => {
     send
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
       .mockResolvedValueOnce(true);
-    const el = await mountFollowed();
+    const el = await mountFollowed({ keep: () => ({ target: 'ses_a' }) });
     const id = surfaceId();
     down(el);
     await elapse(200);
@@ -6128,7 +6128,7 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleSecond = resolve; }));
 
-    const el = await mount();
+    const el = await mount({ keep: () => ({ target: 'ses_a' }) });
     await holdFor(el);
     await speak('第一句');
     await elapse(1_000);
@@ -6184,7 +6184,7 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
       .mockResolvedValueOnce(true);
 
-    const el = await mount();
+    const el = await mount({ keep: () => ({ target: 'ses_a' }) });
     await holdFor(el);
     await speak('第一句会失败');
     await elapse(1_000);
@@ -6232,7 +6232,7 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
       .mockResolvedValueOnce(true);
 
-    const view = render(<Harness send={send} onTap={onTap} />);
+    const view = render(<Harness send={send} onTap={onTap} keep={() => ({ target: 'ses_a' })} />);
     const el = view.getByTestId('held');
     await flush();
     await holdFor(el);
@@ -6257,5 +6257,107 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     await flush();
     expect(pipeline.takes[0].landed).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-attaches a slow send when a press over it ends as a tap or scroll, preserving sent and send-failed outcomes', async () => {
+    let settleFirst!: (ok: boolean) => void;
+    send.mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }));
+
+    const el = await mount({ keep: () => ({ target: 'ses_a' }) });
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('第一句'));
+    await flush();
+    expect(hold.phase).toBe('settling');
+
+    // Tap (< holdMs) while take #1 is awaiting the server: re-attaches take #1 so failure still shows card.
+    down(el);
+    await elapse(50);
+    up(el);
+    await flush();
+    expect(onTap).toHaveBeenCalledOnce();
+    expect(hold.phase).toBe('settling');
+    await act(async () => settleFirst(false));
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.interruptReason).toBe('send-failed');
+    expect(hold.text).toBe('第一句');
+
+    // Retry and start a scroll (move past slopPx) while awaiting server: re-attaches so 'sent' toast still shows.
+    let settleRetry!: (ok: boolean) => void;
+    send.mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleRetry = resolve; }));
+    await act(async () => hold.sendInterrupted());
+    await flush();
+    expect(hold.phase).toBe('settling');
+    down(el);
+    move(el, 530); // > 10px slop -> press returned to page scroll
+    await flush();
+    expect(hold.phase).toBe('settling');
+    await act(async () => settleRetry(true));
+    await flush();
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('sent');
+  });
+
+  it('refuses a follow-up hold over a send whose full words are not backed by its own keeper (no keep or Cancel+Undo prefix)', async () => {
+    let settleKeepLess!: (ok: boolean) => void;
+    send.mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleKeepLess = resolve; }));
+
+    // 1. Keep-less surface (e.g. unsaved pending topic before adoption): acceptsPress stays false.
+    const el = await mount();
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('待建话题首句'));
+    await flush();
+    expect(hold.phase).toBe('settling');
+    expect(hold.acceptsPress).toBe(false);
+    await holdFor(el);
+    expect(pipeline.takes).toHaveLength(1);
+    await act(async () => settleKeepLess(false));
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.interruptReason).toBe('send-failed');
+    expect(hold.text).toBe('待建话题首句');
+  });
+
+  it('detaches a queued follow-up take quietly to pending voice messages when App Lock engages before its turn', async () => {
+    let revision = 9000;
+    const lock = (locked: boolean) => act(() => {
+      Object.assign(window, { __AVIBE_VOICE_LOCK__: { revision: ++revision, locked } });
+      window.dispatchEvent(new Event('avibe:voice-lock'));
+    });
+    let settleFirst!: (ok: boolean) => void;
+    send
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
+      .mockResolvedValueOnce(true);
+
+    try {
+      lock(false);
+      const el = await mount({ keep: () => ({ target: 'ses_a' }) });
+      await holdFor(el);
+      await elapse(1_000);
+      up(el);
+      await act(async () => pipeline.takes[0].resolve('第一句'));
+      await flush();
+
+      await holdFor(el);
+      await elapse(1_000);
+      up(el);
+      await act(async () => pipeline.takes[1].resolve('锁屏前第二句'));
+      await flush();
+      expect(send).toHaveBeenCalledTimes(1);
+
+      lock(true);
+      await act(async () => settleFirst(true));
+      await flush();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(pipeline.takes[1].detach).toHaveBeenCalledOnce();
+      expect(hold.phase).toBe('idle');
+      expect(hold.interruptReason).toBeNull();
+    } finally {
+      Reflect.deleteProperty(window, '__AVIBE_VOICE_LOCK__');
+    }
   });
 });
