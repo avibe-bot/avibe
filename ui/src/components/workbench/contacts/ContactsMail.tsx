@@ -186,7 +186,7 @@ function OpenThread({ letterId, onThreadId, selection, fromInbox = false, now, i
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [unfolded, setUnfolded] = useState(false);
   const [failed, setFailed] = useState<{ message: string; box: MailThread['box'] } | null>(null);
-  const [blocking, setBlocking] = useState<{ n: number; open: boolean; letter: string; who: BlockedWho } | null>(null);
+  const [blocking, setBlocking] = useState<{ n: number; open: boolean; letter: string; address: string; who: BlockedWho } | null>(null);
   const busy = useRef(false);
   const onBack = isDesktop ? undefined : onCloseLetter;
   const title = fromInbox ? t('workbench.inbox.title') : t('contacts.mail.title');
@@ -316,11 +316,12 @@ function OpenThread({ letterId, onThreadId, selection, fromInbox = false, now, i
         onDecide={(id, answer, from) => void send.decide(thread.letters.find((letter) => letter.id === id), answer, from)}
         deciding={send.deciding}
         changedLetterId={send.changedLetterId}
-        onBlock={last && thread.blockable ? ({ kind, address }) => {
+        // Of a stranger at another Avibe the question says how much is blocked, and that depends on who stands in Contacts: not before they are read.
+        onBlock={last && thread.blockable && (friends.loaded || thread.about?.kind !== 'stranger') ? ({ kind, address }) => {
           const avibe = address.split('@').pop() ?? '';
           setFailed(null);
           setBlocking((was) => ({
-            n: (was?.n ?? 0) + 1, open: true, letter: last,
+            n: (was?.n ?? 0) + 1, open: true, letter: last, address,
             who: kind === 'stranger' && blocksWholeAvibe({ address, avibe }, friends.friends) ? { avibe } : { address },
           }));
         } : undefined}
@@ -335,7 +336,8 @@ function OpenThread({ letterId, onThreadId, selection, fromInbox = false, now, i
           key={blocking.n}
           open={blocking.open}
           who={blocking.who}
-          blocked={thread.box === 'junk' && thread.reason === 'blocked'}
+          // The one he was asked about: by now somebody else may have written the newest letter.
+          blocked={thread.box === 'junk' && thread.reason === 'blocked' && thread.about?.address === blocking.address}
           onBlock={async () => {
             const done = await friends.blockFriend(blocking.letter);
             if (!done.ok) void refresh(); // Where the answer was lost, what is read now shows whether it was done.

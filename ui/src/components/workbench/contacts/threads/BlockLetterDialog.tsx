@@ -26,6 +26,8 @@ export interface BlockLetterDialogViewProps {
   step: BlockLetterStep;
   /** The box is ticked. */
   report: boolean;
+  /** His answer is under way: what is ticked now is what is done. */
+  busy?: boolean;
   /** Why the block itself did not get through. */
   error?: string | null;
   onReport: (next: boolean) => void;
@@ -33,7 +35,7 @@ export interface BlockLetterDialogViewProps {
   onClose: () => void;
 }
 
-export function BlockLetterDialogView({ open, who, step, report, error = null, onReport, onConfirm, onClose }: BlockLetterDialogViewProps) {
+export function BlockLetterDialogView({ open, who, step, report, busy = false, error = null, onReport, onConfirm, onClose }: BlockLetterDialogViewProps) {
   const { t } = useTranslation();
   const labelId = useId();
   const sendsId = useId();
@@ -45,8 +47,9 @@ export function BlockLetterDialogView({ open, who, step, report, error = null, o
       <ConfirmDialog
         open={open}
         onOpenChange={onOpenChange}
-        title={t('contacts.mailFriends.strangers.blocking.usedUp')}
-        description={t('contacts.mailFriends.strangers.blocking.usedUpWhy')}
+        // Read out: in the open dialog the words change, and nothing else tells of it.
+        title={<span role="alert">{t('contacts.mailFriends.strangers.blocking.usedUp')}</span>}
+        description={<span role="alert">{t('contacts.mailFriends.strangers.blocking.usedUpWhy')}</span>}
         cancelLabel={t('common.close')}
       />
     );
@@ -57,7 +60,7 @@ export function BlockLetterDialogView({ open, who, step, report, error = null, o
         open={open}
         onOpenChange={onOpenChange}
         onConfirm={onConfirm}
-        title={t('contacts.mailFriends.strangers.blocking.unsent')}
+        title={<span role="alert">{t('contacts.mailFriends.strangers.blocking.unsent')}</span>}
         confirmLabel={t('contacts.mailFriends.strangers.blocking.tryAgain')}
         cancelLabel={t('common.close')}
       />
@@ -83,8 +86,13 @@ export function BlockLetterDialogView({ open, who, step, report, error = null, o
         aria-checked={report}
         aria-labelledby={labelId}
         aria-describedby={sendsId}
+        disabled={busy}
         onClick={() => onReport(!report)}
-        className="-mx-2 flex min-w-0 items-start gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        // The focus comes here first. A box is ticked with Space: an Enter held too long on 「拉黑」 must send nothing.
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') event.preventDefault();
+        }}
+        className="-mx-2 flex min-w-0 items-start gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
       >
         <Checkbox presentational checked={report} className="mt-px" />
         <span className="flex min-w-0 flex-1 flex-col gap-1">
@@ -123,6 +131,7 @@ export function BlockLetterDialog({ open, who, blocked, onBlock, onReport, onClo
   const mounted = useMountedRef();
   const [report, setReport] = useState(false);
   const [step, setStep] = useState<BlockLetterStep>('ask');
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Two taps before the page draws again are one answer, and one step back.
   const running = useRef(false);
@@ -133,12 +142,19 @@ export function BlockLetterDialog({ open, who, blocked, onBlock, onReport, onClo
     onClose(stands);
   };
 
+  /** He may have left the page meanwhile: what did not get through is said all the same. */
+  const failed = (words: string) => {
+    if (!mounted.current) showToast(words, 'warning');
+  };
+
   const answer = async () => {
     if (step === 'ask' && !blocked) {
       setError(null);
       const done = await onBlock();
       if (!done.ok) {
-        setError(formatFriendsRefusal(done.refusal, t, { context: 'block', timedOut: done.timedOut }));
+        const why = formatFriendsRefusal(done.refusal, t, { context: 'block', timedOut: done.timedOut });
+        setError(why);
+        failed(why);
         return;
       }
     }
@@ -147,15 +163,11 @@ export function BlockLetterDialog({ open, who, blocked, onBlock, onReport, onClo
       if (!sent.ok) {
         const usedUp = sent.refusal.error === 'limit';
         setStep(usedUp ? 'usedUp' : 'unsent');
-        // He has left the page meanwhile: said all the same.
-        if (!mounted.current) {
-          showToast(
-            usedUp
-              ? `${t('contacts.mailFriends.strangers.blocking.usedUp')} ${t('contacts.mailFriends.strangers.blocking.usedUpWhy')}`
-              : t('contacts.mailFriends.strangers.blocking.unsent'),
-            'warning',
-          );
-        }
+        failed(
+          usedUp
+            ? `${t('contacts.mailFriends.strangers.blocking.usedUp')} ${t('contacts.mailFriends.strangers.blocking.usedUpWhy')}`
+            : t('contacts.mailFriends.strangers.blocking.unsent'),
+        );
         return;
       }
     }
@@ -165,7 +177,11 @@ export function BlockLetterDialog({ open, who, blocked, onBlock, onReport, onClo
   const confirm = async () => {
     if (running.current || closed.current) return;
     running.current = true;
-    await answer().finally(() => { running.current = false; });
+    setBusy(true);
+    await answer().finally(() => {
+      running.current = false;
+      setBusy(false);
+    });
   };
 
   return (
@@ -174,6 +190,7 @@ export function BlockLetterDialog({ open, who, blocked, onBlock, onReport, onClo
       who={who}
       step={step}
       report={report}
+      busy={busy}
       error={blocked ? null : error}
       onReport={setReport}
       onConfirm={confirm}
