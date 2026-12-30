@@ -98,13 +98,13 @@ MODEL_UNAVAILABLE_CODES = frozenset({"model_not_found", "unknown_model"})
 # The kind of a 404, as providers and relays spell it. It does not say what was not found.
 _NOT_FOUND_KIND = re.compile(r"(?:resource[_ -]?)?not[_ -]?found(?:[_ -]?error)?")
 
-# Providers that call a model they do not serve a bad request say so only in words. These are whole statements about
-# the requested model (``\0``, its quotes taken off), never a word such as "unsupported" near its name.
+# Providers and gateways that call a model they do not serve a bad request say so only in words. These are statements
+# about the requested model (``\0``, its quotes taken off) that open the answer: neither a word such as "unsupported"
+# near its name nor the person's own text, which a provider may quote further on.
 _MODEL_MISSING_WORDS = re.compile(
-    r"(?:^|^the |\bmodel:? )\0(?: model)? (?:is |was )?(?:not found|not exist|does not exist|not a valid model|"
-    r"cannot be resolved to any platform|not supported (?:by any configured account|when using codex with a chatgpt account))\b"
-    r"|\b(?:no such|unknown|invalid|not found the|no available (?:channel|account)s? for) model:? \0(?![\w-])"
-    r"|^no endpoints found for \0(?![\w-])"
+    r"(?:(?:the )?(?:requested )?model:? |the )?\0(?: model)? (?:is |was )?(?:not found|not exist|does not exist|not a valid model|"
+    r"cannot be resolved|not supported (?:by any configured account|when using codex with a chatgpt account))\b"
+    r"|(?:(?:no such|unknown|invalid|not found the|no available (?:channel|account)s? for) model:?|no endpoints found for) \0(?![\w-])"
 )
 # The whole answer of DeepSeek and Alibaba, SiliconFlow and Zhipu, which do not repeat the name.
 _MODEL_MISSING_ANSWER = re.compile(
@@ -315,7 +315,7 @@ def _words_say_the_model_is_missing(outcome: RawCallOutcome) -> bool:
     return bool(model) and all(
         code == "invalid_request_error" or code.isdigit() or _NOT_FOUND_KIND.fullmatch(code)
         for code in machine_error_codes(outcome)
-    ) and bool(_MODEL_MISSING_WORDS.search(re.sub(rf"(?<![\w./-]){model}(?![\w/-])", "\0", said)))
+    ) and bool(_MODEL_MISSING_WORDS.match(re.sub(rf"(?<![\w./-]){model}(?![\w/-])", "\0", said)))
 
 
 def _model_is_what_was_not_found(outcome: RawCallOutcome) -> bool:

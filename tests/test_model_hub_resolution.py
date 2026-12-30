@@ -890,7 +890,7 @@ _NAMED = 'Model "upstream-first" is not supported by any configured account in t
     (404, "not_found_error", None, "Requested entity was not found.", False), (404, "not_found_error", None, None, False),
     # A code that says what it was, beside the generic kind.
     (404, "not_found_error", "previous_response_not_found", _NAMED, False), (404, "not_found_error", "thread_not_found", None, False),
-    # A bad request in kind, and in words a model that is not served: a relay's own answer (2026-12-31), sub2api, OpenAI,
+    # A bad request in kind, and in words a model that is not served, as public gateways and providers put it: OpenAI,
     # OpenRouter, Mistral, ChatGPT; DeepSeek, Alibaba, SiliconFlow and Zhipu do not repeat the name.
     (400, "invalid_request_error", None, 'Model "upstream-first" cannot be resolved to any platform in this composite group '
                                          "(no explicit route or built-in detector match)", True),
@@ -905,6 +905,12 @@ _NAMED = 'Model "upstream-first" is not supported by any configured account in t
     # A request that names the model can be a bad one all the same.
     (400, "invalid_request_error", None, "upstream-first does not support this parameter", False),
     (400, "invalid_request_error", None, "Model upstream-first is not supported with this tool type", False),
+    (400, "invalid_request_error", None, "Model upstream-first does not support images", False),
+    (400, "invalid_request_error", None, "The model upstream-first does not support reasoning effort 'xhigh'", False),
+    (400, "invalid_request_error", None, "max_tokens is too large for upstream-first: 200000", False),
+    # The person's own words, quoted back.
+    (400, "invalid_request_error", None, "Your input was flagged: 'Unknown model upstream-first'", False),
+    (400, "invalid_request_error", None, "messages.0: unexpected text \"Model upstream-first does not exist\"", False),
     (400, "invalid_request_error", None, "model: upstream-first, file file_011C: not found", False),
     (400, "invalid_request_error", None, "Model upstream-first-mini does not exist", False),
     (400, "invalid_request_error", None, "The tool result says: Model Not Exist", False),
