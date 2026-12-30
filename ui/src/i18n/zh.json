@@ -1377,6 +1377,8 @@
       "hubDisabledNotice": "本实例已停用模型网关，{{name}} 没有可用的模型。",
       "noModelSource": "无供应商",
       "noModelSourceNotice": "{{name}} 通过模型网关获取模型，请在「模型」页添加供应商。",
+      "providerSetAside": "供应商用不了",
+      "providerSetAsideNotice": "{{name}} 的供应商在当前版本用不了。",
       "builtinBadge": "内置",
       "openProviderPage": "配置 Provider",
       "providerOauth": "OAuth(默认)",
@@ -2000,6 +2002,7 @@
           "empty": "未配置模型",
           "unknown": "路由状态待确认",
           "unconfigured": "没有供应商提供",
+          "set_aside": "当前版本用不了",
           "available": "路由可用",
           "partial": "部分路由不可用",
           "unavailable": "路由不可用"
@@ -2009,6 +2012,7 @@
           "summary_other": "{{count}} 个 Agent 需关注",
           "modelMissing": "未选择模型",
           "routeMissing": "没有供应商提供 {{model}}。请换一个模型，或添加提供它的供应商。",
+          "routeSetAside": "当前版本用不了",
           "degraded": "部分供应商不可用，请求已自动切换到其他供应商",
           "waiting": "等待供应商恢复",
           "interrupted": "此模型没有可用供应商"
@@ -2040,6 +2044,7 @@
             "waiting": "等待供应商恢复",
             "interrupted": "没有可用供应商",
             "unconfigured": "没有供应商提供",
+            "setAside": "当前版本用不了",
             "unused": "暂无 Agent 使用"
           },
           "emptyModels": "这个后端的模型列表是空的",
@@ -2275,6 +2280,10 @@
           "standby": "可用 · 当前未使用",
           "unavailableRetry": "暂不可用 · {{delay}} 后自动重试",
           "unavailableDue": "暂不可用 · 下次请求时重试"
+        },
+        "setAside": {
+          "unnamed": "未命名的供应商",
+          "note": "当前版本的 Avibe 用不了这个供应商，它可能是在更新的版本里设置的。设置已原样保留，更新 Avibe 后通常就能恢复。"
         }
       },
       "subscriptionPicker": {
@@ -2356,11 +2365,13 @@
         "preview": {
           "automatic": "保存后：跟随默认路由",
           "passthrough": "保存后：原样转发",
-          "unconfigured": "保存后：没有供应商提供"
+          "unconfigured": "保存后：没有供应商提供",
+          "set_aside": "保存后：当前版本用不了"
         },
         "previewLoading": "正在读取默认路由…",
         "previewFailed": "读不到默认路由，还没有保存任何更改。请重试，或撤销这次切换。",
         "draftEmpty": "草稿中暂无路由条目。",
+        "setAside": "当前版本用不了",
         "noDefaults": "默认路由里没有列出这个模型的供应商。可以添加一个列出它的供应商，或把已有的加入默认路由；如果你的供应商其实提供它，在「单独设置」里为它指定。",
         "inventoryNotProvided": "模型列表未提供",
         "configureDefaults": "设置默认路由",
@@ -2390,6 +2401,7 @@
         },
         "empty": {
           "noEligible": "这个后端还没有可用供应商。",
+          "setAside": "这里的供应商在当前版本用不了。",
           "ordered": "当前顺序为空。把下面的供应商加入顺序。"
         },
         "cancel": "取消",
@@ -3188,6 +3200,7 @@
         "waiting": "已接入模型网关 · 所有供应商都在等待重试，恢复前的回合会失败",
         "interrupted": "已接入模型网关 · 没有可用供应商，下一个回合会失败",
         "noSources": "已接入模型网关 · 还没有启用任何供应商，下一个回合会失败",
+        "setAside": "已接入模型网关 · 默认路由里的供应商在当前版本用不了",
         "nothingRunnable": "已接入模型网关 · 已启用的供应商当前都不可用，下一个回合会失败"
       },
       "supplyMode": {
@@ -7905,6 +7918,7 @@
         "no_enabled_source": "没有已启用的供应商",
         "no_eligible_source": "没有能提供该模型的供应商",
         "route_unconfigured": "尚未配置路由",
+        "set_aside": "当前版本用不了",
         "source_missing": "供应商已不存在",
         "model_unsupported": "该供应商不提供此模型"
       }
@@ -9234,6 +9248,7 @@
       "noteGatewayOff": "模型网关已关闭，{{name}} 需要它才能运行",
       "noteHubDisabled": "本实例已停用模型网关，{{name}} 需要它才能运行",
       "noteNoSource": "还没有供应商为 {{name}} 提供模型。",
+      "noteSetAside": "{{name}} 的供应商在当前版本用不了。",
       "pickModelNamed": "为 {{name}} 选择模型",
       "allModels": "全部模型…",
       "recommended": "推荐",

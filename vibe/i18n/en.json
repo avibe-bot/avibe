@@ -1692,6 +1692,7 @@
         "no_enabled_source": "no provider is enabled",
         "no_eligible_source": "no provider is eligible",
         "route_unconfigured": "the route is not configured",
+        "set_aside": "Not usable in this version",
         "source_missing": "the configured provider no longer exists",
         "model_unsupported": "Model not offered by this provider",
         "native_cli_unavailable": "CLI login is not available in this process"
@@ -1721,6 +1722,8 @@
       "interrupted": "Model {model} is unavailable: {blockers}. Open Models to resolve it.",
       "credential_unreadable": "{source}: {detail}",
       "route_unconfigured": "Model {model} has no configured route. Open Models to configure one.",
+      "route_set_aside": "Model {model} can't be used right now: the provider {source} may have been set up in a newer Avibe, and this version doesn't recognize it. Updating Avibe usually brings it back, or choose another model for now.",
+      "route_set_aside_many": "Model {model} can't be used right now: the providers {source} may have been set up in a newer Avibe, and this version doesn't recognize them. Updating Avibe usually brings them back, or choose another model for now.",
       "last_upstream_failure": "Last provider error ({source}, HTTP {status}): {detail}",
       "last_upstream_failure_without_status": "Last provider error ({source}): {detail}",
       "last_connection_failure": "Last connection error ({source}): {detail}",
@@ -1733,7 +1736,8 @@
       "request_incompatible_detail": "The provider rejected this request, and switching providers will not help. The provider said: {detail}"
     },
     "blockerSeparator": ": ",
-    "blockerJoiner": ", "
+    "blockerJoiner": ", ",
+    "unnamedProvider": "Unnamed provider"
   },
   "remote_access": {
     "boundByAgent": "This computer is now bound to the avibe.bot account {email}. On other devices, open https://{host} and sign in with that account. An Agent running on this computer, such as Claude Code, asked for this, and you were not asked again here. That account owns this Avibe and can open everything in it. If it is not your account, unbind it at once: in Devices, under Connection, or with vibe remote reset in this computer's terminal.",

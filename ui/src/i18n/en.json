@@ -1377,6 +1377,8 @@
       "hubDisabledNotice": "Model Hub is disabled on this instance, so {{name}} has no model to run on.",
       "noModelSource": "No provider",
       "noModelSourceNotice": "{{name}} gets its models from Model Hub. Add a provider in Models.",
+      "providerSetAside": "Provider not usable",
+      "providerSetAsideNotice": "{{name}}'s providers aren't usable in this version.",
       "builtinBadge": "Built-in",
       "openProviderPage": "Configure provider",
       "providerOauth": "OAuth (default)",
@@ -2000,6 +2002,7 @@
           "empty": "No models",
           "unknown": "Unknown",
           "unconfigured": "No supplier",
+          "set_aside": "Not usable in this version",
           "available": "Ready",
           "partial": "Partial",
           "unavailable": "Unavailable"
@@ -2009,6 +2012,7 @@
           "summary_other": "{{count}} Agents need attention",
           "modelMissing": "No model selected",
           "routeMissing": "No provider supplies {{model}}. Pick another model, or add a provider that supplies it.",
+          "routeSetAside": "Not usable in this version",
           "degraded": "Some providers are unavailable; requests fall back to the next one",
           "waiting": "Waiting for a provider to recover",
           "interrupted": "No provider is available for this model"
@@ -2040,6 +2044,7 @@
             "waiting": "Supply unavailable for now",
             "interrupted": "No provider is available",
             "unconfigured": "No provider supplies it",
+            "setAside": "Not usable in this version",
             "unused": "No Agent uses this backend"
           },
           "emptyModels": "This backend's model list is empty",
@@ -2275,6 +2280,10 @@
           "standby": "Available · not currently supplying",
           "unavailableRetry": "Unavailable · retrying automatically after {{delay}}",
           "unavailableDue": "Unavailable · the retry is due"
+        },
+        "setAside": {
+          "unnamed": "Unnamed provider",
+          "note": "This version of Avibe can't use this provider. It may have been set up in a newer version. Its settings are kept as they are, and updating Avibe usually brings it back."
         }
       },
       "subscriptionPicker": {
@@ -2356,11 +2365,13 @@
         "preview": {
           "automatic": "After saving: follows default routing",
           "passthrough": "After saving: forwarded as is",
-          "unconfigured": "After saving: no provider supplies it"
+          "unconfigured": "After saving: no provider supplies it",
+          "set_aside": "After saving: not usable in this version"
         },
         "previewLoading": "Reading default routing…",
         "previewFailed": "Could not read default routing. Nothing has been saved. Retry, or undo this switch.",
         "draftEmpty": "No route entries in this draft.",
+        "setAside": "Not usable in this version",
         "noDefaults": "No provider in default routing lists this model. Add one that lists it or put an existing one in default routing; if your provider does serve it, choose it under Set separately.",
         "inventoryNotProvided": "Model list not provided",
         "configureDefaults": "Configure default routing",
@@ -2390,6 +2401,7 @@
         },
         "empty": {
           "noEligible": "No provider is available to this backend yet.",
+          "setAside": "The providers here aren't usable in this version.",
           "ordered": "This order is empty. Add a provider from below."
         },
         "cancel": "Cancel",
@@ -3188,6 +3200,7 @@
         "waiting": "On Model Hub · every provider is cooling down; turns fail until one recovers",
         "interrupted": "On Model Hub · supply interrupted, the next turn will fail",
         "noSources": "On Model Hub · no provider enabled yet, the next turn will fail",
+        "setAside": "On Model Hub · the providers in default routing aren't usable in this version",
         "nothingRunnable": "On Model Hub · no enabled provider can serve right now, the next turn will fail"
       },
       "supplyMode": {
@@ -7905,6 +7918,7 @@
         "no_enabled_source": "No provider is enabled",
         "no_eligible_source": "No provider can serve this model",
         "route_unconfigured": "No route configured",
+        "set_aside": "Not usable in this version",
         "source_missing": "Provider no longer exists",
         "model_unsupported": "Model not offered by this provider"
       }
@@ -9234,6 +9248,7 @@
       "noteGatewayOff": "Model Hub is off. {{name}} needs it to run.",
       "noteHubDisabled": "Model Hub is disabled on this instance. {{name}} needs it to run.",
       "noteNoSource": "No provider supplies {{name}} yet.",
+      "noteSetAside": "{{name}}'s providers aren't usable in this version.",
       "pickModelNamed": "Pick a model for {{name}}",
       "allModels": "All models…",
       "recommended": "Recommended",
