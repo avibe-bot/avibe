@@ -590,7 +590,7 @@ export const SelectionQuoteToolbar: React.FC<{
   let top: number;
   if (!isTouch) {
     // Desktop has no OS selection menu — just prefer above, flip if no room.
-    top = anchorTop >= toolbarHeight + GAP + topEdge
+    top = anchorTop >= toolbarHeight + GAP + highest
       ? preferredAboveTop
       : preferredBelowTop;
   } else {

@@ -774,6 +774,15 @@ describe('chat selection action gesture lifetime', () => {
     expect(top).toBe(36);
   });
 
+  it('flips below on a desktop when the words begin behind the header', () => {
+    coarsePointer = false;
+    chatBounds = { ...defaultBounds, top: 96, bottom: 730 };
+    selectionBounds = { ...defaultBounds, top: 88, bottom: 132, height: 44 };
+    selectionLineRects = [{ ...selectionBounds, bottom: 110 }, { ...selectionBounds, top: 110 }];
+    mountToolbar();
+    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(132 + 8);
+  });
+
   it('stays over the composer on a desktop when there is no room above words that are all in view', () => {
     coarsePointer = false;
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 500 });
