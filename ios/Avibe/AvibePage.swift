@@ -133,6 +133,9 @@ final class AvibePageViewController: UIViewController, WKNavigationDelegate,
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = websiteDataStore
         configuration.applicationNameForUserAgent = userAgentSuffix
+        #if DEBUG
+        DebugLockdownMode.apply(to: configuration)
+        #endif
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init(nibName: nil, bundle: nil)
         // Not registered with `DirectWebViewRegistry`: this WebView only ever
