@@ -169,6 +169,18 @@ def test_a_second_call_shows_the_same_link_and_another_account_does_not_replace_
     assert agent.start("other@fixture.test") == 1 and "--cancel" in capsys.readouterr().err
 
 
+def test_two_starts_at_once_show_one_link(claim_peer, monkeypatch, capsys):
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == os.getpid())
+
+    def beaten(wanted):
+        agent._write(state="waiting", id="x", account=wanted, url=LINK, expires_at=claim_peer.expiry, pid=os.getpid())
+        return {"state": "ended", "code": "claim_in_progress"}
+
+    monkeypatch.setattr(agent, "_spawn", beaten)
+
+    assert agent.start(OWNER) == 0 and LINK in capsys.readouterr().out
+
+
 def _withdrawn_by(how, terminal, monkeypatch):
     if how == "cancel":
         return agent.cancel()

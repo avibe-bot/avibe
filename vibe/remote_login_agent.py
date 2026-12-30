@@ -179,14 +179,20 @@ def start(named: str) -> int:
     if (code := _standing()) is not None:
         return code
     if (saved := waiting()) is not None:
-        if saved.get("account") != wanted:
-            return _refuse("other_waiting", account=saved.get("account"))
-        print(TEXT["link"].format(**{key: saved.get(key) for key in ("account", "url")}))
-        return 0
+        return _say_waiting(saved, wanted)
     first = _spawn(wanted)
     if not first.get("url"):
+        if first.get("code") == "claim_in_progress" and (saved := waiting()) is not None:
+            return _say_waiting(saved, wanted)  # Started twice at once: there is one link, and this is it.
         return _say_end(first, wanted)
     print(TEXT["link"].format(account=wanted, url=first["url"]))
+    return 0
+
+
+def _say_waiting(saved: dict, wanted: str) -> int:
+    if saved.get("account") != wanted:
+        return _refuse("other_waiting", account=saved.get("account"))
+    print(TEXT["link"].format(**{key: saved.get(key) for key in ("account", "url")}))
     return 0
 
 
