@@ -768,7 +768,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         "  qa@harbor\n"
         '  desk@atlas  your user calls it "Atlas", your user\'s note: "Ask here about \\"visas\\""\n'
         "  lab@nord  proposed, waits for your user\n"
-        "  mia@quay  stopped: it has a new key; your user can remove it and add it again\n"
+        "  mia@quay  stopped: it has a new key; your user can add it again\n"
         "  old@reef  blocked by your user, reef is not told; your letter still goes, its answer comes without a notice"
     )
 
@@ -809,7 +809,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "already_friend", "state": "stopped", "avibe": "harbor", "address": "qa@harbor"},
         1,
-        "qa@harbor is among your user's contacts, but harbor has a new key. Your user can remove it and add it again.\n",
+        "qa@harbor is among your user's contacts, but harbor has a new key. Your user can add it again.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],

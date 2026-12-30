@@ -107,6 +107,8 @@ describe('Remote access damaged binding · Devices & Connection', () => {
       healthConnected: false,
     });
     vi.spyOn(devicesApi, 'rebindOffered').mockResolvedValue(true);
+    // Fallback tests exercise can_sign_in: false (overview answers damaged without canSignIn).
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged' });
   });
 
   afterEach(() => {
@@ -270,8 +272,7 @@ describe('Remote access damaged binding · Devices & Connection', () => {
     await waitFor(() => expect(previewSpy).toHaveBeenCalledTimes(1));
 
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText(said(zh.devices.rebind.asNewLocal.nextOrganization))).toBeTruthy();
-    expect(within(dialog).queryByText(said(zh.devices.rebind.asNewLocal.next))).toBeNull();
+    expect(within(dialog).getByText(said(zh.devices.rebind.asNewLocal.next))).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: zh.devices.rebind.asNew.localAction }));
     await waitFor(() => expect(commitSpy).toHaveBeenCalledWith('conf_org_1'));
@@ -279,7 +280,7 @@ describe('Remote access damaged binding · Devices & Connection', () => {
     const doneDialog = await screen.findByRole('dialog');
     expect(within(doneDialog).getByText(zh.devices.rebind.resetDoneTitle)).toBeTruthy();
     expect(within(doneDialog).getByText(said(zh.devices.rebind.resetDone))).toBeTruthy();
-    expect(within(doneDialog).getByText(said(zh.devices.rebind.resetDoneOrganization))).toBeTruthy();
+    expect(within(doneDialog).queryByText(/管理员|administrator/i)).toBeNull();
     expect(within(doneDialog).queryByText(zh.devices.rebind.nameBack.title)).toBeNull();
     expect(within(doneDialog).queryByRole('button', { name: zh.devices.rebind.toDevices })).toBeNull();
     expect(within(doneDialog).getAllByRole('button', { name: zh.common.close }).length).toBeGreaterThanOrEqual(1);

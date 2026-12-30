@@ -20,3 +20,6 @@ export const instanceUrl = (host: string) => `https://${host}`;
 /** Navigation state the Devices page reads once: the unbinding just finished was binding as a new
  *  computer whose Avibe was another account's, so its name stays with the original account. */
 export const NAME_WITH_ORIGINAL_ACCOUNT = 'unbindNameWithOriginalAccount';
+/** Navigation state the Devices page reads once: damaged-binding sign-in succeeded and a phone
+ *  needs to reconnect Health once. */
+export const HEALTH_RECONNECT_AFTER_SIGN_IN = 'damagedSignInHealthReconnect';

@@ -470,7 +470,7 @@ def test_valid_browser_return_before_grant_is_not_armed(claim_peer, owner_browse
     client = ui_server.app.test_client()
     body = _start(client, origin, environ).get_json()
     claim_peer.outcomes.append((202, {"status": "pending"}, "5"))
-    url = "/remote/claim/callback?claim_id=" + body["claim_id"] + "&state=" + callback_proof(body)
+    url = "/remote/claim/callback?claim_id=" + body["claim_id"] + "&state=" + callback_proof(body) + "&return_token=" + "t" * 42 + "A"
     assert client.get(url, base_url=origin, environ_base=environ).status_code == 303
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline and not claim_peer.decisions:

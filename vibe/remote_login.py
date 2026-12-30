@@ -39,6 +39,22 @@ TEXT = {
         "An earlier attempt was cut off before the answer of avibe.bot arrived. This computer\n"
         "is not bound. A new link takes its place."
     ),
+    "again": (
+        "The saved binding of this computer is damaged or missing. If its Avibe still exists on\n"
+        "avibe.bot, you get it back by signing in with the account that owns it. The address, who\n"
+        "can open it, the workspace and the chats stay. Phones and browsers have to sign in once\n"
+        "more.\n"
+        "\n"
+        "You will get a link. Open it on any device and sign in. Then come back here: this\n"
+        "terminal shows the account and the address and asks you to confirm.\n"
+        "If you cannot sign in to that account, or the Avibe was deleted, this computer can only\n"
+        "be bound as a new one:\n"
+        "  vibe remote rebind"
+    ),
+    "again_by_hand": (
+        "The person who owns this Avibe can sign in again and keep everything. He runs this\n"
+        "by hand in a terminal on this computer; an SSH session works:\n" + COMMAND
+    ),
     "elsewhere": (
         "This command cannot bind the computer as it stands, and changed nothing. To see\n"
         "what can be done, or to finish what was started:\n"
@@ -60,6 +76,12 @@ TEXT = {
         "\n"
         "You can bind it again: use that address on this computer if it still exists, or claim\n"
         "a new one. What is left of the old binding on this computer is cleared first."
+    ),
+    "refused_by_hand": (
+        "avibe.bot refuses the binding that is left on this computer. To bind it again, by hand in\n"
+        "a terminal on this computer:\n"
+        "  vibe remote login\n"
+        "It says what clearing the old binding costs here and asks before it gives a link."
     ),
     "refused_unchanged": (
         "This does not change:\n"
@@ -97,7 +119,7 @@ def standing() -> int | None:
     # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
     remote_rebind._print_state(now, tunnel, remote_rebind._context(), reason)
     print()
-    print(TEXT["elsewhere"])
+    print(TEXT[{"needs_reentry": "again_by_hand", "binding_rejected": "refused_by_hand"}.get(now, "elsewhere")])
     return 1
 
 
@@ -118,8 +140,8 @@ def run() -> int:
         inside = remote_login_agent._inside_avibe()
         print(remote_login_agent.TEXT["inside"] if inside else TEXT["not_interactive"], file=sys.stderr)
         return 1
-    refused = state() == "binding_rejected"
-    if not refused and (code := standing()) is not None:
+    refused, again = (state() == each for each in ("binding_rejected", "needs_reentry"))
+    if not refused and not again and (code := standing()) is not None:
         return code
     if (ended := remote_login_agent.end_waiting()) is False:
         print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
@@ -131,7 +153,9 @@ def run() -> int:
         return 1
     if state() == "unanswered":
         print(TEXT["unanswered"])
-    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish)
+    if again:
+        print(TEXT["again"])
+    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish, **({"damaged": True} if again else {}))
 
 
 def _runs() -> bool:

@@ -1,6 +1,8 @@
 import { createRoot } from 'react-dom/client';
 import { createHashRouter, RouterProvider } from 'react-router-dom';
 import { ApiProvider, type WorkbenchProject, type WorkbenchSession } from '../../src/context/ApiContext';
+import { BotRosterProvider } from '../../src/context/BotRosterProvider';
+import { BotsProvider } from '../../src/context/BotsProvider';
 import { WorkbenchProjectsProvider } from '../../src/context/WorkbenchProjectsProvider';
 import { WorkbenchInboxContext } from '../../src/context/WorkbenchInboxContext';
 import { InstanceAuthorizationContext } from '../../src/context/InstanceAuthorizationContext';
@@ -56,10 +58,34 @@ const SEEDS: Record<string, Seed[]> = {
 const session = (projectId: string, seed: Seed): WorkbenchSession => ({
   id: seed.id, title: seed.title, project_id: projectId,
   scope_id: projects.find((p) => p.id === projectId)?.scope_id,
+  agent_backend: 'vibey',
   status: 'active', agent_status: seed.agent_status, pinned: false, visibility: 'foreground',
   created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
   last_active_at: '2026-01-01T00:00:00Z', metadata: {},
 } as WorkbenchSession);
+
+const toTopicRow = (row: WorkbenchSession) => {
+  const project = projects.find((p) => p.id === row.project_id);
+  const writable = project?.capabilities?.can_chat !== false;
+  return {
+    ...row,
+    scope_id: row.scope_id ?? null,
+    project_id: row.project_id ?? null,
+    title: row.title ?? null,
+    agent_id: null,
+    agent_name: null,
+    agent_backend: row.agent_backend ?? 'vibey',
+    status: row.status,
+    visibility: row.visibility ?? 'foreground',
+    pinned: Boolean(row.pinned),
+    agent_status: row.agent_status ?? 'idle',
+    partner: null,
+    sorted_at: row.last_active_at ?? row.created_at,
+    sentence: null,
+    capabilities: { can_chat: writable, can_move: writable, can_edit: writable },
+    unread: 0,
+  };
+};
 
 // One mutable store behind every read, because the product has one too. The
 // provider re-reads a single row after a status event, so a fixture that only
@@ -110,6 +136,34 @@ window.fetch = async (input) => {
   // opens a stream. A local answer without `event_stream_transport` (an older
   // Runtime) selects EventSource, which is this fixture's event transport.
   if (url.pathname === '/api/session') return reply({ remote: false });
+  if (url.pathname === '/api/config') return reply({ language: 'en' });
+  if (url.pathname === '/api/bots') return reply({ ok: true, bots: [] });
+  if (url.pathname === '/api/archived-chats') return reply({ total: 0, rows: [], next: null });
+  if (url.pathname === '/api/topic-list') {
+    const open: Record<string, { rows: ReturnType<typeof toTopicRow>[]; next: null; unread_rest: number }> = {};
+    for (const entry of url.searchParams.getAll('open')) {
+      const place = entry.split(':')[0];
+      if (place && place !== 'root') {
+        open[place] = { rows: rowsOf(place).map(toTopicRow), next: null, unread_rest: 0 };
+      }
+    }
+    return reply({
+      root: { rows: [], next: null, unread_rest: 0, total: 0, unread: 0 },
+      projects: projects.map((p) => ({ ...p, total: rowsOf(p.id).length, unread: 0 })),
+      open,
+      unread_projects: {},
+    });
+  }
+  if (url.pathname === '/api/topic-list/page') {
+    const place = url.searchParams.get('place') ?? '';
+    const list = place && place !== 'root' ? rowsOf(place).map(toTopicRow) : [];
+    return reply({ rows: list, next: null, unread_rest: 0, total: list.length, unread: 0 });
+  }
+  if (url.pathname.startsWith('/api/topic-list/row/')) {
+    const id = decodeURIComponent(url.pathname.slice('/api/topic-list/row/'.length));
+    const found = rows.get(id);
+    return found ? reply(toTopicRow(found)) : new Response('null', { status: 404 });
+  }
   if (url.pathname === '/api/projects' || url.pathname === '/api/workbench/projects-bootstrap') {
     return reply({ projects, sessions: {} });
   }
@@ -126,6 +180,7 @@ export function Fixture() {
     remote: false, instanceKind: null, instanceRole: 'owner',
     capabilities: { ...OWNER_INSTANCE_CAPABILITIES, can_manage_projects: false },
   }}><ToastContext.Provider value={{ showToast: noop }}><ApiProvider><UnsavedChangesProvider>
+    <BotRosterProvider><BotsProvider>
     <WorkbenchProjectsProvider><WorkbenchInboxContext.Provider value={{
       inboxSessions: [], unreadBySession: {}, totalUnread: 0, unreadSessions: 0,
       badgeTotal: 0, nextCursor: null, feedStatus: 'loaded',
@@ -137,6 +192,7 @@ export function Fixture() {
         <main id="app-shell-scroll" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 md:hidden" data-testid="mobile-tree"><ProjectsPage /></main>
       </div>
     </WindowManagerContext.Provider></WorkbenchInboxContext.Provider></WorkbenchProjectsProvider>
+    </BotsProvider></BotRosterProvider>
   </UnsavedChangesProvider></ApiProvider></ToastContext.Provider></InstanceAuthorizationContext.Provider>;
 }
 

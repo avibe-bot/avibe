@@ -79,6 +79,30 @@ TEXT = {
         "The record of this computer's binding is damaged, so it cannot be bound again\n"
         "as it is. It can be bound as a new computer."
     ),
+    "needs_reentry_again": (
+        "The saved binding of this computer is damaged or missing. To get the same Avibe back, do\n"
+        "not go on here: press Enter at the question below, then run\n"
+        "  vibe remote login\n"
+        "\n"
+        "Go on here only if you cannot sign in to the account that owns it, or if that Avibe was\n"
+        "deleted. This computer is then bound as a new one."
+    ),
+    "again_other": (
+        "What was confirmed at avibe.bot is not the Avibe this computer had, so nothing on this\n"
+        "computer changed. If you made a new Avibe there, it stays there without a computer.\n"
+        "To try again, sign in with the account that owns the old one:\n"
+        "  vibe remote login\n"
+        "If the old Avibe no longer exists, bind this computer as a new one:\n"
+        "  vibe remote rebind"
+    ),
+    "again_other_account": (
+        "The Avibe this computer had is not under {email}. Nothing changed. Sign in with the\n"
+        "account that owns it:\n"
+        "  vibe remote login"
+    ),
+    "again_health": (
+        "On your iPhone, connect Health once more. The Health data already on this computer stays."
+    ),
     "stale_attempt_note": "Binding as a new computer clears that record.",
     "reset_title": "Bind as a new computer",
     "reset_intro": (
@@ -397,6 +421,7 @@ STATE_LABELS = {
     "resetting": "a reset is unfinished",
     "reset_repair_required": "a reset cannot finish",
     "damaged": "the binding record on this computer is damaged",
+    "needs_reentry": "the saved binding on this computer is damaged or missing",
 }
 
 # Each link-step refusal maps to one sentence. Codes are the local allowlist
@@ -1099,7 +1124,10 @@ def _offer_keep_binding(view: dict) -> dict | None:
 
 
 def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, deleted: bool = False,
-          finish: Callable[[str, str], int] | None = None) -> int:
+          finish: Callable[[str, str], int] | None = None, damaged: bool = False) -> int:
+    """``damaged``: signing in again for the Avibe this computer had; what is asked is said by the caller."""
+    import socket
+
     from vibe import personal_claims
 
     accepted = False
@@ -1111,6 +1139,8 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     def confirm(email: str, hostname: str, organization: str = "", shared: bool = False, replaces: str = "") -> bool:
         nonlocal accepted
         print()
+        if damaged and replaces == socket.gethostname():
+            replaces = ""  # As far as anybody can say it is this very computer.
         more = "".join((TEXT["link_replaces"].format(computer=replaces) if replaces else "",
                         TEXT["link_organization"].format(organization=organization) if organization else "",
                         TEXT["link_shared"] if shared else ""))
@@ -1130,9 +1160,10 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     if after_reset:
         _say("name_back_deleted" if deleted else "name_back", old=ctx.host or TEXT["old_name"])
         print()
-    _say("link_intro")
+    if not damaged:
+        _say("link_intro")
     try:
-        view = personal_claims.run_link(show_link=show, confirm=confirm, locale="en")
+        view = personal_claims.run_link(show_link=show, confirm=confirm, locale="en", **({"damaged": True} if damaged else {}))
     except KeyboardInterrupt:
         print()
         state = read_state()[0]
@@ -1152,14 +1183,18 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     if state == "bound":
         _say("bound", host=view["hostname"], email=view["account"]["email"])
         if finish is not None:
-            return finish(view["hostname"], view["account"]["email"])
+            ended = finish(view["hostname"], view["account"]["email"])
+            if view.get("health_reconnect"):
+                print()
+                _say("again_health")  # Last: on the iPhone it needs the address to open.
+            return ended
         _say("bound_sign_in" if read_state()[1] else "tunnel_not_running")
         if not after_reset:
             print()
             _say("name_back_pointer")
         return 0
     if state == "declined":
-        _say("link_declined")
+        _say("again_other" if code == "other_avibe" else "link_declined")
         return 1
     if code == "already_bound":
         _say("already_bound")
@@ -1168,6 +1203,9 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         from vibe.personal_claim_client import confirming_email
 
         email = confirming_email(view.get("confirming_account_email"))
+        if damaged and email:
+            _say("again_other_account", email=email)
+            return 1
         _say("refused_other_account", email=email, port=ctx.port) if email else _say("refused_unexplained")
         return 1
     if code in LINK_REFUSALS:
@@ -1333,6 +1371,8 @@ def _from_state(ctx: _Context, state: str, tunnel: bool, reason: str | None, *, 
         return _after_reset_offer(ctx, _offer_unbind(ctx) if state == "bound" else _offer_reset(ctx))
     if state == "damaged":
         return _after_reset_offer(ctx, _offer_reset(ctx, intro=TEXT["damaged_note"], bound=ctx.bound))
+    if state == "needs_reentry":
+        return _after_reset_offer(ctx, _offer_reset(ctx, intro=TEXT["needs_reentry_again"]))
     if state == "unpaired":
         return _link(ctx, after_reset=False)
     # A state this command does not know is not a reason to reset or to bind.

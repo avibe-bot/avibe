@@ -4539,7 +4539,7 @@
     "remoteCredentialsCorrupt": {
       "title": "Remote access has stopped",
       "body": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
-      "hint": "On that computer, open Avibe and bind it again under Settings · Devices; its workspace and chats stay."
+      "hint": "On that computer, open Avibe and sign in again under Settings · Devices; its workspace and chats stay."
     }
   },
   "errors": {
@@ -7406,6 +7406,8 @@
       "activityRecovery": "Recovered activity",
       "showIntent": "Page action",
       "harness": "From agent",
+      "ownPlan": "The agent's plan",
+      "reminder": "System reminder",
       "from": "From",
       "vault": "From Vault",
       "vaultProvided": "Secret provided",
@@ -7925,6 +7927,16 @@
     },
     "pendingSend": {
       "sending": "Sending…"
+    },
+    "aloud": {
+      "read": "Read aloud",
+      "stop": "Stop",
+      "waiting": "About to read",
+      "speaking": "Reading aloud",
+      "usedUp": "Used up for this month. Back on {{date}}",
+      "failed": "It was not read. Tap again",
+      "recording": "You are recording. Tap again after",
+      "nothing": "Nothing here to read aloud"
     }
   },
   "vaults": {
@@ -9697,7 +9709,14 @@
       "deny": "Don't allow",
       "saveFailed": "Couldn't save your choice. Try again.",
       "settingTitle": "Voice input",
-      "settingDescription": "A third-party AI speech service turns what you say into text; avibe.bot doesn't keep your recordings. Applies to your account on this Avibe."
+      "settingDescription": "A third-party AI speech service turns what you say into text; avibe.bot doesn't keep your recordings. Applies to your account on this Avibe.",
+      "both": {
+        "title": "Turn on voice?",
+        "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation. When you tap “Read aloud”, that message’s text goes to the same service to be turned into speech; it can contain personal content such as health data.",
+        "details": "Recordings and text go through avibe.bot to Alibaba Cloud Model Studio (Singapore), where they are turned into text and tidied, or turned into speech. avibe.bot keeps neither. The provider keeps them for a while; see the privacy policy. You can change this anytime in Settings › General.",
+        "settingTitle": "Voice",
+        "settingDescription": "A third-party AI service turns what you say into text and reads messages aloud; avibe.bot keeps neither. Applies to your account on this Avibe."
+      }
     }
   },
   "mcpHub": {
@@ -10081,8 +10100,16 @@
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
         "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
-        "damagedBodyOrganization": "The saved binding is damaged or missing. After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
-        "damagedAction": "Go to Bind again"
+        "damagedBodyOrganization": "The saved binding is damaged or missing. Your workspace and chats stay.",
+        "damagedAction": "Go to Bind again",
+        "signInLead": "You need to sign in again",
+        "signInBody": "This computer's saved binding is damaged or missing. After you sign in again, the address, who can open it, and your workspace and chats stay as they are; phones and browsers need to sign in once more.",
+        "signInBodyOrganization": "This computer's saved binding is damaged or missing, and the owner of this Avibe needs to sign in again. After signing in, the address, who can open it, and your workspace and chats stay as they are; phones and browsers need to sign in once more.",
+        "signInAction": "Sign in again",
+        "signInOpenAgain": "Open sign-in page again",
+        "signInFinishing": "Finishing sign-in…",
+        "signInClearAction": "Can't sign in to the original account? Clear the binding and start as a new computer",
+        "healthReconnect": "Reconnect Health on your iPhone once; your previous data stays."
       },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
       "appRelayPageTunnel": "The App is connected over the relay ({{ms}}); this page is still on the Cloudflare tunnel.",
@@ -10116,6 +10143,15 @@
         "inProgress": "Another request to bind this computer is already open. Finish or cancel that one first.",
         "unknown": "avibe.bot did not complete this request. Nothing was bound. (code: {{code}})",
         "linkRequiredHere": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there."
+      },
+      "done": {
+        "title": "This computer is bound",
+        "body": "{{host}} is now this computer's address. Once remote access is connected, open it on another device and sign in as {{email}}.",
+        "replaces": "This address was on {{computer}}. That computer can no longer be opened remotely. Its conversations and files stay on it.",
+        "shared": "Everyone else with access to this address can now open this computer and see what is in it.",
+        "organization": "This Avibe belongs to the organization {{organization}}. Its administrators see it in the Console at avibe.bot and can delete it.",
+        "alone": "For now, only you can open this address.",
+        "replacesPerhaps": "This address was on {{computer}}. If that was a different computer, it can no longer be opened remotely. Its conversations and files stay on it."
       }
     },
     "list": {
@@ -10581,14 +10617,15 @@
         "whosePlain": "The Avibe this computer is bound to belongs to another account.",
         "refusedLead": "avibe.bot did not accept this deletion: the key this computer keeps no longer works.",
         "damagedLead": "The saved binding on this computer is damaged or missing, so it can't be restored.",
+        "damagedSignInLead": "The saved binding on this computer is damaged or missing. After clearing, the old address stays with the original account; signing in to that account brings it back.",
         "localAction": "Clear this computer's binding only"
       },
       "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
       "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
-      "damagedBeforeActionOrganization": "After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
+      "damagedBeforeActionOrganization": "Your workspace and chats stay.",
+      "signInOtherAvibe": "A different Avibe was confirmed on avibe.bot, so nothing changed. Try again.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
-      "resetDoneOrganization": "Ask your organization's administrator to bind this computer again.",
       "nameBack": {
         "title": "Taking the old address back",
         "exists": "If the old Avibe still exists, you can use {{old}} on this computer again: turn on remote access, sign in with the account that owns it, and choose to use an address you already have. The people with access keep it. If the address opens another computer now, that computer can no longer be opened remotely afterwards.",
@@ -10615,8 +10652,7 @@
       "asNewLocal": {
         "title": "Clear this computer's binding only?",
         "untouched": "This step changes nothing at avibe.bot.",
-        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot.",
-        "nextOrganization": "After clearing it, ask your organization's administrator to bind this computer again."
+        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot."
       }
     },
     "notice": {
@@ -11093,7 +11129,7 @@
         "notMine": "{{avibe}} is not mine",
         "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
         "notMineFriendHint": "It stays in your contacts, among the others you added.",
-        "keyChanged": "This Avibe has another key, and letters with it have stopped. You may have reinstalled it, or somebody may be posing as it."
+        "keyChanged": "This Avibe has another key, and letters to it have stopped. You may have reinstalled it, or somebody may be posing as it."
       },
       "gone": {
         "subtitle": "You said that this one is not yours.",
@@ -11226,7 +11262,7 @@
       "inviteHint": "Give a friend or colleague one of your Bots' addresses, and they can write to it. You can also tap \"Add\" and enter their address.",
       "myOtherAvibe": "My other Avibe",
       "row": {
-        "stopped": "Its key changed; letters have stopped",
+        "stopped": "Its key changed; letters to it have stopped",
         "paused": "Paused",
         "dealingWithTime": "Writing with {{partner}} · {{time}}",
         "dealing": "Writing with {{partner}}",
@@ -11247,7 +11283,7 @@
         "addressLabel": "Address",
         "keyLabel": "Mail key",
         "keySince": "Unchanged since {{date}}",
-        "keyStoppedShort": "Its key changed; letters have stopped.",
+        "keyStoppedShort": "Its key changed; letters to it have stopped.",
         "addedByOwner": "{{date}}, added by you",
         "addedByBot": "{{date}}, added by {{bot}}",
         "addedByThem": "{{date}}, requested by them, approved by you",
@@ -11255,7 +11291,8 @@
         "addedByBotNoDate": "Added by {{bot}}",
         "addedByThemNoDate": "Requested by them, approved by you",
         "ownUnknown": "Only that Avibe knows what it is doing or waiting on.",
-        "stoppedNotice": "Its key changed, so letters have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Remove from Contacts\" and add it again.",
+        "stoppedNotice": "It has a new key. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, choose \"Add again\". Until then, letters to it are stopped, and letters from it are kept under Strangers.",
+        "addAgain": "Add again",
         "edit": "Edit name and note",
         "remove": "Remove from Contacts",
         "removing": "Removing…",
@@ -11408,15 +11445,29 @@
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
           "avibe": "From another Avibe, not in Contacts",
-          "new_key": "A Bot wrote to it before, but its key has changed"
+          "new_key": "Its key has changed"
         },
         "facts": {
-          "new_key": "{{partner}} wrote to it before, but its key has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
+          "new_key": "The key of this address has changed, and somebody else may be writing. So for now it is kept here like a stranger’s letter, and {{partner}} was not woken."
         },
         "add": "Add to Contacts",
         "block": "Block",
         "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side gets no notice.",
         "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
+        "blocking": {
+          "title": "Block {{who}}?",
+          "titleWhole": "Block the Avibe {{avibe}}?",
+          "text": "Its letters go straight to Junk from now on. The other side is not told.",
+          "report": "Also report this letter",
+          "reportSends": "Sends this letter’s subject and text, the sender’s address and your Avibe’s name to the Avibe team. Attachments are not sent. The other side gets no notice.",
+          "andReport": "Block and report",
+          "unsent": "Blocked, but the report was not sent.",
+          "tryAgain": "Try again",
+          "usedUp": "Blocked.",
+          "usedUpWhy": "You have used up today’s reports, so this one was not sent.",
+          "done": "Blocked",
+          "doneReported": "Blocked and reported"
+        },
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {

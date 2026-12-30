@@ -6362,3 +6362,21 @@ def test_cli_stop_forgets_the_record_of_an_opencode_server_that_already_exited(t
     # Nothing was running, so the stop reports no OpenCode stop.
     assert cli._stop_opencode_server() is False
     assert list(records.iterdir()) == []
+
+
+@pytest.mark.parametrize("ensured,fetched", [({"ok": True}, 1), ({"ok": False, "reason": "busy"}, 0)])
+def test_prepare_has_the_new_engine_here_before_the_installer_starts_the_new_version(monkeypatch, ensured, fetched):
+    """The older Avibe that still runs answers for its own engine only."""
+    from vibe import api
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
+
+    calls = []
+
+    def fetch(manager):
+        calls.append(manager)
+        raise OSError("disk full")  # Never a failure of the installation.
+
+    monkeypatch.setattr(api, "ensure_model_hub_engine_installed", lambda **_kwargs: ensured)
+    monkeypatch.setattr(EngineRuntimeManager, "fetch_packaged_archive", fetch)
+    assert cli._ensure_model_hub_engine_during_prepare() == ensured
+    assert len(calls) == fetched

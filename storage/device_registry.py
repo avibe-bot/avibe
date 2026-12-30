@@ -90,6 +90,34 @@ def retire_binding(binding, *, epoch=None, now):
         conn.execute(sessions.delete().where(sessions.c.binding == binding))
 
 
+def retire_every_binding(name, *, now, successor):
+    """Retire a binding whose own name cannot be computed any more: whatever this home still files under one.
+
+    ``name`` stands for it, so that remote endpoints which no session accounts for are stopped too. The pairing
+    epochs that its browser key and its browser channel still say are retired with it, never the ``successor``'s.
+    """
+    epochs = set()
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        filed = {binding for column in (sessions.c.binding, links.c.binding, account_refs.c.cookie_binding)
+                 for binding in conn.scalars(select(column).distinct())}
+        if device_channel_release.SHIPS_V1:
+            from storage import browser_channel_lifecycle, device_channel_registry as channel
+
+            filed |= set(conn.scalars(select(channel.links.c.binding).where(channel.links.c.revoked_at.is_(None)).distinct()))
+            from vibe.browser_channel_identity import registered_epoch
+
+            if account := browser_channel_lifecycle.read(conn):
+                filed.add(account.scope[1])
+                epochs.add(account.scope[2])
+            epochs.add(registered_epoch())
+        device_proofs.end(conn, now)
+    for binding in sorted(filed) + [name]:
+        retire_binding(binding, now=now)
+    for epoch in epochs - {None, successor}:
+        retire_binding(name, epoch=epoch, now=now)
+
+
 def registered(conn, binding, subject, sid, now):
     """Whether this instance holds a live row for this binding, subject, and session id."""
     return (

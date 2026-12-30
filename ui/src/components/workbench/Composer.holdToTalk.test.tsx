@@ -418,6 +418,8 @@ describe('what the composer shows', () => {
     rerender(view());
     fireEvent.click(screen.getByRole('button', { name: en.voice.retry }));
     expect(hookMock.retry).toHaveBeenCalledTimes(1);
+    // It lies over the box's own controls, and like them a finger resting on it selects nothing.
+    expect(screen.getByRole('button', { name: en.voice.send }).closest('.select-none')).not.toBeNull();
     fireEvent.click(screen.getByRole('button', { name: en.voice.send }));
     expect(hookMock.sendLocked).toHaveBeenCalledTimes(1);
   });

@@ -15,8 +15,9 @@ import type { UseQuietMailState } from '../letters/useQuietMail';
 import { useSendDecision } from '../letters/useSendDecision';
 import { useThread, useThreads } from '../letters/useThreads';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
-import { formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, ownPartnerLabel, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
+import { blocksWholeAvibe, formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, ownPartnerLabel, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import type { MailSelection } from './mailRoute';
+import { BlockLetterDialog, type BlockedWho } from './threads/BlockLetterDialog';
 import { ThreadsPageView } from './threads/ThreadsPageView';
 import { ThreadView } from './threads/ThreadView';
 import type { MailParty, MailThread, MailThreadRow } from './threads/threadsModel';
@@ -185,6 +186,7 @@ function OpenThread({ letterId, onThreadId, selection, fromInbox = false, now, i
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [unfolded, setUnfolded] = useState(false);
   const [failed, setFailed] = useState<{ message: string; box: MailThread['box'] } | null>(null);
+  const [blocking, setBlocking] = useState<{ n: number; open: boolean; letter: string; address: string; who: BlockedWho } | null>(null);
   const busy = useRef(false);
   const onBack = isDesktop ? undefined : onCloseLetter;
   const title = fromInbox ? t('workbench.inbox.title') : t('contacts.mail.title');
@@ -314,17 +316,41 @@ function OpenThread({ letterId, onThreadId, selection, fromInbox = false, now, i
         onDecide={(id, answer, from) => void send.decide(thread.letters.find((letter) => letter.id === id), answer, from)}
         deciding={send.deciding}
         changedLetterId={send.changedLetterId}
-        onBlock={last && thread.blockable ? () => void act(async () => {
-          const done = await friends.blockFriend(last);
-          if (done.ok && !fromInbox) onCloseLetter(); // It lies in 垃圾箱 now, with all of his.
-          return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'block', timedOut: done.timedOut }) };
-        }) : undefined}
+        // Of a stranger at another Avibe the question says how much is blocked, and that depends on who stands in Contacts: not before they are read.
+        onBlock={last && thread.blockable && (friends.loaded || thread.about?.kind !== 'stranger') ? ({ kind, address }) => {
+          const avibe = address.split('@').pop() ?? '';
+          setFailed(null);
+          setBlocking((was) => ({
+            n: (was?.n ?? 0) + 1, open: true, letter: last, address,
+            who: kind === 'stranger' && blocksWholeAvibe({ address, avibe }, friends.friends) ? { avibe } : { address },
+          }));
+        } : undefined}
         // To a partner who was removed nothing can be handed over; others of the same sender may be for somebody who is here.
         partnerGone={partnerGone}
         onNotJunk={last && thread.box === 'junk' && bot && botForHandle(bot) ? () => notJunk(last, 'thread') : undefined}
         // Only against a judgement that can be wrong. Not of whom he has blocked himself, nor of a virus.
         onNotJunkAll={last && thread.box === 'junk' && bot && thread.reason && isJudgedJunk(thread.reason) ? () => notJunk(last, 'all') : undefined}
       />
+      {blocking ? (
+        <BlockLetterDialog
+          key={blocking.n}
+          open={blocking.open}
+          who={blocking.who}
+          // The one he was asked about: by now somebody else may have written the newest letter.
+          blocked={thread.box === 'junk' && thread.reason === 'blocked' && thread.about?.address === blocking.address}
+          onBlock={async () => {
+            const done = await friends.blockFriend(blocking.letter);
+            if (!done.ok) void refresh(); // Where the answer was lost, what is read now shows whether it was done.
+            return done;
+          }}
+          onReport={() => friends.reportLetter(blocking.letter)}
+          onClose={(blocked) => {
+            // It lies in 垃圾箱 now, with all of his.
+            if (blocked && !fromInbox) onCloseLetter();
+            else setBlocking({ ...blocking, open: false });
+          }}
+        />
+      ) : null}
     </>
   );
 }

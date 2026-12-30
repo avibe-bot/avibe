@@ -66,7 +66,8 @@ export interface ThreadViewProps {
   onTalk?: (letterId: string) => void;
   /** `false`: he is not in Contacts by this alone. */
   onAddPerson?: (address: string) => void | Promise<boolean>;
-  onBlock?: () => void;
+  /** `who`: the one who wrote the newest letter that came. */
+  onBlock?: (who: MailParty) => void;
   onNotJunk?: () => void;
   /** Everything of this sender that lies there for the same reason. */
   onNotJunkAll?: () => void;
@@ -1021,7 +1022,7 @@ export function ThreadView({
   // What is said of a stranger is true of this one: he is not in Contacts, one that waits for proof is in Contacts and says why it lies here, a mail without a sender says so.
   if (strange && !warned) {
     if (waits) sentences.push(t('contacts.mailFriends.strangers.outside.facts.waits', { partner }));
-    else if (nobody) sentences.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner }));
+    else if (nobody && about.kind !== 'stranger') sentences.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner })); // Another Avibe always has an address.
     else if (oursIn) status.push(t('contacts.mail.thread.notInContacts')); // Whom our partner has written to may well wake it.
     else sentences.push(t('contacts.mail.thread.stranger'));
   }
@@ -1040,7 +1041,7 @@ export function ThreadView({
     else if (thread.reason) status.push(t(senderReasonKey(thread.reason), { name: about.address, domain: aboutDomain }));
   }
   // Somebody he knows, or somebody posing as him: how to make sure.
-  if (strange && (posing || waits)) sentences.push(t('contacts.mailFriends.strangers.askElsewhere'));
+  if (strange && (posing || waits || thread.reason === 'new_key')) sentences.push(t('contacts.mailFriends.strangers.askElsewhere'));
   if (thread.deleteOn) status.push(t('contacts.mail.thread.deletedOn', { day: dayOf(thread.deleteOn, now, t) }));
   // The short facts, joined as the language joins them.
   const statusLine = status.reduce((all, each) => (all ? t('contacts.mail.thread.statusJoin', { first: all, second: each }) : each), '');
@@ -1094,7 +1095,7 @@ export function ThreadView({
           size="sm"
           className={clsx(!even && 'text-muted', CARD_BUTTON, alone && '-ml-4 md:-ml-3')}
           data-thread-act="block"
-          onClick={onBlock}
+          onClick={() => onBlock(about)}
         >
           <Ban aria-hidden="true" />
           {t('contacts.mailFriends.strangers.block')}

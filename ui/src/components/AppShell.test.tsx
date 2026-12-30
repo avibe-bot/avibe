@@ -10,6 +10,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
 import {
   closeSettingsOverlay,
+  settingsOverlayOpenState,
   settingsOverlayStateForOrigin,
   useSettingsFocusHandoff,
   useSettingsOverlayOrigin,
@@ -478,6 +479,29 @@ describe('AppShell macOS login session notice', () => {
       box.mockRestore();
       sheet.remove();
     }
+  });
+
+  it('is not asked for by who may not manage the instance, and is once they may', async () => {
+    api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'stale_login_session' });
+    instanceAuth.capabilities.can_manage_instance = false;
+    const page = () => (
+      <MemoryRouter initialEntries={['/inbox']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/inbox" element={<div>inbox</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    );
+    render(page());
+    await screen.findByText('inbox');
+    await act(async () => { await Promise.resolve(); });
+    expect(api.getMacOSLoginSessionStatus).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+    cleanup();
+    instanceAuth.capabilities.can_manage_instance = true;
+    render(page());
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('errors.stale_login_session'));
   });
 
   it('rechecks the state while the Workbench stays visible', async () => {
@@ -2473,4 +2497,132 @@ it('transitions from /setup to /projects without hook-order errors and marks Wor
   await userEvent.click(screen.getByRole('button', { name: 'open-all-topics' }));
   expect(await screen.findByTestId('topics-place')).toBeTruthy();
   expect(screen.getByRole('link', { name: 'nav.workbench' }).className).toContain('text-mint-ink');
+});
+
+describe('AppShell desktop inner scroll', () => {
+  it.each(['/agents', '/skills', '/vaults', '/inbox'])('uses <main id="app-shell-scroll"> as the desktop scroll container on %s', async (path) => {
+    viewport.isDesktop = true;
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path={path} element={<div data-testid="inner-scroll-page" />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByTestId('inner-scroll-page')).toBeTruthy();
+    const main = document.getElementById('app-shell-scroll');
+    expect(main).toBeTruthy();
+    expect(main?.tabIndex).toBe(-1);
+    expect(main?.className).toContain('outline-none');
+    expect(main?.className).toContain('overflow-y-auto');
+    expect(main?.className).not.toContain('md:overflow-visible');
+    expect(main?.parentElement?.className).not.toContain('md:overflow-visible');
+    expect(document.documentElement.hasAttribute('data-desktop-shell-scroll')).toBe(true);
+  });
+
+  it('keeps <main> as the desktop scroller and preserves scrollTop when inline or standalone Settings opens and closes over /skills', async () => {
+    viewport.isDesktop = true;
+    const SkillsSurface = () => {
+      const location = useLocation();
+      const navigate = useNavigate();
+      return (
+        <div data-testid="skills-surface">
+          <button
+            type="button"
+            onClick={() => navigate('/settings/general', { state: settingsOverlayOpenState(location) })}
+          >
+            open-settings
+          </button>
+          <button type="button" onClick={() => navigate(-1)}>
+            close-settings
+          </button>
+        </div>
+      );
+    };
+
+    const { rerender } = render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/skills']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/skills" element={<SkillsSurface />} />
+              <Route path="/settings/general" element={<SkillsSurface />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByTestId('skills-surface')).toBeTruthy();
+    const main = document.getElementById('app-shell-scroll')!;
+    Object.defineProperty(main, 'scrollHeight', { configurable: true, value: 2400 });
+    Object.defineProperty(main, 'clientHeight', { configurable: true, value: 800 });
+    main.scrollTop = 640;
+    main.dispatchEvent(new Event('scroll'));
+
+    // Open inline Settings overlay over /skills.
+    await userEvent.click(screen.getByRole('button', { name: 'open-settings' }));
+    expect(main.className).not.toContain('md:overflow-visible');
+    expect(main.className).toContain('md:overflow-y-auto');
+    expect(main.parentElement?.className).not.toContain('md:overflow-visible');
+    expect(document.documentElement.hasAttribute('data-desktop-shell-scroll')).toBe(true);
+    expect(main.querySelector('[data-shell-page-pad="app"]')).toBeTruthy();
+    expect(main.scrollTop).toBe(640);
+
+    // Close Settings overlay -> exact scrollTop preserved without losing scroll container.
+    await userEvent.click(screen.getByRole('button', { name: 'close-settings' }));
+    expect(main.className).toContain('overflow-y-auto');
+    expect(main.className).not.toContain('md:overflow-visible');
+    expect(main.scrollTop).toBe(640);
+
+    // Verify standalone Settings placement over /skills also keeps <main> scrolling.
+    window.localStorage.setItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY, 'standalone');
+    try {
+      rerender(
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/skills']}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="/skills" element={<SkillsSurface />} />
+                <Route path="/settings/general" element={<SkillsSurface />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>,
+      );
+      await userEvent.click(screen.getByRole('button', { name: 'open-settings' }));
+      expect(main.className).toContain('md:overflow-y-auto');
+      expect(main.className).not.toContain('md:overflow-visible');
+      expect(main.scrollTop).toBe(640);
+    } finally {
+      window.localStorage.removeItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY);
+    }
+  });
+
+  it('leaves non-inner-scroll routes like /harness with desktop md:overflow-visible', async () => {
+    viewport.isDesktop = true;
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/harness']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/harness" element={<div data-testid="harness-surface" />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByTestId('harness-surface')).toBeTruthy();
+    const main = document.getElementById('app-shell-scroll');
+    expect(main?.tabIndex).toBe(-1);
+    expect(main?.hasAttribute('tabindex')).toBe(false);
+    expect(main?.className).toContain('md:overflow-visible');
+    expect(document.documentElement.hasAttribute('data-desktop-shell-scroll')).toBe(false);
+  });
 });

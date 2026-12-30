@@ -18,6 +18,7 @@ import clsx from 'clsx';
 import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
+import { UNSELECTABLE_CONTROLS } from '../../lib/fingerHold';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
 import { isBrowserVoiceBlockedByLockdown } from '../voice/voiceLockdown';
@@ -440,6 +441,7 @@ const reportVoiceFinalization = (
     stopToFinalMs: session.realtimeFinalAt == null || session.stoppedAt == null
       ? undefined
       : session.realtimeFinalAt - session.stoppedAt,
+    ...(session.realtime?.timings?.() ?? {}),
     retry: session.retryCount > 0,
   });
   session.reportedAttemptCount = attemptCount;
@@ -466,6 +468,7 @@ const reportVoiceInsertion = (session: VoiceRecordingSession): void => {
     stopToFinalMs: session.realtimeFinalAt == null || session.stoppedAt == null
       ? undefined
       : session.realtimeFinalAt - session.stoppedAt,
+    ...(session.realtime?.timings?.() ?? {}),
     stopToInsertionMs: session.stoppedAt == null
       ? undefined
       : Date.now() - session.stoppedAt,
@@ -2757,7 +2760,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     </>
   );
   const mediaControls = mediaEnabled && (
-    <div className="flex items-end">
+    <div className={cn('flex items-end', UNSELECTABLE_CONTROLS)}>
       {attachControl}
       {voiceControl}
     </div>
@@ -3022,7 +3025,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       {holdLayer}
       {above}
       {mediaEnabled && attachments.length > 0 && (
-        <div className="flex flex-wrap gap-2">
+        <div className={cn('flex flex-wrap gap-2', UNSELECTABLE_CONTROLS)}>
           {attachments.map((att) => (
             <div
               key={att.localId}
@@ -3079,7 +3082,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {workingSweep}
           {holdSurface}
           <div className="flex w-full min-w-0 px-1.5">{inputControl}</div>
-          <div className="flex w-full items-center justify-between gap-2">
+          <div className={cn('flex w-full items-center justify-between gap-2', UNSELECTABLE_CONTROLS)}>
             <div className="flex shrink-0 items-center gap-1">
               {voiceDiscardControl}
               {mediaEnabled && <div className="flex items-end">{attachControl}</div>}
@@ -3106,8 +3109,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {holdSurface}
           {mediaControls}
           {inputControl}
-          {sendControls}
-          {voiceDiscardControl}
+          <div className={cn('contents', UNSELECTABLE_CONTROLS)}>
+            {sendControls}
+            {voiceDiscardControl}
+          </div>
         </div>
       )}
     </div>

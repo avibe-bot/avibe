@@ -5,11 +5,11 @@ import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import {
   activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
-  signedOutFromWire, type DevicesSnapshot,
+  signedOutFromWire, signInAttemptFromWire, type DevicesSnapshot,
 } from './wire';
 import type {
   AddressState, ConnectionSetting, ConnectionState, DeviceActivity, DeviceFunction, RebindState, RenameDevice,
-  SignedOutDevice,
+  SignedOutDevice, SignInAttempt,
 } from './types';
 
 export class DevicesApiError extends Error {
@@ -151,7 +151,14 @@ export type ClaimState = {
   hostname?: string;
   disposition?: 'existing' | 'new';
   retryAfterSeconds?: number;
+  /** Bound: the account it belongs to, and what else came with the address (`ClaimDone`). */
+  email?: string;
+  organization?: string;
+  shared?: boolean;
+  replaces?: string;
+  replacesPerhaps?: boolean;
 };
+const said = (value: unknown) => (typeof value === 'string' && value ? value : undefined);
 const claimState = (body: Record<string, unknown>): ClaimState => ({
   state: typeof body.state === 'string' ? body.state : 'unknown',
   code: typeof body.code === 'string' ? body.code : undefined,
@@ -161,6 +168,11 @@ const claimState = (body: Record<string, unknown>): ClaimState => ({
   hostname: typeof body.hostname === 'string' ? body.hostname : undefined,
   disposition: body.binding_disposition === 'existing' || body.binding_disposition === 'new' ? body.binding_disposition : undefined,
   retryAfterSeconds: typeof body.retry_after_seconds === 'number' ? body.retry_after_seconds : undefined,
+  email: said((body.account as { email?: unknown } | null | undefined)?.email),
+  organization: said(body.organization),
+  shared: body.shared === true || undefined,
+  replaces: said(body.replaces),
+  replacesPerhaps: body.replaces_perhaps === true || undefined,
 });
 
 export type RenamePreview = {
@@ -313,6 +325,26 @@ export const devicesApi = {
   damagedReset: async (confirmationId: string): Promise<'unpaired' | 'resetting'> => {
     const body = await post('/api/remote-access/rebind/damaged-reset', { confirmation_id: confirmationId });
     return body.state === 'unpaired' ? 'unpaired' : 'resetting';
+  },
+
+  /** Sign-in recovery for a damaged binding (`needs_reentry` with `can_sign_in: true`). */
+  startDamagedSignIn: async (locale: string): Promise<{ claimId: string; userUrl: string; expiresAt?: string }> => {
+    const body = await post('/api/remote-access/rebind/sign-in', { locale });
+    if (typeof body.claim_id !== 'string' || typeof body.user_url !== 'string') throw new LostAnswer();
+    return {
+      claimId: body.claim_id,
+      userUrl: body.user_url,
+      expiresAt: typeof body.expires_at === 'string' ? body.expires_at : undefined,
+    };
+  },
+  damagedSignInState: async (claimId: string): Promise<SignInAttempt> => {
+    const body = await get(`/api/remote-access/rebind/sign-in/${encodeURIComponent(claimId)}`);
+    const parsed = signInAttemptFromWire(body, claimId);
+    if (!parsed) throw new LostAnswer();
+    return parsed;
+  },
+  cancelDamagedSignIn: async (claimId: string): Promise<void> => {
+    await post(`/api/remote-access/rebind/sign-in/${encodeURIComponent(claimId)}/cancel`, {});
   },
 
   /** 「解除绑定」: a single-use confirmation, then the instance takes it over (202). */

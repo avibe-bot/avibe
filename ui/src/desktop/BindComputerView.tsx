@@ -193,6 +193,9 @@ export type BindDialogProps = {
   /** `notHere`: observe again (「再看一次」), and sign in with the account the binding is under. */
   onCheckAgain?: () => void;
   onSignInOther?: () => void;
+  /** What this window cannot offer (an address of his that another computer uses, his organisation) is chosen on
+   *  Avibe's own page in the browser, which starts anew. Absent while avibe.bot or this Avibe does not offer it. */
+  onElsewhere?: () => void;
 };
 
 /** The verification steps keep the sign-in's own screens; this column only changes the way out. */
@@ -224,7 +227,7 @@ export function BindDialog(props: BindDialogProps) {
   </Dialog>;
 }
 
-function BindDialogBody({ signIn, onUpgrade, restartable = true, onCheckAgain, onSignInOther, step, account, busy = false, onNameChange, onPick, onConfirm, onSendCode, onCodeChange, onSubmitCode, onBeginSetup, onSavedCodes, onFactorStep, onPasskey, onRestart, onRecover, onUpdates, onClose }: BindDialogProps) {
+function BindDialogBody({ signIn, onElsewhere, onUpgrade, restartable = true, onCheckAgain, onSignInOther, step, account, busy = false, onNameChange, onPick, onConfirm, onSendCode, onCodeChange, onSubmitCode, onBeginSetup, onSavedCodes, onFactorStep, onPasskey, onRestart, onRecover, onUpdates, onClose }: BindDialogProps) {
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
 
@@ -290,6 +293,8 @@ function BindDialogBody({ signIn, onUpgrade, restartable = true, onCheckAgain, o
         <p className="text-xs text-muted">{t('desktopAccount.bind.takeBack')}</p>
         <div className="mt-2 flex flex-wrap gap-2">{held.map((each) => <Button key={each.prefix} variant="outline" size="sm" className="font-mono" disabled={busy} onClick={() => onPick(each.prefix)}>{each.prefix}</Button>)}</div>
       </div>}
+      {onElsewhere && (step.kind === 'name' || step.kind === 'limit') && <button type="button" disabled={busy} onClick={onElsewhere}
+        className="mt-4 text-left text-sm font-medium text-muted underline underline-offset-4 transition hover:text-foreground disabled:opacity-60">{t('desktopAccount.bind.elsewhere')}</button>}
       {actions(<Button variant="brand" disabled={busy || !ready} onClick={onConfirm}>{busy && ready ? t('desktopAccount.bind.binding') : t(step.kind === 'existing' ? 'desktopAccount.bind.confirmExisting' : 'desktopAccount.bind.confirm')}</Button>)}
     </>;
   }

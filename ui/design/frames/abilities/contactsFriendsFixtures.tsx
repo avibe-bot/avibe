@@ -281,6 +281,7 @@ export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'sto
         onOpenAllLetters={() => {}}
         onEditFriend={noopAsync}
         onRemoveFriend={noopAsync}
+        onAddAgain={() => {}}
         onBlockFriend={noopAsync}
         onBack={() => {}}
       />

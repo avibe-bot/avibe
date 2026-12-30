@@ -57,6 +57,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from config.json_time import utc_now as _utc_now
+from core.read_attribution import track_read_op
 from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import valid_record
 from storage import compatibility, session_cache, vault_snapshots
@@ -4531,25 +4532,26 @@ def run_scheduled_online_slim(
     ):
         return {"status": "disabled", "reason": "invalid_policy_days"}
     try:
-        return run_slim(
-            engine,
-            inactive_background_days=max(DEFAULT_INACTIVE_BACKGROUND_DAYS, days),
-            batch_rows=SCHEDULED_BATCH_ROWS,
-            max_batches=max_batches,
-            compact=False,
-            now=now,
-            cancel_event=cancel_event,
-            is_idle=is_idle,
-            should_stop=should_stop,
-            active_session_ids=active_session_ids,
-            on_battery=on_battery,
-            daily_limit=daily_limit,
-            min_run_interval_seconds=MIN_RUN_INTERVAL_SECONDS,
-            max_scan_chunks=max_scan_chunks,
-            max_seconds=max_seconds,
-            resumable=True,
-            backfill_older_than_days=backfill_older_than_days,
-        )
+        with track_read_op("sqlite_slimming"):
+            return run_slim(
+                engine,
+                inactive_background_days=max(DEFAULT_INACTIVE_BACKGROUND_DAYS, days),
+                batch_rows=SCHEDULED_BATCH_ROWS,
+                max_batches=max_batches,
+                compact=False,
+                now=now,
+                cancel_event=cancel_event,
+                is_idle=is_idle,
+                should_stop=should_stop,
+                active_session_ids=active_session_ids,
+                on_battery=on_battery,
+                daily_limit=daily_limit,
+                min_run_interval_seconds=MIN_RUN_INTERVAL_SECONDS,
+                max_scan_chunks=max_scan_chunks,
+                max_seconds=max_seconds,
+                resumable=True,
+                backfill_older_than_days=backfill_older_than_days,
+            )
     except _SlimDeferred as exc:
         return {"status": str(exc)}
     except (OperationalError, sqlite3.OperationalError) as exc:

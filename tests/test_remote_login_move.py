@@ -65,6 +65,16 @@ def test_an_agent_reads_from_where_it_came(claim_peer, halves, monkeypatch, caps
     assert agent.wait() == 0 and "Its address opened MacBook Pro before." in capsys.readouterr().out
 
 
+def test_an_agent_at_a_refused_binding_sends_its_user_to_the_command_that_mends_it(left, capsys):
+    calls = len(left.peer.calls)
+
+    assert agent.start("actual@fixture.test") == 1
+
+    said = capsys.readouterr().out
+    assert said.index("he has to do this himself") < said.index("  vibe remote login\n") and "vibe remote rebind" not in said[said.index("avibe.bot refuses the binding that is left"):]
+    assert len(left.peer.calls) == calls and _bound() == "inst_A" and not agent._read()
+
+
 @pytest.mark.parametrize("runs", [True, False])
 def test_an_agent_reads_it_also_when_the_waiting_half_died_while_it_started_avibe(claim_peer, halves, service, monkeypatch, capsys, runs):
     monkeypatch.setattr(remote_access, "_json_request", lambda *_a, **_k: _response())
