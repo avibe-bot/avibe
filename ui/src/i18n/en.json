@@ -10589,8 +10589,10 @@
       },
       "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
       "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
+      "damagedBeforeActionOrganization": "After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
+      "resetDoneOrganization": "Ask your organization's administrator to bind this computer again.",
       "nameBack": {
         "title": "Taking the old name back",
         "kept": "A name that is given up is kept for the account that had it for 30 days; during that time nobody else can claim it.",

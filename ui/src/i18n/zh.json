@@ -10589,8 +10589,10 @@
       },
       "damagedReason": "这台电脑保存的绑定信息坏了或丢了，只能作为一台新电脑重新绑定。",
       "damagedBeforeAction": "地址会换新的，旧地址可以试着领回。工作区和对话都在。",
+      "damagedBeforeActionOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
+      "resetDoneOrganization": "请组织的管理员再绑定一次这台电脑。",
       "nameBack": {
         "title": "把原来的名字拿回来",
         "kept": "放弃的名字会为原来的账号保留 30 天，这期间别人不能领取。",
