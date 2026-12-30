@@ -86,7 +86,6 @@ def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None
         return "web"
     for each in said:
         named = [n for n, file in enumerate(files) if _seen(each) in (file.own, _seen(os.path.basename(file.path)))]
-        named = named or [n for n, file in enumerate(files) if file.own == _unjoined(each)]  # Only where nobody has the very name: two files can differ by a joiner alone.
         if named:
             return named[0] if len(named) == 1 else "two"
     at = [os.path.join(folder or os.sep, _path(each)) for each in said if "\0" not in each]
@@ -96,7 +95,12 @@ def _leads(written: str, files: list[Enclosed], folder: str) -> int | str | None
             return same[0] if len({files[n].real for n in same}) == 1 else "two"
     # Another way to it: by the same name, or from a folder that was opened for this mail anyway. Nothing else of this computer is touched.
     near = {_key(each) for each in (folder or os.sep, *(os.path.dirname(form) for file in files for form in (file.path, file.real)))}
-    return next((n for path in at for n, file in enumerate(files) if (_key(os.path.dirname(path)) in near or _key(os.path.basename(path)) == _key(os.path.basename(file.path))) and _same(path, file.path)), None)
+    found = next((n for path in at for n, file in enumerate(files) if (_key(os.path.dirname(path)) in near or _key(os.path.basename(path)) == _key(os.path.basename(file.path))) and _same(path, file.path)), None)
+    if found is not None:
+        return found
+    # Last, for it is no name that anybody has here: as the mail calls it. Two files can differ by a joiner alone.
+    named = [n for n, file in enumerate(files) if file.own in map(_unjoined, said)]
+    return named[0] if len(named) == 1 else "two" if named else None
 
 
 def _places(text: str) -> list[tuple[int, int, str, str]] | None:

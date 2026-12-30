@@ -169,7 +169,7 @@ def _friends_section(friends):
             "friend": "",
             "waiting_for_user": "proposed, waits for your user",
             "stopped": "stopped: it has a new key; your user can remove it and add it again",
-            "blocked": f"blocked by your user, {avibe} is not told; your letter still goes, its answer comes without a notice",
+            "blocked": f"blocked by your user, {avibe} is not told" + ("; your letter still goes, its answer comes without a notice" if can_write and it.get("goes") else ""),
         }.get(state, str(state))
         said = [each for each in (desc, _his_name(it, "")) if each]
         lines.append("  " + "  ".join([addr, *([", ".join(said)] if said else [])]))

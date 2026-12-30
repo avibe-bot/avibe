@@ -517,7 +517,7 @@ _MENTIONS = {
 }
 
 
-#: Where nothing but the form is wrong. Never beside "Add --file": what goes along is his to say.
+#: Where every place has been looked at and nothing but the form is wrong. Not where a path may be of a file that was never given: what goes along is his to say.
 _MEND = " Mend the mail, not your user's file, and send it again with every --file; your user need not be asked."
 
 
@@ -531,7 +531,7 @@ def _mentions(places) -> str:
     if "bare" in found:
         return (f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. "
                 "The usual causes: a title on a picture or link, bold or code in the words of a picture, a table row with a cell too many, a list number like 01. (write 01\\.). What has to stand as it is goes into a block of code." + _MEND)
-    return "Not sent, and nothing is kept. " + " ".join(_MENTIONS[why].format(what=" | ".join(what)) for why, what in found.items()) + (_MEND if found and found.keys() <= {"title", "no_link", "tangled"} else "")
+    return "Not sent, and nothing is kept. " + " ".join(_MENTIONS[why].format(what=" | ".join(what)) for why, what in found.items()) + (_MEND if found.keys() == {"title"} else "")
 
 
 def _beside(payload: dict[str, Any]) -> str:

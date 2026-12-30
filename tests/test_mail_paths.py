@@ -153,6 +153,21 @@ def test_of_two_files_that_differ_by_a_joiner_the_very_name_is_meant(desk):
     assert mail_paths._leads("👩\u200d💻.png", files, str(desk)) == 1
 
 
+def test_the_very_path_comes_before_a_name_that_only_looks_like_it(desk):
+    (desk / "👩\u200d💻.png").write_bytes(PNG)
+    (desk / "link.png").symlink_to(desk / "👩\u200d💻.png")
+    upload = mail_paths.Enclosed("👩💻.png", "👩💻.png", str(desk / "7f3a.png"))
+    link = mail_paths.Enclosed("link.png", "link.png", str(desk / "link.png"), os.path.realpath(desk / "link.png"))
+    assert mail_paths._leads("👩\u200d💻.png", [upload, link], str(desk)) == 1
+    assert mail_paths._leads("👩\u200d💻.png", [upload], str(desk / "elsewhere")) == 0
+
+
+@pytest.mark.parametrize("text", ["[plan](my plan.pdf)", "[plan](/w/my plan.pdf)", "![[x](/w/s.pdf)](https://a.example/i.png)"])
+def test_nobody_is_sent_past_its_user_with_a_file_that_was_not_given(out, desk, text):
+    code, said = out.send(text)
+    assert code == 1 and said.startswith("Not sent") and "need not be asked" not in said and not out.relay.amazon
+
+
 def test_a_title_and_a_missing_file_stand_in_one_refusal(out, desk):
     code, said = out.send('![x](p.png "Our plan")')
     assert code == 1 and '"Our plan": a title of a link or a picture is not shown.' in said and "p.png: no file of this mail. Add --file" in said and not out.relay.amazon
