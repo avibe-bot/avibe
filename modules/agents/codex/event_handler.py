@@ -13,12 +13,12 @@ import tempfile
 from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Collection, Mapping
+from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping
 
 from vibe.i18n import t as i18n_t
 from core.agent_output import Narration, Reply, ToolActivity, emit_output
 from core.backend_failure import emit_backend_failure
-from core.closing_slip import DRAWN
+from core.closing_slip import DRAWN, Drawn
 from core.message_output import MessageOutput
 from core.citations import (
     CitationBundle,
@@ -279,12 +279,12 @@ class CodexEventHandler:
         pending_text, citations = await self._register_citations(
             pending_text, params, tracked_request
         )
-        drawn = self._generated_images(params, tracked_request)
-        result_text = self._append_generated_images(pending_text, drawn, tracked_request)
+        drawn = self._drawn(pending_text, params, tracked_request)
+        result_text = drawn.below(drawn.said) if drawn else pending_text
         if drawn and (getattr(tracked_request.context, "platform_specific", None) or {}).get("speaks_by_send") is True:
             # Nobody reads that text there. What was drawn is shown all the same (``core.closing_slip``).
             output = tracked_request.output
-            tracked_request.output = replace(output, metadata={**output.metadata, DRAWN: self._append_generated_images(None, drawn, tracked_request)})
+            tracked_request.output = replace(output, metadata={**output.metadata, DRAWN: drawn})
         self._agent._turn_registry.pop_turn(turn_id)
         if pending and (pending[0] or "").strip():
             _, pending_parse_mode = pending
@@ -783,24 +783,25 @@ class CodexEventHandler:
             return error.get("message", "Unknown error")
         return str(error)
 
-    def _generated_images(self, params: dict[str, Any], request: AgentRequest) -> list[Path]:
-        """What this Turn has drawn, the oldest first."""
+    def _drawn(self, text: str | None, params: dict[str, Any], request: AgentRequest) -> Drawn | None:
+        """What this Turn has drawn, the oldest first, and its last message."""
         self._claim_generated_image_snapshot(params, request)
         turn_id = self._extract_turn_id(params)
-        snapshot = self._image_snapshots_by_turn.pop(turn_id, None) if turn_id else None
+        if not turn_id:
+            return None
+
+        snapshot = self._image_snapshots_by_turn.pop(turn_id, None)
         if snapshot is None:
-            return []
+            return None
         thread_id, before = snapshot
 
         current = self._list_generated_images(thread_id)
-        return sorted(
+        generated = sorted(
             (path for path, signature in current.items() if before.get(path) != signature),
             key=lambda path: current[path][0],
         )
-
-    def _append_generated_images(self, text: str | None, generated: list[Path], request: AgentRequest) -> str | None:
         if not generated:
-            return text
+            return None
 
         remaining = iter(generated)
         consumed: set[Path] = set()
@@ -813,15 +814,15 @@ class CodexEventHandler:
             return f"![{match.group(1)}]({path.as_uri()})"
 
         rendered_text = _ATTACHMENT_IMAGE_RE.sub(replace_attachment, text or "")
-        links = "\n".join(
-            f"![generated image]({path.as_uri()})"
-            for path in generated
-            if path not in consumed and path.as_uri() not in rendered_text
+
+        def links(paths: Iterable[Path]) -> str:
+            return "\n".join(f"![generated image]({path.as_uri()})" for path in paths)
+
+        return Drawn(
+            rendered_text,
+            links(path for path in generated if path not in consumed and path.as_uri() not in rendered_text),
+            add_reply_attachments(self._t("info.generatedImagesFallback", request), links(generated)),
         )
-        if not links:
-            return rendered_text
-        body = rendered_text if rendered_text.strip() else self._t("info.generatedImagesFallback", request)
-        return add_reply_attachments(body, links)
 
     def _persist_generated_image(self, params: dict[str, Any], item: dict[str, Any]) -> None:
         if item.get("status") != "completed":

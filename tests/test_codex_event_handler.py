@@ -822,7 +822,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         agent._maybe_backfill_session_title.assert_called_once_with(request, "thread-1")
 
     async def test_where_nobody_reads_the_last_message_what_was_drawn_is_told_by_itself(self):
-        from core.closing_slip import DRAWN
+        from core.closing_slip import DRAWN, Drawn
         from core.message_output import terminal_turn_output
 
         for speaks, draws in ((True, True), (True, False), (False, True)):
@@ -844,7 +844,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
                 link = f"![generated image]({(thread_dir / 'cat.png').resolve().as_uri()})"
                 [call] = agent.emit_result_message.await_args_list
                 assert call.args[1] == ("Here it is.\n\n" + link if draws else "Here it is.")
-                assert call.kwargs["request"].output.metadata == ({DRAWN: f"Generated image:\n\n{link}"} if speaks and draws else {})
+                assert call.kwargs["request"].output.metadata == ({DRAWN: Drawn("Here it is.", link, f"Generated image:\n\n{link}")} if speaks and draws else {})
                 assert call.kwargs["request"].output.completes_turn
 
     async def test_empty_success_result_falls_back_when_generated_image_path_is_reused(self):

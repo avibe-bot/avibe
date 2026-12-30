@@ -1521,7 +1521,7 @@ class ConsolidatedMessageDispatcher:
             notify(RuntimeWorkLane.MATTER_NEWS)
         return ended
 
-    async def _bring_out(self, context: MessageContext, said: str, drawn: str | None) -> None:
+    async def _bring_out(self, context: MessageContext, said: str, drawn: closing_slip.Drawn | None) -> None:
         """What a person waits for and the model wrote twice where nobody reads it is shown to him (``closing_slip.unsaid``), and what
         its program has drawn. A fault here never costs the Turn its end."""
         from core import speech
@@ -3321,12 +3321,14 @@ class ConsolidatedMessageDispatcher:
         if ours := {closing_slip.SAID, closing_slip.CAME_BACK, closing_slip.DRAWN} & set(output_semantics.metadata):  # For here alone: they are no facts about the Turn.
             output_semantics = replace(output_semantics, metadata={k: v for k, v in output_semantics.metadata.items() if k not in ours})
         if speech_end and not is_error and not a_script_reads_it and last_text is not None and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
+            if drawn:  # Whether anybody sees them is decided by itself (``closing_slip.undrawn``).
+                last_text = drawn.said
             ended = await self._end_with_slip(context, last_text, goes_on=not another_program)
             if another_program:
                 text, in_vain = ended.words, ended.in_vain
                 last_words = len(text) or last_words or (0 if slips else False)  # An end on a bare slip may have told nobody anything.
         if speech_end and not is_error and not a_script_reads_it and asked_again and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
-            await self._bring_out(context, text or '', drawn)
+            await self._bring_out(context, materialize_citations(text or '', citations), drawn)
         elif speech_end and slips and another_program and not a_script_reads_it:
             text = closing_slip.read(text or '').prose  # He pressed Stop: nothing of it counts, and nobody is shown half of it.
         elif slips and another_program and not speech_end and '{' in (text or ''):
