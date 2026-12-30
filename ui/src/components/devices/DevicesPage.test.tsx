@@ -611,6 +611,30 @@ describe('DevicesPage · devices', () => {
     expect(document.body.textContent).not.toContain('只有第一次');
   });
 
+  it.each([
+    [{ replaces: 'MacBook Air', shared: true }, ['这个地址原来在 MacBook Air 上。', '能打开这个地址的其他人，现在能打开这台电脑'], ['现在只有你能打开它', '它属于组织']],
+    [{ organization: 'Example Studio' }, ['它属于组织 Example Studio。', '现在只有你能打开它。'], ['原来在', '其他人']],
+  ])('back from avibe.bot with more than a new address of one\'s own, says once what came of it: %o', async (more, says, not) => {
+    writeClaimMarker({ kind: 'claim', id: 'claim-1', at: Date.now() });
+    vi.spyOn(devicesApi, 'claim').mockResolvedValue({ state: 'bound', hostname: host, email: 'max@example.test', ...more } as never);
+    mount();
+    const dialog = await screen.findByRole('dialog', { name: '已绑定' });
+    for (const text of [host, 'max@example.test', ...says]) expect(dialog.textContent).toContain(text);
+    for (const text of not) expect(dialog.textContent).not.toContain(text);
+    fireEvent.click(within(dialog).getByRole('button', { name: '完成' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('says nothing of it for a new address of one\'s own', async () => {
+    writeClaimMarker({ kind: 'claim', id: 'claim-1', at: Date.now() });
+    const read = vi.spyOn(devicesApi, 'claim').mockResolvedValue({ state: 'bound', hostname: host, email: 'max@example.test' } as never);
+    const status = vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
+    mount();
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    await waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
   it('shows starting, not turned off, between switching it on and the first read that sees it running', async () => {
     const stopped = { ...paired, running: false };
     const status = vi.spyOn(devicesApi, 'status').mockResolvedValue(stopped as never);
