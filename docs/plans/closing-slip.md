@@ -8,7 +8,14 @@ system: one JSON object, every key optional, left out means unchanged.
 | `doing` | what the Session has in hand, by name: a line each, or `{"done": "..."}`, `{"dropped": "..."}` | `session_matters`; its line in `vibe who` is made of them |
 | `next` | what it waits for, by name: `{"after", "message"}`; named again = changed, `null` = dropped | `session_waits` |
 
-Internal and off by default: `vibe bot speaking +slip on`, for every partner at once. The setting is read when a Turn
+Every backend alike (owner, 2026-12-30): Vibey, Claude Code, Codex, OpenCode and Antigravity read the same words, and their slip
+is taken in one place, where the Turn of each of them ends (`core/message_dispatcher.py`, `closing_slip.end_of_turn`). They
+differ in two things. How the last text is got: the other four hand it over, Vibey names it beside its empty end (`SAID`),
+and of what stood before it Vibey has its memory, while the others' slips beside their work are kept with the Turn
+(`beside`). And in the way back: Vibey's Turn goes on for one step, that of the others is over with their last text, so the
+same line is the next input of the Session (`ask_again`), once.
+
+Internal and off by default: `vibe bot speaking +slip on`, for all at once. The setting is read when a Turn
 starts and kept with it (`slip` beside `speaks_by_send`). It holds for a Turn only if the prompt of that very Turn asks
 for the slip: a prompt still in the cache can be older than the setting, and then a partner's own JSON is its own.
 
@@ -20,7 +27,8 @@ opens with another key, or a list, is an answer with all that stands in it. A fe
 shown nor taken, and the next input says so. Behind a bracket that stays open it may be part of an answer: it stays in
 the words, and is not taken either. Words behind it are kept, where its end can be found. The time to read a text grows
 with its length and with nothing else. All slips of a Turn count in their order, a later key over an earlier one, and
-are taken when the Turn ends, with the mark that it was done, in one transaction. What a text beside a command says of
+are taken when the Turn ends, with the mark that it was done (`closing` in the facts of the Turn), in one transaction. Of a
+Turn that failed or was stopped nothing is taken but what it had said beside its work. What a text beside a command says of
 `doing` is taken at once as well: a Turn can go on for an hour, and somebody waits. Taken again at the end it changes nothing. `did` is asked for no
 more; a slip from an older memory that has it is still a slip.
 

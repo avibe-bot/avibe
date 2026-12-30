@@ -223,16 +223,15 @@ def _back(text: str, end: int) -> int:
     return end
 
 
-def for_people(engine: Engine, session_id: str, said: str, message: Any, *, final: bool) -> str:
+def for_people(engine: Engine, session_id: str, said: str, *, final: bool, silent: bool = False) -> str:
     """What a person sees of this text of a message in a Turn that was asked for no slip.
 
     A Session writes one there out of habit: the switch is off again, or a script's letter began the Turn and its final
     message is read (test machine, 2026-12-29). Only one that was ever asked for slips does; elsewhere such an object is
     the answer. Of a final message that is nothing else, what the slip says in words is left, if it did not choose silence.
     The record is asked only where a text ends with one, and before the writer's lock is taken: it goes through all the Session wrote.
+    ``silent``: the message chose silence for a part of it.
     """
-    from storage.agent_transcript import render_text
-
     if (found := by_habit(said)) is None:
         return said
     try:
@@ -243,7 +242,7 @@ def for_people(engine: Engine, session_id: str, said: str, message: Any, *, fina
         logger.warning("Could not look for old slips of Session=%s", session_id, exc_info=True)
         return said
     words, buttons, facts = found
-    if not words and final and "<silent" not in render_text(message).lower():
+    if not words and final and not silent:
         words = in_words(facts)
     return words and words + buttons
 

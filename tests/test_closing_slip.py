@@ -230,7 +230,7 @@ def _wrote_slips(engine, session_id, seq=None, metadata=None):  # noqa: F811
 
 
 def _seen(engine, session_id, said, *, final=True, raw=None):  # noqa: F811
-    return closing_slip.for_people(engine, session_id, said, assistant(raw or said), final=final)
+    return closing_slip.for_people(engine, session_id, said, final=final, silent='<silent' in (raw or said))
 
 
 @pytest.mark.parametrize('said,seen', [

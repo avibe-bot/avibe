@@ -3313,6 +3313,10 @@ class ConsolidatedMessageDispatcher:
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
         if marked and context.platform != 'avibe' and (canonical_type == 'assistant' or canonical_type == 'toolcall' and 'vibe send' in text):
             context = _unseen(context)  # In a chat app the one would look like an answer, and the other says one twice.
+        elif not marked and not is_error and canonical_type in {'assistant', 'result', 'output'} and closing_slip.by_habit(text or ''):
+            # Written by habit where somebody reads the text. Vibey's own has been through this.
+            engine, session_id, _, _ = self._whose_slip(context)
+            text = await asyncio.to_thread(closing_slip.for_people, engine, session_id, text, final=canonical_type == 'result', silent='<silent' in text.lower())
         if unheard:
             if said_something and another_program:
                 # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody. A slip is none.

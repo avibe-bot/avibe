@@ -155,6 +155,17 @@ async def test_what_a_script_reads_is_no_slip(world, monkeypatch):
     assert evidence['result_text'] == DONE and world.woken() == [] and world.lines() == []
 
 
+@pytest.mark.parametrize('final,shown', [
+    ('It is 42.\n{"doing": {"quote": "with him"}}', 'It is 42.'), ('{"doing": {"quote": "with him"}}', 'quote: with him'), ('{"answer": 42}', '{"answer": 42}')])
+async def test_one_written_by_habit_is_not_shown_where_somebody_reads_the_text(world, final, shown):
+    """A script's letter began the Turn, so it was asked for no slip; its memory has a hundred."""
+    context = world.turn()
+    for key in ('speaks_by_send', 'slip'):
+        del context.platform_specific[key]
+    await world.ending(context, final)
+    assert said(world.chat)[-1] == ('agent', shown) and world.woken() == [] and world.in_hand() == {'machine': 'taken'}
+
+
 async def test_it_reads_the_same_words_and_only_where_it_is_asked(world):
     from core.speaking_texts import CLOSING_SLIP
     from core.system_prompt_injection import build_system_prompt_injection

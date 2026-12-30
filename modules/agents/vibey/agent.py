@@ -1542,8 +1542,10 @@ class VibeyAgent(BaseAgent):
     async def _for_people(self, session_id: str, body: str, message: AssistantMessage, *, final: bool) -> str:
         """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
         from core.closing_slip import for_people
+        from storage.agent_transcript import render_text
 
-        return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
+        silent = "{" in body and "<silent" in render_text(message).lower()
+        return await asyncio.to_thread(for_people, self._engine, session_id, body, final=final, silent=silent) if "{" in body else body
 
     def _bring_back(self, run: _Run, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody, and for what it would wait for in vain. A fault here never costs the Turn its end."""
