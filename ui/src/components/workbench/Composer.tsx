@@ -18,6 +18,7 @@ import clsx from 'clsx';
 import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
+import { UNSELECTABLE_CONTROLS } from '../../lib/fingerHold';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
 import { isBrowserVoiceBlockedByLockdown } from '../voice/voiceLockdown';
@@ -126,12 +127,6 @@ export type ComposerAttachment = {
 // Parallel-upload pool size. Multipart keeps each request binary, but bounded
 // concurrency still prevents a large drop from saturating the connection.
 const UPLOAD_CONCURRENCY = 4;
-
-// A finger resting on one of the box's controls selects nothing: iOS otherwise takes the nearest words,
-// those of the message above, and lifts an icon like a picture. Both are inherited, so the controls the
-// caller passes in are covered; the input itself is never inside, for iOS gives no focus to a field
-// whose text cannot be selected.
-const UNSELECTABLE_CONTROLS = 'select-none [-webkit-touch-callout:none]';
 
 // Unique-enough id for an optimistic attachment chip before the server token
 // lands. Date.now() collides within a batch, so the random suffix separates
@@ -3028,7 +3023,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       {holdLayer}
       {above}
       {mediaEnabled && attachments.length > 0 && (
-        <div className="flex flex-wrap gap-2">
+        <div className={cn('flex flex-wrap gap-2', UNSELECTABLE_CONTROLS)}>
           {attachments.map((att) => (
             <div
               key={att.localId}
