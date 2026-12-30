@@ -1277,8 +1277,7 @@ class Controller:
 
         return _wrapped
 
-    @staticmethod
-    def _behind_stops():
+    def _behind_stops(self):
         """Keep a message behind a Stop said just before it in the same room by the same person: taken into the Turn that is
         being stopped, it could be lost. The adapter hands both over in their order and returns, so the order is kept here,
         where neither hangs on the app's connection."""
@@ -1288,6 +1287,7 @@ class Controller:
             from core.session_turns import SessionTurnManager
 
             if not is_stop:
+                await self._await_runtime_owner_recovery()  # The Stop may be waiting for it too: its time counts from there.
                 if ahead := stopping.get(room):
                     await asyncio.wait(tuple(ahead), timeout=SessionTurnManager.END_ANSWER_SECONDS)
                 return await work()

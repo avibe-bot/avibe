@@ -257,10 +257,11 @@ async def test_a_stop_that_hangs_in_the_controller_holds_the_next_message_not_fo
 
 
 @pytest.mark.parametrize("next_comes", ["before it is over", "in the step in which it ends"])
-async def test_a_stop_that_waits_for_the_start_of_the_service_is_not_passed(next_comes):
+async def test_a_stop_that_waits_for_the_start_of_the_service_is_not_passed(next_comes, monkeypatch):
     """The next message can come just as the recovery ends, and find it done while the Stop is only being woken."""
     owner, seen = Controller.__new__(Controller), []
     owner._loop, owner._delivery_recovery_complete = None, asyncio.Event()
+    monkeypatch.setattr(SessionTurnManager, "END_ANSWER_SECONDS", 0.2)  # A recovery may take longer than a Stop is given.
 
     async def handle(ctx, text):
         await asyncio.sleep(0.05 if text == "stop" else 0)
@@ -273,7 +274,7 @@ async def test_a_stop_that_waits_for_the_start_of_the_service_is_not_passed(next
     assert not seen
     await on_message(context, "next")
     if next_comes == "before it is over":
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.4)
         assert not seen
     owner._delivery_recovery_complete.set()
     await _until(lambda: len(seen) == 2)
