@@ -7367,10 +7367,15 @@ def _redeem_pairing_claim(
 def _identity_for(record: Mapping[str, Any], config: V2Config) -> dict[str, Any]:
     """This computer's binding as the journal's own claim saw it.
 
-    Credentials that can be opened again once the key is redeemed change nothing: avibe.bot has ended them.
+    A damaged source is known by its references, also when its credentials can be opened again: once the key is
+    redeemed, avibe.bot has ended them. Whatever else stands here, such as the new binding, is read as ever.
     """
     cloud = config.remote_access.vibe_cloud
-    return _identity_by_reference(cloud) if record.get("source_damaged") else _pairing_identity_from_cloud(cloud)
+    if record.get("source_damaged"):
+        source = _identity_by_reference(cloud)
+        if _pairing_identity_fingerprint(source) == record["source_fingerprint"]:
+            return source
+    return _pairing_identity_from_cloud(cloud)
 
 
 def _persist_pairing_impl(

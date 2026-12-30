@@ -236,19 +236,24 @@ def test_notifications_at_this_computer_go_on_where_its_last_binding_is_proved(d
         assert conn.scalar(select(models.web_push_subscriptions.c.enabled)) == int(settled)
 
 
-def test_a_crash_after_the_key_was_spent_ends_with_the_avibe_back(damaged, monkeypatch):
+@pytest.mark.parametrize("sealing", [True, False])
+@pytest.mark.parametrize("killed", ["before the settings are saved", "after they are saved"])
+def test_a_crash_after_the_key_was_spent_ends_with_the_avibe_back(damaged, monkeypatch, killed, sealing):
+    monkeypatch.setattr(system, "REMOTE_ACCESS_SEALING_ENABLED", sealing)
     _grants(damaged.peer)
-    save = remote_access._config_for_pairing_record
-    monkeypatch.setattr(remote_access, "_config_for_pairing_record", lambda _record: (_ for _ in ()).throw(SystemExit("killed")))
-    with pytest.raises(SystemExit):
-        _run()
-    assert _state() == "needs_reentry" and _cloud().instance_id == "inst_A"
+    saved = killed == "after they are saved"
+    where = "_transition_instance_binding" if saved else "_config_for_pairing_record"
+    with monkeypatch.context() as crash:
+        crash.setattr(remote_access, where, lambda *_a, **_k: (_ for _ in ()).throw(SystemExit("killed")))
+        with pytest.raises(SystemExit):
+            _run()
+    assert _state() == ("ok" if saved else "needs_reentry") and _cloud().instance_id == "inst_A"
 
-    monkeypatch.setattr(remote_access, "_config_for_pairing_record", save)
     record, error = remote_access._read_pending_pairing_record()
     assert not error and record["phase"] == "redeemed"
     assert remote_access._persist_pairing(None, device_name="x", operation_id=record["operation_id"])["ok"]
-    assert _state() == "ok" and len(damaged.answer.sent) == 1
+    assert _state() == "ok" and len(damaged.answer.sent) == 1 and not remote_access._pending_pairing_path().exists()
+    assert claims.rebind_claims.overview()["binding_state"] == "bound"
 
 
 @pytest.mark.parametrize("size,stays", [(5, False), (0, False), (32, True)])
