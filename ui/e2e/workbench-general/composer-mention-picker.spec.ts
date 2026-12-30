@@ -39,6 +39,24 @@ async function serveChat(page: Page) {
     draft: { text: '', updated_at: null }, turn_state: turnState,
   } }));
   await page.route((url) => url.pathname === '/api/sessions', (route) => route.fulfill({ json: { sessions: [session, ...others] } }));
+  await page.route((url) => url.pathname === '/api/topic-list/search', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const exclude = params.get('exclude');
+    const q = (params.get('q') ?? '').trim().toLowerCase();
+    const limit = Number(params.get('limit') || 20);
+    const rows = [session, ...others]
+      .filter((row) => (!exclude || row.id !== exclude) && (!q || row.title.toLowerCase().includes(q)))
+      .slice(0, Number.isFinite(limit) && limit > 0 ? limit : 20)
+      .map((row) => ({
+        id: row.id,
+        title: row.title,
+        pinned: row.pinned,
+        sorted_at: row.updated_at,
+        partner: null,
+        agent_backend: row.agent_backend,
+      }));
+    return route.fulfill({ json: { rows } });
+  });
   await page.route(`**/api/sessions/${SESSION_ID}`, (route) => route.fulfill({ json: session }));
   await page.route(`**/api/sessions/${SESSION_ID}/queue`, (route) => route.fulfill({ json: [] }));
   // Typing saves the draft; answered here so the guard records no write.
