@@ -406,7 +406,6 @@ export function DevicesPage() {
   const host = useMemo(() => hostOf(status), [status]);
 
   const desktopClient = hasDesktopClient();
-  const statusEnabled = status?.enabled === true;
   const statusPaired = status?.paired;
   const statusRunning = status?.running;
   const statusPidState = status?.pid_state;
@@ -440,21 +439,20 @@ export function DevicesPage() {
     if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
     if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
-    const damagedWhileEnabled = damaged && statusEnabled;
-    if (statusRunning || statusPidState === 'unknown' || damagedWhileEnabled) {
+    if (statusRunning || statusPidState === 'unknown') {
       return {
         state: 'on',
         host,
         // The owner's own account, where this session carries one (at the computer itself it does not).
         account: owner ? selfAccount : undefined,
-        tunnel: liveTunnelState ?? (damagedWhileEnabled ? 'down' : 'unknown'),
+        tunnel: liveTunnelState ?? 'unknown',
         ms: liveTunnelMs,
         direct: statusDirectOn,
         busy: switching,
         ...(damaged ? { damaged: true } : {}),
       };
     }
-    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching };
+    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...(damaged ? { damaged: true } : {}) };
   }, [
     claimIssue,
     claimRequest.requested,
@@ -471,7 +469,6 @@ export function DevicesPage() {
     selfAccount,
     startingStill,
     statusDirectOn,
-    statusEnabled,
     statusPaired,
     statusPidState,
     statusRead,

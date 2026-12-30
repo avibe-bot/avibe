@@ -297,7 +297,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
     );
   }
   const on = reach.state === 'on';
-  const damaged = on && reach.damaged === true;
+  const damaged = reach.damaged === true;
   const down = on && reach.tunnel === 'down';
   const showRouteBand = on && Boolean(thisDeviceRoute);
   const showRouteSkeleton = on && !thisDeviceRoute && thisDeviceRoutePending;
@@ -326,7 +326,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
         <div className="flex min-w-0 flex-1 items-center gap-3.5">
           <IconTile tone={on && !down && !damaged ? 'on' : 'plain'}><Globe size={18} /></IconTile>
           <div className="min-w-0 flex-1">
-            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
+            <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' && !damaged ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
             <div
               className={hasNativeRouteSlot
                 ? 'mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] leading-relaxed text-muted'
@@ -357,7 +357,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           />
         </div>
       </div>
-      {reach.state === 'paused' && ownStay ? (
+      {reach.state === 'paused' && !damaged && ownStay ? (
         <p data-own-avibes-stay="" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-muted">{ownStay}</p>
       ) : null}
       {showRouteBand && thisDeviceRoute && (
@@ -384,7 +384,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           </div>
         </div>
       )}
-      {operate && on && (
+      {operate && on && !damaged && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
       <button

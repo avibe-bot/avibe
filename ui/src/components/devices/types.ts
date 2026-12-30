@@ -131,7 +131,7 @@ export type Reach =
   | { state: 'moved'; host?: string }
   | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean }
   /** Bound, switched off: the domain is kept. */
-  | { state: 'paused'; host: string; account?: string; busy?: boolean }
+  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean }
   /** The state is being read for the first time. */
   | { state: 'loading' }
   /** The state could not be read. */

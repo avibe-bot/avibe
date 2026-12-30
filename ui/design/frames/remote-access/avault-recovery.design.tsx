@@ -53,8 +53,7 @@ const office = (lang: DraftLang, extra: Partial<Device> = {}): Device => ({
 
 const cutOff = (lang: DraftLang): Device[] => [computer(lang, { self: true }), iphone({ lastActiveAt: ago(12) }), office(lang, { lastActiveAt: ago(12) })];
 
-type On = Extract<Reach, { state: 'on' }>;
-const damagedReach: On = { state: 'on', host, tunnel: 'down', damaged: true };
+const damagedReach: Reach = { state: 'paused', host, damaged: true };
 
 const DESKTOP = { width: 1440, height: 760 };
 const PHONE = { width: 375, height: 900 };

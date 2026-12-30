@@ -135,10 +135,48 @@ describe('Remote access damaged binding · Devices & Connection', () => {
     expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
     expect(screen.getByText(zh.devices.reach.held.damagedLead)).toBeTruthy();
     expect(screen.getByText(zh.devices.reach.held.damagedBody)).toBeTruthy();
-    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false');
 
     fireEvent.click(screen.getByRole('button', { name: zh.devices.reach.held.damagedAction }));
     await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/settings/remote-access/connection#rebind'));
+  });
+
+  it('flips the switch off after a successful stop while keeping damaged-binding guidance visible', async () => {
+    let running = true;
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running,
+      pid_state: running ? 'cloudflared' : 'none',
+      public_url: `https://${HOST}`,
+    }) as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    const stopSpy = vi.spyOn(devicesApi, 'stop').mockImplementation(async () => {
+      running = false;
+      return { ok: true, enabled: true, paired: true, running: false, pid_state: 'none' } as never;
+    });
+    const startSpy = vi.spyOn(devicesApi, 'start').mockResolvedValue({
+      ok: false,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'none',
+    } as never);
+
+    mountDevices();
+    expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
+    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true');
+
+    fireEvent.click(screen.getByRole('switch'));
+    await waitFor(() => expect(stopSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false'));
+    expect(screen.getByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
+    expect(screen.getByText(zh.devices.reach.held.damagedLead)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('switch'));
+    await waitFor(() => expect(startSpy).toHaveBeenCalledTimes(1));
+    expect(stopSpy).toHaveBeenCalledTimes(1);
   });
 
   it.each([false, true] as const)(
