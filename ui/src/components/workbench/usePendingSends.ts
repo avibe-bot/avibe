@@ -213,11 +213,12 @@ export function usePendingSends(
   // A steer drawn in the transcript is still on its way, so it is drawn as sending too. So is one the next
   // Turn begins with instead: it looks the same until it is taken.
   const pendingIds = useMemo(() => {
-    const nextTurnIds = waiting.filter((row) => row.next_turn === true).map((row) => row.id);
+    // Of the rows as drawn: once its Message stands there, nothing is on its way any more.
+    const nextTurnIds = messages.filter((row) => row.delivery_pending && row.next_turn === true).map((row) => row.id);
     return shown.length === 0 && steeringIds.length === 0 && nextTurnIds.length === 0
       ? EMPTY_STRING_SET
       : new Set([...shown.map((entry) => entry.message.id), ...steeringIds, ...nextTurnIds]);
-  }, [shown, steeringIds, waiting]);
+  }, [messages, shown, steeringIds]);
 
   return {
     /** The transcript as rendered: the live rows, then the sends still pending there. */

@@ -882,11 +882,13 @@ describe('ChatPage optimistic send', () => {
     });
     expect(screen.getAllByText('first of two')).toHaveLength(1);
     expect(screen.getAllByText('second of two')).toHaveLength(1);
+    expect(document.querySelector('[data-message-id="d1"]')!.getAttribute('aria-busy')).toBe('true');
 
     act(() => mocks.events!.onMessageNew(message('d1', 'first and second', {
       type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'cd1', merged_delivery_ids: ['topic:d1', 'topic:d2'] },
     })));
     expect(screen.getByText('first and second')).toBeTruthy();
+    expect(document.querySelector('[data-message-id="d1"]')!.getAttribute('aria-busy')).toBeNull();
     expect(screen.queryByText('first of two')).toBeNull();
     expect(screen.queryByText('second of two')).toBeNull();
   });
