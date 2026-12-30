@@ -978,44 +978,44 @@ def test_packaged_manifest_matches_frozen_runtime_dependency_values(
         "name": "cliproxyapi",
         "resolution": "resolved",
         "version": "v8.1.37",
-        "asset_release_tag": "model-hub-engine-v8.1.37-3",
-        "source_sha": "b2c5a6409833247c42e1c9c6667282866c9bb74a",
+        "asset_release_tag": "model-hub-engine-v8.1.37-5",
+        "source_sha": "2924b2adc68534498f2f1a040afeb2c3a45bcdd8",
         "assets": [
             {
                 "platform": "darwin-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_darwin_aarch64.tar.gz",
-                "size_bytes": 53834016,
-                "sha256": "f3a09d480c36fde3bc0c63b8d8786a759c7fb3676837ef603a451348fea8493e"
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-5/CLIProxyAPI_8.1.37_darwin_aarch64.tar.gz",
+                "size_bytes": 53859156,
+                "sha256": "acfb77ed1fc1e7d3677e0dcf11461bbdbe1d34fe04c724de0e4dacb70b0f768b"
             },
             {
                 "platform": "darwin-x64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_darwin_amd64.tar.gz",
-                "size_bytes": 57263327,
-                "sha256": "6022249fa5a93b50ee38e9137c54ea7a441080c593a8c179ace1870868b46654"
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-5/CLIProxyAPI_8.1.37_darwin_amd64.tar.gz",
+                "size_bytes": 57275288,
+                "sha256": "9a2324f246e8d0ef505a8f466de68ae135408535dc5c6f3678081ab58ef24c77"
             },
             {
                 "platform": "linux-amd64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_linux_amd64.tar.gz",
-                "size_bytes": 54737329,
-                "sha256": "5c494f88003cf8eea0dbc0ca3b93f191caa70e9f2608fd2e6008d40b404bccf4"
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-5/CLIProxyAPI_8.1.37_linux_amd64.tar.gz",
+                "size_bytes": 54755751,
+                "sha256": "fcc076dd1dfc9048b6d5eb5745e80fb66917a6a33038ddf154c670156a07c39c"
             },
             {
                 "platform": "linux-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_linux_aarch64.tar.gz",
-                "size_bytes": 50133600,
-                "sha256": "5bb4605fc4e1907230a8c44a5638dbb50696e4c31f6001919077ffb09402f65c"
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-5/CLIProxyAPI_8.1.37_linux_aarch64.tar.gz",
+                "size_bytes": 50145570,
+                "sha256": "181bbab443c26d225ddc3067443038dc600c8f9f98dd374338c735c2e6cfac1c"
             },
             {
                 "platform": "windows-amd64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_windows_amd64.tar.gz",
-                "size_bytes": 55405743,
-                "sha256": "429c8e9277c5a4d576cec7e189b8f9806f57442da5db8b83e88873c2c4d56e90"
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-5/CLIProxyAPI_8.1.37_windows_amd64.tar.gz",
+                "size_bytes": 55414102,
+                "sha256": "b7cb8a88dd66d410ad5231641b1ee05c3cab14fa1c5090eba1495a11a555594f"
             },
             {
                 "platform": "windows-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-3/CLIProxyAPI_8.1.37_windows_aarch64.tar.gz",
-                "size_bytes": 50467525,
-                "sha256": "2344f5854bda65b7f8d0ed85da332579249fe2f25f0ae8a42cfe2da1aba72446"
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-5/CLIProxyAPI_8.1.37_windows_aarch64.tar.gz",
+                "size_bytes": 50481174,
+                "sha256": "038de8dd42ecdcecb7cf397d4df217451f6b889b1d294f7b336a2b3fead772b2"
             }
         ]
     }
@@ -1518,45 +1518,45 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
                 "darwin-arm64",
                 False,
                 "darwin-arm64",
-                53834016,
-                "f3a09d480c36fde3bc0c63b8d8786a759c7fb3676837ef603a451348fea8493e",
-                "af973be2a47d731cfdb23306532613ed0cea574f959fcb20f85542fc7fc0f4f5",
+                53859156,
+                "acfb77ed1fc1e7d3677e0dcf11461bbdbe1d34fe04c724de0e4dacb70b0f768b",
+                "c8a35f9a640a4a525b40a8c4323720067fec60ea7ffad1dc86c54b447f8df19f",
                 "cli-proxy-api",
             ),
             (
                 "darwin-x64",
                 False,
                 "darwin-x64",
-                57263327,
-                "6022249fa5a93b50ee38e9137c54ea7a441080c593a8c179ace1870868b46654",
-                "0bbced76e461e18a565cff296b8a8035132e0f88760aa148c7b1b57c773ee341",
+                57275288,
+                "9a2324f246e8d0ef505a8f466de68ae135408535dc5c6f3678081ab58ef24c77",
+                "6be99bbcdb4f39702ac2f1929fef47af44d970c263d9fca775f0adcec3003da7",
                 "cli-proxy-api",
             ),
             (
                 "linux-x64",
                 False,
                 "linux-amd64",
-                54737329,
-                "5c494f88003cf8eea0dbc0ca3b93f191caa70e9f2608fd2e6008d40b404bccf4",
-                "110992ed6acc46a981a40452c8d8f0e8777a0ceca79d7a97f0247b576761bc7a",
+                54755751,
+                "fcc076dd1dfc9048b6d5eb5745e80fb66917a6a33038ddf154c670156a07c39c",
+                "c216419d6a57aacb75c8e8a98f8ee4e2b2dd120d014a0b898791c7b213bb648f",
                 "cli-proxy-api",
             ),
             (
                 "linux-arm64",
                 False,
                 "linux-arm64",
-                50133600,
-                "5bb4605fc4e1907230a8c44a5638dbb50696e4c31f6001919077ffb09402f65c",
-                "4b51c2370330a043d5511ebb8c22f899f1625e33a0abb57f8dc6e458cc88fee9",
+                50145570,
+                "181bbab443c26d225ddc3067443038dc600c8f9f98dd374338c735c2e6cfac1c",
+                "0e2fe315d5bd7cb98d8d235a7e0e219e87c12f8d651c16231599f57b468d1e22",
                 "cli-proxy-api",
             ),
             (
                 "win32-x64",
                 False,
                 "windows-amd64",
-                55405743,
-                "429c8e9277c5a4d576cec7e189b8f9806f57442da5db8b83e88873c2c4d56e90",
-                "ab1a849c28902084b61f064dca2733d44a4de51053ca77a940c44c102e5c2656",
+                55414102,
+                "b7cb8a88dd66d410ad5231641b1ee05c3cab14fa1c5090eba1495a11a555594f",
+                "b55e0196897bfdb0caca9feea4618ca935f955e290dbe189e865ce8dd5d6a54e",
                 "cli-proxy-api.exe",
             ),
             # x64 Python on Windows on Arm still gets the native engine.
@@ -1564,18 +1564,18 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
                 "win32-x64",
                 True,
                 "windows-arm64",
-                50467525,
-                "2344f5854bda65b7f8d0ed85da332579249fe2f25f0ae8a42cfe2da1aba72446",
-                "0d6dc4b1522f01a691971ee72435e12bad93b04bea82638377f83b61a8fd3853",
+                50481174,
+                "038de8dd42ecdcecb7cf397d4df217451f6b889b1d294f7b336a2b3fead772b2",
+                "8e014998d95c31347de0561f7b3b4f69710d938de7ee3daafb7ff9d415f6fefe",
                 "cli-proxy-api.exe",
             ),
             (
                 "win32-arm64",
                 True,
                 "windows-arm64",
-                50467525,
-                "2344f5854bda65b7f8d0ed85da332579249fe2f25f0ae8a42cfe2da1aba72446",
-                "0d6dc4b1522f01a691971ee72435e12bad93b04bea82638377f83b61a8fd3853",
+                50481174,
+                "038de8dd42ecdcecb7cf397d4df217451f6b889b1d294f7b336a2b3fead772b2",
+                "8e014998d95c31347de0561f7b3b4f69710d938de7ee3daafb7ff9d415f6fefe",
                 "cli-proxy-api.exe",
             ),
     ],

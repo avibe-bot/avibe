@@ -211,8 +211,8 @@ async def recovered_result(
     The one renderer for a crash, a restart, and a Stop: a job handed to ``watch_id``
     gets the hand-over result, a finished job its final output, and a job stopped
     with a recorded reason its output so far and why it stopped. ``None`` means the
-    job is gone with no recorded stop, or never ran: the caller commits the
-    synthetic interrupted result.
+    job never ran: the caller commits the synthetic interrupted result. A lost
+    job that may have run gets an explicit warning about its possible effects.
     """
     output = JobOutput(jobs, job_id)
     if watch_id is not None:
@@ -227,7 +227,14 @@ async def recovered_result(
     if status.state != "gone":
         return None
     line = _stopped_line(jobs.stop_reason(job_id), jobs.meta(job_id).get("timeout_s"))
-    return await stopped_result(output, line) if line else None
+    if line:
+        return await stopped_result(output, line)
+    if jobs.started(job_id):
+        return text_result(
+            "[command cut off; no result recorded. It may already have taken effect, in part or whole: check before running it again]",
+            is_error=True,
+        )
+    return None
 
 
 async def settle_in_foreground(

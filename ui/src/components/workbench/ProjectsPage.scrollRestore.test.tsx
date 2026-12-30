@@ -26,21 +26,53 @@ vi.mock('../../context/WorkbenchProjectsContext', () => ({
     archiveProject: vi.fn(),
     createSessionForProject: vi.fn(),
     renameSession: vi.fn(),
-  }),
-  useWorkbenchProjectsTree: () => ({
-    projects: tree.projects,
-    projectsLoaded: tree.projects !== null && tree.loaded,
-    projectsError: null,
-    refreshProjects: vi.fn(),
-    sessionsOf: () => ({ sessions: tree.loading ? null : rows, loading: tree.loading, loadingMore: false, cursor: null, error: false }),
-    isExpanded: () => true,
-    toggleExpanded: vi.fn(),
-    loadMore: vi.fn(),
-    reloadSessions: vi.fn(),
-    creatingSession: () => false,
     reorderProjects: vi.fn(),
     isReorderingProjects: false,
   }),
+}));
+vi.mock('../../lib/topicList/useTopicList', () => ({
+  useTopicList: () => ({
+    projects: tree.projects,
+    projectsLoaded: tree.projects !== null && tree.loaded,
+    projectsError: null,
+    group: (place: string | null) =>
+      place === null
+        ? { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false }
+        : {
+            rows: tree.loading ? null : rows,
+            total: tree.loading ? 0 : rows.length,
+            hasMore: false,
+            loading: tree.loading,
+            loadingMore: false,
+            error: false,
+          },
+    isOpen: () => true,
+    toggle: vi.fn(),
+    loadMore: vi.fn(),
+    reload: vi.fn(),
+    move: vi.fn(),
+    activate: vi.fn(() => () => {}),
+  }),
+}));
+vi.mock('../../lib/topicList/useTopicUnread', () => ({
+  useTopicUnread: () => ({ of: () => 0, total: () => 0, beyond: () => 0 }),
+}));
+vi.mock('../../context/BotsContext', () => ({
+  useBots: () => ({
+    bots: [],
+    loaded: true,
+    listed: true,
+    botForHandle: () => undefined,
+    displayName: () => '',
+  }),
+}));
+vi.mock('../../context/ApiContext', () => ({
+  useApi: () => ({
+    listArchivedChats: vi.fn().mockResolvedValue({ rows: [], total: 0, next: null }),
+  }),
+}));
+vi.mock('../../context/useUnsavedChangesActionGuard', () => ({
+  useUnsavedChangesActionGuard: () => () => ({ runNavigation: (fn: () => void) => fn() }),
 }));
 vi.mock('./useSessionActions', () => ({ useSessionActions: () => ({ actions: [], archiveDialog: null }) }));
 vi.mock('./NewProjectDialog', () => ({ NewProjectDialog: () => null }));
@@ -63,6 +95,8 @@ const rows = Array.from({ length: 8 }, (_, index) => ({
   id: `ses_${index}`, scope_id: 'avibe::project::proj_a', project_id: 'proj_a', title: `Session ${index}`,
   status: 'active', pinned: false, agent_status: 'idle', workdir: '/tmp/alpha', native_session_id: `native_${index}`,
   created_at: '2026-08-01T00:00:00Z', updated_at: '2026-08-01T00:00:00Z', last_active_at: '2026-08-19T00:00:00Z', metadata: {},
+  partner: null, sentence: null, sorted_at: '2026-08-19T00:00:00Z',
+  capabilities: { can_chat: true, can_move: true, can_edit: true },
 })) as unknown as WorkbenchSession[];
 
 // The app shell's scroller, recording every write to its position.

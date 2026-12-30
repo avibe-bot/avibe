@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Optional
@@ -49,7 +50,7 @@ async def call_api(
                 data = await resp.json()
     except (aiohttp.ContentTypeError, ValueError):
         failure = ValueError("Invalid Telegram response")
-    except TimeoutError:
+    except (asyncio.TimeoutError, TimeoutError):
         failure = TimeoutError("Telegram request timed out")
     except Exception:
         failure = ConnectionError("Telegram request failed")

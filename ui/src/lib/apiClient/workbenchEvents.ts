@@ -28,7 +28,7 @@ import {
 } from '../native';
 import { onPageReactivated, type PageReactivationListener } from '../pageActivity';
 import { normalizeSessionInfo, type SessionInfo } from '../sessionInfo';
-import { refreshVoiceConsent } from '../voiceConsent';
+import { rereadVoiceConsent } from '../voiceConsent';
 import {
   WorkbenchEventReconnectLoop,
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
@@ -151,10 +151,7 @@ export function createWorkbenchEventsController(
       if (
         shown
         && (!session.remote || (session.authenticated && session.authorization_state === 'current'))
-        && (
-          (session.revise_latest === true) !== shown.revise_latest
-          || (session.topic_list === true) !== shown.topic_list
-        )
+        && (session.revise_latest === true) !== shown.revise_latest
       ) {
         announceExperimentsChanged();
       }
@@ -177,7 +174,7 @@ export function createWorkbenchEventsController(
     if (remoteReader || getShownExperiments() !== null) {
       void readAuthSession({ quiet: true }).catch(() => undefined);
     }
-    void refreshVoiceConsent();
+    rereadVoiceConsent();
     if (shouldReprobeDeviceChannelOnStreamReconnect()) {
       void import('../deviceLink')
         .then((mod) => mod.reprobeDeviceChannelOnStreamReconnect(apiFetch))

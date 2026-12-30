@@ -47,12 +47,3 @@ export function visibilityActivityEvents(args: {
       : { session_id: sessionId, scope_id: scopeId, event: 'created', restored: true },
   ];
 }
-
-// minCount for the tree's `created`-placement reconcile. A synthesized restore
-// (`restored`) grows the window to `loaded + 1` so a row ranked just past the
-// loaded page returns; a real `created` (new session, no marker) keeps the
-// original `1` floor so repeated local creates don't inflate the window
-// (targetCount stays `max(loaded, 1)`).
-export function createdReconcileMinCount(restored: boolean, loaded: number): number {
-  return restored ? loaded + 1 : 1;
-}

@@ -168,7 +168,6 @@ vi.mock('./SelectionQuoteToolbar', () => ({
     return onAskInNew ? <span>{newTopic ? 'ask in a new topic' : 'ask in a new session'}</span> : null;
   },
 }));
-vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => mocks.topicListEnabled }));
 
 vi.mock('./ShowPageLaunchControl', () => ({
   ShowPageLaunchControl: ({ onToggle, showPageMode }: { onToggle?: () => void; showPageMode?: boolean }) => (
@@ -246,7 +245,6 @@ vi.mock('./Composer', async () => {
 
 import { ChatPage } from './ChatPage';
 import { forgetLocalSnapshots } from '../../lib/localSnapshots';
-import { TOPIC_LIST_DISABLED } from '../../lib/apiClient/domains/topicListApi';
 import { NO_TOPIC_LIST, TopicListContext, TopicListSearchContext, type TopicListStore } from '../../lib/topicList/useTopicList';
 
 const TOPIC = 'topk7m2x9qf4c';
@@ -819,33 +817,6 @@ describe('a topic with a partner', () => {
     // Single-character title query still searches the whole topic list server-side.
     await mocks.composer!.onSearchSessions!('报');
     expect(mocks.topicSearch).toHaveBeenLastCalledWith({ q: '报', limit: 12, exclude: TOPIC });
-
-    // If the switch turned off mid-session, fall back to listSessions seamlessly.
-    mocks.topicSearch.mockRejectedValueOnce(Object.assign(new Error('off'), { code: TOPIC_LIST_DISABLED }));
-    mocks.api.listSessions.mockResolvedValueOnce({
-      sessions: [{ id: 'seslegacy1111', title: 'Legacy' }, { id: TOPIC, title: 'Self' }],
-      next_before_id: null,
-    });
-    expect(await mocks.composer!.onSearchSessions!('')).toEqual([{ session_id: 'seslegacy1111', title: 'Legacy' }]);
-  });
-
-  it('uses listSessions unchanged when the topic list switch is off', async () => {
-    mocks.topicListEnabled = false;
-    mocks.api.listSessions.mockResolvedValue({
-      sessions: [
-        { id: 'sesplain00000', title: 'Self' },
-        { id: 'sesother00001', title: 'Other session' },
-      ],
-      next_before_id: null,
-    });
-    mount({ id: 'sesplain00000', visibility: 'foreground', agent_name: 'vibey', agent_backend: 'vibey' }, [
-      message('m1', 'sesplain00000', { text: 'Done.' }),
-    ]);
-    await screen.findByText('Done.');
-    const listed = await mocks.composer!.onSearchSessions!('');
-    expect(mocks.topicSearch).not.toHaveBeenCalled();
-    expect(mocks.api.listSessions).toHaveBeenCalledWith({ status: 'active', limit: 12, cache: true });
-    expect(listed).toEqual([{ session_id: 'sesother00001', title: 'Other session' }]);
   });
 
   it('keeps the answer buttons', async () => {

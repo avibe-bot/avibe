@@ -151,10 +151,8 @@ def test_an_agent_that_cannot_run_offers_to_continue_on_vibey(monkeypatch):
     from core.backend_failure import CONTINUE_ON_VIBEY_NEXT_STEP
     from core.vibe_agents import AgentUnavailableError
 
-    from modules.agents.model_hub import ModelSupplyRefusal
-
     # The Model Hub supplies Vibey a model unless a case below says otherwise.
-    monkeypatch.setattr("modules.agents.model_hub.hub_supply_refusal", lambda _controller, _backend, _lang: None)
+    monkeypatch.setattr("config.v2_config.hub_supply_block", lambda _backend, _hub: None)
     controller = _StubController()
     controller.im_client.formatter = SimpleNamespace(escape_special_chars=lambda text: text)
     vibey = SimpleNamespace(name="vibey")
@@ -208,19 +206,17 @@ def test_an_agent_that_cannot_run_offers_to_continue_on_vibey(monkeypatch):
     assert no_vibey.kwargs["display_text"] == f"❌ {disabled_text}"
     assert no_vibey.kwargs["output"] is None
 
-    # Vibey exists but the Model Hub supplies it no model: the continuation would only
-    # fail again, so it is not offered either.
+    # Vibey exists but the Model Hub supplies it no model (no_source or set_aside):
+    # the continuation would only fail again, so it is not offered either.
     controller.vibe_agent_store = SimpleNamespace(
         get=lambda _name: None, get_builtin_default_agent_for_backend=lambda backend: vibey
     )
-    monkeypatch.setattr(
-        "modules.agents.model_hub.hub_supply_refusal",
-        lambda _controller, backend, _lang: ModelSupplyRefusal("no source", fixed_in_models=True),
-    )
-    (no_supply,) = emitted_for((handler._emit_agent_dispatch_failure, workbench, None, disabled))
-    assert no_supply.kwargs["display_text"] == f"❌ {disabled_text}"
-    assert no_supply.kwargs["output"] is None
-    monkeypatch.setattr("modules.agents.model_hub.hub_supply_refusal", lambda _controller, _backend, _lang: None)
+    for block in ("no_source", "set_aside"):
+        monkeypatch.setattr("config.v2_config.hub_supply_block", lambda _backend, _hub, b=block: b)
+        (no_supply,) = emitted_for((handler._emit_agent_dispatch_failure, workbench, None, disabled))
+        assert no_supply.kwargs["display_text"] == f"❌ {disabled_text}"
+        assert no_supply.kwargs["output"] is None
+    monkeypatch.setattr("config.v2_config.hub_supply_block", lambda _backend, _hub: None)
 
     controller.vibe_agent_store = SimpleNamespace(
         get=lambda _name: None, get_builtin_default_agent_for_backend=lambda backend: vibey
@@ -318,7 +314,7 @@ def test_a_workbench_hold_records_whether_vibey_was_offered():
         handler = MessageHandler(controller)
         context = MessageContext(user_id="U1", channel_id="ses-1", platform="avibe")
         set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
-        with patch("modules.agents.model_hub.hub_supply_refusal", lambda _controller, _backend, _lang: None), patch.dict(
+        with patch("config.v2_config.hub_supply_block", lambda _backend, _hub: None), patch.dict(
             MessageHandler._emit_agent_cannot_run.__globals__, emit_backend_failure=AsyncMock()
         ):
             anyio.run(handler._emit_agent_dispatch_failure, context, None, disabled)
@@ -418,7 +414,7 @@ def test_a_harness_run_in_a_chat_app_is_not_told_to_resend_its_prompt():
             return False
 
         disabled = AgentUnavailableError("agent 'codex' is disabled", agent_name="codex", reason="disabled")
-        with patch("modules.agents.model_hub.hub_supply_refusal", lambda _controller, _backend, _lang: None), patch.dict(
+        with patch("config.v2_config.hub_supply_block", lambda _backend, _hub: None), patch.dict(
             MessageHandler._emit_agent_cannot_run.__globals__, emit_backend_failure=notify
         ):
             anyio.run(handler._emit_agent_dispatch_failure, context, None, disabled)

@@ -32,7 +32,6 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     get_enabled_agents_for_prompt,
     native_prompt_folder,
-    topics_have_names,
 )
 from modules.agents.base import AgentRequest
 from vibe.i18n import t
@@ -228,7 +227,6 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
-            names_topics=topics_have_names(),
             **folder,
             model=model or "",
         )

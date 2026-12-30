@@ -14,7 +14,7 @@ from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
 from core.speech import spoken
 from core.speech_route import ENV, send_room
-from storage import message_deliveries as store, messages_service as messages, topic_list_setting
+from storage import message_deliveries as store, messages_service as messages
 from tests.test_agent_messages import _send
 from tests.test_partner_speech import _call, _running
 from tests.test_partner_topic_talk import accept, end, start, talk  # noqa: F401
@@ -205,8 +205,6 @@ async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk,
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
     # Its other Turns speak with this command, and in this one the final message is read. As a letter the words would come
     # back to itself, and the user would never see them.
-    with talk[0].begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
     refused = send_room(None, _request('main'))
     assert refused == {'ok': False, 'code': 'room_final_is_read', 'handle': 'main'}
     # What it plainly means as a letter to itself stays one.

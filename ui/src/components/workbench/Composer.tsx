@@ -12,13 +12,13 @@ import {
   useState,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { Check, Clock, Copy, Loader2, Mic, Paperclip, Plus, RotateCcw, Send, Trash2, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
+import { UNSELECTABLE_CONTROLS } from '../../lib/fingerHold';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
 import { isBrowserVoiceBlockedByLockdown } from '../voice/voiceLockdown';
@@ -668,7 +668,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   readHeldRevisions,
 }, ref) {
   const { t } = useTranslation();
-  const topicListEnabled = useTopicListEnabled();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
   const voiceShortcutLabel = useActionShortcutLabel(voiceInputShortcut);
   const voiceShortcutHint = t('chat.compose.voiceShortcutHint', { shortcut: voiceShortcutLabel });
@@ -2370,16 +2369,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     insertSessionReference: (refSessionId: string, title?: string | null) => {
       if (voiceDraftLocked()) return;
       // Same node a typed `#` pick yields: trigger `#`, label = title or untitled
-      // fallback (id when topic list is off), data carries the stable sessionId
-      // → serializes to `#<id>` + a session ref.
+      // fallback, data carries the stable sessionId → serializes to `#<id>` + a session ref.
       const trimmed = title?.trim() ?? '';
-      if (!trimmed && topicListEnabled) {
+      if (!trimmed) {
         mentionRef.current?.insertMention('#', t('workbench.untitledSession'), {
           sessionId: refSessionId,
           untitled: true,
         });
       } else {
-        mentionRef.current?.insertMention('#', trimmed || refSessionId, { sessionId: refSessionId });
+        mentionRef.current?.insertMention('#', trimmed, { sessionId: refSessionId });
       }
     },
     appendText: (text: string) => {
@@ -2760,7 +2758,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     </>
   );
   const mediaControls = mediaEnabled && (
-    <div className="flex items-end">
+    <div className={cn('flex items-end', UNSELECTABLE_CONTROLS)}>
       {attachControl}
       {voiceControl}
     </div>
@@ -3025,7 +3023,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       {holdLayer}
       {above}
       {mediaEnabled && attachments.length > 0 && (
-        <div className="flex flex-wrap gap-2">
+        <div className={cn('flex flex-wrap gap-2', UNSELECTABLE_CONTROLS)}>
           {attachments.map((att) => (
             <div
               key={att.localId}
@@ -3082,7 +3080,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {workingSweep}
           {holdSurface}
           <div className="flex w-full min-w-0 px-1.5">{inputControl}</div>
-          <div className="flex w-full items-center justify-between gap-2">
+          <div className={cn('flex w-full items-center justify-between gap-2', UNSELECTABLE_CONTROLS)}>
             <div className="flex shrink-0 items-center gap-1">
               {voiceDiscardControl}
               {mediaEnabled && <div className="flex items-end">{attachControl}</div>}
@@ -3109,8 +3107,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {holdSurface}
           {mediaControls}
           {inputControl}
-          {sendControls}
-          {voiceDiscardControl}
+          <div className={cn('contents', UNSELECTABLE_CONTROLS)}>
+            {sendControls}
+            {voiceDiscardControl}
+          </div>
         </div>
       )}
     </div>

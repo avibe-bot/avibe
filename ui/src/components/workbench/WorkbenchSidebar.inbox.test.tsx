@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from 'react';
 import { createInstance } from 'i18next';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -67,24 +67,45 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
   },
 }));
 vi.mock('../../context/WorkbenchProjectsContext', () => ({
-  useWorkbenchProjectsTree: (options?: { active?: boolean }) => {
+  useWorkbenchProjectsActions: () => ({
+    renameProject: vi.fn(),
+    archiveProject: vi.fn(),
+    reorderProjects: vi.fn(),
+    isReorderingProjects: false,
+  }),
+}));
+vi.mock('../../lib/topicList/useTopicList', () => ({
+  useTopicList: (options?: { active?: boolean }) => {
     hookCalls.tree(options);
     return {
       projects: [],
+      projectsLoaded: true,
       projectsError: null,
-      sessionsOf: () => [],
-      isExpanded: () => false,
-      toggleExpanded: vi.fn(),
+      group: () => ({ rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
+      isOpen: () => false,
+      toggle: vi.fn(),
       loadMore: vi.fn(),
-      creatingSession: null,
-      createSessionForProject: vi.fn(),
-      renameProject: vi.fn(),
-      archiveProject: vi.fn(),
-      reorderProjects: vi.fn(),
-      isReorderingProjects: false,
+      reload: vi.fn(),
+      move: vi.fn(),
     };
   },
-  useWorkbenchProjectsActions: () => ({}),
+}));
+vi.mock('../../lib/topicList/useTopicUnread', () => ({
+  useTopicUnread: () => ({ of: () => 0, ofGroup: () => 0, beyond: () => 0 }),
+}));
+vi.mock('../../context/BotsContext', () => ({
+  useBots: () => ({
+    bots: [],
+    loaded: true,
+    listed: true,
+    botForHandle: () => undefined,
+    displayName: () => '',
+  }),
+}));
+vi.mock('../../context/ApiContext', () => ({
+  useApi: () => ({
+    listArchivedChats: vi.fn().mockResolvedValue({ rows: [], total: 0, next: null }),
+  }),
 }));
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../context/WindowManagerContext')>()), useWindowManager: () => ({ open: vi.fn() }) }));
@@ -127,7 +148,6 @@ const sidebarElement = (active = true, onOpenSearch?: () => void) => (
 const renderSidebar = (active = true, onOpenSearch?: () => void) => render(sidebarElement(active, onOpenSearch));
 
 const inboxIcon = () => screen.getByRole('link', { name: (name) => name.startsWith(en.workbench.nav.inbox) }).querySelector('svg')!;
-const projectsToggle = () => screen.getByRole('button', { name: en.workbench.projectsLabel });
 
 beforeEach(() => {
   // Section open state is remembered per browser; every case starts from a fresh one.
@@ -242,23 +262,18 @@ describe('Workbench sidebar inbox counter', () => {
     expect(inboxIcon().getAttribute('class')).toContain('text-foreground');
   });
 
-  it('keeps Search in the Projects header, before New Project and without needing it', async () => {
+  it('keeps Search in the Topics header, reachable even when project creation is withheld', async () => {
     const user = userEvent.setup();
     const onOpenSearch = vi.fn();
     renderSidebar(true, onOpenSearch);
 
-    const header = projectsToggle().parentElement!;
-    expect(within(header).getAllByRole('button').map((button) => button.getAttribute('aria-label') ?? button.textContent))
-      .toEqual([en.workbench.projectsLabel, en.workbench.search.entry, en.workbench.addProject]);
+    expect(screen.getByText(en.topics.title)).toBeTruthy();
 
-    // Search is not a project-creation affordance: withholding creation must
-    // take the add control away and leave the palette entry exactly where it is.
     act(() => {
       capabilities.can_use_files = false;
       notifyCapabilities();
     });
-    expect(screen.queryByRole('button', { name: en.workbench.addProject })).toBeNull();
-    await user.click(within(header).getByRole('button', { name: en.workbench.search.entry }));
+    await user.click(screen.getByRole('button', { name: en.workbench.search.entry }));
     expect(onOpenSearch).toHaveBeenCalledOnce();
   });
 
@@ -294,7 +309,7 @@ describe('Workbench sidebar capability navigation', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     for (const name of destinations) expect(screen.queryByRole('link', { name })).toBeNull();
     expect(screen.getByRole('link', { name: en.workbench.nav.inbox })).toBeTruthy();
-    expect(screen.getByText(en.workbench.projectsLabel)).toBeTruthy();
+    expect(screen.getByText(en.topics.title)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: en.workbench.search.entry }));
     expect(onOpenSearch).toHaveBeenCalledOnce();
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
@@ -344,12 +359,15 @@ describe('Workbench sidebar capability navigation', () => {
     const { rerender } = renderSidebar();
     await user.click(screen.getByRole('button', { name: en.nav.capabilities }));
 
+    hookCalls.inbox.mockClear();
     rerender(sidebarElement(false));
-    expect(hookCalls.inbox).toHaveBeenLastCalledWith({ feed: false });
+    expect(hookCalls.inbox).toHaveBeenCalledWith({ feed: false });
+    expect(hookCalls.inbox).not.toHaveBeenCalledWith(expect.objectContaining({ feed: true }));
     expect(hookCalls.tree).toHaveBeenLastCalledWith({ active: false });
 
+    hookCalls.inbox.mockClear();
     rerender(sidebarElement(true));
-    expect(hookCalls.inbox).toHaveBeenLastCalledWith({ feed: true });
+    expect(hookCalls.inbox).toHaveBeenCalledWith({ feed: true });
     expect(hookCalls.tree).toHaveBeenLastCalledWith({ active: true });
     expect(screen.getByRole('button', { name: en.nav.capabilities }).getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByRole('link', { name: en.nav.abilities.intelligence })).toBeNull();
@@ -389,54 +407,16 @@ describe('Workbench sidebar capability navigation', () => {
   });
 });
 
-describe('Workbench sidebar projects section', () => {
-  it('collapses the project list and keeps Search and New project in its header', async () => {
-    const user = userEvent.setup();
-    const onOpenSearch = vi.fn();
-    const { container } = renderSidebar(true, onOpenSearch);
-
-    expect(projectsToggle().getAttribute('aria-expanded')).toBe('true');
-    expect(container.querySelector(`#${projectsToggle().getAttribute('aria-controls')}`)).toBeTruthy();
-    expect(screen.getByText(en.workbench.projectsEmpty)).toBeTruthy();
-
-    await user.click(projectsToggle());
-    expect(projectsToggle().getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByText(en.workbench.projectsEmpty)).toBeNull();
-    expect(screen.getByRole('button', { name: en.workbench.addProject })).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: en.workbench.search.entry }));
-    expect(onOpenSearch).toHaveBeenCalledOnce();
-
-    // The chevron closing the row is a second pointer target for the same toggle.
-    const chevron = projectsToggle().parentElement!.lastElementChild as HTMLElement;
-    await user.click(chevron);
-    expect(projectsToggle().getAttribute('aria-expanded')).toBe('true');
-    expect(screen.getByText(en.workbench.projectsEmpty)).toBeTruthy();
-  });
-
-  it('remembers both collapsed groups across a reload', async () => {
+describe('Workbench sidebar isolation', () => {
+  it('remembers collapsed capabilities across a reload', async () => {
     const user = userEvent.setup();
     const first = renderSidebar();
     await user.click(screen.getByRole('button', { name: en.nav.capabilities }));
-    await user.click(projectsToggle());
     first.unmount();
 
     renderSidebar();
     expect(screen.getByRole('button', { name: en.nav.capabilities }).getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByRole('link', { name: en.nav.abilities.intelligence })).toBeNull();
-    expect(projectsToggle().getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByText(en.workbench.projectsEmpty)).toBeNull();
-  });
-
-  it('opens the list when a project is created while it is collapsed', async () => {
-    const user = userEvent.setup();
-    renderSidebar();
-    await user.click(projectsToggle());
-
-    await user.click(screen.getByRole('button', { name: en.workbench.addProject }));
-    await user.click(screen.getByRole('button', { name: 'finish new project' }));
-
-    expect(projectsToggle().getAttribute('aria-expanded')).toBe('true');
-    expect(screen.getByText(en.workbench.projectsEmpty)).toBeTruthy();
   });
 
   it('isolates Inbox hover popover state from WorkbenchSidebar project tree renders', () => {

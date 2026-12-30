@@ -7,13 +7,13 @@ import i18next from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 
 import { ApiContext } from '@/context/apiContextInstance';
-import { ApiError, type ApiContextType } from '@/context/ApiContext';
+import type { ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import type { BotCard, HarnessWaitsCountsResult, WorkbenchEventHandlers } from '@/lib/apiClient/types';
-import { createTopicListApi, TOPIC_LIST_DISABLED } from '@/lib/apiClient/domains/topicListApi';
+import { createTopicListApi } from '@/lib/apiClient/domains/topicListApi';
 import { createApiTransport } from '@/lib/apiClient/transport';
 import { nextBotActivityReadOrder, type Bot } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID } from '@/lib/mobileProjectsListMemory';
@@ -266,25 +266,10 @@ describe('ContactsPage partner topics section', () => {
     expect(await screen.findByText('恢复后的话题')).toBeTruthy();
   });
 
-  it('omits the section cleanly when empty, when 409 topic_list_disabled, or when switch is off', async () => {
+  it('omits the section cleanly when empty', async () => {
     const emptyRead = vi.fn(async () => ({ rows: [], next: null }));
     mountContacts({ readPartnerTopicsPage: emptyRead });
     await waitFor(() => expect(emptyRead).toHaveBeenCalledTimes(1));
-    expect(document.querySelector('[data-partner-topics]')).toBeNull();
-    cleanup();
-
-    const offRead = vi.fn(async () => ({ rows: [], next: null }));
-    mountContacts({ topicList: false, readPartnerTopicsPage: offRead });
-    await act(async () => {});
-    expect(offRead).not.toHaveBeenCalled();
-    expect(document.querySelector('[data-partner-topics]')).toBeNull();
-    cleanup();
-
-    const disabledRead = vi.fn(async () => {
-      throw new ApiError('off', 409, TOPIC_LIST_DISABLED);
-    });
-    mountContacts({ readPartnerTopicsPage: disabledRead });
-    await waitFor(() => expect(disabledRead).toHaveBeenCalledTimes(1));
     expect(document.querySelector('[data-partner-topics]')).toBeNull();
   });
 

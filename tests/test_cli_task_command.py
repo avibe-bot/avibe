@@ -146,6 +146,7 @@ def test_task_resume_rejects_retired_one_shot_until_schedule_changes(
 
 @pytest.mark.parametrize(("state", "flag", "value", "armed"), [
     ("fired_zone_edit", "--at", "2090-01-01T00:00:00Z", True),
+    ("fired_zone_edit", "--at", "2090-01-01T00:00:00+0000", True),
     ("fired", "--at", "2090-01-01T00:00:00Z", True),
     ("fired", "--cron", "0 9 * * *", True),
     ("paused", "--at", "2090-01-01T00:00:00Z", False),

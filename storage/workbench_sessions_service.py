@@ -364,20 +364,13 @@ def list_sessions(
 
     context = require_instance_role(authorization_context, "viewer")
     if unscoped:
-        from storage import topic_list_setting
-
-        # Match topic_list._places for the root, without widening a Project query.
-        if (not context.can_manage_instance or scope_id is not None or status not in (None, "active", "all")
-                or topic_list_setting.enabled(conn)):
-            return {"sessions": [], "next_before_id": None}
-        status = "active"
+        # Standalone chats live on the topic list root; keep the wire parameter returning empty.
+        return {"sessions": [], "next_before_id": None}
     query = select(agent_sessions).where(
         agent_sessions.c.visibility == "foreground",
         # A Bot's Session is reached through its Bot, never a session list or the ``#`` search (``bots.md`` D3).
         _not_bot_session(conn),
     )
-    if unscoped:
-        query = query.where(agent_sessions.c.scope_id.is_(None), agent_sessions.c.id != WORKSPACE_NOTICE_SESSION_ID)
     if not _has_runtime_management_access(context):
         accessible_scope_ids = {
             project_access_service.project_scope_id(project_id)
@@ -401,7 +394,7 @@ def list_sessions(
         like = escape_sql_like(title_query.strip())
         if like:
             query = query.where(agent_sessions.c.title.ilike(f"%{like}%", escape="\\"))
-    order_by_pinned = scope_id is not None or unscoped
+    order_by_pinned = scope_id is not None
     if before_id is not None and not is_partner_topic(before_id):
         cursor_row = conn.execute(
             select(
@@ -466,12 +459,6 @@ def list_sessions(
     else:
         rows = conn.execute(query.order_by(*order_columns).limit(effective_limit)).mappings().all()
     sessions = _session_payloads(conn, [dict(row) for row in rows], include_local_details=_include_local_details(context), context=context)
-    if unscoped and sessions:
-        from storage import messages_service
-
-        counts = messages_service.unread_counts_by_session(conn, platform="avibe", include_marks=True, session_ids=[s["id"] for s in sessions])
-        for session in sessions:
-            session["unread"] = counts.get(session["id"], 0)
     # Use the clamped page size for the cursor check — comparing against
     # the raw ``limit`` would emit ``next_before_id=null`` for callers who
     # requested > 200 and force them to stop paginating mid-history.
@@ -843,10 +830,9 @@ def create_partner_topic(conn: Connection, *, agent_id: str, title: str, project
                          opened_from: dict | None, title_source: str | None = None,
                          opened_empty_by: str | None = None, opened_line_emitted: bool = False) -> str:
     """Insert inert history in the caller's transaction, without binding the Bot's runtime."""
-    from storage import empty_topic, topic_list
+    from storage import empty_topic
 
     reserve_write_lock(conn)
-    topic_list.require_enabled(conn)
     handle = partner_handles(conn, {agent_id}).get(agent_id)
     if not handle or visible_bot_session_agent_id(conn, f"ses_{handle}") != agent_id:
         raise LookupError("partner_not_found")

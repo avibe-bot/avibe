@@ -151,8 +151,14 @@ export const sameRouteDraft = (left: RouteHop[], right: RouteHop[]): boolean =>
   left.length === right.length &&
   left.every((hop, index) => identity(hop) === identity(right[index]));
 
+const hasHiddenHops = (override: ManualRouteOverride | null): boolean =>
+  Boolean(override?.set_aside_source_ids?.length);
+
 export const sameManualOverride = (left: ManualRouteOverride | null, right: ManualRouteOverride | null): boolean =>
-  sameRouteDraft(left?.hops ?? [], right?.hops ?? []) && (left?.cache_ttl ?? null) === (right?.cache_ttl ?? null);
+  ((left?.hops.length ?? 0) === 0 && (right?.hops.length ?? 0) === 0
+    ? hasHiddenHops(left) === hasHiddenHops(right)
+    : sameRouteDraft(left?.hops ?? [], right?.hops ?? []))
+  && (left?.cache_ttl ?? null) === (right?.cache_ttl ?? null);
 
 export const routeChainMatchesAttempt = (
   chain: AgentChain,

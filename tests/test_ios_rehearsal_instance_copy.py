@@ -31,7 +31,7 @@ def test_instance_copy_matches_the_same_catalog_keys(tmp_path):
     )
 
 
-@pytest.mark.parametrize("center_labels", [("New", "新建"), ("New chat", "新建会话")])
+@pytest.mark.parametrize("center_labels", [("New", "新建"), ("New topic", "新建话题")])
 def test_rollout_copy_accepts_both_catalog_versions_and_requires_legacy(tmp_path, center_labels):
     python = "/usr/bin/python3" if sys.platform == "darwin" else sys.executable
     for tag, current in zip(("en", "zh"), center_labels):
@@ -50,7 +50,7 @@ def test_rollout_copy_accepts_both_catalog_versions_and_requires_legacy(tmp_path
     driver = tmp_path / "driver.swift"
     rejected = (1, b"The reviewer test's instance copy does not match both UI catalogs.\n")
     required_labels = [("newSessionCenter", center_labels[0]), ("projectPickerNew", "New")]
-    if center_labels[0] == "New chat":
+    if center_labels[0] == "New topic":
         required_labels.append(("newSessionCenter", "New"))
     for key, required in required_labels:
         row = next(line for line in original.splitlines() if f"static let {key} =" in line)
@@ -86,7 +86,7 @@ for label in ["Inbox", "收件箱"] {
 for (predicate, english, chinese) in [
     (P.workbenchNavLabel, "Workbench", "工作台"),
     (P.newSessionCenterLabel, "New", "新建"),
-    (P.newSessionTitleLabel, "New session", "新建会话"),
+    (P.newSessionTitleLabel, "New topic", "新建话题"),
     (P.newSessionLoadErrorLabel, "Couldn't load projects — close and reopen to retry.", "项目加载失败，关掉重开可重试。"),
     (P.noProjectForChatLabel, "No projects yet — add one before starting a chat", "还没有项目 — 先添加一个，再开始对话"),
     (P.sendButtonLabel, "Send", "发送"),
