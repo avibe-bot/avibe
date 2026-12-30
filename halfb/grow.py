@@ -40,7 +40,7 @@ c.execute("BEGIN")
 for n in range(turns):
     tid, first = f"turn_old{n:06d}", seq + 1
     at = (start - timedelta(seconds=30 * (turns - n))).isoformat(timespec="microseconds")
-    put("session_turns", {**dict(turn), "id": tid, **{key: at for key in turn.keys() if key.endswith("_at") and turn[key]}, **({"initial_delivery_id": f"{turn['initial_delivery_id']}-{n}"} if turn["initial_delivery_id"] else {})})
+    put("session_turns", {**dict(turn), "id": tid, **{key: at for key in turn.keys() if key.endswith("_at") and turn[key]}, **{key: f"{turn[key]}-{n}" for key in ("initial_delivery_id", "start_attempt_id", "runtime_turn_id", "native_turn_id", "control_attempt_id") if turn[key]}})
     for table, row in rows:
         seq += 1
         k += 1
