@@ -270,6 +270,7 @@ const COPY_CONFIRMATION_MS = 1600;
 function InstallCommandBox({ command }: { command: string }) {
   const { t } = useTranslation();
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const containerRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
   const timerRef = useRef<number | null>(null);
   useEffect(() => {
@@ -281,7 +282,7 @@ function InstallCommandBox({ command }: { command: string }) {
   }, []);
 
   const handleCopy = () => {
-    void copyTextToClipboard(command).then((ok) => {
+    void copyTextToClipboard(command, { container: containerRef.current }).then((ok) => {
       if (!mountedRef.current) return;
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       if (!ok) {
@@ -296,7 +297,7 @@ function InstallCommandBox({ command }: { command: string }) {
   };
 
   return (
-    <div className="space-y-1.5 rounded-md border border-edge bg-background px-2.5 py-2">
+    <div ref={containerRef} className="space-y-1.5 rounded-md border border-edge bg-background px-2.5 py-2">
       <code className="block select-all break-all font-mono text-xs leading-5 text-foreground">
         {command}
       </code>

@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
@@ -3078,5 +3079,216 @@ describe('standalone Python version upgrade requirement', () => {
       Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
       vi.useRealTimers();
     }
+  });
+
+  const posixCommand = "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'";
+  const posixUpgradeFailure = {
+    ok: false,
+    message: 'Python 3.12 required',
+    output: null,
+    restarting: false,
+    upgrade_result: { state: 'install_failed', installed_version: null, running_version: '3.2.12' },
+    install_failure: 'python_version',
+    python_requirement: { current: '3.10', minimum: '3.12', installer: 'posix' },
+  } as unknown as UpgradeResult;
+
+  async function withPopoverClipboardSetup(
+    writeText: ((text: string) => Promise<void>) | null,
+    execCommand: (commandId: string) => boolean,
+    run: (ctx: {
+      user: ReturnType<typeof userEvent.setup>;
+      chip: HTMLElement;
+      dialog: HTMLElement;
+      copyButton: HTMLElement;
+      outsideButton: HTMLElement;
+      setClipboards: (nextWriteText: ((text: string) => Promise<void>) | null) => void;
+    }) => Promise<void>,
+  ) {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const setClipboards = (nextWriteText: ((text: string) => Promise<void>) | null) => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: nextWriteText === null ? undefined : { writeText: nextWriteText },
+      });
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        writable: true,
+        value: execCommand,
+      });
+    };
+    try {
+      vi.stubGlobal('ResizeObserver', class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      });
+      const user = userEvent.setup();
+      // Re-apply both clipboard stubs after userEvent.setup() so its internal stub cannot mask ours.
+      setClipboards(writeText);
+      api.getVersion.mockResolvedValueOnce(standaloneOffer);
+      api.doUpgrade.mockResolvedValueOnce(posixUpgradeFailure);
+
+      render(
+        <I18nextProvider i18n={i18n}>
+          <div>
+            <VersionBadge />
+            <button type="button">Outside</button>
+          </div>
+        </I18nextProvider>,
+      );
+
+      const chip = await screen.findByTitle('v3.2.12');
+      await user.click(chip);
+      await user.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+      const dialog = await screen.findByRole('dialog');
+      const copyButton = await screen.findByRole('button', { name: i18n.t('common.copy') });
+      const outsideButton = screen.getByRole('button', { name: 'Outside' });
+
+      await run({ user, chip, dialog, copyButton, outsideButton, setClipboards });
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+      if (originalExecCommand) Object.defineProperty(document, 'execCommand', originalExecCommand);
+      else delete (document as { execCommand?: unknown }).execCommand;
+    }
+  }
+
+  it('keeps the Radix Popover open with Copied feedback and focus across native rejection and missing clipboard (mouse, unfocused mouse, and keyboard), and still dismisses on outside click', async () => {
+    type ExecSample = {
+      isTextarea: boolean;
+      inDialog: boolean;
+      connected: boolean;
+      value: string | null;
+      selection: [number, number] | null;
+    };
+    const samples: ExecSample[] = [];
+    const expectedSample: ExecSample = {
+      isTextarea: true,
+      inDialog: true,
+      connected: true,
+      value: posixCommand,
+      selection: [0, posixCommand.length],
+    };
+    const execResults = [false, true, true, true];
+    const execCommand = vi.fn<(commandId: string) => boolean>(() => {
+      const active = document.activeElement;
+      const currentDialog = screen.queryByRole('dialog');
+      samples.push({
+        isTextarea: active instanceof HTMLTextAreaElement,
+        inDialog: Boolean(currentDialog && active && currentDialog.contains(active)),
+        connected: Boolean(active?.isConnected),
+        value: active instanceof HTMLTextAreaElement ? active.value : null,
+        selection: active instanceof HTMLTextAreaElement ? [active.selectionStart, active.selectionEnd] : null,
+      });
+      return execResults.shift() ?? false;
+    });
+    const writeText = vi.fn<(text: string) => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('NotAllowedError'))
+      .mockRejectedValueOnce(new Error('NotAllowedError'));
+
+    await withPopoverClipboardSetup(writeText, execCommand, async ({ user, chip, dialog, copyButton, outsideButton, setClipboards }) => {
+      // 1. Native clipboard succeeds: stays open with Copied feedback and focus.
+      await user.click(copyButton);
+      expect(await screen.findByRole('button', { name: i18n.t('common.copied') })).toBe(copyButton);
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenLastCalledWith(posixCommand);
+      expect(samples).toHaveLength(0);
+      expect(screen.getByRole('dialog')).toBe(dialog);
+      expect(document.activeElement).toBe(copyButton);
+
+      // 2. Native rejects + fallback returns false: stays open, shows inline copyFailed, restores Copy label & focus.
+      await user.click(copyButton);
+      expect(await screen.findByText(i18n.t('common.copyFailed'))).toBeTruthy();
+      expect(screen.getByRole('button', { name: i18n.t('common.copy') })).toBe(copyButton);
+      expect(samples).toHaveLength(1);
+      expect(samples[0]).toEqual(expectedSample);
+      expect(screen.getByRole('dialog')).toBe(dialog);
+      expect(document.activeElement).toBe(copyButton);
+      expect(document.querySelector('textarea')).toBeNull();
+
+      // 3. Native rejects + fallback succeeds with real button focus: stays open with Copied visible and focus restored.
+      await user.click(copyButton);
+      expect(await screen.findByRole('button', { name: i18n.t('common.copied') })).toBe(copyButton);
+      expect(screen.queryByText(i18n.t('common.copyFailed'))).toBeNull();
+      expect(samples).toHaveLength(2);
+      expect(samples[1]).toEqual(expectedSample);
+      expect(screen.getByRole('dialog')).toBe(dialog);
+      expect(document.activeElement).toBe(copyButton);
+      expect(document.querySelector('textarea')).toBeNull();
+
+      // 4. Missing navigator.clipboard + unfocused mouse click (Safari): stays open, shows Copied, preserves DOM selection.
+      await user.click(screen.getByRole('button', { name: i18n.t('common.close') }));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      await user.click(chip);
+      const reopenedDialog = await screen.findByRole('dialog');
+      const reopenedCopy = await screen.findByRole('button', { name: i18n.t('common.copy') });
+      setClipboards(null);
+      (document.activeElement as HTMLElement | null)?.blur();
+      expect(document.activeElement).toBe(document.body);
+      const commandEl = screen.getByRole('alert').querySelector('code')!;
+      const range = document.createRange();
+      range.selectNodeContents(commandEl);
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+
+      fireEvent.click(reopenedCopy);
+      expect(await screen.findByRole('button', { name: i18n.t('common.copied') })).toBe(reopenedCopy);
+      expect(samples).toHaveLength(3);
+      expect(samples[2]).toEqual(expectedSample);
+      expect(screen.getByRole('dialog')).toBe(reopenedDialog);
+      expect(window.getSelection()?.toString()).toBe(posixCommand);
+      expect(document.querySelector('textarea')).toBeNull();
+
+      // 5. Missing navigator.clipboard + keyboard trigger (Enter): stays open, shows Copied, restores button focus.
+      await user.click(screen.getByRole('button', { name: i18n.t('common.close') }));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      await user.click(chip);
+      const keyboardDialog = await screen.findByRole('dialog');
+      const keyboardCopy = await screen.findByRole('button', { name: i18n.t('common.copy') });
+      keyboardCopy.focus();
+      await user.keyboard('{Enter}');
+      expect(await screen.findByRole('button', { name: i18n.t('common.copied') })).toBe(keyboardCopy);
+      expect(samples).toHaveLength(4);
+      expect(samples[3]).toEqual(expectedSample);
+      expect(screen.getByRole('dialog')).toBe(keyboardDialog);
+      expect(document.activeElement).toBe(keyboardCopy);
+      expect(document.querySelector('textarea')).toBeNull();
+
+      // 6. Outside click still dismisses the Radix Popover normally.
+      await user.click(outsideButton);
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    });
+  });
+
+  it('skips fallback and preserves current focus if the panel unmounts while awaiting native clipboard rejection', async () => {
+    const pendingWrite: { reject: ((reason: Error) => void) | null } = { reject: null };
+    const writeText = vi.fn<(text: string) => Promise<void>>(
+      () => new Promise((_resolve, reject) => { pendingWrite.reject = reject; }),
+    );
+    const execCommand = vi.fn<(commandId: string) => boolean>(() => true);
+
+    await withPopoverClipboardSetup(writeText, execCommand, async ({ user, copyButton, outsideButton }) => {
+      const commandBox = screen.getByRole('alert').querySelector('code')!.parentElement!;
+      await user.click(copyButton);
+      expect(writeText).toHaveBeenCalledTimes(1);
+
+      // Dismiss panel and focus another control while native writeText is still pending.
+      await user.click(outsideButton);
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(commandBox.isConnected).toBe(false);
+      expect(document.activeElement).toBe(outsideButton);
+
+      // Reject native writeText after unmount: must not trigger fallback, steal focus, or leave a textarea.
+      expect(pendingWrite.reject).toBeTypeOf('function');
+      pendingWrite.reject!(new Error('NotAllowedError'));
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(execCommand).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(outsideButton);
+      expect(commandBox.querySelector('textarea')).toBeNull();
+      expect(document.querySelector('textarea')).toBeNull();
+    });
   });
 });
