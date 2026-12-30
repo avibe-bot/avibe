@@ -63,7 +63,7 @@ def plan(body):
     if at is None:
         return _base(body)
     words = rp.words(items[at])
-    case, rest = rp.CASE.search(words)[1], items[at + 1:]
+    case, rest = rp.CASE.findall(words)[-1], items[at + 1:]  # a letter that answers quotes the one before in its first line
     his = [rp.words(x) for x in rest if x.get("role") == "user" and CONT not in rp.words(x)]
     done, ran = sum(x.get("role") == "user" and CONT in rp.words(x) for x in rest), sum(x.get("type") == "function_call_output" for x in rest)
     key = hashlib.sha256(words.encode()).hexdigest()
