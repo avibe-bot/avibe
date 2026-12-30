@@ -146,6 +146,12 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
     add("user", "same prompt")
     add("assistant", [dict(type="text", text="old answer")], "end_turn")
     add("user", "same prompt", uid=None if case == "wrong_turn" else anchor)
+    if case == "non_user_anchor":
+        events[-1]["type"] = "attachment"
+        events[-1].pop("message")
+    if case == "foreign_system":
+        add("system", None)
+        events[-1]["sessionId"] = str(uuid4())
     if case in {"attachment", "foreign_attachment", "missing_link"}:
         add("attachment", None)
         events[-1].pop("message")
@@ -175,18 +181,12 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
     file.write_text(data[:-3] if case == "torn" else data)
 
 
-@pytest.mark.parametrize("backend,history", [("codex", rollout), ("claude", claude_history)])
-@pytest.mark.parametrize("cut", ["shutdown", "crash"])
-def test_completed_native_run_survives_restart(isolated_state, tmp_path, monkeypatch, cut, backend, history):
-    from core.controller import Controller
+def _attach_run(original, tmp_path, backend):
     from core.scheduled_tasks import TaskExecutionStore
-    from core.session_turns import Turn
     from storage.background import attach_agent_run_delivery_in_connection
     from tests.test_harness_failure_visibility import _drain_service
 
-    original = _accepted_turn(tmp_path, backend=backend)
-    manager, sid, tid = original.manager, original.session_id, original.turn_id
-    manager.controller._session_id_from_context = Controller._session_id_from_context
+    manager, sid = original.manager, original.session_id
     store = TaskExecutionStore()
     manager.controller.scheduled_task_service = _drain_service(
         tmp_path, manager.controller, store.sqlite_backend, store
@@ -194,25 +194,108 @@ def test_completed_native_run_survives_restart(isolated_state, tmp_path, monkeyp
     run = store.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend=backend)
     assert store.claim(run.id)
     with original.engine.begin() as conn:
-        first = message_deliveries.delivery_for_turn(conn, tid)
+        first = message_deliveries.delivery_for_turn(conn, original.turn_id)
         assert attach_agent_run_delivery_in_connection(conn, run.id, session_id=sid, delivery_id=first["id"])
+    return store, run.id
+
+
+async def _shutdown(original):
+    from core.session_turns import Turn
+
+    manager, sid = original.manager, original.session_id
+    task = asyncio.create_task(asyncio.Event().wait())
+    manager.in_flight[sid] = Turn(task=task, context=original.context(sid), logical_turn_id=original.turn_id)
+    try:
+        return await manager.release_for_service_shutdown()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        manager.in_flight.clear()
+        manager._shutting_down = False
+
+
+@pytest.mark.parametrize("receipt", [None, "unknown", "accepted"])
+@pytest.mark.parametrize("cut", ["shutdown", "crash"])
+def test_claude_primary_final_cannot_settle_or_wait_for_a_steer(isolated_state, tmp_path, monkeypatch, cut, receipt):
+    """MESSAGE-DELIVERY-101: an unknown write cannot retire until its Turn has ended."""
+    from core.controller import Controller
+    from core.session_turns import DeliveryRequest
+    from storage.models import session_turns
+
+    original = _accepted_turn(tmp_path, backend="claude")
+    manager, sid, tid = original.manager, original.session_id, original.turn_id
+    manager.controller._session_id_from_context = Controller._session_id_from_context
+    if cut == "shutdown":  # Only Run owners participate in the managed flush.
+        store, run_id = _attach_run(original, tmp_path, "claude")
+    claude_history(monkeypatch, tmp_path, original.engine, sid, tid)
+    with original.engine.begin() as conn:
+        steer = message_deliveries.insert_delivery(
+            conn, delivery_id=message_deliveries.new_delivery_id(), session_id=sid, priority="p1",
+            state="reserved", dispatch_text="also check this",
+            snapshot=message_deliveries.message_snapshot(
+                scope_id=None, session_id=sid, platform="avibe", author="user", source="user", text="also check this",
+            ),
+        )
+        opened = message_deliveries.open_steer_attempt(
+            conn, steer["id"], expected_version=steer["version"], turn_id=tid, attempt_id="atm_steer",
+            expected_native_turn_id=message_deliveries.get_turn(conn, tid)["native_turn_id"],
+        )
+        if receipt:
+            assert message_deliveries.mark_attempt_receipt(
+                conn, steer["id"], expected_version=opened["version"], outcome=receipt, receipt={},
+            )
+
+    async def restart():
+        if cut == "shutdown":
+            assert await _shutdown(original) == 1
+            assert store.get_run(run_id)["status"] == "failed"
+        manager._active_identity = lambda *_: None
+        await manager.recover_durable_delivery_state(service_restart=True)
+        with original.engine.begin() as conn:
+            turn = message_deliveries.get_turn(conn, tid)
+            assert turn["terminal_outcome"] == "failed"
+            assert sid not in manager._restart_recovery_retries
+            rows = messages_service.list_session_messages(conn, session_id=sid)["messages"]
+            assert not any(r["type"] == "result" for r in rows)
+            if cut == "crash":
+                assert len([r for r in rows if r["type"] == "notify"]) == 1
+            saved = message_deliveries.get_delivery(conn, steer["id"])
+            if receipt == "accepted":
+                assert saved["turn_id"] == tid and saved["turn_role"] == "steer"
+            else:
+                assert saved["state"] == "reconciling_steer" and saved["current_receipt_outcome"] == "unknown"
+                conn.execute(update(session_turns).where(session_turns.c.id == tid).values(terminal_at="2020-01-01T00:00:00Z"))
+        if receipt != "accepted":
+            await manager.recover_durable_delivery_state()
+            with original.engine.connect() as conn:
+                pending, = message_deliveries.list_queued(conn, sid, include_steering=True)
+                assert pending["id"] == steer["id"] and pending["unconfirmed"] is True
+        await manager.deliver(DeliveryRequest(session_id=sid, priority="p3", content="next"), context=original.context(sid))
+        assert original.starts == [(sid, "next")]
+
+    asyncio.run(restart())
+
+
+@pytest.mark.parametrize("backend,history", [("codex", rollout), ("claude", claude_history)])
+@pytest.mark.parametrize("cut", ["shutdown", "crash"])
+def test_completed_native_run_survives_restart(isolated_state, tmp_path, monkeypatch, cut, backend, history):
+    from core.controller import Controller
+
+    original = _accepted_turn(tmp_path, backend=backend)
+    manager, sid, tid = original.manager, original.session_id, original.turn_id
+    manager.controller._session_id_from_context = Controller._session_id_from_context
+    store, run_id = _attach_run(original, tmp_path, backend)
     history(monkeypatch, tmp_path, original.engine, sid, tid)
 
     async def restart():
         if cut == "shutdown":
-            task = asyncio.create_task(asyncio.Event().wait())
-            manager.in_flight[sid] = Turn(task=task, context=original.context(sid), logical_turn_id=tid)
-            assert await manager.release_for_service_shutdown() == 0
-            assert store.get_run(run.id)["status"] == "running"
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            manager.in_flight.clear()
-            manager._shutting_down = False
+            assert await _shutdown(original) == 0
+            assert store.get_run(run_id)["status"] == "running"
         manager._active_identity = lambda *_: None
         await manager.recover_durable_delivery_state(service_restart=True)
 
     asyncio.run(restart())
-    row = store.get_run(run.id)
+    row = store.get_run(run_id)
     assert row["status"] == "succeeded"
     assert row["result_text"] == "the answer"
     assert not original.starts
@@ -332,7 +415,7 @@ def test_recovered_claude_slip_uses_the_original_turn_marks(isolated_state, tmp_
 
 @pytest.mark.parametrize(
     "case", ["old", "wrong_folder", "tool", "open", "wrong_call", "later", "branch", "side", "synthetic",
-             "attachment", "foreign_attachment", "missing_link"]
+             "attachment", "foreign_attachment", "missing_link", "non_user_anchor", "foreign_system"]
 )
 def test_claude_final_requires_a_single_closed_primary_chain(isolated_state, tmp_path, monkeypatch, case):
     cut = _accepted_turn(tmp_path, backend="claude")

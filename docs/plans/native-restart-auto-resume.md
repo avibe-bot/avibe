@@ -34,9 +34,12 @@ input frame and keep it in the accepted route. Never match by prompt text,
 wall time, or the most recent assistant alone. Read a bounded project tail
 off the loop. Require that exact user entry in the original session and
 folder, a single primary chain, paired tools and a clean final. No matching
-UUID, later input, accepted steer, fork, incomplete file, synthetic error or
-ambiguous response: retain the existing interruption path. Use the same
-terminal dispatcher and Run handling as Codex, with no model call.
+UUID, later input, accepted or unresolved steer, fork, incomplete file,
+synthetic error or ambiguous response: retain the existing interruption
+path. Claude cannot reconcile a missing steer receipt on restart. End the
+Turn so the unconfirmed input can leave the queue after its usual grace
+period, without replaying it. Use the same terminal dispatcher and Run
+handling as Codex, with no model call.
 
 Check both service shutdown and loss, the exact outgoing frame, old receipts,
 repeated prompts, a held final and a real error tail. Synthetic fixtures cannot

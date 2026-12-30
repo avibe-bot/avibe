@@ -63,21 +63,25 @@ def _primary_answer(rows, anchor, session_id, cwd):
     for raw in rows:
         row = json.loads(raw)
         uid, kind = row.get("uuid"), row.get("type")
-        if parent is None and uid != anchor:
-            continue
+        if parent is None:
+            if uid != anchor:
+                continue
+            if kind != "user":
+                return None
         if row.get("isApiErrorMessage") or row.get("error") is not None or row.get("isSidechain") or row.get("agentId"):
             return None
-        # Claude can interleave attachments between the input and the answer.
-        # They are links in the primary chain, not out-of-band bookkeeping.
-        if kind == "attachment" and (not uid or row.get("sessionId") != session_id or row.get("cwd", cwd) != cwd):
-            return None
-        if not uid and kind not in ("user", "assistant"):
+        if not uid and kind not in ("user", "assistant", "attachment"):
             continue
         if not uid or uid in seen or (parent and row.get("parentUuid") != parent):
             return None
         seen.add(uid)
         parent = uid
+        # Bookkeeping links may omit location but cannot contradict the chain.
         if kind not in ("user", "assistant"):
+            if kind == "attachment" and "sessionId" not in row:
+                return None
+            if row.get("sessionId", session_id) != session_id or row.get("cwd", cwd) != cwd:
+                return None
             continue
         msg = row["message"]
         if (answer is not None or row.get("isMeta") or row.get("sessionId") != session_id
@@ -86,7 +90,7 @@ def _primary_answer(rows, anchor, session_id, cwd):
             return None
         parts = msg["content"]
         if uid == anchor:
-            if kind != "user" or not parts or (not isinstance(parts, str) and any(p["type"] != "text" for p in parts)):
+            if not parts or (not isinstance(parts, str) and any(p["type"] != "text" for p in parts)):
                 return None
             continue
         if not isinstance(parts, list) or not parts:

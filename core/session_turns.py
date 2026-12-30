@@ -13566,11 +13566,23 @@ class SessionTurnManager:
 
         return await asyncio.to_thread(_query)
 
-    def _native_final(self, turn_id: str) -> tuple[str, str, str] | None:
+    @staticmethod
+    def _claude_has_later_input(conn: Connection, turn_id: str) -> bool:
+        # The transcript proves only the primary input. Claude cannot reconcile an
+        # unknown write after restart; it can retire only once this Turn ends.
+        return any(
+            d["state"] in ("steering", "reconciling_steer")
+            or (d["state"] == "accepted" and d["turn_role"] == "steer")
+            for d in delivery_store.deliveries_for_turn(conn, turn_id)
+        )
+
+    def _native_final(self, turn_id: str, *, shutdown: bool = False) -> tuple[str, str, str] | None:
         """Off-loop read. The native Turn id alone does not identify its conversation."""
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
             if not turn or turn["state"] != "active" or not turn["native_turn_id"]:
+                return None
+            if shutdown and turn["backend"] == "claude" and self._claude_has_later_input(conn, turn_id):
                 return None
             thread = self._native_thread(conn, turn["session_id"], turn["backend"])
         if not thread:
@@ -13617,14 +13629,12 @@ class SessionTurnManager:
                         or self._native_thread(conn, session_id, turn["backend"]) != thread
                         or stop_requested(conn, turn) or turn_id in self._early_stops):
                     return False
-                if delivery_store.turn_has_unresolved_steer(conn, turn_id):
+                if turn["backend"] == "claude":
+                    if self._claude_has_later_input(conn, turn_id):
+                        return False
+                elif delivery_store.turn_has_unresolved_steer(conn, turn_id):
                     self._retry_restart_recovery(session_id, turn_id)
                     return True
-                if turn["backend"] == "claude" and any(
-                    d["turn_role"] == "steer" and d["state"] == "accepted"
-                    for d in delivery_store.deliveries_for_turn(conn, turn_id)
-                ):
-                    return False  # The primary answer cannot settle a later accepted input.
                 initial = delivery_store.initial_deliveries_for_turn(conn, turn_id)
                 # A Codex reply before the last item is also a result, but carries
                 # its item id; it cannot stand in for the Turn's final delivery.
@@ -15681,7 +15691,7 @@ class SessionTurnManager:
             if not user_stopped and owner["backend"] == "vibey":
                 continue
             if (not user_stopped and owner["backend"] in ("codex", "claude")
-                    and await asyncio.to_thread(self._native_final, turn_id)):
+                    and await asyncio.to_thread(self._native_final, turn_id, shutdown=True)):
                 continue  # Preserve the accepted Turn and its Runs for startup delivery.
             settled_by = SETTLED_BY_STOPPED if user_stopped else SETTLED_BY_RESTARTED
             try:
