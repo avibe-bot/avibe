@@ -450,6 +450,8 @@ export interface HeldTopicRowsResult {
 
 type FrozenRows = {
   ids: string[] | null;
+  /** The rows held as he asked for more, while that is still to be met. */
+  heldWhenAsked?: Set<string> | null;
   rowCache: Map<string, TopicRowData>;
   total: number;
   hasMore: boolean;
@@ -599,19 +601,23 @@ function projectFrozenRows(frozen: FrozenRows, live: LiveTopicGroupSlice): HeldT
   };
 }
 
-/** The user asked for more of this place: the rows that follow the last one he sees come behind it. What
- *  arrived above them meanwhile waits for the hold to end. True once the wish is met or cannot be. */
+/** The user asked for more of this place: the rows that follow the last one he sees come behind it, and so does every
+ *  row the next page brought, wherever it ranks. What had arrived above them before waits for the hold to end. True once
+ *  the wish is met or cannot be. */
 function appendAskedRows(frozen: FrozenRows, live: LiveTopicGroupSlice): boolean {
-  if (!live.rows || !frozen.ids || live.loadingMore) return false;
+  if (!live.rows || !frozen.ids) return false;
+  const heldWhenAsked = frozen.heldWhenAsked ??= new Set(live.rows.map((row) => row.id));
+  if (live.loadingMore) return false;
   const shown = new Set(frozen.ids);
   let last = -1;
   live.rows.forEach((row, index) => { if (shown.has(row.id)) last = index; });
-  const next = live.rows.slice(last + 1, live.limit);
+  const next = live.rows.slice(0, live.limit).filter((row, index) => !shown.has(row.id) && (index > last || !heldWhenAsked.has(row.id)));
   for (const row of next) {
     frozen.ids.push(row.id);
     frozen.rowCache.set(row.id, row);
   }
   if (next.length === 0 && live.hasMore) return false;
+  frozen.heldWhenAsked = null;
   frozen.total = live.total;
   frozen.hasMore = live.hasMore;
   frozen.showAll = live.showAll;
