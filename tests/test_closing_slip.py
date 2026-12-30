@@ -586,10 +586,10 @@ async def test_who_ends_a_turn_as_ever_is_told_of_the_slip_once_in_its_life(engi
 
 def test_a_damaged_record_of_the_session_costs_no_input_its_way(engine, session):  # noqa: F811
     with engine.begin() as conn:
-        assert not closing_slip.heard_the_news(conn, SID)
-        conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json = '{' WHERE id = ?", (SID,))
-        assert closing_slip.heard_the_news(conn, SID)  # Nothing could keep that it did, so it is not told without end.
-        closing_slip.told_with(conn, SID, 'msg_1')
+        assert not closing_slip.heard_the_news(conn, session)
+        conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json = '{' WHERE id = ?", (session,))
+        assert closing_slip.heard_the_news(conn, session)  # Nothing could keep that it did, so it is not told without end.
+        closing_slip.told_with(conn, session, 'msg_1')
 
 
 @pytest.mark.parametrize('heard', [True, False])
