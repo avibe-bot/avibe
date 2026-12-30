@@ -414,12 +414,34 @@ async def test_inline_stop_not_in_flight_keeps_no_active_session():
     handler, cancel, send = _inline_handler(cancel_result={"ok": False, "code": "not_in_flight"})
     ctx = _inline_context()
 
-    ok = await handler._handle_inline_stop(ctx)
+    consumed = await handler._handle_inline_stop(ctx)
 
-    assert ok is False
+    assert consumed is True
     cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     assert send.await_count == 1
     assert _T("command.stop.noActiveSession") in send.await_args.args[1]
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["stop_failed", "missing_agent"])
+async def test_inline_stop_consumes_adapter_failure_without_a_session(missing):
+    handler, cancel, send = _inline_handler()
+    ctx = _inline_context()
+    ctx.platform_specific.pop("agent_session_id")
+
+    async def fail_stop(agent, request):
+        if missing:
+            raise KeyError(agent)
+        request.stop_failure_reason = "refused"
+        return False
+
+    handler.controller.agent_service.handle_stop.side_effect = fail_stop
+    handler._stream_terminal_error = AsyncMock()
+    consumed = await handler._handle_inline_stop(ctx)
+
+    cancel.assert_not_awaited()
+    send.assert_awaited_once()
+    assert ("not available" if missing else _STOP_FAILED_SHORT_COPY["en"]) in send.await_args.args[1]
+    assert consumed is True
 
 
 @pytest.mark.parametrize(
@@ -1158,7 +1180,7 @@ async def test_inline_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
     assert send.await_args.args == (ctx, expected_wait)
 
     # 2. Repeated inline 'stop' sends ordinary noActiveSession, not the wait line.
-    assert await handler._handle_inline_stop(ctx) is False
+    assert await handler._handle_inline_stop(ctx) is True
     assert send.await_count == 2
     assert expected_idle in send.await_args.args[1]
     assert expected_wait not in send.await_args.args[1]
@@ -1730,7 +1752,7 @@ async def test_stop_on_unknown_thread_does_not_create_session_row(managers, tmp_
         cmd_handler.config = controller.config
         cmd_handler.im_client = im_client
         cmd_handler._skip_bot_room = AsyncMock(return_value=False)
-        ok = await cmd_handler.handle_im_stop(ctx)
+        assert await cmd_handler.handle_im_stop(ctx) is False
     else:
         msg_handler = MessageHandler.__new__(MessageHandler)
         msg_handler.controller = controller
@@ -1738,9 +1760,7 @@ async def test_stop_on_unknown_thread_does_not_create_session_row(managers, tmp_
         msg_handler.im_client = im_client
         msg_handler.session_handler = session_handler
         msg_handler.sessions = SimpleNamespace()
-        ok = await msg_handler._handle_inline_stop(ctx)
-
-    assert ok is False
+        assert await msg_handler._handle_inline_stop(ctx) is True
     assert send.await_count == 1
     assert _T("command.stop.noActiveSession") in send.await_args.args[1]
     assert _db_session_snapshot(engine) == before_snapshot
@@ -2278,11 +2298,33 @@ def _build_real_room_stop_press(gate, lang: str, platform: str, entry: str, monk
         handler._prepare_turn_context = AsyncMock(side_effect=AssertionError("must not dispatch stop as input"))
         gate.controller.agent_auth_service = SimpleNamespace()
 
-        async def press(mid: str) -> None:
+        async def press(mid: str, text: str = "stop") -> None:
             ctx = _room_context(platform, session_id="ses_fsm", command=None)
             ctx.message_id = mid
-            assert await handler._handle_turn(ctx, "stop", source=MessageHandler.TURN_SOURCE_HUMAN) is None
+            assert await handler._handle_turn(ctx, text, source=MessageHandler.TURN_SOURCE_HUMAN) is None
+            handler._prepare_turn_context.assert_not_awaited()
     return press, send
+
+
+@pytest.mark.parametrize("platform", ["slack", "telegram"])
+@pytest.mark.parametrize("text", ["stop", "/stop"])
+async def test_inline_stop_is_not_agent_input_whether_idle_or_active(managers, platform, text, monkeypatch):
+    gate, _, engine, _, starts = managers
+    press, send = _build_real_room_stop_press(gate, "en", platform, "inline", monkeypatch)
+    signal = gate.controller.command_handler.handle_stop
+
+    await press("idle", text)
+    send.assert_awaited_once()
+    assert send.await_args.args[1] == f"ℹ️ {_T('command.stop.noActiveSession')}"
+    signal.assert_not_awaited()
+    assert not starts
+
+    await _activate_with_backend(gate, engine, "codex")
+    send.reset_mock()
+    await press("active", text)
+    signal.assert_awaited_once()
+    send.assert_not_awaited()
+    assert len(starts) == 1
 
 
 @pytest.mark.parametrize("lang", ["en", "zh"])

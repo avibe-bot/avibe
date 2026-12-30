@@ -2019,7 +2019,7 @@ class MessageHandler(BaseHandler):
             )
 
     async def _handle_inline_stop(self, context: MessageContext) -> bool:
-        """Route inline 'stop' messages to the active agent."""
+        """Return whether the inline command was consumed, not whether a Turn stopped."""
         return await self._run_bounded_room_stop(context, self._handle_inline_stop_inner(context), timeout_result=True)
 
     async def _handle_inline_stop_inner(self, context: MessageContext) -> bool:
@@ -2083,7 +2083,7 @@ class MessageHandler(BaseHandler):
                 code = result.get("code") if isinstance(result, dict) else None
                 if code == "not_in_flight":
                     await self._say_stop(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
-                    return False
+                    return True
                 reason = result.get("reason") if isinstance(result, dict) else None
                 backend = result.get("backend") if isinstance(result, dict) else None
                 logger.warning(
@@ -2126,7 +2126,7 @@ class MessageHandler(BaseHandler):
                     if state is not None:
                         state.closed = True
                     await self._handle_missing_agent(context, agent_name)
-                return False
+                return True
             if not handled:
                 from modules.agents.service import STALE_STOP_REASONS
 
@@ -2134,7 +2134,7 @@ class MessageHandler(BaseHandler):
                     await self._say_stop_failed(context, agent_name)
                 else:
                     await self._say_stop(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
-            return handled
+            return True
         except Exception as e:
             logger.error(f"Error handling inline stop: {e}", exc_info=True)
             try:
