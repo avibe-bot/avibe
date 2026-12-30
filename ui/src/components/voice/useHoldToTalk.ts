@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom';
 
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
-import { appHoldStartMs, appVoiceEnabled, mouseHoldStartMs } from '../../lib/appVoice';
+import { appHoldStartMs, appVoiceEnabled, HOLD_START_DEFAULT_MS, MOUSE_HOLD_START_DEFAULT_MS, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
 import { hasDesktopNativeVoiceCapture, isDesktopShell } from '../../lib/desktopShell';
 import { desktopVoiceStart, desktopVoiceStop } from '../../lib/desktopVoiceCapture';
@@ -173,10 +173,9 @@ export const MOUSE_HOLD_GESTURE: Partial<HoldGesture> = {
 };
 /** When a press in a page starts the microphone, in ms after it began, so the take records from
  *  the hold on instead of waiting for the device then: for a mouse press, `audio_asr.mouse_hold_start_ms`
- *  when set, else `audio_asr.app_hold_start_ms`, else the App's own default; touch and pen use
- *  `audio_asr.app_hold_start_ms`, else the default. Nothing is recorded before the hold; a press
+ *  when set, else `audio_asr.app_hold_start_ms`, else the mouse's default; touch and pen use
+ *  `audio_asr.app_hold_start_ms`, else theirs. Nothing is recorded before the hold; a press
  *  that ends first closes it. */
-const PAGE_MIC_DEFAULT_MS = 50;
 const pressMicStart = (pointerType: string): HoldStartApplied => {
   if (pointerType === 'mouse') {
     const mouseConfigured = mouseHoldStartMs();
@@ -185,7 +184,7 @@ const pressMicStart = (pointerType: string): HoldStartApplied => {
   const configured = appHoldStartMs();
   return configured !== undefined
     ? { ms: configured, source: 'status' }
-    : { ms: PAGE_MIC_DEFAULT_MS, source: 'default' };
+    : { ms: pointerType === 'mouse' ? MOUSE_HOLD_START_DEFAULT_MS : HOLD_START_DEFAULT_MS, source: 'default' };
 };
 /** A take shorter than this is a slip, not a message. */
 export const HOLD_MIN_TAKE_MS = 500;
@@ -1456,7 +1455,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (!adopt && !pageLiveWait) current.startedAt = Date.now();
       // The speak-now cue (the haptic and the listening card) only now that the microphone is
       // capturing: on an iPhone it opens about 0.5 s (p90 1 s) after the hold, and words spoken at
-      // an earlier cue were lost (11-20). Until then the press stays as it was, its ring full.
+      // an earlier cue were lost (11-20). Until then the press stays as it was, its ring not quite closed.
       // Armed (released now, it cancels): no speak-now cue; the card shows once disarmed.
       // On `voiceHold` 4+, the speak-now vibration comes only at `live` / first non-zero audio.
       if (current.locked) {

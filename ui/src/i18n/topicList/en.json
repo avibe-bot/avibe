@@ -151,7 +151,7 @@
       "notFound": "This conversation is no longer here."
     },
     "selection": {
-      "askInNew": "Ask in a new topic",
+      "askInNew": "New topic",
       "askFailed": "Couldn't start a new topic from the selection."
     },
     "titlePlaceholder": "Topic title",
