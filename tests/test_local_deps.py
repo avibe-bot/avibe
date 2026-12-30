@@ -543,20 +543,22 @@ def test_install_avault_downloads_the_pinned_archive_verifies_and_installs(monke
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_p2", lambda: True)
     monkeypatch.setattr("platform.system", lambda: system)
     monkeypatch.setattr("platform.machine", lambda: machine)
-    calls, member_name = _installable_avault_release(monkeypatch, target=target)
+    calls, _ = _installable_avault_release(monkeypatch, target=target)
 
     out = api.install_avault()
 
-    installed = api.Path.home() / ".local" / "bin" / member_name
+    name = "avault.exe" if system == "Windows" else "avault"
+    installed = Path.home() / ".local" / "bin" / "avault-versions" / "0.1.22" / name
     assert out["ok"] is True
     assert out["path"] == str(installed)
     assert installed.exists()
+    if os.name != "nt":
+        assert installed.parent.stat().st_mode & 0o777 == 0o700
+        assert installed.parent.parent.stat().st_mode & 0o777 == 0o700
     if not target.startswith("windows-"):
         assert installed.stat().st_mode & 0o777 == 0o755
-    if target.startswith("windows-"):
-        assert api.V2Config.load().agents.avault.cli_path == str(installed)
-    else:
-        assert api.resolve_cli_path("avault") == str(installed)
+    assert api.V2Config.load().agents.avault.cli_path == str(installed)
+    assert api._resolve_avault_cli_path() == str(installed.resolve())
     assert calls == [f"https://dl.avibe.bot/avault/releases/v{api.AVAULT_VERSION}/avault-{api.AVAULT_VERSION}-{target}.tar.gz"]
 
 
@@ -602,6 +604,50 @@ def test_install_avault_checks_keychain_authorization_after_replacing_a_binary(
     assert api.get_avault_authorization_status()["required"] is required
 
 
+def test_refresh_avault_upgrades_beside_verified_legacy_and_activates_pin(monkeypatch):
+    from core import avault_verification as av
+
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("platform.machine", lambda: "arm64")
+    calls, _ = _installable_avault_release(monkeypatch, content=b"new")
+    legacy = Path.home() / ".local" / "bin" / "avault"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"old")
+    legacy.chmod(0o755)
+    before = legacy.stat()
+    digest = hashlib.sha256(b"old").hexdigest()
+    av._load_digest_table().by_target_digest["macos-arm64"][digest] = ("0.1.21", 3)
+    api._persist_avault_cli_path(str(legacy))
+    assert api._resolve_avault_uncached() == (str(legacy.resolve()), "0.1.21")
+    activated = []
+    monkeypatch.setattr(
+        api, "_reset_avault_agent_after_binary_change", lambda **_: activated.append(api._resolve_avault_cli_path())
+    )
+    monkeypatch.setattr(api, "_check_avault_keychain_authorization_after_upgrade", lambda: activated.append("check"))
+
+    out = api.refresh_avault_if_stale()
+    managed = legacy.parent / "avault-versions" / "0.1.22" / "avault"
+    assert out["ok"] and out["changed"] and out["version"] == "0.1.22"
+    assert managed.read_bytes() == b"new" and len(calls) == 1
+    assert api.V2Config.load().agents.avault.cli_path == str(managed)
+    assert activated == [str(managed.resolve()), "check"]
+    assert legacy.read_bytes() == b"old" and legacy.stat().st_ino == before.st_ino
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory symlinks")
+def test_install_avault_rejects_redirect_to_legacy_bin(monkeypatch):
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("platform.machine", lambda: "arm64")
+    calls, _ = _installable_avault_release(monkeypatch)
+    legacy = Path.home() / ".local" / "bin" / "avault"
+    versions = legacy.parent / "avault-versions"
+    versions.mkdir(parents=True)
+    legacy.write_bytes(b"old")
+    (versions / "0.1.22").symlink_to(legacy.parent, target_is_directory=True)
+    assert not api.install_avault(force=True)["ok"]
+    assert not calls and legacy.read_bytes() == b"old"
+
+
 def test_install_avault_checksum_mismatch_installs_nothing(monkeypatch):
     monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_p2", lambda: True)
@@ -611,7 +657,7 @@ def test_install_avault_checksum_mismatch_installs_nothing(monkeypatch):
 
     out = api.install_avault()
 
-    installed = api.Path.home() / ".local" / "bin" / "avault"
+    installed = api._avault_managed_bin_path()
     assert out["ok"] is False
     assert "checksum" in out["message"]
     assert out["reason"] == "avault_checksum_mismatch"
@@ -656,7 +702,7 @@ def test_install_avault_force_redownloads_when_present(monkeypatch):
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_p2", lambda: True)
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("platform.machine", lambda: "arm64")
-    installed = api.Path.home() / ".local" / "bin" / "avault"
+    installed = api._avault_managed_bin_path()
     installed.parent.mkdir(parents=True, exist_ok=True)
     installed.write_text("old\n", encoding="utf-8")
     installed.chmod(0o755)
@@ -702,7 +748,7 @@ def test_ensure_avault_force_uses_managed_binary_after_install(monkeypatch):
 
     out = api.ensure_avault_installed(force=True)
 
-    installed = api.Path.home() / ".local" / "bin" / "avault"
+    installed = api._avault_managed_bin_path()
     assert out["ok"] is True
     assert out["path"] == str(installed)
     assert api.V2Config.load().agents.avault.cli_path == str(installed)
@@ -853,7 +899,6 @@ def test_ensure_avault_force_reports_manual_upgrade_when_pin_is_below_ready_mini
 
 def test_ensure_avault_installs_pinned_release_even_when_ready_pin_unavailable(monkeypatch):
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_ready_minimum", lambda: False)
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("platform.machine", lambda: "arm64")
     _installable_avault_release(monkeypatch, target="macos-arm64", content=b"#!/bin/sh\necho avault 0.1.1\n", version="0.1.1")
@@ -861,7 +906,7 @@ def test_ensure_avault_installs_pinned_release_even_when_ready_pin_unavailable(m
 
     out = api.ensure_avault_installed()
 
-    installed = api.Path.home() / ".local" / "bin" / "avault"
+    installed = api._avault_managed_bin_path()
     assert out["ok"] is True
     assert out["installed"] is True
     assert out["changed"] is True
@@ -2537,7 +2582,7 @@ def test_refresh_and_ensure_avault_replace_unverified_managed_binary_even_with_v
         version=api.AVAULT_VERSION,
     )
 
-    managed = Path.home() / ".local" / "bin" / "avault"
+    managed = Path.home() / ".local" / "bin" / "avault-versions" / "0.1.22" / "avault"
     managed.parent.mkdir(parents=True, exist_ok=True)
     managed.write_bytes(unlisted_bytes)
     managed.chmod(0o755)

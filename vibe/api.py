@@ -12299,16 +12299,18 @@ AVAULT_RUN_CANCEL_MIN_VERSION = "0.1.18"
 AVAULT_KEY_UPGRADE_MIN_VERSION = "0.1.19"
 # One-shot `avault mail provision|attest|seal|open` requires avault >= 0.1.21.
 AVAULT_MAIL_MIN_VERSION = "0.1.21"
-AVAULT_VERSION = "0.1.21"
+# Only binary attachment pipes require the newer release (vibe.mail_pieces).
+AVAULT_MAIL_PIECES_MIN_VERSION = "0.1.22"
+AVAULT_VERSION = "0.1.22"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("1673c57a53c42873bf775a29aa5a92a9b1a6ec73a131986302039c703f719b6f", 3518838),
-    "linux-x64": ("1a1790175e6c412082b28c486877816d9794b85ef0ab3dde6bd038d57fd1ef8c", 3886116),
-    "macos-arm64": ("5c39cfcfe2f901f616fee9e1bfc33ea1b12b511cfbe5cc6d60165f0f7eddc1cd", 1763361),
-    "macos-x64": ("ca941f06d477fa8aa9ab301ae0c7e4b0b5c6ed6c8d6194a74f73a03810c8b9d5", 1941777),
-    "windows-arm64": ("73cc180f7bcbcfe19052b6842e3338a404719cf28a9dd2fc5dc94ff8ea115f43", 1529332),
-    "windows-x64": ("6ba857ee364cbdef7b324ac29731864c48ca010612c3164a923f6d3868058dc6", 1653470),
+    "linux-arm64": ("5d6bf56a7a6538c65aadbea1001aa9f79df0222a1ecb25bf2d5a06872377e474", 3540028),
+    "linux-x64": ("a7193cc3691974848b9f259692d449c042f950f17aad9c28cc8f0ad9971f2d55", 3936063),
+    "macos-arm64": ("ac8f2fa8a32dbb609f767d41272b5497a976cb3947d034bf625e5e8a4afa4dcc", 1785457),
+    "macos-x64": ("badec885cd281ec535eb44d514ffdd46bbb6a2866e1fe9313872b26c1db27904", 1967430),
+    "windows-arm64": ("156289c3162f9e26395d77e7208ee9e853f0d637963458e6ba98e292ca7e7350", 1551155),
+    "windows-x64": ("95add3071e2c65899691fdaa2caecf638a026dbfd33837e3c9b66321ce24c811", 1678475),
 }
 
 
@@ -12779,10 +12781,10 @@ def _avault_binary_name_for_target(target: str) -> str:
 
 
 def _avault_managed_bin_path(target: str | None = None) -> Path:
-    target = target or (_avault_target()[0] or "")
-    # Windows uses the same Avibe-managed bin directory, with the .exe name
-    # that _candidate_cli_paths("avault") checks on Windows.
-    return Path.home() / ".local" / "bin" / _avault_binary_name_for_target(target)
+    from core.avault_verification import versioned_avault_path
+
+    # Leave the previous pin at ~/.local/bin/avault for old Avibe's offline fallback.
+    return versioned_avault_path(AVAULT_VERSION, target or _avault_target()[0] or "")
 
 
 def _persist_avault_cli_path(path: str) -> None:
@@ -12838,6 +12840,16 @@ def _clear_macos_quarantine(path: Path) -> None:
         pass
 
 
+def _activate_avault(install_path: Path, *, had_prior_binary: bool) -> None:
+    from core.avault_verification import clear_avault_verification_cache
+
+    clear_avault_verification_cache()
+    _persist_avault_cli_path(str(install_path))
+    _reset_avault_agent_after_binary_change(reason="install_avault")
+    if had_prior_binary:
+        _check_avault_keychain_authorization_after_upgrade()
+
+
 def install_avault(force: bool = False) -> dict:
     """Install (or refresh) avault, the required local custody-core dependency.
 
@@ -12855,7 +12867,11 @@ def install_avault(force: bool = False) -> dict:
             "version": existing_version,
         }
 
-    from core.avault_verification import iter_passive_avault_candidates
+    from core.avault_verification import (
+        ensure_avault_install_directories,
+        expected_avault_binary_digest,
+        iter_passive_avault_candidates,
+    )
 
     # On macOS, passively note whether any prior avault executable existed on disk
     # (including pre-0.1.8 ad-hoc installs treated as unverified) so upgrading to the
@@ -12899,7 +12915,7 @@ def install_avault(force: bool = False) -> dict:
         archive_url = _avault_archive_url(target)
         member_name = _avault_binary_name_for_target(target)
         install_path = _avault_managed_bin_path(target)
-        install_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_avault_install_directories(install_path)
         with tempfile.TemporaryDirectory(prefix="avault-install-", dir=install_path.parent) as tmp_dir:
             archive_path = Path(tmp_dir) / "avault.tar.gz"
             actual_sha256 = _download_pinned_release_file(archive_url, archive_path, size)
@@ -12917,11 +12933,6 @@ def install_avault(force: bool = False) -> dict:
                 }
             tmp_path = Path(tmp_dir) / member_name
             _extract_avault_binary(archive_path.read_bytes(), tmp_path, member_name)
-            from core.avault_verification import (
-                clear_avault_verification_cache,
-                expected_avault_binary_digest,
-            )
-
             expected_bin = expected_avault_binary_digest(AVAULT_VERSION, target)
             if expected_bin is None:
                 return {
@@ -12952,11 +12963,7 @@ def install_avault(force: bool = False) -> dict:
                 tmp_path.chmod(0o755)
                 _clear_macos_quarantine(tmp_path)
             os.replace(tmp_path, install_path)
-        clear_avault_verification_cache()
-        _persist_avault_cli_path(str(install_path))
-        _reset_avault_agent_after_binary_change(reason="install_avault")
-        if had_prior_binary:
-            _check_avault_keychain_authorization_after_upgrade()
+        _activate_avault(install_path, had_prior_binary=had_prior_binary)
 
         return {
             "ok": True,
@@ -13007,6 +13014,15 @@ def _avault_missing_or_unverified_message() -> str:
     return backend_t("dependencies.avault.missing")
 
 
+def _avault_install_busy() -> dict:
+    return {
+        "ok": False,
+        "skipped": True,
+        "reason": "avault_install_already_running",
+        "message": backend_t("dependencies.avault.alreadyRunning"),
+    }
+
+
 def ensure_avault_installed(force: bool = False) -> dict:
     """Ensure avault is present.
 
@@ -13016,12 +13032,7 @@ def ensure_avault_installed(force: bool = False) -> dict:
     managed dependency.
     """
     if not _AVAULT_INSTALL_LOCK.acquire(blocking=False):
-        return {
-            "ok": False,
-            "skipped": True,
-            "reason": "avault_install_already_running",
-            "message": backend_t("dependencies.avault.alreadyRunning"),
-        }
+        return _avault_install_busy()
     try:
         existing, existing_version = _resolve_avault_uncached()
         ready_minimum = _avault_ready_min_version()
@@ -13136,6 +13147,35 @@ def refresh_avault_if_stale() -> dict:
         and status.get("status") == "ready"
         and _version_at_least(status.get("version"), AVAULT_VERSION)
     )
+    # A rollback or interrupted config save can leave the pin on disk but
+    # unselected. Reconnect it offline, without disturbing a current custom CLI
+    # or weakening explicit force (repair), which always goes through install.
+    if not managed_unverified and status.get("installed") and _managed_avault_release_satisfies_ready_minimum():
+        managed = _avault_managed_bin_path()
+        configured = _configured_avault_cli_path()
+        implicit_pin = configured in ("", "avault") and status["path"] == os.path.realpath(managed)
+        if implicit_pin or (not current and configured != str(managed)):
+            from core.avault_verification import verify_avault_binary_uncached
+
+            if not _AVAULT_INSTALL_LOCK.acquire(blocking=False):
+                return _avault_install_busy()
+            try:
+                verified = verify_avault_binary_uncached(str(managed))
+                if verified and verified.version == AVAULT_VERSION:
+                    _activate_avault(managed, had_prior_binary=True)
+                    return {
+                        "ok": True, "installed": True, "changed": True,
+                        "path": verified.resolved_path, "version": verified.version,
+                    }
+            except Exception as exc:
+                return {
+                    "ok": False, "reason": "avault_install_failed",
+                    "message": backend_t("dependencies.avault.installFailed", error=str(exc)),
+                    "error": str(exc), "installed": True, "changed": False,
+                    "path": status["path"], "version": status["version"],
+                }
+            finally:
+                _AVAULT_INSTALL_LOCK.release()
     return ensure_avault_installed(force=not current)
 
 

@@ -2,10 +2,9 @@
 
 Verification against the code-owned digest table (``core/data/avault_verified_binaries.json``)
 is the invariant: no ``avault`` candidate is executed before its bytes are verified against
-the shipped digests (48 entries across the 8 published signed releases ``0.1.8`` and
-``0.1.10``–``0.1.16`` × 6 targets; ``0.1.9`` has no published release asset), and launches
-run from a private, verified, version-and-digest generation directory rather than directly
-from a mutable external pathname.
+the shipped digests (six targets per published release since ``0.1.8``; ``0.1.9``
+has no published release asset). Launches run from a private, verified, version-and-digest
+generation directory rather than directly from a mutable external pathname.
 """
 
 from __future__ import annotations
@@ -288,6 +287,22 @@ def _passive_search_dirs(path_env: str | None = None, *, managed_first: bool = F
     return dirs
 
 
+def versioned_avault_path(version: str, target: str) -> Path:
+    return Path.home() / ".local" / "bin" / "avault-versions" / version / avault_binary_name_for_target(target)
+
+
+def ensure_avault_install_directories(install_path: Path) -> None:
+    """Keep both managed directories private; never follow a redirect back to bin."""
+    for directory in (install_path.parent.parent, install_path.parent):
+        if os.name == "nt":
+            try:
+                if directory.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise PrivatePathError(f"redirected avault directory at {directory}")
+            except FileNotFoundError:
+                pass
+        _ensure_owned_private_staging_dir(directory)
+
+
 def iter_passive_avault_candidates(
     configured_path: str | None = None,
     *,
@@ -300,9 +315,9 @@ def iter_passive_avault_candidates(
     standard user bin directories so an unverified look-alike earlier in ``PATH``
     cannot shadow a genuine binary later in ``PATH`` or in ``~/.local/bin``.
     Malformed configured/PATH entries (e.g. unknown ``~user`` or NUL bytes) are
-    isolated per entry and skipped cleanly. When an explicit configured path
-    fails verification, Avibe's managed ``~/.local/bin`` directory is checked
-    before ambient ``PATH``.
+    isolated per entry and skipped cleanly. Check explicit paths first, then
+    known versioned installs (newest first). For a failed explicit path the
+    legacy managed location also takes precedence over ambient ``PATH``.
     """
     resolved_target = target or avault_platform_target()[0] or ""
     binary_name = avault_binary_name_for_target(resolved_target)
@@ -332,6 +347,23 @@ def iter_passive_avault_candidates(
                 _push(explicit.with_suffix(".exe"))
         except (OSError, ValueError, RuntimeError):
             pass
+
+    # Only probe releases shipped with the side-by-side layout. Never enumerate
+    # an untrusted tree; the directory name is a hint, not proof of version.
+    releases = (
+        (tuple(map(int, parts)), version)
+        for version in supported_avault_versions()
+        if len(parts := version.split(".")) == 3 and all(part.isdecimal() for part in parts)
+    )
+    for parts, version in sorted(releases, reverse=True):
+        if parts < (0, 1, 22):
+            break
+        candidate = versioned_avault_path(version, resolved_target)
+        try:
+            candidate.lstat()
+        except OSError:
+            continue
+        _push(candidate)
 
     bare_names: list[str] = []
     if raw and _is_bare_command_name(raw) and "\x00" not in raw:
