@@ -50,8 +50,8 @@ jobs:
       - name: Checkout and build baseline + candidate ui/dist
         id: build_ui
         env:
-          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '60c07b6ef7' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || 'a66b345fa7ce2bd08e9e4061c6f11f0bbd4f8b9f' }}
+          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '880a8cf0936f54522a8644739b4d3066f5633c05' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '00304e6aa04677e3b61e96c25f7cf1782b22a45a' }}
         run: |
           set -euo pipefail
           git fetch --depth=100 origin master || true
@@ -94,8 +94,8 @@ jobs:
           TRACE_CANDIDATE_UI_SRC_DIR: ${{ steps.build_ui.outputs.cand_src }}
           TRACE_CANDIDATE_UI_REF: ${{ steps.build_ui.outputs.cand_sha }}
           TRACE_EVIDENCE_DIR: ${{ runner.temp }}/trace-archived-wkwebview
-          TRACE_MODE: skills_ab
-          TRACE_EYES_SECONDS: "0"
+          TRACE_MODE: eyes_only
+          TRACE_EYES_SECONDS: "300"
           LC_ALL: C
         run: python3 scripts/_trace_contacts_wkwebview.py
 
