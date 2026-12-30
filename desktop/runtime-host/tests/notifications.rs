@@ -9,7 +9,7 @@ use avibe_runtime_host::notifications::{
     NotificationIntent, NotificationObservation, NotificationPreferences, NotificationReceipt, NotificationRegistry,
     NotificationSink, NotificationSnapshot, NotificationTitleCategory, NotificationTransport, ReconnectBackoff,
     RunDetail, RunTimestamps, SessionDetail, SseDecoder, StreamError, UnreadState, RETAINED_KEYS, RETENTION,
-    UNREAD_REFRESH_INTERVAL,
+    UNREAD_FALLBACK_REFRESH_INTERVAL, UNREAD_REFRESH_INTERVAL,
 };
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -1684,6 +1684,80 @@ async fn every_connection_and_frame_refreshes_the_runtime_unread_total_at_a_boun
     assert_eq!(reads.len(), 2);
     assert!(reads[1] >= start + gap * 8);
     assert!(sink.delivered.lock().unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_stream_frames_coalesce_unread_refresh_to_fallback_interval() {
+    let transport = Arc::new(FakeTransport::default());
+    let sink = Arc::new(FakeSink::default());
+    sink.enabled.store(false, Ordering::SeqCst);
+    *transport.unread.lock().unwrap() = Some(3);
+    let gap = UNREAD_REFRESH_INTERVAL / 2;
+    let frames = vec![
+        frame("runs.updated", json!({"run_id": "r1", "status": "running"})),
+        frame("definitions.updated", json!({})),
+        frame("message.new", json!({})),
+        frame("session.activity", json!({"session_id": "s1", "event": "agent_activity"})),
+        frame("runtime.activity", json!({})),
+        frame("invented.event", json!({})),
+        frame("heartbeat", json!({})),
+    ];
+    transport.paced_stream(frames, false, gap);
+    let start = Instant::now();
+    let task = spawn(transport.clone(), sink.clone());
+    settle().await;
+    assert_eq!(*sink.unread.lock().unwrap(), [3]);
+    *transport.unread.lock().unwrap() = Some(1);
+
+    // Advance past 1s urgent intervals (up to 25s): non-unread frames must NOT
+    // poll `/api/inbox` every second.
+    for _ in 0..50 {
+        tokio::time::advance(gap).await;
+        settle().await;
+    }
+    assert_eq!(transport.unread_reads.lock().unwrap().len(), 1);
+    assert_eq!(*sink.unread.lock().unwrap(), [3]);
+
+    // Advancing past the 30s fallback interval performs one trailing self-heal read.
+    tokio::time::advance(UNREAD_FALLBACK_REFRESH_INTERVAL).await;
+    settle().await;
+    let reads = transport.unread_reads.lock().unwrap().clone();
+    assert_eq!(reads.len(), 2);
+    assert!(reads[1] >= start + UNREAD_FALLBACK_REFRESH_INTERVAL);
+    assert_eq!(*sink.unread.lock().unwrap(), [3, 1]);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unread_relevant_frame_interrupts_fallback_wait_immediately() {
+    let transport = Arc::new(FakeTransport::default());
+    let sink = Arc::new(FakeSink::default());
+    sink.enabled.store(false, Ordering::SeqCst);
+    *transport.unread.lock().unwrap() = Some(2);
+    let frames = vec![
+        frame("runs.updated", json!({"run_id": "r1", "status": "running"})),
+        frame("inbox.unread.changed", json!({"session_id": "s1"})),
+    ];
+    // First frame at t=2s queues the 30s fallback wait; second frame at t=4s
+    // must interrupt that wait immediately rather than waiting 30s.
+    transport.paced_stream(frames, false, Duration::from_secs(2));
+    let start = Instant::now();
+    let task = spawn(transport.clone(), sink.clone());
+    settle().await;
+    assert_eq!(*sink.unread.lock().unwrap(), [2]);
+    *transport.unread.lock().unwrap() = Some(0);
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    settle().await;
+    assert_eq!(transport.unread_reads.lock().unwrap().len(), 1);
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    settle().await;
+    let reads = transport.unread_reads.lock().unwrap().clone();
+    assert_eq!(reads.len(), 2);
+    assert!(reads[1] < start + Duration::from_secs(6));
+    assert_eq!(*sink.unread.lock().unwrap(), [2, 0]);
     task.abort();
 }
 

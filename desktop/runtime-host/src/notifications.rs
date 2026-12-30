@@ -62,9 +62,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_DETAIL_LOOKUPS: usize = 16;
 const MAX_PENDING_LOOKUPS: usize = 64;
-/// Shortest gap between two unread reads. Events arriving inside it collapse
-/// into one read after it, so a busy stream costs at most one read per gap.
+/// Shortest gap between two unread reads triggered by connect or an
+/// unread-relevant SSE event. Events arriving inside it collapse into one
+/// read after it, so a busy stream costs at most one read per gap.
 pub const UNREAD_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// Coalescing gap for non-unread SSE frames (heartbeats, background run
+/// ticks, streaming activity, or unknown future event types) so the badge
+/// still self-heals without polling `/api/inbox` every second during churn.
+pub const UNREAD_FALLBACK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SseFrame {
@@ -946,7 +951,8 @@ impl NotificationTransport for HttpNotificationTransport {
         let mut url = self.url("/api/inbox");
         url.query_pairs_mut()
             .append_pair("platform", "avibe")
-            .append_pair("limit", "1");
+            .append_pair("limit", "1")
+            .append_pair("counts_only", "1");
         let response = self.client.get(url).timeout(REQUEST_TIMEOUT).send().await.ok()?;
         if !response.status().is_success() {
             return None;
@@ -1042,13 +1048,13 @@ pub async fn run_notifications(
     // Scoped to this adopted Runtime connection; a presentation change is
     // additionally fenced by the epoch in each exact turn key.
     let answers = Arc::new(Mutex::new(AnswerPosts::default()));
-    // Any frame may follow an unread change, and listing the event types that
-    // can would miss the next one added, so every connection and every frame
-    // (the 15-second heartbeat included) asks for a fresh total. The reader
-    // owns the rate. Dropping the set with this future stops it.
-    let unread_changed = Arc::new(Notify::new());
+    // Connect and unread-relevant events schedule an immediate (1s-coalesced)
+    // badge read; all other frames (heartbeats, background run ticks, streaming
+    // activity, or unknown future event types) schedule a slower fallback read
+    // so the badge still self-heals without hammering `/api/inbox` every second.
+    let unread_schedule = Arc::new(UnreadSchedule::new());
     let mut unread = JoinSet::new();
-    unread.spawn(follow_unread(transport.clone(), sink.clone(), unread_changed.clone()));
+    unread.spawn(follow_unread(transport.clone(), sink.clone(), unread_schedule.clone()));
     // Detail reads run beside the stream, never inside it: a slow read must
     // not hold back the next chunk (and the approval it may carry). Dropping
     // the set with this future aborts whatever is still in flight.
@@ -1057,7 +1063,7 @@ pub async fn run_notifications(
     loop {
         let connected_at = Instant::now();
         if let Ok(mut stream) = transport.connect().await {
-            unread_changed.notify_one();
+            unread_schedule.request(UnreadNeed::Urgent);
             refresh_preferences(&transport, &preferences).await;
             let mut decoder = SseDecoder::new();
             while let Ok(Ok(Some(chunk))) = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next_chunk()).await {
@@ -1068,7 +1074,12 @@ pub async fn run_notifications(
                 // Suppression is not a queue: frames still reach the filter so
                 // its de-duplication stays current, then are dropped.
                 for frame in decoder.push(&chunk) {
-                    unread_changed.notify_one();
+                    let need = if frame_may_change_unread(&frame) {
+                        UnreadNeed::Urgent
+                    } else {
+                        UnreadNeed::Fallback
+                    };
+                    unread_schedule.request(need);
                     if frame.event == "notifications.preferences.updated" {
                         // Only a nudge: never trust preferences from the SSE payload.
                         refresh_preferences(&transport, &preferences).await;
@@ -1179,6 +1190,7 @@ pub async fn run_notifications(
                                 );
                                 continue;
                             };
+                            unread_schedule.request(UnreadNeed::Urgent);
                             while lookups.try_join_next().is_some() {}
                             if lookups.len() >= MAX_PENDING_LOOKUPS {
                                 // A question's category is only known from its
@@ -1234,6 +1246,7 @@ pub async fn run_notifications(
                                 );
                                 continue;
                             };
+                            unread_schedule.request(UnreadNeed::Urgent);
                             while lookups.try_join_next().is_some() {}
                             if lookups.len() >= MAX_PENDING_LOOKUPS {
                                 // Overloaded: the backlog is bounded. Work the
@@ -1290,17 +1303,101 @@ async fn refresh_preferences(
     }
 }
 
-/// Reads the total after each signal, then waits out the refresh interval.
-/// `Notify` keeps at most one stored signal, so any number of events during a
-/// read or a wait become exactly one more read. A failed read keeps the badge
-/// already shown until the next frame — at the latest the next heartbeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UnreadNeed {
+    None = 0,
+    Fallback = 1,
+    Urgent = 2,
+}
+
+struct UnreadSchedule {
+    need: Mutex<UnreadNeed>,
+    notify: Notify,
+}
+
+impl UnreadSchedule {
+    fn new() -> Self {
+        Self {
+            need: Mutex::new(UnreadNeed::None),
+            notify: Notify::new(),
+        }
+    }
+
+    fn request(&self, requested: UnreadNeed) {
+        let mut guard = self.need.lock().expect("unread schedule lock");
+        if requested > *guard {
+            *guard = requested;
+            drop(guard);
+            self.notify.notify_one();
+        }
+    }
+}
+
+/// Returns true for SSE frames that directly affect inbox unread totals, badge
+/// counts, or desktop notification withdrawal. All other frames still trigger
+/// a slower fallback refresh (`UNREAD_FALLBACK_REFRESH_INTERVAL`) so unknown
+/// future event types or transient read failures self-heal without 1/s polling.
+fn frame_may_change_unread(frame: &SseFrame) -> bool {
+    match frame.event.as_str() {
+        "inbox.unread.changed"
+        | "inbox.session.updated"
+        | "notifications.preferences.updated"
+        | "bots.changed"
+        | "mail.updated"
+        | "mail.friends.updated"
+        | "authorization.changed" => true,
+        "session.activity" => {
+            // Streaming `agent_activity` ticks fire continuously while agents
+            // run and never change unread counts; structural activity events
+            // (archive/restore/visibility/delete/etc.) keep immediate refresh.
+            serde_json::from_str::<serde_json::Value>(&frame.data)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("data")
+                        .and_then(|data| data.get("event"))
+                        .or_else(|| value.get("event"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                != Some("agent_activity")
+        }
+        _ => false,
+    }
+}
+
+/// Reads the total on demand while enforcing both `UNREAD_REFRESH_INTERVAL`
+/// (connect / unread-relevant events) and `UNREAD_FALLBACK_REFRESH_INTERVAL`
+/// (all other frames and heartbeats). An urgent event arriving during a slower
+/// fallback wait interrupts the sleep immediately once the 1s floor has passed.
 async fn follow_unread(
     transport: Arc<dyn NotificationTransport>,
     sink: Arc<dyn NotificationSink>,
-    changed: Arc<Notify>,
+    schedule: Arc<UnreadSchedule>,
 ) {
+    let mut last_read_at: Option<Instant> = None;
     loop {
-        changed.notified().await;
+        let notified = schedule.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let need = *schedule.need.lock().expect("unread schedule lock");
+        let delay = match (need, last_read_at) {
+            (UnreadNeed::None, _) => {
+                notified.await;
+                continue;
+            }
+            (_, None) => Duration::ZERO,
+            (UnreadNeed::Urgent, Some(last)) => UNREAD_REFRESH_INTERVAL.saturating_sub(last.elapsed()),
+            (UnreadNeed::Fallback, Some(last)) => UNREAD_FALLBACK_REFRESH_INTERVAL.saturating_sub(last.elapsed()),
+        };
+        if !delay.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = &mut notified => continue,
+            }
+        }
+        *schedule.need.lock().expect("unread schedule lock") = UnreadNeed::None;
         let presentation_generation = sink.presentation_generation();
         let snapshot = sink.registry().lock().expect("notification registry lock").snapshot();
         if let Some(unread) = transport.unread().await {
@@ -1309,7 +1406,7 @@ async fn follow_unread(
                 sink.withdraw(snapshot, by_session, presentation_generation);
             }
         }
-        tokio::time::sleep(UNREAD_REFRESH_INTERVAL).await;
+        last_read_at = Some(Instant::now());
     }
 }
 

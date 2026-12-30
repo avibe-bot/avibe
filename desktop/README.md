@@ -1083,11 +1083,17 @@ Desktop reports the native snapshot as unavailable while preserving any readable
 decision log. No Full Disk Access or additional system permission is required.
 
 The same shell-owned connection keeps the app icon badge (the macOS Dock and
-supported Linux docks) equal to the Runtime's Avibe inbox `unread_total`. Each
-connect and each SSE frame, heartbeats included, schedules one
-`GET /api/inbox?platform=avibe&limit=1`; reads are coalesced to at most one per
-second, and a failed read keeps the current badge until the next frame. The
-badge is state, not an interruption, so neither the Notifications toggle nor
+supported Linux docks) equal to the Runtime's Avibe inbox `unread_total`.
+Connections and unread-relevant SSE events (`inbox.unread.changed`,
+`inbox.session.updated`, `notifications.preferences.updated`, `bots.changed`,
+`mail.updated`, `mail.friends.updated`, `authorization.changed`, and
+non-`agent_activity` `session.activity`) schedule a
+`GET /api/inbox?platform=avibe&limit=1&counts_only=1` read coalesced to at most
+one per second; all other SSE frames (heartbeats, background run updates,
+streaming activity, or unknown future event types) coalesce into a slower
+30-second fallback read so the badge still self-heals without polling every
+second during agent churn, and a failed read keeps the current badge until the
+next refresh. The badge is state, not an interruption, so neither the Notifications toggle nor
 window focus gates it. Zero clears it, and so does giving up the connection
 (stopping, quitting, or losing the Runtime). The badge works without the WebView
 because WebKit suspends page timers while the window is in the background. That
