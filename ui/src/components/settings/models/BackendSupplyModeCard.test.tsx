@@ -96,8 +96,8 @@ describe('BackendSupplyModeCard', () => {
   });
 
   it.each([
-    ['en', 'On Model Hub · not usable in this version'],
-    ['zh', '已接入模型网关 · 当前版本用不了'],
+    ['en', "On Model Hub · the providers in default routing aren't usable in this version"],
+    ['zh', '已接入模型网关 · 默认路由里的供应商在当前版本用不了'],
   ])('shows the set-aside warning without claiming no provider is enabled in %s', async (language, banner) => {
     await i18n.changeLanguage(language);
     vi.mocked(modelsApi.listAgents).mockResolvedValue([

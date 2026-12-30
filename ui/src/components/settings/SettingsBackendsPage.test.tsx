@@ -168,7 +168,7 @@ describe('backend attention', () => {
     expect(screen.getByRole('link', { name: 'Open Models page' }).getAttribute('href')).toBe('/settings/models');
   });
 
-  it('shows Not usable in this version instead of No provider when sources are set aside', async () => {
+  it('shows Provider not usable instead of No provider when sources are set aside', async () => {
     vi.spyOn(modelsApi, 'listAgents').mockResolvedValue(withoutModel);
     mocks.api.getConfig.mockResolvedValue({
       agents: {}, capabilities: { model_hub: { enabled: true } }, agent_supply_blocks: { vibey: 'set_aside' },
@@ -176,11 +176,11 @@ describe('backend attention', () => {
     renderBackends();
 
     const vibey = await rowOf('Vibey');
-    expect(await within(vibey).findByText('Not usable in this version')).toBeTruthy();
+    expect(await within(vibey).findByText('Provider not usable')).toBeTruthy();
     expect(within(vibey).queryByText('No provider')).toBeNull();
 
     fireEvent.click(within(vibey).getByRole('link', { name: 'Configure' }));
-    expect(await screen.findByText('Not usable in this version')).toBeTruthy();
+    expect(await screen.findByText("Vibey's providers aren't usable in this version.")).toBeTruthy();
     expect(screen.queryByText(/Add a provider in Models/)).toBeNull();
     expect(screen.getByRole('link', { name: 'Open Models page' }).getAttribute('href')).toBe('/settings/models');
   });

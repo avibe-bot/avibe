@@ -282,7 +282,7 @@ export const SettingsBackendsPage: React.FC = () => {
                           : supplyBlocks.get(meta.id) === 'no_source'
                             ? t('settings.backends.noModelSource')
                             : supplyBlocks.get(meta.id) === 'set_aside'
-                              ? t('settings.models.gateway.routeStatus.set_aside')
+                              ? t('settings.backends.providerSetAside')
                               : t('settings.models.shell.stopped')}
                       </Badge>
                     ) : agent.enabled && withoutModel.has(meta.id) && (

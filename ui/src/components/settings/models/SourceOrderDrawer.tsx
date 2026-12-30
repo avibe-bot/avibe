@@ -366,7 +366,7 @@ export const SourceOrderDrawer: React.FC<{
             )}
             {readState === 'ready' && available.length === 0 && (
               <div className="model-hub-order-state">
-                {t((agent.sources?.set_aside_order?.length ?? 0) > 0 ? 'settings.models.routing.setAside' : 'settings.models.order.empty.noEligible')}
+                {t((agent.sources?.set_aside_order?.length ?? 0) > 0 ? 'settings.models.order.empty.setAside' : 'settings.models.order.empty.noEligible')}
               </div>
             )}
             {readState === 'ready' && available.length > 0 && (

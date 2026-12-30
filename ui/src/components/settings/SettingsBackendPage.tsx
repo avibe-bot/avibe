@@ -66,7 +66,7 @@ export function SettingsBackendPage({ backend }: { backend: AgentBackendId }) {
                     : supplyBlock === 'no_source'
                       ? t('settings.backends.noModelSourceNotice', { name: meta.label })
                       : supplyBlock === 'set_aside'
-                        ? t('settings.models.gateway.routeStatus.set_aside')
+                        ? t('settings.backends.providerSetAsideNotice', { name: meta.label })
                         : t('settings.backends.gatewayOff', { name: meta.label })}
                 </p>
                 {supplyBlock !== 'hub_disabled' && <Link
