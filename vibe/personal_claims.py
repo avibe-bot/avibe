@@ -669,12 +669,15 @@ def binding_from(claim_id: str) -> bool | None:
 
 
 def run_link(*, show_link: Callable[[str], None], expected_subject: str | None = None,
-             confirm: Callable[..., bool] | None = None, locale="en") -> dict:
-    """Supply either a predeclared stable subject or a trusted interactive confirmation adapter."""
+             confirm: Callable[..., bool] | None = None, locale="en", damaged: bool = False) -> dict:
+    """Supply either a predeclared stable subject or a trusted interactive confirmation adapter.
+
+    ``damaged``: this computer has lost the credentials of its binding, and only the Avibe it names is taken.
+    """
     if ((expected_subject is None) == (confirm is None) or expected_subject is not None and not text(expected_subject, 200)
             or confirm is not None and not callable(confirm) or not callable(show_link)):
         return {"state": "error", "code": "link_confirmation_required"}
-    return _Flow(_link_mode(), locale, expected=expected_subject, confirm=confirm, show=show_link).run()
+    return _Flow(_link_mode(), locale, damaged=damaged, expected=expected_subject, confirm=confirm, show=show_link).run()
 
 
 @dataclass(frozen=True, repr=False)
