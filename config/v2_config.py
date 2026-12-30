@@ -1611,9 +1611,9 @@ def _save_binding(path: Path, payload: dict, *, before_commit: bool = False) -> 
     with it: the way to repair it stays open from another device.
 
     ``before_commit`` only removes a copy that the new settings file would leave
-    behind, so that no crash lets an older binding outlive a newer file. Never
-    raises: once the settings file is replaced, a caller that saw a failure here
-    would take back the envelopes it now names.
+    behind, so that no crash lets an older binding outlive a newer file; a copy
+    that stays refuses the save. Never raises after the commit: a caller that
+    saw a failure then would take back the envelopes the settings file now names.
     """
     target = _saved_binding_path(path)
     if target is None:
@@ -1633,6 +1633,8 @@ def _save_binding(path: Path, payload: dict, *, before_commit: bool = False) -> 
         if content and not before_commit and target.parent.is_dir():  # avault makes that folder, for its owner only.
             write_atomic(target, content)
     except OSError:
+        if before_commit:
+            raise
         logger.warning("The saved Remote Access binding could not follow the settings file", exc_info=True)
 
 

@@ -263,8 +263,30 @@ def test_no_crash_leaves_an_older_binding_beside_newer_settings(ready, monkeypat
     assert saved['enabled'] is (kill == 'before')
 
 
+def test_an_older_binding_that_cannot_be_removed_refuses_the_save(ready, monkeypatch):
+    assert system.maintain_config_credentials()
+    saved, before, unlink = paths.get_remote_binding_path(), paths.get_config_path().read_bytes(), type(paths.get_config_path()).unlink
+
+    def kept(path, *args, **kwargs):
+        if path == saved:
+            raise PermissionError(13, 'Permission denied')
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(saved), 'unlink', kept)
+    config = V2Config.load()
+    config.save()  # Nothing about the binding changes.
+    config.remote_access.vibe_cloud.enabled = False
+    with pytest.raises(PermissionError):
+        config.save()
+    with pytest.raises(PermissionError):
+        remote.rotate_session_secret(V2Config.load())
+    assert paths.get_config_path().read_bytes() == before
+    _sealed()
+
+
+@pytest.mark.parametrize('forward', [True, False])
 @pytest.mark.parametrize('change', ['off', 'reset'])
-def test_the_way_back_and_forward_leaves_no_older_binding(ready, monkeypatch, change):
+def test_the_way_back_and_forward_leaves_no_older_binding(ready, monkeypatch, change, forward):
     """The release before this one changes the settings and does not know the copy."""
     from config import v2_config
 
@@ -277,6 +299,7 @@ def test_the_way_back_and_forward_leaves_no_older_binding(ready, monkeypatch, ch
         with system.config_file_lock(), system.SystemSecretStore().publishing(config, config, cleared):
             config.save()
     assert json.loads(paths.get_remote_binding_path().read_text())['remote_access']['vibe_cloud']['enabled'] is True
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', forward)
     assert system.maintain_config_credentials()
     paths.get_config_path().write_text('')
     cloud = V2Config.load().remote_access.vibe_cloud

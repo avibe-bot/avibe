@@ -407,8 +407,7 @@ class SystemSecretStore:
             # Validate under the writer lock without making recovery backups,
             # then index the raw bytes (not normalized/defaulted sections).
             config = V2Config.load(self.config_path, recover=False)
-            if self.allow_remote_access_sealing:
-                config.refresh_saved_binding(self.config_path)
+            config.refresh_saved_binding(self.config_path)
             live = json.loads(read_snapshot(self.config_path))
             if not isinstance(live, dict):
                 raise ValueError("invalid live config for garbage collection")
