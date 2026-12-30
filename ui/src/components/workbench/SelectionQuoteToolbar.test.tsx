@@ -726,6 +726,24 @@ describe('chat selection action gesture lifetime', () => {
       expect(top).toBeGreaterThanOrEqual(310 + 22 + 44);
     });
 
+    it('never goes behind a keyboard that lies over the page', () => {
+      // Safari: the window stays as tall as it was, only the visual viewport shrinks.
+      vi.stubGlobal('visualViewport', { offsetTop: 40, height: 385 });
+      chatBounds = { ...defaultBounds, top: 103, bottom: 340 };
+      const top = place(150, 310);
+      expect(top).toBeGreaterThanOrEqual(40 + 8);
+      expect(top + 36).toBeLessThanOrEqual(425 - 8);
+    });
+
+    it('stays in the chat where a button there is just clear of the handles', () => {
+      chatBounds = { ...defaultBounds, top: 103, bottom: 340 };
+      // 111 to 147 ends 46 px above the line: out of the handle's reach of 44, if not by the usual gap.
+      expect(place(193, 193)).toBe(193 + 22 + 44 + 8);
+      cleanup();
+      chatBounds = { ...defaultBounds, top: 103, bottom: 290 };
+      expect(place(193, 193)).toBe(111);
+    });
+
     it('flips below for a mouse too, before it would reach the header', () => {
       coarsePointer = false;
       expect(place(154, 154)).toBe(154 + 22 + 8);
@@ -788,6 +806,15 @@ describe('chat selection action gesture lifetime', () => {
     expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(132 + 8);
   });
 
+  it('leaves the words in sight in a small window, at the end of the chat away from them', () => {
+    coarsePointer = false;
+    chatBounds = { ...defaultBounds, top: 48, bottom: 144 };
+    selectionBounds = { ...defaultBounds, top: 94, bottom: 116, height: 22 };
+    selectionLineRects = [selectionBounds];
+    mountToolbar();
+    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(48 + 8);
+  });
+
   it('stays in the chat on a desktop when words that are all in view leave no room beside them', () => {
     coarsePointer = false;
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 500 });
@@ -795,7 +822,7 @@ describe('chat selection action gesture lifetime', () => {
     selectionBounds = { ...defaultBounds, top: 50, bottom: 452, height: 402 };
     selectionLineRects = [{ ...selectionBounds, bottom: 72 }, { ...selectionBounds, top: 430 }];
     mountToolbar();
-    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(455 - 36 - 8);
+    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(40 + 8);
   });
 
   it.each([

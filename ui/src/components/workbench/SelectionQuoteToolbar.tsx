@@ -9,7 +9,7 @@ import { passageOf, writtenOf, type Passage } from '../../lib/letters';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
 import { canBeQuoted } from '../../lib/messageQuotes';
 import { useAtHand } from '../../lib/atHand';
-import { BAR_GAP as GAP, barRoom } from '../../lib/barRoom';
+import { BAR_GAP as GAP, barRoom, barTop } from '../../lib/barRoom';
 import { copyTextToClipboard } from '../../lib/utils';
 import { leavesFrom } from '../../lib/emojiMotion';
 import { Drawing } from './EmojiDrawing';
@@ -561,7 +561,8 @@ export const SelectionQuoteToolbar: React.FC<{
 
   const toolbarHeight = height || TOOLBAR_H;
   const placementGap = isTouch ? SELECTION_HANDLE_GAP : GAP;
-  const { highest, lowest } = barRoom(sel.room, toolbarHeight, clock);
+  const room = barRoom(sel.room, toolbarHeight, clock);
+  const { highest, lowest } = room;
   const preferBelow = (sel.top + sel.bottom) / 2 >= window.innerHeight / 2;
   // Anchor above/below the vertical extent of BOTH endpoint lines. On a single
   // line, the first and last rects can differ by a fraction of a pixel (bold vs
@@ -582,10 +583,9 @@ export const SelectionQuoteToolbar: React.FC<{
 
   let top: number;
   if (!isTouch) {
-    // Desktop has no OS selection menu — just prefer above, flip if no room.
-    top = anchorTop >= toolbarHeight + GAP + highest
-      ? preferredAboveTop
-      : preferredBelowTop;
+    // Desktop has no OS selection menu: above, or below, or the end of the chat away from the words in view.
+    const middle = (Math.max(anchorTop, sel.room.top) + Math.min(anchorBottom, sel.room.bottom)) / 2;
+    top = barTop(room, toolbarHeight, [anchorTop - toolbarHeight - GAP, anchorBottom + GAP], middle);
   } else {
     // A toolbar is safe only when its full rectangle misses both endpoint
     // handle regions. This matters for long selections: neither the area above
@@ -601,11 +601,11 @@ export const SelectionQuoteToolbar: React.FC<{
       left: rect.left - SELECTION_HANDLE_GAP,
       right: rect.right + SELECTION_HANDLE_GAP,
     }));
-    const intersectsSafeRect = (candidateTop: number) => safeRects.some((rect) => (
-      toolbarLeft < rect.right
-      && toolbarRight > rect.left
-      && candidateTop < rect.bottom
-      && candidateTop + toolbarHeight > rect.top
+    const clearBy = (reach: number) => (candidateTop: number) => ![sel.first, sel.last].some((rect) => (
+      toolbarLeft < rect.right + reach
+      && toolbarRight > rect.left - reach
+      && candidateTop < rect.bottom + reach
+      && candidateTop + toolbarHeight > rect.top - reach
     ));
     const overlapArea = (candidateTop: number) => safeRects.reduce((total, rect) => {
       const overlapWidth = Math.max(0, Math.min(toolbarRight, rect.right) - Math.max(toolbarLeft, rect.left));
@@ -627,12 +627,13 @@ export const SelectionQuoteToolbar: React.FC<{
       highest,
       lowest,
     ];
-    const safeCandidate = candidates.find((candidateTop) => !intersectsSafeRect(candidateTop));
+    const safeCandidate = candidates.find(clearBy(SELECTION_HANDLE_GAP)) ?? candidates.find(clearBy(SELECTION_HANDLE_PADDING));
     // A finger does not reach a button beside a handle. Only where the chat has no other place left (the keyboard is
     // open, the words fill what is seen) the toolbar may lie over the header or the composer.
+    const screen = barRoom({ top: 0, bottom: Infinity }, toolbarHeight, clock);
     const outside = [
-      ...(anchorTop >= sel.room.top ? [clock + EDGE] : []),
-      ...(anchorBottom <= sel.room.bottom ? [Math.max(highest, window.innerHeight - toolbarHeight - EDGE)] : []),
+      ...(anchorTop >= sel.room.top ? [screen.highest] : []),
+      ...(anchorBottom <= sel.room.bottom ? [screen.lowest] : []),
     ];
     top = safeCandidate ?? [...candidates, ...outside].reduce((best, candidateTop) => (
       overlapArea(candidateTop) < overlapArea(best) ? candidateTop : best

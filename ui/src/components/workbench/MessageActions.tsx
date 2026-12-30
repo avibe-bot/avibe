@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { canBeQuoted } from '../../lib/messageQuotes';
 import { useAtHand } from '../../lib/atHand';
-import { BAR_GAP, barRoom } from '../../lib/barRoom';
+import { BAR_GAP, barRoom, barTop } from '../../lib/barRoom';
 import { leavesFrom } from '../../lib/emojiMotion';
 import type { Passage } from '../../lib/letters';
 import { lightLines } from '../../lib/lightUp';
@@ -224,7 +224,6 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
     const el = bar.current;
     const chat = scrollRef.current?.getBoundingClientRect();
     if (!el || !chat) return;
-    const { highest, lowest } = barRoom(chat, el.offsetHeight);
     const box = bubble.getBoundingClientRect();
     const lines = words ? passageBoxes(bubble, keyOf(words)) : [];
     const [first, last] = [lines[0], lines[lines.length - 1]];
@@ -232,9 +231,7 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
     const y = last ? (first.top + last.bottom) / 2 : Math.max(box.top, chat.top, Math.min(at.y, box.bottom, chat.bottom));
     const above = (first ? first.top : Math.max(box.top, y - FINGER)) - BAR_GAP - el.offsetHeight;
     const below = (last ? last.bottom : Math.min(box.bottom, y + FINGER)) + BAR_GAP;
-    const fits = (top: number) => top >= highest && top <= lowest;
-    // Neither side has room (the keyboard is open): the end away from the finger.
-    const top = (last ? [below, above] : [above, below]).find(fits) ?? (y - highest > lowest + el.offsetHeight - y ? highest : lowest);
+    const top = barTop(barRoom(chat, el.offsetHeight), el.offsetHeight, last ? [below, above] : [above, below], y);
     const own = bubble.matches('[data-own-bubble]');
     const x = last ? (own ? first.left : last.right) : Math.max(box.left, Math.min(at.x, box.right));
     el.style.top = `${top}px`;
