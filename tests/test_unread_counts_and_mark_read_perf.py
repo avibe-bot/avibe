@@ -543,3 +543,187 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
     assert post_read_calls == 0
     assert published == []
     assert reconciled == []
+
+
+@pytest.mark.no_sqlite_template
+def test_unread_queries_use_open_partial_indexes_and_covering_session_exclusion(
+    tmp_path: Path,
+) -> None:
+    """Unread queries engage ``*_open`` partial indexes when present and avoid per-row session table lookups."""
+    db_path = tmp_path / "unread_open.sqlite"
+    migrations.run_migrations(db_path)
+    fx = _seed_unread_fixture(db_path)
+
+    now = "2026-12-13T10:05:00Z"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        # Legacy non-archived status ("imported") and an active topic session.
+        conn.executemany(
+            "INSERT INTO agent_sessions (id, scope_id, agent_backend, agent_variant, "
+            "session_anchor, native_session_id, title, status, visibility, metadata_json, "
+            "created_at, updated_at, last_active_at) "
+            "VALUES (?, ?, 'vibey', 'default', ?, '', ?, ?, ?, '{}', ?, ?, ?)",
+            [
+                ("ses_a_imported", fx["scope_a"], "anchor_a_imp", "A Imp", "imported", "foreground", now, now, now),
+                ("ses_b_topic", fx["scope_b"], "anchor_b_top", "B Topic", "active", "topic", now, now, now),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO messages (id, scope_id, session_id, platform, author, type, "
+            "content_text, content_json, metadata_json, created_at, updated_at, read_at) "
+            "VALUES (?, ?, ?, 'avibe', 'agent', 'result', 'body', '{}', '{}', ?, ?, NULL)",
+            [
+                ("m_a_imp", fx["scope_a"], "ses_a_imported", now, now),
+                ("m_b_topic", fx["scope_b"], "ses_b_topic", now, now),
+                ("m_a_null_sid", fx["scope_a"], None, now, now),
+            ],
+        )
+        # Match production databases that carry the partial open-unread indexes.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_messages_unread_session_open "
+            "ON messages (platform, type, author, read_at, session_id) "
+            "WHERE author = 'agent' AND read_at IS NULL AND type <> 'assistant'"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_messages_unread_scope_open "
+            "ON messages (platform, type, author, read_at, scope_id, session_id) "
+            "WHERE author = 'agent' AND read_at IS NULL AND type <> 'assistant'"
+        )
+
+    expected_sessions = {
+        "ses_a_fg": 3,
+        "ses_a_imported": 1,
+        "ses_b_fg": 1,
+        "ses_legacy_orphan": 1,
+        "ses_c_system": 1,
+    }
+    expected_scopes = {
+        fx["scope_a"]: 4,  # 2 ses_a_fg + 1 ses_a_imported + 1 NULL session_id
+        fx["scope_b"]: 2,  # 1 ses_b_fg + 1 ses_legacy_orphan (topic excluded when topics=False)
+        fx["scope_c"]: 1,
+    }
+
+    engine = create_sqlite_engine(db_path)
+    try:
+        by_session, sess_plans = _capture_query_plans(
+            engine,
+            lambda c: messages_service.unread_counts_by_session(
+                c, platform="avibe", hidden_session_ids=[fx["hidden_session_id"]]
+            ),
+        )
+        assert by_session == expected_sessions
+        sess_steps = [step for _sql, steps in sess_plans for step in steps]
+        assert any("COVERING INDEX ix_messages_unread_session_open" in step for step in sess_steps), sess_steps
+        assert any(
+            "SEARCH agent_sessions USING COVERING INDEX ix_agent_sessions_status_visibility_activity" in step
+            for step in sess_steps
+        ), sess_steps
+        assert not any("SCAN agent_sessions" in step for step in sess_steps), sess_steps
+        assert not any("sqlite_autoindex_agent_sessions_1" in step for step in sess_steps), sess_steps
+
+        (scopes_map, sessions_map), summary_plans = _capture_query_plans(
+            engine,
+            lambda c: messages_service.unread_summary(
+                c, platform="avibe", hidden_session_ids=[fx["hidden_session_id"]]
+            ),
+        )
+        assert scopes_map == expected_scopes
+        assert sessions_map == expected_sessions
+        summary_steps = [step for _sql, steps in summary_plans for step in steps]
+        assert any("COVERING INDEX ix_messages_unread_scope_open" in step for step in summary_steps), summary_steps
+        assert not any("SCAN agent_sessions" in step for step in summary_steps), summary_steps
+        assert not any("sqlite_autoindex_agent_sessions_1" in step for step in summary_steps), summary_steps
+
+        # topics=True includes active topic sessions without changing non-topic exclusion.
+        with engine.connect() as conn:
+            with_topics = messages_service.unread_counts_by_session(
+                conn, platform="avibe", topics=True, hidden_session_ids=[fx["hidden_session_id"]]
+            )
+            assert with_topics == {**expected_sessions, "ses_b_topic": 1}
+
+        # Dropping the optional *_open indexes must fall back cleanly to the base indexes.
+    finally:
+        engine.dispose()
+
+    with closing(sqlite3.connect(db_path)) as raw, raw:
+        raw.execute("DROP INDEX ix_messages_unread_session_open")
+        raw.execute("DROP INDEX ix_messages_unread_scope_open")
+
+    fallback_engine = create_sqlite_engine(db_path)
+    try:
+        fallback_sessions, fb_plans = _capture_query_plans(
+            fallback_engine,
+            lambda c: messages_service.unread_counts_by_session(
+                c, platform="avibe", hidden_session_ids=[fx["hidden_session_id"]]
+            ),
+        )
+        assert fallback_sessions == expected_sessions
+        fb_steps = [step for _sql, steps in fb_plans for step in steps]
+        assert any("COVERING INDEX ix_messages_unread_session (" in step for step in fb_steps), fb_steps
+    finally:
+        fallback_engine.dispose()
+
+
+@pytest.mark.no_sqlite_template
+def test_list_inbox_sessions_materializes_detail_rooms_and_annotations_once(
+    tmp_path: Path,
+) -> None:
+    """Multi-session inbox feed avoids per-session type-index probes for vault/annotation rows."""
+    db_path = tmp_path / "inbox_ctes.sqlite"
+    migrations.run_migrations(db_path)
+    fx = _seed_unread_fixture(db_path)
+
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            "INSERT INTO agent_sessions (id, scope_id, agent_backend, agent_variant, "
+            "session_anchor, native_session_id, title, status, visibility, metadata_json, "
+            "created_at, updated_at, last_active_at) "
+            "VALUES ('ses_a_imported', ?, 'vibey', 'default', 'anchor_imp', '', 'Imported', "
+            "'imported', 'foreground', '{}', '2026-12-13T10:01:00Z', '2026-12-13T10:01:00Z', '2026-12-13T10:01:00Z')",
+            (fx["scope_a"],),
+        )
+        conn.executemany(
+            "INSERT INTO messages (id, scope_id, session_id, platform, author, type, "
+            "content_text, content_json, metadata_json, created_at, updated_at, read_at) "
+            "VALUES (?, ?, ?, 'avibe', ?, ?, ?, '{}', '{}', ?, ?, NULL)",
+            [
+                # Detail room (vault newer than result): preview must still pick the non-detail result.
+                ("m_vault_newer", fx["scope_a"], "ses_a_fg", "agent", "vault", "vault card", "2026-12-13T10:06:00Z", "2026-12-13T10:06:00Z"),
+                # Annotation newer than result bumps ses_b_fg to the top of the feed.
+                ("m_annot_top", fx["scope_b"], "ses_b_fg", "harness", "annotation", "note", "2026-12-13T10:10:00Z", "2026-12-13T10:10:00Z"),
+                # Imported non-archived session stays visible.
+                ("m_imp_reply", fx["scope_a"], "ses_a_imported", "agent", "result", "imported reply", "2026-12-13T10:04:00Z", "2026-12-13T10:04:00Z"),
+            ],
+        )
+
+    engine = create_sqlite_engine(db_path)
+    try:
+        feed, plans = _capture_query_plans(
+            engine,
+            lambda c: messages_service.list_inbox_sessions(
+                c,
+                platform="avibe",
+                limit=10,
+                hidden_session_ids=[fx["hidden_session_id"]],
+                unread_by_session={},
+            ),
+        )
+        ids = [row["session_id"] for row in feed["sessions"]]
+        assert ids == ["ses_b_fg", "ses_a_imported", "ses_c_system", "ses_a_fg"], ids
+        by_id = {row["session_id"]: row for row in feed["sessions"]}
+        # Vault detail row (10:06:00Z) must NOT bump last_activity_at or feed order,
+        # while Stage 3 still renders it as the room's latest preview card.
+        assert by_id["ses_b_fg"]["last_activity_at"] == "2026-12-13T10:10:00Z"
+        assert by_id["ses_a_fg"]["last_activity_at"] == "2026-12-13T10:00:00Z"
+        assert by_id["ses_a_fg"]["preview_message_id"] == "m_vault_newer"
+
+        flat_steps = [step for _sql, steps in plans for step in steps]
+        assert any("MATERIALIZE inbox_detail_rooms" in step for step in flat_steps), flat_steps
+        assert any("MATERIALIZE inbox_annotations" in step for step in flat_steps), flat_steps
+        assert any("ix_messages_unread_scope (platform=? AND type=?)" in step for step in flat_steps), flat_steps
+        assert not any("ix_messages_session_type_created_id" in step for step in flat_steps), flat_steps
+        assert not any("B-TREE FOR GROUP BY" in step for step in flat_steps), flat_steps
+        assert any("SCAN agent_sessions USING COVERING INDEX" in step for step in flat_steps), flat_steps
+    finally:
+        engine.dispose()

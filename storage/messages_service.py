@@ -2150,22 +2150,38 @@ _INBOX_PREVIEW_TYPES = types_with("inboxPreview")
 _UNREAD_TYPES = types_with("unread")
 
 
+def _open_unread_predicate(kind: str):
+    """Match ``ix_messages_unread_{session,scope}_open`` without ``INDEXED BY``.
+
+    SQLite matches a partial index only when the query's ``WHERE`` clause
+    implies the index's literal predicate (``author = 'agent' AND read_at IS
+    NULL AND type <> 'assistant'``). Using ``literal_execute=True`` lets
+    SQLite pick the much smaller open-unread partial indexes on post-0129
+    databases while falling back cleanly to the full indexes on older schemas.
+    """
+    clauses = [
+        messages.c.author == bindparam("unread_author", "agent", literal_execute=True, unique=True),
+        messages.c.read_at.is_(None),
+        messages.c.type == kind,
+    ]
+    if kind != "assistant":
+        clauses.append(
+            messages.c.type != bindparam("unread_not_assistant", "assistant", literal_execute=True, unique=True)
+        )
+    return and_(*clauses)
+
+
 def _unread_catalog_predicates() -> tuple[Any, ...]:
     # Each probe pins every key before session_id to a single value, so SQLite
     # can group in index order even when the catalog gains another unread type.
-    return tuple(
-        and_(messages.c.author == "agent", messages.c.read_at.is_(None), messages.c.type == kind)
-        for kind in _UNREAD_TYPES
-    )
+    return tuple(_open_unread_predicate(kind) for kind in _UNREAD_TYPES)
 
 
 def _workspace_notice_unread_predicate() -> Any | None:
     if NOTIFY_TYPE in _UNREAD_TYPES:
         return None
     return and_(
-        messages.c.author == "agent",
-        messages.c.read_at.is_(None),
-        messages.c.type == NOTIFY_TYPE,
+        _open_unread_predicate(NOTIFY_TYPE),
         messages.c.session_id == WORKSPACE_NOTICE_SESSION_ID,
         func.json_extract(
             messages.c.metadata_json, f"$.{WORKSPACE_NOTICE_UNREAD_METADATA_KEY}"
@@ -2177,7 +2193,7 @@ def _bot_ending_predicate():
     from storage.quota_episode import UNREAD
 
     # Pin the unread index by Bot Session before inspecting the private marker.
-    return and_(messages.c.type == NOTIFY_TYPE, messages.c.author == "agent", messages.c.read_at.is_(None),
+    return and_(_open_unread_predicate(NOTIFY_TYPE),
                 current_bot_session_predicate(messages.c.session_id, topics=False),
                 func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
 
@@ -2224,16 +2240,41 @@ def _visibilities(topics):
     return (*INBOX_SESSION_VISIBILITIES, 'topic') if topics else INBOX_SESSION_VISIBILITIES
 
 
-def _session_not_excluded(topics=False):
-    # Keep unplaced and legacy orphan messages. Probe the Session of an unread
-    # row by primary key rather than rebuilding every excluded Session id.
-    return ~select(agent_sessions.c.id).where(
-        agent_sessions.c.id == messages.c.session_id,
-        or_(
+def _session_not_excluded(topics=False, *, targeted: bool = False):
+    # Keep unplaced and legacy orphan messages (including NULL session_id in
+    # unread_summary). For a targeted single/small-set lookup, probe the
+    # Session by primary key; for a full unread scan across thousands of
+    # background Sessions, build a covering bloom-filtered set from
+    # ``ix_agent_sessions_status_visibility_activity`` via bounded status
+    # seeks so we avoid random table lookups into ``agent_sessions`` for
+    # every background row while preserving non-archived legacy statuses
+    # (e.g. ``imported``) and zero full-index scans.
+    visibilities = _visibilities(topics)
+    if targeted:
+        return ~select(agent_sessions.c.id).where(
+            agent_sessions.c.id == messages.c.session_id,
+            or_(
+                agent_sessions.c.status == "archived",
+                agent_sessions.c.visibility.not_in(visibilities),
+            ),
+        ).exists()
+    excluded = union_all(
+        select(agent_sessions.c.id).where(
+            agent_sessions.c.id.is_not(None),
             agent_sessions.c.status == "archived",
-            agent_sessions.c.visibility.not_in(_visibilities(topics)),
         ),
-    ).exists()
+        select(agent_sessions.c.id).where(
+            agent_sessions.c.id.is_not(None),
+            agent_sessions.c.status < "archived",
+            agent_sessions.c.visibility.not_in(visibilities),
+        ),
+        select(agent_sessions.c.id).where(
+            agent_sessions.c.id.is_not(None),
+            agent_sessions.c.status > "archived",
+            agent_sessions.c.visibility.not_in(visibilities),
+        ),
+    )
+    return or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(excluded))
 
 
 def _hidden_ids(session_ids: Optional[Iterable[str]]) -> list[str]:
@@ -2316,7 +2357,7 @@ def unread_counts_by_session(
         # Filter excluded (archived / background) Sessions once per grouped
         # session_id rather than once per unread message row; keeps legacy
         # orphan messages that have no agent_sessions row.
-        query = query.having(_session_not_excluded(topics))
+        query = query.having(_session_not_excluded(topics, targeted=bool(only_session or session_ids is not None)))
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
@@ -2658,7 +2699,7 @@ def _inbox_message(msg, session_id, platform):
     return where if platform is None else and_(where, msg.c.platform == platform)
 
 
-def _latest_message_value(session_id, platform, column_name=None, *, at=None):
+def _latest_message_value(session_id, platform, column_name=None, *, at=None, detail_rooms=None):
     msg = messages.alias()
     stamp = transcript_order_value(msg)
     types = _INBOX_PREVIEW_TYPES if at is None else INBOX_ACTIVITY_TYPES
@@ -2669,11 +2710,35 @@ def _latest_message_value(session_id, platform, column_name=None, *, at=None):
         msg.c.type.in_(bindparam('type', types, expanding=True, literal_execute=True, unique=True)),
     ).order_by(stamp.desc(), msg.c.id.desc()).limit(1).correlate(session_id.table)
     if column_name is None:
-        # The reply index stores stamp and id but not type. One covering
-        # existence probe by Session and type, independent of platform history.
-        # CASE is lazy: on a miss no message table page is needed.
         details = tuple(t for t in _INBOX_PREVIEW_TYPES if t in DETAIL_TYPES)
         if details:
+            if detail_rooms is not None:
+                # Split the rare rooms that have a detail row (e.g. vault) from
+                # the 99% that do not so the common ELSE arm never references
+                # ``msg.type`` and stays 100% covering on ``ix_messages_inbox_agent_reply``.
+                filtered_msg = messages.alias()
+                filtered_stamp = transcript_order_value(filtered_msg)
+                filtered = (
+                    select(filtered_stamp)
+                    .where(
+                        _inbox_message(filtered_msg, session_id, platform),
+                        filtered_msg.c.type.in_(
+                            bindparam('type', types, expanding=True, literal_execute=True, unique=True)
+                        ),
+                        filtered_msg.c.type.not_in(details),
+                    )
+                    .order_by(filtered_stamp.desc(), filtered_msg.c.id.desc())
+                    .limit(1)
+                    .correlate(session_id.table)
+                    .scalar_subquery()
+                )
+                return case(
+                    (session_id.in_(select(detail_rooms.c.session_id)), filtered),
+                    else_=query.scalar_subquery(),
+                )
+            # The reply index stores stamp and id but not type. One covering
+            # existence probe by Session and type, independent of platform history.
+            # CASE is lazy: on a miss no message table page is needed.
             other = messages.alias('detail_rooms')
             has_detail = select(1).where(other.c.session_id == session_id, other.c.type.in_(details)
                                          ).correlate(session_id.table).exists()
@@ -2685,7 +2750,7 @@ def _latest_message_value(session_id, platform, column_name=None, *, at=None):
     return query.scalar_subquery()
 
 
-def visible_message_at(session_id, platform='avibe', *, preview_at=None):
+def visible_message_at(session_id, platform='avibe', *, preview_at=None, annotations=None):
     """Transcript acceptance of the last word in this room, or NULL."""
     msg = messages.alias('clock_input')
     stamp = transcript_order_value(msg)
@@ -2710,7 +2775,10 @@ def visible_message_at(session_id, platform='avibe', *, preview_at=None):
     # Aggregate only the Session's stamped user rows or its annotations.
     newest = func.max(func.nullif(stamp, ''))
     stamped = select(newest).where(user, msg.c.read_at.is_not(None))
-    notes = select(newest).where(where, msg.c.type == ANNOTATION_TYPE)
+    if annotations is not None:
+        notes = select(func.max(annotations.c.note_at)).where(annotations.c.session_id == session_id)
+    else:
+        notes = select(newest).where(where, msg.c.type == ANNOTATION_TYPE)
     clocks = [preview_at, *(q.correlate(session_id.table).scalar_subquery() for q in (latest, stamped, notes))]
     return func.nullif(func.max(*(func.coalesce(value, '') for value in clocks)), '')
 
@@ -2905,19 +2973,69 @@ def list_inbox_sessions(
     # Stage 1 (candidates): probe only the small preview partial index (index-only,
     # zero messages-table lookups) so sessions without a preview are eliminated
     # before touching the much larger activity index or per-row display fields.
+    # For multi-session platform feeds, pre-compute the tiny sets of detail rooms
+    # (vault) and annotations once via ``(platform, type)`` instead of probing
+    # ``ix_messages_session_type_created_id`` once per visible Session.
+    detail_rooms_cte = None
+    annotations_cte = None
+    narrow_session_set = only_session is not None or (unread_only and unread_by_session is not None)
+    if not narrow_session_set and platform is not None:
+        from storage.message_deliveries import TOPIC_INPUT
+
+        details = tuple(t for t in _INBOX_PREVIEW_TYPES if t in DETAIL_TYPES)
+        if details:
+            detail_msg = messages.alias("inbox_detail_rooms")
+            detail_rooms_cte = _staged_cte(
+                select(detail_msg.c.session_id.label("session_id"))
+                .where(
+                    detail_msg.c.platform == platform,
+                    detail_msg.c.type.in_(details),
+                    literal_column("+inbox_detail_rooms.session_id").is_not(None),
+                ),
+                "inbox_detail_rooms",
+                materialized=use_materialized,
+            )
+        annot_msg = messages.alias("inbox_notes")
+        annot_stamp = transcript_order_value(annot_msg)
+        annotations_cte = _staged_cte(
+            select(
+                annot_msg.c.session_id.label("session_id"),
+                func.nullif(annot_stamp, "").label("note_at"),
+            )
+            .where(
+                annot_msg.c.platform == platform,
+                annot_msg.c.type == ANNOTATION_TYPE,
+                literal_column("+inbox_notes.session_id").is_not(None),
+                annot_msg.c.id.not_like(TOPIC_INPUT + "%"),
+                annot_msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
+                exclude_context_facts(annot_msg.c.id),
+            ),
+            "inbox_annotations",
+            materialized=use_materialized,
+        )
+
     filter_unread_in_sql = unread_only and unread_by_session is None
     candidate_columns: list[Any] = [
         agent_sessions.c.id.label("session_id"),
-        agent_sessions.c.title,
-        agent_sessions.c.scope_id,
-        _latest_message_value(agent_sessions.c.id, platform).label("preview_stamp"),
+        _latest_message_value(
+            agent_sessions.c.id, platform, detail_rooms=detail_rooms_cte
+        ).label("preview_stamp"),
     ]
     if filter_unread_in_sql:
         candidate_columns.append(_unread_count_expr(agent_sessions.c.id).label("unread_count"))
 
+    # Keeping Stage 1 to covering columns (id, status, visibility, scope_id)
+    # lets SQLite scan ``ix_agent_sessions_scope_status_visibility_activity``
+    # without fetching full ``agent_sessions`` rows for sessions that miss the
+    # page; Stage 3 already joins ``agent_sessions`` by primary key for winners.
+    visibility_filter = (
+        literal_column("+agent_sessions.visibility").in_(_visibilities(topics))
+        if not narrow_session_set
+        else agent_sessions.c.visibility.in_(_visibilities(topics))
+    )
     candidates_stmt = select(*candidate_columns).where(
         agent_sessions.c.status != "archived",
-        agent_sessions.c.visibility.in_(_visibilities(topics)),
+        visibility_filter,
     )
     if only_session:
         candidates_stmt = candidates_stmt.where(agent_sessions.c.id == only_session)
@@ -2950,12 +3068,13 @@ def list_inbox_sessions(
         eligible_where.append(candidates_cte.c.unread_count > 0)
 
     last_activity_col = visible_message_at(
-        candidates_cte.c.session_id, platform, preview_at=candidates_cte.c.preview_stamp,
+        candidates_cte.c.session_id,
+        platform,
+        preview_at=candidates_cte.c.preview_stamp,
+        annotations=annotations_cte,
     ).label("last_activity_at")
     ranked_columns: list[Any] = [
         candidates_cte.c.session_id,
-        candidates_cte.c.title,
-        candidates_cte.c.scope_id,
         last_activity_col,
     ]
     if filter_unread_in_sql:
@@ -2998,6 +3117,8 @@ def list_inbox_sessions(
     )
     page_columns = [
         ranked_cte,
+        agent_sessions.c.title,
+        agent_sessions.c.scope_id,
         scopes.c.native_id.label("project_id"),
         scopes.c.display_name.label("project_name"),
         page_category_expr.label("category"),
@@ -3023,7 +3144,7 @@ def list_inbox_sessions(
         .select_from(
             ranked_cte.join(preview_msg, preview_msg.c.id == _latest_message_value(page.session_id, platform, 'id'))
             .join(agent_sessions, agent_sessions.c.id == page.session_id)
-            .outerjoin(scopes, scopes.c.id == page.scope_id)
+            .outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
         )
         .order_by(page.last_activity_at.desc(), page.session_id.desc())
     )
