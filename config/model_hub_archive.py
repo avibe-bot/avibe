@@ -72,12 +72,9 @@ class SourceArchive:
             if isinstance(values, dict):
                 self.indices[key] = {k: v for k, v in values.items() if k in ids}
         self.orders = {}
-        self.routes = {}
         for backend, agent in (document["model_hub"].get("agents") or {}).items():
             order = (agent.get("sources") or {}).get("order", [])
             self.orders[backend] = [(i, sid) for i, sid in enumerate(order) if sid in ids]
-            for model, route in agent["routes"].items():
-                self.routes[backend, model] = [(i, hop) for i, hop in enumerate(route["hops"]) if hop["source_id"] in ids]
         self.tools = document["model_hub"].get("hosted_tools")
 
     def render(self, payload: dict) -> str:
@@ -97,11 +94,6 @@ class SourceArchive:
             for i, sid in self.orders.get(backend, ()):
                 order.insert(i, sid)
             agent["sources"]["order"] = order
-            # Iterate the edited routes, never the originals: a reset or model
-            # removal must win, including a route with no visible hops.
-            for model, route in agent["routes"].items():
-                for i, hop in self.routes.get((backend, model), ()):
-                    route["hops"].insert(i, hop)
         if isinstance(self.tools, dict):
             for name, saved in self.tools.items():
                 if not isinstance(saved, dict):

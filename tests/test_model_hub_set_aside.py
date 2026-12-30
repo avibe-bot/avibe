@@ -138,6 +138,48 @@ def test_hidden_order_does_not_choose_other_live_source_after_model_deletion(mon
     assert upgraded.sources.order == [B]
 
 
+@pytest.mark.asyncio
+async def test_live_route_edit_retains_hidden_hops_in_preview_reply_and_disk(tmp_path, monkeypatch):
+    path, model, original = _document((A, B, D), (B,))
+    service, _, _ = _service(tmp_path, V2Config.load(path).model_hub)
+    service.store = V2ModelHubConfigStore()
+    draft = {"hops": [{"source_id": sid, "model_id": model} for sid in (D, A)]}
+    preview = service.preview_agent_chain("codex", model, {"manual_override": draft})
+    result = await service.set_agent_chain("codex", model, draft)
+    for view in (preview, result["chain"], service.agent_chain("codex", model)):
+        assert view["manual_override"] == {**draft, "set_aside_source_ids": [B]}
+    assert [h.source_id for h in _upgrade(path, monkeypatch, original).routes[model].hops] == [D, B, A]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dormant", [False, True])
+async def test_hidden_manual_route_follows_model_identity_not_catalog_membership(tmp_path, monkeypatch, dormant):
+    from config.v2_config import ModelHubBackendModelConfig
+    from storage.importer import ensure_sqlite_state
+
+    path, target, original = _document((A, B), (B,), route=(B,))
+    doc = json.loads(path.read_bytes())
+    agent = doc["model_hub"]["agents"]["opencode"]
+    route = doc["model_hub"]["agents"]["codex"]["routes"][target]
+    agent["routes"] = {"old": route}
+    if not dormant:
+        agent["models"] = [ModelHubBackendModelConfig(id="old", native_protocol="openai_responses").to_payload()]
+    path.write_bytes(json.dumps(doc, ensure_ascii=False, separators=(", ", " : ")).encode())
+    store = V2ModelHubConfigStore()
+    if dormant:
+        store.save(store.load())
+        key = "old"
+    else:
+        ensure_sqlite_state()
+        service, _, _ = _service(tmp_path, store.load())
+        service.store = store
+        await service.set_agent_models("opencode", agent["models"], [{**agent["models"][0], "id": "new"}], renames={"old": "new"})
+        key = "new"
+    assert resolve_model_hub_turn(store.load(), "opencode", key).route_reason == "set_aside"
+    assert json.loads(path.read_bytes())["model_hub"]["agents"]["opencode"]["routes"] == {key: route}
+    _upgrade(path, monkeypatch, original)
+
+
 def test_startup_migration_and_settings_round_trip_keep_private_entries(monkeypatch):
     from vibe.api import config_to_payload
 

@@ -1746,6 +1746,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         async with self._mutation_lock:
             config = self.store.load()
             payload = config.to_payload()
+            config.restore_route_hops(payload)
             addresses: dict[str, str] = {}
             credential = AddressRepair(payload)
             if not startup and payload_carries_credential_address(payload):
@@ -1765,8 +1766,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 # A reader without the SQLite owner must not clear its witness.
                 return False
             try:
-                updated = ModelHubConfig.from_payload(google.payload)
-                updated.inherit_set_aside(config)
+                updated = ModelHubConfig.from_payload(google.payload, _repaired_from=config)
                 # Reject recovery and takeover conflicts before either store moves.
                 await asyncio.to_thread(self._ensure_config_writable)
                 await asyncio.to_thread(self._permitted_takeover, updated)
@@ -5642,6 +5642,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 )
             if not valid:
                 raise ModelHubError("mapping_target_unavailable", status=409)
+        if route is not None and route.hops and (prior := agent.routes.get(model_id)) is not None:
+            route.set_aside_hops = prior.set_aside_hops
         return agent
 
     def preview_agent_chain(self, backend: str, model_id: object, payload: object) -> dict:

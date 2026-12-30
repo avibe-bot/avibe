@@ -2843,7 +2843,16 @@ class ModelHubRouteHopConfig:
 class ModelHubRouteConfig(ModelHubSnapshotNode):
     hops: tuple[ModelHubRouteHopConfig, ...] = ()
     cache_ttl: Optional[Literal["5m", "30m", "1h", "12h"]] = None
-    set_aside_ids: tuple[str, ...] = ()
+    # Owned by the route, not the menu key: a rename moves this intent too.
+    set_aside_hops: tuple[tuple[int, ModelHubRouteHopConfig], ...] = ()
+
+    @property
+    def set_aside_ids(self) -> tuple[str, ...]:
+        return tuple(hop.source_id for _, hop in self.set_aside_hops)
+
+    def restore_hops(self, payload: dict) -> None:
+        for index, hop in self.set_aside_hops:
+            payload["hops"].insert(index, hop.to_payload())
 
     @classmethod
     def from_payload(cls, payload: object, *, repairing: bool = False) -> "ModelHubRouteConfig":
@@ -4008,12 +4017,13 @@ class ModelHubConfig(ModelHubSnapshotNode):
         self.set_aside_orders = dict(original.set_aside_orders)
         for backend, agent in original.agents.items():
             for model, route in agent.routes.items():
-                if route.set_aside_ids:
+                if route.set_aside_hops:
                     # Empty overrides normalize away at the strict boundary.
+                    # OpenCode also keeps routes for models outside the menu.
                     routes = self.agents[backend].routes
                     if model in routes:
-                        routes[model].set_aside_ids = route.set_aside_ids
-                    elif not route.hops and any(row.id == model for row in self.agents[backend].models):
+                        routes[model].set_aside_hops = route.set_aside_hops
+                    elif not route.hops and (backend == "opencode" or any(row.id == model for row in self.agents[backend].models)):
                         routes[model] = replace(route)
 
     def revalidated(self) -> "ModelHubConfig":
@@ -4063,7 +4073,10 @@ class ModelHubConfig(ModelHubSnapshotNode):
         return list(self.agents[backend].sources.order)
 
     @classmethod
-    def from_payload(cls, payload: dict, *, repairing: bool = False, _disk: bool = False) -> "ModelHubConfig":
+    def from_payload(
+        cls, payload: dict, *, repairing: bool = False, _disk: bool = False,
+        _repaired_from: Optional["ModelHubConfig"] = None,
+    ) -> "ModelHubConfig":
         if not isinstance(payload, dict):
             raise ValueError("Config 'model_hub' must be an object")
         if set(payload) - {"enabled", "sources", "agents", "runtime_default_applied", "hosted_tools"}:
@@ -4153,7 +4166,15 @@ class ModelHubConfig(ModelHubSnapshotNode):
             config._rejected_indices = tuple(rejected)
             config.set_aside_sources = tuple(rejected.values())
             config.reserved_credential_refs = frozenset(reserved_refs)
-            hidden = {s.id for s in rejected.values() if s.id} - set(source_ids)
+        if _repaired_from is not None and _repaired_from.set_aside_sources:
+            # Model-id repair moves and merges whole routes, including hidden
+            # hops, before we project the result back down to runnable Sources.
+            config.set_aside_sources = _repaired_from.set_aside_sources
+            config.reserved_credential_refs = _repaired_from.reserved_credential_refs
+            config.set_aside_orders = dict(_repaired_from.set_aside_orders)
+        if config.set_aside_sources:
+            hidden = {s.id for s in config.set_aside_sources if s.id} - set(source_ids)
+
             def visible(order: tuple[str, ...] | None) -> tuple[str, ...] | None:
                 return None if order is None else tuple(sid for sid in order if sid not in hidden)
 
@@ -4163,10 +4184,11 @@ class ModelHubConfig(ModelHubSnapshotNode):
                 )
             for backend, agent in config.agents.items():
                 order = agent.sources.order
-                config.set_aside_orders[backend] = tuple(sid for sid in order if sid in hidden)
+                if _disk:
+                    config.set_aside_orders[backend] = tuple(sid for sid in order if sid in hidden)
                 agent.sources.order = [sid for sid in order if sid not in hidden]
                 for route in agent.routes.values():
-                    route.set_aside_ids = tuple(h.source_id for h in route.hops if h.source_id in hidden)
+                    route.set_aside_hops = tuple((i, h) for i, h in enumerate(route.hops) if h.source_id in hidden)
                     route.hops = tuple(h for h in route.hops if h.source_id not in hidden)
         agents = config.agents
         for backend in MODEL_HUB_BACKENDS:
@@ -4200,6 +4222,17 @@ class ModelHubConfig(ModelHubSnapshotNode):
                             f"Config 'model_hub.agents.{backend}.routes.{model_id}' references ineligible source '{hop.source_id}'"
                         )
         return config
+
+    def restore_route_hops(self, hub: dict) -> None:
+        if self.set_aside_sources:
+            for backend, agent in hub["agents"].items():
+                for model, route in agent["routes"].items():
+                    self.agents[backend].routes[model].restore_hops(route)
+
+    def disk_fields(self) -> dict:
+        fields = self.document_fields()
+        self.restore_route_hops(fields["model_hub"])
+        return fields
 
     def document_fields(self, *, private: bool = True) -> dict:
         """Keep the released model_hub shape; older readers ignore extra document-root fields."""
@@ -4955,7 +4988,7 @@ class V2Config:
             if migrated or config._source_archive:
                 persisted_payload.pop("model_hub_manual_test_proofs", None)
                 persisted_payload.pop("model_hub_target_health", None)
-                persisted_payload.update(config.model_hub.document_fields())
+                persisted_payload.update(config.model_hub.disk_fields())
             try:
                 backup, persistence_warning = _persist_migrated_config_payload(
                     path,
@@ -5564,7 +5597,7 @@ class V2Config:
                 "antigravity": self.agents.antigravity.__dict__,
                 "avault": self.agents.avault.__dict__,
             },
-            **self.model_hub.document_fields(),
+            **self.model_hub.disk_fields(),
             "gateway": self.gateway.__dict__ if self.gateway else None,
             "ui": self.ui.__dict__,
             "remote_access": {

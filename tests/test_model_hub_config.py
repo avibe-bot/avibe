@@ -1559,7 +1559,7 @@ def test_model_hub_config_round_trip_and_serializer_completeness(monkeypatch, tm
         assert serialized_source["models"][0].get("retired", False) is False, label
         assert agent_fields == set(serialized_hub["agents"]["claude"]), label
         assert agent_sources_fields == set(serialized_hub["agents"]["claude"]["sources"]), label
-        assert route_fields - {"cache_ttl", "set_aside_ids"} == set(ModelHubRouteConfig().to_payload()), label
+        assert route_fields - {"cache_ttl", "set_aside_hops"} == set(ModelHubRouteConfig().to_payload()), label
         assert menu_fields == set(serialized_hub["agents"]["opencode"]["menu"]), label
 
     stale_hub_payload = json.loads(json.dumps(api_payload["model_hub"]))
