@@ -7,7 +7,7 @@ import pytest
 
 from core import reactions
 from core.caller_context import CallerContext
-from core.agent_core.messages import ToolCallBlock
+from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
 from core.agent_core.tools.base import CallInstance
 from core.speech_route import ENV, shell_call
 from storage import message_deliveries, message_todos, todo_telling
@@ -87,6 +87,32 @@ async def test_a_message_goes_on_the_list_with_its_words_and_is_struck_with_a_re
         assert (todo(engine, row)["state"], todo(engine, row)["why"]) == ("struck", "You took A.")
         assert await vibe("send", "--done", ref, words="Again.") == f"{ref} is struck already."
         assert todo(engine, row)["why"] == "You took A." and "to-do" not in await vibe("topic")
+
+
+async def test_a_to_do_stands_when_the_partner_goes_back_before_it(talk, here, turn):  # noqa: F811
+    """Its words leave the main chat with the memory. He still has to do it, and only he or the partner strikes it."""
+    from storage import context_return, restore_points
+    from tests.test_restore_points import _save
+
+    engine, owner, _ = talk
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+    point = _save(engine, PERSON)
+    async with turn(here) as vibe:  # noqa: F811
+        await vibe("send", address(here), "--todo", "choose A or B", words="Which one, A or B?")
+        [row] = said(owner, here)
+    await SQLiteTranscriptStore(engine).append_tool_result(PERSON, ToolResultMessage("call0", "bash", (text("ok"),)), details={}, turn_id="turn_0")
+    context_return.switch(engine, PERSON, point, save_present=False)
+    assert len(said(owner, here)) == (here != PERSON)
+    assert todo(engine, row)["line"] == "choose A or B"
+    with engine.connect() as conn:
+        assert [each["message_id"] for each in message_todos.listed(conn, None)["todos"]] == [row["id"]]
+    async with turn(here) as vibe:  # noqa: F811
+        ref = f"{address(here)}/{row['number']}"
+        assert ref in await vibe("topic")
+        assert await vibe("send", "--done", ref, words="You took A.") == f'Struck: {ref}, "choose A or B".'
+    with engine.connect() as conn:
+        assert not message_todos.listed(conn, None)["todos"]
 
 
 async def test_a_new_one_takes_the_place_of_the_one_it_names_and_of_no_other(talk, here, turn):  # noqa: F811
