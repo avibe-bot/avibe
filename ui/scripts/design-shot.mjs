@@ -11,6 +11,7 @@
 //   --scale <n>                              device pixels per CSS px, 1 to 4 (default 2; 3 for App Store sizes)
 //
 // Exits 1 when a frame logs a console error or fails to render, so it doubles as `design:check`.
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
@@ -226,6 +227,12 @@ try {
 } finally {
   await browser.close();
   await server.close();
+}
+
+// SCRATCH (the voice lab), never merged: the page to hold as a small static app beside the pictures.
+if (prefixes.some((prefix) => prefix.startsWith('voice/lab')) && lang === 'zh') {
+  const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-voice.scratch.mjs'), join(out, '_voice')], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
+  if (built.status !== 0) console.error(`voice build: exit ${built.status}`);
 }
 
 if (manifestPath && shots.length) {

@@ -11394,6 +11394,15 @@
         "inContacts": "{{address}} 在通讯录里。",
         "notInContacts": "{{address}} 不在通讯录里。"
       }
+    },
+    "voice": {
+      "entry": "声音",
+      "title": "{{partner}}的声音",
+      "default": "默认",
+      "where": "接了语音硬件，它回答时用这个声音念。",
+      "whereOff": "这台电脑还没接语音硬件。接上以后，它回答时用这个声音念。",
+      "failed": "试听暂时放不出来，再点一次。",
+      "speaking": "正在念"
     }
   },
   "todo": {
