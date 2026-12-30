@@ -29,9 +29,8 @@ export interface ContactsMailProps {
   fromInbox?: boolean;
   now: number;
   isDesktop: boolean;
-  /** Current router entry key & Back/Forward flag for restoring both columns' scroll positions. */
+  /** Current router entry key for restoring both columns' scroll positions on Back/Forward. */
   historyKey?: string;
-  isPop?: boolean;
   botForHandle: (handle: string) => Bot | undefined | null;
   /** Everybody who is here is in the list: whoever is not is gone. */
   botsListed: boolean;
@@ -76,7 +75,7 @@ function usePartner(botForHandle: ContactsMailProps['botForHandle'], resolveBotN
 
 /** Mount one per tab and narrowing (`key`). */
 export function ContactsMail(props: ContactsMailProps) {
-  const { selection, home, fromInbox = false, now, isDesktop, historyKey, isPop = false, botForHandle, resolveBotName, friends, onGo, onLeave } = props;
+  const { selection, home, fromInbox = false, now, isDesktop, historyKey, botForHandle, resolveBotName, friends, onGo, onLeave } = props;
   const { t } = useTranslation();
   const { tab, card, name = null, bot, like = null, open } = selection;
   const [search, setSearch] = useState('');
@@ -122,7 +121,7 @@ export function ContactsMail(props: ContactsMailProps) {
     list.threads.find((row) => open === row.id || open === row.newest.id)?.id
     ?? (open && openThread?.open === open ? openThread.threadId : null)
     ?? open;
-  const listScopeKey = JSON.stringify([tab, card, name, bot, like]);
+  const listScopeKey = JSON.stringify([tab, card, name, bot, like, list.searched]);
   const detailAnchor = useMemo(() => (open ? { attr: 'data-letter', value: open } : null), [open]);
   const listAnchor = useMemo(() => (selectedId ? { attr: 'data-thread', value: selectedId } : null), [selectedId]);
 
@@ -166,7 +165,6 @@ export function ContactsMail(props: ContactsMailProps) {
       backLabel={fromInbox ? t('workbench.inbox.title') : (isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null)}
       isDesktop={isDesktop}
       historyKey={historyKey}
-      isPop={isPop}
       listScopeKey={listScopeKey}
       detailAnchor={detailAnchor}
       listAnchor={listAnchor}

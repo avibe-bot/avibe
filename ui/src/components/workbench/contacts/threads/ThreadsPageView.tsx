@@ -61,7 +61,6 @@ export interface ThreadsPageViewProps {
   /** Split-scroll coordination props supplied by the routed page container. */
   isDesktop?: boolean;
   historyKey?: string;
-  isPop?: boolean;
   listScopeKey?: string | null;
   detailAnchor?: SplitAnchorTarget | null;
   listAnchor?: SplitAnchorTarget | null;
@@ -206,7 +205,6 @@ export function ThreadsPageView({
   onSearch,
   isDesktop,
   historyKey,
-  isPop = false,
   listScopeKey = null,
   detailAnchor = null,
   listAnchor = null,
@@ -370,7 +368,7 @@ export function ThreadsPageView({
       headerGap="1rem"
       isSplit={isDesktop}
       rootProps={{ 'data-mail-page': '' } as Record<string, string>}
-      className="gap-4"
+      mobileGapClassName="gap-4"
       header={header}
       listHeader={listHeader}
       list={list}
@@ -380,7 +378,6 @@ export function ThreadsPageView({
       detailOpen={detailOpen}
       detailPaneProps={detail ? ({ 'data-mail-thread-pane': '' } as Record<string, string>) : undefined}
       historyKey={historyKey}
-      isPop={isPop}
       detailKey={detailId ?? selectedId ?? null}
       listScopeKey={listScopeKey}
       detailAnchor={detailAnchor}

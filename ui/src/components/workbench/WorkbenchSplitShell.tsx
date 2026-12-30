@@ -70,6 +70,8 @@ export interface WorkbenchSplitShellProps {
   collapseRightWhenEmpty?: boolean;
   /** Optional classes on the outer shell wrapper (used in single-column flow). */
   className?: string;
+  /** Vertical gap between header and body in single-column mobile flow (default `gap-5`). */
+  mobileGapClassName?: string;
   /** Optional classes on the left scrollable content wrapper. */
   listContentClassName?: string;
   /** Optional classes on the right scrollable content wrapper. */
@@ -78,13 +80,14 @@ export interface WorkbenchSplitShellProps {
   rootProps?: HTMLAttributes<HTMLDivElement>;
   /** Optional extra attributes on the detail scroll container (e.g. `data-mail-thread-pane=""`). */
   detailPaneProps?: HTMLAttributes<HTMLElement>;
-  /** React Router `location.key` for Back/Forward scroll restoration of both panes. */
+  /** React Router `location.key` for Back/Forward scroll restoration of both panes.
+   *  Note: `SettingsOverlayRouteSurface` renders `<Routes location={backgroundLocation}>`,
+   *  so `useNavigationType()` always reports `'POP'` inside the live App. Restoration is
+   *  therefore keyed solely on returning to a previously recorded `historyKey`. */
   historyKey?: string;
-  /** True when the current navigation is a browser Back/Forward (`useNavigationType() === 'POP'`). */
-  isPop?: boolean;
-  /** Stable identity of the open detail item; changing it on a non-POP navigation resets the detail pane to top. */
+  /** Stable identity of the open detail item; changing it on a fresh navigation resets the detail pane to top. */
   detailKey?: string | null;
-  /** Stable identity of the left list's tab/filter scope; changing it on a non-POP navigation resets the list to top. */
+  /** Stable identity of the left list's tab/filter/settled-search scope; changing it resets the list to top. */
   listScopeKey?: string | null;
   /** Optional deep-link target inside the detail pane (e.g. `{ attr: 'data-letter', value: letterId }`). */
   detailAnchor?: SplitAnchorTarget | null;
@@ -205,12 +208,12 @@ export function WorkbenchSplitShell({
   hideHeaderOnSingleDetail = true,
   collapseRightWhenEmpty = false,
   className,
+  mobileGapClassName = 'gap-5',
   listContentClassName,
   detailContentClassName,
   rootProps,
   detailPaneProps,
   historyKey,
-  isPop = false,
   detailKey = null,
   listScopeKey = null,
   detailAnchor = null,
@@ -221,9 +224,11 @@ export function WorkbenchSplitShell({
   const listHeaderRef = useRef<HTMLDivElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const detailScrollRef = useRef<HTMLElement | null>(null);
+  const emptyRightRef = useRef<HTMLDivElement | null>(null);
 
   const hasMacTitlebar = desktopDragRegion() !== undefined;
   const singleDesktopColumn = collapseRightWhenEmpty && !detail;
+  const hasDetailPane = !singleDesktopColumn && Boolean(detail);
   const lastUsedPaneRef = useRef<'list' | 'detail'>(detailOpen ? 'detail' : 'list');
   const historyKeyRef = useRef<string | undefined>(historyKey);
   const prevHistoryKeyRef = useRef<string | undefined>(undefined);
@@ -302,7 +307,6 @@ export function WorkbenchSplitShell({
   }, [isSplitActive]);
 
   // Track live scroll positions and last-interacted pane on both scroll containers.
-  const hasDetailPane = !singleDesktopColumn && Boolean(detail);
   useEffect(() => {
     const listEl = listScrollRef.current;
     const detailEl = detailScrollRef.current;
@@ -343,7 +347,7 @@ export function WorkbenchSplitShell({
   }, [savePaneScroll, hasDetailPane]);
 
   // Coordinate per-history scroll restoration (Back/Forward), detail-change top reset,
-  // list-scope top reset, and deep-link anchor scrolling inside the split panes.
+  // and list-scope top reset (including settled Mail search changes).
   useLayoutEffect(() => {
     if (!isSplitActive()) {
       prevHistoryKeyRef.current = historyKey;
@@ -388,8 +392,11 @@ export function WorkbenchSplitShell({
 
     const cleanups: Array<() => void> = [];
 
-    // 1. Browser Back / Forward (`POP`) with a saved snapshot: restore BOTH columns.
-    const saved = isPop && historyKey ? readSplitScroll(historyKey) : undefined;
+    // 1. Returning to a previously visited history entry (Back/Forward, or remounting
+    //    after leaving for Chat): restore BOTH columns. Only check on arrival to a
+    //    different entry (`isFirstRun || keyChanged`) so same-entry scope updates (such
+    //    as settled Mail search results) reset the list instead of replaying old scroll.
+    const saved = (isFirstRun || keyChanged) && historyKey ? readSplitScroll(historyKey) : undefined;
     popRestoredRef.current = saved !== undefined;
     if (saved !== undefined) {
       // Apply zero offsets once up front so subsequent observer callbacks while the
@@ -497,9 +504,11 @@ export function WorkbenchSplitShell({
       restoringListRef.current = false;
       restoringDetailRef.current = false;
 
-      // 2. Normal navigation: switching list scope resets left list; switching detail
-      //    starts the right column at its top while leaving the left column untouched.
+      // 2. Normal navigation: switching list scope (including settled Mail search)
+      //    resets left list; switching detail starts the right column at its top while
+      //    leaving the left column untouched.
       if (scopeChanged) {
+        cancelPendingPane('list');
         listEl.scrollTop = 0;
         listAnchoredOnceRef.current = false;
       }
@@ -524,10 +533,10 @@ export function WorkbenchSplitShell({
       for (const cleanup of cleanups) cleanup();
     };
   }, [
+    cancelPendingPane,
     isSplitActive,
     savePaneScroll,
     historyKey,
-    isPop,
     detailKey,
     listScopeKey,
     hasDetailPane,
@@ -584,7 +593,7 @@ export function WorkbenchSplitShell({
       detailEl.addEventListener(evt, stop, { passive: true, capture: true });
     }
     return stop;
-  }, [isSplitActive, historyKey, isPop, detailKey, detailAnchorAttr, detailAnchorValue, hasDetailPane]);
+  }, [isSplitActive, historyKey, detailKey, detailAnchorAttr, detailAnchorValue, hasDetailPane]);
 
   // Initial deep-link anchor inside the left list (e.g. arriving directly at `?view=mail&open=<id>`):
   // independent of detail loading, bringing the highlighted row into view once if below the fold.
@@ -641,26 +650,45 @@ export function WorkbenchSplitShell({
       listEl.addEventListener(evt, stop, { passive: true, capture: true });
     }
     return stop;
-  }, [isSplitActive, historyKey, isPop, listScopeKey, listAnchorAttr, listAnchorValue]);
+  }, [isSplitActive, historyKey, listScopeKey, listAnchorAttr, listAnchorValue]);
 
-  // Forward wheel events over the pinned page header and pinned left list header to
-  // the scroll column directly beneath the cursor. The scroll columns themselves have
-  // no non-passive wheel listener, keeping native WKWebView compositor scrolling intact.
+  // Forward wheel events over non-scrollable surfaces — the pinned page header, the
+  // pinned left list header, an empty right column (Contacts with nothing selected),
+  // and a non-overflowing right pane (Mail's empty state or a short card) — to the
+  // scrollable column. Scrollable columns themselves keep zero non-passive wheel
+  // listeners so native WKWebView compositor scrolling and overscroll containment hold.
   const hasListHeader = Boolean(listHeader);
   useEffect(() => {
     const headerEl = headerRef.current;
     const listHeaderEl = listHeaderRef.current;
+    const emptyRightEl = emptyRightRef.current;
+    const detailEl = hasDetailPane ? detailScrollRef.current : null;
 
     const pickTargetForHeader = (clientX: number): HTMLElement | null => {
       const listEl = listScrollRef.current;
-      const detailEl = detailScrollRef.current;
-      if (!detailEl) return canScrollVertically(listEl) ? listEl : null;
-      const detailRect = detailEl.getBoundingClientRect();
+      const currentDetail = detailScrollRef.current;
+      if (!currentDetail) return canScrollVertically(listEl) ? listEl : null;
+      const detailRect = currentDetail.getBoundingClientRect();
       const overDetail = detailRect.width > 0 && clientX >= detailRect.left;
-      if (overDetail) {
-        return canScrollVertically(detailEl) ? detailEl : null;
+      if (overDetail && canScrollVertically(currentDetail)) {
+        return currentDetail;
       }
       return canScrollVertically(listEl) ? listEl : null;
+    };
+
+    const forwardToList = (event: WheelEvent, guardDetail = false) => {
+      if (!isSplitActive() || event.ctrlKey || event.deltaY === 0) return;
+      if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
+      if (guardDetail && canScrollVertically(detailScrollRef.current)) return;
+      const listEl = listScrollRef.current;
+      if (!canScrollVertically(listEl)) return;
+      const dy = normalizeWheelDeltaY(event, listEl.clientHeight);
+      if (dy === 0) return;
+      event.preventDefault();
+      cancelPendingPane('list');
+      listEl.scrollTop += dy;
+      lastUsedPaneRef.current = 'list';
+      savePaneScroll(historyKeyRef.current, 'list');
     };
 
     const handleHeaderWheel = (event: WheelEvent) => {
@@ -678,27 +706,49 @@ export function WorkbenchSplitShell({
       savePaneScroll(historyKeyRef.current, pane);
     };
 
-    const handleListHeaderWheel = (event: WheelEvent) => {
-      if (!isSplitActive() || event.ctrlKey || event.deltaY === 0) return;
-      if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
-      const listEl = listScrollRef.current;
-      if (!canScrollVertically(listEl)) return;
-      const dy = normalizeWheelDeltaY(event, listEl.clientHeight);
-      if (dy === 0) return;
-      event.preventDefault();
-      cancelPendingPane('list');
-      listEl.scrollTop += dy;
-      lastUsedPaneRef.current = 'list';
-      savePaneScroll(historyKeyRef.current, 'list');
+    const handleListHeaderWheel = (event: WheelEvent) => forwardToList(event, false);
+    const handleEmptyRightWheel = (event: WheelEvent) => forwardToList(event, false);
+    const handleNonScrollableDetailWheel = (event: WheelEvent) => forwardToList(event, true);
+
+    // Imperatively attach the detail wheel forwarder ONLY while `detailEl` cannot
+    // scroll vertically, detaching it immediately once detail content overflows.
+    let detailWheelAttached = false;
+    const syncDetailWheel = () => {
+      if (!detailEl) return;
+      const shouldAttach = detailEl.scrollHeight - detailEl.clientHeight <= 1;
+      if (shouldAttach === detailWheelAttached) return;
+      if (shouldAttach) {
+        detailEl.addEventListener('wheel', handleNonScrollableDetailWheel, { passive: false });
+      } else {
+        detailEl.removeEventListener('wheel', handleNonScrollableDetailWheel);
+      }
+      detailWheelAttached = shouldAttach;
     };
 
     headerEl?.addEventListener('wheel', handleHeaderWheel, { passive: false });
     listHeaderEl?.addEventListener('wheel', handleListHeaderWheel, { passive: false });
+    emptyRightEl?.addEventListener('wheel', handleEmptyRightWheel, { passive: false });
+    syncDetailWheel();
+
+    const detailObserver = detailEl && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncDetailWheel) : null;
+    const detailMutation = detailEl && typeof MutationObserver !== 'undefined' ? new MutationObserver(syncDetailWheel) : null;
+    if (detailEl) {
+      detailObserver?.observe(detailEl);
+      if (detailEl.firstElementChild) detailObserver?.observe(detailEl.firstElementChild);
+      detailMutation?.observe(detailEl, { childList: true, subtree: true });
+    }
+
     return () => {
       headerEl?.removeEventListener('wheel', handleHeaderWheel);
       listHeaderEl?.removeEventListener('wheel', handleListHeaderWheel);
+      emptyRightEl?.removeEventListener('wheel', handleEmptyRightWheel);
+      if (detailEl && detailWheelAttached) {
+        detailEl.removeEventListener('wheel', handleNonScrollableDetailWheel);
+      }
+      detailObserver?.disconnect();
+      detailMutation?.disconnect();
     };
-  }, [cancelPendingPane, isSplitActive, hasListHeader, savePaneScroll]);
+  }, [cancelPendingPane, isSplitActive, hasListHeader, hasDetailPane, detailKey, savePaneScroll]);
 
   // Route Space / PageDown / PageUp / ArrowDown / ArrowUp / Home / End to the last-used
   // column when focus is not in an interactive or editable control (so keyboard scrolling
@@ -787,8 +837,8 @@ export function WorkbenchSplitShell({
       data-split-single={singleDesktopColumn ? 'true' : undefined}
       {...rootProps}
       className={clsx(
-        'wb-split-shell mx-auto flex flex-col gap-5 py-2',
-        splitAt === 'lg' ? 'lg:mx-0 lg:gap-0 lg:py-0' : 'md:mx-0 md:gap-0 md:py-0',
+        'wb-split-shell mx-auto flex flex-col py-2',
+        splitAt === 'lg' ? 'lg:mx-0 lg:py-0' : 'md:mx-0 md:py-0',
         maxWClass,
         splitAt === 'lg' ? 'lg:max-w-none' : 'md:max-w-none',
         className,
@@ -797,7 +847,8 @@ export function WorkbenchSplitShell({
     >
       <div
         className={clsx(
-          'wb-split-inner flex flex-col gap-5',
+          'wb-split-inner flex flex-col',
+          mobileGapClassName,
           splitAt === 'lg' ? 'lg:gap-0' : 'md:gap-0',
         )}
         style={innerStyle}
@@ -860,6 +911,13 @@ export function WorkbenchSplitShell({
                 {detail}
               </div>
             </aside>
+          ) : !singleDesktopColumn ? (
+            <div
+              ref={emptyRightRef}
+              data-split-empty-right=""
+              aria-hidden="true"
+              className={clsx('hidden min-h-0 min-w-0', splitAt === 'lg' ? 'lg:block' : 'md:block')}
+            />
           ) : null}
         </div>
       </div>

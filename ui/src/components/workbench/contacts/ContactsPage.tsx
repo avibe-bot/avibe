@@ -7,7 +7,7 @@
 // phones and desktops without adding new top-level routes.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useLocation, useNavigate, useNavigationType, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 
 import { AVIBE_BOT_APP_URL } from '@/components/devices/paths';
@@ -163,8 +163,6 @@ export function ContactsPage({
   const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
-  const navigationType = useNavigationType();
-  const isPopNavigation = navigationType === 'POP';
   const params = useParams<{ handle?: string }>();
   const isDesktop = useIsDesktop();
   const { capabilities, letters } = useInstanceAuthorization();
@@ -1125,7 +1123,6 @@ export function ContactsPage({
           now={now}
           isDesktop={isDesktop}
           historyKey={location.key}
-          isPop={isPopNavigation}
           botForHandle={botForHandle}
           botsListed={botsListed}
           resolveBotName={resolveBotName}
@@ -1174,7 +1171,6 @@ export function ContactsPage({
         onPartnersPointerHoldChange={setPointerHeld}
         isDesktop={isDesktop}
         historyKey={location.key}
-        isPop={isPopNavigation}
         detailKey={effectiveHandle ? `partner:${effectiveHandle}` : outsideKey}
       />
       )}

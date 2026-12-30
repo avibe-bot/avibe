@@ -88,7 +88,6 @@ export interface ContactsPageViewProps {
   /** Split-scroll coordination props supplied by the routed page container. */
   isDesktop?: boolean;
   historyKey?: string;
-  isPop?: boolean;
   detailKey?: string | null;
 }
 
@@ -122,7 +121,6 @@ export function ContactsPageView({
   onPartnersPointerHoldChange,
   isDesktop,
   historyKey,
-  isPop = false,
   detailKey = null,
 }: ContactsPageViewProps) {
   const { t } = useTranslation();
@@ -411,7 +409,6 @@ export function ContactsPageView({
       detail={detail}
       detailOpen={detailOpen}
       historyKey={historyKey}
-      isPop={isPop}
       detailKey={detailKey ?? selectedHandle ?? selectedOutsideKey ?? null}
     />
   );

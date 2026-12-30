@@ -63,7 +63,6 @@ describe('WorkbenchSplitShell', () => {
             detail={<div>Detail {detailKey}</div>}
             detailOpen
             historyKey={historyKey}
-            isPop={false}
             detailKey={detailKey}
           />
         </>
@@ -89,24 +88,23 @@ describe('WorkbenchSplitShell', () => {
 
   it('restores BOTH list and detail scroll positions on Back and Forward (POP), even across unmount/remount', () => {
     function Harness() {
-      const [route, setRoute] = useState<{ key: string; detail: string; isPop: boolean; mounted: boolean }>({
+      const [route, setRoute] = useState<{ key: string; detail: string; mounted: boolean }>({
         key: 'pop-k1',
         detail: 'a',
-        isPop: false,
         mounted: true,
       });
       return (
         <>
-          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'pop-k2', detail: 'b', isPop: false, mounted: true })}>
+          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'pop-k2', detail: 'b', mounted: true })}>
             Go B
           </button>
-          <button type="button" data-testid="leave" onClick={() => setRoute({ key: 'pop-chat', detail: 'none', isPop: false, mounted: false })}>
+          <button type="button" data-testid="leave" onClick={() => setRoute({ key: 'pop-chat', detail: 'none', mounted: false })}>
             Leave
           </button>
-          <button type="button" data-testid="back-a" onClick={() => setRoute({ key: 'pop-k1', detail: 'a', isPop: true, mounted: true })}>
+          <button type="button" data-testid="back-a" onClick={() => setRoute({ key: 'pop-k1', detail: 'a', mounted: true })}>
             Back A
           </button>
-          <button type="button" data-testid="fwd-b" onClick={() => setRoute({ key: 'pop-k2', detail: 'b', isPop: true, mounted: true })}>
+          <button type="button" data-testid="fwd-b" onClick={() => setRoute({ key: 'pop-k2', detail: 'b', mounted: true })}>
             Fwd B
           </button>
           {route.mounted ? (
@@ -120,7 +118,6 @@ describe('WorkbenchSplitShell', () => {
               detail={<div>Detail {route.detail}</div>}
               detailOpen
               historyKey={route.key}
-              isPop={route.isPop}
               detailKey={route.detail}
             />
           ) : null}
@@ -165,10 +162,9 @@ describe('WorkbenchSplitShell', () => {
 
   it('preserves outgoing detail scroll even when the incoming route skeleton clamps detail scrollTop to 0 before layout effects run', () => {
     function Harness() {
-      const [route, setRoute] = useState<{ key: string; detail: string; isPop: boolean }>({
+      const [route, setRoute] = useState<{ key: string; detail: string }>({
         key: 'clamp-k1',
         detail: 'a',
-        isPop: false,
       });
       return (
         <>
@@ -179,7 +175,7 @@ describe('WorkbenchSplitShell', () => {
               const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
               setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 500 });
               detailEl.scrollTop = 0;
-              setRoute({ key: 'clamp-k2', detail: 'b', isPop: false });
+              setRoute({ key: 'clamp-k2', detail: 'b' });
             }}
           >
             Go B
@@ -190,7 +186,7 @@ describe('WorkbenchSplitShell', () => {
             onClick={() => {
               const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
               setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1500 });
-              setRoute({ key: 'clamp-k1', detail: 'a', isPop: true });
+              setRoute({ key: 'clamp-k1', detail: 'a' });
             }}
           >
             Back A
@@ -205,7 +201,6 @@ describe('WorkbenchSplitShell', () => {
             detail={<div>Detail {route.detail}</div>}
             detailOpen
             historyKey={route.key}
-            isPop={route.isPop}
             detailKey={route.detail}
           />
         </>
@@ -234,21 +229,20 @@ describe('WorkbenchSplitShell', () => {
 
   it('does not reset a 0-offset pane back to 0 when the user scrolls it while the sibling pane is still loading on POP', async () => {
     function Harness() {
-      const [route, setRoute] = useState<{ key: string; detail: string; isPop: boolean; loaded: boolean }>({
+      const [route, setRoute] = useState<{ key: string; detail: string; loaded: boolean }>({
         key: 'zero-k1',
         detail: 'a',
-        isPop: false,
         loaded: true,
       });
       return (
         <>
-          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'zero-k2', detail: 'b', isPop: false, loaded: true })}>
+          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'zero-k2', detail: 'b', loaded: true })}>
             Go B
           </button>
-          <button type="button" data-testid="back-a-loading" onClick={() => setRoute({ key: 'zero-k1', detail: 'a', isPop: true, loaded: false })}>
+          <button type="button" data-testid="back-a-loading" onClick={() => setRoute({ key: 'zero-k1', detail: 'a', loaded: false })}>
             Back A loading
           </button>
-          <button type="button" data-testid="finish-a" onClick={() => setRoute({ key: 'zero-k1', detail: 'a', isPop: true, loaded: true })}>
+          <button type="button" data-testid="finish-a" onClick={() => setRoute({ key: 'zero-k1', detail: 'a', loaded: true })}>
             Finish A
           </button>
           <WorkbenchSplitShell
@@ -261,7 +255,6 @@ describe('WorkbenchSplitShell', () => {
             detail={route.loaded ? <div data-detail-body="loaded">Full detail</div> : <div>Skeleton</div>}
             detailOpen
             historyKey={route.key}
-            isPop={route.isPop}
             detailKey={route.detail}
           />
         </>
@@ -611,21 +604,20 @@ describe('WorkbenchSplitShell', () => {
 
   it('cancels pending POP restoration when the user scrolls via the pinned header wheel or keyboard shortcuts', async () => {
     function Harness() {
-      const [route, setRoute] = useState<{ key: string; detail: string; isPop: boolean; loaded: boolean }>({
+      const [route, setRoute] = useState<{ key: string; detail: string; loaded: boolean }>({
         key: 'fwd-cancel-k1',
         detail: 'a',
-        isPop: false,
         loaded: true,
       });
       return (
         <>
-          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'fwd-cancel-k2', detail: 'b', isPop: false, loaded: true })}>
+          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'fwd-cancel-k2', detail: 'b', loaded: true })}>
             Go B
           </button>
-          <button type="button" data-testid="back-a-loading" onClick={() => setRoute({ key: 'fwd-cancel-k1', detail: 'a', isPop: true, loaded: false })}>
+          <button type="button" data-testid="back-a-loading" onClick={() => setRoute({ key: 'fwd-cancel-k1', detail: 'a', loaded: false })}>
             Back A loading
           </button>
-          <button type="button" data-testid="finish-a" onClick={() => setRoute({ key: 'fwd-cancel-k1', detail: 'a', isPop: true, loaded: true })}>
+          <button type="button" data-testid="finish-a" onClick={() => setRoute({ key: 'fwd-cancel-k1', detail: 'a', loaded: true })}>
             Finish A
           </button>
           <WorkbenchSplitShell
@@ -638,7 +630,6 @@ describe('WorkbenchSplitShell', () => {
             detail={route.loaded ? <div data-detail-body="loaded">Full detail</div> : <div>Partial detail</div>}
             detailOpen
             historyKey={route.key}
-            isPop={route.isPop}
             detailKey={route.detail}
           />
         </>
@@ -675,5 +666,115 @@ describe('WorkbenchSplitShell', () => {
       await Promise.resolve();
     });
     expect(detailEl.scrollTop).toBe(150);
+  });
+
+  it('forwards right-half wheel (body and header) to the list when nothing is open or the right pane cannot scroll', () => {
+    // 1. Contacts empty right half (no detail node)
+    const { rerender } = render(
+      <WorkbenchSplitShell
+        splitAt="md"
+        columns="equal"
+        maxWidth="5xl"
+        isSplit
+        header={<h1>Contacts</h1>}
+        list={<div>List</div>}
+        detail={null}
+        detailOpen={false}
+      />,
+    );
+
+    const headerEl = document.querySelector<HTMLElement>('[data-split-header]')!;
+    const listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    const emptyRightEl = document.querySelector<HTMLElement>('[data-split-empty-right]')!;
+    setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000, left: 0, width: 450 });
+
+    const emptyWheel = new WheelEvent('wheel', { deltaY: 160, clientX: 700, cancelable: true });
+    emptyRightEl.dispatchEvent(emptyWheel);
+    expect(emptyWheel.defaultPrevented).toBe(true);
+    expect(listEl.scrollTop).toBe(160);
+
+    const headerRightWheel = new WheelEvent('wheel', { deltaY: 90, clientX: 700, cancelable: true });
+    headerEl.dispatchEvent(headerRightWheel);
+    expect(headerRightWheel.defaultPrevented).toBe(true);
+    expect(listEl.scrollTop).toBe(250);
+
+    // 2. Mail empty placeholder (right pane exists, scrollHeight === clientHeight -> cannot scroll)
+    rerender(
+      <WorkbenchSplitShell
+        splitAt="md"
+        columns="mail"
+        maxWidth="6xl"
+        isSplit
+        header={<h1>Mail</h1>}
+        list={<div>Threads</div>}
+        detail={<div>Nothing open</div>}
+        detailOpen={false}
+        detailKey={null}
+      />,
+    );
+    const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 500, left: 450, width: 550 });
+
+    const placeholderWheel = new WheelEvent('wheel', { deltaY: 140, clientX: 700, cancelable: true });
+    detailEl.dispatchEvent(placeholderWheel);
+    expect(placeholderWheel.defaultPrevented).toBe(true);
+    expect(listEl.scrollTop).toBe(390);
+
+    const mailHeaderRightWheel = new WheelEvent('wheel', { deltaY: 60, clientX: 700, cancelable: true });
+    headerEl.dispatchEvent(mailHeaderRightWheel);
+    expect(mailHeaderRightWheel.defaultPrevented).toBe(true);
+    expect(listEl.scrollTop).toBe(450);
+
+    // 3. Once the right pane becomes scrollable, wheel over it MUST NOT forward to the list
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1600, left: 450, width: 550 });
+    const scrollableDetailWheel = new WheelEvent('wheel', { deltaY: 120, clientX: 700, cancelable: true });
+    detailEl.dispatchEvent(scrollableDetailWheel);
+    expect(scrollableDetailWheel.defaultPrevented).toBe(false);
+    expect(listEl.scrollTop).toBe(450);
+  });
+
+  it('resets the list to top when settled search scope changes on the same history entry, and again when cleared', () => {
+    function Harness() {
+      const [searched, setSearched] = useState('');
+      return (
+        <>
+          <button type="button" data-testid="settle-a" onClick={() => setSearched('bill')}>
+            Settle bill
+          </button>
+          <button type="button" data-testid="clear-search" onClick={() => setSearched('')}>
+            Clear
+          </button>
+          <WorkbenchSplitShell
+            splitAt="md"
+            columns="mail"
+            maxWidth="6xl"
+            isSplit
+            header={<h1>Mail</h1>}
+            list={<div>Results for {searched}</div>}
+            detail={<div>Nothing open</div>}
+            detailOpen={false}
+            historyKey="mail-search-k1"
+            listScopeKey={JSON.stringify(['all', null, null, null, null, searched])}
+          />
+        </>
+      );
+    }
+
+    const { getByTestId } = render(<Harness />);
+    const listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 3000 });
+
+    listEl.scrollTop = 1200;
+    fireEvent.scroll(listEl);
+
+    // Settled search arrives on the SAME historyKey -> list jumps to top (0)
+    fireEvent.click(getByTestId('settle-a'));
+    expect(listEl.scrollTop).toBe(0);
+
+    // Scroll search results, then clear search -> list jumps back to top (0)
+    listEl.scrollTop = 480;
+    fireEvent.scroll(listEl);
+    fireEvent.click(getByTestId('clear-search'));
+    expect(listEl.scrollTop).toBe(0);
   });
 });

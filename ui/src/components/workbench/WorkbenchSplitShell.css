@@ -100,7 +100,7 @@
   }
 
   .wb-split-shell[data-split-at="md"][data-split-columns="mail"] .wb-split-body {
-    grid-template-columns: calc(var(--wb-split-gutter) + clamp(15rem, 36cqi, 25rem) + 1rem) minmax(0, 1fr);
+    grid-template-columns: minmax(calc(var(--wb-split-gutter) + 20rem + 1rem), calc(var(--wb-split-gutter) + 25rem + 1rem)) minmax(0, 1fr);
     --wb-split-half-gap: 1rem;
   }
 
@@ -233,7 +233,7 @@
   }
 
   .wb-split-shell[data-split-at="lg"][data-split-columns="mail"] .wb-split-body {
-    grid-template-columns: calc(var(--wb-split-gutter) + clamp(15rem, 36cqi, 25rem) + 1rem) minmax(0, 1fr);
+    grid-template-columns: minmax(calc(var(--wb-split-gutter) + 20rem + 1rem), calc(var(--wb-split-gutter) + 25rem + 1rem)) minmax(0, 1fr);
     --wb-split-half-gap: 1rem;
   }
 
