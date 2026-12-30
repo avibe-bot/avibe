@@ -606,6 +606,8 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     assert 'ix_session_turns_session_created (session_id=?)' in plan and 'LIMIT 100' in statement
     statement, plan = _plan(h, lambda conn: closing_slip.untold(conn, LEAD, None))
     assert 'ix_session_turns_session_created (session_id=?)' in plan and 'LIMIT 20' in statement and 'SCAN session_turns' not in plan
+    with h.engine.begin() as conn:
+        turn_speech.set_slip(conn, False)  # With it on nothing is looked up.
     _, plan = _plan(h, lambda conn: closing_slip._writes_slips(conn, LEAD))
     assert 'SEARCH m USING INDEX ix_messages_turn_id' in plan, plan
     _, plan = _plan(h, lambda conn: matters._has_heard(conn, LEAD, DESIGN, '2026-12-29T09:00:00.123+00:00', 'n'))
