@@ -613,6 +613,33 @@ async def test_who_ends_a_turn_as_ever_is_told_of_the_slip_once_in_its_life(engi
     assert len(harness.provider.requests) == 3 and not any(t['is_error'] for t in harness.controller.terminals)  # It costs no step.
 
 
+async def test_nothing_at_the_end_of_a_turn_reads_through_the_whole_past(engine, slip, tmp_path):  # noqa: F811
+    """The owner's longest chat has 65,000 entries. One query without its Turn's index cost him 15 seconds at every end, twice, and
+    his next message waited for it (2026-12-30). So every statement of a whole Turn is asked how it finds its rows."""
+    from sqlalchemy import event
+
+    asked = {}
+    harness = _Harness(engine, tmp_path, 'avibe', [
+        [Done(assistant(f'I look.\n{SLIP}', calls=BESIDE_ONE))], [Done(assistant('It is 42.\n{"doing": {"a": "b"}, "next": {"x": {"after": "nobody/y", "message": "z"}}}'))],
+        [Done(assistant('{"doing": {"a": {"done": "c"}}}'))]], session_id=SID)
+
+    def note(_conn, _cursor, statement, parameters, _context, many):
+        if not many and re.match(r'\s*(?:SELECT|WITH|UPDATE|DELETE)\b', statement) and re.search(r'\bmessages\b', statement):
+            asked.setdefault(statement, parameters)
+
+    event.listen(engine, 'before_cursor_execute', note)
+    await harness.agent.handle_message(harness.request('What is it?', **ASKED))
+    event.remove(engine, 'before_cursor_execute', note)
+    assert len(harness.provider.requests) == 3 and _kept(engine)  # With a step, the line that came back, and a slip that was taken.
+    ours = {statement: parameters for statement, parameters in asked.items() if "'doing'" in statement or 'closing' in statement or closing_slip.NET in repr(parameters)}
+    assert any("'doing'" in statement for statement in ours)
+    with engine.connect() as conn:
+        for statement, parameters in ours.items():
+            plan = [str(row[3]) for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)]
+            past = [step for step in plan if re.search(r'SCAN (?:messages|m)\b|uq_messages_session_context_seq \(session_id=\?(?: AND context_seq>\?)?\)', step)]
+            assert not past or 'LIMIT' in statement, (past, statement)
+
+
 @pytest.mark.parametrize('line', ['Your next "a" was not kept: x.', closing_slip.NEWS])
 def test_what_the_version_before_kept_with_a_text_is_still_told_once(engine, speech_partner, line):  # noqa: F811
     _wrote_slips(engine, SID, 7, json.dumps({'turn_id': 'turn_before', 'closing': {'told': [line]}}))
