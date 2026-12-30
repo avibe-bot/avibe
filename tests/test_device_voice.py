@@ -1082,6 +1082,42 @@ async def test_an_empty_transcript_crosses_the_host_as_nothing_heard(monkeypatch
         await runner.cleanup()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("with_voice", "without", "bodies"), [
+    (200, 200, 1),
+    (422, 200, 2),  # A cloud from before the voices: heard all the same, in the cloud's own voice.
+    (422, 422, 2),  # It was not the voice: asked once more, and no more than once.
+    (502, 200, 1),  # Any other failure is told as it was before.
+])
+async def test_a_cloud_that_refuses_the_voice_still_speaks(monkeypatch, with_voice, without, bodies):
+    from config.v2_config import V2Config
+    from core.handlers.device_voice import VoiceUpstreamFailure, cloud_audio
+
+    asked = []
+
+    async def speech(request):
+        asked.append(await request.json())
+        status = with_voice if "voice" in asked[-1] else without
+        return web.Response(body=audio(), content_type="audio/wav") if status == 200 else web.Response(status=status)
+
+    cloud = web.Application()
+    cloud.router.add_post("/v1/audio/speech", speech)
+    runner, port = await site(cloud)
+    try:
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config",
+                            lambda _: SimpleNamespace(base_url=f"http://127.0.0.1:{port}",
+                                                      instance_id="synthetic-instance", device_secret="synthetic"))
+        speak = cloud_audio(V2Config.default(), "speech", "你好。", voice="xunanchuan_v3.1")
+        if (without if bodies == 2 else with_voice) == 200:
+            assert (await speak)["audio"] == base64.b64encode(audio()).decode()
+        else:
+            with pytest.raises(VoiceUpstreamFailure):
+                await speak
+    finally:
+        await runner.cleanup()
+    assert asked == [{"text": "你好。", "voice": "xunanchuan_v3.1"}, {"text": "你好。"}][:bodies]
+
+
 @pytest.mark.parametrize("phrase, expected", [
     ("声音大一点。", ("volume", "+")), ("音量调小点", ("volume", "-")),
     ("音量调到 60", ("volume", 60)), ("音量调到六十", ("volume", 60)), ("静音", ("volume", 0)),

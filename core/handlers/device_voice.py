@@ -267,6 +267,9 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as client:
             async with client.post(url, headers=headers, allow_redirects=False, **kwargs) as response:
+                if response.status == 422 and voice:
+                    # A cloud from before the voices refuses the field. Better the cloud's own voice than none.
+                    return await cloud_audio(config, action, value)
                 if response.status != 200:
                     raise VoiceUpstreamFailure(response.status)
                 data = bytearray()
