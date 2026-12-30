@@ -11,6 +11,7 @@ import { DESIGN_NOW } from '../../shell/clock';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
 import { copyFor } from '../desktop/instances-fixtures';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
+import { DamagedBindingFlow } from './DamagedBindingFlow';
 
 type DraftLang = 'zh' | 'en';
 const LANGS: DraftLang[] = ['zh', 'en'];
@@ -52,6 +53,11 @@ const office = (lang: DraftLang, extra: Partial<Device> = {}): Device => ({
 });
 
 const cutOff = (lang: DraftLang): Device[] => [computer(lang, { self: true }), iphone({ lastActiveAt: ago(12) }), office(lang, { lastActiveAt: ago(12) })];
+const back = (lang: DraftLang): Device[] => [
+  computer(lang, { self: true }),
+  iphone({ online: { path: 'punched', family: 'ipv6', ms: 38 } }),
+  office(lang, { online: { path: 'tunnel', ms: 120 } }),
+];
 
 const damagedReach: Reach = { state: 'paused', host, damaged: true };
 
@@ -155,6 +161,41 @@ const blockedFrames = LANGS.flatMap((lang): FrameSpec[] => [
   },
 ]);
 
-const designFrames = frames([...deviceFrames, ...connectionFrames, ...blockedFrames]);
+// ── Interactive walkthrough frames (personal & organization, Chinese light) ──────────────────────
+
+const FLOW_SIZE = { width: 780, height: 760 };
+const flowProps = {
+  host,
+  account,
+  connection,
+  cutOffDevices: cutOff('zh'),
+  hostOnlyDevices: [computer('zh', { self: true })],
+  restoredDevices: back('zh'),
+};
+
+const flowFrames: FrameSpec[] = [
+  {
+    name: 'flow-personal',
+    title: '个人的电脑 · 完整恢复流程（可点击）',
+    ...FLOW_SIZE,
+    status: 'shipped',
+    themes: ['light'],
+    route,
+    fixtures: settingsFixtures(damagedHealth),
+    render: () => <DamagedBindingFlow {...flowProps} />,
+  },
+  {
+    name: 'flow-organization',
+    title: '组织的电脑 · 完整恢复流程（可点击）',
+    ...FLOW_SIZE,
+    status: 'shipped',
+    themes: ['light'],
+    route,
+    fixtures: settingsFixtures(damagedHealth),
+    render: () => <DamagedBindingFlow {...flowProps} organization />,
+  },
+];
+
+const designFrames = frames([...deviceFrames, ...connectionFrames, ...blockedFrames, ...flowFrames]);
 
 export default designFrames;

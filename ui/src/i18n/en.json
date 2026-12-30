@@ -10085,6 +10085,7 @@
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
         "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
+        "damagedBodyOrganization": "The saved binding is damaged or missing. After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
         "damagedAction": "Go to Bind again"
       },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
@@ -10617,7 +10618,8 @@
       "asNewLocal": {
         "title": "Clear this computer's binding only?",
         "untouched": "This step changes nothing at avibe.bot.",
-        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot."
+        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot.",
+        "nextOrganization": "After clearing it, ask your organization's administrator to bind this computer again."
       }
     },
     "notice": {
