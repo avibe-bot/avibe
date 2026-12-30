@@ -55,6 +55,10 @@
       "title": "How to report (GPT models)",
       "hint": "Only added for OpenAI GPT models: report plainly with its own judgment, treat uncertainty as information, and own conclusions instead of hedging."
     },
+    "deepseek-news-prompt": {
+      "title": "News is not a request (DeepSeek models)",
+      "hint": "Only added for DeepSeek models: when you just mention that something is done, it is asked to say what does not match, and to change, publish, send or delete only what you asked for."
+    },
     "bot-identity-prompt": {
       "title": "You are a Bot",
       "hint": "For a Bot only: tells it its name, its handle and its one permanent conversation, and that other Agents' messages are not yours."
