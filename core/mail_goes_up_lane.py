@@ -220,7 +220,7 @@ class GoesUp(Beside):
             if not first:
                 raise _Break(words="the store has not all that it took") from None
             return
-        turn.commit(self._write, lambda conn: store.all_there(conn, scope, row.uid, under.peer.key_id, mail._now()))
+        turn.commit(self._write, lambda conn: store.all_there(conn, scope, row.uid, mail._now()))
         self._forget(row.uid, under)
 
     def _piece(self, hand, scope, row, under, relay, turn, key_id, job) -> None:

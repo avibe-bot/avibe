@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -21,7 +22,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_asks, mail_files, mail_handover, mail_html, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
+from core import mail, mail_asks, mail_files, mail_goes_up, mail_handover, mail_html, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -289,6 +290,7 @@ class _Round:
         self.author: str | None = None
         self.stranger = False
         self.sends_as: str | None = None  # Another of its own names than the default, if the partner said so.
+        self.parcel = None  # The files of the letter that is about to be written (``core.mail_goes_up``).
         self.topic: Callable[[], str | None] | None = None  # Where the card stands of a letter that his user has to see first.
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
@@ -678,12 +680,14 @@ class _Round:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
         if self.stranger:
+            if self.parcel and (name := mail_goes_up.program(self.parcel.names)):
+                raise MailError("program_to_stranger", name=name)
             topic = self.topic() if self.topic else None
             queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                                 epoch=self.scope.pairing_epoch, topic=topic, sends_as=self.sends_as)
+                                 epoch=self.scope.pairing_epoch, topic=topic, sends_as=self.sends_as, parcel=self.parcel)
         else:
             queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                                 from_pin=from_pin, sends_as=self.sends_as)
+                                 from_pin=from_pin, sends_as=self.sends_as, parcel=self.parcel)
         # Once queued, even a lost first answer must return the handle.
         self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
         return self.submission
@@ -693,8 +697,8 @@ class _Round:
         # from a historical alias; both current indexes must agree.
         with config_file_lock():
             self.preflight(session_id, address, subject, body, reply_to)
-            if self.stranger:
-                return self.unqueued(Outcome.UNAVAILABLE)  # Only the directory knows who that is.
+            if self.stranger or self.parcel:
+                return self.unqueued(Outcome.UNAVAILABLE)  # Only the directory knows who that is, and what he can take.
             with self.engine.connect() as conn:
                 peer = mail_pins._pin(conn, self.binding, self.author)
                 if not peer or conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
@@ -711,7 +715,14 @@ class _Round:
             raise MailError("rate_limited", retry_after=max(1, int(recent[0] - _now()) + 1))
         try:
             target = dict(instance_id=self.author) if self.author else dict(label=self.target.label)
-            peer = self.outside(self.relay.lookup_stranger, **target) if self.stranger else self.relay.lookup(**target)
+            if self.parcel:
+                self.relay.takes_files = True
+                look = functools.partial(self.relay.lookup_files, stranger=self.stranger)
+                peer, can = self.outside(look, **target) if self.stranger else look(**target)
+                if not can:
+                    raise MailError("takes_no_files")
+            else:
+                peer = self.outside(self.relay.lookup_stranger, **target) if self.stranger else self.relay.lookup(**target)
             self.validate_target(peer)
             result = self.enqueue(session_id, peer, subject, body, reply_to)
         except (RelayError, MailError, LookupError, custody.MailCustodyError) as exc:
@@ -1203,7 +1214,7 @@ class MailExchange:
         return sent  # The letter is stored: nothing above may turn that into a refusal.
 
     def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None, topic: Callable[[], str | None] | None = None,
-             sends_as: str | None = None) -> Result:
+             sends_as: str | None = None, parcel=None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
         started = time.monotonic()
         end = started + _SUBMIT_BUDGET
@@ -1220,13 +1231,13 @@ class MailExchange:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         round_ = _Round(self, end)
-                        round_.sends_as = sends_as
+                        round_.sends_as, round_.parcel = sends_as, parcel
                         result = round_.from_pin(*submit)
                         break
                     try:
                         with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
                             round_ = _Round(self, end)
-                            round_.topic, round_.sends_as = topic, sends_as
+                            round_.topic, round_.sends_as, round_.parcel = topic, sends_as, parcel
                             result = self._cycle(round_, submit)
                             break
                     except MigrationLockTimeout:

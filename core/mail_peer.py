@@ -776,8 +776,6 @@ class PeerMailStore:
             if not row:
                 return None
             target = outbox.c.letter_id == letter_id
-            if row.attempted_at is None and mail_goes_up.again(conn, asdict(self.binding), row.row_id, directory.key_id, mail._now()):
-                return None  # Its files are sealed for another key than it would be.
             reusable = row.sealed and row.sealed_at and row.sealed_for == directory.key_id
             # Not yet sealed for the other road: whatever became of the first try, it is the same letter under the same number, and arrives once.
             if row.attempted_at and not reusable and not (row.stranger and row.sealed is None):
