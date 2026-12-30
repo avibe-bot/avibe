@@ -17,9 +17,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {arm: now, line: slow, shard: 1, count: 3}
-          - {arm: repaired, line: slow, shard: 1, count: 3}
+        arm: [now, repaired]
+        line: [fresh, page]
+        shard: [1, 2]
+        count: [12]
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -55,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/work"
-          if [ "${{ matrix.line }}" = slow ]; then export SLOW=1 LIMIT=420; fi
+          export FRESH=1 LIMIT=60; if [ "${{ matrix.line }}" = page ]; then export PAGE=1; fi
           python3 diag/first-starts/first_starts.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" ${{ matrix.count }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()

@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -94,29 +95,31 @@ code = ("from config import paths; from core.services import settings\npaths.ens
         f"c.ui.setup_host='127.0.0.1'; c.ui.setup_port={PORT}; c.ui.open_browser=False\n"
         "c.setup_completed=True; c.language='zh'; c.platforms.enabled=[]; c.platforms.primary='avibe'\n"
         "c.update.auto_update=False\nc.save(paths.get_config_path())\n")
-run(OLD, f"{OLD}/bin/python", "-c", code)
-run(OLD, "vibe", "runtime", "prepare", check=False)
-run(OLD, "vibe", "start", "--no-open-browser", timeout=300)
-for _ in range(60):
-    try:
-        api("/api/models/runtime/start", {})
-        break
-    except Exception as e:  # noqa: BLE001 - it is still starting
-        last = e
-        time.sleep(2)
+if os.environ.get("FRESH"):  # a new machine: only the settings are there
+    run(NEW, f"{NEW}/bin/python", "-c", code)
 else:
-    raise SystemExit(f"the old Hub did not start: {last!r}")
-assert wait(lambda: running() == old_sum, 180) is not None, "the old engine never ran"
-time.sleep(3)
-stop(OLD)
-assert not mine() and running() is None
-assert not [p for p in (HOME / ".avibe").rglob("cli-proxy-api") if hashlib.sha256(p.read_bytes()).hexdigest() == new_sum]
+    run(OLD, f"{OLD}/bin/python", "-c", code)
+    run(OLD, "vibe", "runtime", "prepare", check=False)
+    run(OLD, "vibe", "start", "--no-open-browser", timeout=300)
+    for _ in range(60):
+        try:
+            api("/api/models/runtime/start", {})
+            break
+        except Exception as e:  # noqa: BLE001 - it is still starting
+            last = e
+            time.sleep(2)
+    else:
+        raise SystemExit(f"the old Hub did not start: {last!r}")
+    assert wait(lambda: running() == old_sum, 180) is not None, "the old engine never ran"
+    time.sleep(3)
+    stop(OLD)
+    assert not mine() and running() is None
+    assert not [p for p in (HOME / ".avibe").rglob("cli-proxy-api") if hashlib.sha256(p.read_bytes()).hexdigest() == new_sum]
 subprocess.run(["cp", "-a", str(HOME), str(SNAP)], check=True)
 EXTRA = {}
 if os.environ.get("SLOW"):  # everything the new Avibe fetches comes at about 5 Mbit/s: the engine alone takes a minute and a half
     import socket
     import socketserver
-    import threading
 
     class Slow(socketserver.BaseRequestHandler):
         def handle(self):
@@ -147,6 +150,18 @@ if os.environ.get("SLOW"):  # everything the new Avibe fetches comes at about 5 
     EXTRA = {"HTTPS_PROXY": f"http://127.0.0.1:{slow.server_address[1]}", "https_proxy": f"http://127.0.0.1:{slow.server_address[1]}"}
 print(json.dumps({"old": old_tag, "new": new_tag, "starts": COUNT}), flush=True)
 
+def page(stop_asking, asked):
+    """What an open page asks again and again while the service comes up."""
+    while not stop_asking.is_set():
+        for path in ("/api/version", "/api/models/runtime/status", "/api/dependencies"):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{PORT}{path}", timeout=20).read()
+                asked[0] += 1
+            except Exception:  # noqa: BLE001 - not up yet, or not for us
+                pass
+        stop_asking.wait(0.3)
+
+
 for n in range(1, COUNT + 1):
     shutil.rmtree(HOME)
     subprocess.run(["cp", "-a", str(SNAP), str(HOME)], check=True)
@@ -154,6 +169,9 @@ for n in range(1, COUNT + 1):
     size = log.stat().st_size if log.exists() else 0
     begin = time.monotonic()
     p = subprocess.Popen(["vibe", "start", "--no-open-browser"], env={**env(NEW), **EXTRA}, cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    done, asked = threading.Event(), [0]
+    if os.environ.get("PAGE"):
+        threading.Thread(target=page, args=(done, asked), daemon=True).start()
     up = wait(lambda: running() == new_sum, LIMIT)
     total = round(time.monotonic() - begin, 1)
     try:
@@ -161,10 +179,11 @@ for n in range(1, COUNT + 1):
     except subprocess.TimeoutExpired:
         p.kill()
     time.sleep(2)
+    done.set()
     text = log.read_bytes()[size:].decode(errors="replace") if log.exists() and log.stat().st_size >= size else log.read_text(errors="replace")
     row = {"start": n, "engine up by itself after s": up, "which": "new" if running() == new_sum else "old" if running() == old_sum else running(),
            "crossings": text.count("install_already_running"), "resume failed": len(re.findall("runtime resume failed", text)),
-           "check failed": text.count("lifecycle check failed"), "start command": p.returncode, "watched s": total}
+           "check failed": text.count("lifecycle check failed"), "start command": p.returncode, "page asked": asked[0], "watched s": total}
     rows.append(row)
     print(json.dumps(row), flush=True)
     (OUT / "rows.json").write_text(json.dumps(rows, indent=1))
