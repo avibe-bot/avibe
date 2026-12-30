@@ -455,5 +455,26 @@ describe('iOS native microphone test under Lockdown Mode and normal mode', () =>
     );
     await expect(startVoiceInputTest()).rejects.toMatchObject({ name: 'NotAllowedError' });
     expect(getUserMedia).toHaveBeenCalledOnce();
+
+    // Android shell stays on the selected-device WebKit path so non-default picker selections are honored.
+    getUserMedia.mockClear();
+    writeVoiceInputSelection('android-usb-mic');
+    const androidCall = vi.fn(async () => null);
+    Object.defineProperty(window, 'avibeNative', {
+      configurable: true,
+      writable: true,
+      value: {
+        contract: 1,
+        platform: 'android',
+        shellVersion: '1.0 (1)',
+        capabilities: { voice: 1, voiceCapture: 1 },
+        call: androidCall,
+        on: () => () => undefined,
+      },
+    });
+    await expect(startVoiceInputTest()).rejects.toMatchObject({ name: 'NotAllowedError' });
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: { deviceId: { exact: 'android-usb-mic' } } });
+    expect(androidCall).not.toHaveBeenCalledWith('voice.captureStart', expect.anything());
+    writeVoiceInputSelection(SYSTEM_DEFAULT_VOICE_INPUT);
   });
 });

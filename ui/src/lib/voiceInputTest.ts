@@ -225,10 +225,7 @@ export const startVoiceInputTest = async (
   if (hasDesktopNativeVoiceCapture() && appVoiceEnabled()) {
     return startDesktopVoiceInputTest(options);
   }
-  if (hasNativeVoiceCapture() && !hasDesktopNativeVoiceCapture() && appVoiceEnabled()) {
-    if (isAndroidNativeShell()) {
-      return startIosNativeVoiceInputTest(options);
-    }
+  if (hasNativeVoiceCapture() && !hasDesktopNativeVoiceCapture() && !isAndroidNativeShell() && appVoiceEnabled()) {
     const current = await nativeVoicePermission();
     if (current === 'granted') {
       return startIosNativeVoiceInputTest(options);
