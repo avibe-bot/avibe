@@ -54,6 +54,7 @@ def damaged(claim_peer, custody, monkeypatch):
         return answer.body
 
     monkeypatch.setattr(remote_access, "_json_request", redeem)
+    monkeypatch.setattr(system, "REMOTE_ACCESS_SEALING_ENABLED", False)  # Bound in plain text; sealed below, by hand.
     assert remote_access.pair("vrp_before", "https://avibe.bot")["ok"]
     config = V2Config.load()
     config.remote_access.vibe_cloud.optimization_profile = "low_latency"
