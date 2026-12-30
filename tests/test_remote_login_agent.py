@@ -274,30 +274,46 @@ def test_a_link_whose_process_died_is_said_to_be_lost(claim_peer, monkeypatch, c
     assert agent.wait() == 1 and "is gone" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("overwritten", [False, True])
-def test_a_link_that_is_still_being_asked_for_can_be_withdrawn(claim_peer, monkeypatch, service, overwritten):
-    """`vibe remote stop` while avibe.bot has not answered the first request yet."""
-    told, asked, ended = [], claim_peer.request, []
+@pytest.mark.parametrize("how", ["withdrawn", "gone", "another"])
+def test_a_link_that_is_still_being_asked_for_can_be_withdrawn(claim_peer, monkeypatch, service, how):
+    """`vibe remote stop` while avibe.bot has not answered the first request yet. Whoever withdrew it may be gone by then."""
+    told, asked = [], claim_peer.request
 
     def request(method, path, body, headers):
         asked(method, path, body, headers)
         if path == "/api/v1/claims":
             assert agent._read()["state"] == "asking" and agent.waiting() is None
-            ended.append(agent.end_waiting(seconds=0))
-            if overwritten:  # Our word and the link crossed: whoever still waits for the end says it again.
-                agent._write(**{**agent._read(), "state": "asking"})
+            if how == "withdrawn":
+                assert agent.end_waiting(seconds=0) is False
+            elif how == "gone":
+                agent._path().unlink()
+            else:
+                agent._write(**{**agent._read(), "id": "another"})
 
     monkeypatch.setattr(claim_peer, "request", request)
 
-    def announce(line):
-        told.append(line)
-        if "url" in line:
-            assert agent.end_waiting(seconds=0) is False
+    assert agent._carry(OWNER, told.append, tick=0.01) == 1
 
-    assert agent._carry(OWNER, announce, tick=0.01) == 1
+    assert claim_peer.decisions == ["decline"] and not _instance() and not any("url" in line for line in told)
+    assert agent._read().get("state") == {"withdrawn": "ended", "gone": None, "another": "asking"}[how]
 
-    assert ended == [False] and claim_peer.decisions == ["decline"] and not _instance()
-    assert ("url" in told[0]) is overwritten and agent._read()["state"] == "ended"
+
+def test_a_withdrawal_in_the_instant_the_link_is_written_stands(claim_peer, monkeypatch, service):
+    """Both write at once, and the one that withdrew dies after its one word: that word is never written over."""
+    write, person = agent._write, []
+
+    def slow(**facts):
+        if facts.get("state") == "waiting" and not person:
+            person.append(threading.Thread(target=agent.end_waiting, kwargs={"seconds": 0}))
+            person[0].start()
+            person[0].join(0.3)
+        write(**facts)
+
+    monkeypatch.setattr(agent, "_write", slow)
+
+    assert agent._carry(OWNER, lambda _line: person[0].join(10), tick=60) == 1
+
+    assert claim_peer.decisions == ["decline"] and not _instance() and agent._read()["state"] == "ended"
 
 
 def test_a_link_withdrawn_before_the_acceptance_never_binds(claim_peer, monkeypatch, service):
