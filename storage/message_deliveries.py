@@ -1139,7 +1139,9 @@ def public_delivery_payloads(rows, conn, context):
     projected = message_quotes.project(conn, [_public_delivery(row, conn) for row in rows], context, editable=True)
     if conn is not None and projected:
         from core.mention_resolution import enrich_message_rows_in_conn
+        from storage import seen_messages
 
+        seen_messages.attach(conn, projected)
         enrich_message_rows_in_conn(conn, projected, authorization_context=context)
     return projected
 
@@ -1479,6 +1481,9 @@ def insert_delivery(
         from storage import empty_topic
 
         empty_topic.mark_non_empty(conn, str(target_room))
+    from storage import seen_messages
+
+    seen_messages.arrived(conn, values, snapshot)
     return values
 
 
@@ -1677,6 +1682,10 @@ def cas_delivery(
         from storage.quota_callers import stop
 
         stop(conn, current, inline_return=inline_return, stopped_by=stopped_by)
+    if result.rowcount == 1 and values.get("state") == "retired":
+        from storage import seen_messages
+
+        seen_messages.taken_back(conn, current)
     return get_delivery(conn, delivery_id) if result.rowcount == 1 else None
 
 
@@ -2517,6 +2526,9 @@ def materialize_start_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=shown_id(message_id))
         )
+    from storage import seen_messages
+
+    seen_messages.accepted(conn, accepted, message_id, begins=turn["backend"] != "vibey")
     _speech_accepted(conn, turn, accepted)
     _materialize_browser_custody(conn, turn, accepted)
     if successors:
@@ -2699,6 +2711,9 @@ def materialize_steer_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=shown_id(message_id))
         )
+    from storage import seen_messages
+
+    seen_messages.accepted(conn, accepted, message_id, begins=False)
     _speech_accepted(conn, target_turn, accepted)
     _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":
