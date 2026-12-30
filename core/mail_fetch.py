@@ -118,7 +118,7 @@ class Beside:
         service = self.exchange.service
         return service is not None and service.state == "ready" and not self.exchange.stopped
 
-    def _relay(self):
+    def _relay(self, stop=None, **more):
         from core.mail_exchange import _Round
         from core.mail_relay import Failure, Relay, RelayError, RelayStop
         from vibe import mail_identity as identity
@@ -126,13 +126,13 @@ class Beside:
         service = self.exchange.service
         if service is None:
             raise RelayError(Failure.UNAVAILABLE)
-        if self.stop is None:
-            self.stop = RelayStop()
+        if stop is None:
+            stop = self.stop = self.stop or RelayStop()
         turn = _Round(service)
         turn.snapshot = identity.read_snapshot(config=turn.config)
         if turn.snapshot.current is None:
             raise RelayError(Failure.UNAVAILABLE)
-        relay = Relay(turn._credentials, turn.check, stop=self.stop)
+        relay = Relay(turn._credentials, turn.check, stop=stop, **more)
         relay.deadline = time.monotonic() + self.seconds
         return relay, turn
 

@@ -16,7 +16,7 @@ from datetime import datetime
 from sqlalchemy import and_, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_friends as grants, mail_names
+from core import mail, mail_friends as grants, mail_goes_up, mail_names
 from core.mail import MailError
 from core.mail_pins import Binding, blocked
 from storage.models import mail_friend_work as work, mail_known as known, mail_letters as letters, mail_outbox as outbox
@@ -104,7 +104,7 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, *, l
         return "not_sent"
     stamp = now.isoformat()  # The day in which it has to leave begins with his yes.
     if conn.execute(outbox.update().filter_by(row_id=uid, state="asks", **scope).values(
-            state="waiting", reason=None, queued_at=stamp, waiting_since=stamp)).rowcount != 1:
+            state=mail_goes_up.next_state(conn, scope, uid, now), reason=None, queued_at=stamp, waiting_since=stamp)).rowcount != 1:
         raise MailError("changed")  # He pressed twice, or the partner has just taken it back. One of the two holds.
     conn.execute(work.delete().filter_by(**scope, kind=KIND, slot=uid))
     key_id = json.loads(row.peer_json)["key_id"]
@@ -132,8 +132,9 @@ def _forbidden(conn, scope: dict, row, label: str) -> str | None:
 
 
 def answered(conn, scope: dict) -> bool:
-    """Whether one that he has just let go has not been tried yet: then the exchange does not wait for its next round."""
-    return bool(conn.scalar(select(outbox.c.row_id).filter_by(**scope, state="waiting", stranger=True, attempted_at=None).limit(1)))
+    """Whether one that he has just let go, or whose files have just gone up, has not been tried yet: then the exchange does not wait for its next round."""
+    ready = select(work.c.id).where(work.c.kind == mail_goes_up.KIND, work.c.slot == outbox.c.row_id, *(work.c[key] == value for key, value in scope.items())).exists()
+    return bool(conn.scalar(select(outbox.c.row_id).filter_by(**scope, state="waiting", attempted_at=None).where(outbox.c.stranger.is_(True) | ready).limit(1)))
 
 
 def end(conn, scope: dict, uid: str, reason: str) -> None:

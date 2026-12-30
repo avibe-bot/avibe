@@ -319,4 +319,11 @@ describe('how far a letter of ours got', () => {
     expect(exchangedLetterState('left', null, false)).toBe('left');
     expect(exchangedLetterState('accepted', 'not_added', false)).toBe('accepted');
   });
+
+  it('takes a letter whose files go before it for one that still waits: only that keeps its card looking again', () => {
+    expect(exchangedLetterState('files', null, false)).toBe('waiting');
+    for (const reason of ['file_changed', 'file_is_ours', 'takes_no_files', 'files_full', 'files_missing', 'not_up']) {
+      expect(exchangedLetterState('failed', reason, false)).toBe('notSent');
+    }
+  });
 });

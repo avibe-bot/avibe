@@ -500,6 +500,12 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
   address_changed: 'notSent',
   contact_blocked: 'notSent',
   rate_limited: 'notSent',
+  file_changed: 'notSent',
+  file_is_ours: 'notSent',
+  takes_no_files: 'notSent',
+  files_full: 'notSent',
+  files_missing: 'notSent',
+  not_up: 'notSent',
   failed: 'notSent',
 };
 
@@ -507,6 +513,7 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
 export function exchangedLetterState(state: unknown, reason: unknown, uncertain: boolean): ExchangedLetterState {
   if (state === 'left' && reason === 'not_added') return 'notAdded';
   if (state === 'accepted' || state === 'taken' || state === 'left') return state;
+  if (state === 'files') return 'waiting'; // Its files go before it.
   if (state === 'waiting') return uncertain ? 'uncertain' : 'waiting';
   if (state === 'held') return 'keyChanged';
   return (state === 'failed' && typeof reason === 'string' && Object.hasOwn(LETTER_FAILURES, reason) && LETTER_FAILURES[reason]) || 'unknown';

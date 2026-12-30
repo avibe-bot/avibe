@@ -132,8 +132,8 @@ def came_back(reason: str | None, why: str | None) -> str | None:
 UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"})
 
 
-#: What has not left: it waits for its turn, for a friend's new key, or for its user. Whatever ends one of these ends all of them.
-NOT_GONE = ("waiting", "held", "asks")
+#: What has not left: it waits for its turn, for a friend's new key, for its user, or for its files. Whatever ends one of these ends all of them.
+NOT_GONE = ("waiting", "held", "asks", "files")
 PAGE = "html"  # Beside an ordinary mail of ours, in the work table under the pairing: what it looks like to his user and to whoever gets it.
 
 

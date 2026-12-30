@@ -9,7 +9,7 @@ import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { formatBytes } from '@/lib/formatBytes';
 import { stripInvisibleSigns } from '@/lib/letterReading';
 
-import { sanitizeStrangerName } from '../friendsModel';
+import { sanitizeDisplayText, sanitizeStrangerName } from '../friendsModel';
 
 /** Who stands on the other side of a letter. A name a stranger gave itself is its own claim. */
 export interface MailParty {
@@ -94,6 +94,54 @@ export const NOT_GONE: ReadonlySet<SendState> = new Set<SendState>(['day_full', 
 /** It went, and came back or was marked as spam. */
 export const CAME_BACK: ReadonlySet<SendState> = new Set<SendState>(['no_such_address', 'not_taken', 'too_large_there', 'file_refused_there', 'rejected', 'complained']);
 
+/** The files of a letter to another Avibe go ahead of it, all together. Why they rest: `name` is not where it was, the one that he can do
+ *  something about, or anything that passes by itself. */
+export type FilesRest = 'no_such_file' | 'passes';
+/** Why the letter was not sent, and will not be. */
+export type FilesEnd = 'file_changed' | 'file_is_ours' | 'takes_no_files' | 'files_full' | 'files_missing' | 'not_up';
+
+export interface FilesUp {
+  /** Bytes, of all files together. */
+  gone: number;
+  size: number;
+  why: FilesRest | FilesEnd | null;
+  /** The file that `why` is about. */
+  name?: string | null;
+  /** The day it gives up. */
+  until?: string | null;
+  /** The letter was not sent, and will not be. */
+  ended?: boolean;
+}
+
+export const FILES_END_KEYS = {
+  file_changed: 'contacts.mail.files.end.fileChanged',
+  file_is_ours: 'contacts.mail.files.end.fileIsOurs',
+  takes_no_files: 'contacts.mail.files.end.takesNoFiles',
+  files_full: 'contacts.mail.files.end.filesFull',
+  files_missing: 'contacts.mail.files.end.filesMissing',
+  not_up: 'contacts.mail.files.end.notUp',
+} as const satisfies Record<FilesEnd, string>;
+
+/** How far the files are: `lines` for the open letter, `row` for its row. `his`: he can do something about it. Never all of it
+ *  while it is still under way. */
+export function filesUpWords({ gone, size, why, name, until, ended }: FilesUp, now: number, t: TFunction): { tone: 'goes' | 'his' | 'rests' | 'ended'; lines: string[]; row: string } {
+  const file = name ? sanitizeDisplayText(name) : '';
+  if (ended) {
+    // The row says that it ended; why, and what then, takes the room of its title.
+    return { tone: 'ended', lines: [why ? t(FILES_END_KEYS[why as FilesEnd], { name: file }) : t('contacts.mail.files.rowEnded')], row: t('contacts.mail.files.rowEnded') };
+  }
+  const part = Math.min(99, Math.floor((gone / Math.max(size, 1)) * 100));
+  if (!why) {
+    return { tone: 'goes', lines: [part ? t('contacts.mail.files.goes', { part }) : t('contacts.mail.files.begins')], row: t('contacts.mail.files.rowGoes', { part }) };
+  }
+  const rest = why === 'no_such_file' ? t('contacts.mail.files.restsForHim', { part, name: file }) : t('contacts.mail.files.rests', { part });
+  return {
+    tone: why === 'no_such_file' ? 'his' : 'rests',
+    lines: until ? [rest, t('contacts.mail.files.until', { day: dayOf(until, now, t) })] : [rest],
+    row: t('contacts.mail.files.rowRests', { part }),
+  };
+}
+
 /** A file that stayed behind: too many or too large. */
 export interface LeftFile {
   name: string;
@@ -133,6 +181,8 @@ export interface MailLetter {
   stateAt?: string | null;
   /** Only for `mine`, to another Avibe: how far it got, in the words a single letter has for it today. */
   delivery?: ExchangedLetterState | null;
+  /** Only for `mine`, to another Avibe, with files: how far they are. Gone once the letter itself is on its way. */
+  up?: FilesUp | null;
   /** Why a letter of ours asks him first: the address is not in Contacts; it answers an automatic mail; somebody
    *  reported a mail from this Avibe as spam, and for thirty days every one asks. */
   asksWhy?: 'stranger' | 'automatic' | 'complained' | null;
@@ -181,7 +231,7 @@ export interface MailThreadRow extends ThreadFacts {
   /** One of them has a file, or one that stayed behind. */
   files: boolean;
   /** Its newest letter: the first words only. */
-  newest: { id: string; at: string; mine: boolean; text: string; state?: SendState | null; delivery?: ExchangedLetterState | null };
+  newest: { id: string; at: string; mine: boolean; text: string; state?: SendState | null; delivery?: ExchangedLetterState | null; up?: FilesUp | null };
   /** The letter of ours that waits for him. */
   asks: string | null;
 }

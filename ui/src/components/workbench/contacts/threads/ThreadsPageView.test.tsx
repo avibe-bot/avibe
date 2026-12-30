@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import i18n from '@/i18n';
 
+import { parseThreadRow } from '../../letters/threadsApi';
 import { ThreadsPageView, type ThreadsPageViewProps } from './ThreadsPageView';
 import type { MailParty, MailThreadRow } from './threadsModel';
 
@@ -76,6 +77,16 @@ describe('a row of the mail list', () => {
     show([ours('sending'), ours('sent')]);
     expect(rows()[0].querySelector('[data-thread-state="sending"]')?.textContent).toContain('正在发送');
     expect(rows()[1].querySelector('[data-thread-state]')).toBeNull();
+  });
+
+  it('says how far the files of our letter are where every state of ours stands, and leaves the reason to the letter', () => {
+    // As the server tells it.
+    const up = (more: object) => parseThreadRow(row({ newest: { ...row().newest, mine: true, delivery: { state: 'files' }, up: { gone: 40, size: 100, why: null, ...more } } as never }))!;
+    show([up({}), up({ why: 'no_such_file', name: 'a.mov' }), up({ why: 'day_full' }), up({ why: 'file_changed', name: 'a.mov', ended: true })]);
+    const said = rows().map((each) => each.querySelector('[data-thread-state]')!);
+    expect(said.map((each) => each.textContent)).toEqual(['正在传，40%', '停在 40%', '停在 40%', '没寄出']);
+    // Gold only where he can do something about it, red only where it is over.
+    expect(said.map((each) => /gold|destructive/.exec(each.className)?.[0] ?? null)).toEqual([null, 'gold', null, 'destructive']);
   });
 
   it('writes the word for a stranger on a row only where the list holds others too', () => {
