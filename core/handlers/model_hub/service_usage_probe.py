@@ -277,12 +277,15 @@ _INSTALL_WAITS_S = (0.25, 0.5, 1, 2, 4, 8, 15, 30)
 _FETCH_WAITS_S = (5, 10, 20, 40, 60, 120, 300)
 
 
+ENGINE_DOWNLOAD_FAILED = "model_hub_engine_archive_download_failed"
+
+
 def _resume_cause(error: Exception) -> str:
     # The public error suppresses its engine exception. Never log either one's text.
     cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
     reason = getattr(cause, "reason", None) or (cause.args[0] if cause.args else None)
     if type(reason) is str and reason in {
-        "model_hub_engine_install_already_running", "model_hub_engine_archive_download_failed",
+        "model_hub_engine_install_already_running", ENGINE_DOWNLOAD_FAILED,
         "engine_owner_busy", "engine_recovery_waiting_for_idle",
         "engine_recovery_pending", "engine_withdrawn", "engine_updating", "previous_engine_alive"}:
         return reason
@@ -442,7 +445,7 @@ class _ModelHubUsageAndProbeMixin:
                     return  # The service stops, or the Model Hub was switched off meanwhile.
                 if self._runtime_resume_task is asyncio.current_task():
                     self._runtime_resume_failed = True
-                    if cause == "model_hub_engine_archive_download_failed":
+                    if cause == ENGINE_DOWNLOAD_FAILED:
                         self._resume_when_the_net_is_back()
                 logger.error("Model Hub runtime resume failed; the engine is prepared on demand cause=%s", cause)
                 return

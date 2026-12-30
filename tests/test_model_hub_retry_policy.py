@@ -30,6 +30,7 @@ from tests.test_model_hub_l3 import (
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineClient, EngineConnection
 from vibe.model_hub_runtime.state import EngineStateStore
+from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 
 
 # The inference-deadline fixtures deliberately exercise permissive responses.
@@ -807,6 +808,43 @@ def test_half_open_projection_cannot_hide_action_or_native_blockers(tmp_path):
             blocked["chain"][0]["recovery"] = phase
             with pytest.raises(AssertionError):
                 _assert_valid("agent-chain.schema.json", blocked)
+    asyncio.run(run())
+
+
+def test_a_message_on_a_new_machine_waits_for_the_engine_however_long_the_net_is_away(tmp_path):
+    """Nobody is asked and nobody is blamed: the request says why it waits, and the first engine lets it go on."""
+
+    async def run():
+        service, clock = clock_service(tmp_path, outcomes=[
+            _outcome(RawOutcomeKind.SUCCESS, status=200, source_id="src_recovery01"),
+        ])
+        absent, refused, seen, slept = [True], [0], [], []
+        installed = service.adapter.status
+
+        async def status():
+            return replace(await installed(), installed_version=None if absent[0] else "test")
+
+        async def ensure_installed(**_kwargs):
+            assert absent[0] or len(slept) == 40
+            if absent[0]:
+                refused[0] += 1
+                raise EngineUnavailableError("models.engine.install_failed", reason="model_hub_engine_archive_download_failed")
+
+        async def sleep(seconds):
+            slept.append(seconds)
+            clock.advance(seconds)
+            absent[0] = len(slept) < 40  # Twenty minutes: far more than a provider would be waited for.
+
+        service.adapter.status, service.adapter.ensure_installed = status, ensure_installed
+        service.recovery.sleep = sleep
+        resolved = await service.resolve_with_recovery(
+            backend="codex", model_id="shared-model", request={}, recovery_observer=seen.append,
+        )
+        assert resolved.source_id == "src_recovery01" and len(service.adapter.invocations) == 1
+        assert refused[0] == 40 and set(slept) == {30.0}
+        assert (seen[0]["phase"], seen[0]["reason"], seen[0]["source_id"]) == ("waiting", "engine_missing", None)
+        assert seen[1] is None and service.recovery.annotations(service.store.load()) == {}
+
     asyncio.run(run())
 
 

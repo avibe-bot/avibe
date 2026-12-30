@@ -293,6 +293,8 @@ from .resolver import (
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
 from .retry import (
+    ENGINE_MISSING,
+    ENGINE_MISSING_RETRY_SECONDS,
     RECOVERY_ADMISSION_MARGIN_SECONDS,
     RECOVERY_EXHAUSTED_CODE,
     RecoveryPolicy,
@@ -339,6 +341,7 @@ from .service_hosted_tools import (
     _executor_failure,
 )
 from .service_usage_probe import (
+    ENGINE_DOWNLOAD_FAILED,
     UserTestCall,
     _ACCOUNT_QUOTA_WINDOWS,
     _ModelHubUsageAndProbeMixin,
@@ -2023,6 +2026,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         except Exception:
             self._engine_preparation_failed = True
             raise
+        if self._engine_preparation_failed:
+            self.recovery.notify()  # Requests that wait for the engine go on.
         self._engine_preparation_failed = False
 
     async def stop(self) -> None:
@@ -10458,6 +10463,27 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
         return proved
 
+    async def _wait_for_the_first_engine(self, observer: Callable[[dict | None], None] | None) -> None:
+        """On a new machine the engine is still being fetched. The request waits for it, however long the net is
+        away, and says so; a Stop ends it like any other. What else keeps the engine down is the walk's to report."""
+
+        if (await self.adapter.status()).installed_version is not None:
+            return
+        waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_MISSING)
+        waiting.start()
+        waiting.publish("waiting")
+        try:
+            while True:
+                changed = self.recovery.changed
+                try:
+                    return await self._prepare_engine_for_demand()
+                except ModelHubError as exc:
+                    if exc.data.get("reason") != ENGINE_DOWNLOAD_FAILED:
+                        return
+                await self.recovery.wait(ENGINE_MISSING_RETRY_SECONDS, changed)
+        finally:
+            waiting.clear()
+
     async def resolve_with_recovery(
         self, *, recovery_observer: Callable[[dict | None], None] | None = None,
         prepare_response: Callable[[ResolvedInvocation], Awaitable[RawCallOutcome | None]] | None = None,
@@ -10473,6 +10499,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if self.recovery.window_seconds == 0 or getattr(kwargs.get("request"), "plain_thread_recovery", False):
             # Single walk for probes and the caller's one final recovery send.
             return await self.resolve(**kwargs)
+        if not self._engine_synced:
+            await self._wait_for_the_first_engine(recovery_observer)
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)
         supply_channel = kwargs.get("supply_channel")
         try:

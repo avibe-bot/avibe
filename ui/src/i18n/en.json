@@ -7344,6 +7344,7 @@
     "streaming": "Streaming",
     "thinking": "Thinking…",
     "modelRecovery": {
+      "engineMissing": "What the models need is still downloading. Your message is kept and goes on by itself.",
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",

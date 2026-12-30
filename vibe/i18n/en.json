@@ -1720,6 +1720,7 @@
     },
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
+      "engine_missing": "What the models need is still downloading. Your message is kept and goes on by itself.",
       "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",

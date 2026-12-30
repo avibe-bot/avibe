@@ -69,6 +69,12 @@ def test_deadline_expiry_is_not_recovery(deadline):
     assert "recovered" not in text
 
 
+def test_a_first_engine_that_is_still_fetched_is_told_in_its_own_words():
+    controller = controller_for([snapshot(reason="engine_missing", source_id=None, next_eligible_at=None)])
+    assert "still downloading" in recovery_status_text(controller, "turn-exact", "en", now=NOW)
+    assert "还在下载" in recovery_status_text(controller, "turn-exact", "zh", now=NOW)
+
+
 def test_attempting_and_cleared_progress():
     controller = controller_for([snapshot(phase="attempting", next_eligible_at=None)])
     assert recovery_status_text(controller, "turn-exact", "en", now=NOW) == (
