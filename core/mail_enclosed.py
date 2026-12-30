@@ -14,7 +14,7 @@ from core.mail import MAX_BODY_BYTES, MailError
 from vibe.mail_pieces import LARGEST, PIECE, sealed_length
 
 MOST, BYTES = 100, LARGEST
-_HEAD = "-- \nFiles sent with this letter. An Avibe that is up to date fetches them:\n"
+_HEAD = "-- \nIf you can read this line, the files of this letter did not come. Update this Avibe, then ask for them again:\n"
 _LINE = re.compile(r"- (0|[1-9][0-9]{0,9}) ([A-Za-z0-9_-]{43}) ([^\n]+)")
 _BLOCK = re.compile(r"(?:\A|\n\n)" + re.escape(_HEAD) + r"((?:" + _LINE.pattern + r")(?:\n" + _LINE.pattern + r")*)\Z")
 

@@ -18,7 +18,7 @@ TWO = [_file(), _file("海边 (2).jpg", 0, b"")]
 
 def test_it_reads_as_a_letter_and_names_each_file():
     whole = e.written("Here they are.\n", TWO)
-    assert whole == ("Here they are.\n\n-- \nFiles sent with this letter. An Avibe that is up to date fetches them:\n"
+    assert whole == ("Here they are.\n\n-- \nIf you can read this line, the files of this letter did not come. Update this Avibe, then ask for them again:\n"
                      f"- 3145728 {TWO[0].sha256} report final.pdf\n- 0 47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU 海边 (2).jpg")
     assert e.apart(whole) == ("Here they are.", TWO)
     assert e.apart(e.written("", TWO)) == ("", TWO) and e.written("Hello.\n", []) == "Hello.\n"
@@ -26,11 +26,11 @@ def test_it_reads_as_a_letter_and_names_each_file():
 
 @pytest.mark.parametrize("change", [lambda s: s + "\n", lambda s: s + " ", lambda s: s + "\n\nBye.", lambda s: s.replace("-- \n", "--\n"), lambda s: s.replace("\n\n-- ", "\n-- "), lambda s: s.replace("- 3145728", "- 03145728"),
                                     lambda s: s.replace("- 3145728", "- -1"), lambda s: s.replace("- 3145728", "-  3145728"), lambda s: s.replace("- 3145728", "* 3145728"), lambda s: s.replace(TWO[0].sha256, TWO[0].sha256[:-1]), lambda s: s.replace(TWO[0].sha256, TWO[0].sha256[:-1] + "B"),
-                                    lambda s: s.replace("report final.pdf", "../report.pdf"), lambda s: s.replace("report final.pdf", ".pdf"), lambda s: s.replace("report final.pdf", "a  b.pdf"), lambda s: s.replace("report final.pdf", "海边 (2).JPG"), lambda s: s.replace("fetches them", "fetches it"),
+                                    lambda s: s.replace("report final.pdf", "../report.pdf"), lambda s: s.replace("report final.pdf", ".pdf"), lambda s: s.replace("report final.pdf", "a  b.pdf"), lambda s: s.replace("report final.pdf", "海边 (2).JPG"), lambda s: s.replace("ask for them", "ask for it"),
                                     lambda s: s.replace("- 3145728", "- 2000000001"), lambda s: s.replace("- 0 ", "- 1999999999 ")], ids=range(18))
 def test_anything_else_is_a_text_like_any_other(change):
-    said = change(e.written("Here they are.", TWO))
-    assert e.apart(said) == (said, [])
+    said = change(whole := e.written("Here they are.", TWO))
+    assert said != whole and e.apart(said) == (said, [])
 
 
 def test_only_the_last_one_counts():
@@ -71,7 +71,7 @@ def test_how_long_it_is_where_it_waits(size, there):
     assert e.lies(size) == there
 
 
-@pytest.mark.parametrize("text", ["-- \nFiles sent with this letter. An Avibe that is up to date fetches them:\n" * 400, "\n\n-- \n" * 5000, "- 1 " + "A" * 43 + " x\n" * 600, "\n" * 32_000], ids=range(4))
+@pytest.mark.parametrize("text", ["-- \nIf you can read this line, the files of this letter did not come. Update this Avibe, then ask for them again:\n" * 400, "\n\n-- \n" * 5000, "- 1 " + "A" * 43 + " x\n" * 600, "\n" * 32_000], ids=range(4))
 def test_no_text_holds_anybody_up(text):
     began = time.perf_counter()
     e.apart(text)

@@ -18,7 +18,7 @@ from typing import Callable, Literal
 
 from core import mail
 from core.mail_pins import Peer
-from vibe import mail_custody as custody, remote_access
+from vibe import mail_custody as custody
 
 PULL_BYTES = 1_572_864
 BATCH = 64
@@ -414,6 +414,8 @@ def _why_not(exc: BaseException | None) -> str:
 
 
 def _dial(origin: str, deadline: float, handoff: Future):
+    from vibe import remote_access
+
     target, refused = remote_access._normalize_pairing_backend_url(origin)
     proxy = remote_access._validated_backend_proxy_url(origin)
     if not target or target.base_url != origin or (target.requires_proxy and not proxy):
@@ -422,6 +424,8 @@ def _dial(origin: str, deadline: float, handoff: Future):
 
 
 def _reach(target, proxy, deadline: float, handoff: Future):
+    from vibe import remote_access
+
     last = None
     for conn in remote_access._validated_backend_connections(target, 5.0, proxy):
         if handoff.cancelled() or time.monotonic() >= deadline:
