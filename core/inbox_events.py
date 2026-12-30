@@ -280,7 +280,11 @@ def _publish_change(topic: str, payload: dict) -> None:
             if is_valid_handle(handle):
                 broker.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
         else:
-            publish_bot_update(payload.get("handle"), moved=payload.get("moved"))
+            moved = payload.get("moved")
+            if isinstance(moved, dict):
+                publish_bot_update(payload.get("handle"), moved=moved)
+            else:
+                publish_bot_update(payload.get("handle"))
     else:
         broker.publish(topic, payload)
     try:

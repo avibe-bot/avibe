@@ -168,11 +168,12 @@ async def run_inbox_bridge() -> None:
                         if is_valid_handle(handle):
                             broker.publish("bots.changed", {"handle": handle, "order_only": True})
                     else:
-                        await asyncio.to_thread(
-                            publish_bot_update,
-                            data.get("handle") if isinstance(data, dict) else None,
-                            moved=data.get("moved") if isinstance(data, dict) else None,
-                        )
+                        handle = data.get("handle") if isinstance(data, dict) else None
+                        moved = data.get("moved") if isinstance(data, dict) else None
+                        if isinstance(moved, dict):
+                            await asyncio.to_thread(publish_bot_update, handle, moved=moved)
+                        else:
+                            await asyncio.to_thread(publish_bot_update, handle)
                     continue
                 broker.publish(event_type, data)
         except asyncio.CancelledError:

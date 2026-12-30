@@ -292,6 +292,7 @@ describe('BotStrip', () => {
     fireEvent.click(confirm);
 
     await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('designer'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.getByTestId('loc').textContent).toBe('/chat/sesabc1234567');
   });
 

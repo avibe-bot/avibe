@@ -941,3 +941,73 @@ def test_cli_bot_remove_publishes_moved_event_via_bots_changed_bridge(service, h
     assert "project_id" in moved and moved["project_id"] is not None
     assert "previous_project_id" not in moved
 
+
+def test_promoted_partner_im_ordering_matter_waits_and_bot_checkpoint_dir(service, home):
+    """Codex R4: promoted partner keeps IM reservation ordering, matter-wait handle lookup, and Bot dir checkpoints."""
+    from datetime import datetime, timezone
+
+    from core.bots import bot_directory
+    from core.show_git import _bot_directory_for_session
+    from storage import matters, message_deliveries
+    from storage.models import message_deliveries as md_table
+
+    proj_dir = home / "user-project-repo"
+    proj_dir.mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj_r4", "UserRepo", str(proj_dir))
+        sid = _create_chat(conn, scope_id=scope_id, workdir=str(proj_dir), title="Order & Matter chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="Designer")
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    # 1. Bot directory checkpoint resolves to Avibe's managed ~/.avibe/bots/<handle>/, never the user's Project repo.
+    resolved_dir = _bot_directory_for_session(sid)
+    assert resolved_dir == bot_directory(bot.handle)
+    assert resolved_dir != proj_dir
+
+    # 2. Matter-wait handle lookup resolves `<handle>` to the kept `ses…` ID.
+    with service.engine.connect() as conn:
+        assert matters._session_of(conn, bot.handle) == sid
+
+    # 3. IM reservation ordering (`holds_partner_input` / `earlier_partner_input`) holds for `source:im` on kept ID.
+    im_history = json.dumps({"events": [{"kind": "admission", "at": now, "policy": {"reason": "source:im"}}]})
+    web_history = json.dumps({"events": [{"kind": "admission", "at": now, "policy": {"reason": "bot_conversation"}}]})
+    with service.engine.begin() as conn:
+        conn.execute(
+            md_table.insert().values(
+                id="del_im_first",
+                session_id=sid,
+                state="reserved",
+                priority="p1",
+                snapshot_sha256="snap1",
+                dispatch_sha256="disp1",
+                delivery_history_json=im_history,
+                submitted_at=now,
+                updated_at=now,
+            )
+        )
+        conn.execute(
+            md_table.insert().values(
+                id="del_web_second",
+                session_id=sid,
+                state="reserved",
+                priority="p1",
+                snapshot_sha256="snap2",
+                dispatch_sha256="disp2",
+                delivery_history_json=web_history,
+                submitted_at=now,
+                updated_at=now,
+            )
+        )
+        im_row = message_deliveries.get_delivery(conn, "del_im_first")
+        web_row = message_deliveries.get_delivery(conn, "del_web_second")
+        assert im_row is not None and web_row is not None
+        assert message_deliveries.holds_partner_input(im_row, conn=conn) is True
+        assert message_deliveries.earlier_partner_input(conn, web_row, None) == "del_im_first"
+
+    # Once removed, handle no longer resolves for matter waits and bot dir checkpoint stops.
+    service.remove_bot(bot.handle)
+    with service.engine.connect() as conn:
+        assert matters._session_of(conn, bot.handle) is None
+    assert _bot_directory_for_session(sid) is None
+

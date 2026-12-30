@@ -477,19 +477,22 @@ def _memory_cache_key(engine_or_conn: Any) -> str:
 def _prime_memory_promoted_bindings(engine_or_conn: Any, key: str) -> dict[str, str]:
     from storage.models import agents
 
-    engine = getattr(engine_or_conn, "engine", engine_or_conn)
     found: dict[str, str] = {}
+    valid = case((func.json_valid(agents.c.metadata_json) == 1, agents.c.metadata_json), else_="{}")
+    explicit = func.json_extract(valid, "$.bot.session_id")
+    handle = func.json_extract(valid, "$.bot.handle")
+    stmt = select(explicit, handle).where(agents.c.archived_at.is_(None), explicit.is_not(None))
     try:
-        with engine.connect() as conn:
-            valid = case((func.json_valid(agents.c.metadata_json) == 1, agents.c.metadata_json), else_="{}")
-            explicit = func.json_extract(valid, "$.bot.session_id")
-            handle = func.json_extract(valid, "$.bot.handle")
-            rows = conn.execute(
-                select(explicit, handle).where(agents.c.archived_at.is_(None), explicit.is_not(None))
-            ).all()
-            for sid, h in rows:
-                if isinstance(sid, str) and sid.strip() and isinstance(h, str) and h.strip():
-                    found[sid.strip()] = h.strip()
+        # Reuse an active Connection directly so in-memory StaticPool connections never open
+        # a nested checkout whose exit rollback destroys an outer SQLite SAVEPOINT.
+        if isinstance(engine_or_conn, Connection):
+            rows = engine_or_conn.execute(stmt).all()
+        else:
+            with engine_or_conn.connect() as conn:
+                rows = conn.execute(stmt).all()
+        for sid, h in rows:
+            if isinstance(sid, str) and sid.strip() and isinstance(h, str) and h.strip():
+                found[sid.strip()] = h.strip()
     except OperationalError:
         found = {}
     with _promoted_bot_lock:
