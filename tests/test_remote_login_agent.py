@@ -239,11 +239,19 @@ def test_a_cancel_that_did_not_reach_it_never_sounds_like_one(halves, monkeypatc
     assert "may still be bound" in said.err and "Nothing was bound" not in said.out + said.err
 
 
+def test_a_clock_that_is_set_while_the_link_waits_does_not_hide_it(pairing_host):
+    from tests.test_process_start_token import _clock_adjusted
+
+    agent._write(state="waiting", id="x", account=OWNER, url=LINK, expires_at="2999-01-01T00:00:00Z", **agent._me())
+    with _clock_adjusted():
+        assert agent.waiting()["id"] == "x" and agent.end_waiting(seconds=0) is False and agent._read()["state"] == "withdrawn"
+
+
 @pytest.mark.parametrize("left", ["nothing", "another program with its number", "no birth"])
 @pytest.mark.parametrize("state", ["waiting", "withdrawn", "starting"])
 def test_a_link_whose_process_died_is_said_to_be_lost(claim_peer, monkeypatch, capsys, left, state):
     me = agent._me()
-    holder = {"nothing": {**me, "pid": 4242424}, "another program with its number": {**me, "born": me["born"] - 60},
+    holder = {"nothing": {**me, "pid": 4242424}, "another program with its number": {**me, "born": me["born"] + "-another"},
               "no birth": {"pid": me["pid"]}}[left]
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == os.getpid())
     monkeypatch.setattr(agent.time, "sleep", lambda _seconds: pytest.fail("it waits for a stranger"))
@@ -352,7 +360,7 @@ def test_how_long_to_wait_is_what_avibe_bot_said(claim_peer, monkeypatch, capsys
 
 @pytest.mark.parametrize("state", ["pairing_recovery_required", "damaged", "resetting"])
 def test_nothing_was_bound_is_said_only_where_it_is_true(claim_peer, monkeypatch, capsys, state):
-    agent._write(state="starting", id="x", **{**agent._me(), "born": 1.0})
+    agent._write(state="starting", id="x", **{**agent._me(), "born": "another"})
     monkeypatch.setattr(remote_rebind, "read_state", lambda: (state, False, None))
 
     for command in (agent.wait, agent.cancel, lambda: agent.start(OWNER)):
