@@ -250,9 +250,9 @@ def test_no_crash_leaves_an_older_binding_beside_newer_settings(ready, monkeypat
     config, write = V2Config.load(), v2_config._write_config_payload
     config.remote_access.vibe_cloud.enabled = False
 
-    def killed(path, payload):
+    def killed(path, payload, *archive):
         if kill == 'after':
-            write(path, payload)
+            write(path, payload, *archive)
         raise SystemExit('killed')
 
     monkeypatch.setattr(v2_config, '_write_config_payload', killed)

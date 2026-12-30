@@ -697,16 +697,17 @@ def test_managed_watch_store_reload_skips_enrichment_and_matches_resident_watche
             lambda: (watch_store.load(), watch_store.list_watches())[1],
         )
         assert loaded == expected
-        # Single resident index scan, no enrichment queries touching agent_runs/agent_sessions.
-        assert len(plans) == 1, [p[0] for p in plans]
+        # Single resident index scan plus lightweight definition_revisions token read;
+        # no enrichment queries touching agent_runs/agent_sessions.
+        assert len(plans) == 2, [p[0] for p in plans]
         plan_text = "\n".join(plans[0][1])
         assert (
             "SEARCH run_definitions USING INDEX ix_run_definitions_resident" in plan_text
             or "SEARCH run_definitions USING INDEX ix_definitions_armed_kind" in plan_text
         ), plan_text
         assert "retired_at IS NULL" in plans[0][0]
-        assert "agent_runs" not in plans[0][0]
-        assert "agent_sessions" not in plans[0][0]
+        assert "definition_revisions" in plans[1][0]
+        assert all("agent_runs" not in p[0] and "agent_sessions" not in p[0] for p in plans)
     finally:
         if watch_store.sqlite_backend is not None:
             watch_store.sqlite_backend.close()

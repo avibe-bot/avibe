@@ -6325,7 +6325,8 @@ def _validate_pending_pairing_record(payload: Any) -> tuple[dict[str, Any] | Non
         )):
             return None, "invalid personal claim target"
         retry = payload.get("redeem_request")
-        if personal and payload["phase"] == "prepared" and not retry:
+        plain = personal and desktop.get("plain") is True
+        if personal and payload["phase"] == "prepared" and bool(retry) == plain:
             return None, "missing personal claim redemption"
         if retry is not None and (
             not isinstance(retry, dict)
@@ -7069,8 +7070,12 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
 @pairing_operation
 def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: str, installation: str,
                         subject: str, claim_id: str, instance_id: str, hostname: str,
-                        binding_disposition: str | None = None) -> dict[str, Any]:
-    """Atomic handoff into the same request-bound pairing journal used by Desktop."""
+                        binding_disposition: str | None = None, plain: bool = False) -> dict[str, Any]:
+    """Atomic handoff into the same request-bound pairing journal used by Desktop.
+
+    ``plain``: an ordinary pairing key. avibe.bot redeems it without a request id, so the journal keeps
+    who and what it was for, but neither the key nor a request to repeat.
+    """
     from vibe import desktop_local_instance as local
     from storage.importer import ensure_sqlite_state
 
@@ -7092,12 +7097,23 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
                 return {"ok": False, "error": "local_binding_changed"}
         elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.has_any_credential() or config.remote_access.vibe_cloud.instance_id:
             return {"ok": False, "error": "local_binding_changed"}
-        claim = _with_redeem_request(_new_pairing_claim(config, backend_url, device), backend_url, device, key)
+        claim = (_new_pairing_claim(config, backend_url, device, pairing_key=key) if plain else
+                 _with_redeem_request(_new_pairing_claim(config, backend_url, device), backend_url, device, key))
         claim["personal_claim"] = {"claim_id": claim_id, "installation_id": installation, "account_id": subject,
                                    "instance_id": instance_id, "public_url": "https://" + hostname}
         if binding_disposition is not None:
             claim["personal_claim"]["binding_disposition"] = binding_disposition
+        if plain:
+            claim["personal_claim"]["plain"] = True
+            backend, error = _normalize_pairing_backend_url(backend_url)
+            if error or backend is None:
+                return {"ok": False, "error": error or "invalid_pairing_backend_url"}
         _write_pending_pairing_record(claim)
+    if plain:
+        return _redeem_pairing_claim(claim, backend, {
+            "pairing_key": key, "device_name": device, "local_version": _reported_local_version(),
+            "origin_service": origin_service_for_pairing(),
+        })
     return _retry_installation_pairing(claim)
 
 

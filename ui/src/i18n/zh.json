@@ -2677,7 +2677,7 @@
       },
       "usage": {
         "title": "用量",
-        "detail": "模型网关代理的对话所计量的 token，按本地日期汇总。",
+        "detail": "经过模型网关的请求用了多少 token。",
         "window": {
           "label": "区间",
           "option": "{{days}} 天",
@@ -2689,8 +2689,8 @@
         "range": "{{from}} – {{to}} · 近 {{days}} 天",
         "empty": {
           "report": {
-            "title": "这个区间没有用量",
-            "body": "模型网关在所选时间范围内还没有记录请求。"
+            "title": "这段时间没有用量",
+            "body": "换个时间范围看看。"
           },
           "filter": {
             "title": "没有符合条件的用量",
@@ -2755,32 +2755,24 @@
           "selected_one": "{{label}} · 已选 {{count}} 个",
           "selected_other": "{{label}} · 已选 {{count}} 个",
           "noMatch": "没有匹配项",
-          "hint": "多选会同步更新整份报表",
           "reset": "重置筛选",
           "allSources": "全部供应商",
           "allModels": "全部模型",
-          "sourceCount_one": "{{count}} 个供应商",
-          "sourceCount_other": "{{count}} 个供应商",
-          "modelCount_one": "{{count}} 个模型",
-          "modelCount_other": "{{count}} 个模型",
           "searchSources": "搜索供应商",
           "searchModels": "搜索模型"
         },
         "stats": {
           "tokens": "全部 Tokens",
           "requests": "请求数",
-          "cached": "输入缓存占比",
+          "cached": "缓存命中率",
           "tokenSplit": "输入 {{input}} · 输出 {{output}}",
-          "shortfall_one": "{{count}} 次请求没有回报 token",
-          "shortfall_other": "{{count}} 次请求没有回报 token",
-          "allReported": "每次请求都回报了 token",
-          "cacheUnknown": "暂无已知输入 token",
-          "cacheSplit": "输入 {{input}} 中有 {{cached}} 来自缓存",
+          "shortfall_one": "{{requests}} 次没返回 token 数",
+          "shortfall_other": "{{requests}} 次没返回 token 数",
+          "cacheSplit": "输入中有 {{cached}} 来自缓存",
           "cost": "折合 API 价格"
         },
-        "unknownTokens": "部分请求没有回报 token，相关 token 数值不可用",
-        "partialHistory": "部分时间桶的历史记录不完整",
-        "historicalHourly": "含无具体小时记录的历史用量",
+        "partialHistory": "有些时段的记录不完整，数字可能偏少。",
+        "priceDate": "价格更新于 {{date}}。",
         "unknownModel": "未知模型",
         "removedSources": "已移除的供应商",
         "removedSourcesHint": "这些供应商删除前留下的用量",
@@ -2797,36 +2789,29 @@
           "source": "供应商"
         },
         "series": {
-          "input": "输入（非缓存）",
+          "input": "非缓存输入",
           "cache": "缓存读取",
           "output": "输出",
           "requests": "请求数"
         },
         "chart": {
           "title": "用量趋势",
-          "subtitle": "按所选时间桶显示精确数量",
           "aria": "{{kind}}用量趋势",
           "lines": "折线",
           "bars": "堆叠柱状图",
-          "bucket": "用量时间桶 {{bucket}}",
-          "detail": "时间桶用量详情",
+          "bucket": "用量时段 {{bucket}}",
+          "detail": "这个时段的用量",
           "legend": "图表图例",
-          "pin": "固定这个时间桶",
-          "unpin": "取消固定时间桶",
+          "pin": "固定这个时段",
+          "unpin": "取消固定",
           "pinned": "已固定",
-          "currentPartial": "当前小时未结束",
-          "complete": "历史完整",
-          "partial": "历史不完整",
-          "points_one": "{{count}} 个{{granularity}}数据点",
-          "points_other": "{{count}} 个{{granularity}}数据点",
-          "legendOnly": "图例显隐只影响图表",
-          "interaction": "悬停或聚焦时间桶 · 点击查看详情"
+          "currentPartial": "这个小时还没结束",
+          "partial": "记录不完整"
         },
         "table": {
-          "title": "精确用量明细",
-          "range": "明细表与图表使用相同筛选条件",
-          "bucket": "正在显示 {{bucket}}",
-          "allBuckets": "查看全部时间桶",
+          "title": "用量明细",
+          "bucket": "只看 {{bucket}}",
+          "allBuckets": "看全部时段",
           "group": "明细分组",
           "byModel": "按模型",
           "bySource": "按供应商",
@@ -2843,7 +2828,7 @@
           "sortDescending": "{{metric}}：降序排列",
           "total": "合计",
           "empty": "没有符合条件的用量",
-          "accounting": "全部 Tokens = 输入 + 输出。缓存读取已包含在输入中，同时单独列出。"
+          "accounting": "输入已包含缓存读取。"
         },
         "csv": {
           "bucketKey": "时间桶键",
@@ -2870,23 +2855,19 @@
           "uncertain_one": "另有 {{requests}} 次计费未知",
           "uncertain_other": "另有 {{requests}} 次计费未知",
           "reported": "厂商报告",
-          "accounting": "搜索请求不是模型调用：不计入上方的 token 和请求数，只有折合 API 价格计入合计。",
-          "priceDate": "搜索价格日期 {{date}}。"
+          "accounting": "不计入上面的 token 和请求数，只计入折合 API 价格。"
         },
         "failure": "暂时没能读取用量报表。",
         "retry": "重试",
         "cost": {
-          "notBilled": "按官方 API 标价折算，不是实际扣费",
+          "notBilled": "按标价折算，不是实际扣费",
           "noPrice": "暂无价格",
           "fetching": "正在获取价格…",
           "excluded_one": "{{tokens}} tokens 暂无价格，未计入",
           "excluded_other": "{{tokens}} tokens 暂无价格，未计入",
-          "tableDate": "价格表日期 {{date}}",
           "reported": "厂商报告 {{usd}}",
           "excludedServices_one": "{{requests}} 次搜索请求暂无价格，未计入",
-          "excludedServices_other": "{{requests}} 次搜索请求暂无价格，未计入",
-          "tableDateUnknown": "暂无价格表日期",
-          "tableFetching": "正在获取价格表…"
+          "excludedServices_other": "{{requests}} 次搜索请求暂无价格，未计入"
         }
       },
       "supplyTooltip": {
@@ -10085,6 +10066,7 @@
         "statusDamaged": "已停止，绑定信息读不出来",
         "damagedLead": "需要重新绑定这台电脑",
         "damagedBody": "绑定信息坏了或丢了。重新绑定后地址会换新的，旧地址可以试着领回。工作区和对话都在。",
+        "damagedBodyOrganization": "绑定信息坏了或丢了。清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
         "damagedAction": "去重新绑定"
       },
       "appDirectPageTunnel": "App 已连上{{path}} · {{ms}}；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。",
@@ -10588,8 +10570,10 @@
       },
       "damagedReason": "这台电脑保存的绑定信息坏了或丢了，只能作为一台新电脑重新绑定。",
       "damagedBeforeAction": "地址会换新的，旧地址可以试着领回。工作区和对话都在。",
+      "damagedBeforeActionOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
+      "resetDoneOrganization": "请组织的管理员再绑定一次这台电脑。",
       "nameBack": {
         "title": "把原来的名字拿回来",
         "kept": "放弃的名字会为原来的账号保留 30 天，这期间别人不能领取。",
@@ -10617,7 +10601,8 @@
       "asNewLocal": {
         "title": "只清除这台电脑上的绑定？",
         "untouched": "这一步不会动 avibe.bot 上的任何东西。",
-        "next": "清除以后，这台电脑会作为一台新电脑，绑定到你接下来在 avibe.bot 登录的账号。"
+        "next": "清除以后，这台电脑会作为一台新电脑，绑定到你接下来在 avibe.bot 登录的账号。",
+        "nextOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。"
       }
     },
     "notice": {
@@ -11418,20 +11403,6 @@
         "block": "拉黑",
         "addHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不会收到通知。",
         "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。",
-        "blocking": {
-          "title": "拉黑 {{who}}？",
-          "titleWhole": "拉黑 {{avibe}} 这台 Avibe？",
-          "text": "它的信以后直接进垃圾箱，对方不会知道。",
-          "report": "同时举报这封信",
-          "reportSends": "会把这封信的标题和文字、对方的地址和你这台 Avibe 的名字发给 Avibe 团队。附件不发。对方不会收到通知。",
-          "andReport": "拉黑并举报",
-          "unsent": "已经拉黑了，举报没有发出去。",
-          "tryAgain": "再试一次",
-          "usedUp": "已经拉黑了。",
-          "usedUpWhy": "今天举报的次数用完了，举报没有发出去。",
-          "done": "已拉黑",
-          "doneReported": "已拉黑并举报"
-        },
         "askElsewhere": "要确认是不是他，用别的办法问一声。",
         "outside": {
           "reason": {

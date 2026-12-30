@@ -131,4 +131,17 @@ describe('SettingsMicrophonePage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Stop test' }));
     expect(capture.stop).toHaveBeenCalledOnce();
   });
+
+  it('stops an active test when pagehide fires', async () => {
+    const capture = testCapture();
+    startVoiceInputTest.mockResolvedValue(capture);
+    renderWithI18n(<SettingsMicrophonePage />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start test' }));
+    await screen.findByRole('button', { name: 'Stop test' });
+
+    fireEvent(window, new Event('pagehide'));
+    expect(capture.stop).toHaveBeenCalledOnce();
+    expect(screen.getByText(en.settings.microphone.testStopped)).toBeTruthy();
+  });
 });

@@ -358,6 +358,42 @@ def test_quick_reply_choice_publishes_the_answered_row_after_it_commits(
 
 
 @in_every_room
+def test_accepted_send_reads_delivery_and_message_in_one_snapshot(isolated_state, tmp_path, monkeypatch):
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from vibe.ui_server import app
+
+    _, session_id = _make_session(tmp_path)
+    client = app.test_client()
+    headers = csrf_headers(client)
+    reads = []
+    get_message = messages_service.get_message
+
+    def opened(conn):
+        reads.append(conn)
+
+    def observe(conn, *args, **kwargs):
+        reads.append((conn, conn.connection.driver_connection.in_transaction))
+        return get_message(conn, *args, **kwargs)
+
+    async def dispatch(payload):
+        response = await _accepted_dispatch(session_id)(payload)
+        event.listen(Engine, "engine_connect", opened)
+        monkeypatch.setattr(messages_service, "get_message", observe)
+        return response
+
+    try:
+        with patch("vibe.internal_client.dispatch_async", dispatch):
+            response = client.post(f"/api/sessions/{session_id}/messages", json={"text": "hi"}, headers=headers)
+    finally:
+        if event.contains(Engine, "engine_connect", opened):
+            event.remove(Engine, "engine_connect", opened)
+    assert response.status_code == 201
+    assert response.get_json()["text"] == "hi"
+    assert reads == [reads[0], (reads[0], True)]
+
+
+@in_every_room
 def test_workbench_text_uses_authenticated_author_and_core_message_kind(
     isolated_state,
     tmp_path,

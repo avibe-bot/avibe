@@ -66,8 +66,7 @@ export interface ThreadViewProps {
   onTalk?: (letterId: string) => void;
   /** `false`: he is not in Contacts by this alone. */
   onAddPerson?: (address: string) => void | Promise<boolean>;
-  /** `who`: the one who wrote the newest letter that came. */
-  onBlock?: (who: MailParty) => void;
+  onBlock?: () => void;
   onNotJunk?: () => void;
   /** Everything of this sender that lies there for the same reason. */
   onNotJunkAll?: () => void;
@@ -1095,7 +1094,7 @@ export function ThreadView({
           size="sm"
           className={clsx(!even && 'text-muted', CARD_BUTTON, alone && '-ml-4 md:-ml-3')}
           data-thread-act="block"
-          onClick={() => onBlock(about)}
+          onClick={onBlock}
         >
           <Ban aria-hidden="true" />
           {t('contacts.mailFriends.strangers.block')}

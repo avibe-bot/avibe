@@ -1697,38 +1697,43 @@ class Agent:
         decision is made under the same lock as queued-input admission, so a concurrent steer still turns it into
         the ordinary non-final response path.
         """
-        pending: list[tuple[AgentInput, bool]] = []
-        consumed: list[tuple[AgentInput, bool]] = []
         failed = message.stop_reason in {"error", "aborted"}
+        natural_end = not message.tool_calls and not failed and not terminal_refusal
+        line = None
+        if natural_end and not message.refusal_quiet and self._closing is not None:
+            async with self._lock:
+                probe = not self.closed and not self._steers and not self._follow_ups
+            if probe:
+                line = await self._closing(message)
+
+        async with self._lock:
+            # The host may have been reading the transcript while real work arrived.
+            # Decide once, here: a later arrival cannot change this response's flags.
+            queue: Optional[deque[AgentInput]] = self._steers or self._follow_ups
+            pending = tuple(queue) if natural_end else ()
+            if line is not None and not pending and not self._ctx.cancel.cancelled:
+                # A closing line belongs to this attempt, never to the adapter's
+                # pending inputs if the response or the line fails to commit.
+                queue = None
+                pending = (line,)
+            final = not message.tool_calls and not pending and not failed
+            if (final or failed) and not keep_open:
+                self._open = False
+
+        # A reply cut off at its output limit never completed, even with a pending input.
+        superseded = bool(pending) and replied and message.stop_reason != "length"
+        consumed = []
         row = None
         try:
-            async with self._lock:
-                if not message.tool_calls and not failed and not terminal_refusal:
-                    pending = [(item, True) for item in self._steers]
-                    if not pending:
-                        pending = [(item, False) for item in self._follow_ups]
-                line = None
-                if (not terminal_refusal and not message.refusal_quiet and not pending and not failed
-                        and not message.tool_calls and self._closing is not None
-                        and not self.closed and (line := await self._closing(message)) is not None):
-                    self._follow_ups.append(line)
-                    pending = [(line, False)]
-                final = not message.tool_calls and not pending and not failed
-                # A completed reply the pending input took the final word from: one cut off at its output limit
-                # never completed, as ``final_outcome`` holds for a final.
-                superseded = bool(pending) and replied and message.stop_reason != "length"
-                if (final or failed) and not keep_open:
-                    self._open = False
-                discard = final and (
-                    discard_silent_final or (discard_blank_final is not None and await discard_blank_final())
-                )
-                if not discard:
-                    row = await self._response(message, final=final, replied=replied, superseded=superseded)
-                for item, is_steer in pending:
-                    await self._consume(item)
-                    (self._steers if is_steer else self._follow_ups).popleft()
-                    consumed.append((item, is_steer))
-                self.closed = self.closed or line is not None
+            discard = final and (
+                discard_silent_final or (discard_blank_final is not None and await discard_blank_final())
+            )
+            if not discard:
+                row = await self._response(message, final=final, replied=replied, superseded=superseded)
+            for item in pending:
+                await self._consume_queued(queue, item)
+                if queue is self._steers:
+                    consumed.append(item)
         finally:
             if row is not None and not self._consumer_closed:
                 await emit(
@@ -1738,9 +1743,8 @@ class Agent:
                     final=final,
                     superseded=superseded,
                 )
-                for item, is_steer in consumed:
-                    if is_steer:
-                        await emit(SteerApplied, message_id=item.message_id)
+                for item in consumed:
+                    await emit(SteerApplied, message_id=item.message_id)
         return row, final
 
     async def _loop(
@@ -2038,15 +2042,31 @@ class Agent:
             if steerable:
                 await self._drain_steers(emit)
 
+    async def _consume_queued(self, queue: Optional[deque[AgentInput]], item: AgentInput) -> None:
+        # Only the worker removes heads; admission only appends. Leave the head in place on
+        # failure, and join a successful write through acknowledgement even if a concurrent
+        # steer holds the lock for its admission callback when the consumer closes.
+        async def commit() -> None:
+            await self._consume(item)
+            async with self._lock:
+                if queue is not None:
+                    assert queue[0] is item
+                    queue.popleft()
+                elif not self._steers and not self._follow_ups:
+                    self.closed = True
+
+        await self._scope.call(commit, interruptible=False)
+
     async def _drain_steers(self, emit: Callable[..., Awaitable[None]]) -> None:
         applied = []
         try:
-            async with self._lock:
-                while self._steers:
+            while True:
+                async with self._lock:
+                    if not self._steers:
+                        break
                     item = self._steers[0]
-                    await self._consume(item)
-                    self._steers.popleft()
-                    applied.append(item)
+                await self._consume_queued(self._steers, item)
+                applied.append(item)
         finally:
             if not self._consumer_closed:
                 for item in applied:

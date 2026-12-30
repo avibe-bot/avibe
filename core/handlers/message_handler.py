@@ -1776,6 +1776,7 @@ class MessageHandler(BaseHandler):
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),
             surface=surface,
+            original_hardware_input=spec.get("original_hardware_input") is True,
             replies=OwnerReply.batch(spec.get('owner_reply_facts')) if context.platform == 'avibe' else (),
             source=source_label(metadata, context.platform),
             room=spec.get("room_input"),

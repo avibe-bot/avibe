@@ -2677,7 +2677,7 @@
       },
       "usage": {
         "title": "Usage",
-        "detail": "Metered tokens from the turns Model Hub proxied, by local day.",
+        "detail": "Tokens used by requests through Model Hub.",
         "window": {
           "label": "Window",
           "option": "{{days}}d",
@@ -2690,7 +2690,7 @@
         "empty": {
           "report": {
             "title": "No usage in this window",
-            "body": "Model Hub has not recorded a request in the selected time range."
+            "body": "Try another time range."
           },
           "filter": {
             "title": "No matching usage",
@@ -2755,32 +2755,24 @@
           "selected_one": "{{label}} · {{count}} selected",
           "selected_other": "{{label}} · {{count}} selected",
           "noMatch": "No matching options",
-          "hint": "Multi-select updates the report",
           "reset": "Reset filters",
           "allSources": "All providers",
           "allModels": "All models",
-          "sourceCount_one": "{{count}} provider",
-          "sourceCount_other": "{{count}} providers",
-          "modelCount_one": "{{count}} model",
-          "modelCount_other": "{{count}} models",
           "searchSources": "Search providers",
           "searchModels": "Search models"
         },
         "stats": {
           "tokens": "All tokens",
           "requests": "Requests",
-          "cached": "Cached input share",
+          "cached": "Cache hit rate",
           "tokenSplit": "{{input}} input · {{output}} output",
-          "shortfall_one": "{{count}} request has no token report",
-          "shortfall_other": "{{count}} requests have no token report",
-          "allReported": "Every request reported tokens",
-          "cacheUnknown": "No measured input available",
-          "cacheSplit": "{{cached}} cached of {{input}} input",
+          "shortfall_one": "{{requests}} returned no token count",
+          "shortfall_other": "{{requests}} returned no token count",
+          "cacheSplit": "{{cached}} of input from cache",
           "cost": "At API price"
         },
-        "unknownTokens": "Some requests have no token report; token values are unavailable",
-        "partialHistory": "Some buckets have incomplete history",
-        "historicalHourly": "Includes historical usage without hourly time",
+        "partialHistory": "Some periods have incomplete records, so figures may be low.",
+        "priceDate": "Prices as of {{date}}.",
         "unknownModel": "Unknown model",
         "removedSources": "Removed providers",
         "removedSourcesHint": "Usage kept after these providers were deleted",
@@ -2797,36 +2789,29 @@
           "source": "Provider"
         },
         "series": {
-          "input": "Input (non-cache)",
+          "input": "Non-cache input",
           "cache": "Cache reads",
           "output": "Output",
           "requests": "Requests"
         },
         "chart": {
           "title": "Usage trend",
-          "subtitle": "Exact counts by the selected time bucket",
           "aria": "{{kind}} usage trend",
           "lines": "line",
           "bars": "stacked bar",
-          "bucket": "Usage bucket {{bucket}}",
-          "detail": "Usage bucket details",
+          "bucket": "Usage period {{bucket}}",
+          "detail": "Usage period details",
           "legend": "Chart legend",
-          "pin": "Pin this bucket",
-          "unpin": "Unpin this bucket",
+          "pin": "Pin this period",
+          "unpin": "Unpin this period",
           "pinned": "Pinned",
-          "currentPartial": "Current partial hour",
-          "complete": "History complete",
-          "partial": "Partial history",
-          "points_one": "{{count}} {{granularity}} point",
-          "points_other": "{{count}} {{granularity}} points",
-          "legendOnly": "Legend visibility only changes the chart",
-          "interaction": "Hover or focus a bucket · click for details"
+          "currentPartial": "This hour is not over",
+          "partial": "Incomplete records"
         },
         "table": {
-          "title": "Exact usage details",
-          "range": "The table uses the same filters as the chart",
-          "bucket": "Showing {{bucket}}",
-          "allBuckets": "View all buckets",
+          "title": "Usage details",
+          "bucket": "Only {{bucket}}",
+          "allBuckets": "Show the whole range",
           "group": "Table grouping",
           "byModel": "By model",
           "bySource": "By provider",
@@ -2843,7 +2828,7 @@
           "sortDescending": "{{metric}}: Sorted descending",
           "total": "Total",
           "empty": "No matching usage",
-          "accounting": "All tokens = input + output. Cache reads are included in input and shown separately."
+          "accounting": "Input includes cache reads."
         },
         "csv": {
           "bucketKey": "Bucket key",
@@ -2870,23 +2855,19 @@
           "uncertain_one": "+{{requests}} with unknown billing",
           "uncertain_other": "+{{requests}} with unknown billing",
           "reported": "Vendor-reported",
-          "accounting": "Search requests are not model calls: they stay out of the token and request figures above, and only their value at API price joins the total.",
-          "priceDate": "Search prices from {{date}}."
+          "accounting": "Not part of the token and request figures above; only their API price is counted."
         },
         "failure": "The usage report could not be read.",
         "retry": "Retry",
         "cost": {
-          "notBilled": "At published API prices, not a charge",
+          "notBilled": "At list prices, not a charge",
           "noPrice": "No price yet",
           "fetching": "Fetching prices…",
           "excluded_one": "{{tokens}} token has no price and is left out",
           "excluded_other": "{{tokens}} tokens have no price and are left out",
           "reported": "Vendors reported {{usd}}",
           "excludedServices_one": "{{requests}} search request has no price and is left out",
-          "excludedServices_other": "{{requests}} search requests have no price and are left out",
-          "tableDate": "Price table from {{date}}",
-          "tableDateUnknown": "Price table date unknown",
-          "tableFetching": "Fetching the price table…"
+          "excludedServices_other": "{{requests}} search requests have no price and are left out"
         }
       },
       "supplyTooltip": {
@@ -10085,6 +10066,7 @@
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
         "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
+        "damagedBodyOrganization": "The saved binding is damaged or missing. After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
         "damagedAction": "Go to Bind again"
       },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
@@ -10588,8 +10570,10 @@
       },
       "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
       "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
+      "damagedBeforeActionOrganization": "After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
+      "resetDoneOrganization": "Ask your organization's administrator to bind this computer again.",
       "nameBack": {
         "title": "Taking the old name back",
         "kept": "A name that is given up is kept for the account that had it for 30 days; during that time nobody else can claim it.",
@@ -10617,7 +10601,8 @@
       "asNewLocal": {
         "title": "Clear this computer's binding only?",
         "untouched": "This step changes nothing at avibe.bot.",
-        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot."
+        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot.",
+        "nextOrganization": "After clearing it, ask your organization's administrator to bind this computer again."
       }
     },
     "notice": {
@@ -11418,20 +11403,6 @@
         "block": "Block",
         "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side gets no notice.",
         "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
-        "blocking": {
-          "title": "Block {{who}}?",
-          "titleWhole": "Block the Avibe {{avibe}}?",
-          "text": "Its letters go straight to Junk from now on. The other side is not told.",
-          "report": "Also report this letter",
-          "reportSends": "Sends this letter’s subject and text, the sender’s address and your Avibe’s name to the Avibe team. Attachments are not sent. The other side gets no notice.",
-          "andReport": "Block and report",
-          "unsent": "Blocked, but the report was not sent.",
-          "tryAgain": "Try again",
-          "usedUp": "Blocked.",
-          "usedUpWhy": "You have used up today’s reports, so this one was not sent.",
-          "done": "Blocked",
-          "doneReported": "Blocked and reported"
-        },
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {

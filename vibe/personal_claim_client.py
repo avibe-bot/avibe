@@ -113,6 +113,10 @@ class Grant:
     subject: str
     email: str
     hostname: str
+    # Compared too: the key counts only for what the question said.
+    organization: str = ""
+    shared: bool = False
+    replaces: str = ""  # The computer that this Avibe leaves.
 
     @classmethod
     def parse(cls, data: dict, hostname: str) -> Grant:
@@ -120,7 +124,16 @@ class Grant:
         if not (isinstance(account, dict) and text(account.get("subject"), 200) and text(account.get("email"), 320)
                 and _valid_hostname(hostname)):
             raise ClaimError("invalid_claim_response")
-        return cls(account["subject"], account["email"], hostname)
+        place = data.get("organization")
+        if place is not None and not (isinstance(place, dict) and text(place.get("name"), 200)):
+            raise ClaimError("invalid_claim_response")
+        leaves = data.get("replaces")
+        shared = data.get("shared")
+        if leaves is not None and not isinstance(leaves, dict) or shared is not None and not isinstance(shared, bool):
+            raise ClaimError("invalid_claim_response")
+        # The other computer chose that name itself. One that cannot be shown must not hide that there is one.
+        old = (leaves["computer"] if text(leaves.get("computer"), 120) else "another computer") if leaves is not None else ""
+        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", bool(shared), old)
 
 
 @dataclass(frozen=True, repr=False)
@@ -140,6 +153,7 @@ class Issuance:
     hostname: str
     key: str
     binding_disposition: str | None = None
+    plain: bool = False  # An ordinary pairing key: redeemed without a request id, so never replayed.
 
 
 def is_constrained_key(key: str) -> bool:
@@ -315,7 +329,7 @@ class ClaimsClient:
                     and text(instance["id"], 120) and instance["public_url"] == "https://" + approved.hostname
                     and text(pairing["pairing_key"], 512) and _instant(pairing["expires_at"]) <= ticket.deadline):
                 key = pairing["pairing_key"]
-                return Issuance(instance["id"], approved.hostname, key, self._disposition(d, key))
+                return Issuance(instance["id"], approved.hostname, key, self._disposition(d, key), pairing.get("plain") is True)
         except (KeyError, TypeError, ClaimError):
             pass
         raise ClaimError("fresh_claim_required")

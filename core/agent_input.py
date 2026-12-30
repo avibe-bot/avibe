@@ -867,6 +867,8 @@ class AgentInputMetadata:
     voice: bool = False
     #: Registered Surface facts from durable admission, never caller metadata.
     surface: tuple[str, str] | None = None
+    #: An original managed device input attested while hydrating its Delivery.
+    original_hardware_input: bool = False
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
     workbench_owner: bool = False
