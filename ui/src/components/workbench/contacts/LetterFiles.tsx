@@ -91,12 +91,17 @@ function metaLine({ name, size }: LargeFile) {
 const fetched = ({ here = 0, size }: LargeFile) => Math.min(99, Math.floor((here / Math.max(size, 1)) * 100));
 
 /** Why it is not fetched, or not now: a line of its own under the name, for it is about this file alone. */
-function whyNot({ state, need, noRoom }: LargeFile, t: TFunction): string | null {
+function whyNot(file: LargeFile, t: TFunction): string | null {
+  const { state, need, noRoom } = file;
+  if (stopped(file)) return t('contacts.mailFriends.paper.fetchRests', { part: fetched(file) });
   if (state === 'no_room') return t('contacts.mailFriends.paper.noRoom', { size: formatBytes(need) });
   if (state === 'gone') return t(noRoom ? 'contacts.mailFriends.paper.goneNoRoom' : 'contacts.mailFriends.paper.fetchGone');
   if (state === 'again') return t('contacts.mailFriends.paper.sendAgain');
   return state === 'program' ? t('contacts.mailFriends.paper.program') : null;
 }
+
+/** Under way, but nothing moves. It goes on by itself. */
+const stopped = ({ state, rests }: LargeFile) => state === 'coming' && rests === true;
 
 const never = ({ state }: LargeFile) => state === 'gone' || state === 'again' || state === 'program';
 
@@ -112,7 +117,8 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
   const [failed, setFailed] = useState(false);
   const [openedAt] = useState(() => Date.now());
   const rows = later.map((file) => (file.state === 'waits' && since.includes(file.n) ? { ...file, state: 'coming' as const } : file));
-  const coming = rows.some((file) => file.state === 'coming');
+  // Where nothing moves, the page's own reading now and then is enough.
+  const coming = rows.some((file) => file.state === 'coming' && !stopped(file));
 
   useEffect(() => {
     if (!coming || !onChanged) return;
@@ -151,7 +157,7 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
               <span data-large-file-why="" role="status" className={clsx('mt-0.5 text-xs leading-relaxed', file.state === 'no_room' ? 'text-gold-ink' : 'text-muted')}>{whyNot(file, t)}</span>
             ) : null}
           </span>
-          {never(file) || file.state === 'no_room' ? null : file.state === 'waits' ? (
+          {whyNot(file, t) ? null : file.state === 'waits' ? (
             <Button type="button" variant="secondary" size="xs" className="shrink-0" disabled={!letterId} onClick={() => void bring(file.n)}>
               {t('contacts.mailFriends.paper.fetch')}
             </Button>
@@ -165,7 +171,7 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
       {failed ? (
         <p role="alert" className="text-xs leading-relaxed text-destructive-ink">{t('contacts.mailFriends.paper.fetchFailed')}</p>
       ) : null}
-      {days !== null && days >= 0 && rows.some((file) => file.state === 'waits' || file.state === 'no_room') ? (
+      {days !== null && days >= 0 && rows.some((file) => file.state === 'waits' || file.state === 'no_room' || stopped(file)) ? (
         <p className="text-xs leading-relaxed text-muted">
           {days > 0 ? t('contacts.mailFriends.paper.fetchUntil', { count: days }) : t('contacts.mailFriends.paper.fetchUntilToday')}
         </p>

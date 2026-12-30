@@ -178,4 +178,24 @@ describe('LetterFiles', () => {
       expect(said()).toBe(words);
     }
   });
+
+  it('says that it stopped where nothing moves, until when it can be had, and no longer looks every few seconds', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { size } = large('coming');
+    const again = vi.fn();
+    const view = (rests: boolean) => {
+      const { later, laterUntil } = parseLetterAttachments({ later: [{ ...large('coming'), here: Math.floor(size * 0.625), rests }], later_until: new Date(Date.now() + 5.5 * 86_400_000).toISOString() });
+      return <LetterFiles files={[]} later={later} until={laterUntil} letterId="L" onChanged={again} />;
+    };
+    const { rerender } = render(view(true));
+    expect(screen.getByRole('status').textContent).toBe('停在 62%，过后自己接着取。');
+    expect(screen.getByText('5 天后就取不到了。')).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(again).not.toHaveBeenCalled();
+    rerender(view(false));
+    expect(screen.getByRole('status').textContent).toBe('正在取，62%');
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(again).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
 });

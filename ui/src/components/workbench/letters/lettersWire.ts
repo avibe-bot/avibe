@@ -196,6 +196,8 @@ export interface LargeFile {
   state: 'waits' | 'coming' | 'gone' | 'no_room' | 'again' | 'program';
   /** On its way: how many bytes are here already. */
   here?: number;
+  /** It is `coming`, and nothing of it has moved for minutes. */
+  rests?: boolean;
   need?: number;
   /** It is `gone` because this computer had no space for it in time. */
   noRoom?: boolean;
@@ -208,7 +210,7 @@ export function parseLargeFiles(raw: unknown): LargeFile[] {
     const n = isRecord(item) ? wholeNonNegInt(item.n) : null, name = isRecord(item) ? nonEmptyStr(item.name) : null;
     if (!isRecord(item) || n === null || !name) return null;
     // A word we do not know promises nothing and offers nothing.
-    return { n, name, size: wholeNonNegInt(item.size) ?? 0, state: LARGE_STATES.find((state) => state === item.state) ?? 'gone', here: wholeNonNegInt(item.here) ?? 0, need: wholeNonNegInt(item.need) ?? 0, noRoom: item.no_room === true };
+    return { n, name, size: wholeNonNegInt(item.size) ?? 0, state: LARGE_STATES.find((state) => state === item.state) ?? 'gone', here: wholeNonNegInt(item.here) ?? 0, rests: item.rests === true, need: wholeNonNegInt(item.need) ?? 0, noRoom: item.no_room === true };
   });
 }
 

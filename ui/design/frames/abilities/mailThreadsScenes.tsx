@@ -277,6 +277,12 @@ const FILES = {
       { n: 2, name: '分轨录音.zip', size: 640 * MB, state: 'waits' },
     ], {}, { files: [{ name: '说明.pdf', size: 180 * 1024, id: 'letter_00000000000000000000000021_1', picture: null }] }),
   ],
+  stopped: [
+    coming(ISLAND, '素材分两个文件，录像最大。', [
+      { n: 0, name: '现场录像.mov', size: 1.1 * GB, state: 'coming', here: 0.625 * 1.1 * GB, rests: true },
+      { n: 1, name: '分轨录音.zip', size: 640 * MB, state: 'waits' },
+    ]),
+  ],
   cannot: [
     coming(QA, '录像、录音和一个小工具，都给你。', [
       { n: 0, name: '现场录像.mov', size: 1.1 * GB, state: 'no_room', need: 320 * MB },

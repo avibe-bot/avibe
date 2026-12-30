@@ -11428,6 +11428,7 @@
         "noRoom": "这台电脑放不下，还差 {{size}}。腾出地方就自己接着取。",
         "sendAgain": "打不开了，要请对方再寄一次。",
         "program": "陌生人寄来的程序，不取。",
+        "fetchRests": "停在 {{part}}%，过后自己接着取。",
         "goneNoRoom": "已经取不到了：这台电脑放不下。",
         "fetchGone": "已经取不到了",
         "fetchFailed": "没取成，再试一次。",

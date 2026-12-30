@@ -134,6 +134,7 @@ const designFrames = frames([
   phone('phone-files-changed', '邮件 · 手机 · 没寄出：文件在传完之前改过了', files('changed')),
   phone('phone-files-card', '邮件 · 手机 · 给陌生人的信带着 1.4 GB：等你发送', files('card')),
   phone('phone-files-comes', '邮件 · 手机 · 来信的三个文件：到了的、正在取的、等你取的', files('comes')),
+  phone('phone-files-stopped', '邮件 · 手机 · 取到一半停了：会自己接着取', files('stopped')),
   phone('phone-files-cannot', '邮件 · 手机 · 取不了的：放不下、打不开了、陌生人的程序', files('cannot')),
   phone('phone-files-list', '邮件 · 手机 · 列表：正在传、停住、没寄出', { files: 'list' }),
   phone('phone-files-small', '邮件 · 最小的手机 · 很长的文件名', files('long'), { width: 320, height: 640 }),

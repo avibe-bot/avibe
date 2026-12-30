@@ -11428,6 +11428,7 @@
         "noRoom": "No room on this computer: {{size}} more is needed. It goes on by itself once there is.",
         "sendAgain": "It can no longer be opened. Ask them to send it again.",
         "program": "A stranger’s program is not fetched.",
+        "fetchRests": "Stopped at {{part}}%. It goes on by itself later.",
         "goneNoRoom": "No longer there to fetch: this computer had no room for it.",
         "fetchGone": "No longer available",
         "fetchFailed": "That did not work. Try again.",
