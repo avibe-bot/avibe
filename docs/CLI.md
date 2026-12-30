@@ -1468,9 +1468,9 @@ vibe outbox product --q 'report'
   line.
 - To take one back, use [`vibe send --withdraw`](#vibe-send). For a Bot with
   letters, outgoing letters share the same list, with an indented reason line
-  under `not delivered` and `not certain`. A letter to somebody
-  who is not in your user's contacts, or whose Avibe does not have this one in its own, ends as `left` (at avibe.bot): whether it was taken is never told, and only an
-  answer shows it (`answered`).
+  under `not delivered` and `not certain`. A letter to another Avibe
+  ends as `left` (at avibe.bot) unless each side has the other in its contacts:
+  whether it was taken is never told, and only an answer shows it (`answered`).
 
 ### `vibe agent run`
 
