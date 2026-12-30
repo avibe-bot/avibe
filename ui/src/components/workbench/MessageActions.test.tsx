@@ -197,12 +197,30 @@ describe('the bar of a message', () => {
     it('goes when the words he touched are out of view, or their bubble is gone', () => {
       boxes.bubble = long(-900);
       tap(186, 420);
-      boxes.bubble = long(-900 - 330);
+      boxes.bubble = long(-900 - 360);
       fireEvent.scroll(screen.getByTestId('chat'));
       expect(bar()).toBeNull();
       boxes.bubble = long(-900);
       tap(186, 420);
       screen.getByTestId('bubble').remove();
+      fireEvent.scroll(screen.getByTestId('chat'));
+      expect(bar()).toBeNull();
+    });
+
+    it('opens from a button at the very edge of the chat, whose middle is out of view', () => {
+      let sized = () => {};
+      vi.stubGlobal('ResizeObserver', class { constructor(told: () => void) { sized = told; } observe() {} disconnect() {} });
+      boxes.bubble = long(70);
+      tap(186, 90);
+      sized(); // As a browser does once, in the first frame.
+      expect(bar()).not.toBeNull();
+    });
+
+    it('goes when the marked words it is for are no longer there', () => {
+      boxes.bubble = long(-900);
+      boxes.line = { top: 400, bottom: 422, left: 40, right: 200 };
+      tap(60, 410, keyOf(WORDS));
+      screen.getByTestId('line').remove();
       fireEvent.scroll(screen.getByTestId('chat'));
       expect(bar()).toBeNull();
     });

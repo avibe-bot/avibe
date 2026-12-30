@@ -27,6 +27,8 @@ const EmojiCatalog = lazy(() => import('./bots/BotEmojiCatalog'));
 const FINGER = 56;
 /** A bubble's end no further from the finger than this has the bar outside it, and none of its words are covered. */
 const NEAR = 200;
+/** What was touched may be out of view by so much: a button at the edge can be pressed while its middle is not in view. */
+const SLIVER = 40;
 /** The press that closed the bar ends in a tap on the same bubble: that one opens nothing. */
 const SAME_TAP_MS = 600;
 const COPIED_MS = 800;
@@ -249,7 +251,7 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
     const x = last ? (own ? first.left : last.right) : Math.max(box.left, Math.min(at.x, box.right));
     el.style.top = `${top}px`;
     el.style.left = `${Math.max(chat.left + BAR_GAP, Math.min(chat.right - el.offsetWidth - BAR_GAP, x - el.offsetWidth / 2))}px`;
-    return touched.bottom >= chat.top && touched.top <= chat.bottom;
+    return (!words || Boolean(last)) && touched.bottom >= chat.top - SLIVER && touched.top <= chat.bottom + SLIVER;
   }, [at, bubble, scrollRef, words]);
   useLayoutEffect(() => void place(), [place]);
   // What the page does by itself takes the bar along with the words, until they are out of view: a tap takes the focus
