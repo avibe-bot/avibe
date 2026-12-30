@@ -6,13 +6,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
-import type {
-  AvaultAuthorizationStatus,
-  MacOSLoginSessionStatus,
-  RemoteAccessStatus,
-  RuntimeManager,
-  SystemCredentialsHealth,
-} from '@/context/ApiContext';
+import type { RemoteAccessStatus } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { hasDesktopClient } from '@/desktop/bridge';
 import { useDesktopClaimRequest } from '@/desktop/useDesktopClaimRequest';
@@ -36,8 +30,7 @@ import { deviceName } from './format';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
 import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
 import type {
-  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, ReachHeldState, ReachUnlockFailure,
-  ThisDeviceMeasure, ThisDeviceRoute,
+  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, ThisDeviceMeasure, ThisDeviceRoute,
 } from './types';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useNow } from './useNow';
@@ -46,51 +39,11 @@ import { useRebindOffered } from './useRebindOffered';
 import { claimProblem, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
 const REFRESH_MS = 30_000;
-const UNLOCK_POLL_MS = 1_500;
-/** Bound how long we wait after `attempt.state === 'succeeded'` for `/api/health` to leave `needs_mac_approval`. */
-const HEALTH_SETTLE_MAX_MS = 10_000;
 /** A follow reads again this long after the read before it answered: soon at first, then less often. */
 const FOLLOW_STEPS_MS = [2_000, 4_000, 8_000, 15_000];
 /** How long one thing is followed. After that the ordinary refresh is what reads. */
 const FOLLOW_FOR_MS = 120_000;
 const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null };
-
-const UNLOCK_FAILURE_REASONS = new Set<ReachUnlockFailure>([
-  'not_completed',
-  'timed_out',
-  'avault_missing',
-  'avault_upgrade_required',
-  'failed',
-]);
-
-function normalizeUnlockFailure(reason: string | null | undefined): ReachUnlockFailure {
-  return reason && UNLOCK_FAILURE_REASONS.has(reason as ReachUnlockFailure)
-    ? (reason as ReachUnlockFailure)
-    : 'failed';
-}
-
-const RECENT_UNLOCK_FAILURE_MS = 5 * 60_000;
-const CLOCK_SKEW_TOLERANCE_MS = 60_000;
-
-function isRecentFailedAttempt(
-  attempt: AvaultAuthorizationStatus['attempt'] | null | undefined,
-  remoteAccessSince?: string | null,
-): boolean {
-  if (attempt?.state !== 'failed' || !attempt.finished_at) return false;
-  const finishedMs = Date.parse(attempt.finished_at);
-  if (!Number.isFinite(finishedMs)) return false;
-  const ageMs = Date.now() - finishedMs;
-  if (ageMs < -CLOCK_SKEW_TOLERANCE_MS || ageMs > RECENT_UNLOCK_FAILURE_MS) return false;
-  if (remoteAccessSince) {
-    const sinceMs = Date.parse(remoteAccessSince);
-    if (Number.isFinite(sinceMs) && finishedMs < sinceMs - CLOCK_SKEW_TOLERANCE_MS) {
-      return false;
-    }
-  }
-  return true;
-}
-
-const CONNECTED_TUNNEL_STATES = new Set(['up', 'connected', 'slow', 'unsteady', 'optimizing']);
 const MemoDevicesPageView = memo(function MemoDevicesPageView({
   timeDisplayKey: _timeDisplayKey,
   ...props
@@ -142,17 +95,7 @@ export function DevicesPage() {
 
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null);
   const [statusRead, setStatusRead] = useState<'loading' | 'known' | 'unknown'>('loading');
-  const [credentialHealth, setCredentialHealth] = useState<SystemCredentialsHealth | null>(null);
-  const [loginSession, setLoginSession] = useState<MacOSLoginSessionStatus | null>(null);
-  const [unlocking, setUnlocking] = useState(false);
-  const unlockingRef = useRef(false);
-  const settleUntilRef = useRef<number | null>(null);
-  const prevRemoteAccessRef = useRef<SystemCredentialsHealth['remote_access']>(undefined);
-  const checkingRunningAuthRef = useRef(false);
-  const [unlockFailure, setUnlockFailure] = useState<ReachUnlockFailure | undefined>();
-  const [sessionOverride, setSessionOverride] = useState<'outside' | 'stale' | undefined>();
-  const [unlockedAt, setUnlockedAt] = useState<number | null>(null);
-  const pendingRestoredToast = useRef(false);
+  const [credentialsDamaged, setCredentialsDamaged] = useState(false);
   const [snapshot, setSnapshot] = useState<DevicesSnapshot>(EMPTY);
   const [listRead, setListRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const [activityRead, setActivityRead] = useState<'loading' | 'known' | 'unknown'>('loading');
@@ -161,7 +104,6 @@ export function DevicesPage() {
    *  connector with no connection yet is still registering, not lost. */
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const justStarted = startedAt !== null && now - startedAt < 60_000;
-  const justUnlocked = unlockedAt !== null && now - unlockedAt < 60_000;
   // Everything read so far, newest first, with the cursor that continues it. A refresh reads the
   // newest page again and joins it to what is already listed, so no entry between them is lost.
   const [feed, setFeed] = useState<{ items: DeviceActivity[]; cursor: string | null; extended: boolean }>({ items: [], cursor: null, extended: false });
@@ -200,57 +142,20 @@ export function DevicesPage() {
 
   const localOwner = !remote && owner;
 
-  const readLoginSession = useCallback(async () => {
-    if (!localOwner) return;
-    try {
-      const next = await api.loginSession();
-      if (alive.current && next) setLoginSession((prev) => keepIfEqual(prev, next));
-    } catch {
-      // Keep the last known login-session observation.
-    }
-  }, [localOwner]);
-
-  const applyCredentialHealth = useCallback((next: SystemCredentialsHealth | null) => {
-    if (!next) return;
-    const prevRemote = prevRemoteAccessRef.current;
-    prevRemoteAccessRef.current = next.remote_access;
-    setCredentialHealth((prev) => keepIfEqual(prev, next));
-    if (next.remote_access !== 'needs_mac_approval') {
-      // Treat ANY observed `needs_mac_approval -> ok` transition on this page as just-unlocked
-      // (whether unlock started from tray, macOS notification, top banner, or this card).
-      if ((prevRemote === 'needs_mac_approval' || unlockingRef.current) && next.remote_access === 'ok') {
-        setUnlockedAt(Date.now());
-        pendingRestoredToast.current = true;
-      }
-      settleUntilRef.current = null;
-      unlockingRef.current = false;
-      setUnlocking(false);
-      setUnlockFailure(undefined);
-      setSessionOverride(undefined);
-    } else if (settleUntilRef.current !== null && Date.now() >= settleUntilRef.current) {
-      settleUntilRef.current = null;
-      unlockingRef.current = false;
-      setUnlocking(false);
-    }
-    if (next.remote_access === 'outside_gui_session') {
-      void readLoginSession();
-    }
-  }, [readLoginSession]);
-
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
-    const [devices, remoteRead, healthRead] = await Promise.allSettled([
+    const [devices, remoteRead, damagedRead] = await Promise.allSettled([
       api.devices(language),
       reads ? api.status() : Promise.resolve(null),
-      localOwner ? api.health() : Promise.resolve(null),
+      localOwner ? api.remoteCredentialsDamaged() : Promise.resolve(false),
     ]);
     const read = remoteRead.status === 'fulfilled' && remoteRead.value && typeof remoteRead.value.paired === 'boolean' ? remoteRead.value : null;
     const result = { readable: read !== null, status: read };
     if (!current()) return result;
-    if (localOwner && healthRead.status === 'fulfilled' && healthRead.value) {
-      applyCredentialHealth(healthRead.value);
+    if (localOwner && damagedRead.status === 'fulfilled' && damagedRead.value !== null) {
+      setCredentialsDamaged(damagedRead.value);
     }
     if (devices.status === 'fulfilled') {
       setSnapshot((prev) => keepIfEqual(prev, devices.value));
@@ -315,7 +220,7 @@ export function DevicesPage() {
       setUnrecognizedChange((prev) => keepIfEqual(prev, nextUnrecognized));
     }
     return result;
-  }, [applyCredentialHealth, language, localOwner, owner, reads, t]);
+  }, [language, localOwner, owner, reads, t]);
 
   const onEnd = useCallback((end: ClaimEnd) => {
     if (end.state === 'bound' || end.code === 'already_bound') {
@@ -364,181 +269,10 @@ export function DevicesPage() {
   }, []);
   const { optimize, recovering, run: optimizeRoute } = useOptimizeRoute({ status, now, onStatus, refresh: load });
   const stableOptimize = useStableOptimizeState(optimize);
-  const applyAuthorizationStatus = useCallback((auth: AvaultAuthorizationStatus | null | undefined): boolean => {
-    if (!auth) {
-      settleUntilRef.current = null;
-      unlockingRef.current = false;
-      setUnlocking(false);
-      return false;
-    }
-    if (auth.attempt?.state === 'running') {
-      return true;
-    }
-    if (auth.attempt?.state === 'succeeded' || (!auth.attempt && auth.required === false)) {
-      setUnlockFailure(undefined);
-      setSessionOverride(undefined);
-      setUnlockedAt(Date.now());
-      pendingRestoredToast.current = true;
-      // Keep the unlocking state briefly while waiting for `/api/health` to leave `needs_mac_approval`
-      // so a 1–2 s controller lag never snaps the card back to "Paused".
-      settleUntilRef.current = Date.now() + HEALTH_SETTLE_MAX_MS;
-      return false;
-    }
-    settleUntilRef.current = null;
-    unlockingRef.current = false;
-    setUnlocking(false);
-    if (auth.attempt?.state === 'failed') {
-      const reason = auth.attempt.reason;
-      if (reason === 'no_gui_session') {
-        setUnlockFailure(undefined);
-        setSessionOverride('outside');
-        void readLoginSession();
-        return false;
-      }
-      if (reason === 'stale_login_session') {
-        setUnlockFailure(undefined);
-        setSessionOverride('stale');
-        void readLoginSession();
-        return false;
-      }
-      setUnlockFailure(normalizeUnlockFailure(reason));
-      return false;
-    }
-    if (auth.login_session_state === 'stale_login_session') {
-      setUnlockFailure(undefined);
-      setSessionOverride('stale');
-      void readLoginSession();
-      return false;
-    }
-    if (auth.login_session_state === 'no_gui_session' || auth.login_session_state === 'outside_gui_session') {
-      setUnlockFailure(undefined);
-      setSessionOverride('outside');
-      void readLoginSession();
-      return false;
-    }
-    return false;
-  }, [readLoginSession]);
-
-  const handleUnlockKeychain = useCallback(async () => {
-    if (!localOwner) return;
-    settleUntilRef.current = null;
-    setUnlockFailure(undefined);
-    setSessionOverride(undefined);
-    unlockingRef.current = true;
-    setUnlocking(true);
-    try {
-      const auth = await api.authorizeAvault();
-      if (!alive.current) return;
-      if (!applyAuthorizationStatus(auth)) {
-        await load();
-      }
-    } catch {
-      if (alive.current) {
-        settleUntilRef.current = null;
-        unlockingRef.current = false;
-        setUnlocking(false);
-        setUnlockFailure('failed');
-      }
-    }
-  }, [applyAuthorizationStatus, load, localOwner]);
-
-  useEffect(() => {
-    if (!unlocking || !localOwner) return undefined;
-    let stopped = false;
-    const poll = () => {
-      if (settleUntilRef.current !== null && Date.now() >= settleUntilRef.current) {
-        settleUntilRef.current = null;
-        unlockingRef.current = false;
-        setUnlocking(false);
-        void load();
-        return;
-      }
-      // Once the attempt succeeded, poll `/api/health` until it clears `needs_mac_approval`.
-      if (settleUntilRef.current === null) {
-        void api.avaultAuthorization()
-          .then((auth) => {
-            if (stopped || !alive.current) return;
-            if (!applyAuthorizationStatus(auth)) {
-              void load();
-            }
-          })
-          .catch(() => undefined);
-      }
-      void api.health()
-        .then((next) => {
-          if (stopped || !alive.current || !next) return;
-          const recovered = next.remote_access === 'ok';
-          applyCredentialHealth(next);
-          if (recovered) void load();
-        })
-        .catch(() => undefined);
-    };
-    const timer = window.setInterval(poll, UNLOCK_POLL_MS);
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-    };
-  }, [applyAuthorizationStatus, applyCredentialHealth, load, localOwner, unlocking]);
-
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
-  const remoteAccessHeldState = localOwner ? credentialHealth?.remote_access : undefined;
-  const held: ReachHeldState | undefined = remoteAccessHeldState === 'needs_reentry'
-    ? 'damaged'
-    : remoteAccessHeldState === 'outside_gui_session'
-      ? (loginSession?.state === 'stale_login_session' ? 'stale' : 'outside')
-      : remoteAccessHeldState === 'needs_mac_approval'
-        ? (sessionOverride ?? 'locked')
-        : undefined;
-
-  const remoteAccessSince = credentialHealth?.remote_access_since;
-  const checkRunningAuthorization = useCallback(() => {
-    if (!localOwner || unlockingRef.current || checkingRunningAuthRef.current) return;
-    checkingRunningAuthRef.current = true;
-    void api.avaultAuthorization()
-      .then((auth) => {
-        if (!alive.current || !auth) return;
-        if (auth.attempt?.state === 'running') {
-          unlockingRef.current = true;
-          setUnlocking(true);
-          return;
-        }
-        // Surface a recent failure (e.g. tray-triggered unlock that settled before Devices opened)
-        // or a live login-session block without replaying stale historical failures or a past success.
-        if (
-          isRecentFailedAttempt(auth.attempt, remoteAccessSince)
-          || auth.login_session_state === 'stale_login_session'
-          || auth.login_session_state === 'no_gui_session'
-          || auth.login_session_state === 'outside_gui_session'
-        ) {
-          applyAuthorizationStatus(auth);
-        }
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        checkingRunningAuthRef.current = false;
-      });
-  }, [applyAuthorizationStatus, localOwner, remoteAccessSince]);
-
-  // Join an unlock already started elsewhere (macOS notification click, tray menu, top banner)
-  // whether arriving on Settings · Devices or already open on it. Guarded only against overlapping
-  // in-flight checks so React StrictMode and later refreshes/reactivations work reliably.
-  useEffect(() => {
-    if (!localOwner || held !== 'locked' || unlocking) return undefined;
-    checkRunningAuthorization();
-    const stopReactivation = onPageReactivated(checkRunningAuthorization);
-    return () => {
-      stopReactivation();
-      checkingRunningAuthRef.current = false;
-    };
-  }, [checkRunningAuthorization, held, localOwner, unlocking]);
-  const runtimeManager: RuntimeManager | undefined = held === 'outside' || held === 'stale'
-    ? (loginSession?.runtime_manager ?? (credentialHealth?.desktop_managed ? 'desktop' : 'cli'))
-    : undefined;
-
+  const damaged = localOwner && credentialsDamaged;
   const startingStill = justStarted && Boolean(status) && (!status?.paired || !hostOf(status) || !(status.running || status.pid_state === 'unknown'));
-  const connecting = startingStill
-    || (justUnlocked && !held && Boolean(status?.enabled) && (!status?.running || tunnelFromStatus(status, now, true).state === 'connecting'))
-    || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted || justUnlocked).state === 'connecting');
+  const connecting = startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting');
   // An unbinding the instance carries on with is followed too, until it settles.
   const unbinding = snapshot.unbind?.state === 'unbinding';
   const following = recovering || connecting || unbinding;
@@ -678,20 +412,12 @@ export function DevicesPage() {
   const statusPidState = status?.pid_state;
   const statusDirectOn = status?.direct?.enabled === true && status.direct.state === 'running';
   const liveTunnel = status && (statusRunning || statusPidState === 'unknown')
-    ? tunnelFromStatus(status, now, justStarted || justUnlocked)
+    ? tunnelFromStatus(status, now, justStarted)
     : null;
   const liveTunnelState = liveTunnel?.state;
   const liveTunnelMs = liveTunnel?.ms;
   const flowLostHost = flow.lost?.host;
   const hasFlowLost = Boolean(flow.lost);
-
-  useEffect(() => {
-    if (!pendingRestoredToast.current) return;
-    if (!held && statusRunning && liveTunnelState && CONNECTED_TUNNEL_STATES.has(liveTunnelState)) {
-      pendingRestoredToast.current = false;
-      showToast(t('devices.reach.held.restoredToast'), 'success');
-    }
-  }, [held, liveTunnelState, showToast, statusRunning, t]);
 
   const reach = useMemo<Reach>((): Reach => {
     if (hasFlowLost) return { state: 'moved', host: flowLostHost };
@@ -707,44 +433,41 @@ export function DevicesPage() {
     // Binding is the owner's: anyone else is offered nothing on an instance that is not bound.
     // A damaged binding reads as not bound, but it is not the ordinary off state: binding from here
     // cannot recover it, so its own card comes first.
-    const unbound = !host || (!statusPaired && held !== 'damaged');
+    const unbound = !host || (!statusPaired && !damaged);
     if (unbound && !owner) return { state: 'unknown' };
     // An Avibe this computer's own record calls an organization's is not bound by a person's claim,
     // from here or from the App: the page says so and offers nothing.
     if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
     if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
-    const heldWhileEnabled = Boolean(held && statusEnabled);
-    const reconnectingAfterUnlock = Boolean(justUnlocked && !held && statusEnabled);
-    if (statusRunning || statusPidState === 'unknown' || heldWhileEnabled || reconnectingAfterUnlock) {
+    const damagedWhileEnabled = damaged && statusEnabled;
+    if (statusRunning || statusPidState === 'unknown' || damagedWhileEnabled) {
       return {
         state: 'on',
         host,
         // The owner's own account, where this session carries one (at the computer itself it does not).
         account: owner ? selfAccount : undefined,
-        tunnel: liveTunnelState ?? (reconnectingAfterUnlock ? 'connecting' : heldWhileEnabled ? 'down' : 'unknown'),
+        tunnel: liveTunnelState ?? (damagedWhileEnabled ? 'down' : 'unknown'),
         ms: liveTunnelMs,
         direct: statusDirectOn,
         busy: switching,
-        ...(held ? { held, runtimeManager, unlocking: held === 'locked' ? unlocking : undefined, unlockFailure: held === 'locked' ? unlockFailure : undefined } : {}),
+        ...(damaged ? { damaged: true } : {}),
       };
     }
     return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching };
   }, [
     claimIssue,
     claimRequest.requested,
+    damaged,
     desktopClient,
     flow.phase,
     flowLostHost,
     hasFlowLost,
-    held,
     host,
     instanceKind,
-    justUnlocked,
     liveTunnelMs,
     liveTunnelState,
     owner,
-    runtimeManager,
     selfAccount,
     startingStill,
     statusDirectOn,
@@ -754,8 +477,6 @@ export function DevicesPage() {
     statusRead,
     statusRunning,
     switching,
-    unlockFailure,
-    unlocking,
   ]);
 
   // An answer that never arrived says nothing about what happened: the page reads again and says
@@ -1132,7 +853,6 @@ export function DevicesPage() {
       onOpenAddress={handleOpenAddress}
       onOpenConnection={handleOpenConnection}
       onOpenRebind={handleOpenRebind}
-      onUnlockKeychain={handleUnlockKeychain}
       onThisComputerOnly={handleThisComputerOnly}
       onOpenDevice={handleOpenDevice}
       onCloseDevice={handleCloseDevice}

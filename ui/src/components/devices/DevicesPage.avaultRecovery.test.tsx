@@ -1,7 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { StrictMode } from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -85,7 +84,7 @@ function mountConnection(letters?: boolean) {
   );
 }
 
-describe('Remote access avault recovery · Devices & Connection', () => {
+describe('Remote access damaged binding · Devices & Connection', () => {
   const originalExecCommand = document.execCommand;
   const originalClipboard = navigator.clipboard;
 
@@ -108,16 +107,10 @@ describe('Remote access avault recovery · Devices & Connection', () => {
       healthConnected: false,
     });
     vi.spyOn(devicesApi, 'rebindOffered').mockResolvedValue(true);
-    vi.spyOn(devicesApi, 'loginSession').mockResolvedValue({
-      ok: true,
-      state: 'healthy',
-      runtime_manager: 'cli',
-    });
   });
 
   afterEach(() => {
     cleanup();
-    vi.useRealTimers();
     vi.restoreAllMocks();
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -126,427 +119,8 @@ describe('Remote access avault recovery · Devices & Connection', () => {
     document.execCommand = originalExecCommand;
   });
 
-  it('keeps toggle ON while Keychain is locked, runs the 1.5s unlock loop, shows Connecting, then fires one restored toast', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    let healthState: 'needs_mac_approval' | 'ok' = 'needs_mac_approval';
-    let tunnelStatus: Record<string, unknown> = {
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: false,
-      pid_state: 'none',
-      public_url: `https://${HOST}`,
-    };
-    vi.spyOn(devicesApi, 'status').mockImplementation(async () => tunnelStatus as never);
-    vi.spyOn(devicesApi, 'health').mockImplementation(async () => ({
-      state: healthState,
-      affected_platforms: [],
-      remote_access: healthState,
-    }));
-    const authorizeSpy = vi.spyOn(devicesApi, 'authorizeAvault').mockResolvedValue({
-      ok: true,
-      required: true,
-      detected_at: '2026-12-23T00:00:00Z',
-      attempt: { state: 'running', started_at: '2026-12-23T00:01:00Z' },
-    });
-    const pollSpy = vi.spyOn(devicesApi, 'avaultAuthorization').mockResolvedValueOnce({
-      ok: true,
-      required: true,
-      detected_at: '2026-12-23T00:00:00Z',
-      attempt: { state: 'running', started_at: '2026-12-23T00:01:00Z' },
-    }).mockResolvedValueOnce({
-      ok: true,
-      required: false,
-      detected_at: null,
-      attempt: { state: 'succeeded', started_at: '2026-12-23T00:01:00Z', finished_at: '2026-12-23T00:01:03Z' },
-    });
-
-    mountDevices();
-
-    expect(await screen.findByText(zh.devices.reach.held.statusLocked)).toBeTruthy();
-    expect(screen.getByText(zh.devices.reach.held.lockedLead)).toBeTruthy();
-    // Switch stays ON while paused.
-    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true');
-
-    const unlockButton = screen.getByRole('button', { name: zh.devices.reach.held.unlockAction });
-    fireEvent.click(unlockButton);
-
-    await waitFor(() => expect(authorizeSpy).toHaveBeenCalledTimes(1));
-    expect(await screen.findByText(zh.devices.reach.held.unlockingLead)).toBeTruthy();
-
-    // First 1.5s poll: still running.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_500);
-    });
-    expect(pollSpy).toHaveBeenCalledTimes(1);
-
-    // Second 1.5s poll: succeeded, health flips ok while tunnel is still starting (no connections yet).
-    healthState = 'ok';
-    tunnelStatus = {
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: true,
-      pid_state: 'cloudflared',
-      public_url: `https://${HOST}`,
-      tunnel_quality: {
-        state: 'unknown',
-        sampled_at: new Date().toISOString(),
-        ha_connections: 0,
-        recovery: { state: 'idle' },
-      },
-    };
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_500);
-    });
-    // Must say "正在连接…" instead of "连不上 Cloudflare".
-    expect(await screen.findByText(zh.devices.reach.connecting)).toBeTruthy();
-    expect(screen.queryByText(zh.devices.reach.down)).toBeNull();
-    expect(toasts.show).not.toHaveBeenCalled();
-
-    // Tunnel connects: card returns to good and fires one restored toast.
-    tunnelStatus = {
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: true,
-      pid_state: 'cloudflared',
-      public_url: `https://${HOST}`,
-      tunnel_quality: {
-        state: 'good',
-        sampled_at: new Date().toISOString(),
-        ha_connections: 4,
-        rtt_ms: { median: 85 },
-        recovery: { state: 'idle' },
-      },
-    };
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2_100);
-    });
-    await waitFor(() => expect(toasts.show).toHaveBeenCalledWith(zh.devices.reach.held.restoredToast, 'success'));
-    expect(toasts.show).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ['not_completed', zh.devices.reach.held.failureReason.not_completed],
-    ['timed_out', zh.devices.reach.held.failureReason.timed_out],
-    ['avault_missing', zh.devices.reach.held.failureReason.avault_missing],
-    ['avault_upgrade_required', zh.devices.reach.held.failureReason.avault_upgrade_required],
-    ['failed', zh.devices.reach.held.failureReason.failed],
-  ] as const)('maps unlock failure reason %s cleanly with Try again', async (reason, expectedText) => {
-    vi.spyOn(devicesApi, 'status').mockResolvedValue({
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: false,
-      pid_state: 'none',
-      public_url: `https://${HOST}`,
-    } as never);
-    vi.spyOn(devicesApi, 'health').mockResolvedValue({
-      state: 'needs_mac_approval',
-      affected_platforms: [],
-      remote_access: 'needs_mac_approval',
-    });
-    vi.spyOn(devicesApi, 'authorizeAvault').mockResolvedValue({
-      ok: true,
-      required: true,
-      detected_at: '2026-12-23T00:00:00Z',
-      attempt: { state: 'failed', reason },
-    });
-
-    mountDevices();
-    fireEvent.click(await screen.findByRole('button', { name: zh.devices.reach.held.unlockAction }));
-
-    expect(await screen.findByText(zh.devices.reach.held.failedLead)).toBeTruthy();
-    expect(screen.getByText(new RegExp(expectedText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))).toBeTruthy();
-    expect(screen.getByRole('button', { name: zh.devices.reach.held.tryAgain })).toBeTruthy();
-  });
-
-  it('switches locked card directly to outside/stale row with no button on no_gui_session / stale_login_session', async () => {
-    vi.spyOn(devicesApi, 'status').mockResolvedValue({
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: false,
-      pid_state: 'none',
-      public_url: `https://${HOST}`,
-    } as never);
-    vi.spyOn(devicesApi, 'health').mockResolvedValue({
-      state: 'needs_mac_approval',
-      affected_platforms: [],
-      remote_access: 'needs_mac_approval',
-    });
-    vi.spyOn(devicesApi, 'loginSession').mockResolvedValue({
-      ok: true,
-      state: 'stale_login_session',
-      runtime_manager: 'desktop',
-    });
-    vi.spyOn(devicesApi, 'authorizeAvault').mockResolvedValue({
-      ok: true,
-      required: true,
-      detected_at: '2026-12-23T00:00:00Z',
-      attempt: { state: 'failed', reason: 'stale_login_session' },
-    });
-
-    mountDevices();
-    fireEvent.click(await screen.findByRole('button', { name: zh.devices.reach.held.unlockAction }));
-
-    expect(await screen.findByText(zh.devices.reach.held.outsideLeadDesktop)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: zh.devices.reach.held.tryAgain })).toBeNull();
-    expect(screen.queryByRole('button', { name: zh.devices.reach.held.unlockAction })).toBeNull();
-  });
-
-  it('shows cli vs desktop step for outside_gui_session with no unlock button, and shows no headless row for plain_headless', async () => {
-    vi.spyOn(devicesApi, 'status').mockResolvedValue({
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: false,
-      pid_state: 'none',
-      public_url: `https://${HOST}`,
-    } as never);
-    vi.spyOn(devicesApi, 'health').mockResolvedValue({
-      state: 'outside_gui_session',
-      affected_platforms: [],
-      remote_access: 'outside_gui_session',
-    });
-    vi.spyOn(devicesApi, 'loginSession').mockResolvedValue({
-      ok: true,
-      state: 'outside_gui_session',
-      runtime_manager: 'cli',
-    });
-
-    const first = mountDevices();
-    expect(await screen.findByText(zh.devices.reach.held.statusOutside)).toBeTruthy();
-    expect(screen.getByText('vibe restart')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: zh.devices.reach.held.unlockAction })).toBeNull();
-    first.unmount();
-
-    // plain_headless: Devices page stays completely clean (no headless row).
-    vi.spyOn(devicesApi, 'status').mockResolvedValue({
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: true,
-      pid_state: 'cloudflared',
-      public_url: `https://${HOST}`,
-      tunnel_quality: { state: 'good', connections: 4, rtt_ms: 40, recovery: { state: 'idle' } },
-    } as never);
-    vi.spyOn(devicesApi, 'health').mockResolvedValue({
-      state: 'ok',
-      affected_platforms: [],
-      remote_access: 'ok',
-      remote_access_storage: 'plain_headless',
-    });
-
-    mountDevices();
-    expect(await screen.findByText(HOST)).toBeTruthy();
-    expect(screen.queryByText(zh.settings.remoteAccessStorage.description)).toBeNull();
-  });
-
-  it('holds unlocking state during post-unlock /api/health lag without snapping back to Paused', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    let healthPollsAfterSucceeded = 0;
-    let healthState: 'needs_mac_approval' | 'ok' = 'needs_mac_approval';
-    let tunnelStatus: Record<string, unknown> = {
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: false,
-      pid_state: 'none',
-      public_url: `https://${HOST}`,
-    };
-    vi.spyOn(devicesApi, 'status').mockImplementation(async () => tunnelStatus as never);
-    vi.spyOn(devicesApi, 'health').mockImplementation(async () => ({
-      state: healthState,
-      affected_platforms: [],
-      remote_access: healthState,
-    }));
-    vi.spyOn(devicesApi, 'avaultAuthorization').mockResolvedValue({
-      ok: true,
-      required: true,
-      detected_at: '2026-12-23T00:00:00Z',
-      attempt: null,
-    });
-    vi.spyOn(devicesApi, 'authorizeAvault').mockResolvedValue({
-      ok: true,
-      required: false,
-      detected_at: null,
-      attempt: { state: 'succeeded', started_at: '2026-12-23T00:01:00Z', finished_at: '2026-12-23T00:01:01Z' },
-    });
-
-    mountDevices();
-    fireEvent.click(await screen.findByRole('button', { name: zh.devices.reach.held.unlockAction }));
-
-    // Immediately after `succeeded`, /api/health still lags behind with `needs_mac_approval`:
-    // card MUST stay on "在这台 Mac 的屏幕上完成解锁", NOT snap back to "这台电脑仍然绑定着".
-    expect(await screen.findByText(zh.devices.reach.held.unlockingLead)).toBeTruthy();
-    expect(screen.queryByText(zh.devices.reach.held.lockedLead)).toBeNull();
-
-    // First 1.5s settle poll: health still lagging -> stays unlocking.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_500);
-      healthPollsAfterSucceeded += 1;
-    });
-    expect(healthPollsAfterSucceeded).toBe(1);
-    expect(screen.getByText(zh.devices.reach.held.unlockingLead)).toBeTruthy();
-
-    // Second 1.5s settle poll: health finally flips ok -> transitions cleanly to Connecting.
-    healthState = 'ok';
-    tunnelStatus = {
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: true,
-      pid_state: 'cloudflared',
-      public_url: `https://${HOST}`,
-      tunnel_quality: {
-        state: 'unknown',
-        sampled_at: new Date().toISOString(),
-        ha_connections: 0,
-        recovery: { state: 'idle' },
-      },
-    };
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_500);
-    });
-    expect(await screen.findByText(zh.devices.reach.connecting)).toBeTruthy();
-  });
-
-  it('joins an already-running unlock started elsewhere (e.g. macOS notification) and follows external recovery', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    let healthState: 'needs_mac_approval' | 'ok' = 'needs_mac_approval';
-    let tunnelStatus: Record<string, unknown> = {
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: false,
-      pid_state: 'none',
-      public_url: `https://${HOST}`,
-    };
-    vi.spyOn(devicesApi, 'status').mockImplementation(async () => tunnelStatus as never);
-    vi.spyOn(devicesApi, 'health').mockImplementation(async () => ({
-      state: healthState,
-      affected_platforms: [],
-      remote_access: healthState,
-    }));
-    vi.spyOn(devicesApi, 'avaultAuthorization').mockResolvedValue({
-      ok: true,
-      required: true,
-      detected_at: '2026-12-23T00:00:00Z',
-      attempt: { state: 'running', started_at: '2026-12-23T00:01:00Z' },
-    });
-
-    mountDevices();
-    // Without clicking anything on this page, it joins the running attempt directly.
-    expect(await screen.findByText(zh.devices.reach.held.unlockingLead)).toBeTruthy();
-
-    // External unlock completes -> health turns ok while tunnel is still starting.
-    healthState = 'ok';
-    tunnelStatus = {
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: true,
-      pid_state: 'cloudflared',
-      public_url: `https://${HOST}`,
-      tunnel_quality: {
-        state: 'unknown',
-        sampled_at: new Date().toISOString(),
-        ha_connections: 0,
-        recovery: { state: 'idle' },
-      },
-    };
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_500);
-    });
-    expect(await screen.findByText(zh.devices.reach.connecting)).toBeTruthy();
-    expect(screen.queryByText(zh.devices.reach.down)).toBeNull();
-
-    // Tunnel connects -> fires restored toast.
-    tunnelStatus = {
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: true,
-      pid_state: 'cloudflared',
-      public_url: `https://${HOST}`,
-      tunnel_quality: {
-        state: 'good',
-        sampled_at: new Date().toISOString(),
-        ha_connections: 4,
-        rtt_ms: { median: 55 },
-        recovery: { state: 'idle' },
-      },
-    };
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2_100);
-    });
-    await waitFor(() => expect(toasts.show).toHaveBeenCalledWith(zh.devices.reach.held.restoredToast, 'success'));
-  });
-
-  it('joins an external running unlock on an already-open Devices page under React StrictMode', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-    let authAttempt: { state: 'running'; started_at: string } | null = null;
-    vi.spyOn(devicesApi, 'status').mockResolvedValue({
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: false,
-      pid_state: 'none',
-      public_url: `https://${HOST}`,
-    } as never);
-    vi.spyOn(devicesApi, 'health').mockResolvedValue({
-      state: 'needs_mac_approval',
-      affected_platforms: [],
-      remote_access: 'needs_mac_approval',
-    });
-    vi.spyOn(devicesApi, 'avaultAuthorization').mockImplementation(async () => ({
-      ok: true,
-      required: true,
-      detected_at: '2026-12-23T00:00:00Z',
-      attempt: authAttempt,
-    }));
-
-    const capabilities = {
-      ...DENIED_INSTANCE_CAPABILITIES,
-      can_manage_instance: true,
-      is_instance_owner: true,
-    };
-    render(
-      <StrictMode>
-        <InstanceAuthorizationContext.Provider
-          value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities }}
-        >
-          <MemoryRouter initialEntries={['/settings/remote-access']}>
-            <Routes>
-              <Route path="/settings/remote-access" element={<DevicesPage />} />
-            </Routes>
-          </MemoryRouter>
-        </InstanceAuthorizationContext.Provider>
-      </StrictMode>,
-    );
-
-    // Already open while locked with no attempt yet.
-    expect(await screen.findByText(zh.devices.reach.held.lockedLead)).toBeTruthy();
-
-    // User triggers unlock externally (tray / notification) and returns to the page.
-    authAttempt = { state: 'running', started_at: '2026-12-23T00:02:00Z' };
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-
-    expect(await screen.findByText(zh.devices.reach.held.unlockingLead)).toBeTruthy();
-  });
-
   // A lost tunnel token reference reads as not paired; the damaged card still comes first.
-  it.each([true, false])('renders verbatim damaged copy on Devices card and navigates to Connection #rebind (paired=%s)', async (paired) => {
+  it.each([true, false])('renders damaged copy on Devices card and navigates to Connection #rebind (paired=%s)', async (paired) => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
@@ -555,17 +129,13 @@ describe('Remote access avault recovery · Devices & Connection', () => {
       pid_state: 'none',
       public_url: `https://${HOST}`,
     } as never);
-    vi.spyOn(devicesApi, 'health').mockResolvedValue({
-      state: 'needs_reentry',
-      affected_platforms: [],
-      remote_access: 'needs_reentry',
-    });
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
 
     mountDevices();
     expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
     expect(screen.getByText(zh.devices.reach.held.damagedLead)).toBeTruthy();
     expect(screen.getByText(zh.devices.reach.held.damagedBody)).toBeTruthy();
-    expect(screen.queryByText(/这不是钥匙串锁着/)).toBeNull();
+    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true');
 
     fireEvent.click(screen.getByRole('button', { name: zh.devices.reach.held.damagedAction }));
     await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/settings/remote-access/connection#rebind'));
@@ -671,65 +241,5 @@ describe('Remote access avault recovery · Devices & Connection', () => {
     expect(await screen.findByText(said(en.devices.rebind.asNew.damagedLead))).toBeTruthy();
     expect(listMailboxes).toHaveBeenCalledTimes(1);
     expect(screen.getByText(said(en.devices.unbind.lostLetters))).toBeTruthy();
-  });
-
-  it('surfaces a recent completed tray-unlock failure on arrival and ignores stale historical failures', async () => {
-    const now = Date.now();
-    vi.spyOn(devicesApi, 'status').mockResolvedValue({
-      ok: true,
-      enabled: true,
-      paired: true,
-      running: false,
-      pid_state: 'none',
-      public_url: `https://${HOST}`,
-    } as never);
-    vi.spyOn(devicesApi, 'health').mockResolvedValue({
-      state: 'needs_mac_approval',
-      affected_platforms: [],
-      remote_access: 'needs_mac_approval',
-      remote_access_since: new Date(now - 60_000).toISOString(),
-    });
-    const authSpy = vi.spyOn(devicesApi, 'avaultAuthorization').mockResolvedValue({
-      ok: true,
-      required: true,
-      detected_at: new Date(now - 60_000).toISOString(),
-      attempt: {
-        state: 'failed',
-        reason: 'avault_upgrade_required',
-        started_at: new Date(now - 5_000).toISOString(),
-        finished_at: new Date(now - 2_000).toISOString(),
-      },
-    });
-
-    mountDevices();
-    expect(await screen.findByText(zh.devices.reach.held.failedLead)).toBeTruthy();
-    expect(
-      screen.getByText(
-        new RegExp(zh.devices.reach.held.failureReason.avault_upgrade_required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
-      ),
-    ).toBeTruthy();
-    expect(screen.getByRole('button', { name: zh.devices.reach.held.tryAgain })).toBeTruthy();
-
-    cleanup();
-    authSpy.mockResolvedValue({
-      ok: true,
-      required: true,
-      detected_at: new Date(now - 60_000).toISOString(),
-      attempt: {
-        state: 'failed',
-        reason: 'avault_missing',
-        started_at: new Date(now - 10 * 60_000 - 5_000).toISOString(),
-        finished_at: new Date(now - 10 * 60_000).toISOString(),
-      },
-    });
-
-    mountDevices();
-    expect(await screen.findByText(zh.devices.reach.held.lockedLead)).toBeTruthy();
-    expect(screen.queryByText(zh.devices.reach.held.failedLead)).toBeNull();
-    expect(
-      screen.queryByText(
-        new RegExp(zh.devices.reach.held.failureReason.avault_missing.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
-      ),
-    ).toBeNull();
   });
 });

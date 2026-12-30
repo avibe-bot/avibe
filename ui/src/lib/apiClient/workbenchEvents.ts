@@ -138,19 +138,13 @@ export function createWorkbenchEventsController(
     recordAccessDigest(reader, digest);
   };
 
-  const SESSION_EXPECTED_BLOCK_CODES = [
-    'remote_access_credentials_locked',
-    'remote_access_outside_gui_session',
-    'remote_access_credentials_corrupt',
-  ] as const;
-
   const readAuthSession = async ({ quiet = false }: { quiet?: boolean } = {}): Promise<SessionInfo> => {
     const payload: unknown = quiet
       ? await apiFetch('/api/session').then((res) => {
         if (!res.ok) throw new Error(`Request failed: /api/session (${res.status})`);
         return res.json();
       })
-      : await transport.getJson('/api/session', { expectedCodes: SESSION_EXPECTED_BLOCK_CODES });
+      : await transport.getJson('/api/session');
     const session = normalizeSessionInfo(payload);
     if (quiet) {
       const shown = getShownExperiments();

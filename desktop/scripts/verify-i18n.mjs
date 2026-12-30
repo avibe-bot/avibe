@@ -96,8 +96,6 @@ const notificationKeys = [
   'answerRequested.title',
   'approvalRequested.body',
   'approvalRequested.title',
-  'remoteAccessPaused.body',
-  'remoteAccessPaused.title',
   'runCanceled.body',
   'runCanceled.title',
   'runFailed.body',

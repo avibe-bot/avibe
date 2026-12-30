@@ -1,9 +1,6 @@
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { apiFetch } from '../lib/apiFetch';
-import type { RuntimeManager } from '../lib/apiClient/types';
-import { onPageReactivated } from '../lib/pageActivity';
 import { copyTextToClipboard } from '../lib/utils';
 import { readClaimMarker } from './devices/claimFlow';
 import { Button } from './ui/button';
@@ -15,58 +12,13 @@ const OpenNewAddress = lazy(() =>
     import('./devices/OpenNewAddress').then((m) => ({ default: m.OpenNewAddress })),
 );
 
-const AUTO_REPROBE_INTERVAL_MS = 15_000;
-const AUTO_REPROBE_CODES = new Set([
-    'remote_access_credentials_locked',
-    'remote_access_outside_gui_session',
-]);
-// The page's own words give these reasons; the code goes to the console only.
-const CODES_SAID_IN_WORDS = new Set([...AUTO_REPROBE_CODES, 'remote_access_credentials_corrupt']);
-
 // ui/design: chrome/access-blocked, remote-access/avault-recovery/blocked*.
 // Shown when the server is up but refuses to open Avibe at this address: it names
 // the ways on instead of stranding the person in the setup wizard. An open page
-// reaches it when the address it was loaded from stops opening Avibe, or while
-// remote access credentials on the host Mac are locked, outside the desktop
-// session, or damaged.
-export const AccessBlocked = ({
-    code,
-    runtimeManager,
-    onRecovered,
-}: {
-    code: string | null;
-    runtimeManager?: RuntimeManager;
-    onRecovered?: () => void;
-}) => {
+// reaches it when the address it was loaded from stops opening Avibe, or when
+// the saved binding on the host computer is damaged or missing.
+export const AccessBlocked = ({ code }: { code: string | null }) => {
     const { t } = useTranslation();
-    const shouldReprobe = Boolean(code && AUTO_REPROBE_CODES.has(code));
-
-    useEffect(() => {
-        if (!shouldReprobe) return undefined;
-        let cancelled = false;
-        let inFlight = false;
-        const probe = () => {
-            if (cancelled || inFlight || document.visibilityState !== 'visible') return;
-            inFlight = true;
-            void apiFetch('/api/session', { cache: 'no-store' })
-                .then((res) => {
-                    if (cancelled || !res.ok) return;
-                    if (onRecovered) onRecovered();
-                    else window.location.reload();
-                })
-                .catch(() => undefined)
-                .finally(() => {
-                    inFlight = false;
-                });
-        };
-        const timer = window.setInterval(probe, AUTO_REPROBE_INTERVAL_MS);
-        const stopReactivation = onPageReactivated(probe);
-        return () => {
-            cancelled = true;
-            window.clearInterval(timer);
-            stopReactivation();
-        };
-    }, [onRecovered, shouldReprobe]);
 
     // This browser turned remote access on from a private-network address a moment ago: binding
     // succeeded, and that is why this address stopped opening Avibe. Say so, with the way on. The
@@ -84,33 +36,18 @@ export const AccessBlocked = ({
         );
     }
 
-    const copy = code === 'remote_access_credentials_locked'
+    const corrupt = code === 'remote_access_credentials_corrupt';
+    const copy = corrupt
         ? {
-            title: t('accessBlocked.remoteCredentialsLocked.title'),
-            body: t('accessBlocked.remoteCredentialsLocked.body'),
-            hint: t('accessBlocked.remoteCredentialsLocked.hint'),
+            title: t('accessBlocked.remoteCredentialsCorrupt.title'),
+            body: t('accessBlocked.remoteCredentialsCorrupt.body'),
+            hint: t('accessBlocked.remoteCredentialsCorrupt.hint'),
         }
-        : code === 'remote_access_outside_gui_session'
-            ? {
-                title: t('accessBlocked.remoteOutsideGuiSession.title'),
-                body: t('accessBlocked.remoteOutsideGuiSession.body'),
-                hint: t(
-                    runtimeManager === 'desktop'
-                        ? 'accessBlocked.remoteOutsideGuiSession.hintDesktop'
-                        : 'accessBlocked.remoteOutsideGuiSession.hintCli',
-                ),
-            }
-            : code === 'remote_access_credentials_corrupt'
-                ? {
-                    title: t('accessBlocked.remoteCredentialsCorrupt.title'),
-                    body: t('accessBlocked.remoteCredentialsCorrupt.body'),
-                    hint: t('accessBlocked.remoteCredentialsCorrupt.hint'),
-                }
-                : {
-                    title: t('accessBlocked.title'),
-                    body: t('accessBlocked.body'),
-                    hint: t('accessBlocked.hint'),
-                };
+        : {
+            title: t('accessBlocked.title'),
+            body: t('accessBlocked.body'),
+            hint: t('accessBlocked.hint'),
+        };
 
     return (
         <main className="min-h-screen flex items-center justify-center bg-bg text-text p-4">
@@ -121,7 +58,7 @@ export const AccessBlocked = ({
                 </CardHeader>
                 <CardContent className="space-y-4">
                     <p className="text-sm text-muted">{copy.hint}</p>
-                    {code && !CODES_SAID_IN_WORDS.has(code) ? (
+                    {code && !corrupt ? (
                         <p className="text-xs text-muted font-mono">{t('accessBlocked.code', { code })}</p>
                     ) : null}
                     <Button onClick={() => window.location.reload()}>{t('accessBlocked.retry')}</Button>

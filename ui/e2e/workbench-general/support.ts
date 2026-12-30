@@ -127,10 +127,6 @@ export async function serveProduct(page: Page, lang: Lang = 'en') {
     json: { todos: [], struck_today: [], server_time: new Date().toISOString() },
   }));
   await page.route('**/api/keeps', (route) => route.fulfill({ json: { keeps: [] } }));
-  // The shell reads credential health for the remote-access paused notice: healthy.
-  await page.route('**/api/health', (route) => route.fulfill({
-    json: { ok: true, system_credentials: { state: 'ok', affected_platforms: [], remote_access: 'ok' } },
-  }));
   // The service badge polls the bare `/status`, not an `/api` path.
   await page.route('**/status', (route) => route.fulfill({ json: { state: 'running' } }));
   await page.route('**/api/version**', (route) => route.fulfill({
