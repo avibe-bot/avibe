@@ -11,6 +11,7 @@ Two directions, one owner each:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import re
@@ -31,6 +32,7 @@ from core.agent_core.messages import (
     WebFetchRecord,
     HostedSource,
     HostedToolBlock,
+    TextBlock,
     ToolCallBlock,
 )
 from core.agent_core.tools.read import MAX_INLINE_IMAGE_BYTES
@@ -376,6 +378,20 @@ def reported_cost(usage: Any) -> Optional[HostedCost]:
 # --- rendering (§3.4, §4.4, §5) --------------------------------------------------------------------------------
 
 
+SearchPassages = Mapping[str, str]
+
+
+def search_passages(answer: AssistantMessage) -> SearchPassages:
+    """One answer only. Later turns must never change the bytes of an earlier search."""
+    passages: dict[str, dict[str, None]] = {}
+    for block in answer.content:
+        if isinstance(block, TextBlock):
+            for item in block.citations or ():
+                if item.cited_text and item.cited_text.strip():
+                    passages.setdefault(item.url, {})[item.cited_text] = None
+    return {url: " … ".join(texts) for url, texts in passages.items()}
+
+
 def record_text(
     tool: str,
     record: HostedRecord | WebFetchRecord,
@@ -384,6 +400,7 @@ def record_text(
     further_queries: Sequence[str] = (),
     notes: Sequence[str] = (),
     cited: Sequence[HostedSource] = (),
+    passages: SearchPassages | None = None,
     speaks_by_send: bool = False,
 ) -> str:
     """The model-facing text of one finished hosted call: its status line first, then everything it carries.
@@ -406,12 +423,24 @@ def record_text(
     if further_queries:
         lines.append("Also searched: " + "; ".join(json.dumps(item, ensure_ascii=False) for item in further_queries))
     lines.extend(notes)
-    lines.extend(_numbered(record.sources))
+    sources = record.sources
+    # Only portable history supplies passages (possibly none), never a fresh proxy result.
+    explain = (passages is not None and tool == "web_search" and record.status == "completed"
+               and bool(sources) and not any(source.snippet for source in sources))
+    if explain and passages:
+        sources = tuple(replace(source, snippet=passages.get(source.url)) for source in sources)
+    lines.extend(_numbered(sources))
     for image in record.images or ():
         lines.extend(_image_lines(image, speaks_by_send=speaks_by_send))
     if cited:
         lines.append("Posts cited in the answer:")
         lines.extend(_numbered(cited))
+    if explain:
+        lines.append(
+            "You read extracts of these pages then; only the passages you cited are kept here."
+            if any(source.snippet for source in sources)
+            else "You read extracts of these pages then; they are not kept here."
+        )
     if record.status == "completed" and not record.sources and not record.images and not cited and not notes:
         lines.append("No results were returned.")
     return "\n".join(lines)
@@ -506,15 +535,16 @@ def _unit(block: HostedToolBlock) -> tuple[dict[str, Any], tuple[str, ...]]:
 
 
 def _unit_text(
-    block: HostedToolBlock, *, cited: Sequence[HostedSource], pending: str, speaks_by_send: bool = False,
+    block: HostedToolBlock, *, cited: Sequence[HostedSource], passages: SearchPassages, pending: str | None,
+    speaks_by_send: bool = False,
 ) -> str:
     """The text one hosted call goes back as, in either portable form: ``pending`` for a call cut off with its turn,
     else its record with every line attached to it."""
 
-    if block.record.status == "pending":
-        return pending
     arguments, notes = _unit(block)
     query = arguments.get("query") or arguments.get("prompt")
+    if block.record.status == "pending":
+        return pending if pending is not None else f"[{block.tool}: {json.dumps(query, ensure_ascii=False)}] (no result)"
     further = (block.action.queries or ())[1:]
     return record_text(
         block.tool,
@@ -523,21 +553,7 @@ def _unit_text(
         further_queries=further,
         notes=notes,
         cited=cited,
-        speaks_by_send=speaks_by_send,
-    )
-
-
-def in_place_text(
-    block: HostedToolBlock, *, cited: Sequence[HostedSource] = (), speaks_by_send: bool = False,
-) -> str:
-    """A hosted call replaced in place by one text block (§4.4); its status always shows."""
-
-    arguments, _ = _unit(block)
-    query = arguments.get("query") or arguments.get("prompt")
-    return _unit_text(
-        block,
-        cited=cited,
-        pending=f"[{block.tool}: {json.dumps(query, ensure_ascii=False)}] (no result)",
+        passages=passages,
         speaks_by_send=speaks_by_send,
     )
 
@@ -558,7 +574,7 @@ def portable_hosted(
     *,
     in_flight: bool,
     interrupted: str,
-    parallel_group: bool = False,
+    deferred: Mapping[str, SearchPassages] | None = None,
     omit_pending: bool = False,
     speaks_by_send: bool = False,
 ) -> dict[int, PortableHosted]:
@@ -570,8 +586,8 @@ def portable_hosted(
     * otherwise a synthetic same-named call and its result.
 
     The posts the answer cites are listed once, on its first call that was not cut off, whichever form it takes.
-    ``interrupted`` is the result of a synthetic call cut off with its turn. A deferred mixed ``parallel_group``
-    is rendered intact by the caller, so calls after a client call can also be synthetic without splitting it.
+    ``interrupted`` is the result of a synthetic call cut off with its turn. A ``deferred`` group carries the
+    completing answer's passages by call ID and stays parallel even after a client call.
     ``omit_pending`` selects the portable mixed-group or payload-refusal repair: an unexecuted pending call is omitted
     rather than represented by Avibe-authored ``no result`` text. Completed, failed and incomplete records retain
     their portable result semantics.
@@ -581,23 +597,25 @@ def portable_hosted(
     summary = message.hosted_summary
     owner = next((block for block in blocks if block.record.status != "pending"), None)
     plan: dict[int, PortableHosted] = {}
+    passages = search_passages(message) if blocks else {}
     in_place = in_flight
     for block in message.content:
         if not isinstance(block, HostedToolBlock):
-            in_place = in_place or (not parallel_group and isinstance(block, ToolCallBlock))
+            in_place = in_place or (not deferred and isinstance(block, ToolCallBlock))
             continue
         cited = summary.cited_sources if summary is not None and block is owner else ()
         if omit_pending and block.record.status == "pending":
             plan[id(block)] = PortableHosted("omit")
             continue
+        text = _unit_text(
+            block, cited=cited, passages=deferred.get(block.id, passages) if deferred else passages,
+            pending=None if in_place else interrupted, speaks_by_send=speaks_by_send,
+        )
         if in_place:
-            plan[id(block)] = PortableHosted(
-                "in_place", text=in_place_text(block, cited=cited, speaks_by_send=speaks_by_send)
-            )
+            plan[id(block)] = PortableHosted("in_place", text=text)
             continue
         arguments, _ = _unit(block)
         failed = block.record.status in ("failed", "incomplete", "pending")
-        text = _unit_text(block, cited=cited, pending=interrupted, speaks_by_send=speaks_by_send)
         plan[id(block)] = PortableHosted("call", block.tool, arguments, text, failed)
     return plan
 

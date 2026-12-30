@@ -14,7 +14,7 @@ cross-provider history tests (MIT).
 | Tool result | kept | `tool_call_id` rewritten through the same id map |
 | Image in a user or tool-result message | kept | kept if the target model accepts images, else `[image: <name or mime>]` |
 | Hosted tool block (`hosted_tool`) | when the target hop is `native.source_id`, its origin equals the message's `origin`, and its current replay evidence is positive (`HopResolution.hosted_tools[tool].replay`): `native.payload` verbatim, in place; otherwise as a different origin. | a synthetic call to the same-named tool, plus its result, both rendered from the block's `action` and `record` by the one record-to-text function under the per-action rules of `../vibey-hosted-tools.md` §5. A `failed` or `incomplete` record is an error result (`is_error`, or a leading `[<tool> failed: <error>]` where the protocol has no flag). A `pending` record is the interrupted-call result below. The assistant message is split around the pair. |
-| Text block `citations` | not sent | not sent |
+| Text block `citations` | no citation objects | no citation objects; portable `web_search` can use exact-URL `cited_text` as snippets (§5 of `../vibey-hosted-tools.md`) |
 | Tool result with `hosted` (a proxied hosted call) | kept, as any tool result | kept, as any tool result |
 
 **Reader compatibility.** Deserialization does not require the current hosted-tool registry to read stored history.

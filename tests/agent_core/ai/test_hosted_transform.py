@@ -2,8 +2,8 @@
 
 Until native replay is authorized, every hosted call goes back in portable form. A finished response's calls become
 synthetic same-named calls and results, splitting the assistant message around them, with one record-to-text
-function writing every result. A response its turn is still waiting on keeps each call in place as text. Citations
-are never sent.
+function writing every result. A response its turn is still waiting on keeps each call in place as text. Citation
+objects are never sent, but cited passages can supply missing search snippets.
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ from core.agent_core.messages import (
     ToolCallBlock,
     ToolResultMessage,
     UserMessage,
+    message_from_dict,
+    message_to_dict,
 )
 
 XAI = Origin("xai", "openai_responses", "grok-4.6")
@@ -180,6 +182,37 @@ def _transformed(*history):
     return list(transform_messages(history, target=Origin("anthropic", "anthropic", "claude-opus-5-5")))
 
 
+def test_portable_search_passages_belong_only_to_the_answer_and_matching_sources():
+    """MH-HOSTED-VIBEY-003: neither a different prefix nor a later citation can change a kept record."""
+    a, b, c = (HostedSource(f"https://{name}.test") for name in "abc")
+
+    def search(name, *sources):
+        return _hosted(name, "web_search", HostedAction("search", queries=(name,)),
+                       HostedRecord(status="completed", sources=sources))
+
+    quote = Citation(a.url, cited_text="12 kg")
+    answer = _response(
+        search("one", b, a), search("two", c), search("already", a, RELEASES),
+        TextBlock("first", citations=(quote, Citation(b.url, cited_text="10 kg"))),
+        TextBlock("second", citations=(quote, Citation(a.url, cited_text="per pair"),
+                                      Citation(c.url, cited_text=" "), Citation(c.url + "/", cited_text="other page"))),
+    )
+    other = AssistantMessage((TextBlock("elsewhere", citations=(Citation(a.url, cited_text="other turn"),)),), XAI, "stop")
+    expected = [
+        '[web_search: "one"]\n1. https://b.test\n   10 kg\n2. https://a.test\n   12 kg … per pair\n'
+        'You read extracts of these pages then; only the passages you cited are kept here.',
+        '[web_search: "two"]\n1. https://c.test\nYou read extracts of these pages then; they are not kept here.',
+        '[web_search: "already"]\n1. https://a.test\n2. Releases\n   https://github.com/router-for-me/CLIProxyAPI/releases\n'
+        '   v8.0.27 was released on October 12.\n   Published: 1 day ago',
+    ]
+    saved = message_to_dict(answer)
+    restored = message_from_dict(saved)
+    for history in ((answer,), (other, _follow_up(), restored), (restored, _follow_up(), other)):
+        results = [m.content[0].text.encode() for m in _transformed(*history) if isinstance(m, ToolResultMessage)]
+        assert results == [text.encode() for text in expected]
+    assert message_to_dict(answer) == saved
+
+
 def test_a_refused_pending_hosted_call_is_omitted_without_touching_signed_thinking():
     target = Origin("anthropic", "anthropic", "claude-opus-5-5")
     pending = _hosted("ws_pending", "web_search", HostedAction("search", queries=("q",)), HostedRecord(status="pending"))
@@ -319,7 +352,9 @@ async def test_parallel_deferred_group_keeps_unfinished_pending_call_as_syntheti
     target = Origin("anthropic", "anthropic", "claude-opus-5-5")
     client = ToolCallBlock("client", "read", {})
     pending_a = _deferred_hosted("pending_a", completed=False)
-    completed = _deferred_hosted("pending_a", completed=True)
+    completed = replace(_deferred_hosted("pending_a", completed=True), record=HostedRecord(
+        status="completed", sources=(HostedSource("https://a.test"),),
+    ))
     unfinished = _deferred_hosted("pending_b", completed=False)
     first = AssistantMessage(
         (client, pending_a, unfinished),
@@ -330,7 +365,8 @@ async def test_parallel_deferred_group_keeps_unfinished_pending_call_as_syntheti
         transcript_row_id="legacy-parallel",
     )
     continuation = AssistantMessage(
-        (completed,), target, "stop", hosted_summary=HostedSummary(), source_identity="identity"
+        (completed, TextBlock("answer", citations=(Citation("https://a.test", cited_text="12 kg"),))),
+        target, "stop", hosted_summary=HostedSummary(), source_identity="identity"
     )
     endpoint = ModelEndpoint(
         "anthropic", "http://hub.invalid/vibey/v1", target.model, "hub-token", provider="anthropic",
@@ -348,6 +384,9 @@ async def test_parallel_deferred_group_keeps_unfinished_pending_call_as_syntheti
     assert {block["id"] for block in assistant["content"]} == {"client", "pending_a", "pending_b"}
     result_ids = [block["tool_use_id"] for block in wire.body["messages"][2]["content"]]
     assert result_ids == ["pending_a", "pending_b", "client"]
+    assert wire.body["messages"][2]["content"][0]["content"][0]["text"].endswith(
+        "https://a.test\n   12 kg\nYou read extracts of these pages then; only the passages you cited are kept here."
+    )
     unfinished_result = next(
         block for block in wire.body["messages"][2]["content"] if block["tool_use_id"] == "pending_b"
     )
