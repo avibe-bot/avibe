@@ -579,6 +579,10 @@ export function createFriendsClient() {
     blockFriend: async (id: string) => {
       await postParsed('/api/mail/friends/block', { id }, (raw) => (isRecord(raw) ? true : null));
     },
+    /** A stranger's letter, shown to the Avibe team. Before or after its writer is blocked; the same letter again is the same report. */
+    reportLetter: async (id: string) => {
+      await postParsed('/api/mail/friends/report', { id }, (raw) => (isRecord(raw) && raw.reported === true ? true : null));
+    },
     unblockFriend: async (id: string) => {
       await postParsed('/api/mail/friends/unblock', { id }, (raw) => (isRecord(raw) ? true : null));
     },

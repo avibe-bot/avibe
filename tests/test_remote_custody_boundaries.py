@@ -201,28 +201,26 @@ def test_cold_certificate_poll_and_cli_writers(paired, monkeypatch):
 def test_schedule_rejects_warm_agent_success_when_direct_access_fails(paired, monkeypatch):
     saved = seal(paired)
     system.require_remote_access(saved)
-    monkeypatch.setattr(api, 'macos_login_session_state', lambda: 'healthy')
-    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
 
-    def deny(key, envelope):
-        raise api.AvaultAuthorizationRequiredError('fixture')
+    def deny(key, envelope, **store):
+        raise api.AvaultError('fixture')
 
     monkeypatch.setattr(api, 'avault_system_unseal', deny)
     monkeypatch.setattr(supervisor.subprocess, 'Popen', lambda *a, **kw: pytest.fail('spawned despite refusal'))
     result = supervisor._schedule_restart_locked(delay_seconds=0, vibe_path=None, trigger='upgrade', scope='all',
                                                 prepare_show_runtime=False, python_executable=None)
-    assert result['ok'] is False and result['code'] == 'remote_access_credentials_locked'
+    assert result['ok'] is False and result['reason'] == 'avault_unavailable'
 
 
-def test_only_enabled_and_recoverable_session_faults_block_restart(paired, monkeypatch):
+def test_only_enabled_and_recoverable_faults_block_restart(paired, monkeypatch):
     saved = seal(paired)
-    monkeypatch.setattr(api, 'macos_login_session_state', lambda: 'healthy')
-    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
-    monkeypatch.setattr(api, 'avault_system_unseal', lambda *a: (_ for _ in ()).throw(api.AvaultError('invalid envelope')))
+    failure = 'invalid envelope'
+    monkeypatch.setattr(api, 'avault_system_unseal', lambda *a, **kw: (_ for _ in ()).throw(api.AvaultError(failure)))
     assert supervisor.remote_restart_refusal() is None
+    failure = 'system credential transport unavailable'
+    assert supervisor.remote_restart_refusal()['ok'] is False
     saved.remote_access.vibe_cloud.enabled = False
     saved.save()
-    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: True)
     assert supervisor.remote_restart_refusal() is None
 
 
@@ -238,9 +236,12 @@ def test_upgrade_requires_live_service_proof_and_matching_generation(paired, mon
     monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: True)
     monkeypatch.setattr(internal_client, 'health_identity_sync', lambda: identity)
 
+    direct = api.avault_system_unseal
+    monkeypatch.setattr(api, 'avault_system_unseal', lambda *a, **kw: (_ for _ in ()).throw(api.AvaultError('fixture')))
+
     def proof(generation):
         with monkeypatch.context() as service:
-            service.setattr(supervisor, 'outside_desktop_session', lambda: False)
+            service.setattr(api, 'avault_system_unseal', direct)
             assert not supervisor.handover_ready('wrong')
             return supervisor.handover_ready(generation)
 

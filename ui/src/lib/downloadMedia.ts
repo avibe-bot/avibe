@@ -39,6 +39,7 @@ const MIME_EXT: Record<string, string> = {
   'image/svg+xml': 'svg',
   'image/avif': 'avif',
   'image/heic': 'heic',
+  'image/heif': 'heif',
   'application/pdf': 'pdf',
 };
 

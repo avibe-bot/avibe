@@ -7,7 +7,7 @@ vibe              # vibe start 的别名
 vibe start        # 按需启动 Avibe（打开 Web UI）
 vibe start --no-open-browser  # 启动/复用 Avibe，但不打开浏览器
 vibe status       # 查看服务状态
-vibe remote       # 绑定这台电脑，开启远程访问
+vibe remote       # 引导式配置 Avibe Cloud 远程访问
 vibe screenshot   # 截取本机桌面截图
 vibe stop         # 停止所有服务
 ```
@@ -51,7 +51,7 @@ vibe stop         # 停止所有服务
 - **运维命令**面向终端前的用户，输出文本。`version`、`check-update`、`doctor`、
   `runtime`、`remote` 和 `autostart` 子命令、`screenshot` 和 `data retention` 加
   `--json` 时输出 JSON 信封。服务生命周期命令 `start`、`stop`、`restart`、`upgrade`
-  以及 `vibe remote` 和 `vibe remote login` 只输出进度文本，不接受 `--json`。
+  以及引导式 `vibe remote` 配置只输出进度文本，不接受 `--json`。
 - **语言。** CLI 的帮助、错误、提示和通知始终是英文，与配置的界面语言无关。IM、
   Web UI 和通知遵循配置的语言；Web 诊断面板用该语言显示与 `vibe doctor` 相同的诊断。
 
@@ -180,13 +180,13 @@ Avibe 服务，由服务检查调用方并执行。读取命令（`list`、`show
 
 默认情况下，Web UI 只监听在运行 Avibe 的那台机器的 `127.0.0.1:5123`。
 
-如果你希望从另一台设备打开 Web UI，或者把 Avibe 安装在远端服务器上，请把这台电脑绑定到你的 avibe.bot 账号：
+如果你希望从另一台设备打开 Web UI，或者把 Avibe 安装在远端服务器上，请使用引导式远程访问配置：
 
 ```bash
-vibe remote login
+vibe remote
 ```
 
-命令给出一个链接。在任何设备上打开它，登录并取一个名字；终端随后显示账号和地址，请你确认。确认后它会启动安全隧道；Avibe 没有运行时一并启动。
+这个命令会引导你登录 `https://avibe.bot`、创建 remote-access bot、领取个人专属域名、粘贴一次性 pairing key，并自动启动安全 tunnel。
 
 
 ### `vibe`
@@ -619,35 +619,27 @@ Vault 页面、「设置 → 依赖」和 `vibe doctor` 都会提示。你可以
 
 ### `vibe remote`
 
-把这台电脑绑定到 avibe.bot 账号，并开启远程访问。
+启动 Avibe Cloud 远程访问的引导式配置流程。
 
 ```bash
-vibe remote login
+vibe remote
 ```
-
-在还没有绑定的电脑上，单独运行 `vibe remote` 效果相同；已经绑定时，它显示地址和隧道状态。
 
 在 Organization 的保守发布版本中，远程工作台仍可用于 Organization 管理，以及按权限
 查看 Project、Session、消息和历史记录。Agent 对话与运行控制、Harness 定义修改与自主执行、
 终端和文件操作仅允许可信本机调用；如需执行这些操作，请在运行 Avibe 的机器上打开。
 
 **流程：**
-- 命令给出一个链接。在任何设备上打开它，登录 avibe.bot（没有账号就注册），取一个名字。
-- 回到终端，确认它显示的账号和地址。确认之前什么都不会绑定。
-- 随后 Avibe 保存配置、启动隧道；Avibe 没有运行时一并启动，并显示你的地址。打开地址时，用同一个 avibe.bot 账号登录。
+- CLI 会先解释远程访问的作用，不会一上来就要求输入配对密钥。
+- 打开 `https://avibe.bot`，注册或登录，创建新的 remote-access bot，领取自己的个人域名，然后复制一次性 pairing key。
+- 回到 CLI 按 Enter，粘贴 pairing key，Avibe 会自动保存配置并启动托管 tunnel。
+- 启动成功后，CLI 会展示远程访问链接，并给出查看状态、重新启动、停止远程访问的后续命令。打开链接时，请使用同一个 avibe.bot 账号登录。
 
-它问的是谁可以拥有这台电脑上的 Avibe，所以要在终端里手动运行（SSH 登录也可以）。命令的提示是英文。
-
-Avibe 之外的 Agent，比如新服务器终端里的 Claude Code，改为先写明用户的账号。它要先问用户用哪个账号，这个账号会成为这个 Avibe 的所有者：
+如果你已经拿到 pairing key，也可以用直接绑定命令：
 
 ```bash
-vibe remote login --account you@example.com
-vibe remote login --wait
+vibe remote pair vrp_abc123
 ```
-
-第一条命令给出链接后马上返回。只有这个账号能绑定这台电脑，别的账号确认了也不会绑定。第二条会一直等到用户确认或链接失效，再说明结果；`--cancel` 可以让链接作废。账号也可以写账号 ID。绑定之后，主聊天里会说明这台电脑现在属于谁、怎么撤销。Avibe 里面的 Agent 不能绑定这台电脑：请在「设备」里开启远程访问，或手动运行这条命令。
-
-不需要复制配对密钥。如果 avibe.bot 已经给过你一个，用 `vibe remote pair <密钥>`。
 
 常用后续命令：
 
@@ -1039,8 +1031,8 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 下面这些是旧写法：
 
 - `--bot` 和 `--session-id`，带不带 `--queue`、`--no-reply` 都一样：现在是 `vibe send`
-  （`--queue` 对应 `--when next`）。到 3.2.16 为止话仍然会送到，走的是同一条路；标准错误里会
-  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.2.17 起会被拒绝。
+  （`--queue` 对应 `--when next`）。到 3.3.1 为止话仍然会送到，走的是同一条路；标准错误里会
+  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.3.2 起会被拒绝。
 - `--sync` 和 `--wait-timeout`：什么都没发出之前就拒绝，输出现在该用的命令，退出码为 2，
   因为回答会以消息的形式送来。
 - `--callback`、`--callback-session-id` 和 `--no-callback`，以及新 Session 上的 `--queue`、

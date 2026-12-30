@@ -993,8 +993,9 @@ def _run_restart_job(
 
 
 def remote_restart_refusal() -> dict | None:
-    """Probe the launching session, including on the service side of a handover.
+    """Open the Remote Access credentials as the next start will, before shutdown.
 
+    They have a key file of their own, so the login session does not matter.
     Never accept a previous runtime's cached success. A delayed job repeats
     this test in the actual successor environment just before shutdown.
     """
@@ -1014,16 +1015,12 @@ def remote_restart_refusal() -> dict | None:
         return refused('remote_access_config_unavailable') if REMOTE_ACCESS_SEALING_ENABLED else None
     if not cloud.enabled or not cloud.has_sealed_credentials():
         return None
-    from vibe import api, system_secrets
+    from vibe import system_secrets
 
     result = []
 
     def prove():
         try:
-            state = api.macos_login_session_state()
-            if outside_desktop_session() or state not in ('healthy', 'not_applicable'):
-                result.append(refused(state if state not in ('healthy', 'not_applicable') else 'outside_gui_session'))
-                return
             _, status = system_secrets.resolve_remote_access(cloud, bypass_agent=True)
             if status.state in ('needs_mac_approval', 'outside_gui_session'):
                 result.append(refused(status.reason, status.error))

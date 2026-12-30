@@ -6,6 +6,9 @@ import { Button } from '../ui/button';
 export interface ArchivedChatBarProps {
   /** A topic with a partner, which is ended rather than archived. */
   topic?: boolean;
+  /** What the bar says in place of "archived": a topic that cannot be written in for another reason
+   *  (its partner is gone) stands in the same bar. */
+  label?: string;
   /** Whether this archived chat can offer the Bring back button (false for
    *  chat-app chats, partners' main chats, background/system rows, viewers
    *  without edit rights, or after a terminal server refusal). */
@@ -34,6 +37,7 @@ export interface ArchivedChatBarProps {
  */
 export function ArchivedChatBar({
   topic = false,
+  label,
   canRestore,
   restoring = false,
   archiveUnfinished = false,
@@ -57,7 +61,7 @@ export function ArchivedChatBar({
       <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-2 rounded-xl border border-edge bg-surface px-4 py-3">
         <div className="flex items-center justify-between gap-3">
           <span className="text-[13px] font-medium text-muted">
-            {t(topic ? 'archived.title' : 'chat.archived.label')}
+            {label ?? t(topic ? 'archived.title' : 'chat.archived.label')}
           </span>
           {showButton && (
             <Button

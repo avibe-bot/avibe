@@ -10,10 +10,12 @@ import random
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
+import psutil
 import pytest
 
 from core import media_derivatives, workbench_media
@@ -1482,3 +1484,635 @@ def test_get_or_warm_video_preview_uses_remaining_wait_budget(tmp_path, monkeypa
     assert hit is not None
     assert hit.path.read_bytes() == b"warmed-budget"
     assert len(calls) == 1
+
+
+MEDIA_FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "media"
+
+
+def _copy_fixture(name: str, dest: Path) -> Path:
+    shutil.copyfile(MEDIA_FIXTURES_DIR / name, dest)
+    return dest
+
+
+def test_avif_keeps_larger_webp_and_existing_v1_png_cache_is_reused(tmp_path, monkeypatch):
+    """AVIF keeps its converted WebP even when larger than the compact original,
+    while existing thumb:v1 cached PNG thumbnails are still reused without re-encoding."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+
+    # 1. Existing thumb:v1 cached PNG copy is still hit directly without invoking Pillow.
+    png_src = _make_large_png(tmp_path / "existing.png", (640, 480))
+    png_st = png_src.stat()
+    import hashlib
+
+    v1_key = hashlib.sha256(
+        f"thumb:v1:{png_src.resolve()}:{png_st.st_mtime_ns}:{png_st.st_size}:800".encode()
+    ).hexdigest()
+    assert media_derivatives._thumb_cache_key(str(png_src.resolve()), png_st, 800) == v1_key
+    cache_dir = media_derivatives._ensure_cache_dir()
+    existing_webp = cache_dir / f"{v1_key}.webp"
+    Image.new("RGB", (80, 60), (1, 2, 3)).save(existing_webp, format="WEBP")
+
+    orig_open = media_derivatives.Image.open
+
+    def _forbid_png_open(path, *args, **kwargs):
+        if Path(path).resolve() == png_src.resolve():
+            raise AssertionError("existing v1 PNG cache entry must be reused without reopening source")
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(media_derivatives.Image, "open", _forbid_png_open)
+    hit = media_derivatives.get_or_create_image_thumbnail(png_src, max_width=800)
+    assert hit is not None
+    assert hit.path == existing_webp
+    monkeypatch.setattr(media_derivatives.Image, "open", orig_open)
+
+    # 2. AVIF fixture converts to WebP, and a compact larger-than-original AVIF keeps its WebP.
+    src = _copy_fixture("a.avif", tmp_path / "sample.avif")
+    from PIL import features as pil_features
+
+    if not pil_features.check("avif") and sys.platform != "darwin":
+        assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+        return
+
+    result = media_derivatives.get_or_create_image_thumbnail(src, max_width=800)
+    assert result is not None
+    assert result.content_type == "image/webp"
+    assert result.path.exists()
+    with Image.open(result.path) as webp:
+        assert webp.format == "WEBP"
+        assert webp.size == (240, 120)
+
+    if pil_features.check("avif"):
+        compact_avif = tmp_path / "compact_photo.avif"
+        noisy = Image.effect_noise((320, 240), 35).convert("RGB")
+        noisy.save(compact_avif, format="AVIF", quality=20)
+        larger_result = media_derivatives.get_or_create_image_thumbnail(compact_avif, max_width=800)
+        assert larger_result is not None
+        assert larger_result.content_type == "image/webp"
+        assert larger_result.size_bytes > compact_avif.stat().st_size
+
+    # 3. Other formats (tiny WebP) still obey the strictly-smaller rule.
+    tiny = tmp_path / "tiny_other.webp"
+    Image.new("RGB", (4, 4), (10, 20, 30)).save(tiny, format="WEBP", quality=50)
+    assert media_derivatives.get_or_create_image_thumbnail(tiny, max_width=800) is None
+
+
+def test_animated_avif_and_heics_keep_original_without_converting(tmp_path, monkeypatch):
+    """Animated AVIF and HEIF image sequences must not be flattened into static WebP."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+
+    # Animated AVIF via Pillow (if libavif is available).
+    from PIL import features as pil_features
+
+    if pil_features.check("avif"):
+        anim_avif = tmp_path / "anim.avif"
+        f1 = Image.new("RGB", (64, 64), (255, 0, 0))
+        f2 = Image.new("RGB", (64, 64), (0, 0, 255))
+        f1.save(anim_avif, format="AVIF", save_all=True, append_images=[f2], duration=100, loop=0)
+        assert media_derivatives.get_or_create_image_thumbnail(anim_avif, max_width=800) is None
+
+    # Synthetic HEIF sequence header (ftyp msf1/hevc) must be detected before sips is spawned.
+    seq_heics = tmp_path / "seq.heics"
+    seq_heics.write_bytes(b"\x00\x00\x00\x1cftyphevc\x00\x00\x00\x00msf1heic" + b"\x00" * 64)
+
+    def _forbid_popen(*_a, **_kw):
+        raise AssertionError("sips must never be spawned for animated HEIF sequences")
+
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _forbid_popen)
+    assert media_derivatives.get_or_create_image_thumbnail(seq_heics, max_width=800) is None
+
+
+def test_older_pillow_without_avif_degrades_cleanly_on_non_mac(tmp_path, monkeypatch):
+    """An install whose Pillow lacks AVIF support must not crash on AVIF files."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.sys, "platform", "linux")
+    src = _copy_fixture("a.avif", tmp_path / "old_pillow.avif")
+
+    orig_open = media_derivatives.Image.open
+
+    def _no_avif_open(path, *args, **kwargs):
+        if Path(path) == src.resolve():
+            raise UnidentifiedImageError("cannot identify image file")
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(media_derivatives.Image, "open", _no_avif_open)
+    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+
+
+@pytest.mark.parametrize("platform_name", ["linux", "win32"])
+def test_heic_on_non_mac_host_serves_original_without_spawning_sips(tmp_path, monkeypatch, platform_name):
+    """On Linux and Windows hosts HEIC stays unconverted and never attempts to spawn sips."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.sys, "platform", platform_name)
+    src = _copy_fixture("a.heic", tmp_path / "photo.heic")
+
+    def _forbid_popen(*_a, **_kw):
+        raise AssertionError("sips must never run on non-Mac hosts")
+
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _forbid_popen)
+    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+
+
+def test_heic_sips_missing_sandbox_missing_failing_and_pixel_limit(tmp_path, monkeypatch):
+    """Missing sandbox-exec or sips, sandbox refusal, failing sips, and pixel-limit violations
+    degrade cleanly, never run sips unsandboxed, and leave no work directory or temp files."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
+    src = _copy_fixture("a.heic", tmp_path / "photo.heic")
+    cache_dir = media_derivatives.get_media_derivatives_cache_dir()
+    st = src.stat()
+    key = media_derivatives._thumb_cache_key(str(src.resolve()), st, 800)
+
+    fake_sandbox = tmp_path / "fake_sandbox_exec"
+    fake_sandbox.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_sandbox.chmod(0o700)
+    fake_sips = tmp_path / "fake_sips"
+    fake_sips.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_sips.chmod(0o700)
+
+    def _forbid_popen(*_a, **_kw):
+        raise AssertionError("sips must never run when sandbox-exec or sips is missing")
+
+    # 1. Missing sandbox-exec refuses conversion and NEVER spawns sips.
+    monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(tmp_path / "no-sandbox-exec"))
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _forbid_popen)
+    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+    assert not media_derivatives._is_negatively_cached(key)
+
+    # 2. Missing sips binary returns None and does NOT negatively cache.
+    monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(fake_sandbox))
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(tmp_path / "no-such-sips"))
+    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+    assert not media_derivatives._is_negatively_cached(key)
+
+    # 3. Failing sandboxed sips (both probe & convert go through sandbox-exec) cleans up WORK and negatively caches.
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
+    calls: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, rc: int, stdout: bytes = b""):
+            self.returncode = rc
+            self._stdout = stdout
+            self.stdout = None
+
+        def communicate(self, timeout=None):
+            return self._stdout, b""
+
+        def kill(self):
+            pass
+
+        def wait(self):
+            return self.returncode
+
+    def _fail_convert(cmd, **kwargs):
+        assert kwargs.get("shell") is False
+        assert cmd[0] == str(fake_sandbox)
+        assert "-p" in cmd and media_derivatives._SIPS_SANDBOX_PROFILE in cmd
+        assert str(fake_sips) in cmd
+        work_arg = next(a for a in cmd if a.startswith("WORK="))
+        work_path = Path(work_arg.split("=", 1)[1])
+        assert work_path.parent == Path(os.path.realpath(str(cache_dir)))
+        assert work_path != Path(os.path.realpath(str(cache_dir)))
+        calls.append(list(cmd))
+        if "-g" in cmd:
+            return _FakeProc(0, b"  pixelWidth: 240\n  pixelHeight: 120\n")
+        out_path = Path(cmd[cmd.index("--out") + 1])
+        assert out_path.parent == work_path
+        out_path.write_bytes(b"partial-png")
+        return _FakeProc(1)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _fail_convert)
+    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+    assert list(cache_dir.iterdir()) == []
+    assert media_derivatives._is_negatively_cached(key)
+    assert len(calls) == 2
+
+    # 4. sandbox-exec refusal on probe cleans up WORK and never falls back to unsandboxed sips.
+    refused_heic = _copy_fixture("a.heic", tmp_path / "sandbox_refused.heic")
+    refusal_calls: list[list[str]] = []
+
+    def _refuse_sandbox(cmd, **_kwargs):
+        assert cmd[0] == str(fake_sandbox)
+        refusal_calls.append(list(cmd))
+        return _FakeProc(71)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _refuse_sandbox)
+    assert media_derivatives.get_or_create_image_thumbnail(refused_heic, max_width=800) is None
+    assert len(refusal_calls) == 1
+    assert list(cache_dir.iterdir()) == []
+
+    # 5. Pixel-limit violation stops after the sandboxed -g probe without running conversion.
+    big_heic = _copy_fixture("a.heic", tmp_path / "huge.heic")
+    probe_only_calls: list[list[str]] = []
+
+    def _huge_probe(cmd, **_kwargs):
+        assert cmd[0] == str(fake_sandbox)
+        probe_only_calls.append(list(cmd))
+        return _FakeProc(0, b"  pixelWidth: 10000\n  pixelHeight: 10000\n")
+
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _huge_probe)
+    assert media_derivatives.get_or_create_image_thumbnail(big_heic, max_width=800) is None
+    assert len(probe_only_calls) == 1
+    assert "-g" in probe_only_calls[0]
+    assert list(cache_dir.iterdir()) == []
+
+
+def test_heic_sips_hanging_kills_inner_process_cleans_up_work_dir_and_does_not_negative_cache(tmp_path, monkeypatch):
+    """A hanging sandboxed sips invocation kills the inner process itself (not only a wrapper),
+    removes the private WORK directory, and is not negatively cached."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
+    monkeypatch.setattr(media_derivatives, "SIPS_TIMEOUT_SECONDS", 1.5)
+    src = _copy_fixture("a.heic", tmp_path / "hang.heic")
+    cache_dir = media_derivatives.get_media_derivatives_cache_dir()
+
+    if os.name == "posix":
+        pid_file = Path(os.path.realpath(str(tmp_path))) / "sips.pid"
+        hang_script = tmp_path / "hang_sips"
+        hang_script.write_text(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$arg\" = \"-g\" ]; then\n"
+            "    printf '  pixelWidth: 240\\n  pixelHeight: 120\\n'\n"
+            "    exit 0\n"
+            "  fi\n"
+            "done\n"
+            "out=''\n"
+            "prev=''\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$prev\" = \"--out\" ]; then out=\"$arg\"; fi\n"
+            "  prev=\"$arg\"\n"
+            "done\n"
+            "if [ -n \"$out\" ]; then printf 'partial' > \"$out\"; fi\n"
+            f"printf '%s' \"$$\" > '{pid_file}'\n"
+            "exec sleep 30\n",
+            encoding="utf-8",
+        )
+        hang_script.chmod(0o700)
+        monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(hang_script))
+        # The real profile starts nothing but sips; this one is about the kill.
+        monkeypatch.setattr(media_derivatives, "_SIPS_SANDBOX_PROFILE", "(version 1)(allow default)")
+
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+            # Emulate sandbox-exec's execve behavior on non-Mac POSIX CI runners.
+            exec_wrapper = tmp_path / "exec_sandbox"
+            exec_wrapper.write_text(
+                "#!/bin/sh\n"
+                "while [ \"$#\" -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    -D|-p) shift 2 ;;\n"
+                "    *) break ;;\n"
+                "  esac\n"
+                "done\n"
+                "exec \"$@\"\n",
+                encoding="utf-8",
+            )
+            exec_wrapper.chmod(0o700)
+            monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(exec_wrapper))
+
+        spawned_pids: list[int] = []
+        real_popen = subprocess.Popen
+
+        def _spy_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned_pids.append(proc.pid)
+            return proc
+
+        monkeypatch.setattr(media_derivatives.subprocess, "Popen", _spy_popen)
+
+        t0 = time.monotonic()
+        assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+        elapsed = time.monotonic() - t0
+        assert elapsed < 5.0
+        assert pid_file.exists()
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # sandbox-exec execs the inner binary directly, so the inner PID matches Popen's PID and is dead.
+        assert child_pid == spawned_pids[-1]
+        assert not psutil.pid_exists(child_pid)
+    else:
+        fake_sandbox = tmp_path / "fake_sandbox.exe"
+        fake_sandbox.write_bytes(b"stub")
+        fake_sips = tmp_path / "fake_sips.exe"
+        fake_sips.write_bytes(b"stub")
+        monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(fake_sandbox))
+        monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
+        killed = []
+
+        class _HangingProc:
+            returncode = -9
+            stdout = None
+
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired(cmd=[str(fake_sandbox)], timeout=timeout or 0.2)
+
+            def kill(self):
+                killed.append(True)
+
+            def wait(self):
+                return -9
+
+        monkeypatch.setattr(media_derivatives.subprocess, "Popen", lambda *_a, **_kw: _HangingProc())
+        assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+        assert killed == [True]
+
+    assert list(cache_dir.iterdir()) == []
+    key = media_derivatives._thumb_cache_key(str(src.resolve()), src.stat(), 800)
+    assert not media_derivatives._is_negatively_cached(key)
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file(),
+    reason="requires macOS /usr/bin/sandbox-exec",
+)
+def test_real_mac_a_taken_over_decoder_reaches_nothing_but_its_picture(tmp_path):
+    """Real macOS Seatbelt proof, each beside a control outside of it: what runs in place of sips reads the one picture,
+    no other file, writes only beside its result, starts nothing and reaches no address."""
+    import socket
+
+    work, tmp, elsewhere = (Path(os.path.realpath(tmp_path)) / name for name in ("work", "tmp", "elsewhere"))
+    for folder in (work, tmp, elsewhere):
+        folder.mkdir()
+    source, secret, of_others = elsewhere / "a.heic", elsewhere / "secret.txt", tmp / "of-another-app.txt"
+    uuid_name = "550E8400-E29B-41D4-A716-446655440000"
+    other_tmp_files = [tmp / name for name in (uuid_name, "A", ".A-secret", "--secret", "DEAD-BEEF-foo")]
+    for path in (source, secret, of_others, work / "own.txt", *other_tmp_files):
+        path.write_text("x")
+    tools = "/bin/cat", "/bin/ls", "/bin/ln", "/usr/bin/touch", "/usr/bin/nc"
+    profile = media_derivatives._SIPS_SANDBOX_PROFILE + "(allow process-exec* " + " ".join(f'(literal "{each}")' for each in tools) + ")"
+    inside = media_derivatives._sandboxed_sips_cmd(str(work), str(source))
+    inside = [profile if each == media_derivatives._SIPS_SANDBOX_PROFILE else each for each in inside[:-1]]
+
+    def goes(*command) -> tuple[bool, bool]:
+        return tuple(subprocess.run([*before, *map(str, command)], capture_output=True).returncode == 0 for before in ([], inside))
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        assert goes("/bin/cat", source) == goes("/bin/cat", work / "own.txt") == goes("/usr/bin/touch", work / "new") == (True, True)
+        assert goes("/bin/cat", secret) == goes("/bin/cat", of_others) == (True, False)
+        assert all(goes("/bin/cat", p) == (True, False) for p in other_tmp_files)
+        for name in ("B", ".B-secret", "--secret2", "CAFE-BABE-foo", "660E8400-E29B-41D4-A716-446655440000"):
+            jailed_target = tmp / name
+            assert subprocess.run([*inside, "/usr/bin/touch", "--", str(jailed_target)], capture_output=True).returncode != 0
+            assert not jailed_target.exists()
+            assert subprocess.run(["/usr/bin/touch", "--", str(jailed_target)], capture_output=True).returncode == 0
+        assert goes("/usr/bin/touch", elsewhere / "new") == goes("/usr/bin/touch", tmp / "new.txt") == (True, False)
+        assert goes("/bin/ls", "/private/var/tmp") == (True, False)
+        # Distinct target paths so the sandboxed ln -s fails from Seatbelt, not EEXIST.
+        assert subprocess.run(["/bin/ln", "-s", str(secret), str(work / "escape-ctrl.png")], capture_output=True).returncode == 0
+        assert subprocess.run([*inside, "/bin/ln", "-s", str(secret), str(work / "escape-jailed.png")], capture_output=True).returncode != 0
+        assert not (work / "escape-jailed.png").exists() and not (work / "escape-jailed.png").is_symlink()
+        assert goes("/usr/bin/nc", "-z", "-w", "2", "127.0.0.1", port) == goes("/bin/date") == (True, False)
+
+
+def test_heic_sips_parent_refuses_symlink_and_fifo_output_in_work_dir(tmp_path, monkeypatch):
+    """Defense in depth: even if a converter created a symlink or FIFO at out.png inside WORK,
+    the parent rejects it with O_NOFOLLOW / S_ISREG, never reads the target, and removes WORK."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
+    fake_sandbox = tmp_path / "fake_sandbox"
+    fake_sandbox.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sandbox.chmod(0o700)
+    fake_sips = tmp_path / "fake_sips"
+    fake_sips.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sips.chmod(0o700)
+    monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(fake_sandbox))
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
+
+    secret_png = _make_large_png(tmp_path / "secret_target.png", (64, 64))
+    cache_dir = media_derivatives.get_media_derivatives_cache_dir()
+
+    class _OkProc:
+        def __init__(self, stdout: bytes = b""):
+            self.returncode = 0
+            self._stdout = stdout
+            self.stdout = None
+
+        def communicate(self, timeout=None):
+            return self._stdout, b""
+
+        def kill(self):
+            pass
+
+        def wait(self):
+            return 0
+
+    def _run_case(mode: str) -> None:
+        src = _copy_fixture("a.heic", tmp_path / f"{mode}.heic")
+
+        def _malicious_popen(cmd, **_kwargs):
+            if "-g" in cmd:
+                return _OkProc(b"  pixelWidth: 240\n  pixelHeight: 120\n")
+            out_path = Path(cmd[cmd.index("--out") + 1])
+            if mode == "symlink":
+                out_path.symlink_to(secret_png)
+            else:
+                os.mkfifo(out_path)
+            return _OkProc()
+
+        monkeypatch.setattr(media_derivatives.subprocess, "Popen", _malicious_popen)
+        assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+        assert list(cache_dir.iterdir()) == []
+
+    _run_case("symlink")
+    if hasattr(os, "mkfifo"):
+        _run_case("fifo")
+
+    # Also prove _open_regular_file_nofollow itself rejects symlinks and FIFOs.
+    direct_link = tmp_path / "direct_link.png"
+    direct_link.symlink_to(secret_png)
+    assert media_derivatives._open_regular_file_nofollow(direct_link) is None
+    if hasattr(os, "mkfifo"):
+        direct_fifo = tmp_path / "direct.fifo"
+        os.mkfifo(direct_fifo)
+        assert media_derivatives._open_regular_file_nofollow(direct_fifo) is None
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/sips").is_file() or not Path("/usr/bin/sandbox-exec").is_file(),
+    reason="requires macOS sips and sandbox-exec",
+)
+@pytest.mark.parametrize("width", [800, 1600])
+def test_real_mac_a_photo_as_large_as_a_phone_takes_it_is_not_empty(tmp_path, monkeypatch, width):
+    """Without Apple's decoder sips writes an empty picture and says nothing. A small one-coloured file does not show it."""
+    from PIL import ImageChops, ImageStat
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("A_KEY_OF_HIS", "nothing of ours goes along")
+    seen, started = [], subprocess.Popen
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", lambda *a, **k: seen.append(k.get("env")) or started(*a, **k))
+    photo, heic = tmp_path / "photo.png", tmp_path / "photo.heic"
+    drawn = Image.effect_mandelbrot((4032, 3024), (-2.2, -1.2, 1.0, 1.2), 60).convert("RGB")
+    drawn.paste((220, 30, 30), (0, 0, 800, 400))
+    drawn.save(photo)
+    subprocess.run(["/usr/bin/sips", "-s", "format", "heic", "--out", str(heic), str(photo)], check=True, capture_output=True)
+    seen.clear()
+    result = media_derivatives.get_or_create_image_thumbnail(heic, max_width=width)
+    assert result is not None and seen and all(env is not None and "A_KEY_OF_HIS" not in env for env in seen)
+    with Image.open(result.path) as shown:
+        against = drawn.resize(shown.size, Image.Resampling.LANCZOS)
+        assert max(ImageStat.Stat(ImageChops.difference(shown.convert("RGB"), against)).mean) < 6
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/sips").is_file(),
+    reason="requires macOS /usr/bin/sips",
+)
+def test_real_mac_sips_heic_conversion_odd_filename_orientation_and_caching(tmp_path, monkeypatch):
+    """Real macOS /usr/bin/sips converts HEIC (including larger-than-original, leading-dash/odd
+    filenames, and EXIF-rotated photos) into private cached WebP with correct orientation."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+
+    # 1. Real HEIC fixture with leading dash and shell-special characters in its filename.
+    odd_heic = _copy_fixture("a.heic", tmp_path / "-odd 'photo' $HOME `id`.heic")
+    result = media_derivatives.get_or_create_image_thumbnail(odd_heic, max_width=1600)
+    assert result is not None
+    assert result.content_type == "image/webp"
+    assert result.path.exists()
+    assert result.size_bytes > 0
+    assert (result.path.stat().st_mode & 0o777) == 0o600
+    with Image.open(result.path) as webp:
+        assert webp.format == "WEBP"
+        # 240x120 must NOT be upscaled to 1600.
+        assert webp.size == (240, 120)
+
+    # No intermediate PNG or temp files left in cache dir.
+    cache_dir = media_derivatives.get_media_derivatives_cache_dir()
+    assert [p.name for p in cache_dir.iterdir()] == [result.path.name]
+
+    # Larger-than-original HEIC (compact photographic HEIC whose WebP is larger) is also kept.
+    noisy_png = tmp_path / "noisy.png"
+    Image.effect_noise((320, 240), 35).convert("RGB").save(noisy_png, format="PNG")
+    compact_heic = tmp_path / "compact.heic"
+    subprocess.run(
+        ["/usr/bin/sips", "-s", "format", "heic", "-s", "formatOptions", "20", "--out", str(compact_heic), str(noisy_png)],
+        check=True,
+        capture_output=True,
+    )
+    larger_heic_result = media_derivatives.get_or_create_image_thumbnail(compact_heic, max_width=800)
+    assert larger_heic_result is not None
+    assert larger_heic_result.content_type == "image/webp"
+    assert larger_heic_result.size_bytes > compact_heic.stat().st_size
+
+    # 2. EXIF orientation 6 (90 deg CW): 240x120 landscape with red top-left becomes 120x240 upright with red top-right.
+    raw_img = Image.new("RGB", (240, 120), (20, 20, 20))
+    for x in range(60):
+        for y in range(60):
+            raw_img.putpixel((x, y), (255, 0, 0))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    rot_jpg = tmp_path / "rot.jpg"
+    raw_img.save(rot_jpg, format="JPEG", exif=exif)
+    rot_heic = tmp_path / "rot.heic"
+    subprocess.run(
+        ["/usr/bin/sips", "-s", "format", "heic", "--out", str(rot_heic), str(rot_jpg)],
+        check=True,
+        capture_output=True,
+    )
+    rot_result = media_derivatives.get_or_create_image_thumbnail(rot_heic, max_width=800)
+    assert rot_result is not None
+    with Image.open(rot_result.path) as upright:
+        assert upright.format == "WEBP"
+        assert upright.size == (120, 240)
+        assert upright.getexif().get(0x0112) in (None, 1)
+        # Top-right corner is red; top-left is dark background.
+        tr_r, tr_g, tr_b = upright.getpixel((110, 10))
+        tl_r, tl_g, tl_b = upright.getpixel((10, 10))
+        assert tr_r > 180 and tr_g < 60 and tr_b < 60
+        assert tl_r < 60 and tl_g < 60 and tl_b < 60
+
+
+def test_letter_tokens_never_decode_on_thumb_or_preview_routes(tmp_path, monkeypatch, sqlite_schema_db_factory):
+    """A letter's files (tokens beginning letter_) are never decoded on the server,
+    even if a client requests /thumb or /preview directly."""
+    ui_server, engine, _home = _setup_media_app(tmp_path, monkeypatch, sqlite_schema_db_factory)
+    img_path = _copy_fixture("a.avif", tmp_path / "stranger.avif")
+
+    # Even if a media_objects row with a letter_ token existed, derivative routes must refuse it.
+    letter_tok = "letter_" + "0" * 26 + "_0"
+    with engine.begin() as conn:
+        scope_id = _seed_scope_and_session(conn)
+        conn.execute(
+            media_objects.insert().values(
+                token=letter_tok,
+                scope_id=scope_id,
+                session_id="sess_media",
+                kind="image",
+                source="agent_reply",
+                local_path=str(img_path.resolve()),
+                file_name="stranger.avif",
+                content_type="image/avif",
+                created_at="2026-01-01T00:00:00Z",
+            )
+        )
+
+    def _forbid_decode(*_a, **_kw):
+        raise AssertionError("letter_ tokens must never invoke any image or video decoder")
+
+    monkeypatch.setattr(media_derivatives.Image, "open", _forbid_decode)
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _forbid_decode)
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _forbid_decode)
+
+    client = ui_server.app.test_client()
+    try:
+        for path in (
+            f"/api/media/{letter_tok}/thumb?w=800",
+            f"/api/media/{letter_tok}/thumb?w=1600",
+            f"/api/media/{letter_tok}/preview",
+        ):
+            resp = client.get(path)
+            assert resp.status_code == 404
+    finally:
+        engine.dispose()
+
+
+def test_thumb_route_serves_converted_webp_for_avif_and_heic(tmp_path, monkeypatch, sqlite_schema_db_factory):
+    """End-to-end HTTP check: /api/media/<token>/thumb serves image/webp for AVIF (all hosts with
+    libavif) and HEIC (on macOS with /usr/bin/sips), while /api/media/<token>?download=1 serves original."""
+    ui_server, engine, _home = _setup_media_app(tmp_path, monkeypatch, sqlite_schema_db_factory)
+    avif_path = _copy_fixture("a.avif", tmp_path / "photo.avif")
+    heic_path = _copy_fixture("a.heic", tmp_path / "photo.heic")
+
+    with engine.begin() as conn:
+        scope_id = _seed_scope_and_session(conn)
+        avif_tok = media_service.register(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="image",
+            source="agent_reply",
+            local_path=str(avif_path.resolve()),
+            file_name="photo.avif",
+            content_type="image/avif",
+        )
+        heic_tok = media_service.register(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="image",
+            source="agent_reply",
+            local_path=str(heic_path.resolve()),
+            file_name="photo.heic",
+            content_type="image/heic",
+        )
+
+    client = ui_server.app.test_client()
+    from PIL import features as pil_features
+
+    try:
+        if pil_features.check("avif") or sys.platform == "darwin":
+            r_avif = client.get(f"/api/media/{avif_tok}/thumb?w=1600")
+            assert r_avif.status_code == 200
+            assert r_avif.headers["Content-Type"].startswith("image/webp")
+            dl_avif = client.get(f"/api/media/{avif_tok}?download=1")
+            assert dl_avif.status_code == 200
+            assert dl_avif.content == avif_path.read_bytes()
+
+        if sys.platform == "darwin" and Path("/usr/bin/sips").is_file():
+            r_heic = client.get(f"/api/media/{heic_tok}/thumb?w=1600")
+            assert r_heic.status_code == 200
+            assert r_heic.headers["Content-Type"].startswith("image/webp")
+            dl_heic = client.get(f"/api/media/{heic_tok}?download=1")
+            assert dl_heic.status_code == 200
+            assert dl_heic.content == heic_path.read_bytes()
+    finally:
+        engine.dispose()

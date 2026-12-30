@@ -162,6 +162,9 @@ async def observe(work, event_id, ready: Ready, parent, emit, recheck):
                 if set(frame) != {"type", "event_id", "disposition"}:
                     raise ValueError
                 reason = frame["disposition"]
+                if not visible and reason == "not_begun":
+                    # Written, but the provider refused it first or the line ended before any answer.
+                    return {"disposition": reason}
                 if not visible and (reason == "not_sent" or (reason == "parent_rejected" and parent is not None)):
                     return {"disposition": reason, **({"require_fresh_grant": True} if reason == "not_sent" else {})}
                 raise ValueError
