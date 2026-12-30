@@ -51,8 +51,9 @@ async def test_what_codex_has_drawn_is_seen(world, drawn, word, final, seen):  #
     context = world.turn(text='Draw a cat', told=False)
     if word:
         assert (await submit(asks(world.chat.sid, message=word.replace('LINK', drawn.link))))['ok']
-    await _ends(world, drawn, context, final)
+    evidence = await _ends(world, drawn, context, final)
     assert _page(world) == seen and world.lines() == []  # And nobody is asked for it.
+    assert 'generated image' not in repr(evidence)
     assert 'cat' in world.in_hand() or SLIP not in final
     if word is None:  # It answers him.
         his = next(row for row in world.chat.owner('GET', f'/api/sessions/{world.chat.sid}/messages').get_json()['messages'] if row['text'] == 'Draw a cat')

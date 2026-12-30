@@ -907,8 +907,7 @@ def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: s
         return None
     waits, heard = lost(conn, turn_id, True)
     if waits:
-        words = words_left(conn, session_id, said, slip=_facts(conn, turn_id).get("slip") is True)
-        return Unsaid(words or drawn, *_among_fewest(conn, session_id, work_of(conn, turn_id), heard), place=None)
+        return Unsaid(said or drawn, *_among_fewest(conn, session_id, work_of(conn, turn_id), heard), place=None)
     if told := [word for word in spoken(conn, turn_id) if word.kind != "session"]:
         rows = conn.execute(sql("SELECT content_text FROM messages WHERE id IN (SELECT value FROM json_each(:ids))"), {"ids": json.dumps([word.message_id for word in told])})
         if any(_PICTURE.search(text or "") for text in rows.scalars()):
