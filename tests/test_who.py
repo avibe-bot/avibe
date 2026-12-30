@@ -305,7 +305,7 @@ def test_project_priority_cap_recent_windows_and_history_query_plans(db):
         if "FROM session_turns" in sql and "WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
             index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
             assert any(index in step for step in plan), (sql, plan)
-        elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
+        elif sql.startswith("SELECT DISTINCT") and "FROM agent_runs" in sql:
             assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
         elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
             seeks = [step for step in plan if "SEARCH messages" in step]
@@ -1066,7 +1066,7 @@ def test_roster_snapshot_batches_sql_in_constant_queries_across_sessions(db):
         if "FROM session_turns" in sql and "WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
             index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
             assert any(index in step for step in plan), (sql, plan)
-        elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
+        elif sql.startswith("SELECT DISTINCT") and "FROM agent_runs" in sql:
             assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
         elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
             seeks = [step for step in plan if "SEARCH messages" in step]
@@ -1728,3 +1728,34 @@ def test_busy_coordinator_dispatch_peers_and_live_turns_stay_index_bounded(db):
             assert any("uq_session_turns_live_session" in step or "uq_session_turns_waiting_successor" in step for step in plan), (sql, plan)
         if "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
             assert not any("TEMP B-TREE" in step for step in plan), (sql, plan)
+
+
+def test_direct_roster_calls_do_not_cache_across_mutations_and_warn_once_on_quota_fault(db, monkeypatch, caplog):
+    """Direct Roster calls outside snapshot() stay live across DB mutations, and >32-peer quota faults log once."""
+    session(db, "coord_live")
+    old_ts = "2026-11-01T00:00:00Z"
+    for i in range(40):
+        sid = f"old_{i:02d}"
+        session(db, sid, at=old_ts)
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES('coord_live',?,?,?, 'answered', NULL, ?)",
+            (sid, f"m_{sid}", f"r_{sid}", old_ts),
+        )
+    run(db, "run_live_mut", "old_00", "agent_run", "running", "coord_live")
+    cutoff = "2026-11-28T00:00:00Z"
+    roster = Roster(db, "coord_live", NOW)
+    assert [r["id"] for r in roster.dispatch_peers("coord_live", active_since=cutoff)] == ["old_00"]
+    db.exec_driver_sql("UPDATE agent_runs SET status='succeeded' WHERE id='run_live_mut'")
+    assert roster.dispatch_peers("coord_live", active_since=cutoff) == []
+
+    run(db, "run_live_fault", "old_01", "agent_run", "running", "coord_live")
+    orig_query = roster.query
+
+    def fail_quota(sql, *args):
+        if "dedupe_key" in sql:
+            raise RuntimeError("private quota fault")
+        return orig_query(sql, *args)
+
+    monkeypatch.setattr(roster, "query", fail_quota)
+    assert [r["id"] for r in roster.dispatch_peers("coord_live", active_since=cutoff)] == ["old_01"]
+    assert caplog.text.count("Quota wait view unavailable") == 1 and "private quota fault" not in caplog.text

@@ -1125,13 +1125,14 @@ class Roster:
         if target is None and _batch is not None and sid in _batch.children:
             return _batch.children[sid]
         if target is None:
-            if sid in self._children_cache:
+            if self._shared_snapshot and sid in self._children_cache:
                 kids, more = self._children_cache[sid]
                 return list(kids), more
             temp = _DetailBatch()
             self._prefetch_children([sid], temp)
             kids, more = temp.children[sid]
-            self._children_cache[sid] = (list(kids), more)
+            if self._shared_snapshot:
+                self._children_cache[sid] = (list(kids), more)
             return list(kids), more
         ids = dict.fromkeys(
             r["recipient_session_id"]
@@ -1256,8 +1257,7 @@ class Roster:
 
     def _recent_active_sessions(self, active_since: str) -> dict[str, object]:
         """Active Sessions with ``coalesce(last_active_at, created_at) >= active_since`` via status+activity index."""
-        cached = self._recent_active_cache.get(active_since)
-        if cached is not None:
+        if self._shared_snapshot and (cached := self._recent_active_cache.get(active_since)) is not None:
             return cached
         rows = {
             r["id"]: r
@@ -1273,32 +1273,32 @@ class Roster:
                 active_since,
             )
         }
-        self._recent_active_cache[active_since] = rows
+        if self._shared_snapshot:
+            self._recent_active_cache[active_since] = rows
         return rows
 
     def _dispatch_live_ids(self) -> set[str]:
         """Every Session that satisfies ``dispatch_peers``'s live-work predicates via partial/status indexes."""
-        if self._live_ids_cache is not None:
+        if self._shared_snapshot and self._live_ids_cache is not None:
             return self._live_ids_cache
-        live = self._all_live_ids()
+        live = self._all_live_turn_and_run_ids()
         try:
             for r in self.query(
-                "SELECT session_id, dedupe_key FROM message_deliveries "
+                "SELECT dedupe_key FROM message_deliveries "
                 "WHERE dedupe_key >= 'quota:' AND dedupe_key < 'quota;'"
             ):
-                if r["session_id"]:
-                    live.add(r["session_id"])
                 key = r["dedupe_key"]
                 if isinstance(key, str) and key.startswith("quota:"):
                     live.add(key[6:])
         except Exception:
             logging.getLogger(__name__).warning("Quota wait view unavailable for peers")
-        self._live_ids_cache = live
+        if self._shared_snapshot:
+            self._live_ids_cache = live
         return live
 
     def dispatch_peers(self, sender, *, active_since=None):
         cache_key = (sender, active_since)
-        if cache_key in self._dispatch_peers_cache:
+        if self._shared_snapshot and cache_key in self._dispatch_peers_cache:
             return list(self._dispatch_peers_cache[cache_key])
         # One accepted dispatch per distinct peer, not one row per historical Run.
         if active_since is not None:
@@ -1310,7 +1310,8 @@ class Roster:
                 )
             ]
             if not peer_ids:
-                self._dispatch_peers_cache[cache_key] = []
+                if self._shared_snapshot:
+                    self._dispatch_peers_cache[cache_key] = []
                 return []
             # For busy coordinators with hundreds/thousands of historical delegations,
             # intersect covering-index scans instead of chasing dead agent_sessions heap rows.
@@ -1329,7 +1330,8 @@ class Roster:
                                 *chunk,
                             )
                         )
-                self._dispatch_peers_cache[cache_key] = out
+                if self._shared_snapshot:
+                    self._dispatch_peers_cache[cache_key] = out
                 return list(out)
         sql = (
             "SELECT s.id,s.last_active_at,s.created_at FROM session_delegations d "
@@ -1338,7 +1340,8 @@ class Roster:
         )
         if active_since is None:
             out = list(self.query(sql, sender))
-            self._dispatch_peers_cache[cache_key] = out
+            if self._shared_snapshot:
+                self._dispatch_peers_cache[cache_key] = out
             return list(out)
         # Old activity timestamps do not rule out a Turn still in progress. Probe
         # the same Session-keyed live indexes as live_state, without hydrating rows.
@@ -1354,12 +1357,14 @@ class Roster:
                 filtered + " OR EXISTS (SELECT 1 FROM message_deliveries WHERE dedupe_key='quota:' || s.id))",
                 sender, active_since,
             ))
-            self._dispatch_peers_cache[cache_key] = out
+            if self._shared_snapshot:
+                self._dispatch_peers_cache[cache_key] = out
             return list(out)
         except Exception:
             logging.getLogger(__name__).warning("Quota wait view unavailable for peers")
         out = list(self.query(filtered + ")", sender, active_since))
-        self._dispatch_peers_cache[cache_key] = out
+        if self._shared_snapshot:
+            self._dispatch_peers_cache[cache_key] = out
         return list(out)
 
     def bot(self, bot, *, detail, all_rows, _batch: _DetailBatch | None = None):
@@ -1420,8 +1425,7 @@ class Roster:
 
     def _activity_sets(self, cutoff: str):
         """``(activity, recent, live)``: lightweight ids only, never a history scan."""
-        cached = self._activity_sets_cache.get(cutoff)
-        if cached is not None:
+        if self._shared_snapshot and (cached := self._activity_sets_cache.get(cutoff)) is not None:
             return dict(cached[0]), set(cached[1]), set(cached[2])
         from storage import empty_topic
         from vibe.authorization import default_authorization_context
@@ -1465,13 +1469,14 @@ class Roster:
             live.update(
                 r["session_id"]
                 for r in self.query(
-                    "SELECT DISTINCT session_id FROM agent_runs WHERE status=? "
-                    f"AND session_id IS NOT NULL AND {_TURN_RUN} LIMIT ?",
+                    "SELECT DISTINCT +session_id AS session_id FROM agent_runs WHERE unlikely(status=?) "
+                    f"AND +session_id IS NOT NULL AND {_TURN_RUN} LIMIT ?",
                     state,
                     ALL_LIMIT + len(self.bots) + 1,
                 )
             )
-        self._activity_sets_cache[cutoff] = (dict(activity), set(recent), set(live))
+        if self._shared_snapshot:
+            self._activity_sets_cache[cutoff] = (dict(activity), set(recent), set(live))
         return activity, recent, live
 
     @track_read_op("who_snapshot")
@@ -1555,13 +1560,9 @@ class Roster:
             return out
         return self.everyone(all_rows=all_rows)
 
-    def _all_live_ids(self) -> set[str]:
-        """All live Session ids from live-only partial indexes, uncapped for search."""
-        try:
-            live = set(quota_waits.candidates(self.conn, None))
-        except Exception:
-            logging.getLogger(__name__).warning("Quota wait view unavailable for search candidates")
-            live = set()
+    def _all_live_turn_and_run_ids(self) -> set[str]:
+        """All Session ids with live Turns or live turn-bearing Agent Runs via live/type+status indexes."""
+        live: set[str] = set()
         for index, predicate in (
             ("uq_session_turns_live_session", "state in ('starting', 'active')"),
             ("uq_session_turns_waiting_successor", "state = 'waiting'"),
@@ -1570,14 +1571,23 @@ class Roster:
                 r["session_id"]
                 for r in self.query(f"SELECT session_id FROM session_turns INDEXED BY {index} WHERE {predicate}")
             )
-        for state in ("queued", "pending", "running", "processing"):
-            live.update(
-                r["session_id"]
-                for r in self.query(
-                    f"SELECT DISTINCT session_id FROM agent_runs WHERE status=? AND session_id IS NOT NULL AND {_TURN_RUN}",
-                    state,
-                )
+        live.update(
+            r["session_id"]
+            for r in self.query(
+                "SELECT DISTINCT +session_id AS session_id FROM agent_runs "
+                f"WHERE unlikely(status IN ({_LIVE_STATUSES_SQL})) AND +session_id IS NOT NULL AND {_TURN_RUN}"
             )
+        )
+        return live
+
+    def _all_live_ids(self) -> set[str]:
+        """All live Session ids from live-only partial indexes, uncapped for search."""
+        try:
+            live = set(quota_waits.candidates(self.conn, None))
+        except Exception:
+            logging.getLogger(__name__).warning("Quota wait view unavailable for search candidates")
+            live = set()
+        live.update(self._all_live_turn_and_run_ids())
         return live
 
     def search(self, query: str, *, all_rows: bool = False) -> dict:
