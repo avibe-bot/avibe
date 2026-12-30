@@ -127,8 +127,17 @@ export const MAIN_BOT_SESSION_ID = 'ses_main';
 /** The main Bot's handle (D9): its Agent is the built-in Bot with this handle. */
 export const MAIN_BOT_HANDLE = 'main';
 
+// SCRATCH (chat to partner): a partner that was a chat keeps that chat's ID, so a name cannot tell any more
+// which conversation is a partner's own. The page that knows the partners says which IDs these are; a builder
+// puts the live list of partners in this function's place.
+const keptIds = new Set<string>();
+export function notePartnerSessions(bots: readonly Bot[]): void {
+  keptIds.clear();
+  for (const each of bots) if (each.session_id !== `${BOT_SESSION_ID_PREFIX}${each.handle}`) keptIds.add(each.session_id);
+}
+
 export function isBotSessionId(sessionId: string | null | undefined): boolean {
-  return typeof sessionId === 'string' && sessionId.startsWith(BOT_SESSION_ID_PREFIX);
+  return typeof sessionId === 'string' && (sessionId.startsWith(BOT_SESSION_ID_PREFIX) || keptIds.has(sessionId));
 }
 
 /** Whether an Agent can be set as a Bot from the Web (D1, D5): an enabled Vibey

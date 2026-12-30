@@ -8,7 +8,7 @@
 import { BecomePartnerDialog, type BecomePartnerStage } from '@/components/workbench/bots/BecomePartnerDialog';
 import { RemoveBotDialog } from '@/components/workbench/bots/RemoveBotDialog';
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
-import type { Bot } from '@/lib/bots';
+import { notePartnerSessions, type Bot } from '@/lib/bots';
 import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 
 import { frames, type FrameSpec, type FrameStep } from '../../frame';
@@ -37,7 +37,8 @@ const designer: Bot = {
   session_id: CHAT_ID,
   from_chat: { title: CHAT_TITLE, project_name: PROJECT.display_name },
 };
-const OTHER_ID = 'ses_demo_inbox';
+// As the server mints them: `ses_<handle>` would read as a partner's own conversation.
+const OTHER_ID = 'sesq4n8c1z7ka';
 const OTHER_TITLE = pick('收件箱分类设计', 'Inbox sections');
 
 const said: [who: 'user' | 'agent', text: string, minutesAgo: number][] = [
@@ -181,16 +182,33 @@ const ROW = 'role=button[name="{t:bots.fromChat.menu}"]';
 const FIELD = '[data-become-partner] input';
 const CONFIRM = '[data-become-partner] >> role=button[name="{t:bots.fromChat.confirm}"]';
 
+/** What a server's list of partners will tell the page: which conversations are a partner's own. */
+const knowing = (fixtures: WorkbenchFixtures) => notePartnerSessions(fixtures.bots ?? []);
 const onPhone = (name: string, title: string, fixtures: WorkbenchFixtures, click: FrameStep[] = [], route = chatRoute()): FrameSpec => ({
-  name, title, ...PHONE, status: 'proposed', route, fixtures, click: click.length ? click : undefined, wait: click.length ? 400 : undefined, render: chatPhone,
+  name, title, ...PHONE, status: 'proposed', route, fixtures, click: click.length ? click : undefined, wait: click.length ? 400 : undefined,
+  render: () => {
+    knowing(fixtures);
+    return chatPhone();
+  },
 });
 const onDesk = (name: string, title: string, fixtures: WorkbenchFixtures, click: FrameStep[] = []): FrameSpec => ({
   name, title, ...DESK, status: 'proposed', route: chatRoute(), fixtures, click: click.length ? click : undefined, wait: click.length ? 400 : undefined,
-  render: () => withChatProviders(<DesktopScreen />),
+  render: () => {
+    knowing(fixtures);
+    return withChatProviders(<DesktopScreen />);
+  },
 });
-const list = (name: string, title: string, stage: Stage): FrameSpec => ({
-  name, title, width: 390, height: 1000, status: 'proposed', route: '/projects', fixtures: workbenchFixtures(anyLanguage, shell(stage)), render: phoneShell('/projects', <ProjectsPage />),
-});
+const list = (name: string, title: string, stage: Stage): FrameSpec => {
+  const fixtures = workbenchFixtures(anyLanguage, shell(stage));
+  const page = phoneShell('/projects', <ProjectsPage />);
+  return {
+    name, title, width: 390, height: 1000, status: 'proposed', route: '/projects', fixtures,
+    render: () => {
+      knowing(fixtures);
+      return page();
+    },
+  };
+};
 /** A question drawn over its chat, in a state only a server brings about. */
 const asking = (name: string, title: string, stage: BecomePartnerStage, bots?: Bot[]): FrameSpec => ({
   name, title, ...PHONE, status: 'proposed', route: chatRoute(), fixtures: chatOf('chat', bots ? { bots } : {}),
@@ -221,7 +239,7 @@ const designFrames = frames([
   // 1 · The chat's ⋯.
   onPhone('menu-phone', '1 · 手机 · 普通话题的 ⋯：这一组的最后一行是「变成伙伴」', chatOf('chat'), [MENU]),
   onDesk('menu-desktop', '1 · 桌面 · 同一个菜单', chatOf('chat'), [MENU]),
-  onPhone('menu-other-phone', '1 · 手机 · 别的程序在跑的话题：这一行还在，指着或点它，说为什么不行', otherChat, [MENU], chatRoute(OTHER_ID)),
+  onPhone('menu-other-phone', '1 · 手机 · 别的程序在跑的话题：这一行还在，指着或点它，说为什么不行', otherChat, [MENU, { hover: ROW }], chatRoute(OTHER_ID)),
   onPhone('menu-full-phone', '1 · 手机 · 伙伴已满 8 位：这一行还在，说的是添加伙伴那里的同一句', chatOf('chat', { bots: fullTeam }), [MENU, { hover: ROW }]),
   // 2 · The question.
   onPhone('ask-phone', '2 · 手机 · 只问名字', chatOf('chat'), [MENU, ROW]),
