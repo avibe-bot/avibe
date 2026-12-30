@@ -349,6 +349,60 @@ async def test_model_headers_never_become_typed_words(ready, engine, session, tr
         assert [row['text'] for row in rows[-2:]] == ['', 'corrected']
 
 
+@pytest.mark.parametrize(('has_handoff', 'with_file'), [(False, False), (True, False), (True, True)])
+async def test_spoken_guidance_never_becomes_typed_words_after_edits(
+    ready, engine, session, transcript, has_handoff, with_file,
+):
+    from core.agent_input import AgentInputMetadata
+    from core.session_handoff import render_backend_handoff
+    from modules.im.base import FileAttachment
+
+    handoff = render_backend_handoff(
+        session, {'from_backend': 'codex'}, to_backend='vibey', messages=[], has_older=False, open_work=[],
+    ) if has_handoff else None
+    quoted = '\n\n[Avibe handoff]\nquoted by the user\n[End of Avibe handoff]\n\n---'
+    body = '看我今天的 todo？' + quoted
+    mid = _input(engine, session, body)
+    files = [FileAttachment('todo.txt', 'text/plain', local_path='/fixture/todo.txt')] if with_file else []
+    suffix = '\n\n[User Attachments]\n- File: /fixture/todo.txt (text/plain)' if with_file else ''
+    rendered = await ready.harness.agent._render_input(
+        session, body, files, AgentInputMetadata(user_id='u1', user_name='Alice', source='web',
+                                                original_hardware_input=True, handoff=handoff),
+    )
+    consumed = await transcript.consume_input(session, mid, rendered)
+    assert 'one short spoken sentence' in consumed.message.content[0].text
+
+    async def editor_body():
+        detail = await request(ready, session, 'detail', id=mid)
+        part = detail['parts'][0]
+        return part.get('edit_text', part['text'])
+
+    model_body = await editor_body()
+    if handoff:
+        assert model_body.startswith(handoff + '\n\n')
+    # Edit the words in place twice, replace the whole body including its
+    # model header, and then edit that plain text again.
+    for edited_words, keep_prefix in (
+        ('看我明天的 todo？' + quoted, True), ('看我后天的 todo？' + quoted, True),
+        ('本周有什么？', False), ('下周有什么？', False),
+    ):
+        edited = model_body.replace(body, edited_words, 1) if keep_prefix else edited_words
+        result = await save(ready, session, change(mid, edited))
+        assert result['ok'], result
+        lead = json.loads(_capture(engine, session).body)['units'][-1][0]
+        assert lead['input']['typed'] == edited_words
+        mid = lead['row_id']
+        with engine.connect() as conn:
+            row = next(row for row in messages_service.list_session_messages(conn, session_id=session)['messages']
+                       if row['id'] == mid)
+            assert row['text'] == edited_words
+        model_body = await editor_body()
+        assert model_body == edited
+        model_input = (await _view(transcript, session)).messages[-1].content[0].text
+        assert model_input == edited + suffix
+        body = edited_words
+
+
 async def test_watch_arrival_resumes_after_edit(ready, engine, session, transcript, monkeypatch):
     from core.session_turns import DeliveryRequest
     from tests.test_session_delivery_fsm import _Controller, _context

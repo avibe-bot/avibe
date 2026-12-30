@@ -2642,9 +2642,9 @@ class VibeyAgent(BaseAgent):
         composed = self.compose_input(body, metadata)
         rendered = composed.text
         if metadata and metadata.original_hardware_input:
-            # Keep the canonical body block: carry projection preserves a handoff
-            # from its prefix when it removes the rest of this input.
-            rendered += "\n\n---\n" + _DEVICE_ANSWER
+            # Carry finds the handoff at the start of this block; context
+            # edits find the original words at its end, before attachments.
+            rendered = composed.header + _DEVICE_ANSWER + "\n" + composed.text[len(composed.header):]
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())

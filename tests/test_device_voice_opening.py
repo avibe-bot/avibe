@@ -121,7 +121,8 @@ async def test_hardware_opening_wire_and_tool_continuation(device_runtime, monke
     assert payloads[0]["input"][:-1] == payloads[1]["input"][:len(payloads[0]["input"]) - 1]
     user = payloads[0]["input"][-1]
     body = user["content"][-1]["text"]
-    assert user["role"] == "user" and f"{question}\n\n---\nFor this device question only," in body
+    assert user["role"] == "user" and body.endswith("\n" + question)
+    assert body.removesuffix("\n" + question).splitlines()[-1].startswith("For this device question only,")
     assert body.count("one short spoken sentence") == 1 and "[Harness:" not in body
     for payload in payloads[1:]:
         assert payload["input"][len(payloads[0]["input"]) - 1] == user
@@ -428,18 +429,19 @@ async def test_voice_hint_at_admission_and_recovery(device_runtime, mode):
     assert len(pending) == 1
     started = await harness.agent._render_input(sid, turn["dispatch_text"], None, metadata)
     restored = pending[0]
-    # Native acceptance stamps the room number. The original dispatch text and
-    # model-only suffix match before and after that existing header update.
+    # Native acceptance stamps the room number. The instruction and original
+    # dispatch text match before and after that existing header update.
     dispatch = turn["dispatch_text"]
     expected = mode == "hardware"
     first_body = started.content[0].text
     recovered_body = restored.message.content[0].text
-    if expected:
-        first_body, separator, hint = first_body.rpartition("\n\n---\n")
-        recovered_body, recovered_separator, recovered_hint = recovered_body.rpartition("\n\n---\n")
-        assert separator and recovered_separator == separator and hint == recovered_hint
-        assert "one short spoken sentence" in hint
     assert first_body.endswith(dispatch) and recovered_body.endswith(dispatch)
+    if expected:
+        hint, recovered_hint = (
+            model_body.removesuffix("\n" + dispatch).splitlines()[-1] for model_body in (first_body, recovered_body)
+        )
+        assert hint == recovered_hint and hint.startswith("For this device question only,")
+        assert "one short spoken sentence" in hint
     assert started.content[1:] == restored.message.content[1:] == ()
     assert str(restored.message).count("one short spoken sentence") == int(expected)
     assert len(lookups) == (2 if expected else 0)

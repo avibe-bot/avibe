@@ -288,7 +288,8 @@ async def test_carried_voice_input_preserves_only_the_backend_handoff(engine, ha
     assert saved.message == written.message
     environment, model_body = saved.message.content
     assert environment == TextBlock(ENV)
-    assert f"{body}\n\n---\nFor this device question only," in model_body.text
+    assert model_body.text.startswith(rendered.header + "For this device question only,")
+    assert model_body.text.endswith("\n" + body)
     assert model_body.text.count("one short spoken sentence") == 1
     with engine.begin() as conn:
         assert conn.scalar(select(messages.c.content_text).where(messages.c.id == IDS[0])) == body
