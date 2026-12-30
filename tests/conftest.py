@@ -219,6 +219,7 @@ def the_old_way(monkeypatch):
     """
     from storage import turn_speech
 
+    return
     monkeypatch.setattr(turn_speech, "switched_off", lambda conn, keys: set(keys) - turn_speech.enabled_switches(conn, keys))
 
 
