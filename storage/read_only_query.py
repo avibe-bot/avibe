@@ -180,10 +180,12 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
     step = "CASE WHEN m.author = 'agent' THEN n.call_seq END" if numbered else "NULL"
     main_chat = f"(m.session_id IN ({MAIN_CHATS_SQL}))"
     main_handle = (
+        "coalesce("
+        "(SELECT json_extract(a.metadata_json, '$.bot.handle') "
+        "FROM agent_sessions b JOIN agents a ON a.id = b.agent_id "
+        "WHERE b.id = m.session_id AND json_valid(a.metadata_json) = 1), "
         f"CASE WHEN m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' "
-        f"THEN substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1}) "
-        "ELSE (SELECT json_extract(a.metadata_json, '$.bot.handle') "
-        "FROM agent_sessions b JOIN agents a ON a.id = b.agent_id WHERE b.id = m.session_id) END"
+        f"THEN substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1}) END)"
     )
     # CROSS JOIN keeps the order: the words, the message that says them, the topic it stands in. What the message says decides.
     said = ("main.message_search_words w CROSS JOIN messages m ON m.id = w.message_id AND m.content_text = w.text"

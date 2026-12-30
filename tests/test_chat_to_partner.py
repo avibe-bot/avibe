@@ -604,6 +604,89 @@ def test_historical_partner_turn_privacy_survives_returning_chat_to_project(serv
         assert private_steps(conn, sid, viewer, (later_ordinary_turn_id,)) is False
 
 
+def test_active_private_turn_keeps_partner_private_stamp_through_terminalize(service, home):
+    """Codex R5 P1: removing a promoted partner mid-turn preserves $.partner_private when terminalize_turn settles it."""
+    from storage import message_deliveries, messages_service
+    from storage.agent_activity_service import private_steps
+    from storage.models import message_deliveries as md_table, session_turns
+    from vibe.authorization import AuthorizationContext
+
+    proj_dir = home / "active-priv-proj"
+    proj_dir.mkdir()
+    owner = AuthorizationContext(is_remote=False, subject="owner", instance_role="owner")
+    viewer = AuthorizationContext(is_remote=True, subject="viewer-1", instance_role="viewer")
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj_act_priv", "ActivePrivProj", str(proj_dir))
+        sid = _create_chat(conn, scope_id=scope_id, workdir=str(proj_dir), title="Mid-turn chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="MidTurnPartner", authorization_context=owner)
+    now = "2026-12-30T15:00:00Z"
+    turn_id = "turn_active_mid_remove"
+    delivery_id = "del_active_mid_remove"
+    with service.engine.begin() as conn:
+        msg = messages_service.append(
+            conn,
+            scope_id=None,
+            session_id=sid,
+            platform="avibe",
+            author="user",
+            message_type="user",
+            text="sensitive topic work",
+        )
+        conn.execute(
+            md_table.insert().values(
+                id=delivery_id,
+                session_id=sid,
+                message_id=msg["id"],
+                state="accepted",
+                priority="p1",
+                snapshot_sha256="snap_mid",
+                dispatch_sha256="disp_mid",
+                turn_id=turn_id,
+                turn_role="initial",
+                turn_position=0,
+                materialized_at=now,
+                submitted_at=now,
+                updated_at=now,
+            )
+        )
+        conn.execute(
+            session_turns.insert().values(
+                id=turn_id,
+                session_id=sid,
+                initial_delivery_id=delivery_id,
+                state="active",
+                backend="vibey",
+                start_attempt_id="att_mid",
+                start_receipt_outcome="accepted",
+                dispatch_text="sensitive topic work",
+                dispatch_sha256="disp_mid",
+                terminal_evidence_json=json.dumps({"speaks_by_send": True}),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    # Remove while the turn is still active -> stamps $.partner_private = true.
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    # Settle the active turn afterwards -> terminalize_turn must preserve partner_private.
+    with service.engine.begin() as conn:
+        res = message_deliveries.terminalize_turn(
+            conn,
+            turn_id,
+            outcome="completed",
+            settled_by="runtime",
+            evidence_kind="reply",
+            evidence={"result_text": "done"},
+        )
+        assert res["changed"] is True
+        saved = json.loads(res["turn"]["terminal_evidence_json"])
+        assert saved.get("partner_private") is True
+        assert private_steps(conn, sid, viewer, (turn_id,)) is True
+        assert private_steps(conn, sid, owner, (turn_id,)) is False
+
+
 def test_sse_moved_payload_delivery_on_promotion_and_return(home, monkeypatch):
     """SSE moved events omit project_id on promotion (drop row) and previous_project_id on return."""
     from storage import project_access_service
@@ -906,6 +989,30 @@ def test_ordinary_ses_underscore_chat_promoted_to_different_handle(service, home
         assert is_bot_session(conn, "ses_vibey") is True
         assert is_reserved_bot_session(conn, "ses_vibey") is True
         assert visible_bot_session_agent_id(conn, "ses_vibey") == bot.agent.id
+
+    # Codex R5 P2: read_only_query transcript labels promoted ses_vibey rows with topic='designer', not 'vibey'.
+    from pathlib import Path
+
+    from storage import messages_service, read_only_query
+
+    with service.engine.begin() as conn:
+        messages_service.append(
+            conn,
+            scope_id=None,
+            session_id="ses_vibey",
+            platform="avibe",
+            author="user",
+            message_type="user",
+            text="hello designer",
+        )
+    res = read_only_query.run_read_only_query(
+        "SELECT session_id, topic, text FROM transcript WHERE session_id = 'ses_vibey' AND topic = 'designer'",
+        page_request=None,
+        db_path=Path(str(service.engine.url.database)),
+    )
+    assert [(r["session_id"], r["topic"], r["text"]) for r in res.rows] == [
+        ("ses_vibey", "designer", "hello designer")
+    ]
 
     service.remove_bot("designer")
     with service.engine.connect() as conn:

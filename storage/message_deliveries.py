@@ -2924,6 +2924,8 @@ def quiet_end(turn: dict, evidence: dict) -> None:
     if facts.get('speaks_by_send') is True:
         # And what its slip was, which the next input is told of (``core.closing_slip``).
         evidence.update({key: facts[key] for key in ('slip', 'closing') if key in facts}, speaks_by_send=True, result_text='')
+    if facts.get('partner_private') is True:
+        evidence['partner_private'] = True
 
 
 def terminalize_turn(
