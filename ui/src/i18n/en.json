@@ -11208,7 +11208,7 @@
         "nameLabel": "Name",
         "remarkLabel": "Note (optional)",
         "save": "Save",
-        "footnote": "Only on this Avibe. The other side is not told.",
+        "footnote": "Only on this Avibe: your Bots can read it, the other side cannot.",
         "saveFailed": "Not saved. Try again."
       },
       "blocked": {
@@ -11348,7 +11348,7 @@
         },
         "add": "Add to Contacts",
         "block": "Block",
-        "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side is not told.",
+        "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side gets no notice.",
         "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {

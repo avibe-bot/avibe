@@ -441,6 +441,7 @@ export function AddFriendDialog({
               }}
               onKeyDown={preventComposingEnter}
             />
+            <p className="text-xs leading-relaxed text-muted">{t('contacts.mailFriends.edit.footnote')}</p>
           </div>
 
           {isConfirm ? (

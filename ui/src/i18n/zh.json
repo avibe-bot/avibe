@@ -11208,7 +11208,7 @@
         "nameLabel": "名字",
         "remarkLabel": "备注（可以不写）",
         "save": "存",
-        "footnote": "只在你这台 Avibe 上，对方不知道。",
+        "footnote": "只在你这台 Avibe 上：伙伴看得到，对方看不到。",
         "saveFailed": "没有存上，再试一次。"
       },
       "blocked": {
@@ -11348,7 +11348,7 @@
         },
         "add": "加进通讯录",
         "block": "拉黑",
-        "addHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不会知道。",
+        "addHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不会收到通知。",
         "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。",
         "askElsewhere": "要确认是不是他，用别的办法问一声。",
         "outside": {
