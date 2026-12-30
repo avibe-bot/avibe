@@ -112,6 +112,10 @@ def in_web_chat(conn, session_id) -> bool:
     return bool(row and row.visibility in ('foreground', 'background') and (row.scope_id is None or row.scope_id.startswith('avibe::')))
 
 
+def in_background(conn, session_id) -> bool:
+    return conn.scalar(select(agent_sessions.c.visibility).where(agent_sessions.c.id == session_id)) == 'background'
+
+
 def chat_app(conn, session_id) -> str | None:
     """The chat app a Session has its chat in. One in the background has nobody there."""
     from core.input_source import IM_PLATFORMS
@@ -198,13 +202,15 @@ def _without_address(conn: Connection, ids: list[str], column: str) -> list[str]
 
 def final_is_read(conn: Connection, session_id: str, sources: list[dict]) -> dict[str, str]:
     """The fact for the line of an input that has no address, in a Session that otherwise speaks with ``vibe send``: its Turn has
-    the old way, and the Session remembers the other one."""
-    from core.speaking_texts import FINAL_IS_ITS_ANSWER, FINAL_IS_SEEN
+    the old way, and the Session remembers the other one. In the background the user sees none of its messages come in."""
+    from core.speaking_texts import FINAL_IS_ITS_ANSWER, FINAL_IS_SEEN, FINAL_IS_THE_ANSWER
 
     asked = {str(spec.get('task_execution_id')): spec.get('source_kind') == 'cli' and spec.get('no_reply') is not True for spec in sources}
     without = reads_the_final_message(conn, list(asked)) if asked else []
     if not without or posted(conn, without) or not speaks_otherwise(conn, session_id):
         return {}
+    if in_background(conn, session_id):
+        return {run: FINAL_IS_THE_ANSWER for run in without if asked[run]}
     return {run: FINAL_IS_ITS_ANSWER if asked[run] else FINAL_IS_SEEN for run in without}
 
 
