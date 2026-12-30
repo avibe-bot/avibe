@@ -172,8 +172,8 @@ threading.Thread(target=look, daemon=True).start()
 if HOW == "button":
     print("button:", json.dumps(s.api("upgrade", {"target_version": "3.3.0", "confirm_interrupt": True}))[:700], flush=True)
 else:
-    r = subprocess.run([str(BIN / "vibe"), "upgrade"], env=s.env(), cwd=WORK, capture_output=True, text=True, timeout=900)
-    print("command:", r.returncode, r.stdout[-900:], r.stderr[-300:], flush=True)
+    command = subprocess.Popen([str(BIN / "vibe"), "upgrade"], env=s.env(), cwd=WORK, stdin=subprocess.DEVNULL, stdout=open(WORK / "upgrade.txt", "w"), stderr=subprocess.STDOUT)
+    threading.Thread(target=lambda: print(f"  {at():6} s  the command ended:", command.wait(), flush=True), daemon=True).start()
 pressed, n, after = at(), 2, 0
 while after < 3 and at() < 700:
     sent, took = at(), ask(n)
@@ -193,6 +193,8 @@ again = {}
 for r in s.page(chat):
     if "of the tape." in (r.get("text") or "") and r["author"] != "user":
         again[r["text"]] = again.get(r["text"], 0) + 1
+if HOW == "command":
+    print("--- vibe upgrade\n" + (WORK / "upgrade.txt").read_text()[-900:], flush=True)
 print("asked for:", json.dumps(asked[-12:]), flush=True)
 for path in sorted((s.home / "logs").glob("restart*/*")) + sorted((s.home / "logs").glob("*restart*")) + sorted(s.home.glob("runtime/restart*/*.log")):
     if path.is_file():
