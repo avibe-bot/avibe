@@ -177,6 +177,15 @@ export const devicesApi = {
   status: () => get<RemoteAccessStatus>('/api/remote-access/status'),
   start: () => post<RemoteAccessStatus>('/api/remote-access/start'),
   stop: () => post<RemoteAccessStatus>('/api/remote-access/stop'),
+  /** Whether `/api/health` reports the saved remote-access binding as damaged (`needs_reentry`), or null if unreadable. */
+  remoteCredentialsDamaged: async (): Promise<boolean | null> => {
+    const body = await get<Record<string, unknown>>('/api/health');
+    const health = body.system_credentials && typeof body.system_credentials === 'object'
+      ? body.system_credentials as Record<string, unknown>
+      : null;
+    if (body.ok !== true || !health) return null;
+    return health.remote_access === 'needs_reentry';
+  },
 
   devices: async (language?: string): Promise<DevicesSnapshot> =>
     devicesFromWire(await get('/api/devices', language ? { 'Accept-Language': language } : undefined)),
@@ -290,6 +299,20 @@ export const devicesApi = {
   reset: async (id: string, confirmationId: string, action: ResetAction): Promise<'unpaired' | 'resetting' | 'unbinding'> => {
     const body = await post(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}/reset${resetPath[action]}`, { confirmation_id: confirmationId });
     return body.state === 'unpaired' ? 'unpaired' : body.state === 'unbinding' ? 'unbinding' : 'resetting';
+  },
+
+  /** Local-only reset when sealed remote credentials are damaged or missing (`needs_reentry`). */
+  previewDamagedReset: async (): Promise<{ confirmationId: string; hasSyncedHealthData: boolean }> => {
+    const body = await post('/api/remote-access/rebind/damaged-reset/preview', {});
+    if (typeof body.confirmation_id !== 'string') throw new LostAnswer();
+    return {
+      confirmationId: body.confirmation_id,
+      hasSyncedHealthData: body.has_synced_health_data === true,
+    };
+  },
+  damagedReset: async (confirmationId: string): Promise<'unpaired' | 'resetting'> => {
+    const body = await post('/api/remote-access/rebind/damaged-reset', { confirmation_id: confirmationId });
+    return body.state === 'unpaired' ? 'unpaired' : 'resetting';
   },
 
   /** 「解除绑定」: a single-use confirmation, then the instance takes it over (202). */

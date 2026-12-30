@@ -563,6 +563,8 @@ export function rebindFromWire(raw: unknown): RebindState {
       return { state: 'resetting' };
     case 'reset_repair_required':
       return { state: 'needsTerminal' };
+    case 'needs_reentry':
+      return body.next_action === 'confirm_as_new' ? { state: 'damaged' } : { state: 'unknown' };
     case 'bound':
     case 'binding_rejected': {
       if (body.next_action === 'confirm_as_new' && (reason === 'predecessor_unrecoverable' || reason === 'other_account')) {
