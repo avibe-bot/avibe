@@ -167,22 +167,12 @@ def next_state(conn, scope: dict, uid: str, now: datetime) -> str:
     return STATE
 
 
-def all_there(conn, scope: dict, uid: str, key_id: str, now: datetime) -> bool:
+def all_there(conn, scope: dict, uid: str, now: datetime) -> bool:
     """avibe.bot has said that all of it lies there. From here on it is a letter like every other, and its day begins."""
     said, stamp = payload(conn, scope, uid), now.isoformat()
     if said is None or conn.execute(outbox.update().filter_by(**scope, row_id=uid, state=STATE).values(state="waiting", queued_at=stamp, waiting_since=stamp)).rowcount != 1:
         return False
-    save(conn, scope, uid, dict(said, key_id=key_id, gone=sum(each["size"] for each in said["files"]), tries=0, why=None), now)
-    return True
-
-
-def again(conn, scope: dict, uid: str, key_id: str, now: datetime) -> bool:
-    """Its files are sealed for a key that the receiver has no more, and it has never been tried: they go up once more. The one way back."""
-    said = payload(conn, scope, uid)
-    if said is None or said.get("key_id") in (None, key_id):
-        return False
-    conn.execute(outbox.update().filter_by(**scope, row_id=uid, state="waiting", attempted_at=None).values(state=STATE, sealed=None, sealed_for=None, sealed_at=None))
-    save(conn, scope, uid, dict(said, key_id=None, gone=0, until=(now + TRIED_FOR).isoformat()), now)
+    save(conn, scope, uid, dict(said, gone=sum(each["size"] for each in said["files"]), tries=0, why=None), now)
     return True
 
 

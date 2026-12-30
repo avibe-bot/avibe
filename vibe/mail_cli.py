@@ -10,7 +10,7 @@ from typing import Any
 _ADDRESS_SUFFIX = ".avibe.email"
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
-NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "held"})
+NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "files", "held"})
 _RETIRED_VERBS = frozenset({"send", "reply", "read", "list", "addresses"})
 
 
