@@ -195,7 +195,7 @@ def _rows(conn, marks, context=None):
     targets = {(r.session_id, r.message_id) for r in marks}
     if not targets:
         return
-    sources = quotes._sources(conn, targets)
+    sources = quotes._sources(conn, targets, gone=True)
     decisions = {r.message_id: r.struck_by for r in marks if r.ends_topic and not r.n and r.struck_by != 'moved'}
     chats = _rooms(conn, {sid for sid, _ in targets}, context, todo=True)
     for r in marks:
@@ -285,7 +285,7 @@ def keeps(conn, context) -> dict:
         chats = _rooms(conn, {r.session_id for r in batch}, context, todo=False)
         for r in batch:
             chat = chats.get(r.session_id)
-            if not chat or not (source := quotes.source(conn, r.session_id, r.message_id)):
+            if not chat or not (source := quotes.source(conn, r.session_id, r.message_id, gone=True)):
                 continue
             if json.loads(source['content_json'] or '{}').get('withdrawn'):
                 continue

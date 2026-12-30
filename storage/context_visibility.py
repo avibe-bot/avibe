@@ -10,6 +10,7 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime
 from functools import cache, lru_cache, wraps
 
 from sqlalchemy import func
@@ -23,6 +24,27 @@ from vibe.message_types import spec_for, types_with
 # (assistant responses and agent_initiated Turn openers).
 ACTIVITY_ONLY = tuple(kind for kind in types_with('activityRole')
                       if not spec_for(kind)['transcript'] and spec_for(kind)['activityRole'] != 'none')
+
+
+#: The words a Session has said in its own chat with ``vibe send``, each with the response that sent it. They are no rows of its
+#: context: the number of that response is all that ties them to it.
+WORDS_AND_THEIR_CALLS = (
+    "SELECT n.room_message_id, c.id, c.created_at FROM main.agent_messages n CROSS JOIN main.messages c ON c.session_id = n.sender_session_id AND c.context_seq = n.call_seq "
+    "WHERE n.sender_session_id = ? AND n.receiver_session_id = n.sender_session_id AND n.room_message_id IS NOT NULL AND n.call_seq IS NOT NULL")
+
+
+def _moment(at):
+    """To the millisecond: what an entry of a version and its row say of the same time."""
+    return round(datetime.fromisoformat(at.replace('Z', '+00:00')).timestamp() if isinstance(at, str) else at, 3)
+
+
+def words_since_an_edit(document, said):
+    """For a version saved before an edit asked about words (2026-12): those whose call it took out, and those whose call it only
+    edited, each with the row that stands for it now. That row has the very same time."""
+    removed = set(document['rewrite'].get('removed', ()))
+    now = {_moment(row['created_at']): row['row_id'] for unit in document['units'] for row in unit if row['kind'] == 'response'}
+    edited = {word: now.get(_moment(at)) for word, call, at in said if call in removed}
+    return {word for word, row in edited.items() if row is None}, {word: row for word, row in edited.items() if row}
 
 
 def folded_before(document):
@@ -50,6 +72,8 @@ class Membership:
         # Retain only IDs, bounded by the store budget, never bodies.
         self.saved = cache(self._saved)
         self.rewrites = {}
+        self.unasked = {}
+        self.left_behind = cache(self._left_behind)
         self.activity_history = {}
         self.traces = {}
         self.first_return = cache(self._first_return)
@@ -88,7 +112,21 @@ class Membership:
         if 'rewrite' in document:
             edit = document['rewrite']
             self.rewrites[version] = (set(edit['turns']), {mid: i for i, mid in enumerate(edit['order'])}, edit['positions'])
+            if 'words' not in edit:  # No bodies: only what the rule reads.
+                self.unasked[version] = {'rewrite': {'removed': edit.get('removed', ())}, 'units': [
+                    [{key: r[key] for key in ('kind', 'row_id', 'created_at')} for r in unit] for unit in document['units']]}
         return set(document['display']), context
+
+    def _left_behind(self, sid, version):
+        self.saved(version)
+        if version not in self.unasked:
+            return frozenset()
+        self.lookup = True
+        try:
+            said = self.db.execute(WORDS_AND_THEIR_CALLS, (sid,)).fetchall()
+        finally:
+            self.lookup = False
+        return words_since_an_edit(self.unasked[version], said)[0]
 
     def rewrite(self, sid):
         cut = self.cut(sid)
@@ -119,7 +157,7 @@ class Membership:
             return True
         display, units = self.saved(cut.version_id)
         if mid in display or (context and mid in units):
-            return True
+            return seq is not None or mid not in self.left_behind(sid, cut.version_id)
         # Epoch-only membership is for display inserts and promotions, not
         # earlier model entries. The latter are immutable and sequenced.
         if seq is not None:
@@ -168,6 +206,7 @@ class Membership:
 
     def close(self):
         self.saved.cache_clear()
+        self.left_behind.cache_clear()
         self.first_return.cache_clear()
         self.cut.cache_clear()
         self.db = None
