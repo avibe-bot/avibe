@@ -112,6 +112,7 @@ class Connection:
         _, api, version, instances, caller, mail, action = path.split("/", 6)
         assert (api, version, instances, mail) == ("api", "v1", "instances", "mail")
         assert headers.pop("X-Avibe-Mail-Client") == "3"
+        self.server.word = headers.pop("X-Avibe-Mail-Can", None)
         assert headers.pop("X-Vibe-Device-Secret") == self.server.devices[caller]
         assert headers.pop("Host") == "backend.test" and headers.pop("Connection") == "close"
         if method == "GET":
@@ -119,7 +120,7 @@ class Connection:
         else:
             assert headers.pop("Content-Type") == "application/json"
             assert len(data) <= {"friends": 1_572_864, "send": 98_304, "ack": 16_384,
-                                 "refuse": 16_384, "notes": 16_384, "outside/send": 4_350_000, "report": 4_350_000}.get(action.removeprefix("strangers/"), 2048)
+                                 "refuse": 16_384, "notes": 16_384, "outside/send": 4_350_000, "report": 4_350_000, "files/begin": 4096}.get(action.removeprefix("strangers/"), 2048)
         assert not headers
         if action == "key":
             action = method.lower()
@@ -180,6 +181,7 @@ class RelayDouble:
         self.receipts = {}
         self.strangers = {}
         self.reports = {}  # What somebody showed to avibe.bot, by its place. None: nothing can be reported.
+        self.files = self.word = None  # `tests/mail_files_double.py`, and what the caller says that it can do.
         self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
         self.taking = set()
         self.older = False  # A build that knows nothing of strangers.
@@ -399,7 +401,7 @@ class RelayDouble:
     def apply_lookup(self, body):
         for other, peer in self.keys.items():
             if body in ({"label": peer.label}, {"instance_id": other}) and self.live(other):
-                return 200, asdict(peer)
+                return 200, asdict(peer) | ({"can": ["files"]} if self.word == "files" and self.files and self.files.takes(other) else {})
         return 404, {"error": "no_mailbox"}
 
     def apply(self, name, action, body):
@@ -415,6 +417,11 @@ class RelayDouble:
 
         if action == "get":
             return 200, record()
+        if action.startswith("files/"):
+            return self.files.call(name, action.partition("/")[2], dict(body)) if self.files else (404, {"error": "not_found"})
+        if action in ("send", "strangers/send") and self.files and body.get("recipient_id") in self.keys:
+            if refused := self.files.sends(name, body):
+                return refused
         if action.startswith("strangers/"):
             return self.stranger(name, action.partition("/")[2], body)
         if action.startswith("outside/"):

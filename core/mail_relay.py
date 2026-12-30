@@ -48,6 +48,8 @@ class Failure(str, Enum):
     KEY = "key_changed"
     FULL = "mailbox_full"
     NOTES = "notes_waiting"
+    FILES_FULL = "files_full"
+    FILES_MISSING = "files_missing"
     MEDIA = "unsupported_media_type"
     LIMIT = "rate_limited"
     UNAVAILABLE = "unavailable"
@@ -323,7 +325,7 @@ def _error(status, obj, action, retry):
     if action == "put":
         conflicts.append(Failure.REPLACE)
     if action == "send":
-        conflicts.extend((Failure.KEY, Failure.FULL, Failure.NOTES))
+        conflicts.extend((Failure.KEY, Failure.FULL, Failure.NOTES, Failure.FILES_FULL, Failure.FILES_MISSING))
     for code in conflicts if status == 409 else known.get(status, ()):
         if obj.get("error") != code.value:
             continue

@@ -425,7 +425,7 @@ _REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_re
             "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed",
             # Ordinary mail.
             "not_out", "not_offered", "declined", "undecided", "contact_blocked", "day_full", "address_full", "stopped", "stopped_still", "label_changed",
-            "not_yours", "kind_refused", "too_many_avibes", "too_large_there", "file_refused_there"} | mail.SENDING_NOTES - {"complained"}
+            "file_changed", "file_is_ours", "takes_no_files", "files_full", "files_missing", "not_yours", "kind_refused", "too_many_avibes", "too_large_there", "file_refused_there"} | mail.SENDING_NOTES - {"complained"}
 
 
 def _state(row, now):
@@ -439,7 +439,7 @@ def _state(row, now):
         return "not_certain", "expired"
     if row.state in ("waiting", "asks") and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return "waiting_for_your_user", row.reason
-    if row.state in ("waiting", "accepted"):
+    if row.state in ("waiting", "files", "accepted"):
         return "waiting", None
     if row.state == "failed" and row.reason == "taken_back":
         return "withdrawn", None
@@ -498,7 +498,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         if not history:
             # Drive the lookup by the live states, recent endings and remaining notice debt.
             query = query.where(c.id.in_(text("""
-                SELECT row_id FROM mail_outbox WHERE state IN ('waiting', 'asks') OR (state='accepted' AND accepted_at>:relay)
+                SELECT row_id FROM mail_outbox WHERE state IN ('waiting', 'asks', 'files') OR (state='accepted' AND accepted_at>:relay)
                 UNION ALL SELECT row_id FROM mail_numbers WHERE ended_at>:week
                 UNION ALL SELECT value FROM json_each(:unseen)
                 UNION ALL SELECT id FROM mail_letters WHERE from_bot=:sender AND date>:week AND route='outgoing'
@@ -716,7 +716,7 @@ def withdraw(conn, bot, number, *, address=None):
     fields = dict(number=number, address=row.address.removesuffix(mail._SUFFIX), letter=True)
     if row.reason == "taken_back":
         return dict(ok=True, already=True, **fields)
-    if row.state in ("waiting", "asks") and row.attempted_at is None:
+    if row.state in ("waiting", "asks", "files") and row.attempted_at is None:
         changed = conn.execute(outbox.update().where(o.row_id.in_(owned.with_only_columns(letters.c.id)),
                                o.state == row.state, o.attempted_at.is_(None)).values(
             state="failed", reason="taken_back", sealed=None, sealed_at=None, sealed_for=None))

@@ -485,6 +485,7 @@ class Controller:
         turn_started = time.monotonic()
         from core.mail_exchange_work import ExchangeWork
         from core.mail_fetch import LargeFiles
+        from core.mail_goes_up_lane import GoesUp
         from core.mail_junk import JunkJudge
         from core.mail_notice import MailNoticeHandler
         from core.mail_sending_lane import OutgoingMail
@@ -515,6 +516,7 @@ class Controller:
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES, LargeFiles(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_UP, GoesUp(self.mail_exchange)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_SENDING, OutgoingMail(self.mail_exchange)),
         ]
         # The internal server publishes the Session gate before waiting on this
