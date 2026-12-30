@@ -143,7 +143,7 @@ def write_while_loading(service, chat, must, look=None, seconds=420):
     must(not others, f"nothing else was said in the chat meanwhile: {others}")
     took = answered(service, chat, 2, 60)
     must(took is not None, f"and the next message after {took} s")
-    print("    through the line:", json.dumps(line.passed[-8:]), flush=True)
+    print("    through the line:", json.dumps(line.passed[-14:]), flush=True)
 
 
 def write_on(service, chat, must, look=None, seconds=600):
@@ -181,4 +181,4 @@ def write_on(service, chat, must, look=None, seconds=600):
     must(not missing, f"each answered once: {missing or 'yes'}")
     must(not [t for t in texts if "of the tape" not in t], f"nothing else was said: {[t for t in texts if 'of the tape' not in t]}")
     must(len(seen) == 2, f"the engines that ran, and since when: {seen}")
-    print("    through the line:", json.dumps(line.passed[-8:]), flush=True)
+    print("    through the line:", json.dumps(line.passed[-14:]), flush=True)

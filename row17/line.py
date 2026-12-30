@@ -37,7 +37,7 @@ class Line(socketserver.BaseRequestHandler):
                 total += len(data)
                 if rate:
                     time.sleep(len(data) / rate)
-            passed.append((host, total, round(time.monotonic() - opened, 1)))
+            passed.append((host, total, round(time.monotonic() - opened, 1), time.strftime("%H:%M:%S")))
 
 
 class Server(socketserver.ThreadingTCPServer):

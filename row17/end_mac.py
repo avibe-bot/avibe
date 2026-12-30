@@ -72,7 +72,7 @@ home, avibe_home, env = gate._prepare_env(WORK)
 (avibe_home / "config/config.json").write_text((HERE / "config-3214.json").read_text().replace("@WORK@", str(WORK / "cwd")))
 env = {k: v for k, v in env.items() if k != "VIBE_MODEL_HUB_ENGINE_OFFLINE"}
 # A person's Mac has a login Keychain, unlocked since he signed in. Without one no provider key can be kept.
-keychain, word = home / "Library/Keychains/login.keychain-db", os.urandom(9).hex()
+keychain, word = home / "Library/Keychains/walk.keychain-db", os.urandom(9).hex()
 keychain.parent.mkdir(parents=True, exist_ok=True)
 (home / "Library/Preferences").mkdir(parents=True, exist_ok=True)
 for words in (["create-keychain", "-p", word, keychain], ["set-keychain-settings", keychain], ["unlock-keychain", "-p", word, keychain],
@@ -103,6 +103,8 @@ finally:
         for each in path.read_text(errors="replace").splitlines():
             if "device_storage_start" in each:
                 print(f"DEVICE {path.name}: {each[:400]}", flush=True)
+            elif any(w in each for w in ("odel_hub_runtime", "odel Hub engine", "model_hub_engine", "managed_runtime")) and "client.py" not in each:
+                print(f"ENGINE {each[:330]}", flush=True)
     gate._cleanup_case(WORK, home, [each["manifest"] for each in bundles], env, pids)
     print("RESULT row 17a, Mac: " + ("GREEN" if not bad else f"RED {bad}"), flush=True)
 os._exit(1 if bad else 0)
