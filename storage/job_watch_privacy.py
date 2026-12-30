@@ -26,9 +26,35 @@ def _owner(context):
     return manages(context)
 
 
-def _session_is_partner_for_watch(sid, *, conn=None) -> bool:
+def origin_turn_is_partner_private(conn, session_id, target) -> bool:
+    """Whether the committed response Turn that spawned ``target`` is marked ``partner_private``."""
+    response_id = target.get('response_id') if isinstance(target, dict) else None
+    if not session_id or not isinstance(response_id, str) or not response_id:
+        return False
+    try:
+        flag = conn.exec_driver_sql(
+            """SELECT json_type(
+                   CASE WHEN json_valid(t.terminal_evidence_json) THEN t.terminal_evidence_json END,
+                   '$.partner_private'
+               )
+               FROM messages m
+               JOIN session_turns t
+                 ON t.id = json_extract(
+                        CASE WHEN json_valid(m.metadata_json) THEN m.metadata_json END,
+                        '$.turn_id'
+                    )
+               WHERE m.id = ? AND m.session_id = ? AND t.session_id = ?
+               LIMIT 1""",
+            (response_id, session_id, session_id),
+        ).scalar()
+        return flag == 'true'
+    except Exception:
+        return True
+
+
+def _watch_is_partner_private(sid, target, *, conn=None) -> bool:
     if conn is not None:
-        return is_bot_session(conn, sid)
+        return is_bot_session(conn, sid) or origin_turn_is_partner_private(conn, sid, target)
     try:
         from config import paths
         from storage.db import get_cached_sqlite_engine
@@ -37,10 +63,11 @@ def _session_is_partner_for_watch(sid, *, conn=None) -> bool:
         if not db_path.is_file():
             return False
         engine = get_cached_sqlite_engine(db_path, read_only=True)
-        if not may_be_bot_session(engine, sid):
+        has_response = isinstance(target, dict) and isinstance(target.get('response_id'), str) and bool(target.get('response_id'))
+        if not may_be_bot_session(engine, sid) and not has_response:
             return False
         with engine.connect() as ro:
-            return is_bot_session(ro, sid)
+            return is_bot_session(ro, sid) or origin_turn_is_partner_private(ro, sid, target)
     except Exception:
         return True
 
@@ -59,7 +86,7 @@ def project(row, context=None, *, conn=None):
             not sid
             or is_bot_session_id(sid)
             or target.get('partner_private') is True
-            or _session_is_partner_for_watch(sid, conn=conn)
+            or _watch_is_partner_private(sid, target, conn=conn)
         )
     ):
         return {**row, 'shell_command': None, 'metadata': without_command(meta)}

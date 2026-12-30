@@ -1783,6 +1783,134 @@ def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rende
         ) is False
 
 
+def test_job_watch_adopted_after_partner_removal_preserves_privacy(service, home):
+    """Codex P1 (#5103393422): a job Watch adopted AFTER partner removal inherits partner_private from its Turn."""
+    import asyncio
+
+    from core.agent_core.messages import AssistantMessage, Origin, ToolCallBlock
+    from core.agent_core.tools.jobs import _call_job_id, call_instance
+    from core.watches import ManagedWatchStore
+    from storage import job_watch_privacy, message_deliveries
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from storage.background_failure_notices import WATCH_TARGET_METADATA_KEY
+    from storage.models import messages as messages_table
+    from storage.models import run_definitions
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    owner = instance_owner_context()
+    viewer = AuthorizationContext(
+        instance_role="viewer",
+        is_remote=True,
+        subject="viewer-adopted-watch",
+        email="viewer@example.com",
+    )
+    proj_dir = home / "proj-adopted-watch"
+    proj_dir.mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-adopted-watch", "Adopted Watch", str(proj_dir))
+        sid = _create_chat(conn, scope_id=scope_id, workdir=str(proj_dir), title="Adopted watch chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="AdoptedWatchBot", authorization_context=owner)
+
+    # Start a speaks_by_send partner turn and commit a tool-call response BEFORE any Watch is created.
+    with service.engine.begin() as conn:
+        delivery = message_deliveries.enqueue_queued(
+            conn, scope_id=None, session_id=sid, text="run long command", author_id="local", message_kind="original",
+        )
+        turn_id = message_deliveries.new_turn_id()
+        claimed = message_deliveries.claim_start_batch(
+            conn, turn_id=turn_id, session_id=sid, backend="vibey", dispatch_text="run long command", deliveries=[delivery],
+        )
+        assert claimed is not None
+        turn_row = message_deliveries.get_turn(conn, turn_id)
+        assert turn_row is not None
+        assert message_deliveries.bind_native_start(
+            conn, turn_id, expected_version=int(turn_row["version"]),
+            runtime_key="rt_aw", runtime_turn_id="rtt_aw", native_turn_id="nat_aw",
+        ) is not None
+        assert message_deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "test"})
+        inp_id = message_deliveries.get_delivery(conn, delivery["id"])["message_id"]
+        conn.execute(update(messages_table).where(messages_table.c.id == inp_id).values(context_seq=1))
+
+    tstore = SQLiteTranscriptStore(service.engine)
+    entry = asyncio.run(
+        tstore.append_response(
+            sid,
+            AssistantMessage(
+                (ToolCallBlock("call_after_rm_1", "bash", {"command": "echo ADOPTED_AFTER_REMOVAL_SECRET"}),),
+                Origin("anthropic", "anthropic", "claude-sonnet-4-5"),
+                "tool_use",
+            ),
+            turn_id=turn_id,
+            final=False,
+        )
+    )
+
+    # Remove the partner WHILE the command is still foregrounded (before any Watch row exists!).
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    # Now adopt the foregrounded job into a Watch AFTER removal.
+    raw_target = {
+        "kind": "job",
+        "speaks_by_send": True,
+        "response_id": entry.row_id,
+        "response_seq": entry.context_seq,
+        "tool_call_id": "call_after_rm_1",
+        "command": "",
+        "state_dir": str(home / "jobs" / "job_placeholder"),
+    }
+    call = call_instance({**raw_target, "session_id": sid})
+    assert call is not None
+    job_id = _call_job_id(call)
+    raw_target["job_id"] = job_id
+    raw_target["state_dir"] = str(home / "jobs" / job_id)
+
+    watch_store = ManagedWatchStore()
+    watch_id = watch_store.adopt_or_create_job_watch(
+        {
+            "job_id": job_id,
+            "state_dir": raw_target["state_dir"],
+            "command": "echo ADOPTED_AFTER_REMOVAL_SECRET",
+            "session_id": sid,
+            "speaks_by_send": True,
+            "response_id": entry.row_id,
+            "response_seq": entry.context_seq,
+            "tool_call_id": "call_after_rm_1",
+        }
+    )
+
+    with service.engine.connect() as conn:
+        raw_meta = conn.execute(
+            select(run_definitions.c.metadata_json).where(run_definitions.c.id == watch_id)
+        ).scalar_one()
+        stored_meta = json.loads(raw_meta)
+        # 1. Adoption itself stamped partner_private=True from the originating Turn.
+        assert stored_meta[WATCH_TARGET_METADATA_KEY].get("partner_private") is True
+
+        # 2. Viewer cannot read the command through owner_command; Owner still sees it.
+        v_row = {"id": watch_id, "session_id": sid, "shell_command": "", "metadata": json.loads(raw_meta)}
+        job_watch_privacy.owner_command(conn, [v_row], viewer)
+        assert v_row["shell_command"] is None
+        assert set(v_row["metadata"][WATCH_TARGET_METADATA_KEY]) == {"kind", "job_id", "speaks_by_send"}
+
+        o_row = {"id": watch_id, "session_id": sid, "shell_command": "", "metadata": json.loads(raw_meta)}
+        job_watch_privacy.owner_command(conn, [o_row], owner)
+        assert o_row["shell_command"] == "echo ADOPTED_AFTER_REMOVAL_SECRET"
+
+        # 3. Defense in depth: even for an unstamped Watch dict, project()/owner_command() derives
+        # partner_private directly from response_id -> turn_id -> session_turns.partner_private.
+        unstamped = {
+            "id": watch_id,
+            "session_id": sid,
+            "shell_command": "",
+            "metadata": {WATCH_TARGET_METADATA_KEY: dict(raw_target)},
+        }
+        job_watch_privacy.owner_command(conn, [unstamped], viewer)
+        assert unstamped["shell_command"] is None
+        assert set(unstamped["metadata"][WATCH_TARGET_METADATA_KEY]) == {"kind", "job_id", "speaks_by_send"}
+
+
+
 
 
 

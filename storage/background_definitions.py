@@ -659,6 +659,19 @@ class _BackgroundDefinitionsMixin:
                 # removed, and the ownership sweep stops the job, so the command never
                 # runs unowned and no follow-up targets the dead Session.
                 values["deleted_at"] = bg._utc_now_iso()
+            if target.get("speaks_by_send") is True and target.get("partner_private") is not True:
+                import json
+
+                from storage.agent_session_rows import is_bot_session
+                from storage.job_watch_privacy import origin_turn_is_partner_private
+
+                sid = values.get("session_id")
+                if sid and (is_bot_session(conn, sid) or origin_turn_is_partner_private(conn, sid, target)):
+                    raw_meta = values.get("metadata_json")
+                    parsed_meta = bg._json_loads(raw_meta, None) if isinstance(raw_meta, str) else None
+                    if isinstance(parsed_meta, dict) and isinstance(parsed_meta.get(bg.WATCH_TARGET_METADATA_KEY), dict):
+                        parsed_meta[bg.WATCH_TARGET_METADATA_KEY]["partner_private"] = True
+                        values["metadata_json"] = json.dumps(parsed_meta, ensure_ascii=False, separators=(",", ":"))
             bg.upsert_definition_in_connection(conn, values, expect=None, definition_type="watch")
         return str(values["id"])
 
