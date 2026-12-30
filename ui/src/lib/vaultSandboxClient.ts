@@ -498,6 +498,10 @@ type ReservedWindow = VaultAuthorizationWindow & {
   stalledError: () => VaultSandboxError | null;
 };
 const authorizationWindows = new Map<string, ReservedWindow>();
+// Retains the stalled-window error for windows whose 10 s `about:blank` load watchdog fired
+// before the caller's RPC reached `send()` (e.g. while awaiting `getVaultSandboxClient()` or
+// `/begin`), so `send()` still surfaces `authorization_window_stalled` instead of `sandbox_reset`.
+const stalledAuthorizationWindows = new Map<string, VaultSandboxError>();
 let singleton: Promise<VaultSandboxClient> | null = null;
 let activeClient: VaultSandboxClient | null = null;
 // Bumped on every reset. A create() that started before a reset checks this after its handshake:
@@ -759,6 +763,7 @@ function bindAuthorizationPopup(popup: Window, forceDocumentReload: boolean): Re
     loadStallListeners.clear();
     closed = true;
     authorizationWindows.delete(id);
+    stalledAuthorizationWindows.delete(id);
     windowController.abort();
     if (detached) return;
     try { if (!popup.closed) popup.close(); } catch { /* Already closed. */ }
@@ -782,7 +787,11 @@ function bindAuthorizationPopup(popup: Window, forceDocumentReload: boolean): Re
       loadStallError = err;
       const listeners = [...loadStallListeners];
       close();
-      for (const listener of listeners) listener(err);
+      if (listeners.length === 0) {
+        stalledAuthorizationWindows.set(id, err);
+      } else {
+        for (const listener of listeners) listener(err);
+      }
     }, AUTHORIZATION_WINDOW_LOAD_TIMEOUT_MS);
   };
   const onLoadStalled = (listener: (error: VaultSandboxError) => void): (() => void) => {
@@ -1433,6 +1442,11 @@ export class VaultSandboxClient {
   ): Promise<T> {
     const authorization = options.authorizationWindow ? authorizationWindows.get(options.authorizationWindow) : undefined;
     if (options.authorizationWindow && !authorization) {
+      const stalled = stalledAuthorizationWindows.get(options.authorizationWindow);
+      if (stalled) {
+        stalledAuthorizationWindows.delete(options.authorizationWindow);
+        throw stalled;
+      }
       throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization window is no longer available', true);
     }
     await this.readyPromise;
@@ -1440,7 +1454,10 @@ export class VaultSandboxClient {
     if (authorization) {
       await authorization.ready;
       const stalled = authorization.stalledError();
-      if (stalled) throw stalled;
+      if (stalled) {
+        stalledAuthorizationWindows.delete(options.authorizationWindow!);
+        throw stalled;
+      }
       authorization.assertOpen();
       this.assertLive();
       if (authorizationWindows.get(options.authorizationWindow!) !== authorization) {
@@ -2212,6 +2229,7 @@ export function resetVaultSandboxClient(): void {
   activeClient = null;
   for (const client of [...clients]) client.destroy();
   for (const handle of [...authorizationWindows.values()]) handle.close();
+  stalledAuthorizationWindows.clear();
 }
 
 export function getActiveVaultSandboxClient(): VaultSandboxClient | null {

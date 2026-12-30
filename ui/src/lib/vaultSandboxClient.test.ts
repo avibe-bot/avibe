@@ -1799,4 +1799,53 @@ describe('VaultSandboxClient 10s about:blank stalled-window watchdog', () => {
     authorization.close();
     iframe.remove();
   });
+
+  it('preserves authorization_window_stalled and triggers Desktop fallback even when the popup stalls before the RPC reaches send()', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    vi.resetModules();
+    (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
+    (window as unknown as { __AVIBE_DESKTOP_VAULT_PASSKEY__?: boolean }).__AVIBE_DESKTOP_VAULT_PASSKEY__ = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith('/api/vault/')) return new Response('{}', { status: 200 });
+      return releaseResponse(url);
+    }));
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+
+    const clientMod = await import('./vaultSandboxClient');
+    const handoffMod = await import('./vaultBrowserHandoff');
+    const { popup, replace } = makeWatchdogPopup({ stallOnBlank: true });
+
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    const instance = Object.create(clientMod.VaultSandboxClient.prototype) as TestVaultSandboxClient;
+    Object.assign(instance, {
+      iframe,
+      backdrop: null,
+      pending: new Map(),
+      readyPromise: Promise.resolve({}),
+      handshaken: true,
+      modalVisible: false,
+      interactiveRequests: new Set(),
+      surfaceRefreshTimer: null,
+    });
+
+    // Reserve the popup, let integrity verification navigate it, then stall for 10s BEFORE
+    // request()/send() is ever called (simulating a slow /begin or initial sandbox handshake).
+    const authorization = clientMod.openVaultAuthorizationWindow('passkey_change')!;
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(10_050);
+    expect(popup.closed).toBe(true);
+
+    // When the caller finally dispatches the RPC, it observes authorization_window_stalled
+    // (NOT sandbox_reset) and trips Desktop fallback on the 1st occurrence.
+    const err = await instance
+      .request('authorizePasskeyRotate', {}, { interactive: true, authorizationWindow: authorization.id })
+      .catch((caught: unknown) => caught);
+    expect(err).toMatchObject({ code: 'authorization_window_stalled' });
+    expect(handoffMod.vaultPasskeyHandoff()).toBe('fallback');
+    expect(handoffMod.isVaultPasskeyFallback(err)).toBe(true);
+    iframe.remove();
+  });
 });

@@ -236,19 +236,13 @@ export type PasskeyChangeDeps = {
   getSandbox?: () => Promise<PasskeyChangeSandbox>;
   resetSandbox?: () => void;
   openAuthWindow?: (flow?: VaultPasskeyDiagnosticFlow) => VaultAuthorizationWindow | null;
-  /** Override how long the desktop close-and-reopen path waits for Child #1 to report closed (ms). */
-  windowCloseWaitMs?: number;
-  /** Override how long the desktop close-and-reopen path waits for Avibe to regain focus (ms). */
-  focusWaitMs?: number;
-  /** Override how long the focus-race safety net waits after Child #2 closes before checking focus (ms). */
-  focusRecheckDelayMs?: number;
 };
 
-const DEFAULT_DESKTOP_WINDOW_CLOSE_WAIT_MS = 2_000;
+const DESKTOP_WINDOW_CLOSE_WAIT_MS = 2_000;
 const DESKTOP_WINDOW_CLOSE_POLL_MS = 15;
-const DEFAULT_DESKTOP_FOCUS_WAIT_MS = 1_500;
+const DESKTOP_FOCUS_WAIT_MS = 1_500;
 const DESKTOP_FOCUS_POLL_MS = 50;
-const DEFAULT_DESKTOP_FOCUS_RECHECK_DELAY_MS = 300;
+const DESKTOP_FOCUS_RECHECK_DELAY_MS = 300;
 
 function isDocumentActiveAndFocused(): boolean {
   if (typeof document === 'undefined') return true;
@@ -1281,8 +1275,8 @@ export async function runTwoPasskeysSingleWindowFlow(
       resetSandbox();
       sandbox1 = null;
 
-      await waitForWindowClosed(authWindow, deps.windowCloseWaitMs ?? DEFAULT_DESKTOP_WINDOW_CLOSE_WAIT_MS);
-      const focused = await waitForDocumentFocus(deps.focusWaitMs ?? DEFAULT_DESKTOP_FOCUS_WAIT_MS);
+      await waitForWindowClosed(authWindow, DESKTOP_WINDOW_CLOSE_WAIT_MS);
+      const focused = await waitForDocumentFocus(DESKTOP_FOCUS_WAIT_MS);
       if (!focused) {
         skipFinallyCancel = true;
         return {
@@ -1349,7 +1343,7 @@ export async function runTwoPasskeysSingleWindowFlow(
         // Focus-race safety net: wait briefly so macOS can return key focus if the user closed
         // Child #2 themselves; if Avibe is still unfocused, another app stole focus and caused
         // macOS to close Child #2, so keep `/stage` alive for a one-click verify resume.
-        await delay(deps.focusRecheckDelayMs ?? DEFAULT_DESKTOP_FOCUS_RECHECK_DELAY_MS);
+        await delay(DESKTOP_FOCUS_RECHECK_DELAY_MS);
         if (!isDocumentActiveAndFocused()) {
           skipFinallyCancel = true;
           return {

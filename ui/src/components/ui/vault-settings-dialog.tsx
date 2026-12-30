@@ -296,7 +296,12 @@ export const VaultSettingsDialog: React.FC<{
         setView('settings');
         return;
       }
-      if (!opts.skipOpenCheck && !openRef.current) return;
+      if (!opts.skipOpenCheck && !openRef.current) {
+        if (outcome.reason === 'verify_window_needed' && outcome.staged) {
+          void cancelStagedRotation(outcome.staged.rotationId);
+        }
+        return;
+      }
       if (outcome.reason === 'verify_window_needed' && outcome.staged) {
         verifyStagedIdRef.current = outcome.staged.rotationId;
         pendingVerifyBeforeIdsRef.current = [...opts.beforeKeyIds];
@@ -357,7 +362,7 @@ export const VaultSettingsDialog: React.FC<{
         void refreshSettingsSilently();
       }
     },
-    [openRef, refreshSettingsSilently, t, updatePasskeyState],
+    [cancelStagedRotation, openRef, refreshSettingsSilently, t, updatePasskeyState],
   );
   const applyTwoPasskeysOutcomeRef = useLatestRef(applyTwoPasskeysOutcome);
 

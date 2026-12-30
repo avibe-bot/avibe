@@ -1952,6 +1952,7 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
 
   describe('macOS Desktop close-and-reopen + focus-loss recovery', () => {
     afterEach(() => {
+      vi.useRealTimers();
       vi.restoreAllMocks();
       Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
       Reflect.deleteProperty(window, '__AVIBE_DESKTOP_VAULT_PASSKEY__');
@@ -2034,6 +2035,7 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
     }
 
     it('closes Child #1, waits for windowClosed(), skips detachForColdReload(), opens Child #2, and completes Step 3 + /commit when canRunDesktopVaultPasskey() is true', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
       enableDesktopPasskeyApp();
       vi.spyOn(document, 'hasFocus').mockReturnValue(true);
 
@@ -2047,10 +2049,12 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
       });
       const closeWin1 = vi.fn(() => {
         order.push('closeWin1');
-        setTimeout(() => {
-          child1Closed = true;
-          order.push('win1ReportedClosed');
-        }, 25);
+        if (!child1Closed) {
+          setTimeout(() => {
+            child1Closed = true;
+            order.push('win1ReportedClosed');
+          }, 25);
+        }
       });
       const closeWin2 = vi.fn(() => order.push('closeWin2'));
 
@@ -2078,17 +2082,17 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
       let sbxCount = 0;
       const resetSandbox = vi.fn(() => order.push('resetSandbox'));
 
-      const outcome = await runTwoPasskeysSingleWindowFlow(
+      const pending = runTwoPasskeysSingleWindowFlow(
         {
           api,
           getSandbox: async () => (sbxCount++ === 0 ? sandbox1 : sandbox2),
           resetSandbox,
           openAuthWindow,
-          windowCloseWaitMs: 500,
-          focusWaitMs: 200,
         },
         { mode: 'add' },
       );
+      await vi.advanceTimersByTimeAsync(100);
+      const outcome = await pending;
 
       expect(outcome).toEqual({
         ok: true,
@@ -2105,7 +2109,8 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
       expect(order).toEqual(['openWin1', 'closeWin1', 'resetSandbox', 'win1ReportedClosed', 'openWin2', 'closeWin2', 'closeWin1', 'closeWin2']);
     });
 
-    it('keeps /stage alive and returns verify_window_needed when another app stays in front past focusWaitMs', async () => {
+    it('keeps /stage alive and returns verify_window_needed when another app stays in front past the 1.5s focus deadline', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
       enableDesktopPasskeyApp();
       vi.spyOn(document, 'hasFocus').mockReturnValue(false);
 
@@ -2119,17 +2124,25 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
         windowClosed: () => child1Closed,
       }));
 
-      const outcome = await runTwoPasskeysSingleWindowFlow(
+      const settled = vi.fn();
+      const pending = runTwoPasskeysSingleWindowFlow(
         {
           api,
           getSandbox: async () => (sbxCount++ === 0 ? sandbox1 : sandbox2),
           resetSandbox: vi.fn(),
           openAuthWindow,
-          windowCloseWaitMs: 200,
-          focusWaitMs: 40,
         },
         { mode: 'add' },
       );
+      void pending.then(settled);
+
+      // Before the shipped 1500ms focus wait expires, the flow is still waiting for Avibe to regain focus.
+      await vi.advanceTimersByTimeAsync(1_400);
+      expect(settled).not.toHaveBeenCalled();
+
+      // Past 1500ms (e.g. another app stayed in front for 10s), returns verify_window_needed without cancelling /stage.
+      await vi.advanceTimersByTimeAsync(200);
+      const outcome = await pending;
 
       expect(outcome).toMatchObject({
         ok: false,
@@ -2148,6 +2161,7 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
     });
 
     it('auto-opens Child #2 and completes Step 3 with 0 extra clicks when focus returns briefly after Child #1 closes', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
       enableDesktopPasskeyApp();
       let focused = false;
       vi.spyOn(document, 'hasFocus').mockImplementation(() => focused);
@@ -2167,7 +2181,7 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
               setTimeout(() => {
                 focused = true;
                 window.dispatchEvent(new Event('focus'));
-              }, 35);
+              }, 150);
             },
             windowClosed: () => child1Closed,
           };
@@ -2179,17 +2193,17 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
         };
       });
 
-      const outcome = await runTwoPasskeysSingleWindowFlow(
+      const pending = runTwoPasskeysSingleWindowFlow(
         {
           api,
           getSandbox: async () => (sbxCount++ === 0 ? sandbox1 : sandbox2),
           resetSandbox: vi.fn(),
           openAuthWindow,
-          windowCloseWaitMs: 200,
-          focusWaitMs: 500,
         },
         { mode: 'add' },
       );
+      await vi.advanceTimersByTimeAsync(200);
+      const outcome = await pending;
 
       expect(outcome).toEqual({
         ok: true,
@@ -2202,6 +2216,7 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
     });
 
     it('focus-race safety net: keeps /stage alive and returns verify_window_needed when Child #2 closes while Avibe is unfocused', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
       enableDesktopPasskeyApp();
       let focused = true;
       vi.spyOn(document, 'hasFocus').mockImplementation(() => focused);
@@ -2224,16 +2239,23 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
         return { id: 'win_child_2', close: vi.fn(), windowClosed: () => child2Closed };
       });
 
-      const outcome = await runTwoPasskeysSingleWindowFlow(
+      const settled = vi.fn();
+      const pending = runTwoPasskeysSingleWindowFlow(
         {
           api,
           getSandbox: async () => (sbxCount++ === 0 ? sandbox1 : sandbox2),
           resetSandbox: vi.fn(),
           openAuthWindow,
-          focusRecheckDelayMs: 10,
         },
         { mode: 'add' },
       );
+      void pending.then(settled);
+
+      // Waits the shipped 300ms recheck delay before deciding.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      const outcome = await pending;
 
       expect(outcome).toMatchObject({
         ok: false,
@@ -2245,6 +2267,7 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
     });
 
     it('cancels /stage cleanly and returns cancelled (after-create) when user closes Child #2 while Avibe IS focused', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
       enableDesktopPasskeyApp();
       vi.spyOn(document, 'hasFocus').mockReturnValue(true);
 
@@ -2265,16 +2288,17 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
         return { id: 'win_child_2', close: vi.fn(), windowClosed: () => child2Closed };
       });
 
-      const outcome = await runTwoPasskeysSingleWindowFlow(
+      const pending = runTwoPasskeysSingleWindowFlow(
         {
           api,
           getSandbox: async () => (sbxCount++ === 0 ? sandbox1 : sandbox2),
           resetSandbox: vi.fn(),
           openAuthWindow,
-          focusRecheckDelayMs: 10,
         },
         { mode: 'add' },
       );
+      await vi.advanceTimersByTimeAsync(350);
+      const outcome = await pending;
 
       expect(outcome).toMatchObject({
         ok: false,

@@ -1700,6 +1700,35 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
 
     expect(await screen.findByText(zh.vaults.settings.passkey.noteAddInterruptedCreated)).toBeTruthy();
     expect(api.cancelVaultPasskeyChange).toHaveBeenCalledWith({ rotation_id: stagedAdd.rotationId });
+    cleanup();
+
+    // 3. Settings dismissed while flow is in flight -> when verify_window_needed resolves, cancels staged rotation instead of orphaning it.
+    let resolveInFlight!: (outcome: unknown) => void;
+    api.cancelVaultPasskeyChange.mockClear();
+    runTwoPasskeysSingleWindowFlow.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveInFlight = resolve;
+      }),
+    );
+
+    const { rerender, i18n, onOpenChange } = await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond }));
+    expect(runTwoPasskeysSingleWindowFlow).toHaveBeenCalledTimes(3);
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <VaultSettingsDialog open={false} onOpenChange={onOpenChange} />
+      </I18nextProvider>,
+    );
+    resolveInFlight({
+      ok: false,
+      stage: 'after-create',
+      reason: 'verify_window_needed',
+      staged: stagedAdd,
+    });
+    await waitFor(() =>
+      expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: stagedAdd.rotationId }),
+    );
   });
 
   it('browser_fallback switches Settings reactively to show the fallback note and sends the next Add click to the browser', async () => {

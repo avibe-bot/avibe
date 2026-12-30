@@ -800,6 +800,13 @@ export const VaultsPage: React.FC = () => {
   const flowOutcomeSeqRef = useRef(0);
   const [passkeyStatusOverride, setPasskeyStatusOverride] = useState<VaultPasskeyStatus | null | undefined>(undefined);
   const [bannerFlowBusy, setBannerFlowBusy] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [showAudit, setShowAudit] = useState(false);
   const [audit, setAudit] = useState<VaultAuditEvent[] | null>(null);
   const [auditFailed, setAuditFailed] = useState(false);
@@ -997,6 +1004,12 @@ export const VaultsPage: React.FC = () => {
           (outcome.reason === 'cancelled' || outcome.code === 'passkey_rotate_expired')
           && outcome.stage === 'before-create'
         ) {
+          return;
+        }
+        if (!mountedRef.current) {
+          if (outcome.reason === 'verify_window_needed' && outcome.staged) {
+            void api.cancelVaultPasskeyChange({ rotation_id: outcome.staged.rotationId }).catch(() => {});
+          }
           return;
         }
         // Step-3 leave after a passkey was made, unknown commit outcome, or failure all open
