@@ -59,6 +59,10 @@ class ScopeEnded(RuntimeError):
     """A device connection no longer owns permission to initiate work."""
 
 
+class _LocalRoute(Exception):
+    """Stop the Cloud stream after choosing a local control or farewell."""
+
+
 class _PlaybackUnavailable(ValueError):
     """A complete, unstarted envelope is deterministically unplayable."""
 
@@ -106,7 +110,7 @@ class ConnectionScope:
         return await self.spawn(invoke())
 
     async def call(self, action, **arguments):
-        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "device_control", "idle_connected", "idle_begin", "idle_end", "idle_wait", "idle_status", "idle_validate", "idle_retry", "idle_release"}:
+        if action not in {"status", "open", "transcribe", "speech", "playback", "playback_unavailable", "chat_stream", "route_turn", "device_control", "idle_connected", "idle_begin", "idle_end", "idle_wait", "idle_status", "idle_validate", "idle_retry", "idle_release"}:
             raise ValueError("invalid_scope_operation")
 
         async def invoke():
@@ -229,6 +233,7 @@ class Conversation:
         self.room = room
         self.conversation_id = None
         self.session_mode = False
+        self.route_v2 = False
         self.idle_link = False
         self.epoch_receipts = False
         self.badge_count = None
@@ -462,6 +467,7 @@ class Conversation:
             else:
                 raise ValueError("host_voice_unavailable")
             self.session_mode = policy == "device_voice_session_v1"
+            self.route_v2 = self.session_mode and status.get("route_v2") is True
         self.conversation_id = opened["conversation_id"]
         if opened.get("device_control") is True:
             self.controls.negotiate(hello["features"])
@@ -791,6 +797,7 @@ class Conversation:
                 await self.ack("listen", "start")
                 enter("capture")
                 log["reason"] = await self._capture(utterance)
+                self.capture_stopped_ns = time.monotonic_ns()
                 quiet = utterance.quiet
                 if self.room is not None:
                     self.room[:] = quiet
@@ -889,7 +896,10 @@ class Conversation:
             if detail is not None:
                 self.turn_log["stt_failure"] = detail
             return "", "not_heard"
-        text = transcript["text"]
+        return self._heard_text(transcript["text"])
+
+    @staticmethod
+    def _heard_text(text):
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
         if not words:
             return "", "not_heard"
@@ -897,21 +907,115 @@ class Conversation:
             return "", None
         return text, "played"
 
-    def _timing(self, name, at_ns=None):
-        elapsed = max(0, ((time.monotonic_ns() if at_ns is None else at_ns)
-                          - self.processing_started_ns) // 1_000_000)
+    def _timing(self, name, at_ns=None, *, since_ns=None):
+        origin = self.processing_started_ns if since_ns is None else since_ns
+        elapsed = max(0, ((time.monotonic_ns() if at_ns is None else at_ns) - origin) // 1_000_000)
         key = name + "_ms"
         self.turn_log[key] = min(self.turn_log.get(key, elapsed), elapsed)
+
+    async def _try_route(self, utterance, deadline, enter, log):
+        """Return (text, control reply, outcome) or None to use STT once."""
+        enter("realtime")
+        text = control = None
+        spoken = "played"
+        player = None
+        frames = asyncio.Queue(maxsize=50)  # After the first packet: at most 49 packets and the end marker.
+        count = 0
+        authorized = False
+
+        def started():
+            nonlocal authorized
+            authorized = True
+
+        async def stream(played, first_packet):
+            # The first packet belongs to the player once the host accepts
+            # started. A subsequent Cloud failure discards only queued PCM.
+            for frame in first_packet:
+                yield frame
+            while (packet := await frames.get()) is not None:
+                for frame in packet:
+                    yield frame
+            played.append("s1")
+
+        async def emit(event):
+            nonlocal text, control, spoken, player, count
+            if event["event"] == "realtime_route":
+                self._timing("route", event["at_ns"], since_ns=self.capture_stopped_ns)
+                log["cloud_route_ms"] = event["route_ms"]
+            elif event["event"] == "realtime_input":
+                text, spoken = self._heard_text(event["text"])
+                if spoken != "played":
+                    raise _LocalRoute
+                control = await self.controls.run(text)
+                if control is not None:
+                    raise _LocalRoute
+            elif event["event"] == "audio" and text is not None:
+                packet = self.codec.output_frames(base64.b64decode(event["audio"], validate=True), reset=count == 0)
+                count += len(packet)
+                if not packet or count > MAX_PLAYBACK_FRAMES:
+                    raise ValueError("invalid_audio")
+                if player is None:
+                    self._timing("first_audio_validated")
+                    player = self.scope.spawn(self._play_managed(
+                        ["s1"], lambda played: stream(played, packet), deadline, enter, log, started=started))
+                else:
+                    frames.put_nowait(packet)
+            else:
+                raise ValueError("host_voice_unavailable")
+
+        try:
+            try:
+                result = await self.host.call("route_turn", _emit=emit, conversation_id=self.conversation_id,
+                    request_id=self.request_id, audio=base64.b64encode(utterance.wav()).decode("ascii"))
+            except _LocalRoute:
+                return text, control, spoken
+            except (ValueError, asyncio.TimeoutError) as error:
+                if isinstance(error, HostFailure) and error.detail is not None:
+                    log["realtime_failure"] = error.detail
+                if player is not None:
+                    # Discard queued audio after a failed upstream continuation.
+                    # A started envelope drains its audible prefix once.
+                    while not frames.empty():
+                        frames.get_nowait()
+                    frames.put_nowait(None)
+                    try:
+                        await player
+                    except HostFailure:
+                        if authorized:
+                            raise
+                    if authorized:
+                        return None, None, "interrupted"
+                log["realtime_fallback"] = 1
+                return None
+            if result.get("request_id") != self.request_id:
+                raise ValueError("request_mismatch")
+            if player is not None and result.get("route") == "direct":
+                frames.put_nowait(None)
+                accepted = await player
+                return None, None, "silent" if accepted is False else "played"
+            if result.get("route") != "text":
+                raise ValueError("host_voice_unavailable")
+            text, spoken = self._heard_text(result["text"])
+            return text, None, spoken
+        finally:
+            if player is not None and not player.done():
+                player.cancel()
+                await asyncio.gather(player, return_exceptions=True)
 
     async def _session_answer_and_play(self, utterance, deadline, enter, log):
         """One bounded capture, one host-selected envelope, then validated drain.
 
-        No realtime or isolated-chat fallback can undo trusted Session refusal.
-        The Session submission outlives this connection; all audio work is awaited
-        here and cancellation propagates through the existing Host IPC context.
+        Session submission outlives this connection. The realtime attempt and
+        its player are owned by this capture, and can never dispatch work.
         """
         text = ""
-        if utterance.started:
+        control = None
+        routed = await self._try_route(utterance, deadline, enter, log) if utterance.started and self.route_v2 else None
+        if routed is not None:
+            text, control, outcome = routed
+            if text is None or outcome is None:
+                return outcome
+        elif utterance.started:
             enter("stt")
             text, outcome = await self._transcribe(utterance, deadline - 16)
             if outcome is None:
@@ -925,7 +1029,7 @@ class Conversation:
                 chunks.append(event)
                 self._timing("first_sentence", event["at_ns"])
         async with asyncio.timeout(max(0.0, deadline - 16 - time.monotonic())):
-            reply = await self.controls.run(text) if text else None
+            reply = control if control is not None else (await self.controls.run(text) if text else None)
             if reply is not None:
                 response = await self.host.call("device_control",
                     conversation_id=self.conversation_id, request_id=self.request_id, text=text, output=reply)
@@ -935,7 +1039,8 @@ class Conversation:
             # Keep twelve seconds for TTS and encoding after the reply fence.
             response = await asyncio.wait_for(self.host.call("chat_stream", _emit=emit,
                 _admission_deadline=time.time() + max(0, deadline - 16 - time.monotonic()),
-                conversation_id=self.conversation_id, request_id=self.request_id, text=text),
+                conversation_id=self.conversation_id, request_id=self.request_id, text=text,
+                **({"verbatim": True} if routed is not None else {})),
                 max(0.0, deadline - 12 - time.monotonic()))
         if response.get("outcome") == "silent":
             return "silent"
@@ -994,10 +1099,18 @@ class Conversation:
         if count > MAX_PLAYBACK_FRAMES:
             raise _PlaybackUnavailable("audio_too_long")
         self._timing("first_audio_validated")
+        async def frame_stream(played):
+            for segment_id, frames in encoded:
+                for frame in frames:
+                    yield frame
+                played.append(segment_id)
+
+        return await self._play_managed([segment_id for segment_id, _ in encoded], frame_stream, deadline, enter, log)
+
+    async def _play_managed(self, segments, frames, deadline, enter, log, *, started=None):
         self.playback_id = str(uuid4())
         started_deadline = None
         first_frame = None
-        segments = [segment_id for segment_id, _ in encoded]
 
         async def authorize():
             nonlocal first_frame
@@ -1009,6 +1122,8 @@ class Conversation:
                 if error.reason == "speech_withheld":
                     return False
                 raise
+            if started is not None:
+                started()
             if reply.get("check_first_frame") is True:
                 first_frame = self._first_frame_check(segments)
             return True
@@ -1038,16 +1153,10 @@ class Conversation:
             enter("playback")
         played = []
 
-        async def frame_stream():
-            for segment_id, frames in encoded:
-                for frame in frames:
-                    yield frame
-                played.append(segment_id)
-
         if started_deadline is None:
-            await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
+            await asyncio.wait_for(self._play(frames(played), log, played), PLAYBACK_SECONDS)
         else:
-            await asyncio.wait_for(self._play(frame_stream(), log, played, started_deadline=started_deadline,
+            await asyncio.wait_for(self._play(frames(played), log, played, started_deadline=started_deadline,
                                               first_frame=first_frame),
                                    max(0, started_deadline - time.monotonic()))
 
@@ -1282,6 +1391,8 @@ class Conversation:
                     raise ValueError("speech_withheld")
                 first_frame = None
             self._timing("first_frame")
+            if not log["speech_frames"] and "cloud_route_ms" in log:
+                self._timing("capture_stop_to_first_frame", since_ns=self.capture_stopped_ns)
             log["speech_frames"] += 1
             due += FRAME_MS / 1000
             await asyncio.sleep(max(0.0, due - time.monotonic()))

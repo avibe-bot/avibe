@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import suppress
 from dataclasses import dataclass
 import io
 import json
@@ -101,7 +102,7 @@ class RealtimeSession:
 
         self.context_task = asyncio.create_task(update())
 
-    async def _connect(self):
+    async def _connect(self, *, routed=False):
         from core.audio_asr import AudioAsrService
 
         if self.socket is not None and not self.socket.closed:
@@ -129,10 +130,14 @@ class RealtimeSession:
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=3),
             trace_configs=[trace],
         )
+        headers = {"X-Vibe-Instance-Id": runtime.instance_id, "X-Vibe-Device-Secret": runtime.device_secret}
+        if routed:
+            from core.handlers.device_voice_route_v2 import DIAGNOSTICS_HEADER, PROTOCOL, PROTOCOL_HEADER
+
+            headers.update({PROTOCOL_HEADER: PROTOCOL, DIAGNOSTICS_HEADER: "1"})
         try:
             self.socket = await self.client.ws_connect(
-                url, headers={"X-Vibe-Instance-Id": runtime.instance_id,
-                              "X-Vibe-Device-Secret": runtime.device_secret},
+                url, headers=headers,
                 max_msg_size=2_000_000,
             )
         except aiohttp.WSServerHandshakeError as error:
@@ -141,6 +146,16 @@ class RealtimeSession:
             raise VoiceUpstreamFailure(error.status) from None
         await self.socket.send_json({"type": "start", "instructions": self.instructions})
         event = await self._receive_event()
+        if routed:
+            from core.handlers.device_voice_route_v2 import require_ready
+
+            try:
+                require_ready(event)
+            except VoiceUpstreamFailure as error:
+                if error.detail == "not_configured" or event == {"type": "ready", "protocol": "avibe-device-voice-v1"}:
+                    self.cooldown.remember(destination)
+                raise
+            return
         if event == {"type": "error", "code": "model_service_not_configured"}:
             self.cooldown.remember(destination)
             raise VoiceUpstreamFailure("not_configured")
@@ -165,7 +180,7 @@ class RealtimeSession:
             await self.close()
             raise
 
-    async def _turn(self, request_id: str, wav: bytes, on_response, on_audio):
+    async def _commit(self, request_id, wav, *, routed=False):
         from core.handlers.device_voice import _wav
 
         _wav(wav, input_audio=True)
@@ -174,13 +189,36 @@ class RealtimeSession:
         if self.context_task is not None:
             await self.context_task
             self.context_task = None
-        await self._connect()
+        await self._connect(routed=routed)
         for offset in range(0, len(pcm), 49152):
             await self.socket.send_json({
                 "type": "audio", "turn_id": request_id,
                 "audio": base64.b64encode(pcm[offset:offset + 49152]).decode("ascii"),
             })
         await self.socket.send_json({"type": "commit", "turn_id": request_id})
+
+    async def routed_turn(self, request_id, wav, *, on_route, on_direct, on_audio):
+        from core.handlers.device_voice_route_v2 import ROUTE_WINDOW, read_turn
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + REALTIME_SECONDS
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._commit(request_id, wav, routed=True)
+                return await read_turn(request_id, self._receive_event, deadline=deadline,
+                                       route_deadline=loop.time() + ROUTE_WINDOW, on_route=on_route,
+                                       on_direct=on_direct, on_audio=on_audio)
+        except asyncio.TimeoutError as error:
+            raise VoiceUpstreamFailure("timeout") from error
+        except aiohttp.ClientError as error:
+            raise VoiceUpstreamFailure("network") from error
+        finally:
+            # A stalled close acknowledgment cannot consume time reserved for STT.
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.close(), 1)
+
+    async def _turn(self, request_id: str, wav: bytes, on_response, on_audio):
+        await self._commit(request_id, wav)
         output = bytearray()
         output_bytes = 0
         response = None

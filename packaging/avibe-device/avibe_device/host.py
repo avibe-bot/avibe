@@ -29,7 +29,8 @@ REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_to
 def failure_detail(value: object) -> int | str | None:
     """Accept only the fixed diagnostic values, including on a recovered response."""
     if (type(value) is int and 100 <= value <= 599) or (
-        isinstance(value, str) and value in {"cooldown", "not_configured", "upstream", "protocol", "network", "timeout"}
+        isinstance(value, str) and value in {"cooldown", "not_configured", "upstream", "protocol", "network", "timeout",
+                                               "model_session", "upstream_connect", "upstream_session"}
     ):
         return value
     return None
@@ -71,7 +72,7 @@ class Host:
                 total = 0
                 async for line in content:
                     total += len(line)
-                    if total > (3_000_000 if action == "voice_turn" else 32_000):
+                    if total > (3_000_000 if action in {"voice_turn", "route_turn"} else 32_000):
                         raise ValueError("host_response_too_large")
                     event = json.loads(line)
                     if not isinstance(event, dict):
@@ -80,10 +81,16 @@ class Host:
                     if kind == "result":
                         terminal = validate_result(event.get("result"))
                         break
-                    if (kind not in {"first_text", "sentence", "audio", "realtime_response"}
+                    if (kind not in {"first_text", "sentence", "audio", "realtime_response", "realtime_route", "realtime_input"}
                             or type(event.get("at_ns")) is not int):
                         raise ValueError("host_voice_unavailable")
                     if kind == "realtime_response" and action != "voice_turn":
+                        raise ValueError("host_voice_unavailable")
+                    if kind == "realtime_route" and (action != "route_turn" or
+                            type(event.get("route_ms")) is not int or not 0 <= event["route_ms"] < 1000):
+                        raise ValueError("host_voice_unavailable")
+                    if kind == "realtime_input" and (action != "route_turn" or
+                            not isinstance(event.get("text"), str) or not 0 < len(event["text"]) <= 2000):
                         raise ValueError("host_voice_unavailable")
                     if kind == "sentence":
                         sentences += 1
@@ -93,7 +100,7 @@ class Host:
                             raise ValueError("host_voice_unavailable")
                     if kind == "audio":
                         audio_segments += 1
-                        if (audio_segments > 50 or action != "voice_turn" or not isinstance(event.get("audio"), str)
+                        if (audio_segments > 50 or action not in {"voice_turn", "route_turn"} or not isinstance(event.get("audio"), str)
                                 or len(event["audio"]) > 2_666_672 or not isinstance(event.get("text"), str)
                                 or len(event["text"]) > 4000):
                             raise ValueError("host_voice_unavailable")

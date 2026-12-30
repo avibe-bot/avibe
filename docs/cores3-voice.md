@@ -38,17 +38,22 @@ responses or Wi-Fi names. The released host's legacy history is unchanged.
 Wake the device and speak. Simple requests for the current time or today's date, a
 short greeting, or thanks can be answered on the spot without entering the
 conversation. Time and date are local to the machine running Avibe.
-Ask “What's today's date?” for the local date. “What's the date?” goes to
-the partner so it can refer to something you just discussed.
+Ask “What's today's date?” for the local date.
 
-For work or other questions, Avibe hands your words to the bound partner.
+When live voice is available, Avibe can answer a short question aloud as the
+answer arrives. These replies aren't added to your partner's conversation or
+saved in Web. Each short reply uses the current question alone. If live voice
+is unavailable, Avibe uses the saved recording and either answers locally or
+asks your partner.
+
+For delegated work, Avibe hands your words to the bound partner.
 Once the partner's conversation accepts the request, the device says
 “I'll ask Vibey to handle it.” Work continues after a disconnect. A later
 utterance can steer that work as usual. To hear a result when it's ready,
 say “read the previous result” the next time the device listens.
 
-Each capture gets one audio envelope, with at most two complete sentences
-and 120 characters total. Avibe does not cut off an answer's final number,
+Each capture gets one audio envelope. Text selected from the Session has
+at most two complete sentences and 120 characters total. Avibe does not cut off an answer's final number,
 negation or outcome to make it fit. Replies that cannot fit safely remain
 available in Web. One playback envelope has a 30-second audio limit and a
 40-second playback deadline.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -26,6 +27,8 @@ from storage.models import agents
 from vibe.i18n import t
 
 POLICY = "device_voice_session_v1"
+RECOVERY_WORDS = {"read the previous result", "read it", "读一下之前的结果", "读一下"}
+
 REPLY_MARGIN_SECONDS = .2
 WRITE_RETRY_SECONDS = 2
 MAX_OPEN_FENCES = 128
@@ -81,10 +84,11 @@ class Envelope:
     retried: bool = False
     requires_recent: bool = False
     daytime_chime: bool = False
+    realtime: bool = False
 
     @property
     def segments(self):
-        return [f"s{i + 1}" for i in range(len(self.parts))]
+        return ["s1"] if self.realtime else [f"s{i + 1}" for i in range(len(self.parts))]
 
 
 @dataclass
@@ -129,10 +133,15 @@ class Conversation:
     loop: asyncio.AbstractEventLoop | None = None
     signal: asyncio.Event = field(default_factory=asyncio.Event)
     live_turns: dict[str, LiveTurn] = field(default_factory=dict)
+    realtime_request: str | None = None
+    realtime_grant: str | None = None
 
 
 class DeviceSessions:
     def __init__(self, controller, listeners, wakes):
+        from core.handlers.device_realtime import RealtimeCooldown
+
+        self.realtime_cooldown = RealtimeCooldown()
         self.controller, self.listeners, self.wakes = controller, listeners, wakes
         self.conversations: dict[str, Conversation] = {}
         self._owners_lock = threading.RLock()
@@ -439,6 +448,54 @@ class DeviceSessions:
             if not conversation.closed:
                 await self._close_owner(peer, conversation)
 
+    async def route_turn(self, peer, cid, rid, wav, emit):
+        """A Cloud attempt can grant one direct envelope, never admit work."""
+        from core.handlers.device_realtime import RealtimeSession, pcm_wav
+
+        conversation = self._conversation(cid)
+        await self.check(peer, conversation)
+        identifier(rid)
+        if (conversation.envelope is not None or conversation.realtime_request is not None
+                or conversation.idle or rid in conversation.requests or len(conversation.requests) >= 128):
+            raise ValueError("invalid_device_request")
+        conversation.realtime_grant = None
+        conversation.realtime_request = rid
+        direct = False
+        succeeded = False
+
+        async def route_arrived(route_ms):
+            await emit({"event": "realtime_route", "at_ns": time.monotonic_ns(), "route_ms": route_ms})
+
+        async def direct_input(text):
+            nonlocal direct
+            transcript({"type": "input.text", "request_id": rid, "text": text})
+            words = normalized_utterance(text)
+            direct = words not in RECOVERY_WORDS and direct_reply(words) is None
+            if direct:
+                await self.check(peer, conversation)
+                await emit({"event": "realtime_input", "at_ns": time.monotonic_ns(), "text": text})
+            return direct
+
+        async def direct_audio(pcm):
+            await self.check(peer, conversation)
+            if rid not in conversation.requests:
+                conversation.realtime_grant = rid
+            await emit({"event": "audio", "at_ns": time.monotonic_ns(), "text": "",
+                        "audio": base64.b64encode(pcm_wav(pcm)).decode("ascii")})
+
+        cloud = RealtimeSession(self.controller.config, "Give concise, warm spoken answers.",
+                                cooldown=self.realtime_cooldown)
+        try:
+            turn = await cloud.routed_turn(rid, wav, on_route=route_arrived, on_direct=direct_input, on_audio=direct_audio)
+            await self.check(peer, conversation)
+            transcript({"type": "input.text", "request_id": rid, "text": turn.transcript})
+            succeeded = True
+            return {"request_id": rid, "route": "direct" if direct else "text", "text": turn.transcript}
+        finally:
+            conversation.realtime_request = None
+            if not succeeded:
+                conversation.realtime_grant = None
+
     async def device_control(self, peer, cid, rid, text, output):
         """Own only this capture's confirmation; no partner work or durable history."""
         from avibe_device.sentence import is_complete_sentence
@@ -455,12 +512,14 @@ class DeviceSessions:
             raise ValueError("invalid_device_request")
         if len(conversation.requests) >= 128:
             raise ValueError("device_request_limit")
+        conversation.realtime_grant = None
         conversation.requests.add(rid)
         conversation.envelope = Envelope(rid, None, (), (output,))
         return {"request_id": rid, "segment_id": "s1"}
 
-    async def submit(self, peer, conversation, request_id, text, *, deadline=None):
-        rid, text = transcript({"type": "input.text", "request_id": request_id, "text": text})
+    async def submit(self, peer, conversation, request_id, text, *, deadline=None, verbatim=False):
+        rid, cleaned = transcript({"type": "input.text", "request_id": request_id, "text": text})
+        text = text if verbatim else cleaned
         if rid not in conversation.requests and len(conversation.requests) >= 128:
             raise ValueError("device_request_limit")
         def reserve(until):
@@ -544,7 +603,7 @@ class DeviceSessions:
             raise ValueError("device_session_unavailable")
         return results
 
-    async def answer(self, peer, cid, rid, text, emit, *, deadline=None):
+    async def answer(self, peer, cid, rid, text, emit, *, deadline=None, verbatim=False):
         conversation = self._conversation(cid)
         await self.check(peer, conversation)
         identifier(rid)
@@ -552,15 +611,17 @@ class DeviceSessions:
             raise ValueError("device_playback_pending")
         if not isinstance(text, str):
             raise ValueError("invalid_device_request")
+        conversation.realtime_grant = None
         words = normalized_utterance(text)
-        explicit_recovery = words in {"read the previous result", "read it", "读一下之前的结果", "读一下"}
+        explicit_recovery = words in RECOVERY_WORDS
         if not text.strip() or explicit_recovery:
             remaining = None if deadline is None else max(0, deadline + 4 - time.time() - REPLY_MARGIN_SECONDS)
             async with asyncio.timeout(remaining):
                 return await self.recover(peer, conversation, rid, emit, explicit=explicit_recovery)
         reply = direct_reply(words)
         if reply is None:
-            state, eligible = await self.submit(peer, conversation, rid, text, deadline=deadline)
+            state, eligible = await self.submit(peer, conversation, rid, text, deadline=deadline,
+                                                **({"verbatim": True} if verbatim else {}))
             if not eligible:
                 # A retry without a current durable window cannot regain speech.
                 # An eligible cross-launch retry may confirm ongoing handoff,
@@ -665,8 +726,21 @@ class DeviceSessions:
                 and (not envelope.requires_recent or current.recent_at(device_pending.utc_now())))
 
     async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None, playback_id=None):
+        candidate = self._conversation(cid)
+        if phase == "started" and candidate.realtime_grant == rid and segments == ["s1"]:
+            await self.check(peer, candidate)
+            if (candidate.realtime_grant == rid and candidate.envelope is None and not candidate.idle
+                    and rid not in candidate.requests):
+                if candidate.epoch is not None:
+                    identifier(playback_id)
+                candidate.realtime_grant = None
+                candidate.requests.add(rid)
+                candidate.envelope = Envelope(rid, None, (), (), realtime=True)
+        if (phase == "started" and candidate.envelope is None and segments == ["s1"]
+                and candidate.realtime_request == rid):
+            raise ValueError("speech_withheld")
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
-        check_first_frame = envelope.notify or envelope.requires_recent
+        check_first_frame = envelope.notify or envelope.requires_recent or (envelope.realtime and conversation.epoch is not None)
         if phase == "started" and envelope.phase == "prepared":
             # This freezes eligibility before wire playback, never a heard receipt.
             if conversation.epoch is not None:

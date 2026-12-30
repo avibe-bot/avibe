@@ -475,7 +475,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
 
             payload = {"execution_policy": POLICY,
                        "asr_available": await run_sync(AudioAsrService(controller.config).is_available),
-                       "tts_available": "requires_cloud_capability", "idle_link": True}
+                       "tts_available": "requires_cloud_capability", "idle_link": True, "route_v2": True}
         elif action == "open":
             payload = await sessions.open(peer, args, launch=launch, deadline=request.deadline)
         elif action == "idle_connected" and set(args) == {"action", "conversation_id"}:
@@ -516,6 +516,12 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 if conversation.epoch is None and conversation.binding.binding_id == args["device_id"]:
                     await sessions.close(peer, cid)
             payload = {}
+        elif action == "route_turn" and set(args) == {"action", "conversation_id", "request_id", "audio"} and emit:
+            value = args["audio"]
+            if not isinstance(value, str) or len(value) > MAX_AUDIO_BYTES * 4 // 3 + 4:
+                raise ValueError("invalid_audio")
+            payload = await sessions.route_turn(peer, args["conversation_id"], args["request_id"],
+                                                base64.b64decode(value, validate=True), emit)
         elif (action == "transcribe"
               and set(args) in ({"action", "audio", "conversation_id", "request_id"},
                                 {"action", "audio", "conversation_id", "request_id", "short_clip"})):
@@ -544,8 +550,12 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 "action", "conversation_id", "request_id", "text", "output"}:
             payload = await sessions.device_control(
                 peer, args["conversation_id"], args["request_id"], args["text"], args["output"])
-        elif action == "chat_stream" and set(args) == {"action", "conversation_id", "request_id", "text"} and emit:
-            payload = await sessions.answer(peer, args["conversation_id"], args["request_id"], args["text"], emit, deadline=request.deadline)
+        elif action == "chat_stream" and emit and set(args) in ({"action", "conversation_id", "request_id", "text"},
+                {"action", "conversation_id", "request_id", "text", "verbatim"}):
+            if "verbatim" in args and args["verbatim"] is not True:
+                raise ValueError("invalid_device_request")
+            payload = await sessions.answer(peer, args["conversation_id"], args["request_id"], args["text"], emit,
+                                            deadline=request.deadline, verbatim=args.get("verbatim", False))
         elif (action == "playback"
               and set(args) in ({"action", "conversation_id", "request_id", "segment_ids"},
                                 {"action", "conversation_id", "request_id", "segment_ids", "phase"},
@@ -570,6 +580,6 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
         if reason:
             response["payload"]["reason"] = reason
-        if isinstance(error, VoiceUpstreamFailure) and action == "transcribe":
+        if isinstance(error, VoiceUpstreamFailure) and action in {"transcribe", "route_turn"}:
             response["payload"]["failure_detail"] = error.detail
         return response
