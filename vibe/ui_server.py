@@ -105,7 +105,7 @@ from vibe import declared_proxy, local_origin, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
-from core import browser_channel_runtime, device_channel_release
+from core import binding_notice, browser_channel_runtime, device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_assistant_routes import register_assistant_routes
 from vibe.ui_connection_routes import register_connection_routes
@@ -2325,7 +2325,7 @@ def _redirect_to_vibe_cloud_login(
     next_target = _strip_oauth_retry_param(raw_next)
     rid = secrets.token_urlsafe(18)
     state = _make_oauth_state(
-        cloud.session_secret,
+        cloud.signing_secret,
         next_target=next_target,
         retry=_oauth_retry_requested(raw_next),
         rid=rid,
@@ -2346,11 +2346,11 @@ def _redirect_to_vibe_cloud_login(
         nonce=nonce,
         code_verifier=code_verifier,
         next_target=next_target,
-        device_hash=_oauth_device_hash(cloud.session_secret, device_id),
+        device_hash=_oauth_device_hash(cloud.signing_secret, device_id),
         redirect_uri=redirect_uri,
     )
     oauth_cookie = _make_oauth_cookie(
-        cloud.session_secret,
+        cloud.signing_secret,
         {
             "state": state,
             "nonce": nonce,
@@ -2393,7 +2393,7 @@ def _restart_vibe_cloud_login_from_state(config: V2Config, state: str | None):
     cloud, custody = resolve_remote_access(config)
     if custody.error:
         return jsonify(_remote_failure({'error': custody.error})), 503
-    payload = _read_oauth_state(cloud.session_secret, state)
+    payload = _read_oauth_state(cloud.signing_secret, state)
     if not payload or payload.get("retry"):
         return None
     next_target = _safe_remote_redirect_target(payload.get("next"))
@@ -3021,7 +3021,7 @@ def enforce_remote_access_cookie():
         except Exception:
             identity, resolution = None, remote_access.AuthorizationResolution("unavailable")
     else:
-        identity = remote_access.parse_session_identity(config, cookie)
+        identity = remote_access.parse_session_identity(config, cookie, allow_revoked=True)
         resolution = remote_access.resolve_current_authorization(config, identity) if identity else None
     if resolution is not None:
         if resolution.state == "revoked":
@@ -3048,8 +3048,6 @@ def enforce_remote_access_cookie():
         context = context_from_session_payload(payload)
         g.authorization_context = context
         g.remote_session_identity = identity
-        if not identity.get('device_registered'):
-            remote_access.register_device_session(config, identity, payload, request.headers)
         g.remote_session_payload = payload
         g.proof_config = config
         g.remote_authorization_resolution = resolution
@@ -10419,6 +10417,7 @@ def remote_access_login():
     identity = remote_access.parse_session_identity(
         config,
         request.cookies.get(remote_access.SESSION_COOKIE_NAME),
+        allow_revoked=True,
     )
     if identity is not None:
         resolution = remote_access.resolve_current_authorization(
@@ -10459,8 +10458,8 @@ def remote_access_auth_callback():
     if _auth_rate_limited():
         return _auth_rate_limit_response()
     url_state_token = _oauth_callback_arg("state")
-    cookie_state = _read_oauth_cookie(cloud.session_secret, request.cookies.get(REMOTE_OAUTH_COOKIE_NAME))
-    url_state = _read_oauth_state(cloud.session_secret, url_state_token)
+    cookie_state = _read_oauth_cookie(cloud.signing_secret, request.cookies.get(REMOTE_OAUTH_COOKIE_NAME))
+    url_state = _read_oauth_state(cloud.signing_secret, url_state_token)
     # Single-use: consume any server-side handshake for this verified state id, even
     # when we ultimately use the cookie, so the store stays clean.
     store_record = remote_access.pop_oauth_handshake(url_state.get("r")) if url_state else None
@@ -10475,7 +10474,7 @@ def remote_access_auth_callback():
         handshake_nonce = cookie_state.get("nonce")
         next_target = cookie_state.get("next")
         redirect_uri = str(cookie_state.get("redirect_uri") or cloud.redirect_uri)
-    elif store_record is not None and _oauth_store_record_device_bound(cloud.session_secret, store_record):
+    elif store_record is not None and _oauth_store_record_device_bound(cloud.signing_secret, store_record):
         # Store-fallback for the iOS standalone PWA case, where the handshake cookie's
         # state desyncs (authorize ran in a separate in-app-browser context). Gated on
         # the stable device cookie matching the handshake record, which proves this is
@@ -11770,6 +11769,7 @@ def api_session():
         identity = remote_access.parse_session_identity(
             config,
             request.cookies.get(remote_access.SESSION_COOKIE_NAME),
+            allow_revoked=True,
         )
         if identity is None:
             response = jsonify({"remote": True, "authenticated": False})
@@ -11805,8 +11805,6 @@ def api_session():
                 response = jsonify({"remote": True, "authenticated": False})
             else:
                 payload = resolution.payload
-                if not identity.get('device_registered'):
-                    remote_access.register_device_session(config, identity, payload, request.headers)
                 context = context_from_session_payload(payload)
                 # This route passes no gate; it is the page's routine session check.
                 _note_remote_path_use(identity, owner=context.is_instance_owner)
@@ -11874,8 +11872,9 @@ def api_cloud_token():
     if config is None:
         return jsonify({"error": "cloud_unavailable"}), 503
     cookie_value = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
-    identity = remote_access.parse_session_identity(config, cookie_value)
-    if identity is None:
+    identity = remote_access.parse_session_identity(config, cookie_value, allow_revoked=True)
+    resolution = remote_access.resolve_current_authorization(config, identity) if identity is not None else None
+    if resolution is None or resolution.state == "invalid_identity":
         # Local-origin requests never carry the avibe.bot session cookie, so a
         # missing identity is the expected state there, not an expired remote
         # session. Emitting the login-required signal would trip the frontend's
@@ -11899,7 +11898,6 @@ def api_cloud_token():
                 return jsonify({"error": "cloud_unavailable"}), 503
             return _cloud_token_response(local_result)
         return jsonify({"ok": False, "error": "remote_access_login_required"}), 401
-    resolution = remote_access.resolve_current_authorization(config, identity)
     if resolution.state == "revoked":
         return jsonify({"ok": False, "error": "remote_access_revoked"}), 403
     if resolution.state == "unavailable":
@@ -13316,6 +13314,7 @@ def _main_bot_conflict(code: str):
 
 
 @app.route("/api/sessions/main", methods=["GET"])
+@binding_notice.then_tell
 def sessions_main():
     """Return the main Bot's ``ses_main``, creating it on first use (``docs/plans/bots.md`` D9)."""
 
@@ -13798,9 +13797,9 @@ def _read_session_bootstrap(session_id, authorization_context, session):
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        conn.exec_driver_sql('BEGIN')  # The messages, the one a Turn has just taken, and the queue, all of one moment.
         if is_partner_topic(session_id):
             from storage.project_access_service import can_read_partner_history
-            conn.exec_driver_sql('BEGIN')
             if not can_read_partner_history(conn, authorization_context, session_id):
                 return None, False
         can_chat = _session_can_chat(conn, authorization_context, session_id)
@@ -14884,8 +14883,8 @@ def sessions_messages_list(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
-        if is_partner_topic(session_id):
-            conn.exec_driver_sql('BEGIN')
+        # One moment for the messages and the one a Turn has just taken: accepted in between, it would be in neither.
+        conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -16695,14 +16694,24 @@ async def sessions_messages_create(session_id: str):
     if quota_wake:
         dispatch_payload = {"session_id": where.person, "user_message_id": taken}
 
-    def _current_delivery_response() -> dict:
+    def _accepted_message_id(current: dict):
+        if current["state"] == "accepted" or (status == 202 and body.get("delivery_state") == "accepted"):
+            return shown_id(current.get("message_id") or body.get("message_id") or message["id"])
+        return None
+
+    def _read_accepted(conn, accepted_id):
+        return messages_service.get_message(conn, accepted_id, session_id=session_id,
+                                            authorization_context=getattr(g, "authorization_context", None))
+
+    def _current_delivery_response() -> tuple[dict, dict | None]:
         from storage import message_deliveries
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")  # Its state, and whether the next Turn begins with it, are of one moment.
             current = message_deliveries.get_delivery(conn, taken)
             if current is None:
-                return {**message, "state": "retired"}
+                return {**message, "state": "retired"}, None
             held_retry = retry_for and current["state"] == "queued" and message_deliveries.failure_retry_state(current) == "reserved"
             materialized_payload = (
                 message_deliveries.execution_delivery_payload(conn, current)
@@ -16720,6 +16729,13 @@ async def sessions_messages_create(session_id: str):
             }:
                 retry_notice = None
             payload = _delivery_response_payload(materialized_payload or current, conn)
+            accepted = None
+            # An answer must still be read back after its separate acknowledgement commits.
+            if reserved_answer is None and payload["state"] != "retired" and (accepted_id := _accepted_message_id(payload)):
+                try:
+                    accepted = _read_accepted(conn, accepted_id)
+                except Exception as exc:
+                    logger.warning("Could not read accepted Message %s: %s", accepted_id, type(exc).__name__)
         if held_retry:
             payload["_held_retry"] = True
         payload["draft"] = message["draft"]
@@ -16741,7 +16757,7 @@ async def sessions_messages_create(session_id: str):
                 broker.publish("message.updated", retry_notice)
             except Exception:
                 logger.warning("Could not publish retry notice", exc_info=True)
-        return payload
+        return payload, accepted
 
     def _retire_unclaimed_delivery(reason: str) -> bool:
         from storage import message_deliveries
@@ -16780,10 +16796,10 @@ async def sessions_messages_create(session_id: str):
             # A rolled-back retirement still leaves the reservation recoverable.
             logger.warning("Could not retire Delivery %s: %s", message["id"], type(exc).__name__)
     try:
-        current = await asyncio.to_thread(_current_delivery_response)
+        current, accepted = await asyncio.to_thread(_current_delivery_response)
     except Exception as exc:
         logger.warning("Could not refresh Delivery %s: %s", message["id"], type(exc).__name__)
-        current = dict(message)
+        current, accepted = dict(message), None
         if retired:
             current["state"] = "retired"
         elif not rejected:
@@ -16838,14 +16854,13 @@ async def sessions_messages_create(session_id: str):
         current["answer"] = answer_receipt or reserved_answer.receipt(None, message["id"])
         if not answer_receipt:
             current["dispatch_error"] = "dispatch_pending"  # Native operation receipt contract.
-    if state == "accepted" or (status == 202 and body.get("delivery_state") == "accepted"):
-        accepted_id = shown_id(current.get("message_id") or body.get("message_id") or message["id"])
-        try:
-            accepted = await _session_db(engine.connect, messages_service.get_message, accepted_id, session_id=session_id,
-                                         authorization_context=getattr(g, "authorization_context", None))
-        except Exception as exc:
-            logger.warning("Could not read accepted Message %s: %s", accepted_id, type(exc).__name__)
-            accepted = None
+    if accepted_id := _accepted_message_id(current):
+        if reserved_answer is not None:
+            try:
+                accepted = await _session_db(engine.connect, _read_accepted, accepted_id)
+            except Exception as exc:
+                logger.warning("Could not read accepted Message %s: %s", accepted_id, type(exc).__name__)
+                accepted = None
         if accepted is not None:
             response = {
                 **accepted, **(body if status == 202 else {}),
@@ -16857,6 +16872,9 @@ async def sessions_messages_create(session_id: str):
         pending = True
     if pending:
         return _taken_message({**current, "delivery_state": state, "queued": state == "reserved" or bool(current.get("queued"))})
+    # The row was read after the dispatch had answered: a Turn may have taken in between what waited then.
+    if state not in ENQUEUED_SUBMISSION_STATES:
+        body = {**body, "queued": False}
     return jsonify({**current, **body}), 202
 
 
@@ -17261,9 +17279,11 @@ def _web_pending_input_count(queued: list[dict]) -> int:
 
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
+    from storage.background import _sqlite_read_snapshot
     from storage.sender_identity import attach_sender_labels
 
-    rows = message_deliveries.list_queued(conn, queue_of(conn, session_id), include_steering=True)
+    with _sqlite_read_snapshot(conn):  # The rows, and whether the next Turn begins with them, are of one moment.
+        rows = message_deliveries.list_queued(conn, queue_of(conn, session_id), include_steering=True)
     visible = [row for row in rows if _queue_item_for_context(conn, session_id, row, context)]
     visible = message_deliveries.public_delivery_payloads(visible, conn, context)
     attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved" or row.get("next_turn")])
@@ -17281,7 +17301,7 @@ def sessions_queue_list(session_id: str):
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
     """Drop a queued message or dismiss an unconfirmed input."""
-    from storage import message_deliveries
+    from storage import message_deliveries, seen_messages
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
     from vibe.sse_broker import broker
@@ -17300,7 +17320,13 @@ def sessions_queue_remove(session_id: str, message_id: str):
             removed = message_deliveries.retire_reserved(conn, row["session_id"], message_id, reason="queue_remove")
         else:
             removed = message_deliveries.retire_queued_with_run(conn, row["session_id"], message_id)
+        eyes = None
+        if removed:
+            with seen_messages.aside(conn):
+                eyes = seen_messages.points_at(conn, session_id)
     if removed:
+        # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
+        _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
     return jsonify({"removed": bool(removed)})
 
@@ -18302,6 +18328,7 @@ def inbox_list():
     platform = request.args.get("platform") or "avibe"
     scope_filter = platform if platform != "all" else None
     unread_only = request.args.get("unread_only") in {"1", "true", "yes"}
+    counts_only = request.args.get("counts_only") in {"1", "true", "yes"}
     try:
         limit = int(request.args.get("limit") or 30)
     except (TypeError, ValueError):
@@ -18333,28 +18360,36 @@ def inbox_list():
             include_marks=True, marked_unread=marked_unread,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
-        result = messages_service.list_inbox_sessions(
-            conn,
-            unread_by_session=per_session, topics=topics,
-            platform=scope_filter,
-            unread_only=unread_only,
-            limit=limit,
-            before=before,
-            only_session=only_session,
-            scope_ids=accessible_scope_ids,
-            include_visible_bots=include_visible_bots,
-            hidden_session_ids=hidden_session_ids,
-            category=category,
-            authorization_context=getattr(g, "authorization_context", None),
-            resolve_mentions=True,
-        )
+        if counts_only and only_session is None:
+            # Badge/unread-only callers (Desktop notification shell, push service
+            # worker, non-feed routes) discard ``sessions`` and only read the
+            # pagination-independent unread/badge fields.
+            result = {"sessions": [], "next_cursor": None}
+        else:
+            result = messages_service.list_inbox_sessions(
+                conn,
+                unread_by_session=per_session, topics=topics,
+                platform=scope_filter,
+                unread_only=unread_only,
+                limit=limit,
+                before=before,
+                only_session=only_session,
+                scope_ids=accessible_scope_ids,
+                include_visible_bots=include_visible_bots,
+                hidden_session_ids=hidden_session_ids,
+                category=category,
+                authorization_context=getattr(g, "authorization_context", None),
+                resolve_mentions=True,
+            )
         span.rows = len(result.get("sessions") or ())
         result["marked_unread"] = marked_unread
         result["unread_by_session"] = per_session
-        result["seen_by_session"] = messages_service.seen_by_session(
+        seen = messages_service.seen_by_session(
             conn, topics=topics, scope_ids=accessible_scope_ids,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
+        result["seen_by_session"] = {chat: pointer["at"] for chat, pointer in seen.items()}
+        result["seen_waiting"] = [chat for chat, pointer in seen.items() if pointer.get("waits")]
         result["at_hand"] = reactions.at_hand(conn, message_reactions.person(context))
         result["unread_total"] = sum(per_session.values())
         result["unread_sessions"] = len(per_session)

@@ -6,6 +6,16 @@ import {
   onDesktopVoiceEvent,
   sanitizeDesktopDeviceUid,
 } from './desktopVoiceCapture';
+import {
+  hasNativeVoiceCapture,
+  hasNativeVoicePermissionRequest,
+  isAndroidNativeShell,
+  nativeVoiceCaptureStart,
+  nativeVoiceCaptureStop,
+  nativeVoicePermission,
+  nativeVoiceRequestPermission,
+  onNativeVoiceCapture,
+} from './native';
 import { createVoiceLevel, type VoiceLevel } from './voiceLevel';
 import {
   readVoiceInputSelection,
@@ -134,6 +144,77 @@ const startDesktopVoiceInputTest = async (
   }
 };
 
+const startIosNativeVoiceInputTest = async (
+  options: VoiceInputTestOptions,
+): Promise<VoiceInputTest> => {
+  const take = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  const level = createVoiceLevel();
+  const stream = emptyDesktopStream();
+  let stopped = false;
+
+  const onPageLeave = () => {
+    if (stopped) return;
+    stop();
+    options.onStreamEnded?.();
+  };
+
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      onPageLeave();
+    }
+  };
+
+  const cleanupListeners = () => {
+    unsubscribe();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', onPageLeave);
+    }
+  };
+
+  const unsubscribe = onNativeVoiceCapture((event) => {
+    if (event.take !== take || stopped) return;
+    if (event.pcm) {
+      const rms = decodeChunkRms(event.pcm);
+      if (rms !== null) level.set(rms);
+    }
+    if (event.ended) {
+      stopped = true;
+      cleanupListeners();
+      options.onStreamEnded?.();
+    }
+  }) ?? (() => undefined);
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', onPageLeave);
+  }
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    cleanupListeners();
+    void nativeVoiceCaptureStop(take);
+  };
+
+  try {
+    await nativeVoiceCaptureStart(take);
+    if (stopped) {
+      void nativeVoiceCaptureStop(take);
+      return { level, stream, stop };
+    }
+    return { level, stream, stop };
+  } catch (error) {
+    stopped = true;
+    cleanupListeners();
+    throw desktopStartError(error);
+  }
+};
+
 /**
  * Opens the selected input for a local-only level test. The stream is never
  * connected to an output, encoded, persisted, or sent to the network.
@@ -143,6 +224,26 @@ export const startVoiceInputTest = async (
 ): Promise<VoiceInputTest> => {
   if (hasDesktopNativeVoiceCapture() && appVoiceEnabled()) {
     return startDesktopVoiceInputTest(options);
+  }
+  if (hasNativeVoiceCapture() && !hasDesktopNativeVoiceCapture() && !isAndroidNativeShell() && appVoiceEnabled()) {
+    const current = await nativeVoicePermission();
+    if (current === 'granted') {
+      return startIosNativeVoiceInputTest(options);
+    }
+    if (current === 'denied') {
+      throw new DOMException('Microphone permission denied', 'NotAllowedError');
+    }
+    if (hasNativeVoicePermissionRequest()) {
+      const requested = await nativeVoiceRequestPermission();
+      if (requested === 'granted') {
+        return startIosNativeVoiceInputTest(options);
+      }
+      if (requested === 'denied') {
+        throw new DOMException('Microphone permission denied', 'NotAllowedError');
+      }
+      throw new Error('Microphone permission unavailable');
+    }
+    // Older iOS App without `voicePermissionRequest`: keep WebKit's prompt + AudioContext path.
   }
   const stream = await requestVoiceInputStream(options);
   const AudioContext = audioContextConstructor();

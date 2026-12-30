@@ -1,3 +1,6 @@
+import { AppBodyLoading } from './apps/AppBodyLoading';
+import { isStandaloneAppRoutePath, isStandaloneAppTab } from './apps/appLaunch';
+import { useStandaloneAppTab } from './context/StandaloneAppTabContext';
 import { useAppLaunch } from './apps/useAppLaunch';
 import {
   createBrowserRouter,
@@ -285,6 +288,7 @@ const ACCESS_BLOCKED_CODES = new Set<string>([
     'remote_access_public_url_invalid',
     'remote_access_disabled',
     'remote_access_session_secret_missing',
+    'remote_access_credentials_corrupt',
 ]);
 
 // Return the blocking code when a failed config/session fetch is a recognized
@@ -382,6 +386,9 @@ function authorityOf(session: SessionInfo | null): string {
     return JSON.stringify(session, (key, value: unknown) => {
         // Experimental UI switches turn over in the mounted shell, with what stands in an input.
         if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
+        // On a local owner session, clearing or changing a binding only updates instance_kind
+        // while local owner capabilities stay unchanged; update context in place without remounting open dialogs.
+        if (key === 'instance_kind' && !session.remote) return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
@@ -419,6 +426,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const startupGateTimedOutRef = useRef(false);
     const location = useLocation();
     const guardTarget = location.pathname + location.search;
+    const [standaloneAppTab] = useState(() => isNativeAppWindow() || isStandaloneAppTab(location.search));
     // A cold start with a recent confirmed outcome renders the shell from it
     // right away and lets the first check below confirm or tear it down
     // (docs/plans/web-ui-local-cache.md section 4.5). Without one, the guard
@@ -717,6 +725,18 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             });
         }).catch(async (error) => {
             if (superseded()) return;
+            // 503 remote_access_credentials_corrupt from /api/session is a
+            // definitive answer that the saved binding cannot be read, not an
+            // unreachable server or an unconfigured install.
+            if (error instanceof ApiError && error.code === 'remote_access_credentials_corrupt') {
+                provisionalRef.current = false;
+                setProvisional(false);
+                forgetBootSession();
+                console.warn('[AuthGuard] access blocked', error);
+                setBlockedCode(error.code);
+                setGuardStatus('access-blocked');
+                return;
+            }
             // In the App the shell may be the instance's last page from the
             // App's cache. While it is the replayed (provisional) shell, a
             // check that could not reach the instance (no network, a timeout,
@@ -828,7 +848,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             }
             // Blocked or needs setup: a gate either way.
             forgetBootSession();
-            const blocked = accessBlockedCode(error);
+            const retryCorrupt = retryFailure instanceof ApiError && retryFailure.code === 'remote_access_credentials_corrupt'
+                ? retryFailure.code
+                : null;
+            const blocked = accessBlockedCode(error) ?? retryCorrupt;
             if (blocked) {
                 // Server is up and the session probe was fine, but it refused
                 // the config read on policy grounds (e.g. the entry host isn't
@@ -955,7 +978,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     // show as a solid square for the whole recheck; leave the frame empty.
     const guardLoading = setupRedirectExempt
         ? null
-        : <BootSkeleton />;
+        : standaloneAppTab && isStandaloneAppRoutePath(location.pathname)
+            ? <div className="h-[var(--app-shell-h)]"><AppBodyLoading /></div>
+            : <BootSkeleton />;
 
     const effectiveGuardStatus: GuardStatus =
         guardStatus === 'service-starting' && observedReadiness.migrating
@@ -1054,6 +1079,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
 // loading state once mounted).
 const AppsRouteFallback = () => {
   const { t } = useTranslation();
+  if (useStandaloneAppTab()) return <AppBodyLoading />;
   return <div className="grid min-h-[40vh] place-items-center text-[12px] text-muted">{t('common.loading')}</div>;
 };
 

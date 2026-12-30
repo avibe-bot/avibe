@@ -1190,12 +1190,12 @@
     "browserExtensionReadConfigFailed": "Avibe can’t verify browser access. You can turn it off now. Repair the configuration before turning it back on.",
     "browserExtensionDecisionChanged": "The browser access setting changed. Refresh this page, then try again.",
     "browserExtensionSettingUnavailable": "The browser access setting is temporarily unavailable. Try again.",
-    "browserExtensionPairingChanged": "Browser access is paused because the pairing changed. Turn it off before enabling it for the new pairing.",
-    "browserExtensionPublicationPairingRequired": "Avibe can’t update this instance’s browser connection addresses. Pair this instance again under Remote access to resume updates.",
+    "browserExtensionPairingChanged": "Browser access is paused because this computer's binding changed. Turn it off before enabling it for the new binding.",
+    "browserExtensionPublicationPairingRequired": "Avibe can’t update this instance’s browser connection addresses. Bind this computer again in Devices to resume updates.",
     "browserExtensionPublicationPairingVerifying": "Avibe is verifying the browser connection before updating its addresses.",
     "browserExtensionPaused": "Browser access is paused while Remote access is unavailable.",
-    "browserExtensionUnpaired": "Pair this instance to use browser access. You can turn off the saved setting now.",
-    "browserExtensionPairingUnavailable": "Browser access needs an active pairing. Check Remote access, then try again.",
+    "browserExtensionUnpaired": "Bind this computer to use browser access. You can turn off the saved setting now.",
+    "browserExtensionPairingUnavailable": "This computer has to be bound before browser access can be turned on. Check Remote access, then try again.",
     "browserExtensionClosed": "Browser access is off. Actions allowed before you turned it off may still go through. If you turn access back on, hand over each tab again.",
     "browserLanTitle": "Let the browser extension connect over Wi-Fi",
     "browserLanDisclosure": "Avibe’s account service temporarily stores this instance’s local IP address and port so your signed-in extension can find it. macOS may ask you to allow incoming connections.",
@@ -2677,7 +2677,7 @@
       },
       "usage": {
         "title": "Usage",
-        "detail": "Metered tokens from the turns Model Hub proxied, by local day.",
+        "detail": "Tokens used by requests through Model Hub.",
         "window": {
           "label": "Window",
           "option": "{{days}}d",
@@ -2690,7 +2690,7 @@
         "empty": {
           "report": {
             "title": "No usage in this window",
-            "body": "Model Hub has not recorded a request in the selected time range."
+            "body": "Try another time range."
           },
           "filter": {
             "title": "No matching usage",
@@ -2755,32 +2755,24 @@
           "selected_one": "{{label}} · {{count}} selected",
           "selected_other": "{{label}} · {{count}} selected",
           "noMatch": "No matching options",
-          "hint": "Multi-select updates the report",
           "reset": "Reset filters",
           "allSources": "All providers",
           "allModels": "All models",
-          "sourceCount_one": "{{count}} provider",
-          "sourceCount_other": "{{count}} providers",
-          "modelCount_one": "{{count}} model",
-          "modelCount_other": "{{count}} models",
           "searchSources": "Search providers",
           "searchModels": "Search models"
         },
         "stats": {
           "tokens": "All tokens",
           "requests": "Requests",
-          "cached": "Cached input share",
+          "cached": "Cache hit rate",
           "tokenSplit": "{{input}} input · {{output}} output",
-          "shortfall_one": "{{count}} request has no token report",
-          "shortfall_other": "{{count}} requests have no token report",
-          "allReported": "Every request reported tokens",
-          "cacheUnknown": "No measured input available",
-          "cacheSplit": "{{cached}} cached of {{input}} input",
+          "shortfall_one": "{{requests}} returned no token count",
+          "shortfall_other": "{{requests}} returned no token count",
+          "cacheSplit": "{{cached}} of input from cache",
           "cost": "At API price"
         },
-        "unknownTokens": "Some requests have no token report; token values are unavailable",
-        "partialHistory": "Some buckets have incomplete history",
-        "historicalHourly": "Includes historical usage without hourly time",
+        "partialHistory": "Some periods have incomplete records, so figures may be low.",
+        "priceDate": "Prices as of {{date}}.",
         "unknownModel": "Unknown model",
         "removedSources": "Removed providers",
         "removedSourcesHint": "Usage kept after these providers were deleted",
@@ -2797,36 +2789,29 @@
           "source": "Provider"
         },
         "series": {
-          "input": "Input (non-cache)",
+          "input": "Non-cache input",
           "cache": "Cache reads",
           "output": "Output",
           "requests": "Requests"
         },
         "chart": {
           "title": "Usage trend",
-          "subtitle": "Exact counts by the selected time bucket",
           "aria": "{{kind}} usage trend",
           "lines": "line",
           "bars": "stacked bar",
-          "bucket": "Usage bucket {{bucket}}",
-          "detail": "Usage bucket details",
+          "bucket": "Usage period {{bucket}}",
+          "detail": "Usage period details",
           "legend": "Chart legend",
-          "pin": "Pin this bucket",
-          "unpin": "Unpin this bucket",
+          "pin": "Pin this period",
+          "unpin": "Unpin this period",
           "pinned": "Pinned",
-          "currentPartial": "Current partial hour",
-          "complete": "History complete",
-          "partial": "Partial history",
-          "points_one": "{{count}} {{granularity}} point",
-          "points_other": "{{count}} {{granularity}} points",
-          "legendOnly": "Legend visibility only changes the chart",
-          "interaction": "Hover or focus a bucket · click for details"
+          "currentPartial": "This hour is not over",
+          "partial": "Incomplete records"
         },
         "table": {
-          "title": "Exact usage details",
-          "range": "The table uses the same filters as the chart",
-          "bucket": "Showing {{bucket}}",
-          "allBuckets": "View all buckets",
+          "title": "Usage details",
+          "bucket": "Only {{bucket}}",
+          "allBuckets": "Show the whole range",
           "group": "Table grouping",
           "byModel": "By model",
           "bySource": "By provider",
@@ -2843,7 +2828,7 @@
           "sortDescending": "{{metric}}: Sorted descending",
           "total": "Total",
           "empty": "No matching usage",
-          "accounting": "All tokens = input + output. Cache reads are included in input and shown separately."
+          "accounting": "Input includes cache reads."
         },
         "csv": {
           "bucketKey": "Bucket key",
@@ -2870,23 +2855,19 @@
           "uncertain_one": "+{{requests}} with unknown billing",
           "uncertain_other": "+{{requests}} with unknown billing",
           "reported": "Vendor-reported",
-          "accounting": "Search requests are not model calls: they stay out of the token and request figures above, and only their value at API price joins the total.",
-          "priceDate": "Search prices from {{date}}."
+          "accounting": "Not part of the token and request figures above; only their API price is counted."
         },
         "failure": "The usage report could not be read.",
         "retry": "Retry",
         "cost": {
-          "notBilled": "At published API prices, not a charge",
+          "notBilled": "At list prices, not a charge",
           "noPrice": "No price yet",
           "fetching": "Fetching prices…",
           "excluded_one": "{{tokens}} token has no price and is left out",
           "excluded_other": "{{tokens}} tokens have no price and are left out",
           "reported": "Vendors reported {{usd}}",
           "excludedServices_one": "{{requests}} search request has no price and is left out",
-          "excludedServices_other": "{{requests}} search requests have no price and are left out",
-          "tableDate": "Price table from {{date}}",
-          "tableDateUnknown": "Price table date unknown",
-          "tableFetching": "Fetching the price table…"
+          "excludedServices_other": "{{requests}} search requests have no price and are left out"
         }
       },
       "supplyTooltip": {
@@ -4541,7 +4522,12 @@
     "body": "Avibe is running, but it does not open at this address.",
     "hint": "Open it on the computer that runs Avibe. If this Avibe is bound to an account, you can also sign in at avibe.bot and open it from your list.",
     "code": "Reason: {{code}}",
-    "retry": "Retry"
+    "retry": "Retry",
+    "remoteCredentialsCorrupt": {
+      "title": "Remote access has stopped",
+      "body": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
+      "hint": "On that computer, open Avibe and bind it again under Settings · Devices; its workspace and chats stay."
+    }
   },
   "errors": {
     "sandbox_integrity_failed": "Protected Vault was not opened because its security code could not be verified. Check your connection and update Avibe, then retry. Do not bypass verification or recreate your passkey.",
@@ -4570,6 +4556,7 @@
     "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
     "restart_to_link_phone": "Restart Avibe once to use phone features.",
     "outside_gui_session": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Restart Avibe from a terminal on this Mac's desktop.",
+    "remote_access_credentials_corrupt": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
     "invalid_field_name": "Use 1–64 lowercase letters, digits or underscores for field names, starting with a letter.",
     "cache_ttl_unsupported": "That cache lifetime is not supported by this route. Use the built-in estimate or a provider-compatible value.",
     "field_exists": "A field with this name already exists. Choose a different name.",
@@ -5293,6 +5280,7 @@
       "notifications": {
         "checking": "Checking notifications",
         "unsupported": "This browser can't receive push notifications",
+        "unsupportedLockdown": "Lockdown Mode stops browsers from getting push notifications. Use the Avibe App to get them.",
         "androidUpdateRequired": "Update the Avibe Android app to manage notifications",
         "localOnly": "Notifications unavailable for this account",
         "installFirst": "Add to Home Screen first",
@@ -6575,7 +6563,7 @@
       "placeholder": "Message {{name}}…",
       "working": "{{name}} is on it — you can keep talking…",
       "delivering": "Delivering · {{count}}",
-      "notDelivered": "Not delivered yet · {{count}}",
+      "notDelivered": "Waiting for {{name}} · {{count}}",
       "undelivered": "Not delivered yet",
       "notDeliveredHint": "{{name}} is in the middle of something and will see what you sent as soon as it's done.",
       "sendDeferred": "{{name}} is still in the middle of something and will see what you sent as soon as it's done.",
@@ -7086,8 +7074,8 @@
     },
     "selection": {
       "quote": "Quote",
-      "askInNew": "Ask in a new session",
-      "askInNewTopic": "Ask in a new topic",
+      "askInNew": "New session",
+      "askInNewTopic": "New topic",
       "copy": "Copy",
       "selectAll": "Select all",
       "askFailed": "Couldn't start a new session from the selection."
@@ -7317,7 +7305,7 @@
     "forkedEmptyBody": "This session has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue the conversation here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
-    "seen": "Seen",
+    "seen": "Delivered",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
       "onWords": "{{emoji}} {{words}}",
@@ -8075,6 +8063,7 @@
         "statusMemberCountEmpty": "{{keyCount}} set up · No Protected items",
         "noteNone": "Set up the first time you move an item to Protected.",
         "noteMember": "Only the owner can add or change passkeys.",
+        "noteMemberStage1": "Only the instance owner can change or reset it.",
         "noteConversionInFlight": "A move to Protected is in progress. You can reset once it finishes.",
         "notePasskeyChangeInFlight": "A passkey change is in progress. You can reset once it finishes.",
         "noteAdded": "Both passkeys are ready. You can use either one to open the vault.",
@@ -8090,6 +8079,7 @@
         "noteExtraAuthz_one": "{{count}} more passkey only approves requests. It can't open Protected entries.",
         "noteExtraAuthz_other": "{{count}} more passkeys only approve requests. They can't open Protected entries.",
         "noteRevokeRollbackPending": "Open the vault once with the remaining passkey to make sure it works. Then you can add or change passkeys.",
+        "noteRevokeRollbackPendingStage1": "Open the vault once with the remaining passkey to make sure it works.",
         "openNow": "Open it now",
         "faultDeadBadge": "Stopped",
         "faultDriftedBadge": "May have stopped",
@@ -8120,6 +8110,7 @@
           "stoppedText": "{{failed}} can no longer open Protected. Use {{other}} for now.",
           "stoppedAction": "Change",
           "driftedText": "{{failed}} gave a different key and may no longer open Protected. Test with {{other}} and change it now.",
+          "driftedTextStage1": "{{failed}} gave a different key and may no longer open Protected. Try opening with {{other}}.",
           "driftedAction": "Open Vault settings"
         },
         "lostLink": "Lost your passkey?",
@@ -8128,6 +8119,7 @@
           "sandboxUnsupported": "Update Avibe to change your passkey.",
           "legacyRegistrationMissing": "This older passkey can't be changed here.",
           "revokeRollbackPending": "Open the vault once with the remaining passkey to make sure it works. Then you can add or change passkeys.",
+          "revokeRollbackPendingStage1": "Open the vault once with the remaining passkey to make sure it works. Then you can change your passkey.",
           "maxKeys": "You already have two passkeys. You can't add another.",
           "factorUnavailable": "Can't change the passkey right now."
         },
@@ -9500,7 +9492,7 @@
     "inputPlaceholder": "Message Vibey…",
     "send": "Send",
     "queued": "Queued — it will run after the current turn.",
-    "queuedForBot": "Not delivered yet: {{name}} gets it as soon as this turn ends.",
+    "queuedForBot": "{{name}} will see it as soon as it's done.",
     "moreInAvibe": "More replies in Avibe",
     "empty": "No messages yet. Say something to get started.",
     "vaultRequest": "Approval needed — open in Avibe",
@@ -9634,6 +9626,7 @@
     "micBusy": "The microphone is in use by the system or another app. Hold again once it is free, or tap to type.",
     "noDevice": "No microphone was found. Connect an input device, then hold to try again.",
     "micFailed": "The microphone could not start. Hold to try again, or type instead.",
+    "lockdownBlocked": "Lockdown Mode stops browsers from recording. Use the Avibe App to speak, or type instead.",
     "noSoundNow": "No sound from the microphone",
     "asking": "If a microphone permission prompt appears, allow access, then hold again.",
     "deniedTitle": "The microphone is off",
@@ -10069,6 +10062,13 @@
       "optimizing": "Connected; optimizing the route",
       "connecting": "Connecting…",
       "connected": "Connected",
+      "held": {
+        "statusDamaged": "Stopped: this computer's binding can't be read",
+        "damagedLead": "This computer needs to be bound again",
+        "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
+        "damagedBodyOrganization": "The saved binding is damaged or missing. After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
+        "damagedAction": "Go to Bind again"
+      },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
       "appRelayPageTunnel": "The App is connected over the relay ({{ms}}); this page is still on the Cloudflare tunnel.",
       "notMeasured": "Couldn't measure"
@@ -10565,10 +10565,15 @@
         "whose": "The Avibe this computer is bound to belongs to another account ({{hint}}).",
         "whosePlain": "The Avibe this computer is bound to belongs to another account.",
         "refusedLead": "avibe.bot did not accept this deletion: the key this computer keeps no longer works.",
+        "damagedLead": "The saved binding on this computer is damaged or missing, so it can't be restored.",
         "localAction": "Clear this computer's binding only"
       },
+      "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
+      "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
+      "damagedBeforeActionOrganization": "After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
+      "resetDoneOrganization": "Ask your organization's administrator to bind this computer again.",
       "nameBack": {
         "title": "Taking the old name back",
         "kept": "A name that is given up is kept for the account that had it for 30 days; during that time nobody else can claim it.",
@@ -10596,7 +10601,8 @@
       "asNewLocal": {
         "title": "Clear this computer's binding only?",
         "untouched": "This step changes nothing at avibe.bot.",
-        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot."
+        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot.",
+        "nextOrganization": "After clearing it, ask your organization's administrator to bind this computer again."
       }
     },
     "notice": {
@@ -10610,6 +10616,7 @@
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
       "lostLetters": "Every mailbox closes, and contacts have to be added again. Letters still on their way may be lost; those already on this computer stay.",
+      "lostHealthDamaged": "Health data synced from your phone to this computer will be cleared.",
       "nameKept": "{{host}} stays with your account until {{date}}; until then you can take it back on this or another computer.",
       "nameKeptDays_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on this or another computer.",
       "nameKeptDays_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on this or another computer.",
@@ -10714,6 +10721,7 @@
     }
   },
   "topics": {
+    "partnerGone": "This Bot is no longer here. Read only.",
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "unreadCount": "{{count}} unread",
@@ -10878,10 +10886,10 @@
         "avibeHint": "The second half of every address—the same name as in this Avibe's web link. Renaming it later changes both.",
         "renameAvibe": "Rename",
         "noAvibeName": "No name yet",
-        "unpaired": "This Avibe isn't paired with avibe.bot yet, so it has no name and others can't find it.",
-        "pairAgain": "Pair this Avibe again to use mailboxes.",
+        "unpaired": "This computer isn't bound to an avibe.bot account yet, so this Avibe has no name and others can't find it.",
+        "pairAgain": "Bind this computer again to use mailboxes.",
         "notOffered": "Mailboxes aren't available on this Avibe.",
-        "goPair": "Pair now",
+        "goPair": "Bind now",
         "nameLabel": "Its name",
         "namePlaceholder": "e.g. assistant",
         "nameRule": "Lowercase letters, numbers, hyphens; 2 to 32 characters.",
@@ -10918,7 +10926,7 @@
         "opening": "Opening. Its address will be here once it is registered.",
         "unreached": "avibe.bot can’t be reached right now, so no letters come or go.",
         "waitsAllow": "Click Allow on the Mac that runs Avibe, so that the key can be stored.",
-        "waitsPairAgain": "This Avibe has to be paired with avibe.bot again.",
+        "waitsPairAgain": "This computer has to be bound to your avibe.bot account again.",
         "waitsOtherComputer": "This mailbox is registered on another computer, so nothing arrives here.",
         "waitsNoKey": "This computer can’t get at the mailbox’s key right now. Try again in a while.",
         "deletedNote": "Removed · Held for this Bot for 30 days",

@@ -397,7 +397,11 @@ export function VaultPasskeySettingsView({
                   </div>
                 </div>
                 <p className="mt-2 pl-12 text-xs leading-relaxed text-muted">
-                  {t('vaults.settings.passkey.noteMember')}
+                  {t(
+                    twoPasskeysEnabled
+                      ? 'vaults.settings.passkey.noteMember'
+                      : 'vaults.settings.passkey.noteMemberStage1',
+                  )}
                 </p>
               </VaultPasskeySection>
             ) : showOwnerKeyList ? (
@@ -483,7 +487,13 @@ export function VaultPasskeySettingsView({
                     ) : null}
                     {passkey.revoke_rollback_pending ? (
                       <span className="text-muted">
-                        <span>{t('vaults.settings.passkey.noteRevokeRollbackPending')}</span>
+                        <span>
+                          {t(
+                            twoPasskeysEnabled
+                              ? 'vaults.settings.passkey.noteRevokeRollbackPending'
+                              : 'vaults.settings.passkey.noteRevokeRollbackPendingStage1',
+                          )}
+                        </span>
                         {allowTwoKeyManagement && !blockedByEntry && onUnlockNow ? (
                           <button
                             type="button"
@@ -500,7 +510,7 @@ export function VaultPasskeySettingsView({
                     ) : null}
                     {allowTwoKeyManagement && !passkey.revoke_rollback_pending && passkey.can_change === false ? (
                       <span className="text-muted">
-                        {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason)}
+                        {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason, twoPasskeysEnabled)}
                       </span>
                     ) : null}
                     {extraAuthzCount > 0 ? (
@@ -596,7 +606,7 @@ export function VaultPasskeySettingsView({
                   )}
                   {legacyChangeDisabled && (
                     <span className="text-muted">
-                      {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason)}
+                      {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason, twoPasskeysEnabled)}
                     </span>
                   )}
                   {passkey.configured

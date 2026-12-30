@@ -630,12 +630,12 @@ vibe remote
 终端和文件操作仅允许可信本机调用；如需执行这些操作，请在运行 Avibe 的机器上打开。
 
 **流程：**
-- CLI 会先解释远程访问的作用，不会一上来就要求输入配对码。
+- CLI 会先解释远程访问的作用，不会一上来就要求输入配对密钥。
 - 打开 `https://avibe.bot`，注册或登录，创建新的 remote-access bot，领取自己的个人域名，然后复制一次性 pairing key。
 - 回到 CLI 按 Enter，粘贴 pairing key，Avibe 会自动保存配置并启动托管 tunnel。
 - 启动成功后，CLI 会展示远程访问链接，并给出查看状态、重新启动、停止远程访问的后续命令。打开链接时，请使用同一个 avibe.bot 账号登录。
 
-如果你已经拿到 pairing key，也可以用直接配对命令：
+如果你已经拿到 pairing key，也可以用直接绑定命令：
 
 ```bash
 vibe remote pair vrp_abc123
@@ -1031,8 +1031,8 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 下面这些是旧写法：
 
 - `--bot` 和 `--session-id`，带不带 `--queue`、`--no-reply` 都一样：现在是 `vibe send`
-  （`--queue` 对应 `--when next`）。到 3.2.16 为止话仍然会送到，走的是同一条路；标准错误里会
-  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.2.17 起会被拒绝。
+  （`--queue` 对应 `--when next`）。到 3.3.1 为止话仍然会送到，走的是同一条路；标准错误里会
+  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.3.2 起会被拒绝。
 - `--sync` 和 `--wait-timeout`：什么都没发出之前就拒绝，输出现在该用的命令，退出码为 2，
   因为回答会以消息的形式送来。
 - `--callback`、`--callback-session-id` 和 `--no-callback`，以及新 Session 上的 `--queue`、

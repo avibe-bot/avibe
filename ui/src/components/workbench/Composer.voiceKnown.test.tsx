@@ -26,6 +26,7 @@ import en from '../../i18n/en.json';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
 import { beginVoiceStatusRead } from '../../lib/voiceAvailability';
 import { answerVoiceConsent, closeVoiceConsent, noteVoiceStatus } from '../../lib/voiceConsent';
+import * as lockdownMode from '../../lib/lockdownMode';
 import * as voiceRuntimeLoader from '../../lib/voiceRuntimeLoader';
 import { Composer } from './Composer';
 import { DeferredMentionEditor } from './deferredMentionEditor';
@@ -190,6 +191,70 @@ describe('Composer voice control from the last known status', () => {
       delete win.__AVIBE_DESKTOP_SHELL__;
       delete win.__AVIBE_DESKTOP_VOICE__;
       delete win.__TAURI_INTERNALS__;
+      answerVoiceConsent('denied');
+      closeVoiceConsent();
+    }
+  });
+
+  it('shows the Lockdown sentence in a browser when mediaDevices is absent under Lockdown Mode', async () => {
+    const lockdownSpy = vi.spyOn(lockdownMode, 'isLockdownMode').mockReturnValue(true);
+    const mediaDesc = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+    know(true);
+    noteVoiceStatus({ voice_consent: 'granted' });
+    try {
+      render(composer());
+      const button = voiceButton();
+      expect(button).not.toBeNull();
+
+      await act(async () => {
+        fireEvent.click(button!);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(await screen.findByText(en.voice.lockdownBlocked)).toBeTruthy();
+      expect(screen.queryByText(en.chat.compose.voicePermissionFailed)).toBeNull();
+      expect(screen.queryByText(en.chat.compose.voiceStartFailed)).toBeNull();
+    } finally {
+      lockdownSpy.mockRestore();
+      if (mediaDesc) Object.defineProperty(navigator, 'mediaDevices', mediaDesc);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
+      answerVoiceConsent('denied');
+      closeVoiceConsent();
+    }
+  });
+
+  it('keeps the ordinary failure sentence in an older Desktop shell without native voice capture under Lockdown Mode', async () => {
+    const lockdownSpy = vi.spyOn(lockdownMode, 'isLockdownMode').mockReturnValue(true);
+    const mediaDesc = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+    const win = window as Window & {
+      __AVIBE_DESKTOP_SHELL__?: true;
+      __AVIBE_DESKTOP_VOICE__?: 1;
+    };
+    win.__AVIBE_DESKTOP_SHELL__ = true;
+    delete win.__AVIBE_DESKTOP_VOICE__;
+    know(true);
+    noteVoiceStatus({ voice_consent: 'granted' });
+    try {
+      render(composer());
+      const button = voiceButton();
+      expect(button).not.toBeNull();
+
+      await act(async () => {
+        fireEvent.click(button!);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(await screen.findByText(en.chat.compose.voicePermissionFailed)).toBeTruthy();
+      expect(screen.queryByText(en.voice.lockdownBlocked)).toBeNull();
+    } finally {
+      lockdownSpy.mockRestore();
+      if (mediaDesc) Object.defineProperty(navigator, 'mediaDevices', mediaDesc);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
+      delete win.__AVIBE_DESKTOP_SHELL__;
       answerVoiceConsent('denied');
       closeVoiceConsent();
     }

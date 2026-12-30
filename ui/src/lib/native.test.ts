@@ -15,6 +15,7 @@ import {
   hasNativeVoiceHold,
   hasNativeVoiceHoldLive,
   hasNativeVoiceHoldStart,
+  hasNativeVoicePermissionRequest,
   VOICE_HOLD_STARTING_CARD,
   isNativeShell,
   nativeAppInfo,
@@ -32,6 +33,7 @@ import {
   nativeVoiceHoldReject,
   nativeVoiceHoldSurfaces,
   nativeVoicePermission,
+  nativeVoiceRequestPermission,
   onNativePushOpened,
   onNativeVoiceHold,
   openNativeExternal,
@@ -580,6 +582,27 @@ describe("the iOS App's own hold recognition", () => {
 
     installBridge({ capabilities: { voice: 1, voiceCapture: 1, voiceHold: 4 } });
     expect(hasNativeVoiceHoldLive()).toBe(VOICE_HOLD_STARTING_CARD);
+  });
+
+  it('detects voicePermissionRequest and calls voice.requestPermission with no parameters', async () => {
+    installBridge({ capabilities: { voice: 1, voiceCapture: 2 } });
+    expect(hasNativeVoicePermissionRequest()).toBe(false);
+    await expect(nativeVoiceRequestPermission()).resolves.toBeNull();
+
+    const call = vi.fn(async (method: string) => (
+      method === 'voice.requestPermission' ? { state: 'granted' } : null
+    )) as NonNullable<Window['avibeNative']>['call'];
+    installBridge({ capabilities: { voice: 1, voicePermissionRequest: 1, voiceCapture: 2 }, call });
+    expect(hasNativeVoicePermissionRequest()).toBe(true);
+    await expect(nativeVoiceRequestPermission()).resolves.toBe('granted');
+    expect(call).toHaveBeenCalledWith('voice.requestPermission', {});
+
+    vi.mocked(call).mockResolvedValueOnce({ state: 'denied' });
+    await expect(nativeVoiceRequestPermission()).resolves.toBe('denied');
+    vi.mocked(call).mockResolvedValueOnce({ state: 'prompt' });
+    await expect(nativeVoiceRequestPermission()).resolves.toBe('prompt');
+    vi.mocked(call).mockRejectedValueOnce(new Error('consent'));
+    await expect(nativeVoiceRequestPermission()).resolves.toBeNull();
   });
 });
 

@@ -10,12 +10,14 @@ const CURRENT_MS = Date.UTC(2026, 8, 24, 12, 37);
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
+// `?big=1` serves a heavy user's figures, in the billions.
+const SCALE = params.get('big') === '1' ? 12_345_679 : 1;
 const counters = (over: Partial<UsageCounters> = {}): UsageCounters => ({
   requests: 3,
   token_reports: 3,
-  input_tokens: 120,
-  cached_input_tokens: 40,
-  output_tokens: 60,
+  input_tokens: 120 * SCALE,
+  cached_input_tokens: 40 * SCALE,
+  output_tokens: 60 * SCALE,
   ...over,
 });
 

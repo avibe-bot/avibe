@@ -13,7 +13,6 @@ from enum import Enum
 from typing import NamedTuple
 
 from core.mail_relay import RelayError, RelayStop, _connection, _interrupt, _reach
-from vibe import remote_access
 
 #: Its own, or one door of ours before it, should the store's name not be reached from somewhere. No other host of ours: every Avibe has its address there.
 _ADDRESS = re.compile(r"https://([0-9a-f]{32}\.r2\.cloudflarestorage\.com|files\.avibe\.bot)(/[A-Za-z0-9._~%/-]+\?[A-Za-z0-9._~%&=+-]+)")
@@ -66,40 +65,68 @@ class _Body:
 
 def _dial(origin: str, deadline: float, handoff):
     """As avibe.bot itself is reached: a proxy gets the name, and wherever the name leads, the certificate decides."""
+    from vibe import remote_access
+
     host, proxy = origin.removeprefix("https://"), remote_access._validated_backend_proxy_url(origin)
     hosts = (host,) if proxy else tuple(map(str, remote_access._resolve_pairing_backend_addresses(host, 443)))
     target = remote_access._ValidatedPairingBackend(base_url=origin, hostname=host, port=443, host_header=host, connect_hosts=hosts, requires_proxy=bool(proxy))
     return _reach(target, proxy, deadline, handoff)
 
 
-def put(address: str, sealed: bytes, stop: RelayStop) -> Said:
-    """One sealed piece to the one address that is made for it. No redirect is followed, and nothing is tried twice here."""
+def _talk(address: str, stop: RelayStop, method: str, more: dict[str, str], act, body=None) -> tuple[Said, object]:
+    """One question to the one address that is made for it. No redirect is followed, and nothing is tried twice here. ``act`` gets the answer to a yes."""
     where = _ADDRESS.fullmatch(address)
     if not where or len(address) > 2048:
-        return Said(Answer.NO_WAY, "an address that this version does not know")
+        return Said(Answer.NO_WAY, "an address that this version does not know"), None
     host, path = where.groups()
     try:
         conn, _ = _connection(f"https://{host}", time.monotonic() + _CONNECT, stop, slots=_DIALS, dial=_dial)
     except RelayError as exc:
-        return Said(Answer.UNKNOWN, f"no line: {exc.why or 'stopped'}")
+        return Said(Answer.UNKNOWN, f"no line: {exc.why or 'stopped'}"), None
     try:
         stop.on_stop(lambda sock=conn.sock: _interrupt(sock))
         conn.sock.settimeout(_STILL)
-        conn.request("PUT", path, _Body(sealed, _Clock()), {"Host": host, "Content-Length": str(len(sealed)), "If-None-Match": "*", "Connection": "close"})
+        conn.request(method, path, body, {"Host": host, **more, "Connection": "close"})
         # A minute for all of its answer, not for each line of it.
         late = threading.Timer(_STILL, _interrupt, args=(conn.sock,))
         late.daemon = True
         late.start()
         try:
-            status = conn.getresponse().status
+            response = conn.getresponse()
         finally:
             late.cancel()
+        # 401: the key that the address was signed with has ended. So the steward stops all of it at once.
+        said = Said({200: Answer.ASK, 412: Answer.ASK, 401: Answer.NOT_NOW, 403: Answer.NOT_NOW}.get(response.status, Answer.UNKNOWN), f"the store says {response.status}")
+        return said, act(response) if act and response.status == 200 else None
     except _TooSlow:
-        return Said(Answer.TOO_SLOW, "fifty minutes for one piece")
+        return Said(Answer.TOO_SLOW, "fifty minutes for one piece"), None
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        return Said(Answer.UNKNOWN, f"broken line: {type(exc).__name__}")
+        return Said(Answer.UNKNOWN, f"broken line: {type(exc).__name__}"), None
     finally:
         stop.on_stop(None)
         conn.close()
-    # 401: the key that the address was signed with has ended. So the steward stops all of it at once.
-    return Said({200: Answer.ASK, 412: Answer.ASK, 401: Answer.NOT_NOW, 403: Answer.NOT_NOW}.get(status, Answer.UNKNOWN), f"the store says {status}")
+
+
+def put(address: str, sealed: bytes, stop: RelayStop) -> Said:
+    """One sealed piece, and only where nothing lies yet."""
+    return _talk(address, stop, "PUT", {"Content-Length": str(len(sealed)), "If-None-Match": "*"}, None, _Body(sealed, _Clock()))[0]
+
+
+def get(address: str, length: int, stop: RelayStop) -> bytes | Said:
+    """One sealed piece of exactly that length. Whether it is the right one only its seal says."""
+    clock = _Clock()
+
+    def read(response) -> bytes | None:
+        data = bytearray()
+        while len(data) <= length:
+            clock.look()
+            block = response.read1(min(_BLOCK, length + 1 - len(data)))
+            if not block:
+                break
+            data += block
+        return bytes(data) if len(data) == length else None
+
+    said, data = _talk(address, stop, "GET", {"Accept-Encoding": "identity"}, read)
+    if data is not None:
+        return data
+    return Said(Answer.UNKNOWN, "a piece of another length") if said.answer == Answer.ASK else said

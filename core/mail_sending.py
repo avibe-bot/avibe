@@ -16,7 +16,6 @@ import shutil
 import stat
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
-from functools import partial
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
@@ -24,8 +23,7 @@ from uuid import uuid4
 from sqlalchemy import and_, false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_paths, mail_threads
-from core.folder_health import read_folder_sync
+from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_html, mail_names, mail_paths, mail_sources, mail_threads
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
 from core.mail_outside import _TYPE, REFERENCE, File, contact, person
@@ -248,10 +246,10 @@ def _plain(path, limit: int) -> bytes:
         os.close(opened)
 
 
-def _called(conn, paths) -> dict[str, str]:
+def _called(conn, paths, most: int = FILES) -> dict[str, str]:
     """What his files were called when he put them into the chat. There they lie under names of our own, which nobody outside should read."""
     c = media_objects.c
-    there = [at for at in map(os.path.abspath, paths[:FILES]) if at.encode(errors="replace").decode() == at]  # A name that is no UTF-8 is none of his.
+    there = [at for at in map(os.path.abspath, paths[:most]) if at.encode(errors="replace").decode() == at]  # A name that is no UTF-8 is none of his.
     return {at: name for at, name in conn.execute(select(c.local_path, c.file_name).where(
         c.local_path.in_(there), c.source == "user_upload", c.revoked_at.is_(None), c.file_name.is_not(None)).order_by(c.created_at)) if name.strip()} if there else {}
 
@@ -283,7 +281,9 @@ def read_files(paths, called=None) -> list[File]:
             raise MailError("kind_refused", name=name)
         try:
             # A folder that does not answer (a Mac asks its user first, a disk is gone) must not hold up the letters of everybody.
-            data = read_folder_sync(path.parent, partial(_plain, path, room + 1))
+            data = mail_sources.small(str(path), room + 1)
+        except MailError as exc:
+            raise MailError(exc.code, name=path.name) from None
         except (OSError, ValueError):
             raise MailError("no_such_file", name=path.name) from None
         room -= len(data)
@@ -368,7 +368,8 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
         told.update({key: value for key, value in dict(code_lines=list(settled.code), no_pictures=sorted(settled.drawn - shown)).items() if value})
     uid, letter_id = ulid(now), str(uuid4())
     try:
-        kept, _ = mail_files.save(uid, found, "")
+        with mail_files.copying():
+            kept, _ = mail_files.save(uid, found, "")
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
             _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic, page)

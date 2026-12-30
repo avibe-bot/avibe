@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { atLeast, cooldownEtaMinutes, formatCost, formatCount, formatDayTime, formatNameList, formatPercent, formatSmallUsd, formatTokensCompact, formatUsd } from './format';
+import { atLeast, axisFormatter, axisScale, cooldownEtaMinutes, formatCost, formatCount, formatDayTime, formatNameList, formatPercent, formatSmallUsd, formatTokensCompact, formatUsd, shortCountFormatter, shortUsdFormatter } from './format';
 
 describe('formatCount', () => {
   it('groups so a figure can be read against a vendor console', () => {
@@ -18,6 +18,56 @@ describe('formatCount', () => {
   it('never renders a fractional or negative count', () => {
     expect(formatCount(12.9, 'en-US')).toBe('12');
     expect(formatCount(-5, 'en-US')).toBe('0');
+  });
+});
+
+describe('short figures', () => {
+  it.each(['zh', 'en'])('keeps a count whole below a million, then reads in M and B, in %s', (locale) => {
+    const count = shortCountFormatter(locale);
+    expect([0, 34_567, 999_999].map(count)).toEqual(['0', '34,567', '999,999']);
+    expect([1_250_000, 45_678_901, 654_321_000, 12_345_678_901].map(count)).toEqual(['1.3M', '45.7M', '654.3M', '12.3B']);
+  });
+
+  it('never rounds dollars up, so a floor stays a floor', () => {
+    const usd = shortUsdFormatter('en');
+    expect([0, 0.004, 825.39, 6_543.94, 1_299_999].map(usd)).toEqual(['$0.00', '<$0.01', '$825.39', '$6,543', '$1.2M']);
+    expect(usd(1_290_000_000)).toBe('$1.2B');
+    expect([6_543.94, 1_299_999, 129_000_000].map(shortUsdFormatter('zh'))).toEqual(['$6,543', '$1.2M', '$129M']);
+  });
+});
+
+describe('axisScale', () => {
+  it.each([
+    [1, true, [0, 1, 2, 3, 4]],
+    [5, true, [0, 2, 4, 6, 8]],
+    [180, true, [0, 50, 100, 150, 200]],
+    [1_234_000_000, true, [0, 4e8, 8e8, 12e8, 16e8]],
+    [1, false, [0, 0.25, 0.5, 0.75, 1]],
+    [506.2, false, [0, 150, 300, 450, 600]],
+  ])('reaches %s in four equal round steps', (max, whole, steps) => {
+    expect(axisScale(max, whole)).toEqual(steps);
+  });
+
+  it('labels every step it can choose exactly and shortly', () => {
+    for (const locale of ['zh', 'en']) {
+      for (let exponent = 0; exponent < 12; exponent += 1) {
+        for (const lead of [1, 1.3, 1.9, 2.4, 3.3, 4.7, 5.9, 7.6, 9.9]) {
+          const steps = axisScale(lead * 10 ** exponent, true);
+          expect(steps[4]).toBeGreaterThanOrEqual(lead * 10 ** exponent);
+          const labels = steps.map(axisFormatter(locale, false));
+          expect(new Set(labels).size).toBe(5);
+          labels.forEach((label, index) => {
+            const unit = { K: 1e3, M: 1e6, B: 1e9, T: 1e12 }[label.replace(/[\d.,]/g, '')] ?? 1;
+            expect(Number(label.replace(/[^\d.]/g, '')) * unit).toBeCloseTo(steps[index], 0);
+          });
+        }
+      }
+    }
+  });
+
+  it('labels dollars with cents only where the step has them', () => {
+    expect(axisScale(1, false).map(axisFormatter('en', true))).toEqual(['$0', '$0.25', '$0.50', '$0.75', '$1']);
+    expect(axisScale(52_000, false).map(axisFormatter('en', true))).toEqual(['$0', '$15K', '$30K', '$45K', '$60K']);
   });
 });
 

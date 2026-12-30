@@ -385,4 +385,5 @@ def test_the_column_is_added_to_an_older_home(tmp_path):
     migrations.run_migrations(path, revision="20261226_0150")
     migrations.run_migrations(path, revision="20261226_0151")
     with sqlite3.connect(path) as db:
-        assert {row[1] for row in db.execute("PRAGMA table_info(mail_letters)")} == set(models.mail_letters.c.keys())
+        later = {"enclosed"}  # Of 20261230_0161.
+        assert {row[1] for row in db.execute("PRAGMA table_info(mail_letters)")} == set(models.mail_letters.c.keys()) - later

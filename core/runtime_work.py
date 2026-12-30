@@ -110,6 +110,7 @@ class RuntimeWorkLane(str, Enum):
     MAIL_JUNK = "mail_junk"
     MAIL_FILES = "mail_files"
     MAIL_FILES_UP = "mail_files_up"
+    MAIL_FILES_DOWN = "mail_files_down"
     MAIL_SENDING = "mail_sending"
     TASK_DEFINITIONS = "task_definitions"
     WATCH_DEFINITIONS = "watch_definitions"
@@ -192,7 +193,8 @@ _EVENT_LANES = {
     "mail.updated": (RuntimeWorkLane.MAIL_NOTICES,),
     MAILBOXES_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES),
     MAIL_FRIENDS_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK,
-                                 RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_FILES_UP, RuntimeWorkLane.MAIL_SENDING),
+                                 RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_FILES_UP, RuntimeWorkLane.MAIL_FILES_DOWN,
+                                 RuntimeWorkLane.MAIL_SENDING),
     QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET),
     RUNS_UPDATED_EVENT: (
         RuntimeWorkLane.REQUESTS,
@@ -683,6 +685,15 @@ class RuntimeWorkSupervisor:
         if event_type == DEFINITIONS_UPDATED_EVENT and type(_payload) is WatchBookkeeping:
             return
         lanes = _EVENT_LANES.get(event_type)
+        if (
+            event_type == RUNS_UPDATED_EVENT
+            and lanes
+            and isinstance(_payload, dict)
+            and str(_payload.get("status") or "").strip().lower() in ("queued", "pending", "running", "processing")
+        ):
+            # A non-terminal Run update cannot release an idle delegation debt;
+            # only terminal transitions (or status-free hints) can clear live work.
+            lanes = tuple(lane for lane in lanes if lane is not RuntimeWorkLane.DELEGATION_SAFETY_NET)
         if (event_type == "session.status" and isinstance(_payload, dict)
                 and _payload.get("agent_status") in ("idle", "failed") and str(_payload.get("session_id")).startswith("ses_")):
             lanes = (RuntimeWorkLane.MAIL_NOTICES,)

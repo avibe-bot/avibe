@@ -21,6 +21,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
+import { isBrowserVoiceBlockedByLockdown } from '../voice/voiceLockdown';
 import { dismissSoftKeyboard, isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import {
@@ -709,6 +710,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const draftEditedRef = useRef(false);
   // Blocks a same-tick double-submit before the optimistic clear re-renders.
   const pendingRef = useRef(false);
+  // Tracks voice sends that are in flight or queued behind an earlier voice send: lets a follow-up
+  // plain voice hold begin immediately, while still blocking typed and kept-voice sends from
+  // jumping ahead or colliding on pending-topic creation.
+  const voiceSendsInFlightRef = useRef(0);
+  const [voiceSendsInFlight, setVoiceSendsInFlight] = useState(0);
   // The origin belongs to this draft, never to the Session or future messages.
   const inputSurfaceRef = useRef<DraftInputSurface>(readDraftInputSurface(sessionId));
   useEffect(() => {
@@ -955,6 +961,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const uploadOneRef = useLatestRef(uploadOne);
 
   const onDraftChangeRef = useLatestRef(onDraftChange);
+  const onSendRef = useLatestRef(onSend);
   const attachmentsRef = useLatestRef(attachments);
   // Reset attachments on navigation; when adopting a newly created topic from pending
   // (undefined -> realId), promote in-memory staged attachments into the normal upload-and-cache
@@ -1489,7 +1496,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (recordingStartRef.current || voiceSessionsById.has(voiceKey)) return;
     if (!runtimeResult.ok) {
       if (!unmountedRef.current) {
-        showToast(t('chat.compose.voiceStartFailed'), 'error');
+        showToast(t(isBrowserVoiceBlockedByLockdown() ? 'voice.lockdownBlocked' : 'chat.compose.voiceStartFailed'), 'error');
       }
       return;
     }
@@ -1544,9 +1551,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     try {
       await captureClaim.ready;
       if (!desktopVoiceLock.current(lockToken)) return;
-      // In the iOS App the App records this take too, once its microphone is allowed
+      // In the iOS App the App records this take too, asking natively when supported
       // (lib/nativeVoiceCapture): one owner of the audio session, and no microphone of the page's.
-      const nativeCapture = await voiceRuntime.nativeCaptureAllowed();
+      micRequestedAt = trace.mark();
+      const nativeCapture = await voiceRuntime.ensureNativeCapturePermission();
       if (!desktopVoiceLock.current(lockToken)) return;
       if (isAndroidCompatibility() && !nativeCapture) {
         captureClaim.release();
@@ -1554,7 +1562,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         showToast(t('voice.micFailed'), 'error');
         return;
       }
-      micRequestedAt = trace.mark();
       stream = nativeCapture ? voiceRuntime.emptyVoiceStream() : await requestVoiceInputStream();
       // The App's capture settles its own microphone.
       if (!nativeCapture) trace.micSettled(micRequestedAt);
@@ -1780,9 +1787,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         setRecording(false);
         const permissionDenied = micErrorName(error) === 'NotAllowedError';
         showToast(t(
-          !permissionDenied && stream
-            ? 'chat.compose.voiceStartFailed'
-            : 'chat.compose.voicePermissionFailed',
+          !permissionDenied && isBrowserVoiceBlockedByLockdown()
+            ? 'voice.lockdownBlocked'
+            : !permissionDenied && stream
+              ? 'chat.compose.voiceStartFailed'
+              : 'chat.compose.voicePermissionFailed',
         ), 'error');
       }
     } finally {
@@ -1964,53 +1973,87 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       return undefined;
     }
   };
+  const prepareVoiceSend = () => {
+    // Staged files go with at most one message, and any typed or staged-attachment submit in
+    // flight blocks voice sends until settled.
+    if (pendingRef.current) {
+      return {
+        send: async () => false,
+        cancel: () => {},
+      };
+    }
+    const sent = readyAttachments;
+    const ownsPending = sent.length > 0;
+    const surface = inputSurfaceRef.current;
+    if (ownsPending) pendingRef.current = true;
+    voiceSendsInFlightRef.current += 1;
+    if (!unmountedRef.current) setVoiceSendsInFlight(voiceSendsInFlightRef.current);
+    const sendGeneration = ownsPending && sessionId
+      ? sessionDraftAttachmentsCache.clear(sessionId)
+      : undefined;
+    let finished = false;
+    const releaseCounters = () => {
+      if (finished) return;
+      finished = true;
+      if (ownsPending) pendingRef.current = false;
+      voiceSendsInFlightRef.current = Math.max(0, voiceSendsInFlightRef.current - 1);
+      if (!unmountedRef.current) setVoiceSendsInFlight(voiceSendsInFlightRef.current);
+    };
+    const restoreStaged = () => {
+      if (ownsPending && sessionId && sendGeneration !== undefined) {
+        sessionDraftAttachmentsCache.writeIfGeneration(
+          sessionId,
+          sendGeneration,
+          sent.map(toSessionDraftAttachment),
+        );
+      }
+    };
+    return {
+      cancel: () => {
+        restoreStaged();
+        releaseCounters();
+      },
+      send: async (text: string, metadata: VoiceMessageMetadata) => {
+        let started: boolean | void;
+        try {
+          // Read the newest `onSend` at dispatch time so a queued voice take in a pending topic
+          // sends through the adopted real-session handler once take 1 finishes topic creation.
+          started = await onSendRef.current(text, sent, undefined,
+            surface ? { ...metadata, input_surface: surface } : metadata);
+          if (started !== false && (ownsPending || !pendingRef.current)) setInputSurface(undefined);
+        } catch {
+          started = false;
+        } finally {
+          releaseCounters();
+        }
+        if (started === false) {
+          restoreStaged();
+          // Here, the take keeps the words (interrupted, send again). If the user has since left this
+          // conversation, the take went with the composer: the words go to this session's draft,
+          // as a refused typed message's do, unless a new draft was started.
+          if (unmountedRef.current && !valueRef.current.trim()) {
+            valueRef.current = text;
+            onDraftChangeRef.current?.(text);
+          }
+          return false;
+        }
+        if (ownsPending) {
+          // The staged files went with the message.
+          const sentIds = new Set(sent.map((attachment) => attachment.localId));
+          for (const attachment of sent) {
+            attachmentFilesRef.current.delete(attachment.localId);
+            if (stagedUrlsRef.current.delete(attachment.url)) URL.revokeObjectURL(attachment.url);
+          }
+          if (!unmountedRef.current) setAttachments((current) => current.filter((attachment) => !sentIds.has(attachment.localId)));
+        }
+        return true;
+      },
+    };
+  };
   const hold = useHoldToTalk({
     sendMetadata: readHeldRevisions ? readHoldSendMetadata : undefined,
-    send: async (text: string, metadata: VoiceMessageMetadata) => {
-      // One send at a time, typed or spoken: the staged files go with exactly one message.
-      if (pendingRef.current) return false;
-      pendingRef.current = true;
-      const sent = readyAttachments;
-      const sendGeneration = sessionId
-        ? sessionDraftAttachmentsCache.clear(sessionId)
-        : undefined;
-      let started: boolean | void;
-      try {
-        const surface = inputSurfaceRef.current;
-        started = await onSend(text, sent, undefined,
-          surface ? { ...metadata, input_surface: surface } : metadata);
-        if (started !== false) setInputSurface(undefined);
-      } catch {
-        started = false;
-      } finally {
-        pendingRef.current = false;
-      }
-      if (started === false) {
-        if (sessionId && sendGeneration !== undefined) {
-          sessionDraftAttachmentsCache.writeIfGeneration(
-            sessionId,
-            sendGeneration,
-            sent.map(toSessionDraftAttachment),
-          );
-        }
-        // Here, the take keeps the words (interrupted, send again). If the user has since left this
-        // conversation, the take went with the composer: the words go to this session's draft,
-        // as a refused typed message's do, unless a new draft was started.
-        if (unmountedRef.current && !valueRef.current.trim()) {
-          valueRef.current = text;
-          onDraftChange?.(text);
-        }
-        return false;
-      }
-      // The staged files went with the message.
-      const sentIds = new Set(sent.map((attachment) => attachment.localId));
-      for (const attachment of sent) {
-        attachmentFilesRef.current.delete(attachment.localId);
-        if (stagedUrlsRef.current.delete(attachment.url)) URL.revokeObjectURL(attachment.url);
-      }
-      if (!unmountedRef.current) setAttachments((current) => current.filter((attachment) => !sentIds.has(attachment.localId)));
-      return true;
-    },
+    prepareSend: prepareVoiceSend,
+    send: async (text: string, metadata: VoiceMessageMetadata) => prepareVoiceSend().send(text, metadata),
     canHold: canHoldNow,
     onTap: () => {
       // A click on the input has already placed the caret where it landed; focusing again would
@@ -2036,16 +2079,17 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     context: () => readVoiceContext?.(),
     keep: () => (voiceKeepTarget ? { target: voiceKeepTarget } : null),
     holdSurface: 'composer',
+    isolateLiveState: true,
   });
   const holdBusy = hold.phase !== 'idle';
   const holdPhaseRef = useLatestRef(hold.phase);
-  const hasAnyUnsentContent = hasComposerText || attachments.length > 0 || voiceFlowActive || holdBusy;
+  const hasAnyUnsentContent = hasComposerText || attachments.length > 0 || voiceFlowActive || holdBusy || voiceSendsInFlight > 0;
   useEffect(() => {
     onUnsentContentChange?.(hasAnyUnsentContent);
   }, [hasAnyUnsentContent, onUnsentContentChange]);
-  // A take owns the box from the press to its end: Enter and Send wait, so its staged files go
-  // with one message only.
-  const canSubmitNow = canSubmit && !holdBusy;
+  // A take owns the box from the press to its end, and any in-flight voice send keeps typed sends
+  // in order behind it: Enter and Send wait, so staged files and pending-topic creation stay single-file.
+  const canSubmitNow = canSubmit && !holdBusy && voiceSendsInFlight === 0;
   // The touch styles that keep the system's long press (callout, selection, scroll) off a box a
   // hold may start on, kept through the press it took; never on a box with text or focus, which
   // the system owns.
@@ -2079,7 +2123,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     : placeholder ?? t('chat.compose.placeholder');
   const holdTarget: VoiceTarget = voiceTarget ?? { name: '', title: t('voice.composer.toHere') };
   const putHeardInDraft = () => {
-    const heard = hold.text.trim();
+    const heard = (hold.liveStore?.getSnapshot().text ?? hold.text).trim();
     if (!heard) return;
     appendToDraft(heard);
     hold.discard();
@@ -2107,8 +2151,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     words: string,
     extraMetadata?: Record<string, unknown> | null,
   ): Promise<boolean> => {
-    // A send whose outcome is still unknown (`sendDisabled`) holds every other send back, this one too.
-    if (pendingRef.current || disabledRef.current || sendDisabled) return false;
+    // A send whose outcome is still unknown (`sendDisabled`) or an active voice send holds this back.
+    if (pendingRef.current || voiceSendsInFlightRef.current > 0 || disabledRef.current || sendDisabled) return false;
     pendingRef.current = true;
     try {
       const metadata = extraMetadata && Object.keys(extraMetadata).length > 0
@@ -2126,8 +2170,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       touchHeldRef.current = false;
       // The controls in the box are buttons, never a hold.
       if (isInteractiveTarget(event.target)) return;
-      // The same conditions the hook takes a press on.
-      const takes = event.button === 0 && hold.phase === 'idle' && canHoldNow(event.pointerType) && !isAnyVoiceCaptureActive();
+      // The same conditions the hook takes a press on (including when an earlier voice send is
+      // settling in the background after transcription finished).
+      const holdAcceptsPress = hold.acceptsPress ?? hold.phase === 'idle';
+      const takes = event.button === 0 && holdAcceptsPress && canHoldNow(event.pointerType) && !isAnyVoiceCaptureActive();
       touchHeldRef.current = takes && event.pointerType !== 'mouse';
       if (takes) {
         const rect = event.currentTarget.getBoundingClientRect();
@@ -2464,7 +2510,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   };
 
   const submit = async () => {
-    if (!canSubmitNow || pendingRef.current) return;
+    if (!canSubmitNow || pendingRef.current || voiceSendsInFlightRef.current > 0) return;
     // Mention path: the live text lives in valueRef (value isn't mirrored there).
     const submitted = (useMentions ? valueRef.current : value).trim();
     const sent = readyAttachments;
@@ -2936,8 +2982,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       over={hold.over}
       seconds={hold.seconds}
       level={hold.level}
+      liveStore={hold.liveStore}
       starting={hold.micStarting}
-      canSend={Boolean(hold.text.trim())}
+      canSend={Boolean((hold.liveStore?.getSnapshot().text ?? hold.text).trim())}
       onSendLocked={hold.sendLocked ?? hold.sendInterrupted}
       onOverlayError={hold.discard}
     />

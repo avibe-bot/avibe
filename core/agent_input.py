@@ -390,6 +390,9 @@ def _matter(news: Mapping[str, Any]) -> str:
     if kind == "ask":
         waiting = news.get("waiting") or 1
         return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{news.get("line") or ""}"'
+    if kind == "his":
+        still = ", ".join(f'"{each["name"]}" after {each["address"]}' for each in news.get("waits") or ())
+        return f"the user has written there since, and you still wait for the answer: {still}"
     if kind == "circle":
         ring = " -> ".join(f'"{each}"' for each in news.get("ring") or ())
         return f"nobody goes on here, each waits for the next: {ring}"
@@ -864,6 +867,8 @@ class AgentInputMetadata:
     voice: bool = False
     #: Registered Surface facts from durable admission, never caller metadata.
     surface: tuple[str, str] | None = None
+    #: An original managed device input attested while hydrating its Delivery.
+    original_hardware_input: bool = False
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
     workbench_owner: bool = False

@@ -52,7 +52,12 @@ export function VaultKeyNotice({
           : 'vaults.settings.passkey.notice.driftedAction',
       );
     } else {
-      text = t('vaults.settings.passkey.notice.driftedText', { failed, other });
+      text = t(
+        isTwoPasskeysManagementEnabled()
+          ? 'vaults.settings.passkey.notice.driftedText'
+          : 'vaults.settings.passkey.notice.driftedTextStage1',
+        { failed, other },
+      );
       actionLabel = t('vaults.settings.passkey.notice.driftedAction');
     }
   }

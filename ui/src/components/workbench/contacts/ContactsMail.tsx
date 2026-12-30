@@ -1,12 +1,13 @@
 // 「邮件」 joined to its data: the list of `useThreads`, the open thread of `useThread`, and the way back.
 // `ThreadsPageView` and `ThreadView` draw; everything here only decides what is shown and where a tap leads.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type { Bot } from '@/lib/bots';
 import { useFinePointer } from '@/lib/useFinePointer';
+import { useLatestRef } from '@/lib/useLatestRef';
 
 import type { ListedLetter } from '../letters/lettersListApi';
 import type { UseFriendsState } from '../letters/useFriends';
@@ -18,7 +19,7 @@ import { formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, ownPartnerLabel
 import type { MailSelection } from './mailRoute';
 import { ThreadsPageView } from './threads/ThreadsPageView';
 import { ThreadView } from './threads/ThreadView';
-import type { MailParty, MailThread } from './threads/threadsModel';
+import type { MailParty, MailThread, MailThreadRow } from './threads/threadsModel';
 
 export interface ContactsMailProps {
   selection: MailSelection;
@@ -28,6 +29,8 @@ export interface ContactsMailProps {
   fromInbox?: boolean;
   now: number;
   isDesktop: boolean;
+  /** Current router entry key for restoring both columns' scroll positions on Back/Forward. */
+  historyKey?: string;
   botForHandle: (handle: string) => Bot | undefined | null;
   /** Everybody who is here is in the list: whoever is not is gone. */
   botsListed: boolean;
@@ -60,16 +63,19 @@ const UNAVAILABLE = {
 
 /** The partner as this reader knows him. A name nobody here has stays as it was written. */
 function usePartner(botForHandle: ContactsMailProps['botForHandle'], resolveBotName: ContactsMailProps['resolveBotName']) {
-  return (partner: MailThread['partner']): MailThread['partner'] => ({
-    ...partner,
-    name: partner.bot ? resolvePartnerDisplayName(partner.bot, partner.name, resolveBotName) : partner.name,
-    avatar: (partner.bot && botForHandle(partner.bot)?.avatar) || null,
-  });
+  return useCallback(
+    (partner: MailThread['partner']): MailThread['partner'] => ({
+      ...partner,
+      name: partner.bot ? resolvePartnerDisplayName(partner.bot, partner.name, resolveBotName) : partner.name,
+      avatar: (partner.bot && botForHandle(partner.bot)?.avatar) || null,
+    }),
+    [botForHandle, resolveBotName],
+  );
 }
 
 /** Mount one per tab and narrowing (`key`). */
 export function ContactsMail(props: ContactsMailProps) {
-  const { selection, home, fromInbox = false, now, isDesktop, botForHandle, resolveBotName, friends, onGo, onLeave } = props;
+  const { selection, home, fromInbox = false, now, isDesktop, historyKey, botForHandle, resolveBotName, friends, onGo, onLeave } = props;
   const { t } = useTranslation();
   const { tab, card, name = null, bot, like = null, open } = selection;
   const [search, setSearch] = useState('');
@@ -80,6 +86,24 @@ export function ContactsMail(props: ContactsMailProps) {
     setOpenThread((was) => (was?.open === forOpen && was.threadId === threadId ? was : { open: forOpen, threadId }));
   }, []);
 
+  const selectionRef = useLatestRef(selection);
+  const onGoRef = useLatestRef(onGo);
+  const handleOpenRow = useCallback(
+    (row: MailThreadRow) => {
+      const current = selectionRef.current;
+      if (row.id !== current.open && row.newest.id !== current.open) {
+        rememberThreadId(row.newest.id, row.id);
+        onGoRef.current({ ...current, open: row.newest.id, from: null }, { from: `[data-thread="${row.id}"]` });
+      }
+    },
+    [onGoRef, rememberThreadId, selectionRef],
+  );
+
+  const resolvedThreads = useMemo(
+    () => list.threads.map((row) => ({ ...row, partner: partner(row.partner) })),
+    [list.threads, partner],
+  );
+
   const own = card ? friends.own.find((item) => item.id === card) : undefined;
   const friend = own ? ownPartnerAsFriend(own, name) : card ? friends.friends.find((item) => item.id === card) : undefined;
   const ownLabel = own ? ownPartnerLabel(own, own.names.find((item) => item.name === name) ?? own.names[0]) : null;
@@ -87,6 +111,19 @@ export function ContactsMail(props: ContactsMailProps) {
   const otherName = other ? (own ? ownLabel : other.name && sanitizeStrangerName(other.name).trim()) || other.address : null;
   const partnerName = bot ? resolvePartnerDisplayName(bot, null, resolveBotName) : null;
   const narrowedName = like ? list.of ?? '…' : [otherName, partnerName].filter(Boolean).join(' · ');
+  const narrowedKind: 'partner' | 'person' = bot && !other && !like ? 'partner' : 'person';
+  const narrowed = useMemo(
+    () => (narrowedName ? { kind: narrowedKind, name: narrowedName } : null),
+    [narrowedKind, narrowedName],
+  );
+
+  const selectedId =
+    list.threads.find((row) => open === row.id || open === row.newest.id)?.id
+    ?? (open && openThread?.open === open ? openThread.threadId : null)
+    ?? open;
+  const listScopeKey = JSON.stringify([tab, card, name, bot, like, list.searched]);
+  const detailAnchor = useMemo(() => (open ? { attr: 'data-letter', value: open } : null), [open]);
+  const listAnchor = useMemo(() => (selectedId ? { attr: 'data-thread', value: selectedId } : null), [selectedId]);
 
   // The card is gone, or this Avibe has no such box: the same list without it, never an empty page that says "no letters".
   // Of one address nothing is left there, or its letter is gone: the whole box, and what he reads stays open.
@@ -108,11 +145,11 @@ export function ContactsMail(props: ContactsMailProps) {
       tab={tab}
       tabs={{ strangers: list.strangers }}
       onTab={(next) => onGo({ ...selection, tab: next, like: null, open: null, from: null }, { replace: true })}
-      narrowed={narrowedName ? { kind: bot && !other && !like ? 'partner' : 'person', name: narrowedName } : null}
+      narrowed={narrowed}
       onClearNarrowed={() => onGo({ ...selection, card: null, name: null, bot: null, like: null, open: null, from: null }, { replace: true })}
       search={search}
       onSearch={setSearch}
-      threads={list.threads.map((row) => ({ ...row, partner: partner(row.partner) }))}
+      threads={resolvedThreads}
       hasMore={list.hasMore}
       loadingMore={list.loadingMore}
       onMore={list.more}
@@ -120,21 +157,17 @@ export function ContactsMail(props: ContactsMailProps) {
       error={list.loadError ? t('waits.loadErrorInitial') : list.reason ? t(UNAVAILABLE[list.reason]) : list.refreshError ? t('waits.loadError') : null}
       onRetry={list.reason ? undefined : () => void list.refresh()}
       now={now}
-      onOpen={(row) => {
-        if (row.id !== open && row.newest.id !== open) {
-          rememberThreadId(row.newest.id, row.id);
-          onGo({ ...selection, open: row.newest.id, from: null }, { from: `[data-thread="${row.id}"]` });
-        }
-      }}
-      selectedId={
-        list.threads.find((row) => open === row.id || open === row.newest.id)?.id
-        ?? (open && openThread?.open === open ? openThread.threadId : null)
-        ?? open
-      }
+      onOpen={handleOpenRow}
+      selectedId={selectedId}
       detailId={open}
       detail={open ? <OpenThread key={open} {...props} letterId={open} onThreadId={rememberThreadId} /> : null}
       onBack={onLeave}
       backLabel={fromInbox ? t('workbench.inbox.title') : (isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null)}
+      isDesktop={isDesktop}
+      historyKey={historyKey}
+      listScopeKey={listScopeKey}
+      detailAnchor={detailAnchor}
+      listAnchor={listAnchor}
     />
   );
 }

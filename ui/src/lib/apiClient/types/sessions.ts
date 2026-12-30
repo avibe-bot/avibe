@@ -363,8 +363,13 @@ export type WorkbenchMessage = {
   passages?: PlacedPassage[];
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
-  /** When it went out to the model: on the last message of its chat that did, on no other. */
+  /** The eyes stand on it, the last message of his in its chat: since the instance has it, and from the moment it was
+   *  taken in, since then. What the partner says after that answers it. */
   seen_at?: string;
+  /** It has not been taken in yet: whatever the partner says meanwhile is about something else. */
+  seen_waits?: boolean;
+  /** A request to the model is known to have left with it. */
+  seen_read?: boolean;
   /** The Turn that took it in has ended. */
   seen_over?: boolean;
   /** Emojis put on it, in the order they came. */
@@ -641,6 +646,8 @@ export type InboxFeedResult = {
   first_letters?: InboxFirstLetter[];
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
+  /** Those of them whose message has not been taken in yet. */
+  seen_waiting?: string[];
   /** The emojis in this person's menu (`lib/atHand`). */
   at_hand?: string[];
   unread_total: number;

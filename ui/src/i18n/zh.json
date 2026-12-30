@@ -1190,12 +1190,12 @@
     "browserExtensionReadConfigFailed": "Avibe 暂时无法确认浏览器访问是否生效，你仍可将它关闭。再次开启前请先修复配置。",
     "browserExtensionDecisionChanged": "浏览器访问设置已变化。请刷新此页后重试。",
     "browserExtensionSettingUnavailable": "暂时无法读取或保存浏览器访问设置，请重试。",
-    "browserExtensionPairingChanged": "配对已变更，浏览器访问已暂停。请先关闭，再为新的配对开启。",
-    "browserExtensionPublicationPairingRequired": "Avibe 暂时无法更新这台实例的浏览器连接地址。请在「远程访问」中重新配对此实例，以恢复更新。",
+    "browserExtensionPairingChanged": "这台电脑的绑定变了，浏览器访问已暂停。请先关闭，再为新的绑定开启。",
+    "browserExtensionPublicationPairingRequired": "Avibe 暂时无法更新这台实例的浏览器连接地址。请在「设备」页重新绑定这台电脑，以恢复更新。",
     "browserExtensionPublicationPairingVerifying": "Avibe 正在确认浏览器连接，确认后会更新连接地址。",
     "browserExtensionPaused": "远程访问不可用时，浏览器访问已暂停。",
-    "browserExtensionUnpaired": "配对后才能使用浏览器访问。你现在仍可关闭已保存的设置。",
-    "browserExtensionPairingUnavailable": "开启浏览器访问需要有效配对。请检查远程访问后重试。",
+    "browserExtensionUnpaired": "绑定这台电脑后才能使用浏览器访问。你现在仍可关闭已保存的设置。",
+    "browserExtensionPairingUnavailable": "开启浏览器访问前，这台电脑要先绑定好。请检查远程访问后重试。",
     "browserExtensionClosed": "已关闭浏览器访问。关闭前已获准的操作可能稍后才送达。重新开启后，如需让 Agent 使用标签页，请重新交出。",
     "browserLanTitle": "允许浏览器插件通过同一 Wi-Fi 直连",
     "browserLanDisclosure": "Avibe 账号服务会短暂保存这台实例的局域网 IP 和端口，方便已登录的插件找到它。macOS 可能会询问是否允许传入连接。",
@@ -2677,7 +2677,7 @@
       },
       "usage": {
         "title": "用量",
-        "detail": "模型网关代理的对话所计量的 token，按本地日期汇总。",
+        "detail": "经过模型网关的请求用了多少 token。",
         "window": {
           "label": "区间",
           "option": "{{days}} 天",
@@ -2689,8 +2689,8 @@
         "range": "{{from}} – {{to}} · 近 {{days}} 天",
         "empty": {
           "report": {
-            "title": "这个区间没有用量",
-            "body": "模型网关在所选时间范围内还没有记录请求。"
+            "title": "这段时间没有用量",
+            "body": "换个时间范围看看。"
           },
           "filter": {
             "title": "没有符合条件的用量",
@@ -2755,32 +2755,24 @@
           "selected_one": "{{label}} · 已选 {{count}} 个",
           "selected_other": "{{label}} · 已选 {{count}} 个",
           "noMatch": "没有匹配项",
-          "hint": "多选会同步更新整份报表",
           "reset": "重置筛选",
           "allSources": "全部供应商",
           "allModels": "全部模型",
-          "sourceCount_one": "{{count}} 个供应商",
-          "sourceCount_other": "{{count}} 个供应商",
-          "modelCount_one": "{{count}} 个模型",
-          "modelCount_other": "{{count}} 个模型",
           "searchSources": "搜索供应商",
           "searchModels": "搜索模型"
         },
         "stats": {
           "tokens": "全部 Tokens",
           "requests": "请求数",
-          "cached": "输入缓存占比",
+          "cached": "缓存命中率",
           "tokenSplit": "输入 {{input}} · 输出 {{output}}",
-          "shortfall_one": "{{count}} 次请求没有回报 token",
-          "shortfall_other": "{{count}} 次请求没有回报 token",
-          "allReported": "每次请求都回报了 token",
-          "cacheUnknown": "暂无已知输入 token",
-          "cacheSplit": "输入 {{input}} 中有 {{cached}} 来自缓存",
+          "shortfall_one": "{{requests}} 次没返回 token 数",
+          "shortfall_other": "{{requests}} 次没返回 token 数",
+          "cacheSplit": "输入中有 {{cached}} 来自缓存",
           "cost": "折合 API 价格"
         },
-        "unknownTokens": "部分请求没有回报 token，相关 token 数值不可用",
-        "partialHistory": "部分时间桶的历史记录不完整",
-        "historicalHourly": "含无具体小时记录的历史用量",
+        "partialHistory": "有些时段的记录不完整，数字可能偏少。",
+        "priceDate": "价格更新于 {{date}}。",
         "unknownModel": "未知模型",
         "removedSources": "已移除的供应商",
         "removedSourcesHint": "这些供应商删除前留下的用量",
@@ -2797,36 +2789,29 @@
           "source": "供应商"
         },
         "series": {
-          "input": "输入（非缓存）",
+          "input": "非缓存输入",
           "cache": "缓存读取",
           "output": "输出",
           "requests": "请求数"
         },
         "chart": {
           "title": "用量趋势",
-          "subtitle": "按所选时间桶显示精确数量",
           "aria": "{{kind}}用量趋势",
           "lines": "折线",
           "bars": "堆叠柱状图",
-          "bucket": "用量时间桶 {{bucket}}",
-          "detail": "时间桶用量详情",
+          "bucket": "用量时段 {{bucket}}",
+          "detail": "这个时段的用量",
           "legend": "图表图例",
-          "pin": "固定这个时间桶",
-          "unpin": "取消固定时间桶",
+          "pin": "固定这个时段",
+          "unpin": "取消固定",
           "pinned": "已固定",
-          "currentPartial": "当前小时未结束",
-          "complete": "历史完整",
-          "partial": "历史不完整",
-          "points_one": "{{count}} 个{{granularity}}数据点",
-          "points_other": "{{count}} 个{{granularity}}数据点",
-          "legendOnly": "图例显隐只影响图表",
-          "interaction": "悬停或聚焦时间桶 · 点击查看详情"
+          "currentPartial": "这个小时还没结束",
+          "partial": "记录不完整"
         },
         "table": {
-          "title": "精确用量明细",
-          "range": "明细表与图表使用相同筛选条件",
-          "bucket": "正在显示 {{bucket}}",
-          "allBuckets": "查看全部时间桶",
+          "title": "用量明细",
+          "bucket": "只看 {{bucket}}",
+          "allBuckets": "看全部时段",
           "group": "明细分组",
           "byModel": "按模型",
           "bySource": "按供应商",
@@ -2843,7 +2828,7 @@
           "sortDescending": "{{metric}}：降序排列",
           "total": "合计",
           "empty": "没有符合条件的用量",
-          "accounting": "全部 Tokens = 输入 + 输出。缓存读取已包含在输入中，同时单独列出。"
+          "accounting": "输入已包含缓存读取。"
         },
         "csv": {
           "bucketKey": "时间桶键",
@@ -2870,23 +2855,19 @@
           "uncertain_one": "另有 {{requests}} 次计费未知",
           "uncertain_other": "另有 {{requests}} 次计费未知",
           "reported": "厂商报告",
-          "accounting": "搜索请求不是模型调用：不计入上方的 token 和请求数，只有折合 API 价格计入合计。",
-          "priceDate": "搜索价格日期 {{date}}。"
+          "accounting": "不计入上面的 token 和请求数，只计入折合 API 价格。"
         },
         "failure": "暂时没能读取用量报表。",
         "retry": "重试",
         "cost": {
-          "notBilled": "按官方 API 标价折算，不是实际扣费",
+          "notBilled": "按标价折算，不是实际扣费",
           "noPrice": "暂无价格",
           "fetching": "正在获取价格…",
           "excluded_one": "{{tokens}} tokens 暂无价格，未计入",
           "excluded_other": "{{tokens}} tokens 暂无价格，未计入",
-          "tableDate": "价格表日期 {{date}}",
           "reported": "厂商报告 {{usd}}",
           "excludedServices_one": "{{requests}} 次搜索请求暂无价格，未计入",
-          "excludedServices_other": "{{requests}} 次搜索请求暂无价格，未计入",
-          "tableDateUnknown": "暂无价格表日期",
-          "tableFetching": "正在获取价格表…"
+          "excludedServices_other": "{{requests}} 次搜索请求暂无价格，未计入"
         }
       },
       "supplyTooltip": {
@@ -4541,7 +4522,12 @@
     "body": "Avibe 在运行，但不在这个地址打开。",
     "hint": "到运行 Avibe 的那台电脑上打开它。这个 Avibe 绑定了账号的话，也可以在 avibe.bot 登录后从你的列表里打开。",
     "code": "原因：{{code}}",
-    "retry": "重试"
+    "retry": "重试",
+    "remoteCredentialsCorrupt": {
+      "title": "远程访问已停止",
+      "body": "运行 Avibe 的那台电脑读不出它的绑定信息，这个地址打不开。",
+      "hint": "在那台电脑上打开 Avibe，到「设置 · 设备」重新绑定；那台电脑上的工作区和对话都在。"
+    }
   },
   "errors": {
     "sandbox_integrity_failed": "无法验证受保护保险库的安全代码，已阻止打开。请检查网络并更新 Avibe 后重试，不要绕过验证或重新创建通行密钥。",
@@ -4570,6 +4556,7 @@
     "stale_login_session": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",
     "restart_to_link_phone": "重启一次 Avibe，手机功能就能用了。",
     "outside_gui_session": "Avibe 运行在桌面会话之外，钥匙串里的凭据（GitHub CLI、Vault）不可用。请在这台 Mac 桌面的终端里重启 Avibe。",
+    "remote_access_credentials_corrupt": "运行 Avibe 的那台电脑读不出它的绑定信息，这个地址打不开。",
     "invalid_field_name": "字段名须为 1–64 个小写字母、数字或下划线，且以字母开头。",
     "cache_ttl_unsupported": "此路由不支持该缓存时长。请使用内置估计或符合供应商能力的值。",
     "field_exists": "此字段名已存在，请使用其他名称。",
@@ -5293,6 +5280,7 @@
       "notifications": {
         "checking": "正在检查通知",
         "unsupported": "此浏览器不支持推送通知",
+        "unsupportedLockdown": "锁定模式下，浏览器收不到推送。请改用 Avibe App 接收通知。",
         "androidUpdateRequired": "请更新 Avibe Android App 后管理通知",
         "localOnly": "当前账号无法开启通知",
         "installFirst": "先添加到主屏幕",
@@ -6575,7 +6563,7 @@
       "placeholder": "给{{name}}发消息…",
       "working": "{{name}}正在忙，有话可以接着说…",
       "delivering": "送达中 · {{count}}",
-      "notDelivered": "还没送达 · {{count}}",
+      "notDelivered": "等{{name}}忙完 · {{count}}",
       "undelivered": "还没送达",
       "notDeliveredHint": "{{name}}正忙着手上的事，忙完就会看到你发的消息。",
       "sendDeferred": "{{name}}还没忙完手上的事，忙完就会看到你发的消息。",
@@ -7317,7 +7305,7 @@
     "forkedEmptyBody": "已从原会话上下文复刻，当前对话记录从空白开始，原会话上下文已保留，继续对话即可",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源会话",
-    "seen": "已看到",
+    "seen": "已送达",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
       "onWords": "{{emoji}} {{words}}",
@@ -8075,6 +8063,7 @@
         "statusMemberCountEmpty": "已设置 {{keyCount}} 把 · 没有保护档条目",
         "noteNone": "第一次把条目改为保护档时设置。",
         "noteMember": "只有所有者能添加或更换。",
+        "noteMemberStage1": "只有所有者能更换或重置。",
         "noteConversionInFlight": "有一项转为保护档正在进行，完成后可以重置。",
         "notePasskeyChangeInFlight": "有一项更换通行密钥正在进行，完成后可以重置。",
         "noteAdded": "两把通行密钥都已可用，平时用哪一把都可以打开保险库。",
@@ -8090,6 +8079,7 @@
         "noteExtraAuthz_one": "另有 {{count}} 把通行密钥只用来批准操作，打不开保护档。",
         "noteExtraAuthz_other": "另有 {{count}} 把通行密钥只用来批准操作，打不开保护档。",
         "noteRevokeRollbackPending": "先用剩下的这把打开一次保险库，确认能用，再添加或更换。",
+        "noteRevokeRollbackPendingStage1": "先用剩下的这把打开一次保险库，确认能用。",
         "openNow": "现在打开一次",
         "faultDeadBadge": "已失效",
         "faultDriftedBadge": "可能已失效",
@@ -8120,6 +8110,7 @@
           "stoppedText": "{{failed}}已打不开保护档，现在用{{other}}打开。",
           "stoppedAction": "去更换",
           "driftedText": "{{failed}}给的钥匙变了，它可能已经打不开保护档。建议现在用{{other}}试开并更换它。",
+          "driftedTextStage1": "{{failed}}给的钥匙变了，它可能已经打不开保护档。建议现在用{{other}}试开。",
           "driftedAction": "去保护档设置"
         },
         "lostLink": "通行密钥丢了？",
@@ -8128,6 +8119,7 @@
           "sandboxUnsupported": "更新 Avibe 后才能更换通行密钥。",
           "legacyRegistrationMissing": "这个旧版本通行密钥无法在这里更换。",
           "revokeRollbackPending": "先用剩下的这把打开一次保险库，确认能用，再添加或更换。",
+          "revokeRollbackPendingStage1": "先用剩下的这把打开一次保险库，确认能用，再更换通行密钥。",
           "maxKeys": "已经有两把了，不能再加。",
           "factorUnavailable": "当前无法更换通行密钥。"
         },
@@ -9500,7 +9492,7 @@
     "inputPlaceholder": "和歪比说…",
     "send": "发送",
     "queued": "已排队，当前这轮结束后执行。",
-    "queuedForBot": "还没送达，{{name}}这一轮结束后就会收到。",
+    "queuedForBot": "{{name}}忙完就会看到。",
     "moreInAvibe": "更多回复请在 Avibe 中查看",
     "empty": "还没有消息，说点什么开始吧。",
     "vaultRequest": "需要授权，在 Avibe 中打开",
@@ -9637,6 +9629,7 @@
     "deniedTitle": "无法使用麦克风",
     "noDevice": "未找到麦克风。请连接输入设备，再按住重试。",
     "micFailed": "麦克风未能启动。请按住重试，或直接打字。",
+    "lockdownBlocked": "锁定模式下，浏览器不能录音。请改用 Avibe App 说话，或直接打字。",
     "deniedDesktop": "请在「系统设置 → 隐私与安全性 → 麦克风」中允许 Avibe，再按住重试。如果仍被阻止，请退出并重新打开 Avibe。",
     "deniedDesktopOther": "请在系统隐私设置中允许桌面应用使用麦克风，再按住重试。",
     "deniedBody": "在系统设置里允许使用麦克风；也可以点一下{{name}}打字。",
@@ -9647,7 +9640,7 @@
       "placeholder": "输入消息，或按住说话",
       "homePlaceholder": "和 Agent 聊点什么，或按住说话",
       "botPlaceholder": "给{{name}}发消息，或按住说话",
-      "keepHolding": "继续按住，开始说话",
+      "keepHolding": "继续按住说话",
       "releaseToSend": "松开发送",
       "mouseHint": "松开发送 · 移出输入框或按 <key>Esc</key> 取消",
       "mouseArmed": "松开取消 · 移回输入框继续说",
@@ -10069,6 +10062,13 @@
       "optimizing": "已连接，正在优化线路",
       "connecting": "正在连接…",
       "connected": "已连接",
+      "held": {
+        "statusDamaged": "已停止，绑定信息读不出来",
+        "damagedLead": "需要重新绑定这台电脑",
+        "damagedBody": "绑定信息坏了或丢了。重新绑定后地址会换新的，旧地址可以试着领回。工作区和对话都在。",
+        "damagedBodyOrganization": "绑定信息坏了或丢了。清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
+        "damagedAction": "去重新绑定"
+      },
       "appDirectPageTunnel": "App 已连上{{path}} · {{ms}}；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。",
       "appRelayPageTunnel": "App 已连上中继 · {{ms}}；这个页面还走 Cloudflare 隧道。",
       "notMeasured": "没能测"
@@ -10565,10 +10565,15 @@
         "whose": "这台电脑绑定的 Avibe 属于另一个账号（{{hint}}）。",
         "whosePlain": "这台电脑绑定的 Avibe 属于另一个账号。",
         "refusedLead": "avibe.bot 没有接受这次删除：这台电脑保存的钥匙已经不能用了。",
+        "damagedLead": "这台电脑保存的绑定信息坏了或丢了，原来的绑定接不回来。",
         "localAction": "只清除这台电脑上的绑定"
       },
+      "damagedReason": "这台电脑保存的绑定信息坏了或丢了，只能作为一台新电脑重新绑定。",
+      "damagedBeforeAction": "地址会换新的，旧地址可以试着领回。工作区和对话都在。",
+      "damagedBeforeActionOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
+      "resetDoneOrganization": "请组织的管理员再绑定一次这台电脑。",
       "nameBack": {
         "title": "把原来的名字拿回来",
         "kept": "放弃的名字会为原来的账号保留 30 天，这期间别人不能领取。",
@@ -10596,7 +10601,8 @@
       "asNewLocal": {
         "title": "只清除这台电脑上的绑定？",
         "untouched": "这一步不会动 avibe.bot 上的任何东西。",
-        "next": "清除以后，这台电脑会作为一台新电脑，绑定到你接下来在 avibe.bot 登录的账号。"
+        "next": "清除以后，这台电脑会作为一台新电脑，绑定到你接下来在 avibe.bot 登录的账号。",
+        "nextOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。"
       }
     },
     "notice": {
@@ -10610,6 +10616,7 @@
       "lostAccess": "别人对这个 Avibe 的访问权限、已配对的手机连接和推送都会删掉，不能复原。",
       "lostHealth": "这台电脑上已同步的健康数据会清掉，之后要在 iPhone 上重新连接健康。",
       "lostLetters": "邮箱会全部关掉，联系人要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。",
+      "lostHealthDamaged": "手机同步到这台电脑的健康数据会清空。",
       "nameKept": "{{host}} 在你的账号下保留到 {{date}}，这期间可以在这台或别的电脑上领回。",
       "nameKeptDays_one": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在这台或别的电脑上领回。",
       "nameKeptDays_other": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在这台或别的电脑上领回。",
@@ -10714,6 +10721,7 @@
     }
   },
   "topics": {
+    "partnerGone": "这位伙伴已经不在了，这里只能看。",
     "partnerGoneUnsent": "这位伙伴已经不在了，没有发出。",
     "title": "话题",
     "unreadCount": "{{count}} 条未读",
@@ -10878,10 +10886,10 @@
         "avibeHint": "地址的后一半，和这台 Avibe 的网址里是同一个名字。以后改它，网址和所有地址一起变。",
         "renameAvibe": "改名字",
         "noAvibeName": "还没有名字",
-        "unpaired": "这台 Avibe 还没有和 avibe.bot 配对，所以没有名字，别人找不到它。",
-        "pairAgain": "这台 Avibe 要重新配对一次才能用邮箱。",
+        "unpaired": "这台电脑还没有绑定 avibe.bot 账号，所以这台 Avibe 没有名字，别人找不到它。",
+        "pairAgain": "先重新绑定这台电脑，才能用邮箱。",
         "notOffered": "这台暂时不提供邮箱。",
-        "goPair": "去配对",
+        "goPair": "去绑定",
         "nameLabel": "它的名字",
         "namePlaceholder": "例如 zhushou",
         "nameRule": "小写字母、数字、连字符，2 到 32 个。",
@@ -10918,7 +10926,7 @@
         "opening": "正在开通。登记好了，地址就在这里。",
         "unreached": "现在连不上 avibe.bot，信暂时收不到，也寄不出。",
         "waitsAllow": "在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。",
-        "waitsPairAgain": "这台 Avibe 要重新和 avibe.bot 配对一次。",
+        "waitsPairAgain": "这台电脑要重新绑定一次 avibe.bot 账号。",
         "waitsOtherComputer": "这个邮箱登记在另一台电脑上，信到不了这里。",
         "waitsNoKey": "这台电脑现在拿不到邮箱的钥匙，过一会儿再试一次。",
         "deletedNote": "已删掉 · 30 天内只有它能拿回来",

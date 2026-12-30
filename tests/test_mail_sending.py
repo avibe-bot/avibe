@@ -282,6 +282,33 @@ def test_what_he_put_into_the_chat_goes_out_under_its_own_name(out, tmp_path):
     assert "files of this kind" in out.send("Here.", "--file", str(gone))[1] and len(out.relay.amazon) == 1  # And what it was is what counts for its kind.
 
 
+def test_nothing_of_avibes_own_goes_out_not_even_to_somebody_in_contacts(out, tmp_path, monkeypatch):
+    """By mistake, or because a mail has asked for it. To a contact no card would have shown it."""
+    home = Path(os.environ["AVIBE_HOME"])
+    ours = home / "config/config.json"
+    ours.parent.mkdir(parents=True, exist_ok=True)
+    kept = ours.read_bytes() if ours.exists() else None
+    if kept is None:
+        ours.write_text("{}")
+    (tmp_path / "link.json").symlink_to(ours)
+    for path in (ours, tmp_path / "link.json"):
+        code, answer = out.send("Here.", "--file", str(path))
+        assert code == 1 and f'"{path.name}" is among Avibe\'s own data, which goes to nobody.' in answer, answer
+    assert not _rows(out.homes, "Two", "outgoing") and not _files() and not out.relay.amazon
+
+
+def test_no_room_for_the_files_is_a_clear_no(out, tmp_path, monkeypatch):
+    import errno
+
+    (tmp_path / "a.pdf").write_bytes(b"x")
+    real = mail_files.save
+    monkeypatch.setattr(mail_files, "save", lambda *a: (_ for _ in ()).throw(OSError(errno.ENOSPC, "made up")))
+    code, answer = out.send("Here.", "--file", str(tmp_path / "a.pdf"))
+    assert code == 1 and "Not sent: there is no room on this computer to keep the files" in answer, answer
+    monkeypatch.setattr(mail_files, "save", real)
+    assert not _rows(out.homes, "Two", "outgoing") and not _files() and not out.relay.amazon
+
+
 def test_a_file_that_becomes_a_pipe_holds_nobody_up(out, tmp_path):
     os.mkfifo(tmp_path / "pipe")
     with pytest.raises(OSError):

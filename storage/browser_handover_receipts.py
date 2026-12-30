@@ -208,6 +208,12 @@ def reconcile(turn_id, *, engine=None):
         with registry.settings_writer() as db:
             reconcile_in_transaction(db, turn_id)
     else:
+        with engine.connect() as db:
+            if not has_grant_storage(db):
+                return
+            turn = deliveries.get_turn(db, turn_id)
+            if turn is None or not grants.active_for_session(db, turn["session_id"]):
+                return
         with engine.begin() as db:
             db.exec_driver_sql("BEGIN IMMEDIATE")
             reconcile_in_transaction(db, turn_id)

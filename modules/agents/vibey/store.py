@@ -126,6 +126,9 @@ class AdapterTranscriptStore:
     async def load_for_run(self, session_id: str) -> RunTranscript:
         return await self._store.load_for_run(session_id)
 
+    async def load_tail_open_tool_calls(self, session_id: str):
+        return await self._store.load_tail_open_tool_calls(session_id)
+
     async def load_turn(self, session_id: str, turn_id: str) -> Sequence[ContextEntry]:
         return await self._store.load_turn(session_id, turn_id)
 
