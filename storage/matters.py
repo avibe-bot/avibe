@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 import json
 import logging
 import re
@@ -21,6 +22,7 @@ from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
 
 from storage.agent_mailbox import HAS_COME
+from storage.rooms import TOPIC_INPUT
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,8 @@ LONGEST_NAME, LONGEST_LINE, LONGEST_MESSAGE, MOST = 80, 280, 4000, 20
 SAME_WORDS = 10
 #: So long a maker who does nothing is left alone. He is asked once, and what he wrote a moment ago is no news to anybody.
 REST = timedelta(minutes=30)
+#: So long after the user has written there a wait for his answer may stand before its Session is asked once whether it has come.
+HIS_REST = timedelta(hours=1)
 HOWS = ("done", "dropped")
 #: ``heard`` of a wait that led back to itself. For an end it is the time of that end.
 CIRCLE = "circle"
@@ -269,6 +273,7 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
     old = next((row for row in waits(conn, session_id) if row["key"] == key), None)
     if plan is None:
         conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND key = :key AND heard IS NULL"), {"sid": session_id, "key": key})
+        conn.execute(sql("DELETE FROM runtime_records WHERE id = :id"), {"id": f"{_ASKED}{session_id}:{key}"})
         return
     if not isinstance(plan, Mapping):
         raise NotKept("write what it waits for and your message")
@@ -533,6 +538,7 @@ def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> No
                   datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
     for table in ("session_waits", "session_matters", "matter_news"):
         conn.execute(sql(f"DELETE FROM {table} WHERE session_id = :sid"), {"sid": session_id})
+    conn.execute(sql("DELETE FROM runtime_records WHERE id >= :first AND id < :behind"), {"first": f"{_ASKED}{session_id}:", "behind": f"{_ASKED}{session_id};"})
 
 
 #: Matters somebody waits for and whose maker was not asked yet, with how many of his Turns have ended since he last changed the
@@ -550,14 +556,63 @@ def user_is_awaited(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> boo
     return bool(_his_to_answer(conn, waits))
 
 
-def _his_to_answer(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> dict[int, tuple[str, str]]:
-    """The messages, by number, that wait for his answer: the room and the row of each. Once he has written in that room after
-    the message, it does not count: the wait stands, but he may have said it in plain words, and the Session forgot to drop it.
-    Then nobody would ever be told again that it rests."""
-    return {number: (room, row_id) for number, room, row_id in conn.execute(sql(
-        "SELECT n.value, said.session_id, said.id FROM json_each(:numbers) n CROSS JOIN agent_messages a ON a.number = n.value CROSS JOIN messages said ON said.id = a.room_message_id "
-        "WHERE NOT EXISTS (SELECT 1 FROM messages his WHERE his.session_id = said.session_id AND his.type = 'user' AND his.created_at > said.created_at)"),
-        {"numbers": json.dumps([wait["on_number"] for wait in waits if wait["on_number"]])})}
+#: A wait may be weeks old, and mostly the first word decides. So the rows of a room are looked at in portions, each to its end,
+#: and never more than so many: this is asked at every look at the page, and a part of it under the writer's lock. The index cuts
+#: them off before anything else is asked of them.
+PORTION, PORTIONS = 100, 20
+ROWS_OF_A_ROOM = (
+    "SELECT h.id, h.created_at, coalesce(h.delivered_at, h.created_at) AS heard_at, "
+    "CASE WHEN h.id LIKE :heard || '%' OR NOT json_valid(coalesce(h.metadata_json, '{}')) OR NOT json_valid(coalesce(kept.metadata_json, h.metadata_json, '{}')) THEN NULL "
+    " WHEN json_extract(h.metadata_json, '$.reaction') IS 1 OR json_type(coalesce(kept.metadata_json, h.metadata_json, '{}')) <> 'object' THEN NULL "
+    " ELSE coalesce(kept.metadata_json, h.metadata_json, '{}') END AS metadata_json "
+    "FROM (SELECT id, created_at, delivered_at, metadata_json FROM messages WHERE session_id = :room AND type = 'user' AND (created_at, id) > (:at, :last) "
+    f" ORDER BY created_at, id LIMIT {PORTION}) h LEFT JOIN messages kept ON kept.id = :heard || h.id ORDER BY h.created_at, h.id")
+#: So long before a wait was written a word may have been sent that was taken in only after it.
+IN_THE_QUEUE = timedelta(hours=1)
+
+
+def _his_words(conn: Connection, wait: Mapping[str, Any], *, since: str = "") -> Iterator[Mapping[str, Any] | None]:
+    """What the person for whom this wait was written has said since in the room of its message, the oldest first, or only what was
+    taken in after ``since``. An emoji is no word. What he says in a topic is remembered under the partner's own id too, and was
+    not said in the main chat. A member's "yes" is not the owner's, wherever it stands, and what cannot be read is nobody's.
+
+    Whoever asks stops where he knows enough, and nobody is compared twice: a person is dear to restore from his snapshot. Behind
+    thousands of rows his words are not looked for: then the last thing given is None."""
+    from storage.message_deliveries import admitted_authority
+
+    said = conn.execute(sql("SELECT said.session_id, said.created_at FROM agent_messages a CROSS JOIN messages said ON said.id = a.room_message_id WHERE a.number = :n"),
+                        {"n": wait["on_number"]}).first()
+    if said is None:
+        return
+    room, at, last, known = said[0], said[1], "~", {}  # Behind every id of that very moment.
+    if since:
+        at = max(at, (datetime.fromisoformat(since.replace("Z", "+00:00")) - IN_THE_QUEUE).isoformat(timespec="milliseconds"))
+    for _ in range(PORTIONS):
+        rows = conn.execute(sql(ROWS_OF_A_ROOM), {"room": room, "at": at, "last": last, "heard": TOPIC_INPUT}).mappings().all()
+        for row in rows:
+            if row["metadata_json"] is None or row["heard_at"] <= since:
+                continue
+            whose_words = _json(admitted_authority(dict(row)))
+            if whose_words not in known:
+                known[whose_words] = _same_person(wait["authority_json"], whose_words)
+            if known[whose_words]:
+                yield row
+        if len(rows) < PORTION:
+            return
+        at, last = rows[-1]["created_at"], rows[-1]["id"]
+    yield None
+
+
+def _his_to_answer(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> dict[str, tuple[str, str]]:
+    """Which of these waits, by its key, still waits for his answer, and to what: the room and the row of the message. Once he has
+    written in that room after it, the wait does not count: it stands, but he may have said it in plain words, and the Session
+    forgot to drop it. Then nobody would ever be told again that it rests. Two may wait for the same message, each for its person."""
+    found = {}
+    for wait in waits:
+        if wait["on_number"] and next(_his_words(conn, wait), None) is None and (said := conn.execute(sql(
+                "SELECT said.session_id, said.id FROM agent_messages a CROSS JOIN messages said ON said.id = a.room_message_id WHERE a.number = :n"), {"n": wait["on_number"]}).first()):
+            found[wait["key"]] = (said[0], said[1])
+    return found
 
 
 def waits_on_the_page(conn: Connection, session_id: str) -> list[dict[str, Any]]:
@@ -570,10 +625,63 @@ def waits_on_the_page(conn: Connection, session_id: str) -> list[dict[str, Any]]
         if wait["on_session"]:
             of = conn.execute(sql("SELECT name FROM session_matters WHERE session_id = :sid AND key = :key"), {"sid": wait["on_session"], "key": wait["on_key"]}).scalar() or wait["on_key"]
             found.append({**row, "on": wait["on_session"], "of": for_a_person(of) or of})
-        elif wait["on_number"] in his:
-            room, message_id = his[wait["on_number"]]
+        elif wait["key"] in his:
+            room, message_id = his[wait["key"]]
             found.append({**row, "answer": {"session_id": room, "message_id": message_id}})
     return found
+
+
+#: That a wait was asked about: one row for each, found by its Session and its key. It names when the wait was written, so one
+#: written anew counts anew.
+_ASKED = "wait_asked:"
+#: Waits for the user's answer that stand, of Sessions that are there, and that were not asked about.
+WAITS_FOR_HIM = (
+    "SELECT w.* FROM session_waits w CROSS JOIN agent_sessions s ON s.id = w.session_id LEFT JOIN agents a ON a.id = s.agent_id "
+    f"WHERE w.on_number IS NOT NULL AND w.came_with IS NULL AND w.heard IS NULL AND {_THERE} "
+    f"AND NOT EXISTS (SELECT 1 FROM runtime_records r WHERE r.id = '{_ASKED}' || w.session_id || ':' || w.key AND json_extract(r.payload_json, '$.since') = w.written_at) "
+    "ORDER BY w.written_at, w.key")
+#: The same of one Session alone, for under the writer's lock.
+ITS_WAITS_FOR_HIM = WAITS_FOR_HIM.replace("WHERE ", "WHERE w.session_id = :sid AND ", 1)
+
+
+#: Whether one of these words was taken in by no Turn that has done its work: he stopped it, it failed, or it is still at it.
+NOT_DONE_WITH = (
+    "SELECT 1 FROM json_each(:ids) i WHERE NOT EXISTS (SELECT 1 FROM message_deliveries d CROSS JOIN session_turns t ON t.id = d.turn_id "
+    " WHERE d.message_id IN (i.value, :heard || i.value) AND t.state = 'terminal' AND t.terminal_outcome = 'completed') LIMIT 1")
+
+
+def he_wrote_since(conn: Connection, now: datetime, session_id: str | None = None) -> list[dict[str, Any]]:
+    """Those where he has written since they were, an hour ago or more, and every Turn that took such words in has done its work.
+    One that he stopped, or that failed, is no reason to go on: nobody is asked then. Nor where he has written more than a
+    portion since: whoever has heard him so often needs no reminder. ``session_id``: of this one alone."""
+    due, rested = [], (now - HIS_REST).isoformat()[:19]
+    for wait in (conn.execute(sql(ITS_WAITS_FOR_HIM), {"sid": session_id}) if session_id else conn.execute(sql(WAITS_FOR_HIM))).mappings().all():
+        words = _his_words(conn, wait, since=wait["written_at"])
+        first = next(words, None)
+        if first is None or first["heard_at"] > rested:
+            continue
+        more = list(islice(words, PORTION))
+        if len(more) == PORTION or None in more:  # There may be a word that was not looked at, and that one stopped.
+            continue
+        if conn.execute(sql(NOT_DONE_WITH), {"ids": json.dumps([row["id"] for row in (first, *more)]), "heard": TOPIC_INPUT}).first() is None:
+            due.append(dict(wait))
+    return due
+
+
+def ask_whether_it_came(conn: Connection, session_id: str, now: datetime) -> None:
+    """One question for all of them. Its own ``message`` is not told: it was written for when he has answered, and would read as if he had."""
+    due = he_wrote_since(conn, now, session_id)  # Its own alone: this runs while the writer's lock is held.
+    due = [row for row in due if row["authority_json"] == due[0]["authority_json"]]  # Others come with the next look, each with its own rights.
+    if not due:
+        return
+    stamp = now.isoformat(timespec="milliseconds")
+    _tell(conn, session_id, {"kind": "his", "waits": [{"name": row["name"], "address": row["address"]} for row in due], "authority_json": due[0]["authority_json"]}, stamp)
+    for row in due:
+        asked = f"{session_id}:{row['key']}"
+        conn.execute(sql(
+            "INSERT INTO runtime_records(id, record_type, record_key, payload_json, created_at, updated_at) VALUES (:id, 'wait_asked', :key, :payload, :at, :at) "
+            "ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at"),
+            {"id": _ASKED + asked, "key": asked, "payload": json.dumps({"since": row["written_at"]}), "at": stamp})
 
 
 def makers(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> list[tuple[str, str, bool]]:

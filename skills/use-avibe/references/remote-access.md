@@ -12,7 +12,7 @@ These endpoints drive the managed `avibe.bot` tunnel that exposes the local Web 
   - exchanges the one-time key for an OIDC client, tunnel token, and persists the full `remote_access.vibe_cloud` block; on success Avibe launches the cloudflared tunnel
 - `POST /api/remote-access/start`
   - payload: `{}`
-  - starts the cloudflared tunnel using the persisted pairing config
+  - starts the cloudflared tunnel using the persisted binding config
 - `POST /api/remote-access/stop`
   - payload: `{}`
   - stops the cloudflared tunnel; configuration is preserved so `start` can resume later

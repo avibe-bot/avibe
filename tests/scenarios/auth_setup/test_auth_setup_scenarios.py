@@ -619,10 +619,10 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     """AUTH-SETUP-962: a server without a screen -> `vibe remote login` -> a stranger's sign-in is refused at the
     terminal -> the next link binds the account shown and accepted, Avibe is started, and no key is asked for."""
     from config.v2_config import V2Config
-    from vibe import cli, desktop_local_instance, remote_access
+    from vibe import cli, desktop_local_instance, remote_access, runtime
 
     starts = []
-    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: False)
+    monkeypatch.setattr(runtime, "service_process_running", lambda: False)
     monkeypatch.setattr(cli, "_start_from_cli", lambda: starts.append(True) or 0)
     monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda _pid: True)  # The connector is a peer.
     monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: pytest.fail("a key was asked for"))

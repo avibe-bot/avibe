@@ -133,7 +133,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "unverified_sender": (
         "Not delivered: the Avibe of {to_addr} could not confirm that the letter comes from this one. "
-        "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
+        "That happens when mail was switched off here, or this computer was bound again or got a new mail key, "
         "after the letter was sent."
     ),
     "key_replaced": (
@@ -172,7 +172,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
         "It is not sent again by itself."
     ),
-    "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
+    "pairing_reset": "Not sent: this computer was unbound, or bound again, before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
     "failed": "Not sent: this Avibe could not complete the letter.",
     "contact_blocked": "Not sent: your user has blocked {to_addr}.",

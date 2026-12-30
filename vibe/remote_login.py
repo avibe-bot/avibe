@@ -65,9 +65,10 @@ def run() -> int:
 
 def _finish(host: str, email: str) -> int:
     """The binding stands. Avibe runs before the person is told that his address opens."""
-    from vibe import cli
+    from vibe import cli, runtime
 
-    if not cli._runtime_process_was_running():
+    # The address needs both halves; a start reuses the one that runs.
+    if not (runtime.service_process_running() and runtime.ui_pid_file_points_to_running_ui()):
         print()
         print(TEXT["starting"], flush=True)
         if cli._start_from_cli():

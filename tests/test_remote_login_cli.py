@@ -11,7 +11,7 @@ from config.v2_config import V2Config
 from tests.test_pairing_recovery import pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
 from tests.test_remote_rebind_cli import _Terminal, bound_terminal as bound_terminal, terminal as terminal
-from vibe import authorization, cli, desktop_local_instance as local, personal_claims, remote_access, remote_login, remote_rebind
+from vibe import authorization, cli, desktop_local_instance as local, personal_claims, remote_access, remote_login, remote_rebind, runtime
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +23,8 @@ def service(monkeypatch):
         seen.starts += 1
         return seen.code
 
-    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: seen.running)
+    monkeypatch.setattr(runtime, "service_process_running", lambda: seen.running in (True, "service"))
+    monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: seen.running in (True, "ui"))
     monkeypatch.setattr(cli, "_start_from_cli", start)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: (read_state()[0], seen.tunnel, read_state()[2]))
     return seen
@@ -125,10 +126,11 @@ def test_the_address_is_not_called_ready_without_a_tunnel(terminal, service, mon
     assert ("so the address does not open" in captured.err) if enabled else ("disabled in this computer's settings" in captured.out)
 
 
-def test_a_running_avibe_is_not_started_again(terminal, service):
-    terminal.answers, service.running = ["y"], True
+@pytest.mark.parametrize("running,starts", [(True, 0), ("service", 1), ("ui", 1), (False, 1)])
+def test_avibe_is_started_unless_both_halves_run(terminal, service, running, starts):
+    terminal.answers, service.running = ["y"], running
 
-    assert remote_login.run() == 0 and not service.starts
+    assert remote_login.run() == 0 and service.starts == starts
 
 
 def test_pair_without_a_key_names_the_new_way_and_changes_nothing(terminal, monkeypatch, capsys):
