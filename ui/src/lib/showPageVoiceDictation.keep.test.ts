@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import { ShowPageVoiceDictation, type ShowPageVoiceDictationInput } from './showPageVoiceDictation';
-import { VOICE_LEVEL_INTERVAL_MS, type VoiceRecordingPipelineOptions } from './voiceRecording';
+import { isVoiceCaptureActive, VOICE_LEVEL_INTERVAL_MS, type VoiceRecordingPipelineOptions } from './voiceRecording';
 import type { VoiceRealtimeOptions } from './voiceRealtime';
 import { deleteVoiceTake, isVoiceTakeLive, readVoiceTakeAudio, readVoiceTakes } from './voiceTakeStore';
 import { finalizeVoiceDictation, VoiceTranscriptionError } from './voiceTranscription';
@@ -146,6 +146,19 @@ describe('ShowPageVoiceDictation keeps its take', () => {
     expect(signal?.aborted).toBe(false);
     dictation.shelve();
     expect(signal?.aborted).toBe(true);
+  });
+
+  it('frees the microphone when shelved, and closes at once when the reader stops waiting for a capture that never ends', async () => {
+    setLocalSnapshotPrincipal('local');
+    const take = harness({ stopOnFinish: false });
+    await take.dictation.start();
+    expect(isVoiceCaptureActive()).toBe(true);
+    take.dictation.shelve();
+    expect(isVoiceCaptureActive()).toBe(false);
+    expect(take.dictation.unshelve()).toBe(true);
+    await expect(take.dictation.setAside()).resolves.toBe(false);
+    expect(take.pipelineAbort).toHaveBeenCalled();
+    await expect(take.dictation.done).rejects.toMatchObject({ code: 'cancelled' });
   });
 
   it('throws a shelved take away without sending any of it', async () => {

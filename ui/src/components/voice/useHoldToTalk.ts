@@ -156,7 +156,7 @@ const pressMicStart = (pointerType: string): HoldStartApplied => {
 };
 /** A take shorter than this is a slip, not a message. */
 export const HOLD_MIN_TAKE_MS = 500;
-/** A slid cancel shorter than this was a slip: it is just gone, with nothing to take back. */
+/** A slid cancel shorter than this, with no words heard yet, was a slip: there is nothing to take back. */
 const UNDO_MIN_TAKE_MS = 1_000;
 /** On iOS `voiceHold` 4+, how long after `recognised` the card waits for `live` before saying the
  *  microphone is still starting. A `live` within this grace never shows the starting words. */
@@ -1694,8 +1694,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         opts?.byUser
         && current.started
         && !current.awaitingLive
-        && Date.now() - (current.liveAt ?? current.startedAt) >= UNDO_MIN_TAKE_MS
-        && (hasHeard || current.dictation.voiced())
+        && (hasHeard || (
+          Date.now() - (current.liveAt ?? current.startedAt) >= UNDO_MIN_TAKE_MS && !current.dictation.isSilent()
+        ))
       ) {
         const saved = { geo: geoRef.current, seconds: secondsRef.current, text: textRef.current, stash: stashRef.current };
         clearUndo(true);
@@ -2017,6 +2018,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       setCanUndoCancel(false);
       setOutcome(null);
     }
+    // Its words land as any take's do, once `done` settles. Discarded meanwhile (App Lock):
+    // nothing is left to bring back.
+    if (saved.shelvedTake && !saved.shelvedTake.dictation.unshelve()) return;
     pointerRef.current = saved.pointer;
     if (mounted.current) setPointerState(saved.pointer);
     setGeo(saved.geo);
@@ -2037,9 +2041,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         toPhase('settling');
       });
       latest.current.onEditStart?.();
-      // Its words land as any take's do, once `done` settles. Discarded meanwhile (App Lock):
-      // nothing is left to bring back.
-      if (!current.dictation.unshelve()) end(null);
       return;
     }
 
@@ -2084,7 +2085,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       priorTakes: saved.priorTakes,
       sendMetadata: saved.sendMetadata,
     });
-  }, [attachPendingPrior, end, setFinalizing, setGeo, setSettleFor, startTake, toPhase, updateSeconds, updateStash, updateText]);
+  }, [attachPendingPrior, setFinalizing, setGeo, setSettleFor, startTake, toPhase, updateSeconds, updateStash, updateText]);
 
   const settlePendingPrior = useCallback((mode: 'send' | 'edit', newerWords: string): boolean => {
     const pending = pendingPriorRef.current;
@@ -2546,8 +2547,6 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       return;
     }
     if (latest.current.canHold && !latest.current.canHold(event.pointerType)) return;
-    // A cancelled take still writing its last audio has the microphone: this press ends its offer.
-    if (undoRef.current?.shelvedTake) clearUndo(true);
     // A tap dictation (or another hold) has the microphone: this press is the system's.
     if (isAnyVoiceCaptureActive()) return;
     clearUndo(true);

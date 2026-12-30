@@ -143,7 +143,8 @@ export class ShowPageVoiceDictation {
   /** Aborted when capture stops: segments sent while recording stop retrying on their own, and
    *  finalization takes them over within its bounded window. */
   private readonly captureRetries = new AbortController();
-  /** Aborted with the take, and when it is shelved: segments sent while recording stop at once. */
+  /** Aborted with the take, and when it is shelved: the live socket and the segments sent while
+   *  recording stop at once. */
   private readonly uploads = new AbortController();
   /** When the take's automatic attempts end (epoch ms), set when capture stops. */
   private settleBy: number | undefined;
@@ -286,7 +287,7 @@ export class ShowPageVoiceDictation {
         before: this.input.before,
         after: this.input.after,
         context: this.context,
-        signal: this.abortController.signal,
+        signal: this.uploads.signal,
         onPreview: (preview) => {
           if (!desktopVoiceLock.current(this.lockToken) || this.abortController.signal.aborted) return;
           this.speechWithoutPreviewMs = 0;
@@ -463,6 +464,8 @@ export class ShowPageVoiceDictation {
     // Not `realtimeFailed()`: that would send what was recorded over HTTP.
     this.realtimeState = 'failed';
     this.finish();
+    // Its microphone is closing: the next press, on any surface, is not refused for it.
+    this.releaseCaptureClaim();
   }
 
   /** The reader took a shelved take back: once its last audio is in, all of it is transcribed and
@@ -502,7 +505,7 @@ export class ShowPageVoiceDictation {
    */
   setAside(): Promise<boolean> {
     if (this.abortController.signal.aborted) return Promise.resolve(false);
-    if (!this.keeper || !this.pipeline || this.stopped) {
+    if (!this.keeper || this.shelved || !this.pipeline || this.stopped) {
       if (!this.worthKeeping()) {
         this.abort();
         return Promise.resolve(false);
@@ -564,7 +567,7 @@ export class ShowPageVoiceDictation {
   }
 
   /** The silence gate: no live words, no moment loud enough for speech, and nothing unjudged. */
-  private isSilent(): boolean {
+  isSilent(): boolean {
     return !this.heardWords && !this.unjudgedAudio && this.activity.silent();
   }
 
