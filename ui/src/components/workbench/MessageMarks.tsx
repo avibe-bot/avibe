@@ -10,7 +10,9 @@ import type { MessageReaction } from '../../context/ApiContext';
 import { canAnimate, prefersReducedMotion, useReducedMotion } from '../../lib/motion';
 import { leaveEmoji, playEmoji, TURNS_MS } from '../../lib/emojiMotion';
 import { counted } from '../../lib/reactions';
+import { useAloud } from '../../lib/readAloud';
 import { cn } from '../../lib/utils';
+import { AloudSign } from './AloudSign';
 import { Drawing } from './EmojiDrawing';
 import { SEEN_CAPSULE, SEEN_EYES, SEEN_PLACE } from './useSeenSign';
 
@@ -62,22 +64,26 @@ type Stood = { width: number; taken: boolean; each: Map<string, { count: number;
 
 /** `seen`: the eyes, `live` when they have just been put there; `taken`: the message was taken in; `atWork`: and the
  *  partner is at it now. `own`: the reader's side, whose inner corner is the left one. */
-export function MessageMarks({ reactions, seen, taken = false, atWork = false, own, onReact }: {
+export function MessageMarks({ reactions, seen, taken = false, atWork = false, own, onReact, messageId }: {
   reactions?: MessageReaction[];
   seen?: 'live' | 'still';
   taken?: boolean;
   atWork?: boolean;
   own: boolean;
   onReact?: (emoji: string) => void;
+  /** The message, on whose corner it also stands that it is being read aloud. */
+  messageId?: string;
 }) {
   const { t } = useTranslation();
+  const aloud = useAloud(messageId);
   const pill = useRef<HTMLSpanElement>(null);
   const capsule = useRef<HTMLSpanElement>(null);
   const items = counted(reactions);
   const eyes = Boolean(seen) && !reactions?.some((each) => each.by === 'agent');
   // What stood there when the row was drawn is put back still; only what comes while it stands there moves.
   const before = useRef<Stood | null>(null);
-  const now = [...items.map((each) => `${each.emoji} ${each.count}`), ...(eyes ? [`${SEEN_EYES}${taken ? ' taken' : ''}`] : [])].join('|');
+  const now = [...items.map((each) => `${each.emoji} ${each.count}`), ...(eyes ? [`${SEEN_EYES}${taken ? ' taken' : ''}`] : []),
+    ...(aloud.phase ? ['aloud'] : []), ...(aloud.trouble ? [`aloud ${aloud.trouble.why}`] : [])].join('|');
   useLayoutEffect(() => {
     const el = pill.current;
     const had = before.current;
@@ -152,6 +158,7 @@ export function MessageMarks({ reactions, seen, taken = false, atWork = false, o
           <Drawing emoji={SEEN_EYES} size={SIZE} />
         </span>
       )}
+      <AloudSign {...aloud} />
     </span>
   );
 }

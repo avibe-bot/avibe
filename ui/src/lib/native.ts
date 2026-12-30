@@ -1,3 +1,4 @@
+import { takeSound } from './oneSound';
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
 import { desktopVoiceBridge, desktopVoiceStop } from './desktopVoiceCapture';
 import { holdPageRequests } from './pageConnections';
@@ -952,6 +953,8 @@ export async function nativeVoiceCaptureStart(
   take: string,
   options?: { deviceUid?: string },
 ): Promise<NativeVoiceCaptureStarted> {
+  // What is being read aloud must not be heard as his words.
+  takeSound();
   const params: Record<string, unknown> = { take };
   if (options?.deviceUid) params.deviceUid = options.deviceUid;
   const started = await callNativeVoice<NativeVoiceCaptureStarted>('voiceCapture', 'voice.captureStart', params);

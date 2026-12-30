@@ -1,6 +1,8 @@
 // Plays one sample at a time. A tap on the one that speaks stops it; any other tap speaks that one.
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { takeSound } from '../../../lib/oneSound';
+
 export function useVoicePlayer() {
   const [playing, setPlaying] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
@@ -19,6 +21,7 @@ export function useVoicePlayer() {
   /** Must run in the tap itself: WebKit lets a sound out only there. */
   const play = (id: string, src: string) => {
     stop();
+    takeSound(stop);
     const mine = turn.current;
     const settle = (broke: boolean) => () => {
       if (turn.current !== mine) return;
