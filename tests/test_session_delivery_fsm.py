@@ -4013,7 +4013,7 @@ async def test_cancel_without_runtime_resumes_only_eligible_input(managers, pers
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("order", ["receipt_first", "terminal_first", "recovery", "intervening_fence"])
-async def test_refused_bot_input_starts_before_older_harness_work(managers, order):
+async def test_refused_bot_input_starts_before_older_harness_work(managers, monkeypatch, order):
     """MESSAGE-DELIVERY-339: a Turn ending during the steer can't give the next slot away."""
     manager, _, engine, _, starts = managers
     _seed_session(engine, "ses_main")
@@ -4045,17 +4045,34 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     ), context=_context("ses_main"))
     if order == "intervening_fence":
         assert await manager.terminalize_turn(first.turn_id)
+        with engine.connect() as conn:  # The next Turn cannot begin yet: it waits, and the page says so.
+            assert not delivery_store.starts_next_turn(conn, delivery_store.get_delivery(conn, person.delivery_id))
         assert starts == [(first.turn_id, "first")]
         await manager._finish_steer(fence.delivery_id, steer_result(SteerOutcome.REFUSED), context=None)
     elif order != "terminal_first":
         with engine.connect() as conn:
             assert delivery_store.ordering_head(conn, "ses_main")["id"] == person.delivery_id
             assert delivery_store.list_queued(conn, "ses_main")[0]["id"] == person.delivery_id
+            # The page is told that the next Turn begins with it, so it is not shown as undelivered. What waits is.
+            shown = {row["id"]: row for row in delivery_store.list_queued(conn, "ses_main", include_steering=True)}
+            assert (shown[person.delivery_id]["state"], shown[person.delivery_id].get("next_turn")) == ("queued", True)
+            assert "next_turn" not in shown[older.delivery_id]
+            row = delivery_store.get_delivery(conn, person.delivery_id)
+            assert delivery_store.public_delivery_payload(row, conn)["next_turn"] is True
+            # A later Turn that began without it is one it waits for.
+            passed_over = {**row, "delivery_history_json": row["delivery_history_json"].replace(first.turn_id, "trn_before")}
+            assert not delivery_store.starts_next_turn(conn, passed_over)
         if order == "recovery":
             await manager._terminalize_durable_turn_async(
                 first.turn_id, "completed", settled_by="terminal_result", evidence_kind="terminal_result",
                 resume_successors=False,
             )
+            with engine.connect() as conn:
+                row = delivery_store.get_delivery(conn, person.delivery_id)
+                assert delivery_store.starts_next_turn(conn, row)
+                with monkeypatch.context() as held:  # Held until its owner retries it: that is waiting.
+                    held.setattr(delivery_store, "requires_explicit_start_retry", lambda _head: True)
+                    assert not delivery_store.starts_next_turn(conn, row)
             [observation], _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
             assert observation.delivery_id == person.delivery_id
             assert await manager.recover_runtime_delivery_observation(observation)

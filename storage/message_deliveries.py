@@ -954,6 +954,19 @@ def _shown_state(row: Mapping[str, Any]) -> str:
     return row["state"]
 
 
+def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
+    """It met a Turn that was just ending (``run_closed``), and the next one begins with it: nothing it has to wait for.
+    A Turn that has begun without it, or a hold on the queue, is."""
+    last = last_history_event(row) if row["state"] == "queued" else {}
+    if (last.get("kind"), last.get("outcome"), (last.get("receipt") or {}).get("reason")) != ("steer", "refused", "run_closed"):
+        return False
+    live = active_turn(conn, row["session_id"])
+    if live is not None:
+        return live["id"] == last.get("turn_id")
+    head = claimable_fifo_head(conn, row["session_id"])
+    return head is not None and not requires_explicit_start_retry(head)
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
@@ -985,7 +998,9 @@ def list_queued(
         if include_steering and payload is not None and (payload.get("metadata") or {}).get("reaction") is True:
             continue  # An emoji a person put on a message. It stands there, and waits nowhere else.
         if payload is not None:
-            result.append({**payload, "state": _shown_state(row)} if include_steering and row["state"] != "retired" else payload)
+            if include_steering and row["state"] != "retired":
+                payload = {**payload, "state": _shown_state(row), **({"next_turn": True} if starts_next_turn(conn, dict(row)) else {})}
+            result.append(payload)
     return result
 
 
@@ -1114,7 +1129,7 @@ def public_delivery_payload(row: dict[str, Any], conn=None, context=None) -> dic
 
 
 def public_delivery_payloads(rows, conn, context):
-    projected = message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+    projected = message_quotes.project(conn, [_public_delivery(row, conn) for row in rows], context, editable=True)
     if conn is not None and projected:
         from core.mention_resolution import enrich_message_rows_in_conn
 
@@ -1122,13 +1137,14 @@ def public_delivery_payloads(rows, conn, context):
     return projected
 
 
-def _public_delivery(row):
+def _public_delivery(row, conn=None):
     """Return a Delivery payload without server-owned identity metadata, addressed to its room."""
 
     payload = (
         dict(row)
         if "content" in row and "metadata" in row
-        else {**delivery_payload(row), "state": _shown_state(row)}
+        else {**delivery_payload(row), "state": _shown_state(row),
+              **({"next_turn": True} if conn is not None and starts_next_turn(conn, row) else {})}
     )
     if room := payload.pop("room_id", None):
         payload["session_id"] = room

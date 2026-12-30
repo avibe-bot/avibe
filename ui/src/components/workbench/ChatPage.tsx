@@ -3981,7 +3981,7 @@ export const ChatPage: React.FC = () => {
           // server admitted it as one, so its state decides, not this page's setting.
           movePendingSend(
             clientId,
-            STEERING_STATES.has(String(body.state ?? '')) || body.state === 'reserved' ? 'transcript' : 'queue',
+            STEERING_STATES.has(String(body.state ?? '')) || body.state === 'reserved' || body.next_turn === true ? 'transcript' : 'queue',
           );
           // Held until it can be handed over: nothing works on it yet, and its Turn says so when it starts.
           // A Turn that ran before it, or has started since, goes on.

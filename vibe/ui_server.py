@@ -17254,7 +17254,8 @@ def _queue_item_for_context(conn, session_id, row, context) -> bool:
 
 
 def _web_pending_input_count(queued: list[dict]) -> int:
-    return sum(not row.get("unconfirmed") for row in queued)
+    """What waits. A message on its way into this Turn, or one the next begins with, does not."""
+    return sum(not (row.get("unconfirmed") or row.get("next_turn") or row["state"] in ("pending_steer", "steering")) for row in queued)
 
 
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:

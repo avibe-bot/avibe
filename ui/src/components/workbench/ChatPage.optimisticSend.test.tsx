@@ -820,6 +820,30 @@ describe('ChatPage optimistic send', () => {
     expect(document.querySelector('[data-undelivered]')).toBeNull();
   }, 12_000);
 
+  // Owner, 2026-12-30: it queues, and he is not to notice.
+  it('keeps a message that met a Turn just ending in the chat, and never in the queue', async () => {
+    await openChat();
+    const { post, result } = send('one more thing');
+    const queued = serverRow(post, 'd1', { type: null as never, state: 'queued', next_turn: true });
+    const read = deferred<{ queued: WorkbenchMessage[] }>();
+    mocks.api.listSessionQueue.mockReturnValue(read.promise);
+    const strip = () => document.querySelector('[data-queue-batch]');
+    const inChat = () => rowsOf('one more thing').filter((row) => row !== null);
+    // Neither from the answer to the send, nor from the queue read after it.
+    await act(async () => post.reply.resolve(Response.json({ ...queued, queued: true }, { status: 202 })));
+    await act(async () => result);
+    expect([strip(), inChat().length]).toEqual([null, 1]);
+    await act(async () => read.resolve({ queued: [queued] }));
+    expect([strip(), inChat().length]).toEqual([null, 1]);
+    expect(document.querySelector('[data-undelivered]')).toBeNull();
+
+    // The next Turn has begun without it: now it waits, and the queue says so.
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [{ ...queued, next_turn: undefined }] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(strip()?.textContent).toContain('one more thing');
+    expect(inChat()).toHaveLength(0);
+  });
+
   it('leaves a Turn alone that started before the answer said that the message waits', async () => {
     await openChat();
     const { post, result } = send('while nobody is there');
