@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import json
 import logging
 import os
 import plistlib
@@ -29,7 +30,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple, Protocol
 
 from config import paths
@@ -54,6 +55,7 @@ PROC_PIDPATHINFO_MAXSIZE = 4096  # 4 * MAXPATHLEN
 PROC_FLAG_TRACED = 0x2  # Debugger attached (e.g. lldb/gdb)
 PROC_FLAG_INEXIT = 0x4
 PROC_FLAG_PA_SUSP = 0x1000  # Suspended due to resource starvation
+SSTOP = 4  # BSD job-control / signal stop (SIGSTOP/SIGTSTP/debugger)
 SZOMB = 5
 
 # XNU csops() operations and flags (<System/sys/codesign.h>).
@@ -80,6 +82,7 @@ _CODESIGN_TIMEOUT_SECONDS = 15.0
 _MAX_PID_BUFFER_BYTES = 1024 * 1024
 _STATE_FILENAME = "macos-desktop-wake.json"
 _STATE_SCHEMA_VERSION = 1
+_MAX_STATE_BYTES = 64 * 1024
 _WEBKIT_PREFIXES = tuple(
     root + "/System/Library/Frameworks/WebKit.framework/"
     for root in ("", "/System/Volumes/Preboot/Cryptexes/OS")
@@ -225,7 +228,7 @@ def _is_path_within(path: Path, parent: Path) -> bool:
 def _is_webkit_helper_path(exe_path: str) -> bool:
     if not exe_path.startswith(_WEBKIT_PREFIXES):
         return False
-    return ".." not in Path(exe_path).parts
+    return ".." not in PurePosixPath(exe_path).parts
 
 
 class MacOsWakeProbe:
@@ -396,6 +399,18 @@ def _matches_helper_signing(exe_path: str, signing: CodeSigningInfo | None, bund
             and signing.identity is not None
             and signing.identity.startswith(_WEBKIT_IDENTITY_PREFIX)
         )
+    # Lexically fence to our own bundle's Contents/ (outside runtime/) before
+    # touching the filesystem so unrelated paths on protected/network volumes
+    # are never stat'd or resolved.
+    contents_prefix = f"{bundle.contents_dir}/"
+    runtime_prefix = f"{bundle.runtime_dir}/"
+    if (
+        not exe_path.startswith(contents_prefix)
+        or exe_path.startswith(runtime_prefix)
+        or exe_path == str(bundle.runtime_dir)
+        or ".." in PurePosixPath(exe_path).parts
+    ):
+        return False
     try:
         candidate = Path(exe_path)
         if candidate.is_symlink():
@@ -413,11 +428,15 @@ def _matches_helper_signing(exe_path: str, signing: CodeSigningInfo | None, bund
 
 
 def _is_eligible_for_wake(snapshot: ProcessSnapshot, *, own_uid: int, own_pid: int) -> bool:
+    # XNU's proc_dopcontrol/no_paging_space_action suspends via task_suspend
+    # without setting p_stat=SSTOP, whereas POSIX SIGSTOP/SIGTSTP and debuggers
+    # set SSTOP (and debuggers also set PROC_FLAG_TRACED). Rejecting SSTOP here
+    # protects manual stops even when a stale PROC_FLAG_PA_SUSP persists.
     return (
         snapshot.pid != own_pid
         and snapshot.uid == own_uid
         and snapshot.ruid == own_uid
-        and snapshot.status != SZOMB
+        and snapshot.status not in (SSTOP, SZOMB)
         and (snapshot.flags & PROC_FLAG_INEXIT) == 0
         and (snapshot.flags & PROC_FLAG_TRACED) == 0
         and (snapshot.flags & PROC_FLAG_PA_SUSP) != 0
@@ -431,7 +450,16 @@ def _default_state_path() -> Path:
 def _load_handled_keys(state_path: Path | None) -> set[tuple[int, tuple[int, int]]]:
     if state_path is None:
         return set()
-    payload = runtime.read_json(state_path)
+    try:
+        if state_path.is_symlink() or not state_path.is_file():
+            return set()
+        with state_path.open("rb") as handle:
+            raw = handle.read(_MAX_STATE_BYTES + 1)
+        if len(raw) > _MAX_STATE_BYTES:
+            return set()
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return set()
     if not isinstance(payload, dict) or payload.get("schema_version") != _STATE_SCHEMA_VERSION:
         return set()
     raw_entries = payload.get("handled")
@@ -467,6 +495,8 @@ def _save_handled_keys(state_path: Path | None, keys: frozenset[tuple[int, tuple
         ],
     }
     try:
+        if state_path.is_symlink():
+            return False
         state_path.parent.mkdir(parents=True, exist_ok=True)
         runtime.write_json(state_path, payload)
         return True
@@ -491,6 +521,7 @@ class MacOsDesktopWakeWatchdog:
         state_path: Path | None = None,
     ) -> None:
         self._bundle = bundle
+        self._expected_exe_path = str(bundle.executable_path)
         self._stopping = stopping
         self._probe = probe
         self._owns_service = (
@@ -534,21 +565,46 @@ class MacOsDesktopWakeWatchdog:
         )
 
     def _exe_matches_main_app(self, exe_path: str | None) -> bool:
-        if not exe_path:
-            return False
-        try:
-            candidate = Path(exe_path)
-            if candidate.is_symlink():
-                return False
-            return candidate.resolve(strict=False) == self._bundle.executable_path
-        except (OSError, RuntimeError):
-            return False
+        # Compare kernel vnode path lexically against our pre-resolved bundle
+        # executable path so normal polls never stat/resolve unrelated paths.
+        return exe_path == self._expected_exe_path
 
-    def _discover_targets(self) -> tuple[dict[int, ProcessSnapshot], list[_Target]]:
+    def _prune_handled_epoch(
+        self,
+        all_pid_set: set[int],
+        pid_snapshots: dict[int, ProcessSnapshot],
+    ) -> None:
+        """Prune handled identities only on positive evidence of exit, reuse, or flag clear."""
+        for key in list(self._handled_epoch):
+            pid, start_time = key
+            snap = pid_snapshots.get(pid)
+            if snap is not None:
+                if (
+                    snap.start_time != start_time
+                    or snap.status == SZOMB
+                    or (snap.flags & PROC_FLAG_INEXIT) != 0
+                    or (snap.flags & PROC_FLAG_PA_SUSP) == 0
+                ):
+                    self._handled_epoch.pop(key, None)
+                continue
+            if pid not in all_pid_set and self._probe.read_process_info(pid) is None:
+                self._handled_epoch.pop(key, None)
+
+    def _discover_targets(
+        self,
+    ) -> tuple[list[int], dict[int, ProcessSnapshot], dict[int, ProcessSnapshot], list[_Target]]:
+        all_pids = self._probe.list_pids()
+        if not all_pids:
+            return [], {}, {}, []
+
+        pid_snapshots: dict[int, ProcessSnapshot] = {}
         same_user: list[ProcessSnapshot] = []
-        for pid in self._probe.list_pids():
+        for pid in all_pids:
             snap = self._probe.read_process_info(pid)
-            if snap is not None and self._is_same_user_live(snap):
+            if snap is None:
+                continue
+            pid_snapshots[pid] = snap
+            if self._is_same_user_live(snap):
                 same_user.append(snap)
 
         verified_apps: dict[int, tuple[ProcessSnapshot, str, CodeSigningInfo]] = {}
@@ -563,7 +619,7 @@ class MacOsDesktopWakeWatchdog:
             verified_apps[snap.pid] = (snap, exe_path, signing)
 
         if not verified_apps:
-            return {}, []
+            return all_pids, pid_snapshots, {}, []
 
         targets: list[_Target] = []
         for snap, exe_path, signing in verified_apps.values():
@@ -586,7 +642,7 @@ class MacOsDesktopWakeWatchdog:
             if owner_pid not in verified_apps:
                 continue
             owner_snap = verified_apps[owner_pid][0]
-            if (owner_snap.flags & PROC_FLAG_TRACED) != 0:
+            if (owner_snap.flags & PROC_FLAG_TRACED) != 0 or owner_snap.status == SSTOP:
                 continue
             exe_path = self._probe.read_process_path(snap.pid)
             if not exe_path:
@@ -607,7 +663,7 @@ class MacOsDesktopWakeWatchdog:
 
         # Wake the main Desktop app before its helpers.
         targets.sort(key=lambda item: (item.is_helper, item.snapshot.pid))
-        return {pid: entry[0] for pid, entry in verified_apps.items()}, targets
+        return all_pids, pid_snapshots, {pid: entry[0] for pid, entry in verified_apps.items()}, targets
 
     def _reverify_before_signal(
         self,
@@ -619,32 +675,52 @@ class MacOsDesktopWakeWatchdog:
         if self._probe.memory_pressure_level() != VM_PRESSURE_NORMAL:
             return False
 
-        snap = self._probe.read_process_info(target.snapshot.pid)
+        pid = target.snapshot.pid
+        owner_pid: int | None = None
+        exe_path = self._probe.read_process_path(pid)
+        signing = self._probe.read_code_signing(pid)
+        if not target.is_helper:
+            if exe_path != target.exe_path or not self._exe_matches_main_app(exe_path):
+                return False
+            if not _matches_main_app_signing(signing):
+                return False
+        else:
+            if (
+                exe_path != target.exe_path
+                or signing is None
+                or signing.identity != target.signing.identity
+                or not _matches_helper_signing(exe_path, signing, self._bundle)
+            ):
+                return False
+            app_pid, app_start = target.app_key
+            app_snap = self._probe.read_process_info(app_pid)
+            if (
+                app_snap is None
+                or app_snap.start_time != app_start
+                or not self._is_same_user_live(app_snap)
+                or (app_snap.flags & PROC_FLAG_TRACED) != 0
+                or app_snap.status == SSTOP
+            ):
+                return False
+            app_exe = self._probe.read_process_path(app_pid)
+            app_signing = self._probe.read_code_signing(app_pid)
+            if not self._exe_matches_main_app(app_exe) or not _matches_main_app_signing(app_signing):
+                return False
+            owner_pid = self._probe.read_responsible_pid(pid)
+        # Perform the final live snapshot check last to minimize the window
+        # before os.kill(pid, SIGCONT).
+        snap = self._probe.read_process_info(pid)
         if snap is None or snap.start_time != target.snapshot.start_time:
             return False
         if not _is_eligible_for_wake(snap, own_uid=self._own_uid, own_pid=self._own_pid):
             return False
         if snap.cpu_time != expected_cpu:
             return False
-
-        exe_path = self._probe.read_process_path(snap.pid)
-        signing = self._probe.read_code_signing(snap.pid)
-        if not target.is_helper:
-            return self._exe_matches_main_app(exe_path) and _matches_main_app_signing(signing)
-
-        app_pid, app_start = target.app_key
-        app_snap = self._probe.read_process_info(app_pid)
-        if (
-            app_snap is None
-            or app_snap.start_time != app_start
-            or not self._is_same_user_live(app_snap)
-            or (app_snap.flags & PROC_FLAG_TRACED) != 0
-        ):
-            return False
-        owner_pid = self._probe.read_responsible_pid(snap.pid)
-        if owner_pid != app_pid and not ((owner_pid is None or owner_pid == snap.pid) and snap.ppid == app_pid):
-            return False
-        return exe_path is not None and _matches_helper_signing(exe_path, signing, self._bundle)
+        if target.is_helper:
+            app_pid = target.app_key[0]
+            if owner_pid != app_pid and not ((owner_pid is None or owner_pid == pid) and snap.ppid == app_pid):
+                return False
+        return True
 
     def check(self, now: float) -> list[int]:
         """Run one poll; return the PIDs sent ``SIGCONT`` during this check."""
@@ -664,10 +740,15 @@ class MacOsDesktopWakeWatchdog:
             return []
         self._in_pressure = False
 
-        verified_apps, targets = self._discover_targets()
+        all_pids, pid_snapshots, verified_apps, targets = self._discover_targets()
+        if not all_pids:
+            # Inconclusive process enumeration: keep handled identities intact.
+            return []
+
+        self._prune_handled_epoch(set(all_pids), pid_snapshots)
+
         if not verified_apps:
             self._stalled.clear()
-            self._handled_epoch.clear()
             self._persist_handled()
             return []
 
@@ -675,9 +756,6 @@ class MacOsDesktopWakeWatchdog:
         for stale in list(self._stalled):
             if stale not in live_keys:
                 self._stalled.pop(stale, None)
-        for stale in list(self._handled_epoch):
-            if stale not in live_keys:
-                self._handled_epoch.pop(stale, None)
 
         ready_to_wake: list[tuple[_Target, int]] = []
         for target in targets:
@@ -734,6 +812,23 @@ class MacOsDesktopWakeWatchdog:
         return woken_pids
 
 
+def _build_watchdog(stopping: Callable[[], bool]) -> MacOsDesktopWakeWatchdog | None:
+    bundle = desktop_app_bundle_from_env()
+    if bundle is None:
+        return None
+    try:
+        probe = MacOsWakeProbe()
+    except OSError:
+        logger.warning("macOS desktop wake watchdog unavailable", exc_info=True)
+        return None
+    return MacOsDesktopWakeWatchdog(
+        bundle=bundle,
+        stopping=stopping,
+        probe=probe,
+        state_path=_default_state_path(),
+    )
+
+
 async def watch_macos_desktop_wake(
     stopping: Callable[[], bool],
     *,
@@ -742,20 +837,13 @@ async def watch_macos_desktop_wake(
     """Periodically wake macOS memory-suspended Avibe Desktop processes until shutdown."""
     if sys.platform != "darwin":
         return
-    bundle = desktop_app_bundle_from_env()
-    if bundle is None:
-        return
     try:
-        probe = MacOsWakeProbe()
-    except OSError:
-        logger.warning("macOS desktop wake watchdog unavailable", exc_info=True)
+        watchdog = await asyncio.to_thread(_build_watchdog, stopping)
+    except Exception:
+        logger.error("macOS desktop wake watchdog initialization failed", exc_info=True)
         return
-    watchdog = MacOsDesktopWakeWatchdog(
-        bundle=bundle,
-        stopping=stopping,
-        probe=probe,
-        state_path=_default_state_path(),
-    )
+    if watchdog is None:
+        return
     while not stopping():
         await asyncio.sleep(interval)
         try:

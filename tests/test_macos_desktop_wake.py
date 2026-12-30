@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from core import macos_desktop_wake
 from core.macos_desktop_wake import (
     AVIBE_DESKTOP_BUNDLE_ID,
     AVIBE_DESKTOP_EXECUTABLE_NAME,
@@ -24,6 +25,7 @@ from core.macos_desktop_wake import (
     PROC_FLAG_INEXIT,
     PROC_FLAG_PA_SUSP,
     PROC_FLAG_TRACED,
+    SSTOP,
     SZOMB,
     VM_PRESSURE_NORMAL,
     CodeSigningInfo,
@@ -98,11 +100,14 @@ class FakeProbe:
     woken: list[int] = field(default_factory=list)
     verify_calls: int = 0
     on_verify: object = None
+    empty_pid_list: bool = False
 
     def memory_pressure_level(self) -> int | None:
         return self.pressure
 
     def list_pids(self) -> list[int]:
+        if self.empty_pid_list:
+            return []
         return list(self.processes)
 
     def read_process_info(self, pid: int) -> ProcessSnapshot | None:
@@ -291,28 +296,42 @@ def test_moving_cpu_with_stale_pa_susp_is_never_woken(tmp_path: Path) -> None:
     assert probe.verify_calls == 0
 
 
-def test_debugger_traced_and_manual_sigstop_are_never_woken(tmp_path: Path) -> None:
+def test_debugger_traced_and_bsd_sstop_are_never_woken_even_with_stale_pa_susp(tmp_path: Path) -> None:
     bundle = _make_bundle(tmp_path)
     probe = FakeProbe(
         pressure=VM_PRESSURE_NORMAL,
         processes={
-            # User manual SIGSTOP (status=4 SSTOP, no PROC_FLAG_PA_SUSP)
+            # User manual SIGSTOP without PROC_FLAG_PA_SUSP
             200: FakeProcess(
-                _snap(200, flags=0, status=4, cpu_time=5000),
+                _snap(200, flags=0, status=SSTOP, cpu_time=5000),
                 str(bundle.executable_path),
                 APP_SIGNING,
                 responsible_pid=200,
             ),
+            # User manual SIGSTOP WITH stale PROC_FLAG_PA_SUSP and NO persisted state
+            205: FakeProcess(
+                _snap(205, flags=PROC_FLAG_PA_SUSP, status=SSTOP, cpu_time=5000),
+                str(bundle.executable_path),
+                APP_SIGNING,
+                responsible_pid=205,
+            ),
+            # Helper of manually SSTOPped main app must also stay untouched.
+            206: FakeProcess(
+                _snap(206, flags=PROC_FLAG_PA_SUSP, status=2, cpu_time=1000),
+                WEBKIT_CONTENT_EXE,
+                WEBKIT_SIGNING,
+                responsible_pid=205,
+            ),
             # Debugger-traced app that ALSO has stale PROC_FLAG_PA_SUSP
             210: FakeProcess(
-                _snap(210, flags=PROC_FLAG_PA_SUSP | PROC_FLAG_TRACED, status=4, cpu_time=5000),
+                _snap(210, flags=PROC_FLAG_PA_SUSP | PROC_FLAG_TRACED, status=SSTOP, cpu_time=5000),
                 str(bundle.executable_path),
                 APP_SIGNING,
                 responsible_pid=210,
             ),
             # Helper owned by the traced app must also stay untouched.
             211: FakeProcess(
-                _snap(211, flags=PROC_FLAG_PA_SUSP, cpu_time=1000),
+                _snap(211, flags=PROC_FLAG_PA_SUSP, status=2, cpu_time=1000),
                 WEBKIT_CONTENT_EXE,
                 WEBKIT_SIGNING,
                 responsible_pid=210,
@@ -336,16 +355,21 @@ def test_debugger_traced_and_manual_sigstop_are_never_woken(tmp_path: Path) -> N
 
     assert wd.check(0.0) == []
     assert wd.check(20.0) == []
+    # Even after a WARN -> NORMAL pressure transition, manual SSTOP is never woken.
+    probe.pressure = 2
+    assert wd.check(35.0) == []
+    probe.pressure = VM_PRESSURE_NORMAL
+    assert wd.check(50.0) == []
+    assert wd.check(70.0) == []
     assert probe.woken == []
     assert probe.verify_calls == 0
 
 
-def test_manual_sigstop_after_prior_recovery_is_preserved_across_service_restart(tmp_path: Path) -> None:
-    """A restarted service remembers previously recovered processes so manual SIGSTOP is not overridden."""
+def test_persisted_state_survives_restart_and_resets_only_for_real_new_pressure_episode(tmp_path: Path) -> None:
     bundle = _make_bundle(tmp_path)
     state_path = tmp_path / "runtime" / "macos-desktop-wake.json"
 
-    # 1. App is suspended by macOS memory pressure and woken once; handled identity is persisted.
+    # 1. App and helper recover from memory pressure; handled identities are persisted.
     probe = FakeProbe(
         pressure=VM_PRESSURE_NORMAL,
         processes={
@@ -358,37 +382,16 @@ def test_manual_sigstop_after_prior_recovery_is_preserved_across_service_restart
     assert wd_before.check(15.0) == [200, 201]
     assert state_path.is_file()
 
-    # 2. App runs, then user manually sends SIGSTOP (status=4 SSTOP, stale PROC_FLAG_PA_SUSP still set),
-    #    and the background service restarts with a fresh watchdog instance.
-    probe.processes[200].snapshot = _snap(200, flags=PROC_FLAG_PA_SUSP, status=4, cpu_time=9000)
-    probe.processes[201].snapshot = _snap(201, flags=PROC_FLAG_PA_SUSP, status=4, cpu_time=6000)
+    # 2. Service restarts while app/helper sit idle (status=SRUN, stale PROC_FLAG_PA_SUSP) -> no repeat wake.
+    probe.processes[200].snapshot = _snap(200, flags=PROC_FLAG_PA_SUSP, status=2, cpu_time=9000)
+    probe.processes[201].snapshot = _snap(201, flags=PROC_FLAG_PA_SUSP, status=2, cpu_time=6000)
     wd_after = _watchdog(bundle, probe, state_path=state_path)
     assert wd_after.check(0.0) == []
     assert wd_after.check(15.0) == []
     assert wd_after.check(45.0) == []
-    assert probe.woken == [200, 201]  # No new SIGCONT sent after restart.
+    assert probe.woken == [200, 201]
 
-    # 3. Also works when the app recovered externally (CPU observed moving with stale PROC_FLAG_PA_SUSP)
-    #    before manual SIGSTOP + service restart.
-    state_path_ext = tmp_path / "runtime" / "macos-desktop-wake-ext.json"
-    probe_ext = FakeProbe(
-        pressure=VM_PRESSURE_NORMAL,
-        processes={
-            300: FakeProcess(_snap(300, cpu_time=1000), str(bundle.executable_path), APP_SIGNING, responsible_pid=300),
-        },
-    )
-    wd_ext_1 = _watchdog(bundle, probe_ext, state_path=state_path_ext)
-    assert wd_ext_1.check(0.0) == []
-    probe_ext.processes[300].snapshot = _snap(300, cpu_time=1500)
-    assert wd_ext_1.check(15.0) == []
-    # Now user sends manual SIGSTOP and service restarts.
-    probe_ext.processes[300].snapshot = _snap(300, flags=PROC_FLAG_PA_SUSP, status=4, cpu_time=1500)
-    wd_ext_2 = _watchdog(bundle, probe_ext, state_path=state_path_ext)
-    assert wd_ext_2.check(0.0) == []
-    assert wd_ext_2.check(20.0) == []
-    assert probe_ext.woken == []
-
-    # 4. A genuine new memory-pressure episode clears persisted handled state and allows waking once again.
+    # 3. A genuine new memory-pressure episode (WARN -> NORMAL, non-SSTOP) clears handled state and wakes once.
     probe.pressure = 2  # WARN
     assert wd_after.check(60.0) == []
     probe.pressure = VM_PRESSURE_NORMAL
@@ -398,20 +401,102 @@ def test_manual_sigstop_after_prior_recovery_is_preserved_across_service_restart
     assert probe.woken == [200, 201, 200, 201]
 
 
-def test_corrupt_persisted_state_file_fails_safely(tmp_path: Path) -> None:
+def test_inconclusive_polls_preserve_handled_state_while_positive_flag_clear_resets_it(tmp_path: Path) -> None:
     bundle = _make_bundle(tmp_path)
     state_path = tmp_path / "runtime" / "macos-desktop-wake.json"
-    state_path.parent.mkdir(parents=True)
-    state_path.write_text("{not valid json", encoding="utf-8")
     probe = FakeProbe(
         pressure=VM_PRESSURE_NORMAL,
         processes={
             200: FakeProcess(_snap(200, cpu_time=5000), str(bundle.executable_path), APP_SIGNING, responsible_pid=200),
+            201: FakeProcess(_snap(201, cpu_time=3000), WEBKIT_CONTENT_EXE, WEBKIT_SIGNING, responsible_pid=200),
         },
     )
     wd = _watchdog(bundle, probe, state_path=state_path)
     assert wd.check(0.0) == []
-    assert wd.check(15.0) == [200]
+    assert wd.check(15.0) == [200, 201]
+
+    # (a) Inconclusive empty list_pids() does NOT forget handled state.
+    probe.empty_pid_list = True
+    assert wd.check(30.0) == []
+    probe.empty_pid_list = False
+    assert wd.check(45.0) == []
+    assert wd.check(60.0) == []
+
+    # (b) Transient signing-read failure on main app does NOT forget handled state.
+    probe.processes[200].signing = None
+    assert wd.check(75.0) == []
+    probe.processes[200].signing = APP_SIGNING
+    assert wd.check(90.0) == []
+    assert wd.check(105.0) == []
+
+    # (c) Main app temporarily traced hides helper during poll, but does NOT forget helper's handled state.
+    probe.processes[200].snapshot = _snap(200, flags=PROC_FLAG_PA_SUSP | PROC_FLAG_TRACED, cpu_time=5000)
+    assert wd.check(120.0) == []
+    probe.processes[200].snapshot = _snap(200, flags=PROC_FLAG_PA_SUSP, cpu_time=5000)
+    assert wd.check(135.0) == []
+    assert wd.check(150.0) == []
+    assert probe.woken == [200, 201]
+
+    # (d) Positive observation of PROC_FLAG_PA_SUSP cleared resets handled state for that PID,
+    #     so a later suspension (even if the pressure spike fell between polls) IS woken.
+    probe.processes[200].snapshot = _snap(200, flags=0, cpu_time=6000)
+    assert wd.check(165.0) == []
+    probe.processes[200].snapshot = _snap(200, flags=PROC_FLAG_PA_SUSP, cpu_time=6000)
+    assert wd.check(180.0) == []
+    assert wd.check(195.0) == [200]
+    assert probe.woken == [200, 201, 200]
+
+
+def test_corrupt_invalid_utf8_and_oversized_persisted_state_fail_safely(tmp_path: Path) -> None:
+    bundle = _make_bundle(tmp_path)
+    for idx, payload in enumerate((b"{not valid json", b"\xff\xfe\x00\x80", b"{" + b" " * (70 * 1024) + b"}")):
+        state_path = tmp_path / "runtime" / f"state-{idx}.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_bytes(payload)
+        probe = FakeProbe(
+            pressure=VM_PRESSURE_NORMAL,
+            processes={
+                200: FakeProcess(_snap(200, cpu_time=5000), str(bundle.executable_path), APP_SIGNING, responsible_pid=200),
+            },
+        )
+        wd = _watchdog(bundle, probe, state_path=state_path)
+        assert wd.check(0.0) == []
+        assert wd.check(15.0) == [200]
+
+
+def test_normal_poll_does_not_stat_or_resolve_unrelated_executable_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _make_bundle(tmp_path)
+    probe = FakeProbe(
+        pressure=VM_PRESSURE_NORMAL,
+        processes={
+            200: FakeProcess(_snap(200, flags=0, cpu_time=5000), str(bundle.executable_path), APP_SIGNING, responsible_pid=200),
+            301: FakeProcess(_snap(301, flags=PROC_FLAG_PA_SUSP, cpu_time=100), "/Users/example/Documents/secret-tool", APP_SIGNING, responsible_pid=200),
+            302: FakeProcess(_snap(302, flags=0, cpu_time=100), "/Volumes/SlowNAS/app", APP_SIGNING, responsible_pid=302),
+        },
+    )
+    wd = _watchdog(bundle, probe)
+
+    touched: list[str] = []
+    real_is_symlink = Path.is_symlink
+    real_resolve = Path.resolve
+
+    def _guarded_is_symlink(self: Path) -> bool:
+        touched.append(str(self))
+        return real_is_symlink(self)
+
+    def _guarded_resolve(self: Path, strict: bool = False) -> Path:
+        touched.append(str(self))
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "is_symlink", _guarded_is_symlink)
+    monkeypatch.setattr(Path, "resolve", _guarded_resolve)
+
+    assert wd.check(0.0) == []
+    assert wd.check(15.0) == []
+    assert not any("Documents" in p or "SlowNAS" in p for p in touched)
 
 
 def test_strict_boundary_never_wakes_other_apps_agents_or_unsigned_processes(tmp_path: Path) -> None:
@@ -547,6 +632,24 @@ def test_aborts_wake_when_bundle_signature_fails_or_toctou_changes(tmp_path: Pat
     assert wd3.check(15.0) == []
     assert probe3.woken == []
 
+    # 4. Owning main app execs into another binary (keeping PID/start_time) during codesign -> helper wake aborted.
+    probe4 = FakeProbe(
+        processes={
+            200: FakeProcess(_snap(200, flags=0, cpu_time=5000), str(bundle.executable_path), APP_SIGNING, responsible_pid=200),
+            201: FakeProcess(_snap(201, cpu_time=3000), WEBKIT_CONTENT_EXE, WEBKIT_SIGNING, responsible_pid=200),
+        },
+    )
+
+    def _owner_exec_elsewhere() -> None:
+        probe4.processes[200].exe_path = "/usr/bin/other"
+        probe4.processes[200].signing = CodeSigningInfo(CS_VALID, "com.other.app", "OTHERTEAM1")
+
+    probe4.on_verify = _owner_exec_elsewhere
+    wd4 = _watchdog(bundle, probe4)
+    assert wd4.check(0.0) == []
+    assert wd4.check(15.0) == []
+    assert probe4.woken == []
+
 
 def test_respects_shutdown_and_service_ownership(tmp_path: Path) -> None:
     bundle = _make_bundle(tmp_path)
@@ -567,12 +670,24 @@ def test_respects_shutdown_and_service_ownership(tmp_path: Path) -> None:
     assert probe.woken == []
 
 
-def test_watch_macos_desktop_wake_exits_without_bundle_or_off_darwin(monkeypatch) -> None:
+def test_watch_macos_desktop_wake_offloads_init_and_exits_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(DESKTOP_APP_BUNDLE_DIR_ENV, raising=False)
-    asyncio.run(watch_macos_desktop_wake(lambda: False, interval=0.01))
+    monkeypatch.setattr(sys, "platform", "darwin")
+    to_thread_calls: list[object] = []
+    real_to_thread = asyncio.to_thread
 
+    async def _recording_to_thread(func, *args, **kwargs):
+        to_thread_calls.append(func)
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+    asyncio.run(watch_macos_desktop_wake(lambda: False, interval=0.01))
+    assert to_thread_calls == [macos_desktop_wake._build_watchdog]
+
+    to_thread_calls.clear()
     monkeypatch.setattr(sys, "platform", "linux")
     asyncio.run(watch_macos_desktop_wake(lambda: False, interval=0.01))
+    assert to_thread_calls == []
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS native kernel probes")
@@ -606,69 +721,50 @@ def test_macos_native_codesign_rejects_unsigned_temp_bundle(tmp_path: Path) -> N
     assert probe.verify_bundle_signature(bundle) is False
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS native SIGSTOP/SIGCONT kernel test")
-def test_macos_native_real_sigstop_not_woken_and_injected_pa_susp_wakes_disposable_child(tmp_path: Path) -> None:
-    """Exercise real libproc, sysctl, SIGSTOP, and SIGCONT on a disposable child process.
-
-    Setting kernel PROC_FLAG_PA_SUSP (0x1000) natively requires genuine swap
-    exhaustion (`no_paging_space_action`), which cannot be provoked safely on a
-    hosted runner. This test proves:
-    1. A real `SIGSTOP`ped child has frozen CPU and no `PROC_FLAG_PA_SUSP`, so
-       the watchdog refuses to wake it.
-    2. When `PROC_FLAG_PA_SUSP` is injected onto the real `proc_pidinfo` reading
-       of that stopped child, the watchdog delivers a real `SIGCONT`, the child
-       resumes executing (`status` returns from `SSTOP` and CPU time advances),
-       and subsequent checks do not wake it again even while `PROC_FLAG_PA_SUSP`
-       remains set.
-    """
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS native SIGSTOP exclusion test")
+def test_macos_native_real_sigstop_is_never_woken_even_with_stale_pa_susp(tmp_path: Path) -> None:
+    """Real BSD job-control SIGSTOP (pbi_status=SSTOP) is never woken, even with stale PROC_FLAG_PA_SUSP."""
     real_probe = MacOsWakeProbe()
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time\nwhile True:\n    time.sleep(0.02)"],
+        [sys.executable, "-c", "import time\nwhile True:\n    time.sleep(0.05)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
-        # Wait until the child is running and accumulating CPU time.
         deadline = time.monotonic() + 5.0
         child_path = None
         while time.monotonic() < deadline:
-            snap = real_probe.read_process_info(child.pid)
             child_path = real_probe.read_process_path(child.pid)
-            if snap is not None and snap.cpu_time > 0 and child_path:
+            if child_path:
                 break
             time.sleep(0.02)
         assert child_path is not None
 
-        resolved_exe = Path(child_path).resolve(strict=True)
         fake_bundle = DesktopBundle(
             bundle_path=tmp_path / "Avibe.app",
-            executable_path=resolved_exe,
+            executable_path=Path(child_path),
             contents_dir=tmp_path / "Avibe.app" / "Contents",
             runtime_dir=tmp_path / "Avibe.app" / "Contents" / "Resources" / "runtime",
         )
 
-        # Pause the disposable child with a real POSIX SIGSTOP.
         os.kill(child.pid, signal.SIGSTOP)
         deadline = time.monotonic() + 5.0
         stopped_snap = None
         while time.monotonic() < deadline:
             s = real_probe.read_process_info(child.pid)
-            if s is not None and s.status == 4:  # SSTOP
+            if s is not None and s.status == SSTOP:
                 stopped_snap = s
                 break
             time.sleep(0.02)
         assert stopped_snap is not None
         assert (stopped_snap.flags & PROC_FLAG_PA_SUSP) == 0
 
-        inject_pa_susp = False
+        inject_stale_flag = False
         sent_signals: list[int] = []
 
-        class _TestChildProbe:
+        class _StoppedChildProbe:
             def memory_pressure_level(self) -> int | None:
-                # Use the real kernel sysctl; only fall back to NORMAL if a busy
-                # hosted runner happens to be under transient warn pressure.
-                level = real_probe.memory_pressure_level()
-                assert level in (1, 2, 4)
+                assert real_probe.memory_pressure_level() in (1, 2, 4)
                 return VM_PRESSURE_NORMAL
 
             def list_pids(self) -> list[int]:
@@ -676,7 +772,7 @@ def test_macos_native_real_sigstop_not_woken_and_injected_pa_susp_wakes_disposab
 
             def read_process_info(self, pid: int) -> ProcessSnapshot | None:
                 snap = real_probe.read_process_info(pid)
-                if snap is None or not inject_pa_susp or pid != child.pid:
+                if snap is None or not inject_stale_flag or pid != child.pid:
                     return snap
                 return snap._replace(flags=snap.flags | PROC_FLAG_PA_SUSP)
 
@@ -700,45 +796,140 @@ def test_macos_native_real_sigstop_not_woken_and_injected_pa_susp_wakes_disposab
         wd = MacOsDesktopWakeWatchdog(
             bundle=fake_bundle,
             stopping=lambda: False,
-            probe=_TestChildProbe(),
+            probe=_StoppedChildProbe(),
             owns_service=lambda: True,
             min_stall_seconds=0.05,
         )
 
-        # 1. Plain SIGSTOP without PROC_FLAG_PA_SUSP is NEVER woken.
+        # Neither plain SIGSTOP nor SIGSTOP + stale PROC_FLAG_PA_SUSP may be woken.
         assert wd.check(0.0) == []
         assert wd.check(1.0) == []
+        inject_stale_flag = True
+        assert wd.check(2.0) == []
+        assert wd.check(3.0) == []
         assert sent_signals == []
         still_stopped = real_probe.read_process_info(child.pid)
-        assert still_stopped is not None and still_stopped.status == 4
-
-        # 2. With PROC_FLAG_PA_SUSP present and frozen CPU, watchdog sends ONE real SIGCONT.
-        inject_pa_susp = True
-        assert wd.check(2.0) == []
-        assert wd.check(3.0) == [child.pid]
-        assert sent_signals == [child.pid]
-
-        # Verify the real child actually resumed and accumulated CPU time again.
-        cpu_before = still_stopped.cpu_time
-        resumed = False
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            cur = real_probe.read_process_info(child.pid)
-            if cur is not None and cur.status != 4 and cur.cpu_time > cpu_before:
-                resumed = True
-                break
-            time.sleep(0.02)
-        assert resumed is True
-
-        # 3. Even while PROC_FLAG_PA_SUSP stays set, subsequent checks never re-wake it.
-        assert wd.check(4.0) == []
-        assert wd.check(5.0) == []
-        assert sent_signals == [child.pid]
+        assert still_stopped is not None and still_stopped.status == SSTOP
     finally:
         try:
             os.kill(child.pid, signal.SIGCONT)
         except OSError:
             pass
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS native SIGCONT delivery test")
+def test_macos_native_injected_pa_susp_on_non_sstop_child_delivers_sigcont_once(tmp_path: Path) -> None:
+    """Exercise real libproc, sysctl, csops, and SIGCONT delivery on a non-SSTOP sleeping child.
+
+    XNU's `no_paging_space_action` suspends via `task_suspend` (leaving
+    `pbi_status == SRUN`, not `SSTOP`) and sets `PROC_FLAG_PA_SUSP` (0x1000),
+    which cannot be triggered natively without exhausting runner swap. Here a
+    disposable child waits in `signal.pause()` (real `SRUN` with frozen CPU
+    time) and prints a marker from its `SIGCONT` handler; injecting only
+    `PROC_FLAG_PA_SUSP` proves the watchdog delivers one real `SIGCONT` and
+    does not repeat it while `PROC_FLAG_PA_SUSP` persists.
+    """
+    real_probe = MacOsWakeProbe()
+    child_code = (
+        "import signal, sys\n"
+        "def on_cont(signum, frame):\n"
+        "    print('WOKEN', flush=True)\n"
+        "signal.signal(signal.SIGCONT, on_cont)\n"
+        "print('READY', flush=True)\n"
+        "while True:\n"
+        "    signal.pause()\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "READY"
+        # Wait until the child is settled in signal.pause() with stable CPU time.
+        deadline = time.monotonic() + 5.0
+        prev_cpu: int | None = None
+        initial = None
+        while time.monotonic() < deadline:
+            cur = real_probe.read_process_info(child.pid)
+            if cur is not None and cur.status != SSTOP and prev_cpu is not None and cur.cpu_time == prev_cpu:
+                initial = cur
+                break
+            prev_cpu = cur.cpu_time if cur is not None else None
+            time.sleep(0.05)
+        assert initial is not None
+        child_path = real_probe.read_process_path(child.pid)
+        assert child_path is not None
+
+        fake_bundle = DesktopBundle(
+            bundle_path=tmp_path / "Avibe.app",
+            executable_path=Path(child_path),
+            contents_dir=tmp_path / "Avibe.app" / "Contents",
+            runtime_dir=tmp_path / "Avibe.app" / "Contents" / "Resources" / "runtime",
+        )
+        sent_signals: list[int] = []
+
+        class _PausedChildProbe:
+            def memory_pressure_level(self) -> int | None:
+                assert real_probe.memory_pressure_level() in (1, 2, 4)
+                return VM_PRESSURE_NORMAL
+
+            def list_pids(self) -> list[int]:
+                return [child.pid]
+
+            def read_process_info(self, pid: int) -> ProcessSnapshot | None:
+                snap = real_probe.read_process_info(pid)
+                if snap is None or pid != child.pid:
+                    return snap
+                return snap._replace(flags=snap.flags | PROC_FLAG_PA_SUSP)
+
+            def read_process_path(self, pid: int) -> str | None:
+                return real_probe.read_process_path(pid)
+
+            def read_responsible_pid(self, pid: int) -> int | None:
+                return real_probe.read_responsible_pid(pid)
+
+            def read_code_signing(self, pid: int) -> CodeSigningInfo | None:
+                assert real_probe.read_code_signing(pid) is not None
+                return APP_SIGNING
+
+            def verify_bundle_signature(self, bundle: DesktopBundle) -> bool:
+                return bundle == fake_bundle
+
+            def send_sigcont(self, pid: int) -> bool:
+                sent_signals.append(pid)
+                return real_probe.send_sigcont(pid)
+
+        wd = MacOsDesktopWakeWatchdog(
+            bundle=fake_bundle,
+            stopping=lambda: False,
+            probe=_PausedChildProbe(),
+            owns_service=lambda: True,
+            min_stall_seconds=0.05,
+            state_path=tmp_path / "runtime" / "macos-desktop-wake.json",
+        )
+
+        # Wait until two consecutive observations show zero CPU movement in signal.pause().
+        assert wd.check(0.0) == []
+        time.sleep(0.06)
+        woken = wd.check(1.0)
+        assert woken == [child.pid]
+        assert sent_signals == [child.pid]
+        assert child.stdout.readline().strip() == "WOKEN"
+
+        # Subsequent checks must not send another SIGCONT even while PROC_FLAG_PA_SUSP stays set.
+        assert wd.check(2.0) == []
+        assert wd.check(3.0) == []
+        assert sent_signals == [child.pid]
+    finally:
         child.terminate()
         try:
             child.wait(timeout=5)
