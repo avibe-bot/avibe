@@ -624,13 +624,13 @@ describe('the quota notice row', () => {
     [
       'Asia/Shanghai',
       'en',
-      'Claude quota used up. Expected back Jul 7, 11:05; this Session continues by itself then.',
+      'Claude quota used up. Expected back Jul 7, 11:05; this conversation continues by itself then.',
       'Claude quota used up. Expected back Jul 7, 11:05.',
     ],
     [
       'America/Los_Angeles',
       'en',
-      'Claude quota used up. Expected back Jul 6, 20:05; this Session continues by itself then.',
+      'Claude quota used up. Expected back Jul 6, 20:05; this conversation continues by itself then.',
       'Claude quota used up. Expected back Jul 6, 20:05.',
     ],
   ] as const)('renders waiting and plain reset times in the device timezone (%s, %s)', async (tz, lng, expectedWaiting, expectedPlain) => {
@@ -663,7 +663,7 @@ describe('the quota notice row', () => {
     await i18n.changeLanguage(lng);
     const untimedWaiting = lng === 'zh'
       ? 'Claude 额度已用完，恢复后自动继续。'
-      : 'Claude quota used up. This Session continues by itself when it is back.';
+      : 'Claude quota used up. This conversation continues by itself when it is back.';
     const untimedPlain = lng === 'zh' ? 'Claude 额度已用完。' : 'Claude quota used up.';
     for (const reset_at of ['2020-01-01T00:00:00Z', undefined]) {
       const waitingMsg = notice({ quota_notice: { source: 'Claude', waiting: true, ...(reset_at ? { reset_at } : {}) } }, NOTICE_TEXT[lng]);

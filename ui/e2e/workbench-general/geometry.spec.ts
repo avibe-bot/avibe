@@ -268,7 +268,7 @@ test.describe('workbench home geometry', () => {
       // Record failures too; a generic empty API response is not guard proof.
       const inheritedReads = new Set([
         '/api/session', '/api/config', '/api/csrf-token', '/api/projects',
-        '/api/workbench/projects-bootstrap', '/api/sessions', '/api/agents',
+        '/api/workbench/projects-bootstrap', '/api/topic-list', '/api/topic-list/page', '/api/sessions', '/api/agents',
         '/api/inbox', '/api/notifications/preferences', '/api/version', '/api/events',
         // The sidebar's Bots strip reads the Owner's Bots and each Bot Session's
         // running state (docs/plans/bots.md D5); the fixture's one Bot is the main Bot.

@@ -37,20 +37,17 @@ import { PendingDeviceRequestsContext, type PendingDeviceRequests } from '@/cont
 import type { PendingDeviceRequest, VaultRequest } from '@/context/ApiContext';
 import { isReviewableVaultRequest } from '@/lib/vaultPendingRequests';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
-import { UNSCOPED_SESSIONS_KEY } from '@/lib/unscopedSessionsKey';
 import { seenChats } from '@/lib/seenChats';
-import { ROOT, type TopicState } from '@/lib/topicList/state';
+import { ROOT, topicRowFrom, type TopicState } from '@/lib/topicList/state';
 import type { TopicGroup, TopicPlace, TopicRowData, TopicUnread } from '@/lib/topicList/types';
 import { countTopicUnread } from '@/lib/topicList/unread';
 import {
-  NO_TOPIC_LIST,
-  NO_TOPIC_SEARCH,
   TopicListContext,
   TopicListSearchContext,
   type TopicListStore,
   type TopicSearchFn,
 } from '@/lib/topicList/useTopicList';
-import { NOTHING_UNREAD, TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
+import { TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
 import { MacShowAppActionsContext } from '@/lib/macShowApp';
 import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
 
@@ -234,13 +231,8 @@ function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {
     projectsLoaded: !fixtures.projectsLoading,
     projectsError: null,
     activate: () => () => {},
-    activateUnscoped: () => () => {},
     sessionsOf: (projectId: string) => ({
-      sessions: loading.has(projectId)
-        ? null
-        : projectId === UNSCOPED_SESSIONS_KEY
-          ? (fixtures.unscopedSessions ?? fixtures.sessionsByProject?.[projectId] ?? [])
-          : (fixtures.sessionsByProject?.[projectId] ?? []),
+      sessions: loading.has(projectId) ? null : (fixtures.sessionsByProject?.[projectId] ?? []),
       loading: loading.has(projectId),
       loadingMore: loadingMore.has(projectId),
       cursor: more.has(projectId) ? 'more' : null,
@@ -263,7 +255,6 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): {
   unread: TopicUnread;
 } {
   const spec = fixtures.topicList && typeof fixtures.topicList === 'object' ? fixtures.topicList : null;
-  const enabled = Boolean(fixtures.topicList);
   const initialOpen = useMemo(
     () => spec?.open ?? fixtures.expandedProjects ?? [],
     [fixtures.expandedProjects, spec?.open],
@@ -289,12 +280,20 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): {
   );
 
   return useMemo(() => {
-    if (!enabled) return { list: NO_TOPIC_LIST, search: NO_TOPIC_SEARCH, unread: NOTHING_UNREAD };
     const projects = fixtures.projectsLoading ? null : (fixtures.projects ?? []);
     const rootRows = spec?.root ?? [];
     const rootTotal = Math.max(spec?.rootTotal ?? rootRows.length, rootRows.length);
-    const byProject = spec?.byProject ?? {};
+    const byProject: Record<string, TopicRowData[]> = spec?.byProject
+      ?? Object.fromEntries(
+        Object.entries(fixtures.sessionsByProject ?? {}).map(([pid, rows]) => [
+          pid,
+          rows.map((row) => topicRowFrom(row)),
+        ]),
+      );
     const totalByProject = spec?.totalByProject ?? {};
+    const loadingSet = new Set(fixtures.sessionsLoading ?? []);
+    const loadingMoreSet = new Set(fixtures.sessionsLoadingMore ?? []);
+    const moreSet = new Set([...(fixtures.moreSessions ?? []), ...loadingMoreSet]);
     const shared = new Set(spec?.sharedProjects ?? []);
 
     const groupOf = (place: TopicPlace): TopicGroup => {
@@ -308,14 +307,14 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): {
           error: false,
         };
       }
-      const rows = byProject[place] ?? [];
-      const total = Math.max(totalByProject[place] ?? rows.length, rows.length);
+      const rows = loadingSet.has(place) ? null : (byProject[place] ?? []);
+      const total = Math.max(totalByProject[place] ?? rows?.length ?? 0, rows?.length ?? 0);
       return {
         rows,
         total,
-        hasMore: total > rows.length,
-        loading: false,
-        loadingMore: false,
+        hasMore: total > (rows?.length ?? 0) || moreSet.has(place),
+        loading: loadingSet.has(place),
+        loadingMore: loadingMoreSet.has(place),
         error: false,
       };
     };
@@ -400,7 +399,18 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): {
       search,
     };
     return { list, search, unread: countTopicUnread(state, fixtures.unreadBySession ?? {}) };
-  }, [enabled, fixtures.projects, fixtures.projectsLoading, fixtures.unreadBySession, openSet, spec, toggle]);
+  }, [
+    fixtures.moreSessions,
+    fixtures.projects,
+    fixtures.projectsLoading,
+    fixtures.sessionsByProject,
+    fixtures.sessionsLoading,
+    fixtures.sessionsLoadingMore,
+    fixtures.unreadBySession,
+    openSet,
+    spec,
+    toggle,
+  ]);
 }
 
 /** One of the frame's `inboxStates`: the Inbox context this shell builds for the frame, with that
@@ -460,7 +470,6 @@ export function DesignShell({
       instanceRole: fixtures.instanceRole === undefined ? ('owner' as const) : fixtures.instanceRole,
       capabilities: fixtures.capabilities ?? owner,
       readerPrincipal: fixtures.readerPrincipal,
-      topicList: Boolean(fixtures.topicList),
       letters: fixtures.letters === true,
       reviseLatest: fixtures.reviseLatest === true,
     }),

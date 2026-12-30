@@ -16,7 +16,7 @@ export async function serveSidebarProduct(page: Page, lang: Lang = 'en') {
   audits.set(page, audit);
   const inheritedReads = new Set([
     '/api/session', '/api/config', '/api/csrf-token', '/api/projects',
-    '/api/workbench/projects-bootstrap', '/api/sessions', '/api/agents',
+    '/api/workbench/projects-bootstrap', '/api/topic-list', '/api/topic-list/page', '/api/sessions', '/api/agents',
     '/api/inbox', '/api/notifications/preferences', '/api/version', '/api/events', '/api/macos/login-session',
     '/api/desktop/computer-use/status', '/api/bots', '/api/sessions/ses_main',
     // The Owner's home reads the main Bot's conversation through the read that creates it.
