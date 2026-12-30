@@ -1910,6 +1910,107 @@ def test_job_watch_adopted_after_partner_removal_preserves_privacy(service, home
         assert set(unstamped["metadata"][WATCH_TARGET_METADATA_KEY]) == {"kind", "job_id", "speaks_by_send"}
 
 
+def test_terminalize_publishes_materialized_delivery_before_queue_and_idle_status(monkeypatch):
+    """Gate deputy 46392: terminalize must publish message.new BEFORE queue.updated, inbox, and idle status."""
+    import asyncio
+
+    from core.inbox_events import bus
+    from core.session_turns import SessionTurnManager
+
+    seen: list[str] = []
+    mgr = SessionTurnManager.__new__(SessionTurnManager)
+    for k, v in dict(
+        _unknown_interrupts=set(),
+        _unwritten_acceptances=set(),
+        _handed_unrecorded={},
+        _early_stops={},
+        _restart_recovery_wakes={},
+        _materialized_publish_loop=None,
+        _materialized_publish_queue=[],
+        _materialized_publish_task=None,
+    ).items():
+        setattr(mgr, k, v)
+    monkeypatch.setattr(mgr, "_publish_materialized_delivery_sync", lambda *a: seen.append("message.new"), raising=False)
+    monkeypatch.setattr(mgr, "_publish_queue_update", lambda s: seen.append("queue.updated"), raising=False)
+    monkeypatch.setattr(mgr, "_publish_terminal_inbox_update", lambda s: seen.append("inbox"), raising=False)
+    sub = bus.subscribe_callback(lambda t, d: seen.append(t))
+    try:
+        async def go():
+            mgr._publish_terminalize_effects(
+                turn_id="t",
+                owner_session_id="s",
+                result={"changed": True},
+                materialized_id="d",
+                requeued_input=True,
+                status_changed=True,
+                projected_status="idle",
+            )
+            await asyncio.sleep(0.05)
+
+        asyncio.run(go())
+    finally:
+        bus.unsubscribe(sub)
+
+    assert seen == ["message.new", "queue.updated", "inbox", "session.status"]
+
+
+def test_quoted_message_references_use_promoted_partner_handle(service, home):
+    """Codex P2 #5103514798 + Deputy 46392: truncated quotes in promoted partner main chat resolve <handle>/<n>."""
+    from core.handlers import topic_directory
+    from storage import message_quotes, messages_service, room_numbers
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / "proj-quote-ref")
+    (home / "proj-quote-ref").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-quote-ref", "Quote Ref", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Quote ref chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="Designer", authorization_context=owner)
+    long_text = "A very long message body that exceeds the quote truncation threshold " * 15
+    with service.engine.begin() as conn:
+        original = messages_service.append(
+            conn,
+            scope_id=None,
+            session_id=sid,
+            platform="avibe",
+            author="agent",
+            message_type="result",
+            text=long_text,
+        )
+        number = room_numbers.number_for(conn, sid, original["id"])
+        assert number is not None
+        ref = message_quotes.capture(conn, sid, {"message_id": original["id"]})
+        assert ref is not None
+        heard_line = message_quotes.heard(conn, sid, {message_quotes.KEY: ref})
+        assert heard_line is not None
+        assert f"{bot.handle}/{number}" in heard_line
+        assert f"{sid}/{number}" not in heard_line
+
+        messages_service.append(
+            conn,
+            scope_id=None,
+            session_id=sid,
+            platform="avibe",
+            author="user",
+            message_type="user",
+            text="follow-up quoting the long reply",
+            content={message_quotes.KEY: ref},
+        )
+
+    read_res = topic_directory._read(
+        service.engine,
+        topic_directory._Caller(owner, sid, bot.handle),
+        topic_directory.arguments("topic.read", {"address": bot.handle}),
+        None,
+    )
+    quoted_lines = [m["quoted"] for m in read_res.get("messages", []) if m.get("quoted")]
+    assert quoted_lines and any(f"{bot.handle}/{number}" in line for line in quoted_lines)
+    assert all(f"{sid}/{number}" not in line for line in quoted_lines)
+
+
+
 
 
 

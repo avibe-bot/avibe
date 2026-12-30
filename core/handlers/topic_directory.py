@@ -214,7 +214,7 @@ def _read(engine, caller, args, invocation) -> dict:
             'newer': f'{newer} or more' if newer == MESSAGES else newer, 'messages': [{
         'number': row.get('number'), 'who': _who(row, own, handle), 'at': row['created_at'], 'text': row['text'] or '',
         'quotes': (row.get('quote') or {}).get('number') or answers.get(row.get('number')),
-        'quoted': message_quotes.line(room, row['quote']) if row.get('quote') and not row['quote'].get('answers') else None,
+        'quoted': message_quotes.line(address, row['quote']) if row.get('quote') and not row['quote'].get('answers') else None,
         'withdrawn': row['content'].get('withdrawn') is True,
         'files': [str(item.get('name') or item.get('kind') or 'file') for item in row['content'].get('attachments') or ()],
     } for row in kept]}

@@ -6720,7 +6720,7 @@ class SessionTurnManager:
                         successors = delivery_store.terminal_successors(conn, accepted_run_ids, target_turn_id)
                     for successor, ids in successors:
                         self._settle_agent_run_ids_from_terminal_turn(ids, successor)
-            await self._publish_materialized_delivery_async(delivery_id, *(saved or {}).get('_successors', ()))
+            published = self._publish_materialized_delivery(delivery_id, *(saved or {}).get('_successors', ()))
             if (
                 (carried_late or terminal_target is not None)
                 and getattr(self.controller, "shutdown_requested", False) is not True
@@ -6733,7 +6733,9 @@ class SessionTurnManager:
                 asyncio.create_task(
                     self._resume_post_terminal(session_id), name=f"late-receipt-resume:{session_id}",
                 )
-            # Finish the committed receipt's bookkeeping before awaiting browser continuation.
+            # Finish the committed receipt's bookkeeping before awaiting anything: a cancel here must not leave the queue lying.
+            if published is not None:
+                await asyncio.shield(published)
             if (browser is not None and terminal_target is None
                     and self.browser_receiving_turn_live(session_id, target_turn_id)):
                 await self._run_browser_hook(
@@ -9404,7 +9406,8 @@ class SessionTurnManager:
         projected_status: str | None,
     ) -> None:
         if materialized_id:
-            self._publish_materialized_delivery(materialized_id, *successors)
+            # Before the queue without these words and the end of the Turn, or they stand nowhere for a moment.
+            self._publish_materialized_delivery_sync(materialized_id, *successors)
         if result.get("changed"):
             self._unknown_interrupts.discard(turn_id)
             self._unwritten_acceptances.discard(turn_id)
@@ -18019,7 +18022,7 @@ class SessionTurnManager:
                 return False
             if materialized_delivery_id:
                 context.message_id = materialized_delivery_id
-                self._publish_materialized_delivery(materialized_delivery_id, *materialized[0].get('_successors', ()))
+                self._publish_materialized_delivery_sync(materialized_delivery_id, *materialized[0].get('_successors', ()))
         done = asyncio.Event()
         self.register_turn_sink(
             session_key,
