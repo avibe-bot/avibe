@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         round: [1]
-        what: ["page rc45", "every rc45", "concise rc45", "off rc45", "tools rc45"]
+        what: ["closed rc45"]
     name: ${{ matrix.what }} ${{ matrix.round }}
     env:
       WHAT: ${{ matrix.what }}

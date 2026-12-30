@@ -1,7 +1,7 @@
 """Half B of avibe-bot/avibe#6972: a GPT answer that was cut goes on, on the installed service. What stands in the rows, on the page's
 own reading, in the inbox, in Activity and in the outbox.
 
-    python rows.py page|every|concise|off|tools WORKDIR VENV
+    python rows.py page|every|closed|concise|off|tools WORKDIR VENV
 """
 import json
 from pathlib import Path
@@ -86,6 +86,48 @@ def one(s, case, more=""):
         hits = json.dumps(s.api("search/messages?q=" + urllib.parse.quote(words)), ensure_ascii=False)
         must(chat in hits, f"{case}: the search finds {words!r}, words across the cut")
     return chat
+
+
+def gaps(t0):
+    """Seconds from each break to the next request, whoever is asked."""
+    return [round(min((x["t"] for x in tape.SEEN if x["t"] >= at), default=9e9) - at, 2) for at in tape.BROKE if at >= t0]
+
+
+def closed(s):
+    """#7027: the connection simply closes. The chat goes on within a second; Vibey asks from the start again, on purpose."""
+    whole = tape.rp.PARTS["CLOSE-ZH"][-1]
+    for case, want in (("CLOSE-ZH", whole), ("TOOL-CLOSE", tape.rp.PARTS["TOOL"][0])):
+        chat, since, before, t0 = s.new_chat(case), len(tape.SEEN), lines(), time.time()
+        s.say(chat, f"CASE-{case}, go on.")
+        s.until(lambda: tape.SEEN[since:] and tape.SEEN[-1]["ends"] == "whole" and s.api(f"sessions/{chat}/turn-state")["foreground"] == "idle", 150, f"{case}: the answer")
+        s.idle(chat)
+        L = looks(s, chat)
+        have, wait = [r["text"] for r in shown(L)], gaps(t0)
+        must(have == [want], f"{case}, one source: ONE answer, whole" + ("" if have == [want] else f"\n      HAVE {have!r}"))
+        must(bool(wait) and max(wait) <= 1.5, f"{case}, one source: asked again {wait} s after the break")
+        if case == "TOOL-CLOSE":
+            must(lines() - before == 1, f"{case}: the command ran once ({lines() - before})")
+        print("      steps", steps(since), flush=True)
+        common(case, L, chat)
+    port = 18982
+    tape.serve(port, s.log)
+    first = s.api("models/sources")["sources"][0]
+    second = s.api("models/sources", dict(kind="api_key", vendor="custom", protocol="openai_responses", display_name="Backup", base_url=f"http://127.0.0.1:{port}/v1", key="inert-6972-backup"))["source"]
+    s.api(f"models/agents/vibey/chain?model={tape.MODEL}", {"hops": [{"source_id": each["id"], "model_id": tape.MODEL} for each in (first, second)]}, "PUT")
+    tape.BACKUP.append(port)
+    chat = s.new_chat("Backup")
+    for n in (1, 2):
+        since, t0 = len(tape.SEEN), time.time()
+        s.say(chat, f"CASE-CLOSE-ZH, go on, number {n}.")
+        s.until(lambda: tape.SEEN[since:] and tape.SEEN[-1]["ends"] == "whole" and s.api(f"sessions/{chat}/turn-state")["foreground"] == "idle", 150, f"backup {n}: the answer")
+        s.idle(chat)
+        L = looks(s, chat)
+        ports, wait = ["first" if x["port"] != port else "backup" for x in tape.SEEN[since:]], gaps(t0)
+        have = [r["text"] for r in shown(L)]
+        must(have == [whole] * n, f"the first source breaks off every answer, message {n}: ONE answer, whole" + ("" if have == [whole] * n else f"\n      HAVE {have!r}"))
+        must(ports == (["first", "backup"] if n == 1 else ["backup"]), f"message {n}: asked {ports}")
+        must(not wait or max(wait) <= 1.5, f"message {n}: the backup was asked {wait} s after the break")
+        common(f"backup {n}", L, chat)
 
 
 def lines():
@@ -271,6 +313,8 @@ def main():
             print("   ", s.vibe("bot", "speaking", "+every", "on").strip()[:200], flush=True)
             one(s, "SEND-ARGS")
             one(s, "SEND-DONE")
+        elif LANE == "closed":
+            closed(s)
         elif LANE == "tools":
             tools(s, os.environ["HALFB_SQL"])
         else:

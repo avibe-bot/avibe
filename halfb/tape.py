@@ -28,6 +28,23 @@ GO, HELD = threading.Event(), threading.Event()
 SEEN = []  # every request with tools: time, case, step, how the user side ends
 TOOLS = ["sh /tmp/probe6972/count.sh", "date +%Y", "sh /tmp/probe6972/count.sh"]
 _base = rp.plan
+BROKE = []  # when a connection was simply broken off, its last piece out
+BACKUP = []  # not empty: the first source breaks off every answer, the one on this port gives it whole
+_here, _post, _note = threading.local(), rp.Handler.do_POST, rp.Handler.note
+
+
+def _noted(handler, **facts):
+    if facts.get("streamed") == "broken off":
+        BROKE.append(time.time())
+    return _note(handler, **facts)
+
+
+def _posted(handler):
+    _here.port = handler.server.server_port
+    return _post(handler)
+
+
+rp.Handler.note, rp.Handler.do_POST = _noted, _posted
 rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS)")
 rp.time = types.SimpleNamespace(sleep=lambda _: time.sleep(PACE[0]), strftime=time.strftime)
 
@@ -65,9 +82,11 @@ def plan(body):
             "whole" if n > 1 else "in-arguments" if case == "SEND-ARGS" else "reported")
     elif case == "TOOLS":
         step = (case, f"tool {ran + 1} of 3", ("call", TOOLS[ran]), "whole") if ran < 3 else (case, "answer after the tools", ("text", EXPECTED["TEXT-ZH"]), "whole")
+    elif BACKUP:
+        step = (case, "the backup, whole", ("text", rp.PARTS["CLOSE-ZH"][-1]), "whole") if _here.port == BACKUP[0] else (case, "broken off", ("text", rp.PARTS["CLOSE-ZH"][0]), "break")
     else:
         step = _base(body)
-    SEEN.append(dict(t=time.time(), case=step[0], step=step[1], ends=step[3], asked_to_go_on=done, tail=[(x.get("role") or x.get("type"), rp.words(x)[-160:]) for x in items[-4:]]))
+    SEEN.append(dict(t=time.time(), port=getattr(_here, "port", None), case=step[0], step=step[1], ends=step[3], asked_to_go_on=done, tail=[(x.get("role") or x.get("type"), rp.words(x)[-160:]) for x in items[-4:]]))
     if "HOLD-SECOND" in words and done:
         HELD.set()
         GO.wait(90)
