@@ -4,6 +4,7 @@ What a break, a sleep, a restart, a changed file, a changed key or a full store 
 import asyncio
 import json
 import os
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -318,19 +319,25 @@ def test_one_that_rests_holds_up_nobody(up, small):
     assert up.state(waits) == "files" and up.state(goes) == "waiting"
 
 
-def test_another_pair_of_a_friend_gets_other_pieces(up, small):
-    """His key changed while they went up, and once more when all of it lay there: nothing leaves that he cannot open."""
-    from tests.test_mail_friends import _next  # noqa: F401  (the same homes)
+@pytest.mark.parametrize("steps", [0, 3, None], ids=["before", "in the middle", "when all is there"])
+def test_a_new_key_of_the_receiver_ends_it_as_it_ends_every_letter(up, small, steps):
+    """Nobody follows a new key without being asked. What lies there for the old one goes, and nothing leaves."""
+    from tests.test_mail_strangers import _pair
+    from vibe import mail_cli
 
-    letter = up.write(("a.bin", _data(2 * small)))
+    letter, homes = up.write(("a.bin", _data(5 * small))), up.homes  # noqa: F811
+    if steps is None:
+        up.run()
+        assert up.state(letter) == "waiting"
+    for _ in range(steps or 0):
+        asyncio.run(up.lane.process(SimpleNamespace(partition_key="oldest")))
+    assert bool(up.lies) == (steps != 0)
+    homes.relay.keys["Two"] = replace(homes.relay.keys["Two"], **_pair())
     up.run()
-    assert up.state(letter) == "waiting"
-    old = up.homes.relay.keys["Two"].key_id
-    with up.homes.services["One"].engine.begin() as conn:
-        scope = dict(backend_origin="https://backend.test", local_instance_id="One")
-        assert not mail_goes_up.again(conn, scope, letter.envelope.id, old, up.homes.relay.now)
-        assert mail_goes_up.again(conn, scope, letter.envelope.id, "another", up.homes.relay.now)
-    assert up.state(letter) == "files" and up.said(letter)["gone"] == 0
+    homes.tick("One")
+    up.run()
+    assert up.state(letter) == "key_changed" and not up.lies and not up.rows and not homes.relay.rows
+    assert mail_cli.outgoing_outcome({"state": "files", "reason": None}) == "files"  # And one that waits is no error.
 
 
 def test_a_strangers_letter_asks_first_and_not_a_byte_goes_before(up, small):
