@@ -616,6 +616,9 @@ def _searched_and_answered() -> str:
         {"type": "content_block_stop", "index": 2},
         {"type": "content_block_start", "index": 3, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": "v8 is out"}},
+        {"type": "content_block_delta", "index": 3, "delta": {"type": "citations_delta", "citation": {
+            "type": "web_search_result_location", "url": "https://avibe.bot/r", "title": "R", "cited_text": "v8 released today",
+        }}},
         {"type": "content_block_stop", "index": 3},
         {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}},
         {"type": "message_stop"},
