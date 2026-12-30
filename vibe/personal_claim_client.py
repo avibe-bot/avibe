@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import math
@@ -113,6 +113,9 @@ class Grant:
     subject: str
     email: str
     hostname: str
+    # For the question only. What is accepted is the account and the address.
+    organization: str = field(default="", compare=False)
+    shared: bool = field(default=False, compare=False)
 
     @classmethod
     def parse(cls, data: dict, hostname: str) -> Grant:
@@ -120,7 +123,10 @@ class Grant:
         if not (isinstance(account, dict) and text(account.get("subject"), 200) and text(account.get("email"), 320)
                 and _valid_hostname(hostname)):
             raise ClaimError("invalid_claim_response")
-        return cls(account["subject"], account["email"], hostname)
+        place = data.get("organization")
+        if place is not None and not (isinstance(place, dict) and text(place.get("name"), 200)):
+            raise ClaimError("invalid_claim_response")
+        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", data.get("shared") is True)
 
 
 @dataclass(frozen=True, repr=False)
@@ -140,6 +146,7 @@ class Issuance:
     hostname: str
     key: str
     binding_disposition: str | None = None
+    plain: bool = False  # An ordinary pairing key: redeemed without a request id, so never replayed.
 
 
 def is_constrained_key(key: str) -> bool:
@@ -315,7 +322,7 @@ class ClaimsClient:
                     and text(instance["id"], 120) and instance["public_url"] == "https://" + approved.hostname
                     and text(pairing["pairing_key"], 512) and _instant(pairing["expires_at"]) <= ticket.deadline):
                 key = pairing["pairing_key"]
-                return Issuance(instance["id"], approved.hostname, key, self._disposition(d, key))
+                return Issuance(instance["id"], approved.hostname, key, self._disposition(d, key), pairing.get("plain") is True)
         except (KeyError, TypeError, ClaimError):
             pass
         raise ClaimError("fresh_claim_required")

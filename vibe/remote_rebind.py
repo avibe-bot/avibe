@@ -178,9 +178,19 @@ TEXT = {
         "avibe.bot reports that this request was approved by:\n"
         "  Account: {email}\n"
         "  Domain:  {host}\n"
+        "{more}"
         "This account becomes the owner of this computer's Avibe and can open\n"
         "everything in it from anywhere. If the account or the domain is not what you\n"
         "expect, answer no."
+    ),
+    "link_organization": (
+        "  Organization: {organization}\n"
+        "Administrators of the organization see this Avibe in the Console and can delete\n"
+        "it. They cannot open it.\n"
+    ),
+    "link_shared": (
+        "Other people already have access to this Avibe. They will be able to open this\n"
+        "computer too.\n"
     ),
     "link_question": "Bind this computer to this account at this domain? [y/N] ",
     "link_accepted": (
@@ -1091,10 +1101,11 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         print()
         _say("link_show", url=url)
 
-    def confirm(email: str, hostname: str) -> bool:
+    def confirm(email: str, hostname: str, organization: str = "", shared: bool = False) -> bool:
         nonlocal accepted
         print()
-        _say("link_confirm", email=email, host=hostname)
+        more = (TEXT["link_organization"].format(organization=organization) if organization else "") + (TEXT["link_shared"] if shared else "")
+        _say("link_confirm", email=email, host=hostname, more=more)
         try:
             answer = input(TEXT["link_question"])
         except (EOFError, KeyboardInterrupt):
