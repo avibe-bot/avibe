@@ -75,8 +75,7 @@ def asks(what, chat, n, words):
 
 
 def waiting(chat):
-    q = s.api(f"sessions/{chat}/queue")
-    return q.get("queue") or q.get("messages") or q.get("items") or []
+    return s.api(f"sessions/{chat}/queue")["queued"]
 
 
 def press_send(what, chat, *words):
