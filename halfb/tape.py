@@ -50,7 +50,7 @@ def _posted(handler):
 rp.Handler.note, rp.Handler.do_POST = _noted, _posted
 rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS|M-[A-Z0-9]+|W-[A-Z0-9]+)")
 MUTED, ENDS = set(), ["{}"]  # W-MUTE…: these end once with words nobody reads; ENDS: the last text where nothing is owed
-CUT = re.compile(r"cut off; no result recorded|interrupted|did not finish|was stopped", re.I)
+CUT = re.compile(r"Not sent: the Avibe service is not running|cut off; no result recorded|interrupted|did not finish|was stopped", re.I)
 CUTS, THERE = [], [lambda word: False]  # what it was told of a send that was cut off; whether the words stand on the page (rows.py)
 COUNTED = []  # how often each CASE-W-… stood in the memory, request by request
 SCRIPT = {}  # CASE-M-…: what the model answers after so many results: ("call", command) or ("text", words); written by rows.py

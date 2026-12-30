@@ -913,6 +913,10 @@ def restarts(s, way):
         first = round(time.time() - t0, 1)
         s.idle(room, 120)
         time.sleep(6)
+        if whole and any("BUSY" in c for c in commands):  # moved aside because he wrote, a command goes on as a Watch and ends later
+            s.until(lambda: all(f"ended-{c}\n" in busy.read_text() for c in commands if "BUSY" in c), 70, f"{name}: the command comes to its end")
+            time.sleep(5)
+            s.idle(room, 120)
         T = told()
         must([sum(w in t.split() for t in T) for w in want] == [1] * len(want), f"{name}: each is answered once {[sum(w in t.split() for t in T) for w in want]}")
         order = [next(i for i, t in enumerate(T) if w in t.split()) for w in want]
@@ -932,7 +936,7 @@ def restarts(s, way):
         table.append((name, *times, first))
         print(f"      {name}: back after {times[0]} s, no answer from the page for {times[1]} s, all told after {first} s | steps {steps(since)}", flush=True)
 
-    def turn(name, kind, k, pace=0.02):
+    def turn(name, kind, k, pace=0.02, alone=False):
         """A Turn of this kind is running, two more words of his wait."""
         since, first = len(tape.SEEN), f"W-{kind}{k}"
         tape.PACE[0] = pace
@@ -942,6 +946,9 @@ def restarts(s, way):
         if kind == "WATCHED":
             s.until(lambda: any(f"DONE-{first}" in t for t in told()), 60, f"{name}: it says that it began")
             s.idle(room)
+            return since, [first], [first]
+        if alone:  # with a word of his waiting a command is moved aside after a few seconds; without one it holds the Turn
+            must(not any(f"DONE-{first}" in t for t in told()), f"{name}: it is still at it")
             return since, [first], [first]
         s.say(room, f"CASE-W-ONE{k} What is the first price?")
         s.say(room, f"CASE-W-TWO{k} And the second?")
@@ -959,8 +966,8 @@ def restarts(s, way):
             must((len(told()), len(tape.SEEN)) == had, f"idle {k}: nobody is woken, nothing is told")
             table.append((f"idle {k}", took, eye.gap(), ""))
             print(f"      idle {k}: back after {took} s, no answer from the page for {eye.gap()} s | {job()}", flush=True)
-        for k, (what, kind, pace) in enumerate((("a command of 30 s", "BUSY", 0.02), ("a command of 55 s", "BUSYL", 0.02), ("an answer of 14 s", "LONGA", 0.1), ("an answer of a minute", "LONGA", 0.5), ("a command in a Watch", "WATCHED", 0.02), ("a second restart while the first one waits", "BUSY", 0.02)), 1):
-            since, words, commands = turn(what, kind, k, pace)
+        for k, (what, kind, pace) in enumerate((("a command of 30 s", "BUSY", 0.02), ("a command of 55 s", "BUSYL", 0.02), ("a command of 55 s, nobody else waits", "BUSYL", 0.02), ("an answer of 14 s", "LONGA", 0.1), ("an answer of a minute", "LONGA", 0.5), ("a command in a Watch", "WATCHED", 0.02), ("a second restart while the first one waits", "BUSY", 0.02)), 1):
+            since, words, commands = turn(what, kind, k, pace, alone="nobody" in what)
             old, eye, all_old = main_pid(), Watcher(), service()
             eye.start()
             t0 = press(way)
@@ -989,7 +996,8 @@ def restarts(s, way):
             if kind == "WATCHED":
                 words.append(f"W-FIN{k}")
             judge(what, words, commands, since, t0, (took, eye.gap()))
-            must(not all_old & service(), f"{what}: no process of before is left")
+            left = all_old & service()
+            must(not left, f"{what}: no process of before is left {[Path(f'/proc/{p}/cmdline').read_bytes().replace(bytes(1), b' ')[-160:] for p in left if runs(p)]}")
             print(f"      his word was taken in {taken} s after the press | {job()}", flush=True)
     elif way == "frozen":
         for k, by in enumerate(("command", "button"), 1):
