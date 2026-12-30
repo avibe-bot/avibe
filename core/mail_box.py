@@ -275,7 +275,49 @@ def shown_names(conn, addresses) -> dict[str, str | None]:
     return {addr: _lookup(addr) for addr in requested}
 
 
-def describe(conn, out, bot, *, own=False, group=None):
+PEOPLE_SHOWN = 50
+
+
+def _contacts(conn, config, bot, words=()) -> dict:
+    """Contacts as a partner reads them. `called` is his own name for them, `note` his own words about them, `display` what they call themselves.
+    `items` are on other Avibes, `people` have an ordinary address, the newest first: with ``words`` whoever has one of them, looked for among all."""
+    origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
+    scope = dict(backend_origin=origin, local_instance_id=local)
+
+    def item(address, state, called, note, goes=False, display=None):
+        said = dict(called=called, note=note, display=display, goes=goes)
+        return dict(address=address, state=state, **{key: value for key, value in said.items() if value})
+
+    writes = conn.scalar(select(names.c.name).where(names.c.bot == bot, names.c.closed_at.is_(None), names.c.writes_from).limit(1)) is not None
+    # `goes`: blocked, and a letter of ours goes there all the same; not where its key has changed too.
+    items = [item(f"{one.name}@{one.row.label}", "blocked" if one.row.blocked_at else one.row.state, one.nickname, one.remark, bool(one.row.blocked_at) and one.row.state == "friend")
+             for one in contacts(conn, scope).values() if one.name]
+    items += [item(json.loads(row.payload_json)["address"], "waiting_for_user", None, None)
+              for row in conn.execute(select(work.c.payload_json).filter_by(**scope, kind="proposal").where(work.c.due_at > mail._now().isoformat()))]
+    items += [item(f"{each['name']}@{entry['avibe']}", "own", each["called"], each["remark"], display=each["display"])
+              for entry in mail_own.listed(conn, scope, {})[0] if entry["state"] == "friend" for each in entry["names"]]
+    people = []
+    if mail_names.outside_released(conn):
+        shut = set(conn.scalars(select(work.c.slot).filter_by(**scope, kind="blocked")))
+        for row in conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**scope, kind=mail_people.KIND).order_by(work.c.created_at.desc(), work.c.id)):
+            data = json.loads(row.payload_json)
+            people.append(item(data["address"], "blocked" if mail_outside.person(row.slot) in shut else "friend", data.get("nickname"), data.get("remark"), display=data.get("name")))
+    if words:
+        there = lambda one: any(word in " ".join(one.get(key, "") for key in ("address", "called", "note", "display")).casefold() for word in words)  # noqa: E731
+        items, people = list(filter(there, items)), list(filter(there, people))
+    more = len(people) - PEOPLE_SHOWN
+    return dict(can_write=writes, items=sorted(items, key=lambda each: each["address"]), **(dict(people=people[:PEOPLE_SHOWN]) if people else {}), **(dict(people_more=more) if more > 0 else {}))
+
+
+def found(conn, bot, words) -> dict | None:
+    """His contacts that have one of the words in their address, his name for them, his note or their own name: for `vibe who --q`."""
+    group: dict = {}
+    describe(conn, {}, bot, group=group, words=words)
+    friends = group.get("friends")
+    return friends if friends and (friends["items"] or friends.get("people")) else None
+
+
+def describe(conn, out, bot, *, own=False, group=None, words=()):
     if not offered(conn):
         return
     from vibe.mailboxes import availability
@@ -287,26 +329,7 @@ def describe(conn, out, bot, *, own=False, group=None):
     except (OSError, ValueError, InstanceAuthorizationError):
         return
     if group is not None:
-        origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
-        rows = conn.exec_driver_sql("""
-            SELECT 'writer', name, NULL, NULL FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
-            UNION ALL
-            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label, nickname, state='friend'
-              FROM mail_friends WHERE backend_origin=? AND local_instance_id=? AND state<>'ended' AND name IS NOT NULL
-                AND added_by IS NOT '@own'
-            UNION ALL
-            SELECT 'waiting_for_user', json_extract(payload_json, '$.address'), NULL, NULL FROM mail_friend_work
-              WHERE backend_origin=? AND local_instance_id=? AND kind='proposal' AND due_at>?
-        """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
-        # `called` is his own name for them, `display` what they call themselves. `goes`: blocked, and a letter of ours goes there all the same; not where its key has changed too.
-        goes = lambda blocked, friend: {"goes": True} if blocked and friend else {}  # noqa: E731
-        items = [dict(address=address, state=state, **({"called": his} if his else {}), **goes(state == "blocked", friend)) for state, address, his, friend in rows if state != "writer"]
-        items += [dict(address=f"{one.name}@{one.row.label}", state="blocked" if one.row.blocked_at else one.row.state, **({"called": one.nickname} if one.nickname else {}), **goes(one.row.blocked_at, one.row.state == "friend"))
-                  for one in contacts(conn, dict(backend_origin=origin, local_instance_id=local)).values() if one.also]
-        items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **{key: each[key] for key in ("called", "display") if each[key]})
-                  for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
-                  for each in entry["names"]]
-        group["friends"] = dict(can_write=any(state == "writer" for state, *_ in rows), items=sorted(items, key=lambda item: item["address"]))
+        group["friends"] = _contacts(conn, config, bot, words)
     from core.mail_exchange_work import registered
 
     label = mail.instance_label(config) + mail_names.address_suffix(conn)

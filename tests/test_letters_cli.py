@@ -755,7 +755,7 @@ def test_who_all_friends_group_states_headings_and_empty():
             "can_write": True,
             "items": [
                 {"address": "qa@harbor", "state": "friend"},
-                {"address": "desk@atlas", "state": "friend", "called": "Atlas"},
+                {"address": "desk@atlas", "state": "friend", "called": "Atlas", "note": "Ask here about \"visas\""},
                 {"address": "lab@nord", "state": "waiting_for_user"},
                 {"address": "mia@quay", "state": "stopped"},
                 {"address": "old@reef", "state": "blocked", "goes": True},
@@ -766,7 +766,7 @@ def test_who_all_friends_group_states_headings_and_empty():
     assert rendered.endswith(
         "Your user's contacts on other Avibes. A letter from one wakes you, and yours goes at once: `vibe send qa@harbor`.\n"
         "  qa@harbor\n"
-        '  desk@atlas  your user calls it "Atlas"\n'
+        '  desk@atlas  your user calls it "Atlas", your user\'s note: "Ask here about \\"visas\\""\n'
         "  lab@nord  proposed, waits for your user\n"
         "  mia@quay  stopped: it has a new key; your user can remove it and add it again\n"
         "  old@reef  blocked by your user, reef is not told; your letter still goes, its answer comes without a notice"

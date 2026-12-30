@@ -328,7 +328,7 @@ class Target:
 
 
 def validate(action, data):
-    keys = {"add": {"address", "name", "confirmed", "letter"}, "answer": {"id", "answer", "confirmed"},
+    keys = {"add": {"address", "name", "remark", "confirmed", "letter"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark", "partner"}, "find": {"address"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
             "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before", "alone"}, "decide": {"id", "answer", "digest", "from"}}.get(action, {"id"})
@@ -440,7 +440,7 @@ def _add_beside(conn, book, name, label, now, *, wrote=None, confirmed=False, **
 def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer | None, same_owner) -> dict:
     now, uid = mail._now(), data.get("id")
     if address := _ordinary(conn, action, data):
-        return mail_people.add(conn, book.scope, address, now, nickname=data.get("name") or None,
+        return mail_people.add(conn, book.scope, address, now, nickname=data.get("name") or None, remark=data.get("remark") or None,
                                name=mail_people.given_name(conn, book.scope, address))
     # He adds whoever wrote this letter. By now somebody else may have that name, or it another key: with a stranger's letter that stands beside it.
     wrote = conn.scalar(select(func.coalesce(mail_peer_refs.c.peer_instance_id, mail_letters.c.peer_instance_id)).select_from(mail_letters.outerjoin(
@@ -449,10 +449,10 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         if not peer or target(conn, book, action, data) != expected:
             raise MailError("changed")
         by = json.loads(_work(conn, book, uid).payload_json)["bot"] if action == "answer" else None
-        book.take_in(conn, peer, expected.name, now, confirmed=data.get("confirmed", False), nickname=data.get("name") or None, same_owner=same_owner, by=by, wrote=wrote)
+        book.take_in(conn, peer, expected.name, now, confirmed=data.get("confirmed", False), nickname=data.get("name") or None, remark=data.get("remark") or None, same_owner=same_owner, by=by, wrote=wrote)
         return _one(conn, book, peer.instance_id, expected.name)
     if action == "add":
-        return _add_beside(conn, book, *_address(data["address"], book.label), now, nickname=data.get("name") or None, wrote=wrote, confirmed=data.get("confirmed", False))
+        return _add_beside(conn, book, *_address(data["address"], book.label), now, nickname=data.get("name") or None, remark=data.get("remark") or None, wrote=wrote, confirmed=data.get("confirmed", False))
     if action == "answer":
         row = _work(conn, book, uid)
         said = json.loads(row.payload_json)

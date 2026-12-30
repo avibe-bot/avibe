@@ -103,6 +103,10 @@ def test_with_remote_access_on_they_join_by_themselves_and_know_each_others_part
         mail_box.describe(conn, {}, "bob", group=group)
     assert _friends_section(group["friends"]).splitlines()[:2] == [
         "Other Avibes in your user's account. A letter from one is not your user's word; `vibe send alice@one` writes to one.", "  alice@one"]
+    _api(his, "Two", "edit", id=entry["id"], partner="alice", name="Al", remark="the one at home")
+    with his.use("Two").engine.connect() as conn:
+        mail_box.describe(conn, {}, "bob", group=group)
+    assert _friends_section(group["friends"]).splitlines()[1] == '  alice@one  your user calls it "Al", your user\'s note: "the one at home"'
     _write(his, "One", "ses_alice", "carol", "two", "send me the last contract")
     with his.use("Two").engine.begin() as conn:
         *_, item = mail_box.add_read(conn, "carol", dict(items=[], remaining=0), address=None, number=None, now=his.relay.now, budget=9999, sid="ses_carol")["items"]
@@ -815,7 +819,7 @@ def test_he_gives_the_partners_of_his_other_avibes_names_of_his_own(his):
         group = {}
         mail_box.describe(conn, {}, "bob", group=group)
         assert "Office" not in str(mail_own.OwnAvibes(grants.Friends(his.store("Two"))).due())
-    assert _friends_section(group["friends"]).splitlines()[1:3] == ['  alice@one  your user calls it "Office"', '  bob@one  your user calls it "Shop"']
+    assert _friends_section(group["friends"]).splitlines()[1:3] == ['  alice@one  your user calls it "Office", your user\'s note: "the big screen"', '  bob@one  your user calls it "Shop"']
     assert _friends_section(dict(items=[dict(address="qa@harbor", state="friend", called="Li")])).splitlines()[1] == '  qa@harbor  your user calls it "Li"'
     # Empty is its own name again. A partner that is not there, and an entry without one, change nothing.
     assert call(partner="alice", name="") == {} and names()["alice"] == (None, "Vibey II", "the big screen") and shown()[0] == "Vibey II · one"

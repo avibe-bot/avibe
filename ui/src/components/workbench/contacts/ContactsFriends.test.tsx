@@ -362,6 +362,10 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.change(within(dialog2).getByLabelText('你怎么称呼它'), {
       target: { value: 'Nimbus 财务' },
     });
+    // The note of 「改名字和备注」, under the same words and by the same rules, saved as he adds.
+    const note = within(dialog2).getByLabelText('备注（可以不写）') as HTMLInputElement;
+    expect(note.maxLength).toBe(200);
+    fireEvent.change(note, { target: { value: ' 帮我们对账 ' } });
     await act(async () => {
       fireEvent.click(within(dialog2).getByRole('button', { name: '加进通讯录' }));
       await Promise.resolve();
@@ -372,6 +376,7 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.getByRole('heading', { name: 'Nimbus 财务' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '改名字和备注' })).toBeTruthy();
     expect(server.getState().friends.map((f) => f.address)).toEqual(['books@nimbus', 'qa@harbor']);
+    expect(server.getState().friends[0].remark).toBe('帮我们对账');
   });
 
   it('never leaks a late add-friend confirm or late ok onto a reopened dialog or different address (#1)', async () => {

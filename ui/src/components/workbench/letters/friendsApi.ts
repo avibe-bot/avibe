@@ -543,8 +543,8 @@ export function createFriendsClient() {
       postParsed('/api/mail/friends/find', { address }, parseFriendFindResult, signal),
     /** It is there at once, whatever kind of address it is: nobody is asked, and nobody is told. `letter`: the one whose writer he adds, for by
      *  now somebody else may have that name. */
-    addFriend: ({ address, name, confirmed, letter }: { address: string; name?: string; confirmed?: boolean; letter?: string }) =>
-      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}), ...(confirmed ? { confirmed: true } : {}), ...(letter ? { letter } : {}) }, parseLetterFriend),
+    addFriend: ({ address, name, remark, confirmed, letter }: { address: string; name?: string; remark?: string; confirmed?: boolean; letter?: string }) =>
+      postParsed('/api/mail/friends/add', { address, ...(name ? { name } : {}), ...(remark ? { remark } : {}), ...(confirmed ? { confirmed: true } : {}), ...(letter ? { letter } : {}) }, parseLetterFriend),
     /** `partner`: of an Avibe of his own the one that he means, by the name it writes from. */
     editFriend: ({ id, name, remark, partner }: { id: string; name?: string; remark?: string; partner?: string }) =>
       postParsed(
