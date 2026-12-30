@@ -119,7 +119,7 @@ export class VoiceRealtimeSession {
   private readonly options: VoiceRealtimeOptions;
   private readonly openSocket: NonNullable<VoiceRealtimeOptions['openSocket']>;
   private socket: AvibeWebSocket | null = null;
-  private ready = false;
+  private startSent = false;
   private finished = false;
   private aborted = false;
   private startPromise: Promise<void> | null = null;
@@ -195,7 +195,6 @@ export class VoiceRealtimeSession {
       readyListener = (event: unknown) => {
         const message = parseVoiceRealtimeMessage((event as MessageEvent).data);
         if (!message || message.type !== 'ready') return;
-        this.ready = true;
         if (readyListener) socket.removeEventListener('message', readyListener);
         readyListener = null;
         this.options.onReady?.();
@@ -210,6 +209,7 @@ export class VoiceRealtimeSession {
       await waitWithTimeout(openPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
       const { reply, userPrevious, vocabulary } = await contextPromise;
       if (this.aborted) throw asError('realtime_aborted');
+      if (!voiceSendAllowed()) throw asError('realtime_consent_withdrawn');
       socket.send(JSON.stringify({
         type: 'start',
         before: this.options.before,
@@ -221,10 +221,12 @@ export class VoiceRealtimeSession {
           ? { user_previous: userPrevious }
           : {}),
       }));
+      // Pipeline buffered audio right after `start` rather than waiting an extra client <-> cloud
+      // round-trip for `ready`: avibe.bot buffers post-start frames until upstream ASR opens.
+      this.startSent = true;
+      this.flushPendingAudio();
       await waitWithTimeout(readyPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
-      while (this.pendingAudio.length > 0 && this.socket?.readyState === WebSocket.OPEN) {
-        this.socket.send(JSON.stringify({ type: 'audio', audio: this.pendingAudio.shift() }));
-      }
+      this.flushPendingAudio();
     } catch (error) {
       // A socket that never became ready may have been refused for its token: the next one
       // (and the HTTP fallback) gets a fresh token instead of riding the same one again.
@@ -251,6 +253,23 @@ export class VoiceRealtimeSession {
     }
   }
 
+  private flushPendingAudio(): void {
+    while (this.pendingAudio.length > 0 && this.socket?.readyState === WebSocket.OPEN) {
+      if (this.aborted || this.finished || this.terminalError) return;
+      if (!voiceSendAllowed()) {
+        this.fail(asError('realtime_consent_withdrawn'));
+        return;
+      }
+      const frame = this.pendingAudio.shift()!;
+      try {
+        this.socket.send(JSON.stringify({ type: 'audio', audio: frame }));
+      } catch {
+        this.rejectFinal(asError('realtime_socket_error'));
+        return;
+      }
+    }
+  }
+
   sendPcm(samples: Int16Array<ArrayBuffer>): boolean {
     if (this.finished || this.aborted || this.terminalError) {
       return false;
@@ -262,7 +281,7 @@ export class VoiceRealtimeSession {
       return false;
     }
     const audio = encodeVoiceRealtimePcm(samples);
-    if (!this.ready || this.socket?.readyState !== WebSocket.OPEN) {
+    if (!this.startSent || this.socket?.readyState !== WebSocket.OPEN) {
       if (this.pendingAudio.length >= MAX_PENDING_AUDIO_FRAMES) return false;
       this.pendingAudio.push(audio);
       return true;

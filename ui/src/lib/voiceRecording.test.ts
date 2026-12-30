@@ -13,6 +13,7 @@ import {
   voicePcmWorkletSource,
   voiceWavMaxSamples,
   VoiceRecordingPipeline,
+  type VoicePcmCaptureFactory,
   type VoiceRecordingPipelineOptions,
 } from './voiceRecording';
 import { VOICE_RECORDER_SILENT_MS } from './voiceRecorderFallback';
@@ -1723,5 +1724,61 @@ describe('isVoiceControlDisabled', () => {
   it('requires explicit discard before a retained recording can be replaced', () => {
     expect(isVoiceControlDisabled(false, false, false, true)).toBe(true);
     expect(isVoiceControlDisabled(false, true, false, true)).toBe(false);
+  });
+});
+
+describe('VoiceRecordingPipeline progressive fallback', () => {
+  it('slices buffered PCM into 15 s WAV segments on fallback and preserves exact sample order with overlap', async () => {
+    let handlers!: Parameters<VoicePcmCaptureFactory>[3];
+    const emitted: Array<{ blob: Blob; durationMs: number; overlapMs?: number; final: boolean }> = [];
+    const pipeline = new VoiceRecordingPipeline({
+      stream: { getTracks: () => [] } as unknown as MediaStream,
+      segmentMs: 60_000,
+      overlapMs: 500,
+      createCapture: (_stream, _rate, _segmentSamples, nextHandlers) => {
+        handlers = nextHandlers;
+        return {
+          start: async () => undefined,
+          stop: () => handlers.onStopped(),
+        };
+      },
+      onSegment: (blob, metadata) => {
+        emitted.push({ blob, ...metadata });
+      },
+      onStopped: () => undefined,
+    });
+
+    await pipeline.start();
+    // Feed 36 seconds of tagged 16 kHz PCM (still below 60 s -> zero segments emitted yet).
+    for (let second = 0; second < 36; second += 1) {
+      handlers.onSamples(new Int16Array(16_000).fill(second + 1));
+    }
+    expect(emitted).toHaveLength(0);
+
+    // Realtime drops permanently -> switch to 15 s progressive fallback and flush immediately:
+    //   seg 0: 0..15s (15s, no overlap)
+    //   seg 1: 14.5..29.5s (15s, 500ms overlap)
+    //   seg 2: 29..36s (7s, 500ms overlap, >= 5s min -> flushed immediately)
+    pipeline.enableProgressiveFallback(15_000);
+    expect(emitted.map(({ durationMs, overlapMs, final }) => ({ durationMs, overlapMs, final }))).toEqual([
+      { durationMs: 15_000, overlapMs: undefined, final: false },
+      { durationMs: 15_000, overlapMs: 500, final: false },
+      { durationMs: 7_000, overlapMs: 500, final: false },
+    ]);
+    // Verify boundary sample values in segment 1's overlap and body (WAV header is 44 bytes).
+    const seg1 = new Int16Array((await emitted[1]!.blob.arrayBuffer()).slice(44));
+    expect(seg1[0]).toBe(15); // 14.5s..15.0s carries second 15
+    expect(seg1[8_000]).toBe(16); // 15.0s starts second 16
+
+    // Continued recording emits every 15 s (14.5 s fresh + 0.5 s overlap = 15 s).
+    for (let second = 36; second < 52; second += 1) {
+      handlers.onSamples(new Int16Array(16_000).fill(second + 1));
+    }
+    expect(emitted).toHaveLength(4);
+    expect(emitted[3]).toMatchObject({ durationMs: 15_000, overlapMs: 500, final: false });
+
+    pipeline.finish();
+    expect(emitted).toHaveLength(5);
+    expect(emitted[4]).toMatchObject({ durationMs: 2_000, overlapMs: 500, final: true });
   });
 });

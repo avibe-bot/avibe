@@ -2036,6 +2036,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     context: () => readVoiceContext?.(),
     keep: () => (voiceKeepTarget ? { target: voiceKeepTarget } : null),
     holdSurface: 'composer',
+    isolateLiveState: true,
   });
   const holdBusy = hold.phase !== 'idle';
   const holdPhaseRef = useLatestRef(hold.phase);
@@ -2079,7 +2080,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     : placeholder ?? t('chat.compose.placeholder');
   const holdTarget: VoiceTarget = voiceTarget ?? { name: '', title: t('voice.composer.toHere') };
   const putHeardInDraft = () => {
-    const heard = hold.text.trim();
+    const heard = (hold.liveStore?.getSnapshot().text ?? hold.text).trim();
     if (!heard) return;
     appendToDraft(heard);
     hold.discard();
@@ -2936,8 +2937,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       over={hold.over}
       seconds={hold.seconds}
       level={hold.level}
+      liveStore={hold.liveStore}
       starting={hold.micStarting}
-      canSend={Boolean(hold.text.trim())}
+      canSend={Boolean((hold.liveStore?.getSnapshot().text ?? hold.text).trim())}
       onSendLocked={hold.sendLocked ?? hold.sendInterrupted}
       onOverlayError={hold.discard}
     />

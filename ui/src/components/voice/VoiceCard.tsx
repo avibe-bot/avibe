@@ -92,10 +92,14 @@ export function VoiceCard({
   const running = phase === 'starting' || phase === 'listening' || phase === 'recording' || armed || locked;
   const nearCap = locked && seconds >= LOCKED_WARN_SECONDS;
   // Keep the newest words in view while they arrive (once the take is over the reader scrolls),
-  // and fade the top edge only when there is more above.
+  // and fade the top edge only when there is more above. Skip layout reads while empty.
   useLayoutEffect(() => {
     const node = scroller.current;
     if (!node) return;
+    if (!text && !stash && !long) {
+      if (fade.current) fade.current.hidden = true;
+      return;
+    }
     if (running) node.scrollTop = node.scrollHeight;
     if (fade.current) fade.current.hidden = !long && node.scrollHeight <= node.clientHeight + 1;
   }, [long, running, text, stash]);
@@ -124,7 +128,7 @@ export function VoiceCard({
       <div className="voice-card-halo" aria-hidden="true" />
       <div
         className={clsx(
-          'flex w-full flex-col gap-3 rounded-3xl border bg-surface p-4 transition',
+          'flex w-full flex-col gap-3 rounded-3xl border bg-surface p-4 transition-colors',
           armed && 'border-destructive/40',
           (interrupted || nearCap) && 'border-gold/45',
           // Listening / locked, the card is floating and live at once: both shadows.
@@ -277,7 +281,7 @@ export function VoiceCancelTarget({ armed, hint }: { armed: boolean; hint?: Reac
       <div className="flex flex-col items-center gap-2">
         <span
           className={clsx(
-            'grid size-14 place-items-center rounded-full border transition',
+            'grid size-14 place-items-center rounded-full border transition-[transform,background-color,border-color,color,box-shadow]',
             armed ? 'scale-110 border-destructive bg-destructive text-primary-foreground shadow-elevation-2' : 'border-edge bg-field text-muted',
           )}
         >

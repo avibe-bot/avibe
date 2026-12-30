@@ -196,7 +196,7 @@ export function VoiceArcOverlay({
                     <VoiceTargetHalo />
                     <span
                       className={clsx(
-                        'voice-target-disc voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none transition duration-150',
+                        'voice-target-disc voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none transition-[transform,background-color,border-color,color,box-shadow] duration-150',
                         nearCap
                           ? 'voice-target-disc-warn text-gold-ink'
                           : 'voice-target-disc-send text-mint-ink',
@@ -242,7 +242,7 @@ export function VoiceArcOverlay({
               const editDisabled = interrupted && key === 'edit' && !heard;
 
               const faceClass = clsx(
-                'voice-target-disc relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none transition duration-150',
+                'voice-target-disc relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none transition-[transform,background-color,border-color,color,box-shadow] duration-150',
                 isTapMode && 'voice-target-snap',
                 active
                   ? key === 'cancel'

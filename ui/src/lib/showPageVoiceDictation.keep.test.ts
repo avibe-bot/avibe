@@ -22,6 +22,13 @@ import { finalizeVoiceDictation, VoiceTranscriptionError } from './voiceTranscri
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 const idle = () => new Promise((resolve) => setTimeout(resolve, 30));
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((nextResolve) => {
+    resolve = nextResolve;
+  });
+  return { promise, resolve };
+};
 const testDictations = new Set<ShowPageVoiceDictation>();
 
 const harness = (options: {
@@ -337,21 +344,52 @@ describe('ShowPageVoiceDictation says when live recognition is not working', () 
     for (let elapsed = 0; elapsed < ms; elapsed += VOICE_LEVEL_INTERVAL_MS) pipeline.onLevel?.(rms);
   };
 
-  it('takes speech that brings no live preview as a realtime path that is not working, and goes on over HTTP', async () => {
+  it('takes speech that brings no live preview after realtime is active as stalled, and switches to progressive HTTP', async () => {
     setLocalSnapshotPrincipal(null);
     const onLiveChange = vi.fn();
-    const take = harness({ onLiveChange });
-    await take.dictation.start();
-    take.pipeline().onSegment(new Blob(['minute'], { type: 'audio/wav' }), { durationMs: 60_000, final: false });
-    expect(take.enqueued).toEqual([]);
+    const enableProgressiveFallback = vi.fn();
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const enqueued: number[] = [];
+    const realtimeAbort = vi.fn();
+    const startReady = deferred<void>();
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      onLiveChange,
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: () => ({
+        start: () => startReady.promise,
+        sendPcm: vi.fn(() => true),
+        finish: async () => ({ text: 'unused', cleanup: 'success' as const }),
+        abort: realtimeAbort,
+      }),
+      createQueue: () => ({ enqueue: async (segment) => { enqueued.push(segment.sequence); } }),
+      createPipeline: (pipelineOptions) => {
+        pipeline = pipelineOptions;
+        return { start: async () => true, abort: vi.fn(), finish: vi.fn(), enableProgressiveFallback };
+      },
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    pipeline.onSegment(new Blob(['minute'], { type: 'audio/wav' }), { durationMs: 60_000, final: false });
 
-    // Four seconds of speech with no preview: not after three and a half, but after four.
-    speak(take.pipeline(), 3_500);
+    // Speech while the WebSocket handshake is still connecting must never trip the liveness cutoff.
+    speak(pipeline, 7_000);
     expect(onLiveChange).not.toHaveBeenCalled();
-    speak(take.pipeline(), 600);
+    expect(realtimeAbort).not.toHaveBeenCalled();
+
+    // Once realtime becomes active, 5.5 s without preview waits; crossing 6 s switches to HTTP fallback.
+    startReady.resolve(undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    speak(pipeline, 5_500);
+    expect(onLiveChange).not.toHaveBeenCalled();
+    speak(pipeline, 600);
     expect(onLiveChange).toHaveBeenCalledWith(false);
-    expect(take.realtimeAbort).toHaveBeenCalled();
-    expect(take.enqueued).toEqual([0]);
+    expect(realtimeAbort).toHaveBeenCalledOnce();
+    expect(enableProgressiveFallback).toHaveBeenCalledOnce();
+    expect(enqueued).toEqual([0]);
   });
 
   it('keeps waiting on a realtime path whose previews come, and through silence', async () => {
@@ -368,13 +406,121 @@ describe('ShowPageVoiceDictation says when live recognition is not working', () 
     expect(take.realtimeAbort).not.toHaveBeenCalled();
   });
 
-  it('says so at once when the realtime path fails', async () => {
+  it('reconnects once on a transient socket drop, replays buffered PCM from frame 0 without duplicating, and falls back if the retry also fails', async () => {
     setLocalSnapshotPrincipal(null);
+    noteVoiceStatus({ available: true, consent: 'granted' });
     const onLiveChange = vi.fn();
-    const take = harness({ onLiveChange });
-    await take.dictation.start();
-    take.realtime().onError?.(new Error('realtime_closed'));
-    expect(onLiveChange).toHaveBeenCalledWith(false);
+    const enableProgressiveFallback = vi.fn();
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const sessions: Array<{
+      options: VoiceRealtimeOptions;
+      sent: Int16Array[];
+      abort: ReturnType<typeof vi.fn>;
+    }> = [];
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        const sent: Int16Array[] = [];
+        const abort = vi.fn();
+        sessions.push({ options, sent, abort });
+        return {
+          start: async () => undefined,
+          sendPcm: vi.fn((samples: Int16Array) => {
+            sent.push(samples);
+            return true;
+          }),
+          finish: async () => ({ text: 'reconnected words', cleanup: 'success' as const }),
+          abort,
+        };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (pipelineOptions) => {
+        pipeline = pipelineOptions;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          enableProgressiveFallback,
+          finish: () => {
+            pipeline.onSegment(new Blob(['tail'], { type: 'audio/wav' }), { durationMs: 2_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 1 });
+          },
+        };
+      },
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+
+    // Frame 0 (touch-down audio) and frame 1 reach attempt #1 before it drops.
+    const f0 = new Int16Array(1_600).fill(500);
+    const f1 = new Int16Array(1_600).fill(600);
+    const f2 = new Int16Array(1_600).fill(700);
+    pipeline.onPcm?.(f0);
+    pipeline.onPcm?.(f1);
+    expect(sessions).toHaveLength(1);
+
+    // Transient drop on attempt #1 -> silent single reconnect replaying f0, f1 in exact order.
+    sessions[0]!.options.onError?.(new Error('realtime_closed'));
+    expect(onLiveChange).not.toHaveBeenCalled();
+    expect(enableProgressiveFallback).not.toHaveBeenCalled();
+    expect(sessions).toHaveLength(2);
+    expect(sessions[1]!.sent).toEqual([f0, f1]);
+
+    // Live frame 2 goes only to attempt #2 after replay, never duplicated.
+    pipeline.onPcm?.(f2);
+    expect(sessions[1]!.sent).toEqual([f0, f1, f2]);
+
+    // Stale error from attempt #1 is ignored; preview and finish succeed on attempt #2.
+    sessions[0]!.options.onError?.(new Error('realtime_closed'));
+    expect(onLiveChange).not.toHaveBeenCalled();
+    sessions[1]!.options.onPreview?.({ text: 'reconnected', stash: '' });
+    dictation.finish();
+    await expect(dictation.done).resolves.toBe('reconnected words');
+    expect(dictation.metrics()).toMatchObject({
+      realtime: true,
+      firstPreviewMs: expect.any(Number),
+      stopToFinalMs: expect.any(Number),
+    });
+
+    // If the retry ALSO fails, live mode ends at once and progressive HTTP fallback activates.
+    const onLiveChange2 = vi.fn();
+    const enableProgressiveFallback2 = vi.fn();
+    const sessions2: VoiceRealtimeOptions[] = [];
+    const d2 = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange: onLiveChange2 }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        sessions2.push(options);
+        return { start: async () => undefined, sendPcm: vi.fn(() => true), finish: vi.fn(), abort: vi.fn() };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn(), enableProgressiveFallback: enableProgressiveFallback2 }),
+    });
+    testDictations.add(d2);
+    await d2.start();
+    sessions2[0]!.onError?.(new Error('realtime_closed'));
+    expect(onLiveChange2).not.toHaveBeenCalled();
+    sessions2[1]!.onError?.(new Error('realtime_closed'));
+    expect(onLiveChange2).toHaveBeenCalledExactlyOnceWith(false);
+    expect(enableProgressiveFallback2).toHaveBeenCalledOnce();
+  });
+
+  it('never reconnects after cancel (abort or shelve) or consent withdrawal', async () => {
+    setLocalSnapshotPrincipal(null);
+    noteVoiceStatus({ available: true, consent: 'granted' });
+    const sessions: VoiceRealtimeOptions[] = [];
+    const d = new ShowPageVoiceDictation({ before: '', after: '' }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        sessions.push(options);
+        return { start: async () => undefined, sendPcm: vi.fn(() => true), finish: vi.fn(), abort: vi.fn() };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn() }),
+    });
+    testDictations.add(d);
+    await d.start();
+    d.shelve();
+    sessions[0]!.onError?.(new Error('realtime_closed'));
+    expect(sessions).toHaveLength(1);
   });
 });
 
