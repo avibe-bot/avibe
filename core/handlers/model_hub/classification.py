@@ -98,6 +98,21 @@ MODEL_UNAVAILABLE_CODES = frozenset({"model_not_found", "unknown_model"})
 # The kind of a 404, as providers and relays spell it. It does not say what was not found.
 _NOT_FOUND_KIND = re.compile(r"(?:resource[_ -]?)?not[_ -]?found(?:[_ -]?error)?")
 
+# Providers and gateways that call a model they do not serve a bad request say so only in words. These are statements
+# about the requested model (``\0``, its quotes taken off) that open the answer: neither a word such as "unsupported"
+# near its name nor the person's own text, which a provider may quote further on.
+_MODEL_MISSING_WORDS = re.compile(
+    r"(?:(?:the )?(?:requested )?model:? |the )?\0(?: model)? (?:is |was )?(?:(?:not found|not exist|does not exist|cannot be resolved|"
+    r"not supported (?:by any configured account|when using codex with a chatgpt account))\b|not a valid model(?: id)?\W*$)"
+    r"|(?:no such|unknown|invalid|not found the|no available (?:channel|account)s? for) model:? \0(?:\W*$|[.,;(]| (?:or|under) )"
+    r"|no endpoints found for \0\W*$"  # Not "... that support tool use": there the model is served.
+)
+# The whole answer of DeepSeek and Alibaba, SiliconFlow and Zhipu, which do not repeat the name.
+_MODEL_MISSING_ANSWER = re.compile(
+    r"model not exist\.?|model does not exist\. please check it carefully\.?|"
+    r"(?:\[1211\]\[)?模型不存在，请检查模型代码。?(?:\](?:\[\w+\])?)?"
+)
+
 
 @dataclass(frozen=True)
 class _MachineErrorRule:
@@ -289,6 +304,22 @@ def names_model_refusal(outcome: RawCallOutcome) -> bool:
     )
 
 
+def _words_say_the_model_is_missing(outcome: RawCallOutcome) -> bool:
+    """Whether a request error states in words that this very model is not served, and no code of it says otherwise."""
+
+    if outcome.http_status not in (400, 404, 422) or not all(
+        code in ("invalid_request_error", "invalidparameter") or code.isdigit() or _NOT_FOUND_KIND.fullmatch(code)
+        for code in machine_error_codes(outcome)
+    ):
+        return False
+    said = " ".join(re.sub("[\"'`“”‘’\0]", "", outcome.upstream_detail or "").casefold().split())
+    if _MODEL_MISSING_ANSWER.fullmatch(said):
+        return True
+    model = re.escape((outcome.model_id or "").casefold())
+    # The name as a whole: not the "gpt-5" in "gpt-5.2", nor the free variant "...:free" of it.
+    return bool(model) and bool(_MODEL_MISSING_WORDS.match(re.sub(rf"(?<![\w./:-]){model}(?![\w/:-]|\.\w)", "\0", said)))
+
+
 def _model_is_what_was_not_found(outcome: RawCallOutcome) -> bool:
     """A 404 can also mean a file, a container, a thread or an earlier response, and says so in a code of its own or
     only in its text. It means the model when nothing but "not found" is coded and the text names this very model."""
@@ -365,7 +396,9 @@ def _classify_unstreamed(
     # Signed machine-code rows precede every transport and status heuristic,
     # except that a status clearing the request outranks the request family.
     before_output = outcome.kind is RawOutcomeKind.HTTP_ERROR and not outcome.stream_started
-    unoffered = before_output and (machine_codes_name_model(outcome) or _model_is_what_was_not_found(outcome))
+    unoffered = before_output and (
+        machine_codes_name_model(outcome) or _model_is_what_was_not_found(outcome) or _words_say_the_model_is_missing(outcome)
+    )
     for code in machine_error_codes(outcome):
         machine_row = _MACHINE_ERROR_TAXONOMY.get(code)
         if machine_row is None:
