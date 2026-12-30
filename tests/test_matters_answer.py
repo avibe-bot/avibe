@@ -153,6 +153,20 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
     await takes(engine, wakes[-1], 'turn_more')
     monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
     assert await asked() == once
+    with engine.begin() as conn:
+        matters.wait(conn, PERSON, 'voice', {'after': ref, 'message': 'read it out slowly'}, datetime.now(timezone.utc))
+    assert await asked() == once  # Written anew, and he has not written since.
+    _say(owner, here, 'And that', 'that')
+    await takes(engine, wakes[-1], 'turn_that')
+    assert [line.count('after') for _, line in await asked()] == [2, 1]
+    with engine.begin() as conn:  # And it leaves nothing behind.
+        def left():
+            return conn.exec_driver_sql("SELECT record_key FROM runtime_records WHERE record_type = 'wait_asked' ORDER BY 1").scalars().all()
+        assert left() == [f'{PERSON}:cards', f'{PERSON}:voice']
+        matters.wait(conn, PERSON, 'cards', None, datetime.now(timezone.utc))
+        assert left() == [f'{PERSON}:voice']
+        matters.session_ended(conn, PERSON, how='reset')
+        assert left() == []
 
 
 @pytest.mark.parametrize('portion', [1, 3, 50])
@@ -201,6 +215,9 @@ async def test_a_look_has_a_bound_however_much_was_written(talk, here, turn, mon
         conn.exec_driver_sql("UPDATE messages SET created_at = '2026-01-01T00:00:00.000000Z' WHERE id = ?", (row['id'],))
     waits(engine, ref)
     before = work(look)[1]
+    with engine.begin() as conn:  # All it was ever told of its matters.
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, source_kind, source_actor, session_id, created_at, updated_at, metadata_json) "
+                             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) SELECT 'told_' || i, 'agent_run', 'succeeded', 'callback', 'matter', ?, '2026-02-01', '2026-02-01', '{\"matter\": {\"waits\": [{\"name\": \"cards\"}]}}' FROM n", (PERSON,))
     fill('his_old_', '2026-02-01T00:00:00.000000Z', 4000, {})
     found, steps = work(look)
     assert found == 0 and steps <= before  # Not one step more: the seek begins at the wait.
@@ -264,8 +281,8 @@ async def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
         conn.execute(text(matters.ROWS_OF_A_ROOM), dict(room='r', at='a', last='z', heard='topic:')).all()
         plans = [[row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)] for statement, parameters in list(asked)]
     waiting, words = plans
-    assert not [step for step in waiting + words if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN n', 'SCAN h') and ' e VIRTUAL TABLE' not in step], plans
-    assert any('ix_agent_runs_source_session (source_kind=? AND session_id=? AND source_actor=?)' in step for step in waiting), waiting
+    assert not [step for step in waiting + words if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN h') and ' e VIRTUAL TABLE' not in step], plans
+    assert any('SEARCH r USING INDEX sqlite_autoindex_runtime_records_1 (id=?)' in step for step in waiting), waiting
     assert any('ix_messages_session_type_created_id (session_id=? AND type=? AND (created_at,id)>(?,?))' in step for step in words), words
 
 

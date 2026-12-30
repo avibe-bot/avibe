@@ -273,6 +273,7 @@ def wait(conn: Connection, session_id: str, name: Any, plan: Any, now: datetime,
     old = next((row for row in waits(conn, session_id) if row["key"] == key), None)
     if plan is None:
         conn.execute(sql("DELETE FROM session_waits WHERE session_id = :sid AND key = :key AND heard IS NULL"), {"sid": session_id, "key": key})
+        conn.execute(sql("DELETE FROM runtime_records WHERE id = :id"), {"id": f"{_ASKED}{session_id}:{key}"})
         return
     if not isinstance(plan, Mapping):
         raise NotKept("write what it waits for and your message")
@@ -537,6 +538,7 @@ def session_ended(conn: Connection, session_id: str, *, how: str = "gone") -> No
                   datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
     for table in ("session_waits", "session_matters", "matter_news"):
         conn.execute(sql(f"DELETE FROM {table} WHERE session_id = :sid"), {"sid": session_id})
+    conn.execute(sql("DELETE FROM runtime_records WHERE id >= :first AND id < :behind"), {"first": f"{_ASKED}{session_id}:", "behind": f"{_ASKED}{session_id};"})
 
 
 #: Matters somebody waits for and whose maker was not asked yet, with how many of his Turns have ended since he last changed the
@@ -628,15 +630,14 @@ def waits_on_the_page(conn: Connection, session_id: str) -> list[dict[str, Any]]
     return found
 
 
-#: Waits for the user's answer that stand, of Sessions that are there, and that were not asked about. Whether one was is what the
-#: input that asked says, so a wait written anew counts anew.
+#: That a wait was asked about: one row for each, found by its Session and its key. It names when the wait was written, so one
+#: written anew counts anew.
+_ASKED = "wait_asked:"
+#: Waits for the user's answer that stand, of Sessions that are there, and that were not asked about.
 WAITS_FOR_HIM = (
     "SELECT w.* FROM session_waits w CROSS JOIN agent_sessions s ON s.id = w.session_id LEFT JOIN agents a ON a.id = s.agent_id "
     f"WHERE w.on_number IS NOT NULL AND w.came_with IS NULL AND w.heard IS NULL AND w.session_id = coalesce(:sid, w.session_id) AND {_THERE} "
-    "AND NOT EXISTS (SELECT 1 FROM matter_news n CROSS JOIN json_each(n.facts_json, '$.waits') e WHERE n.session_id = w.session_id "
-    " AND json_extract(e.value, '$.key') = w.key AND json_extract(e.value, '$.since') = w.written_at) "
-    "AND NOT EXISTS (SELECT 1 FROM agent_runs r CROSS JOIN json_each(r.metadata_json, '$.matter.waits') e WHERE r.source_kind = 'callback' AND r.session_id = w.session_id "
-    " AND r.source_actor = 'matter' AND json_extract(e.value, '$.key') = w.key AND json_extract(e.value, '$.since') = w.written_at) "
+    f"AND NOT EXISTS (SELECT 1 FROM runtime_records r WHERE r.id = '{_ASKED}' || w.session_id || ':' || w.key AND json_extract(r.payload_json, '$.since') = w.written_at) "
     "ORDER BY w.written_at, w.key")
 
 
@@ -666,9 +667,16 @@ def ask_whether_it_came(conn: Connection, session_id: str, now: datetime) -> Non
     """One question for all of them. Its own ``message`` is not told: it was written for when he has answered, and would read as if he had."""
     due = he_wrote_since(conn, now, session_id)  # Its own alone: this runs while the writer's lock is held.
     due = [row for row in due if row["authority_json"] == due[0]["authority_json"]]  # Others come with the next look, each with its own rights.
-    if due:
-        _tell(conn, session_id, {"kind": "his", "waits": [{"key": row["key"], "since": row["written_at"], "name": row["name"], "address": row["address"]} for row in due],
-                                 "authority_json": due[0]["authority_json"]}, now.isoformat(timespec="milliseconds"))
+    if not due:
+        return
+    stamp = now.isoformat(timespec="milliseconds")
+    _tell(conn, session_id, {"kind": "his", "waits": [{"name": row["name"], "address": row["address"]} for row in due], "authority_json": due[0]["authority_json"]}, stamp)
+    for row in due:
+        asked = f"{session_id}:{row['key']}"
+        conn.execute(sql(
+            "INSERT INTO runtime_records(id, record_type, record_key, payload_json, created_at, updated_at) VALUES (:id, 'wait_asked', :key, :payload, :at, :at) "
+            "ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at"),
+            {"id": _ASKED + asked, "key": asked, "payload": json.dumps({"since": row["written_at"]}), "at": stamp})
 
 
 def makers(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> list[tuple[str, str, bool]]:
