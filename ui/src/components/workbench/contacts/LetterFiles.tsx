@@ -2,8 +2,10 @@
 // saved, and never opens here: anybody can write to this address. It all stands on the letter's paper, under a
 // hairline: the rows have no box of their own (no card inside a card), and pictures stand side by side where they fit.
 import { useEffect, useState } from 'react';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
-import { CloudDownload } from 'lucide-react';
+import clsx from 'clsx';
+import { CloudDownload, FileX } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { ChatImage } from '@/components/ui/chat-image';
@@ -27,6 +29,8 @@ export interface LetterFilesProps {
   veiled?: boolean;
   /** 1-based positions of pictures already drawn inline in formatted mail HTML (never duplicated as thumbnails). */
   inText?: ReadonlySet<number>;
+  /** The letter is one of ours to another Avibe: a file whose bytes are not kept here is still where the partner had it, not lost. */
+  ours?: boolean;
   /** E19: list every file by name and size under the letter, including pictures and inline images. */
   listEveryFile?: boolean;
   /** Files too large for the letter, that are not here. */
@@ -40,6 +44,7 @@ export function LetterFiles({
   files,
   veiled = false,
   inText,
+  ours = false,
   listEveryFile = false,
   later = [],
   until = null,
@@ -68,7 +73,7 @@ export function LetterFiles({
           </div>
         ) : null}
         {rows.map((file, index) => (
-          <Row key={file.id ?? `${index}:${file.name}`} file={file} />
+          <Row key={file.id ?? `${index}:${file.name}`} file={file} ours={ours} />
         ))}
         {later.length > 0 ? <Later later={later} until={until} letterId={letterId} onChanged={onChanged} /> : null}
       </div>
@@ -85,6 +90,21 @@ function metaLine({ name, size }: LargeFile) {
 /** How much of it is here, in hundredths. Never all of it before it stands there. */
 const fetched = ({ here = 0, size }: LargeFile) => Math.min(99, Math.floor((here / Math.max(size, 1)) * 100));
 
+/** Why it is not fetched, or not now: a line of its own under the name, for it is about this file alone. */
+function whyNot(file: LargeFile, t: TFunction): string | null {
+  const { state, need, noRoom } = file;
+  if (stopped(file)) return t('contacts.mailFriends.paper.fetchRests', { part: fetched(file) });
+  if (state === 'no_room') return t('contacts.mailFriends.paper.noRoom', { size: formatBytes(need) });
+  if (state === 'gone') return t(noRoom ? 'contacts.mailFriends.paper.goneNoRoom' : 'contacts.mailFriends.paper.fetchGone');
+  if (state === 'again') return t('contacts.mailFriends.paper.sendAgain');
+  return state === 'program' ? t('contacts.mailFriends.paper.program') : null;
+}
+
+/** Under way, but nothing moves. It goes on by itself. */
+const stopped = ({ state, rests }: LargeFile) => state === 'coming' && rests === true;
+
+const never = ({ state }: LargeFile) => state === 'gone' || state === 'again' || state === 'program';
+
 const DAY = 86_400_000;
 const LOOK_AGAIN = 3000;
 
@@ -97,7 +117,8 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
   const [failed, setFailed] = useState(false);
   const [openedAt] = useState(() => Date.now());
   const rows = later.map((file) => (file.state === 'waits' && since.includes(file.n) ? { ...file, state: 'coming' as const } : file));
-  const coming = rows.some((file) => file.state === 'coming');
+  // Where nothing moves, the page's own reading now and then is enough.
+  const coming = rows.some((file) => file.state === 'coming' && !stopped(file));
 
   useEffect(() => {
     if (!coming || !onChanged) return;
@@ -125,20 +146,24 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
     <>
       {rows.map((file) => (
         <div key={file.n} data-large-file={file.state} className="my-1 flex min-w-0 items-center gap-3">
-          <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-field text-muted">
-            <CloudDownload aria-hidden="true" className="size-5" />
+          {/* What will not be fetched looks like a file that stayed behind, and offers nothing. */}
+          <span className={clsx('grid size-10 shrink-0 place-items-center rounded-lg text-muted', never(file) ? 'border border-dashed border-border-strong' : 'bg-field')}>
+            {never(file) ? <FileX aria-hidden="true" className="size-5" /> : <CloudDownload aria-hidden="true" className="size-5" />}
           </span>
           <span className="flex min-w-0 flex-1 flex-col">
-            <bdi className="truncate text-[13px] font-semibold text-foreground">{sanitizeDisplayText(file.name)}</bdi>
+            <bdi className={clsx('truncate text-[13px] font-semibold', never(file) ? 'text-muted' : 'text-foreground')}>{sanitizeDisplayText(file.name)}</bdi>
             <span data-not-words="" className="font-mono text-[10px] text-muted">{metaLine(file)}</span>
+            {whyNot(file, t) ? (
+              <span data-large-file-why="" role="status" className={clsx('mt-0.5 text-xs leading-relaxed', file.state === 'no_room' ? 'text-gold-ink' : 'text-muted')}>{whyNot(file, t)}</span>
+            ) : null}
           </span>
-          {file.state === 'waits' ? (
+          {whyNot(file, t) ? null : file.state === 'waits' ? (
             <Button type="button" variant="secondary" size="xs" className="shrink-0" disabled={!letterId} onClick={() => void bring(file.n)}>
               {t('contacts.mailFriends.paper.fetch')}
             </Button>
           ) : (
             <span role="status" className="shrink-0 text-xs text-muted">
-              {file.state === 'gone' ? t('contacts.mailFriends.paper.fetchGone') : fetched(file) ? t('contacts.mailFriends.paper.fetchingPart', { part: fetched(file) }) : t('contacts.mailFriends.paper.fetching')}
+              {fetched(file) ? t('contacts.mailFriends.paper.fetchingPart', { part: fetched(file) }) : t('contacts.mailFriends.paper.fetching')}
             </span>
           )}
         </div>
@@ -146,7 +171,7 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
       {failed ? (
         <p role="alert" className="text-xs leading-relaxed text-destructive-ink">{t('contacts.mailFriends.paper.fetchFailed')}</p>
       ) : null}
-      {days !== null && days >= 0 && rows.some((file) => file.state === 'waits') ? (
+      {days !== null && days >= 0 && rows.some((file) => file.state === 'waits' || file.state === 'no_room' || stopped(file)) ? (
         <p className="text-xs leading-relaxed text-muted">
           {days > 0 ? t('contacts.mailFriends.paper.fetchUntil', { count: days }) : t('contacts.mailFriends.paper.fetchUntilToday')}
         </p>
@@ -155,10 +180,11 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
   );
 }
 
-function Row({ file }: { file: LetterFile }) {
+function Row({ file, ours }: { file: LetterFile; ours: boolean }) {
   const viewer = useImageViewer();
   const url = urlOf(file);
   const name = <bdi>{sanitizeDisplayText(file.name)}</bdi>;
+  if (!url && ours) return <FileCard plain known={{ size: file.size }}>{name}</FileCard>;
   if (!url) {
     // Its letter is here, the file no longer.
     return (
