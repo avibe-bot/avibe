@@ -556,4 +556,124 @@ describe('WorkbenchSplitShell', () => {
       rectSpy.mockRestore();
     }
   });
+
+  it('ignores minimized inert app windows while still blocking keyboard scroll behind open modal dialogs', () => {
+    const { rerender } = render(
+      <>
+        <div role="dialog" data-window-id="app-1" inert aria-hidden="true">
+          Minimized app window
+        </div>
+        <WorkbenchSplitShell
+          splitAt="md"
+          columns="equal"
+          maxWidth="5xl"
+          isSplit
+          header={<h1>Contacts</h1>}
+          list={<div>List</div>}
+          detail={<div>Detail</div>}
+          detailOpen
+          detailKey="m1"
+        />
+      </>,
+    );
+
+    const listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000 });
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 2000 });
+
+    // Minimized inert app window must NOT block keyboard scrolling on Contacts.
+    fireEvent.keyDown(window, { key: 'PageDown' });
+    expect(detailEl.scrollTop).toBe(425);
+
+    // An active modal dialog MUST block keyboard scrolling.
+    rerender(
+      <>
+        <div role="dialog" aria-modal="true" data-state="open">
+          Open modal
+        </div>
+        <WorkbenchSplitShell
+          splitAt="md"
+          columns="equal"
+          maxWidth="5xl"
+          isSplit
+          header={<h1>Contacts</h1>}
+          list={<div>List</div>}
+          detail={<div>Detail</div>}
+          detailOpen
+          detailKey="m1"
+        />
+      </>,
+    );
+    fireEvent.keyDown(window, { key: 'PageDown' });
+    expect(detailEl.scrollTop).toBe(425);
+  });
+
+  it('cancels pending POP restoration when the user scrolls via the pinned header wheel or keyboard shortcuts', async () => {
+    function Harness() {
+      const [route, setRoute] = useState<{ key: string; detail: string; isPop: boolean; loaded: boolean }>({
+        key: 'fwd-cancel-k1',
+        detail: 'a',
+        isPop: false,
+        loaded: true,
+      });
+      return (
+        <>
+          <button type="button" data-testid="go-b" onClick={() => setRoute({ key: 'fwd-cancel-k2', detail: 'b', isPop: false, loaded: true })}>
+            Go B
+          </button>
+          <button type="button" data-testid="back-a-loading" onClick={() => setRoute({ key: 'fwd-cancel-k1', detail: 'a', isPop: true, loaded: false })}>
+            Back A loading
+          </button>
+          <button type="button" data-testid="finish-a" onClick={() => setRoute({ key: 'fwd-cancel-k1', detail: 'a', isPop: true, loaded: true })}>
+            Finish A
+          </button>
+          <WorkbenchSplitShell
+            splitAt="md"
+            columns="equal"
+            maxWidth="5xl"
+            isSplit
+            header={<h1>Contacts</h1>}
+            list={<div>List</div>}
+            detail={route.loaded ? <div data-detail-body="loaded">Full detail</div> : <div>Partial detail</div>}
+            detailOpen
+            historyKey={route.key}
+            isPop={route.isPop}
+            detailKey={route.detail}
+          />
+        </>
+      );
+    }
+
+    const { getByTestId } = render(<Harness />);
+    const headerEl = document.querySelector<HTMLElement>('[data-split-header]')!;
+    const listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000, left: 0, width: 400 });
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 2000, left: 400, width: 400 });
+
+    // On A: detail saved at 900, list at 0
+    detailEl.scrollTop = 900;
+    fireEvent.scroll(detailEl);
+
+    fireEvent.click(getByTestId('go-b'));
+    // Returning to A while detail can only scroll to 400 so restoration stays pending
+    // (jsdom doesn't auto-clamp scrollTop to scrollHeight - clientHeight, so clamp manually).
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 900, left: 400, width: 400 });
+    fireEvent.click(getByTestId('back-a-loading'));
+    detailEl.scrollTop = 400;
+
+    // User scrolls UP via header wheel over right half (clientX = 600) while restoration is pending
+    const upWheel = new WheelEvent('wheel', { deltaY: -250, clientX: 600, cancelable: true });
+    headerEl.dispatchEvent(upWheel);
+    expect(detailEl.scrollTop).toBe(150);
+
+    // Now full detail finishes loading (scrollHeight grows to 2000) -> MUST NOT snap back to 900!
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 2000, left: 400, width: 400 });
+    await act(async () => {
+      fireEvent.click(getByTestId('finish-a'));
+      await Promise.resolve();
+    });
+    expect(detailEl.scrollTop).toBe(150);
+  });
 });

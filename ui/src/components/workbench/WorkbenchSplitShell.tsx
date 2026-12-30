@@ -23,6 +23,7 @@ import clsx from 'clsx';
 import { desktopDragRegion } from '@/lib/desktopShell';
 import { useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
 
+import { isConversationShortcutBlocked } from './chatShortcuts';
 import { readSplitScroll, rememberSplitScroll } from './workbenchSplitScrollMemory';
 import './WorkbenchSplitShell.css';
 
@@ -130,7 +131,16 @@ const INTERACTIVE_SELECTOR = [
   '[role="spinbutton"]',
 ].join(', ');
 
-const MODAL_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"]';
+function hasOpenInteractiveMenu(): boolean {
+  if (typeof document === 'undefined') return false;
+  const menus = document.querySelectorAll<HTMLElement>('[role="menu"]');
+  for (const menu of menus) {
+    if (menu.closest('[inert], [aria-hidden="true"]')) continue;
+    if (menu.getAttribute('data-state') === 'closed') continue;
+    return true;
+  }
+  return false;
+}
 
 const USER_INTERRUPT_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
 
@@ -177,10 +187,6 @@ function scrollChildIntoPane(pane: HTMLElement, target: HTMLElement, mode: 'head
   return true;
 }
 
-function hasOpenModal(): boolean {
-  return typeof document !== 'undefined' && document.querySelector(MODAL_SELECTOR) !== null;
-}
-
 export function WorkbenchSplitShell({
   splitAt = 'md',
   columns,
@@ -225,9 +231,23 @@ export function WorkbenchSplitShell({
   const prevListScopeKeyRef = useRef<string | null | undefined>(undefined);
   const restoringListRef = useRef(false);
   const restoringDetailRef = useRef(false);
+  const stopRestoreListRef = useRef<(() => void) | null>(null);
+  const stopRestoreDetailRef = useRef<(() => void) | null>(null);
+  const stopAnchorListRef = useRef<(() => void) | null>(null);
+  const stopAnchorDetailRef = useRef<(() => void) | null>(null);
   const popRestoredRef = useRef(false);
   const listAnchoredOnceRef = useRef(false);
   const prevListAnchorScopeRef = useRef<string | null | undefined>(undefined);
+
+  const cancelPendingPane = useCallback((pane: 'list' | 'detail') => {
+    if (pane === 'list') {
+      stopRestoreListRef.current?.();
+      stopAnchorListRef.current?.();
+    } else {
+      stopRestoreDetailRef.current?.();
+      stopAnchorDetailRef.current?.();
+    }
+  }, []);
 
   const detailAnchorAttr = detailAnchor?.attr ?? null;
   const detailAnchorValue = detailAnchor?.value ?? null;
@@ -439,16 +459,28 @@ export function WorkbenchSplitShell({
         const stopList = () => {
           listPending = false;
           restoringListRef.current = false;
+          if (!detailPending) {
+            observer?.disconnect();
+            mutation?.disconnect();
+          }
         };
         const stopDetail = () => {
           detailPending = false;
           restoringDetailRef.current = false;
+          if (!listPending) {
+            observer?.disconnect();
+            mutation?.disconnect();
+          }
         };
+        stopRestoreListRef.current = stopList;
+        stopRestoreDetailRef.current = stopDetail;
         for (const evt of USER_INTERRUPT_EVENTS) {
           listEl.addEventListener(evt, stopList, { passive: true, capture: true });
           detailEl?.addEventListener(evt, stopDetail, { passive: true, capture: true });
         }
         cleanups.push(() => {
+          if (stopRestoreListRef.current === stopList) stopRestoreListRef.current = null;
+          if (stopRestoreDetailRef.current === stopDetail) stopRestoreDetailRef.current = null;
           restoringListRef.current = false;
           restoringDetailRef.current = false;
           cancelAnimationFrame(frame);
@@ -517,6 +549,7 @@ export function WorkbenchSplitShell({
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      if (stopAnchorDetailRef.current === stop) stopAnchorDetailRef.current = null;
       cancelAnimationFrame(frame);
       observer?.disconnect();
       mutation?.disconnect();
@@ -543,6 +576,7 @@ export function WorkbenchSplitShell({
     tryAnchor();
     if (stopped) return undefined;
 
+    stopAnchorDetailRef.current = stop;
     observer?.observe(detailEl);
     mutation?.observe(detailEl, { childList: true, subtree: true });
     frame = requestAnimationFrame(tryAnchor);
@@ -571,6 +605,7 @@ export function WorkbenchSplitShell({
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      if (stopAnchorListRef.current === stop) stopAnchorListRef.current = null;
       cancelAnimationFrame(frame);
       observer?.disconnect();
       mutation?.disconnect();
@@ -598,6 +633,7 @@ export function WorkbenchSplitShell({
     tryListAnchor();
     if (stopped) return undefined;
 
+    stopAnchorListRef.current = stop;
     observer?.observe(listEl);
     mutation?.observe(listEl, { childList: true, subtree: true });
     frame = requestAnimationFrame(tryListAnchor);
@@ -635,8 +671,9 @@ export function WorkbenchSplitShell({
       const dy = normalizeWheelDeltaY(event, target.clientHeight);
       if (dy === 0) return;
       event.preventDefault();
-      target.scrollTop += dy;
       const pane = target === detailScrollRef.current ? 'detail' : 'list';
+      cancelPendingPane(pane);
+      target.scrollTop += dy;
       lastUsedPaneRef.current = pane;
       savePaneScroll(historyKeyRef.current, pane);
     };
@@ -649,6 +686,7 @@ export function WorkbenchSplitShell({
       const dy = normalizeWheelDeltaY(event, listEl.clientHeight);
       if (dy === 0) return;
       event.preventDefault();
+      cancelPendingPane('list');
       listEl.scrollTop += dy;
       lastUsedPaneRef.current = 'list';
       savePaneScroll(historyKeyRef.current, 'list');
@@ -660,7 +698,7 @@ export function WorkbenchSplitShell({
       headerEl?.removeEventListener('wheel', handleHeaderWheel);
       listHeaderEl?.removeEventListener('wheel', handleListHeaderWheel);
     };
-  }, [isSplitActive, hasListHeader, savePaneScroll]);
+  }, [cancelPendingPane, isSplitActive, hasListHeader, savePaneScroll]);
 
   // Route Space / PageDown / PageUp / ArrowDown / ArrowUp / Home / End to the last-used
   // column when focus is not in an interactive or editable control (so keyboard scrolling
@@ -683,7 +721,9 @@ export function WorkbenchSplitShell({
       return;
     }
 
-    if (hasOpenModal()) return;
+    if (isConversationShortcutBlocked(event.target instanceof Element ? event.target : null) || hasOpenInteractiveMenu()) {
+      return;
+    }
 
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (active && active !== document.body && active !== document.documentElement) {
@@ -724,8 +764,9 @@ export function WorkbenchSplitShell({
 
     if (nextTop === null) return;
     event.preventDefault();
-    writePaneScrollTop(target, nextTop);
     const pane = target === detailEl ? 'detail' : 'list';
+    cancelPendingPane(pane);
+    writePaneScrollTop(target, nextTop);
     lastUsedPaneRef.current = pane;
     savePaneScroll(historyKeyRef.current, pane);
   });
