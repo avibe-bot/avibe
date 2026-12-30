@@ -32,7 +32,7 @@ const LazyPendingVoiceTakes = preloadableLazy(() =>
 // Holding an empty composer to talk (ui/design: composer/hold-desktop/*, composer/hold-mobile/*):
 // the take's card above the 3-target arc (Lock up-left, Cancel straight up, Edit up-right), the
 // composer box itself as a live recorder bar (with Send on the right when locked), and the note
-// a press that sent nothing leaves behind (including 5s undo after cancelling a locked take).
+// a press that sent nothing leaves behind (including 5s undo after cancelling a take that holds words).
 
 /** What these parts draw from a hold. */
 export type ComposerHoldView = Pick<
@@ -47,7 +47,7 @@ export type ComposerHoldView = Pick<
   settleFor?: HoldSettleFor | null;
   /** Measured arc geometry for the live hold; falls back to viewport defaults in static frames. */
   geo?: VoiceArcGeo | null;
-  /** True during the 5-second undo window after tapping Cancel while locked or interrupted. */
+  /** True during the 5-second undo window after a cancel that can be taken back. */
   canUndoCancel?: boolean;
   /** Stops waiting for a finishing take's words (the card's ×); absent or null when it cannot. */
   cancelSettling?: (() => void) | null;

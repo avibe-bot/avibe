@@ -173,6 +173,11 @@ export class ShowPageVoiceDictation {
   private setAsideRequested = false;
   /** Settles `setAside` for a capture that was still writing its last segment. */
   private setAsideDecided: ((kept: boolean) => void) | null = null;
+  /** Cancelled by the reader, who may still take it back (`shelve`): its audio waits in memory. */
+  private shelved = false;
+  /** Settles once a shelved take's capture has written its last segment. */
+  private readonly captureOver: Promise<void>;
+  private endCapture!: () => void;
   /** Speech heard since the last live preview (or the start), in ms. */
   private speechWithoutPreviewMs = 0;
   private live = true;
@@ -204,6 +209,7 @@ export class ShowPageVoiceDictation {
       finalize: dependencies.finalize ?? finalizeVoiceDictation,
       newDictationId: dependencies.newDictationId ?? newDictationId,
     };
+    this.captureOver = new Promise((resolve) => { this.endCapture = resolve; });
     this.dictationId = this.dependencies.newDictationId();
     this.trace = new VoiceCaptureTrace(input.entry ?? 'show_page', this.dictationId);
     if (input.holdMiss) this.trace.holdMiss = input.holdMiss;
@@ -358,6 +364,9 @@ export class ShowPageVoiceDictation {
           this.settleBy = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
           this.captureRetries.abort();
           this.releaseCaptureClaim();
+          this.endCapture();
+          // Nothing is asked of it until the reader takes it back.
+          if (this.shelved && !this.abortController.signal.aborted) return;
           if (this.setAsideRequested) {
             // Everything it recorded is in, its last audio too: kept, or discarded.
             this.decideSetAside();
@@ -430,11 +439,35 @@ export class ShowPageVoiceDictation {
   detach(): void {
     if (this.abortController.signal.aborted) return;
     if (!this.stopped) this.pipeline?.finish();
-    if (!this.keeper) {
+    if (!this.keeper || this.shelved) {
       this.abort();
       return;
     }
     void this.done.then(() => undefined, () => undefined).finally(() => this.keeper?.release());
+  }
+
+  /**
+   * The reader cancelled this take and may take it back for a moment: capture stops and nothing
+   * more is sent, but what was recorded waits in this page's memory, and nowhere else, until
+   * `unshelve()` or `abort()`. `done` stays unsettled; the words come from `unshelve()`.
+   */
+  shelve(): void {
+    if (this.abortController.signal.aborted || this.shelved) return;
+    this.shelved = true;
+    this.keeper?.forget();
+    this.captureRetries.abort();
+    this.realtime?.abort();
+    // Not `realtimeFailed()`: that would send what was recorded over HTTP.
+    this.realtimeState = 'failed';
+    this.finish();
+  }
+
+  /** The reader took a shelved take back: its audio is transcribed now, its last words included. */
+  async unshelve(): Promise<string> {
+    await this.captureOver;
+    if (this.isSilent() || !this.segments.length) throw new VoiceTranscriptionError('empty');
+    this.ensureFinalSegment();
+    return this.retry(this.cleanupContext);
   }
 
   /** Discards the take: capture stops, nothing more is sent, and its kept copy is deleted. A take
@@ -448,6 +481,7 @@ export class ShowPageVoiceDictation {
     this.pipeline?.abort();
     this.stream?.getTracks().forEach((track) => track.stop());
     this.releaseCaptureClaim();
+    this.endCapture();
     this.reject(cancelledError());
   }
 
@@ -498,7 +532,7 @@ export class ShowPageVoiceDictation {
   /** A take set aside is kept only when there is a place to keep it, it held speech, it recorded
    *  audio, and it is long enough not to be a slip. */
   private worthKeeping(): boolean {
-    if (!this.keeper || this.startedAt === undefined) return false;
+    if (!this.keeper || this.shelved || this.startedAt === undefined) return false;
     if (capturedNothing(this.captureError) || this.isSilent()) return false;
     if (!this.segments.some((segment) => segment.blob !== null)) return false;
     return (this.endedAt ?? Date.now()) - this.startedAt >= VOICE_SET_ASIDE_MIN_MS;
@@ -562,7 +596,7 @@ export class ShowPageVoiceDictation {
     };
     this.segments.push(segment);
     this.keeper?.segment(segment, blob);
-    if (this.realtimeState !== 'failed' || final) return;
+    if (this.realtimeState !== 'failed' || final || this.shelved) return;
     segment.transcriptionStarted = true;
     segment.task = this.queue.enqueue(segment);
   }
