@@ -645,12 +645,29 @@ def _open_service_instance_lock():
         holder_pid = _lock_file_pid(lock_file)
         lock_file.close()
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
+    if not _last_service_read_moved_credentials(lock_file):
+        # Somebody who went back to such a version may do it again: the wait begins anew.
+        paths.get_remote_access_move_path().unlink(missing_ok=True)
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
     _write_runtime_pid(paths.get_runtime_pid_path(), os.getpid())
     lock_file.lease_lost = threading.Event()
     threading.Thread(target=_monitor_service_lock, args=(lock_file,), name='service-lock', daemon=True).start()
     paths.pin_service_home(lock_path.parent.parent)
     return lock_file
+
+
+# Said of a home by the last version that ran in it, in the lock's record and after a clean stop in its place. An older
+# version overwrites it with its own record and leaves an empty file.
+_READS_MOVED_CREDENTIALS = {"reads_moved_remote_access": True}
+
+
+def _last_service_read_moved_credentials(lock_file) -> bool:
+    try:
+        lock_file.seek(0)
+        record = json.loads(lock_file.read() or "{}")
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and record.get("reads_moved_remote_access") is True
 
 
 def _write_service_instance_lock_record(lock_file, phase: str) -> None:
@@ -669,6 +686,7 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
                 "avibe_version": __version__,
                 "phase": phase,
                 "command": get_process_command(os.getpid()),
+                **_READS_MOVED_CREDENTIALS,
             },
             indent=2,
         )
@@ -1054,9 +1072,10 @@ def release_service_instance_lock(*, verify_owner: bool = False) -> None:
         try:
             lock_file.seek(0)
             lock_file.truncate()
+            lock_file.write(json.dumps(_READS_MOVED_CREDENTIALS))
             lock_file.flush()
         except OSError:
-            logger.debug("Failed to truncate service instance lock", exc_info=True)
+            logger.debug("Failed to clear service instance lock", exc_info=True)
         _unlock_file(lock_file)
     finally:
         paths.pin_service_home(None)

@@ -128,6 +128,10 @@ def _shipping_preparation():
     acquire_service_instance_lock()
     registry = get_sqlite_state_path()
     missing = not registry.exists()
+    if missing:
+        from vibe.system_secrets import note_new_home
+
+        note_new_home()
     # Establish/import the ordinary registry first. No private storage is ever
     # opened by its repair, backup validation or later revision selection.
     with ordinary_missing_registry(registry) if missing else nullcontext():
