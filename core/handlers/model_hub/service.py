@@ -1161,6 +1161,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_deferred = False
         self._runtime_resume_retry_requested = False
         self._runtime_resume_stopped = False
+        self._runtime_resume_timer: asyncio.TimerHandle | None = None
+        self._runtime_fetch_failures = 0
         self._background_discovery_task: asyncio.Task[None] | None = None
         self._background_discovery_stop: asyncio.Event | None = None
         # Process-local schedule state: an unchanged listing persists nothing,
@@ -2035,6 +2037,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_failed = False
         self._runtime_resume_deferred = False
         self._runtime_resume_retry_requested = False
+        if self._runtime_resume_timer is not None:
+            self._runtime_resume_timer.cancel()
         resume, self._runtime_resume_task = self._runtime_resume_task, None
         if resume is not None and not resume.done():
             # Drain rather than cancel: the installer runs in a worker thread

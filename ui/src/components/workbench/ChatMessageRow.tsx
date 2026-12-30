@@ -273,6 +273,8 @@ export type MessageRowProps = {
   onOpenQuote?: (messageId: string, quotedId: string, words?: string, exact?: Passage) => void;
   /** The eyes on the reader's last message, once the instance has it; `live`: they have just been put there. */
   seen?: 'live' | 'still';
+  /** Somebody is at work in this chat, as far as the page can tell. Told only to the row with the eyes. */
+  seenAtWork?: boolean;
   // How the row enters: the handover fade when it replaces a skeleton.
   enterClassName?: string;
   // Told as a sending row goes without the server's row taking its place (the
@@ -434,6 +436,7 @@ const MessageRowInner = memo(function MessageRowInner({
   onOpenQuote,
   onReact,
   seen,
+  seenAtWork,
   enterClassName,
   visitRevisions,
   onRevisionShown,
@@ -979,7 +982,7 @@ const MessageRowInner = memo(function MessageRowInner({
           {quoteNode}
           {bodyNode}
           {attachmentsNode}
-          <MessageMarks own reactions={message.reactions} seen={seen} read={message.seen_read === true} onReact={reactHere} />
+          <MessageMarks own reactions={message.reactions} seen={seen} taken={Boolean(message.seen_at) && !message.seen_waits} atWork={seenAtWork} onReact={reactHere} />
         </div>
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (

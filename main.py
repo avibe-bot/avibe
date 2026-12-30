@@ -40,6 +40,7 @@ from vibe.macos_session_diagnostics import start_macos_session_diagnostics
 from vibe.process_limits import raise_open_file_limit
 from vibe.runtime import (
     SERVICE_START_FAILURE_DATABASE_DISK_FULL,
+    SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE,
     ServiceAlreadyRunningError,
     acquire_service_instance_lock,
     clear_service_start_failure,
@@ -435,7 +436,13 @@ def main():
         # controller only after storage preparation.
         controller_started_at = time.monotonic()
         Controller, app_config = _load_controller(config, logger)
-        controller = Controller(app_config)
+        from core.backend_restart import NativeLeasePathError
+
+        try:
+            controller = Controller(app_config)
+        except NativeLeasePathError as exc:
+            record_service_start_failure(SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE, path=str(exc.path))
+            raise
         controller.browser_controller = browser_controller
         controller.device_storage = getattr(prepare, 'device_storage', None)
         controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)

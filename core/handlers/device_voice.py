@@ -7,6 +7,7 @@ import base64
 import binascii
 from html.parser import HTMLParser
 import io
+import json
 import re
 import time
 from urllib.parse import urlsplit
@@ -19,6 +20,12 @@ from core.control_requests import ControlRequest, failure, result
 
 MAX_AUDIO_BYTES = 2_000_000
 MAX_SPEECH_CHARS = 120
+MAX_VOICE_ERROR_BYTES = 1024
+VOICE_ERROR_READ_SECONDS = 1
+VOICE_SERVICE_MESSAGES = {
+    "voice_not_configured": "voiceNotConfigured",
+    "voice_quota_exhausted": "voiceQuotaExhausted",
+}
 
 
 VOICE_FAILURE_REASONS = {
@@ -32,10 +39,10 @@ VOICE_FAILURE_REASONS = {
 
 
 class VoiceUpstreamFailure(ValueError):
-    """Keep the public reason stable; private diagnostics carry no upstream text."""
+    """Only fixed reasons and bounded diagnostics cross the private IPC boundary."""
 
-    def __init__(self, detail: int | str):
-        super().__init__("voice_upstream_unavailable")
+    def __init__(self, detail: int | str, *, reason: str = "voice_upstream_unavailable"):
+        super().__init__(reason)
         self.detail = detail
 
 
@@ -44,6 +51,54 @@ def _failure(controller, code: str, key: str) -> dict:
 
     language = getattr(getattr(controller, "config", None), "language", "en")
     return failure(code, t("device." + key, language))
+
+
+async def _cloud_audio_failure(response: aiohttp.ClientResponse, action: str) -> VoiceUpstreamFailure:
+    status = response.status
+    generic = VoiceUpstreamFailure(status)
+    if status not in (503, 429) or response.content_type != "application/json":
+        return generic
+    if response.content_length is not None and response.content_length > MAX_VOICE_ERROR_BYTES:
+        return generic
+    async def read_body():
+        data = bytearray()
+        async for chunk in response.content.iter_chunked(MAX_VOICE_ERROR_BYTES):
+            if len(data) + len(chunk) > MAX_VOICE_ERROR_BYTES:
+                return None
+            data.extend(chunk)
+        return data
+
+    # The status is already known. A slow or broken body cannot replace it
+    # with a network error or consume the remaining turn budget.
+    try:
+        data = await asyncio.wait_for(read_body(), VOICE_ERROR_READ_SECONDS)
+    except (asyncio.TimeoutError, aiohttp.ClientError):
+        return generic
+    if data is None:
+        return generic
+    try:
+        # Only a two-field object can match. Repeated keys cannot replace a field.
+        body = json.loads(data.decode("utf-8"), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == 2 else None)
+    except (ValueError, RecursionError):
+        return generic
+    if status == 429 and body == {"error": "model_quota_exhausted", "code": "model_quota_exhausted"}:
+        return VoiceUpstreamFailure(status, reason="voice_quota_exhausted")
+    missing = {"transcribe": "asr_not_configured", "speech": "tts_not_configured"}.get(action)
+    if status == 503 and missing and body == {"error": missing, "code": "model_service_not_configured"}:
+        return VoiceUpstreamFailure(status, reason="voice_not_configured")
+    return generic
+
+
+def _voice_failure(controller, action: str, error: Exception) -> dict:
+    reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
+    if isinstance(error, VoiceUpstreamFailure) and action in {"transcribe", "speech"} and str(error) in VOICE_SERVICE_MESSAGES:
+        reason = str(error)
+    response = _failure(controller, "device_voice_unavailable", VOICE_SERVICE_MESSAGES.get(reason, "unavailable"))
+    if reason:
+        response["payload"]["reason"] = reason
+    if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe"}:
+        response["payload"]["failure_detail"] = error.detail
+    return response
 
 
 def speech_prose(text: str) -> str:
@@ -279,7 +334,7 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
                 response = await ask(client, {"json": {"text": value}})
             async with response:
                 if response.status != 200:
-                    raise VoiceUpstreamFailure(response.status)
+                    raise await _cloud_audio_failure(response, action)
                 data = bytearray()
                 first_audio_at_ns = None
                 async for chunk in response.content.iter_chunked(16384):
@@ -293,8 +348,6 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
                         raise ValueError("invalid_audio")
                     _wav(bytes(data), input_audio=False)
                     return {"audio": base64.b64encode(data).decode("ascii"), "first_audio_at_ns": first_audio_at_ns}
-                import json
-
                 payload = json.loads(data)
                 text = payload.get("text") if isinstance(payload, dict) else None
                 if not isinstance(text, str) or len(text) > 4000:
@@ -433,14 +486,8 @@ async def _handle_legacy_device_voice(controller, request: ControlRequest, *, ru
         response["payload"]["reason"] = "chat_interrupted"
         return response
     except (ValueError, TypeError, OSError, asyncio.TimeoutError) as error:
-        response = _failure(controller, "device_voice_unavailable", "unavailable")
         # A fixed reason helps tell why a voice step failed; never an upstream body or message.
-        reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
-        if reason:
-            response["payload"]["reason"] = reason
-        if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe"}:
-            response["payload"]["failure_detail"] = error.detail
-        return response
+        return _voice_failure(controller, action, error)
 
 
 async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None, peer=None) -> dict:
@@ -582,10 +629,4 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             raise ValueError("invalid_device_request")
         return result({"ok": True, "kind": "device_voice", **payload})
     except (ValueError, TypeError, OSError, asyncio.TimeoutError, VoiceboxError, SurfaceError) as error:
-        response = _failure(controller, "device_voice_unavailable", "unavailable")
-        reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
-        if reason:
-            response["payload"]["reason"] = reason
-        if isinstance(error, VoiceUpstreamFailure) and action == "transcribe":
-            response["payload"]["failure_detail"] = error.detail
-        return response
+        return _voice_failure(controller, action, error)

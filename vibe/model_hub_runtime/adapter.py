@@ -317,6 +317,8 @@ class _ProtocolEvidence:
     authentication: _AuthenticationEvidence
     shape: _ProtocolObservationShape = _ProtocolObservationShape.NONE
     status: int | None = field(default=None, compare=False)
+    # The error names a field of the request, whichever: the path has read the body.
+    names_field: bool = field(default=False, compare=False)
 
 
 # What a finished hub subscription grant establishes on its own.
@@ -776,8 +778,10 @@ def _parse_protocol_authenticated_evidence(
             authentication=authentication,
             shape=shape,
             status=status,
+            names_field=names_field,
         )
 
+    names_field = False
     try:
         payload = json.loads(body)
     except (TypeError, UnicodeDecodeError, ValueError):
@@ -813,6 +817,7 @@ def _parse_protocol_authenticated_evidence(
             authentication=_AuthenticationEvidence.REJECTED,
         )
     error = payload.get("error")
+    names_field = isinstance(error, dict) and _error_param_name(error) is not None
     if not oauth and _request_error_rejects_credential(status, error):
         return evidence(
             protocol=_ProtocolProof.UNPROVEN,
@@ -1856,9 +1861,12 @@ class CLIProxyEngineAdapter:
                     delay = 300
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("Model Hub engine lifecycle check failed; retrying without changing other backends")
+            except Exception as exc:
                 delay = min(900, max(30, delay * 2))
+                if INSTALL_ALREADY_RUNNING_REASON in (getattr(exc, "reason", None), *exc.args):
+                    logger.info("Model Hub engine lifecycle check waits for another installation")  # Nothing is wrong.
+                else:
+                    logger.exception("Model Hub engine lifecycle check failed; retrying without changing other backends")
 
     async def engine_status(self) -> dict[str, Any]:
         if self.lifecycle is None:
@@ -3623,6 +3631,7 @@ class CLIProxyEngineAdapter:
         # Auto candidates whose own request path parsed the model-less probe:
         # the endpoint speaks that format, whatever the key turns out to be.
         answering_protocols: list[str] = []
+        chat_read_it = responses_read_it = False
         for protocol in protocol_order:
             if protocol not in MODEL_PROTOCOLS:
                 raise EngineStateError("unsupported source protocol")
@@ -3698,6 +3707,10 @@ class CLIProxyEngineAdapter:
                     )
             if not owner_scoped_protocol and _format_answered(evidence):
                 answering_protocols.append(protocol)
+                if protocol == "openai_chat":
+                    chat_read_it = evidence.protocol is _ProtocolProof.PROVEN
+                elif protocol == "openai_responses":
+                    responses_read_it = evidence.protocol is _ProtocolProof.PROVEN or evidence.names_field
             proved_protocol: str | None = None
             if evidence.protocol is _ProtocolProof.PROVEN:
                 if evidence.authentication is _AuthenticationEvidence.UNKNOWN:
@@ -3786,6 +3799,9 @@ class CLIProxyEngineAdapter:
                 models=models,
             )
 
+        if chat_read_it and not responses_read_it:
+            # Chat Completions named a field of its own; Responses answered with an error any path could give.
+            answering_protocols = [protocol for protocol in answering_protocols if protocol != "openai_responses"]
         answered_protocol = _answered_format(protocol_order, answering_protocols, frozenset(ruled_out_protocols))
         if credential_kind == "api_key" and answered_protocol is not None:
             # The responses narrowed the endpoint to a format but left the key

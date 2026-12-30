@@ -2450,14 +2450,9 @@ class Controller:
 
         async def _run_bind() -> None:
             if previous is not None and not previous.done():
-                try:
-                    await asyncio.shield(previous)
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    if current_task is not None and current_task.cancelling() > 0:
-                        raise
-                except Exception:
-                    pass
+                # Wait for completion, not the result: a cancelled predecessor
+                # releases this bind, but cancelling this bind still propagates.
+                await asyncio.wait((previous,))
             try:
                 await self._run_off_loop(operation)
             except Exception:

@@ -464,7 +464,7 @@ async def get_qrcode_status(
                 if not resp.ok:
                     raise RuntimeError(f"Failed to poll QR status: HTTP {resp.status}")
                 return json.loads(raw_text)
-    except (aiohttp.ServerTimeoutError, TimeoutError):
+    except (aiohttp.ServerTimeoutError, asyncio.TimeoutError, TimeoutError):
         logger.debug(
             "pollQRStatus: client-side timeout after %dms, returning wait",
             timeout_ms,
