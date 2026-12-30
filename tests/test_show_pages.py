@@ -3099,7 +3099,7 @@ def test_show_page_payload_requires_enabled_avibe_cloud(monkeypatch, tmp_path):
         assert payload["url_available"] is False
         assert "Avibe Cloud is not connected" in payload["url_guidance"]
         assert "avibe.bot" in payload["url_guidance"]
-        assert "`vibe remote pair`" in payload["url_guidance"]
+        assert "`vibe remote login` by hand" in payload["url_guidance"]
     finally:
         store.close()
 

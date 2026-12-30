@@ -144,13 +144,13 @@ Platform docs:
 
 ## Step 5: Optional Remote Web UI
 
-If the user wants to open the local Web UI from a phone, tablet, or remote machine, ask them to run this in a terminal on that computer (an SSH session works):
+If the user wants to open the local Web UI from a phone, tablet, or remote machine, run:
 
 ```bash
-vibe remote login
+vibe remote
 ```
 
-It prints a link. The user opens it on any device, signs in to avibe.bot and chooses a name, then confirms the account and the address in the terminal. It asks who may own this Avibe, so it does not run from an Agent. Use this for Web UI access, not for exposing the agent runtime directly.
+This guides the user through avibe.bot sign-in, binding, and a secure tunnel. Use this for Web UI access, not for exposing the agent runtime directly.
 
 ## Step 6: Smoke Test
 
@@ -190,7 +190,7 @@ does not need an IM chat to complete this smoke test.
 | Slack bot silent | App installed, Socket Mode token, bot token scopes, bot invited to channel |
 | Telegram group silent | Bot privacy mode, mention requirements, discovered chat list |
 | Discord silent | Bot token, guild/channel selection, gateway intents |
-| Web UI unreachable from phone | Ask the user to run `vibe remote login` in a terminal on that computer; localhost only works on the same machine |
+| Web UI unreachable from phone | Use `vibe remote`; localhost only works on the same machine |
 
 ## Uninstall
 
