@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Minimal `gh run download <RUN> --repo <REPO> --name <NAME> --dir <DIR>` shim for container jobs."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import urllib.request
+import zipfile
+
+
+class _StripAuthRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            new_req.headers.pop("Authorization", None)
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if len(args) < 3 or args[0] != "run" or args[1] != "download":
+        print(f"Unsupported gh shim args: {args}", file=sys.stderr)
+        return 2
+    run_id = args[2]
+    repo = os.environ.get("GITHUB_REPOSITORY", "avibe-bot/avibe")
+    name = ""
+    out_dir = "."
+    i = 3
+    while i < len(args):
+        if args[i] in ("--repo", "-R"):
+            repo = args[i + 1]
+            i += 2
+        elif args[i] in ("--name", "-n"):
+            name = args[i + 1]
+            i += 2
+        elif args[i] in ("--dir", "-D"):
+            out_dir = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    opener = urllib.request.build_opener(_StripAuthRedirect())
+    hdrs = {"Accept": "application/vnd.github+json", "User-Agent": "halfb-pages-gh-shim"}
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
+
+    list_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
+    with opener.open(urllib.request.Request(list_url, headers=hdrs), timeout=60) as resp:
+        arts = json.loads(resp.read().decode("utf-8")).get("artifacts", [])
+    match = next((a for a in arts if a.get("name") == name and not a.get("expired")), None)
+    if match is None:
+        raise RuntimeError(f"Artifact {name!r} not found in run {run_id}: {[a.get('name') for a in arts]}")
+
+    zip_url = match["archive_download_url"]
+    with opener.open(urllib.request.Request(zip_url, headers=hdrs), timeout=180) as resp:
+        raw = resp.read()
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        zf.extractall(dest)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
