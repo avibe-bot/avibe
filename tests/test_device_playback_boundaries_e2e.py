@@ -148,7 +148,7 @@ async def test_legacy_reconnect_skips_only_the_proven_oversize_rendering(device_
     oversized, small, edited = "The first result is ready.", "The second result is ready.", "The edited result is ready."
     original_audio = device_voice.cloud_audio
 
-    async def provider(config, action, value):
+    async def provider(config, action, value, **_):
         if action == "speech" and value == oversized:
             runtime.speech_texts.append(value)
             return {"audio": base64.b64encode(audio(seconds=30.06)).decode()}
@@ -204,7 +204,7 @@ async def test_oversize_audio_for_edited_result_keeps_idle_link(device_runtime, 
         with runtime.engine.begin() as conn:
             assert conn.execute(messages.update().where(messages.c.id == output).values(content_text=text)).rowcount == 1
 
-    async def provider(config, action, value):
+    async def provider(config, action, value, **_):
         if action == "speech" and value == SHORT:
             runtime.speech_texts.append(value)
             # Commit the edit after the original projection reached the speech
@@ -278,7 +278,7 @@ async def test_wake_result_expiring_during_tts_never_starts_wire_playback(device
     clock[0] = completed
     original_audio = device_voice.cloud_audio
 
-    async def provider(config, action, value):
+    async def provider(config, action, value, **_):
         if action == "speech" and value == SHORT:
             clock[0] = completed + timedelta(hours=24)
         return await original_audio(config, action, value)

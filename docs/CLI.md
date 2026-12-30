@@ -1608,8 +1608,10 @@ vibe bot remove cso
   name; an Agent that was a Bot before gets its old handle, Session, and
   directory back. The built-in `vibey` Agent and the default Agent cannot be
   set; a Bot's Agent cannot become the default Agent either.
-- `update` changes the display name or the emoji avatar (`--emoji` with
-  `--hue`, or `--clear-avatar`). Change the role, model, or instructions with
+- `update` changes the display name, the emoji avatar (`--emoji` with
+  `--hue`, or `--clear-avatar`), or the voice that reads the Bot's answers aloud
+  on voice hardware (`--voice`; its help lists the voices, `default` goes back to
+  the default). Change the role, model, or instructions with
   `vibe agent update`.
 - `remove` drops the Bot role and keeps the Agent, the Session, and the
   directory. The main Bot cannot be removed.
@@ -1628,7 +1630,7 @@ commits it before each Turn of the Bot's Session (changes by others) and after
 it (the Bot's own changes), and never squashes its history.
 
 Each command prints a `bot` object with `handle`, `display_name`, `avatar`,
-`role`, `agent_name`, `session_id`, `builtin`, `hide_details`, `created_at`,
+`role`, `agent_name`, `session_id`, `builtin`, `hide_details`, `voice`, `created_at`,
 `last_user_message_at` (when you last sent the Bot a message, or `null`), and
 `directory` (`list` prints `bots`; `remove` prints `bot_removed`).
 

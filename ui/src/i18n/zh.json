@@ -6615,6 +6615,28 @@
       "noBoundRooms": "没有",
       "noChatAppsConnected": "还没有接入聊天应用",
       "readFailed": "暂时读不到"
+    },
+    "voice": {
+      "entry": "声音",
+      "title": "{{partner}}的声音",
+      "default": "默认",
+      "names": {
+        "huan": "龙安欢",
+        "lingxin": "龙安灵心",
+        "fengyue": "龙安风悦",
+        "nanchuan": "许南川"
+      },
+      "words": {
+        "huan": "女声，开朗",
+        "lingxin": "女声，温柔",
+        "fengyue": "女声，平稳自然",
+        "nanchuan": "男声，有磁性"
+      },
+      "where": "接了语音硬件，它回答时用这个声音念。",
+      "whereOff": "这台电脑还没接语音硬件。接上以后，它回答时用这个声音念。",
+      "failed": "试听暂时放不出来，再点一次。",
+      "speaking": "正在念",
+      "unsaved": "没有存上，再点一次。"
     }
   },
   "editor": {

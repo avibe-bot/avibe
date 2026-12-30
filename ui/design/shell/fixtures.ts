@@ -358,6 +358,7 @@ export const bot = (handle: string, displayName: string, role: string, avatar: B
   session_id: `ses_${handle}`,
   builtin: handle === 'main',
   hide_details: true,
+  voice: 'longanlingxin_v3.1',
 });
 
 /** The main Bot as a new install has it: the mascot, and the localized default name. */

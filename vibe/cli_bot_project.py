@@ -127,11 +127,13 @@ def cmd_bot_update(args):
         avatar = _bot_avatar_arg(args, help_command=help_command)
         if avatar is not ...:
             fields["avatar"] = avatar
+        if args.voice is not None:
+            fields["voice"] = None if args.voice == "default" else args.voice
         if not fields:
             raise cli.TaskCliError(
                 "no Bot fields were changed",
                 code="no_bot_changes",
-                hint="Pass --name, --emoji with --hue, or --clear-avatar. The handle never changes.",
+                hint="Pass --name, --emoji with --hue, --clear-avatar, or --voice. The handle never changes.",
                 help_command=help_command,
             )
         with BotService() as service:

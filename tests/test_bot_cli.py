@@ -56,8 +56,12 @@ def test_bot_commands_print_json_envelopes(home, monkeypatch, capsys):
     assert [bot["handle"] for bot in listed["bots"]] == ["main", "cso"]
     code, updated = _run(monkeypatch, capsys, "bot", "update", "cso", "--emoji", "🛡️", "--hue", "210")
     assert updated["bot"]["avatar"] == {"kind": "emoji", "emoji": "🛡️", "hue": 210}
+    code, updated = _run(monkeypatch, capsys, "bot", "update", "cso", "--voice", "xunanchuan_v3.1")
+    assert (code, updated["bot"]["voice"]) == (0, "xunanchuan_v3.1")
+    code, updated = _run(monkeypatch, capsys, "bot", "update", "cso", "--voice", "default")
+    assert (code, updated["bot"]["voice"]) == (0, "longanlingxin_v3.1")
     code, shown = _run(monkeypatch, capsys, "bot", "show", "main")
-    assert (code, shown["bot"]["session_id"]) == (0, "ses_main")
+    assert (code, shown["bot"]["session_id"], shown["bot"]["voice"]) == (0, "ses_main", "longanlingxin_v3.1")
     code, removed = _run(monkeypatch, capsys, "bot", "remove", "cso")
     assert (code, removed["kind"], removed["session_id"]) == (0, "bot_removed", "ses_cso")
     code, refused = _run(monkeypatch, capsys, "bot", "remove", "main")
