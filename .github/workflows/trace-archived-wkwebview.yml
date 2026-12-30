@@ -50,10 +50,11 @@ jobs:
       - name: Checkout and build baseline + candidate ui/dist
         id: build_ui
         env:
-          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '880a8cf0936f54522a8644739b4d3066f5633c05' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '00304e6aa04677e3b61e96c25f7cf1782b22a45a' }}
+          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '60c07b6ef7' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || 'a66b345fa7ce2bd08e9e4061c6f11f0bbd4f8b9f' }}
         run: |
           set -euo pipefail
+          git fetch --depth=100 origin master || true
           git fetch --depth=50 origin "$INPUT_UI_REF" || true
           git worktree add --detach "$RUNNER_TEMP/ui-base" "$INPUT_UI_REF"
           BASE_SHA="$(git -C "$RUNNER_TEMP/ui-base" rev-parse HEAD)"
@@ -63,7 +64,7 @@ jobs:
           ls -la "$RUNNER_TEMP/ui-base/ui/dist/index.html"
 
           if [ -n "$INPUT_CANDIDATE_UI_REF" ] && [ "$INPUT_CANDIDATE_UI_REF" != "none" ]; then
-            git fetch --depth=50 origin "$INPUT_CANDIDATE_UI_REF" || git fetch origin pull/7167/head || true
+            git fetch --depth=50 origin "$INPUT_CANDIDATE_UI_REF" || git fetch origin pull/7228/head || true
             git worktree add --detach "$RUNNER_TEMP/ui-cand" "$INPUT_CANDIDATE_UI_REF"
             CAND_SHA="$(git -C "$RUNNER_TEMP/ui-cand" rev-parse HEAD)"
             echo "cand_sha=$CAND_SHA" >> "$GITHUB_OUTPUT"
@@ -93,8 +94,8 @@ jobs:
           TRACE_CANDIDATE_UI_SRC_DIR: ${{ steps.build_ui.outputs.cand_src }}
           TRACE_CANDIDATE_UI_REF: ${{ steps.build_ui.outputs.cand_sha }}
           TRACE_EVIDENCE_DIR: ${{ runner.temp }}/trace-archived-wkwebview
-          TRACE_MODE: eyes_only
-          TRACE_EYES_SECONDS: "300"
+          TRACE_MODE: skills_ab
+          TRACE_EYES_SECONDS: "0"
           LC_ALL: C
         run: python3 scripts/_trace_contacts_wkwebview.py
 

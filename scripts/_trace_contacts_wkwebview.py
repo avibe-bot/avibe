@@ -1387,9 +1387,9 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       const msgIds = Array.from(document.querySelectorAll('[data-message-id]')).map((el) => el.getAttribute('data-message-id'));
       const animStart = typeof document.getAnimations === 'function' ? document.getAnimations().length : -1;
       const domStart = document.getElementsByTagName('*').length;
-      if (!eyesEl || !inViewport) {
+      if (!eyesEl || !inViewport || !workingBubble) {
         return {
-          error: !eyesEl ? 'eyes_not_rendered' : 'eyes_out_of_viewport',
+          error: !eyesEl ? 'eyes_not_rendered' : (!inViewport ? 'eyes_out_of_viewport' : 'working_bubble_not_rendered'),
           pathname: location.pathname,
           message_ids: msgIds,
           eyes_present_start: Boolean(eyesEl),
@@ -1689,10 +1689,18 @@ async def _avibe_perf_probe_proxy_mw(starlette_request, call_next):
         "/api/sessions/ses_working_eyes/bootstrap",
         "/api/sessions/ses_working_eyes/turn-state",
     ) and resp.status_code == 200:
+        import gzip as _gzip
         chunks = []
         async for chunk in resp.body_iterator:
             chunks.append(chunk)
         raw = b"".join(chunks)
+        hdrs = dict(resp.headers)
+        enc = str(hdrs.get("content-encoding") or hdrs.get("Content-Encoding") or "").lower()
+        if "gzip" in enc and raw[:2] == b"\\x1f\\x8b":
+            raw = _gzip.decompress(raw)
+            for k in list(hdrs.keys()):
+                if k.lower() == "content-encoding":
+                    hdrs.pop(k, None)
         try:
             obj = _json.loads(raw.decode("utf-8"))
             if isinstance(obj, dict):
@@ -1710,14 +1718,17 @@ async def _avibe_perf_probe_proxy_mw(starlette_request, call_next):
                     if not isinstance(ts, dict):
                         ts = {{}}
                     ts["foreground"] = "running"
+                    ts["in_flight"] = True
                     obj["turn_state"] = ts
                 elif path == "/api/sessions/ses_working_eyes/turn-state":
                     obj["foreground"] = "running"
+                    obj["in_flight"] = True
                 raw = _json.dumps(obj).encode("utf-8")
         except Exception:
             pass
-        hdrs = dict(resp.headers)
-        hdrs.pop("content-length", None)
+        for k in list(hdrs.keys()):
+            if k.lower() == "content-length":
+                hdrs.pop(k, None)
         return _StarletteResp(content=raw, status_code=resp.status_code, headers=hdrs, media_type="application/json")
     return resp
 """
@@ -1998,6 +2009,10 @@ def main() -> int:
             "ca_contacts_partner_inner_main_scroller_raf",
             "ab_base_skills_dark_raf48",
             "ab_cand_skills_dark_raf48",
+            "ab_base_skills_light_tp_rev",
+            "ab_cand_skills_light_tp_rev",
+            "ab_base_skills_dark_tp_rev",
+            "ab_cand_skills_dark_tp_rev",
             "ab_base_inbox_light_raf48",
             "ab_cand_inbox_light_raf48",
         }
@@ -2219,14 +2234,19 @@ def main() -> int:
                     "baseline": ab_base,
                     "candidate": ab_cand,
                 }
-        elif TRACE_MODE in ("appshell_ab", "eyes_only"):
-            # Same-VM old-vs-new signed macOS Avibe.app proof across /agents, /skills, /vaults, /inbox (Light & Dark)
-            ab_specs = [] if TRACE_MODE == "eyes_only" else [
-                ("agents", "/agents", "auto", ("light", "dark")),
-                ("skills", "/skills", "auto", ("light", "dark")),
-                ("vaults", "/vaults", "auto", ("light", "dark")),
-                ("inbox", "/inbox", "auto", ("light", "dark")),
-            ]
+        elif TRACE_MODE in ("appshell_ab", "eyes_only", "skills_ab"):
+            # Same-VM old-vs-new signed macOS Avibe.app proof
+            if TRACE_MODE == "eyes_only":
+                ab_specs = []
+            elif TRACE_MODE == "skills_ab":
+                ab_specs = [("skills", "/skills", "auto", ("light", "dark"))]
+            else:
+                ab_specs = [
+                    ("agents", "/agents", "auto", ("light", "dark")),
+                    ("skills", "/skills", "auto", ("light", "dark")),
+                    ("vaults", "/vaults", "auto", ("light", "dark")),
+                    ("inbox", "/inbox", "auto", ("light", "dark")),
+                ]
             _log(f"Phase 2 (Same-VM Baseline {UI_REF[:10]}, mode={TRACE_MODE}): Measuring...")
             ab_base: dict[str, Any] = {}
             for bkey, burl, bsel, bthemes in ab_specs:
@@ -2294,7 +2314,7 @@ def main() -> int:
                     ab_cand[ckey] = _measure_page(
                         ctrl, key=f"ab_cand_{ckey}", url=curl, selector=csel, themes=cthemes, wheel_mode=chosen_mode
                     )
-                if TRACE_MODE != "eyes_only":
+                if TRACE_MODE == "appshell_ab":
                     ctrl.run_cmd("navigate", url="/agents", selector="auto", settle_ms=1200)
                     arrow_probe = ctrl.run_cmd("sidebar_arrow_probe", href="/skills")
                     _log(f"[ab_cand_sidebar_arrow_probe] {json.dumps(arrow_probe)}")
