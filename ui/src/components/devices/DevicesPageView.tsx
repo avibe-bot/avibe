@@ -476,6 +476,11 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
               <p className="mt-0.5 max-w-2xl text-pretty text-[12px] leading-relaxed text-muted">
                 {t(reach.organization ? 'devices.reach.held.damagedBodyOrganization' : 'devices.reach.held.damagedBody')}
               </p>
+              {reach.damagedRefusal && (
+                <p role="alert" className="mt-2 text-[12px] leading-relaxed text-destructive-ink">
+                  <KeptTail text={rebindRefusalText(t, reach.damagedRefusal)} />
+                </p>
+              )}
             </div>
           </div>
           <div className="shrink-0 max-md:pl-[50px]">
