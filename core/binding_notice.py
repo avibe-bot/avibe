@@ -110,6 +110,16 @@ async def _deliver_in_his_language() -> bool:
     return await deliver(lambda key, **values: t(key, language, **values))
 
 
+PATIENCE = 2.0
+_posting: set[asyncio.Task] = set()  # The loop keeps no strong reference to a task of its own.
+
+
+def _settled(posting: asyncio.Task) -> None:
+    _posting.discard(posting)
+    if not posting.cancelled() and (failure := posting.exception()) is not None:
+        logger.warning("Could not post the notice about the new binding", exc_info=failure)
+
+
 def deliver_now() -> bool:
     """For the command's waiting half, a process without a loop of its own."""
     try:
@@ -120,15 +130,16 @@ def deliver_now() -> bool:
 
 
 def then_tell(handler: Callable[[], Any]) -> Callable[[], Any]:
-    """For the requests that bring the main chat into being: what is owed is posted before they are answered.
+    """For the requests that bring the main chat into being: what is owed is posted before they are answered,
+    if that takes no longer than ``PATIENCE``. The page never waits for a busy settings file; the posting goes on.
 
     The handler stays as it is; only while something is owed the answer becomes one that the server awaits.
     """
     async def told(answer: Any) -> Any:
-        try:
-            await _deliver_in_his_language()
-        except Exception:
-            logger.warning("Could not post the notice about the new binding", exc_info=True)
+        posting = asyncio.create_task(_deliver_in_his_language())
+        _posting.add(posting)
+        posting.add_done_callback(_settled)
+        await asyncio.wait({posting}, timeout=PATIENCE)
         return answer
 
     @wraps(handler)

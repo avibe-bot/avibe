@@ -11,6 +11,7 @@ stranger could talk an Agent into naming an account, and the user has the switch
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime
 import json
 import os
@@ -170,6 +171,14 @@ def end_waiting(seconds: float = 30) -> bool | None:
     return True
 
 
+def still_runs() -> bool:
+    """For what a person starts here: ends a waiting link first. True, and said, when it has not ended."""
+    if end_waiting() is not False:
+        return False
+    print(TEXT["not_ended"], file=sys.stderr)
+    return True
+
+
 def _inside_avibe() -> bool:
     from core.caller_context import started_by_avibe
     from vibe.authorization import current_invocation_authority
@@ -234,12 +243,15 @@ def _spawn(wanted: str) -> dict:
     env = dict(os.environ)
     if env.get(paths.AVIBE_HOME_ENV):
         env[paths.AVIBE_HOME_ENV] = str(paths.get_vibe_remote_dir())  # A relative one would move with the directory.
+    # The account goes in by stdin: other users of a server read the arguments of a process that waits.
     process = subprocess.Popen(
-        [launcher, "remote", "login", "--account", wanted, "--carry"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        [launcher, "remote", "login", "--carry"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         close_fds=True, cwd=str(state), env=env, **isolated_subprocess_kwargs(console=False),
     )
-    assert process.stdout is not None
+    assert process.stdin is not None and process.stdout is not None
+    with suppress(OSError), process.stdin as pipe:  # One that is gone already says so by its missing first line.
+        pipe.write(wanted.encode() + b"\n")
     with process.stdout as pipe:
         line = pipe.readline(8192)
     try:
@@ -249,9 +261,12 @@ def _spawn(wanted: str) -> dict:
     return first if isinstance(first, dict) else {"state": ENDED, "code": "local_claim_unavailable"}
 
 
-def carry(wanted: str) -> int:
+def carry() -> int:
     """The waiting half: one claim, from its link to a running Avibe. Its first line goes to ``start``."""
-    if _inside_avibe() or account(wanted) != wanted:
+    if _inside_avibe():
+        return 1
+    wanted = sys.stdin.buffer.readline(1024).decode("utf-8", "replace").rstrip("\n")
+    if account(wanted) != wanted:
         return 1
 
     def announce(first: dict) -> None:

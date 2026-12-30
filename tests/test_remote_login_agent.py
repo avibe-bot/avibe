@@ -149,7 +149,7 @@ def test_inside_avibe_there_is_no_such_road(claim_peer, monkeypatch, capsys, nam
     monkeypatch.setattr(agent, "end_waiting", lambda: pytest.fail("a link was withdrawn"))
     monkeypatch.setattr(remote_access, "stop", lambda: {"ok": True, "stopped": False})
 
-    assert agent.start(OWNER) == 1 and agent.carry(OWNER) == 1 and agent.wait() == 1 and agent.cancel() == 1
+    assert agent.start(OWNER) == 1 and agent.carry() == 1 and agent.wait() == 1 and agent.cancel() == 1
     assert cli.cmd_remote_stop(SimpleNamespace(json=False)) == 0  # The tunnel stops; the link is not its business.
 
     said = capsys.readouterr().err
@@ -287,6 +287,19 @@ def test_a_withdrawn_link_lets_go_although_avibe_bot_does_not_answer(claim_peer,
     assert agent._carry(OWNER, lambda _line: None, tick=60) == 1 and asked == ["decline"]
 
 
+@pytest.mark.parametrize("command", ["cmd_remote_pair", "cmd_remote_rebind", "cmd_remote_reset"])
+def test_nothing_goes_on_beside_a_link_that_has_not_ended(bound_terminal, monkeypatch, capsys, command):
+    from vibe import remote_rebind
+
+    monkeypatch.setattr(agent, "end_waiting", lambda: False)
+    monkeypatch.setattr(remote_access, "pair_for_cli", lambda *_a, **_k: pytest.fail("it went on beside the link"))
+    for goes_on in ("run", "run_reset"):
+        monkeypatch.setattr(remote_rebind, goes_on, lambda: pytest.fail("it went on beside the link"))
+
+    assert getattr(cli, command)(SimpleNamespace(pairing_key="vrp_x", json=False)) == 1
+    assert "vibe remote login --wait" in capsys.readouterr().err
+
+
 def test_a_person_is_not_led_into_a_second_link_while_the_first_still_runs(terminal, monkeypatch, capsys):
     monkeypatch.setattr(agent, "end_waiting", lambda: False)
     monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a second link was asked for"))
@@ -351,14 +364,14 @@ def test_the_waiting_half_is_a_process_of_its_own(pairing_host, monkeypatch):
 
     def popen(command, **options):
         seen.update(command=command, options=options)
-        return real([sys.executable, "-c", f"print('{json.dumps({'url': LINK})}')"], **options)
+        return real([sys.executable, "-c", "import json, sys; print(json.dumps({'url': sys.stdin.readline()}))"], **options)
 
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr("vibe.launcher_path.get_running_vibe_path", lambda: "/opt/vibe")
 
-    assert agent._spawn(OWNER) == {"url": LINK}
-    assert seen["command"] == ["/opt/vibe", "remote", "login", "--account", OWNER, "--carry"]
-    assert seen["options"]["stdin"] == subprocess.DEVNULL and seen["options"]["stderr"] == subprocess.DEVNULL
+    # Other users of a server read the arguments of a process that waits for fifteen minutes: no address in them.
+    assert agent._spawn(OWNER) == {"url": OWNER + "\n"}
+    assert seen["command"] == ["/opt/vibe", "remote", "login", "--carry"] and seen["options"]["stderr"] == subprocess.DEVNULL
     # An Agent's tool that ends its command ends the whole group: this one must not be in it.
     assert seen["options"].get("start_new_session") or seen["options"].get("creationflags")
 
@@ -427,6 +440,32 @@ def test_the_first_opening_of_the_main_chat_brings_the_notice(pairing_host, monk
     answer = ui_server.app.test_client().get("/api/sessions/main")
 
     assert answer.status_code == 200 and len(_said()) == 1 and not binding_notice._path().exists()
+
+
+def test_a_busy_settings_file_does_not_hold_the_page(pairing_host, monkeypatch):
+    """The debt is written before the binding, so somebody may open the page in just that minute."""
+    import asyncio
+    import threading
+    import time
+
+    _bind()
+    _main_chat()
+    free, load = threading.Event(), V2Config.load
+    monkeypatch.setattr(V2Config, "load", lambda *a, **k: free.wait(20) and load(*a, **k))
+    monkeypatch.setattr(binding_notice, "PATIENCE", 0.05)
+
+    async def opened():
+        began = time.monotonic()
+        answer = await binding_notice.then_tell(lambda: "the page")()
+        took, waiting = time.monotonic() - began, list(binding_notice._posting)
+        free.set()
+        await asyncio.gather(*waiting)
+        return answer, took, len(waiting)
+
+    answer, took, waiting = asyncio.run(opened())
+
+    assert answer == "the page" and took < 5 and waiting == 1
+    assert len(_said()) == 1 and not binding_notice._path().exists() and not binding_notice._posting
 
 
 def test_the_notice_stands_once_in_the_main_chat(pairing_host):

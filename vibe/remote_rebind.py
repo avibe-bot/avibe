@@ -27,8 +27,10 @@ LOGIN = "  vibe remote login"
 TEXT = {
     "not_interactive": (
         "This command asks questions and changes which Avibe this computer is bound to.\n"
-        "Run it by hand in a terminal on this computer; an SSH session works.\n"
         "It does not run from an Agent, a Task, a script or a pipe.\n"
+        "An Agent tells its user what he can do himself:\n"
+        "  - at this computer: open Avibe and go to Devices\n"
+        "  - run the same command by hand in a terminal on this computer; an SSH session works\n"
         "Nothing changed."
     ),
     "heading": "Remote access on this computer",
