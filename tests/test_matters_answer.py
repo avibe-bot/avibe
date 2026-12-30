@@ -126,6 +126,10 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
     if case != 'forgotten':
         assert await asked() == []
         return
+    with engine.begin() as conn:
+        for _ in range(2):  # Looked at again before the question has gone out.
+            matters.ask_whether_it_came(conn, PERSON, datetime.now(timezone.utc))
+        assert conn.exec_driver_sql('SELECT count(*) FROM matter_news').scalar() == 1
     once = [('Has it come? Then go on, and drop the wait with null. If not, leave it.',
              f'the user has written there since, and you still wait for the answer: "cards" after {ref}, "voice" after {ref}')]
     assert await asked() == once
