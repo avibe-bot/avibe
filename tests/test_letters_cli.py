@@ -219,19 +219,19 @@ def send_invoke(monkeypatch, capsys):
         ("qa@harbor",),
         {"ok": False, "code": "not_paired", "address": "qa@harbor"},
         1,
-        "Not sent: this Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "Not sent: this computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ("qa@harbor",),
         {"ok": False, "code": "pair_again", "address": "qa@harbor"},
         1,
-        "Not sent: this Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "Not sent: this computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ("qa@harbor",),
         {"ok": False, "code": "later", "address": "qa@harbor"},
         1,
-        "Not sent: this Avibe's pairing is being changed right now. Try again later.\n",
+        "Not sent: this computer's binding is being changed right now. Try again later.\n",
     ),
     (
         ("qa@harbor",),
@@ -889,7 +889,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "not_paired"},
         1,
-        "This Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "This computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -897,7 +897,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "pair_again"},
         1,
-        "This Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "This computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -905,7 +905,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "later"},
         1,
-        "This Avibe's pairing is being changed right now. Try again later.\n",
+        "This computer's binding is being changed right now. Try again later.\n",
     ),
     (
         ["who", "remove", "qa@harbor"],
@@ -913,7 +913,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": False, "code": "not_paired"},
         1,
-        "This Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "This computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ["who", "remove", "qa@harbor"],
@@ -921,7 +921,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": False, "code": "pair_again"},
         1,
-        "This Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "This computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -937,7 +937,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": False, "code": "later"},
         1,
-        "This Avibe's pairing is being changed right now. Try again later.\n",
+        "This computer's binding is being changed right now. Try again later.\n",
     ),
     (
         ["who", "remove", "qa@harbor"],

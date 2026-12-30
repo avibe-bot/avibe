@@ -10,7 +10,7 @@ from typing import Any
 _ADDRESS_SUFFIX = ".avibe.email"
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
-NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "held"})
+NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "files", "held"})
 _RETIRED_VERBS = frozenset({"send", "reply", "read", "list", "addresses"})
 
 
@@ -133,7 +133,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "unverified_sender": (
         "Not delivered: the Avibe of {to_addr} could not confirm that the letter comes from this one. "
-        "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
+        "That happens when mail was switched off here, or this computer was bound again or got a new mail key, "
         "after the letter was sent."
     ),
     "key_replaced": (
@@ -142,12 +142,12 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
     "mailbox_full": "Not sent: too many letters already wait for {avibe}.",
-    "files": "Not sent yet: its files go up first. Then it goes by itself.",
-    "files_missing": "Not sent: avibe.bot did not have all of its files when it was to go. Write it again.",
-    "files_full": "Not sent: too many files already wait for {avibe}. Without them the letter goes.",
-    "file_changed": "Not sent: one of its files was changed before it had gone up. Write it again.",
-    "takes_no_files": "Not sent: {avibe} cannot take files yet, it has to be updated. Without them the letter goes.",
-    "not_up": "Not sent: its files could not go up within seven days. Write it again.",
+    "files": "Not sent yet: its files go to avibe.bot first. Then the letter goes by itself.",
+    "files_missing": "Not sent: avibe.bot did not have all of its files when it was to go. Send it again with its files.",
+    "files_full": "Not sent: too many files already wait for {avibe}. Send it again without its files, or later.",
+    "file_changed": "Not sent: one of its files was changed before it had gone up. Send it again with its files.",
+    "takes_no_files": "Not sent: {avibe} cannot take files yet. Send it again without its files, or once {avibe} is updated.",
+    "not_up": "Not sent: its files could not go up within seven days. Make sure that they are still where they were, then send it again with its files.",
     "file_is_ours": "Not sent: one of its files is among Avibe's own data, which goes to nobody.",
     # Only a stranger's letter: a contact's waits for the next slot.
     "rate_limited": (
@@ -172,7 +172,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
         "It is not sent again by itself."
     ),
-    "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
+    "pairing_reset": "Not sent: this computer was unbound, or bound again, before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
     "failed": "Not sent: this Avibe could not complete the letter.",
     "contact_blocked": "Not sent: your user has blocked {to_addr}.",

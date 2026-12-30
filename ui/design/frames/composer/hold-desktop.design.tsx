@@ -37,10 +37,10 @@ const recording = { phase: 'recording', text: said.text, stash: said.stash, seco
 
 const designFrames = frames([
   frame('a-idle', '1 · 静止：输入框为空，占位提示「给首席安全官发消息，或按住说话」（普通会话是「输入消息，或按住说话」）', () => <DesktopScreen />),
-  frame('b-pressing', '2 · 按下 100ms 后出现圆环，到 350ms 填满（期间移动 >6px = 普通点击）', hold({ phase: 'pressing', progress: 0.55 })),
+  frame('b-pressing', '2 · 按下 100ms 后出现圆环，到 350ms 快满（期间移动 >6px = 普通点击）', hold({ phase: 'pressing', progress: 0.55 })),
   frame('b-pressing-1', '2a · 圆环刚出现', hold({ phase: 'pressing', progress: 0.2 })),
   frame('b-pressing-3', '2c · 圆环将满', hold({ phase: 'pressing', progress: 0.9 })),
-  frame('b-waiting', '2d · 圆环填满，等麦克风开始收音：还没有卡片', hold({ phase: 'pressing', progress: 1 })),
+  frame('b-waiting', '2d · 等麦克风开始收音：圆环差一点不合上，合上等于「可以说了」；一开始收音，卡片就代替圆环', hold({ phase: 'pressing', progress: 1 })),
   frame('c-listening', '3 · 麦克风开始收音：开始录音，还没出字', hold({ phase: 'listening', seconds: 1 })),
   frame('d-recording', '4 · 录音中（按在输入框左侧三分之一处）：卡片与按钮跟手锚定在按下横坐标，松开发送', hold(recording)),
   frame('d-recording-reduced', '4d · 系统开了「减少动态效果」：只有一条静态音量条', hold({ ...recording, level: stillVoiceLevel(speakingMeter, { reducedMotion: true }) })),

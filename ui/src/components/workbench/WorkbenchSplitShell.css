@@ -1,0 +1,301 @@
+/* Shared desktop two-column independent-scroll shell (`WorkbenchSplitShell`).
+   Below its split breakpoint (`md` = 768px or `lg` = 1024px) the shell stays in
+   ordinary single-column document flow with no height lock. At and above the
+   split breakpoint, inside a padded desktop shell (`[data-shell-page-pad]`), it
+   cancels the wrapper's outer padding, locks to `var(--app-shell-h)` minus
+   `var(--macos-stale-login-session-notice-h, 0px)` (or `calc(100% + 4rem)` in
+   fixed-height design frames), pins the header below `--shell-titlebar-inset`,
+   and extends both scroll columns edge-to-edge into the outer margins so
+   trackpad momentum and rubber-band scrolling work natively across the full
+   gutter with generous room around shadows and focus rings. */
+
+.wb-split-shell {
+  --wb-split-max-w: 64rem;
+  --wb-split-min-pad: 0px;
+}
+
+.wb-split-shell[data-split-max="5xl"] {
+  --wb-split-max-w: 64rem;
+}
+
+.wb-split-shell[data-split-max="6xl"] {
+  --wb-split-max-w: 72rem;
+}
+
+.wb-split-shell[data-split-max="1180"] {
+  --wb-split-max-w: 1180px;
+}
+
+[data-shell-page-pad] .wb-split-shell {
+  --wb-split-min-pad: 2.5rem;
+}
+
+.wb-split-inner {
+  --wb-split-gutter: max(var(--wb-split-min-pad), calc((100cqi - var(--wb-split-max-w)) / 2));
+}
+
+@media (min-width: 768px) {
+  .wb-split-shell[data-split-at="md"] {
+    container-type: inline-size;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  [data-shell-page-pad="app"] .wb-split-shell[data-split-at="md"] {
+    overflow: hidden;
+    height: calc(var(--app-shell-h) - var(--macos-stale-login-session-notice-h, 0px));
+    margin-inline: -2.5rem;
+    margin-bottom: -2rem;
+    margin-top: -2rem;
+  }
+
+  [data-shell-page-pad="design"] .wb-split-shell[data-split-at="md"] {
+    overflow: hidden;
+    height: calc(100% + 4rem);
+    margin-inline: -2.5rem;
+    margin-bottom: -2rem;
+    margin-top: -2rem;
+  }
+
+  [data-shell-page-pad="app"] .wb-split-shell[data-split-at="md"][data-split-mac-titlebar="true"] {
+    margin-top: calc((var(--shell-titlebar-inset) + 0.25rem) * -1);
+  }
+
+  .wb-split-shell[data-split-at="md"] > .wb-split-inner {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0%;
+    min-height: 0;
+    height: 100%;
+    gap: 0;
+  }
+
+  .wb-split-shell[data-split-at="md"] .wb-split-header {
+    flex-shrink: 0;
+    padding-inline: var(--wb-split-gutter);
+    padding-top: 0.5rem;
+    padding-bottom: var(--wb-split-header-gap, 1.25rem);
+  }
+
+  [data-shell-page-pad] .wb-split-shell[data-split-at="md"] .wb-split-header {
+    padding-top: max(1rem, calc(2.5rem - var(--macos-stale-login-session-notice-h, 0px)));
+  }
+
+  [data-shell-page-pad="app"] .wb-split-shell[data-split-at="md"][data-split-mac-titlebar="true"] .wb-split-header {
+    padding-top: max(1rem, calc(var(--shell-titlebar-inset) + 0.75rem - var(--macos-stale-login-session-notice-h, 0px)));
+  }
+
+  .wb-split-shell[data-split-at="md"] .wb-split-body {
+    flex: 1 1 0%;
+    min-height: 0;
+    display: grid;
+    gap: 0;
+    align-items: stretch;
+  }
+
+  .wb-split-shell[data-split-at="md"][data-split-columns="equal"] .wb-split-body {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    --wb-split-half-gap: 1.25rem;
+  }
+
+  .wb-split-shell[data-split-at="md"][data-split-columns="mail"] .wb-split-body {
+    grid-template-columns: minmax(calc(var(--wb-split-gutter) + 20rem + 1rem), calc(var(--wb-split-gutter) + 25rem + 1rem)) minmax(0, 1fr);
+    --wb-split-half-gap: 1rem;
+  }
+
+  .wb-split-shell[data-split-at="md"][data-split-columns="detail-400"] .wb-split-body {
+    grid-template-columns: minmax(0, 1fr) calc(var(--wb-split-gutter) + 400px + 0.625rem);
+    --wb-split-half-gap: 0.625rem;
+  }
+
+  .wb-split-shell[data-split-at="md"][data-split-columns="detail-440"] .wb-split-body {
+    grid-template-columns: minmax(0, 1fr) calc(var(--wb-split-gutter) + 440px + 0.75rem);
+    --wb-split-half-gap: 0.75rem;
+  }
+
+  .wb-split-shell[data-split-at="md"][data-split-single="true"] .wb-split-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wb-split-shell[data-split-at="md"] .wb-split-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    min-height: 0;
+    min-width: 0;
+    height: 100%;
+  }
+
+  .wb-split-shell[data-split-at="md"] .wb-split-list-header {
+    flex-shrink: 0;
+    padding-left: var(--wb-split-gutter);
+    padding-right: var(--wb-split-half-gap, 1.25rem);
+    padding-top: 0.25rem;
+    padding-bottom: 0.5rem;
+  }
+
+  .wb-split-shell[data-split-at="md"][data-split-single="true"] .wb-split-list-header {
+    padding-right: var(--wb-split-gutter);
+  }
+
+  .wb-split-shell[data-split-at="md"] .wb-split-list-scroll {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding-left: var(--wb-split-gutter);
+    padding-right: var(--wb-split-half-gap, 1.25rem);
+    padding-top: 0.25rem;
+    padding-bottom: 2.5rem;
+  }
+
+  .wb-split-shell[data-split-at="md"][data-split-single="true"] .wb-split-list-scroll {
+    padding-right: var(--wb-split-gutter);
+  }
+
+  .wb-split-shell[data-split-at="md"] .wb-split-detail-scroll {
+    min-height: 0;
+    min-width: 0;
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding-left: var(--wb-split-half-gap, 1.25rem);
+    padding-right: var(--wb-split-gutter);
+    padding-top: 0.25rem;
+    padding-bottom: 2.5rem;
+  }
+}
+
+@media (min-width: 1024px) {
+  .wb-split-shell[data-split-at="lg"] {
+    container-type: inline-size;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  [data-shell-page-pad="app"] .wb-split-shell[data-split-at="lg"] {
+    overflow: hidden;
+    height: calc(var(--app-shell-h) - var(--macos-stale-login-session-notice-h, 0px));
+    margin-inline: -2.5rem;
+    margin-bottom: -2rem;
+    margin-top: -2rem;
+  }
+
+  [data-shell-page-pad="design"] .wb-split-shell[data-split-at="lg"] {
+    overflow: hidden;
+    height: calc(100% + 4rem);
+    margin-inline: -2.5rem;
+    margin-bottom: -2rem;
+    margin-top: -2rem;
+  }
+
+  [data-shell-page-pad="app"] .wb-split-shell[data-split-at="lg"][data-split-mac-titlebar="true"] {
+    margin-top: calc((var(--shell-titlebar-inset) + 0.25rem) * -1);
+  }
+
+  .wb-split-shell[data-split-at="lg"] > .wb-split-inner {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0%;
+    min-height: 0;
+    height: 100%;
+    gap: 0;
+  }
+
+  .wb-split-shell[data-split-at="lg"] .wb-split-header {
+    flex-shrink: 0;
+    padding-inline: var(--wb-split-gutter);
+    padding-top: 0.5rem;
+    padding-bottom: var(--wb-split-header-gap, 1.25rem);
+  }
+
+  [data-shell-page-pad] .wb-split-shell[data-split-at="lg"] .wb-split-header {
+    padding-top: max(1rem, calc(2.5rem - var(--macos-stale-login-session-notice-h, 0px)));
+  }
+
+  [data-shell-page-pad="app"] .wb-split-shell[data-split-at="lg"][data-split-mac-titlebar="true"] .wb-split-header {
+    padding-top: max(1rem, calc(var(--shell-titlebar-inset) + 0.75rem - var(--macos-stale-login-session-notice-h, 0px)));
+  }
+
+  .wb-split-shell[data-split-at="lg"] .wb-split-body {
+    flex: 1 1 0%;
+    min-height: 0;
+    display: grid;
+    gap: 0;
+    align-items: stretch;
+  }
+
+  .wb-split-shell[data-split-at="lg"][data-split-columns="equal"] .wb-split-body {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    --wb-split-half-gap: 1.25rem;
+  }
+
+  .wb-split-shell[data-split-at="lg"][data-split-columns="mail"] .wb-split-body {
+    grid-template-columns: minmax(calc(var(--wb-split-gutter) + 20rem + 1rem), calc(var(--wb-split-gutter) + 25rem + 1rem)) minmax(0, 1fr);
+    --wb-split-half-gap: 1rem;
+  }
+
+  .wb-split-shell[data-split-at="lg"][data-split-columns="detail-400"] .wb-split-body {
+    grid-template-columns: minmax(0, 1fr) calc(var(--wb-split-gutter) + 400px + 0.625rem);
+    --wb-split-half-gap: 0.625rem;
+  }
+
+  .wb-split-shell[data-split-at="lg"][data-split-columns="detail-440"] .wb-split-body {
+    grid-template-columns: minmax(0, 1fr) calc(var(--wb-split-gutter) + 440px + 0.75rem);
+    --wb-split-half-gap: 0.75rem;
+  }
+
+  .wb-split-shell[data-split-at="lg"][data-split-single="true"] .wb-split-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wb-split-shell[data-split-at="lg"] .wb-split-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    min-height: 0;
+    min-width: 0;
+    height: 100%;
+  }
+
+  .wb-split-shell[data-split-at="lg"] .wb-split-list-header {
+    flex-shrink: 0;
+    padding-left: var(--wb-split-gutter);
+    padding-right: var(--wb-split-half-gap, 1.25rem);
+    padding-top: 0.25rem;
+    padding-bottom: 0.5rem;
+  }
+
+  .wb-split-shell[data-split-at="lg"][data-split-single="true"] .wb-split-list-header {
+    padding-right: var(--wb-split-gutter);
+  }
+
+  .wb-split-shell[data-split-at="lg"] .wb-split-list-scroll {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding-left: var(--wb-split-gutter);
+    padding-right: var(--wb-split-half-gap, 1.25rem);
+    padding-top: 0.25rem;
+    padding-bottom: 2.5rem;
+  }
+
+  .wb-split-shell[data-split-at="lg"][data-split-single="true"] .wb-split-list-scroll {
+    padding-right: var(--wb-split-gutter);
+  }
+
+  .wb-split-shell[data-split-at="lg"] .wb-split-detail-scroll {
+    min-height: 0;
+    min-width: 0;
+    height: 100%;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding-left: var(--wb-split-half-gap, 1.25rem);
+    padding-right: var(--wb-split-gutter);
+    padding-top: 0.25rem;
+    padding-bottom: 2.5rem;
+  }
+}

@@ -1054,6 +1054,57 @@ async def test_hfr_155_events_wake_only_their_durable_lanes(
 
 
 @pytest.mark.anyio
+async def test_non_terminal_runs_updated_skips_delegation_safety_net_while_terminal_wakes_it() -> None:
+    """Queued/running/processing run updates cannot make a delegated Session idle; terminal updates wake immediately."""
+
+    scans = {lane: 0 for lane in (RuntimeWorkLane.REQUESTS, RuntimeWorkLane.DELEGATION_SAFETY_NET)}
+    req_woken = asyncio.Event()
+    net_woken = asyncio.Event()
+
+    class _Counter(RuntimeWorkHandler):
+        def __init__(self, lane: RuntimeWorkLane, ev: asyncio.Event) -> None:
+            self.lane = lane
+            self.ev = ev
+            self.initial = threading.Event()
+
+        def scan(self, *, limit, occupied, cursor):  # noqa: ANN001, ANN202
+            del limit, occupied, cursor
+            scans[self.lane] += 1
+            if not self.initial.is_set():
+                self.initial.set()
+            else:
+                self.ev.set()
+            return [], False
+
+        async def process(self, item: RuntimeWorkItem) -> None:
+            del item
+
+    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
+    req_h = _Counter(RuntimeWorkLane.REQUESTS, req_woken)
+    net_h = _Counter(RuntimeWorkLane.DELEGATION_SAFETY_NET, net_woken)
+    supervisor.register(RuntimeWorkLane.REQUESTS, req_h)
+    supervisor.register(RuntimeWorkLane.DELEGATION_SAFETY_NET, net_h)
+    await supervisor.activate()
+    try:
+        await asyncio.gather(
+            asyncio.to_thread(req_h.initial.wait, 1),
+            asyncio.to_thread(net_h.initial.wait, 1),
+        )
+        for live_status in ("queued", "pending", "running", "processing"):
+            req_woken.clear()
+            bus.publish(RUNS_UPDATED_EVENT, {"run_id": f"r-{live_status}", "status": live_status})
+            await asyncio.wait_for(req_woken.wait(), 1)
+        await asyncio.sleep(0.05)
+        assert scans[RuntimeWorkLane.DELEGATION_SAFETY_NET] == 1
+
+        bus.publish(RUNS_UPDATED_EVENT, {"run_id": "r-done", "status": "succeeded"})
+        await asyncio.wait_for(net_woken.wait(), 1)
+        assert scans[RuntimeWorkLane.DELEGATION_SAFETY_NET] == 2
+    finally:
+        await supervisor.stop()
+
+
+@pytest.mark.anyio
 async def test_hfr_162_failed_scan_rearms_after_bounded_backoff() -> None:
     attempted = asyncio.Event()
     release_backoff = asyncio.Event()

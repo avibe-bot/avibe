@@ -1462,6 +1462,111 @@ def test_endpoint_cell(request, monkeypatch, tmp_path, section, row, column):
     _green(red)
 
 
+@pytest.mark.parametrize("column", ["readback_unsent", "refusal_409"])
+def test_endpoint_recovery_waits_for_refresh_clear_before_stopping(monkeypatch, tmp_path, template, column):
+    """Forcing a slow post-recovery refresh past the old 0.3s window still stops only after clearing."""
+    import threading
+    import time
+
+    from vibe import browser_publication_recovery as recovery
+
+    world = world_kit.build(monkeypatch, tmp_path, template)
+    original_verify = recovery.verify
+    delayed = threading.Event()
+
+    def wrapped_verify(journal, *, key, version, endpoints, next_sequence, send, commit, reissue=False):
+        def wrapped_commit(previous, updated, *, winner_proven=False):
+            commit(previous, updated, winner_proven=winner_proven)
+            # Pause the live periodic refresh right between write(put=intent) and send("PUT"),
+            # longer than the old 0.3s sleep that previously tore down mid-refresh.
+            # publish_sequence >= 2 ensures this is the post-reconciliation refresh
+            # (after recovery's PUT ack), not recovery's own PUT right after claim (seq 1).
+            if (
+                not winner_proven
+                and updated.put is not None
+                and updated.ack is not None
+                and updated.ack.publication.controller_generation >= 2
+                and updated.ack.publication.publish_sequence >= 2
+                and not endpoints.get("lan_candidates")
+                and not delayed.is_set()
+            ):
+                delayed.set()
+                time.sleep(0.45)
+
+        return original_verify(
+            journal,
+            key=key,
+            version=version,
+            endpoints=endpoints,
+            next_sequence=next_sequence,
+            send=send,
+            commit=wrapped_commit,
+            reissue=reissue,
+        )
+
+    monkeypatch.setattr(recovery, "verify", wrapped_verify)
+    seen = endpoint.publication_scenario(world, monkeypatch, "lan_removed", column)
+    assert delayed.is_set(), "the forced delay between write(put=intent) and send(PUT) never ran"
+    endpoint.publication_result(seen, "lan_removed", column)
+    assert seen.journal.ack.publication.publish_sequence > seen.reconciled_call["journal"].ack.publication.publish_sequence
+
+
+@pytest.mark.parametrize("unsettled", ["put", "claim"])
+def test_endpoint_recovery_fails_when_intent_is_never_cleared(monkeypatch, tmp_path, template, unsettled):
+    """If recovery returns without clearing its put or claim, publication_result still fails loudly."""
+    from dataclasses import replace
+    import secrets
+
+    from core.browser_publication_contract import Claim, sequence
+    from storage import browser_publication
+    from vibe import browser_publication_recovery as recovery
+
+    world = world_kit.build(monkeypatch, tmp_path, template)
+    original_verify = recovery.verify
+    injected = {"done": False}
+
+    def wrapped_verify(journal, *, key, version, endpoints, next_sequence, send, commit, reissue=False):
+        def wrapped_commit(previous, updated, *, winner_proven=False):
+            # On recovery's final PUT clear (gen >= 2, loopback-only), leave the tested
+            # field unsettled in SQLite while still letting verify() return ok=True.
+            if (
+                not injected["done"]
+                and winner_proven
+                and previous.claim is None
+                and previous.put is not None
+                and updated.put is None
+                and updated.ack is not None
+                and updated.ack.publication.controller_generation >= 2
+                and not endpoints.get("lan_candidates")
+            ):
+                injected["done"] = True
+                if unsettled == "put":
+                    return  # Leave previous.put uncleared in SQLite.
+                next_gen = sequence(updated.high + 1)
+                browser_publication.store(
+                    replace(updated, high=next_gen, claim=Claim(updated.ack, next_gen, secrets.token_urlsafe(32)))
+                )
+                return
+            commit(previous, updated, winner_proven=winner_proven)
+
+        return original_verify(
+            journal,
+            key=key,
+            version=version,
+            endpoints=endpoints,
+            next_sequence=next_sequence,
+            send=send,
+            commit=wrapped_commit,
+            reissue=reissue,
+        )
+
+    monkeypatch.setattr(recovery, "verify", wrapped_verify)
+    seen = endpoint.publication_scenario(world, monkeypatch, "lan_removed", "refusal_409")
+    assert injected["done"], "the uncleared-intent fault was never injected"
+    with pytest.raises(AssertionError, match="recovery left an unsettled publication intent"):
+        endpoint.publication_result(seen, "lan_removed", "refusal_409")
+
+
 # ---------------------------------------------------------------------------
 # Completeness and the status document.
 # ---------------------------------------------------------------------------

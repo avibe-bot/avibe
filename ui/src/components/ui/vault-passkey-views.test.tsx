@@ -16,6 +16,7 @@ import {
   VaultPasskeySettingsView,
   type VaultPasskeyRowNote,
 } from './vault-passkey-views';
+import { VaultKeyNotice } from './vault-key-notice';
 
 function makeI18n(lng: 'en' | 'zh' = 'zh') {
   const inst = createInstance();
@@ -44,6 +45,7 @@ function renderSettings(
   keys: VaultPasskeyKeySummary[],
   lng: 'en' | 'zh' = 'zh',
   opts: {
+    twoPasskeysEnabled?: boolean;
     rowNote?: VaultPasskeyRowNote;
     highlightedKeyId?: string | null;
     passkeyOverrides?: Partial<VaultPasskeyStatus>;
@@ -80,7 +82,7 @@ function renderSettings(
           rowNote={opts.rowNote ?? null}
           highlightedKeyId={opts.highlightedKeyId ?? null}
           error={null}
-          twoPasskeysEnabled
+          twoPasskeysEnabled={opts.twoPasskeysEnabled ?? true}
           needsBrowserForAdd={opts.needsBrowserForAdd}
           passkeyHandoff={opts.passkeyHandoff}
           prfFallback={opts.prfFallback}
@@ -365,7 +367,102 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
     expect(changeBtn.querySelector('.animate-spin')).toBeNull();
     expect(addBtn.disabled).toBe(true);
     expect(addBtn.querySelector('.animate-spin')).toBeNull();
+    expect(unlockingView.queryByText(zh.vaults.settings.passkey.noteRevokeRollbackPendingStage1)).toBeNull();
     unlockingView.unmount();
+
+    // Stage 1 (twoPasskeysEnabled=false): uses Stage-1 copy without add/change promise in both EN and ZH,
+    // and hides the inline Open it now action.
+    const twoKeys = [
+      makeKey({ id: 'k1', provider_id: 'apple_passwords', created_at: day1Morning }),
+      makeKey({ id: 'k2', provider_id: '1password', created_at: day1Afternoon }),
+    ];
+    for (const [lng, dict] of [
+      ['en', en],
+      ['zh', zh],
+    ] as const) {
+      const stage1Rollback = renderSettings(twoKeys, lng, {
+        twoPasskeysEnabled: false,
+        passkeyOverrides: { revoke_rollback_pending: true, can_add: false, can_change: false },
+        onUnlockNow,
+      });
+      expect(stage1Rollback.getByText(dict.vaults.settings.passkey.noteRevokeRollbackPendingStage1)).toBeTruthy();
+      expect(stage1Rollback.queryByText(dict.vaults.settings.passkey.noteRevokeRollbackPending)).toBeNull();
+      expect(stage1Rollback.queryByRole('button', { name: dict.vaults.settings.passkey.openNow })).toBeNull();
+      stage1Rollback.unmount();
+
+      const stage1Member = renderSettings([], lng, {
+        twoPasskeysEnabled: false,
+        passkeyOverrides: { is_owner: false, key_count: 2, can_add: false, can_change: false, can_reset: false },
+      });
+      expect(stage1Member.getByText(dict.vaults.settings.passkey.noteMemberStage1)).toBeTruthy();
+      expect(stage1Member.queryByText(dict.vaults.settings.passkey.noteMember)).toBeNull();
+      stage1Member.unmount();
+
+      const stage2Member = renderSettings([], lng, {
+        twoPasskeysEnabled: true,
+        passkeyOverrides: { is_owner: false, key_count: 2, can_add: false, can_change: false, can_reset: false },
+      });
+      expect(stage2Member.getByText(dict.vaults.settings.passkey.noteMember)).toBeTruthy();
+      expect(stage2Member.queryByText(dict.vaults.settings.passkey.noteMemberStage1)).toBeNull();
+      stage2Member.unmount();
+    }
+
+    // VaultKeyNotice drifted banner: Stage-1 (unset) omits change advice in EN & ZH; Stage-2 includes it.
+    try {
+      vi.unstubAllEnvs();
+      const enOff = render(
+        <I18nextProvider i18n={makeI18n('en')}>
+          <VaultKeyNotice state={{ kind: 'drifted', failed: twoKeys[0], other: twoKeys[1] }} onAction={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(
+        enOff.getByText(
+          '"Apple Passwords" gave a different key and may no longer open Protected. Try opening with 1Password.',
+        ),
+      ).toBeTruthy();
+      expect(enOff.queryByText(/and change it now/)).toBeNull();
+      enOff.unmount();
+
+      const zhOff = render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <VaultKeyNotice state={{ kind: 'drifted', failed: twoKeys[0], other: twoKeys[1] }} onAction={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(
+        zhOff.getByText(
+          '「苹果「密码」」给的钥匙变了，它可能已经打不开保护档。建议现在用 1Password 试开。',
+        ),
+      ).toBeTruthy();
+      expect(zhOff.queryByText(/并更换它/)).toBeNull();
+      zhOff.unmount();
+
+      vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+      const enOn = render(
+        <I18nextProvider i18n={makeI18n('en')}>
+          <VaultKeyNotice state={{ kind: 'drifted', failed: twoKeys[0], other: twoKeys[1] }} onAction={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(
+        enOn.getByText(
+          '"Apple Passwords" gave a different key and may no longer open Protected. Test with 1Password and change it now.',
+        ),
+      ).toBeTruthy();
+      enOn.unmount();
+
+      const zhOn = render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <VaultKeyNotice state={{ kind: 'drifted', failed: twoKeys[0], other: twoKeys[1] }} onAction={vi.fn()} />
+        </I18nextProvider>,
+      );
+      expect(
+        zhOn.getByText(
+          '「苹果「密码」」给的钥匙变了，它可能已经打不开保护档。建议现在用 1Password 试开并更换它。',
+        ),
+      ).toBeTruthy();
+      zhOn.unmount();
+    } finally {
+      vi.unstubAllEnvs();
+    }
 
     // Visible in browser-handoff mode (calls browser handoff via onUnlockNow), hidden only when blockedByEntry.
     const browserView = renderSettings(keys, 'zh', {

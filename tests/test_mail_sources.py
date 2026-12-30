@@ -76,6 +76,24 @@ def test_the_folder_of_an_old_installation_is_avibes_too(home, monkeypatch):
     assert _why(_put(home / ".vibe_remote/state/a.txt")) == "file_is_ours" and mail_sources.take(str(_put(home / ".vibe_remote/bots/coo/a.txt"))).size == 5
 
 
+@pytest.mark.parametrize("database, settings, wanted", [
+    ("vibe.sqlite", "creds/config/config.json", ["creds/config/config.json", "vibe.sqlite", "launcher.json", "creds/runtime/deep/a.json"]),  # What is put aside before an update.
+    ("state/vibe.sqlite", "config/config.json", ["config/config.json", "state/vault/machine.key", "bots/coo/a.txt"]),  # A home that somebody has copied or moved.
+])
+def test_a_copy_of_avibes_data_stays_too_wherever_it_lies(home, tmp_path, database, settings, wanted):
+    for copy in (tmp_path / "disk/backups/before-1", home / ".avibe/bots/coo/old"):
+        _put(copy / database), _put(copy / settings)
+        assert [_why(_put(copy / each)) for each in wanted] == ["file_is_ours"] * len(wanted)
+        assert mail_sources.take(str(_put(copy.parent / "beside.txt"))).size == 5
+
+
+def test_a_folder_that_only_looks_a_little_like_it_is_none(home):
+    """Somebody works on a program that has a config.json of its own, or on one that has a database."""
+    _put(home / "work/app/config/config.json"), _put(home / "work/other/state/app.sqlite")
+    assert [mail_sources.take(str(_put(home / "work" / each))).size for each in ("app/config/config.json", "app/a.txt", "other/state/app.sqlite")] == [5] * 3
+    assert _why(_put(home / "work/vibe.sqlite")) == _why(_put(home / "work/vibe.sqlite-wal")) == "file_is_ours"  # The database alone, by its name.
+
+
 @HERE
 def test_no_other_way_leads_there(home):
     ours = _put(home / ".avibe/state/secret.txt")

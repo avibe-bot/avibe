@@ -2001,14 +2001,14 @@ class AudioAsrConfig:
     app_hold_main_at_touch: bool = True
     # In the iOS App (TestFlight 52.1 on), the earliest a hold's microphone may
     # start, in ms after touch-down (0 to 500): a touch that has lifted by then
-    # never opens it. None leaves the App's own default (50 ms). Read and
+    # never opens it. None: 100 ms, which the page says to the App. Read and
     # applied as ``app_hold`` is.
     app_hold_start_ms: Optional[int] = None
     # In the browser and Desktop App, how long after mouse press-down the
     # microphone may open before hold recognition (0 to 500 ms). The microphone
     # opens at the configured delay or that surface's hold recognition (e.g.
     # 350 ms on the composer and Bot avatars), whichever comes first. None
-    # falls back to ``app_hold_start_ms`` (or the default 50 ms). Read and
+    # falls back to ``app_hold_start_ms``, or to 200 ms. Read and
     # applied per request by ``/api/asr/status``.
     mouse_hold_start_ms: Optional[int] = None
     # Whether the App may activate its audio session at touch-down, before the
@@ -4265,6 +4265,20 @@ class VibeCloudRemoteAccessConfig:
     session_secret_ref: Optional[str] = None
     session_secret_generation: Optional[str] = None
     session_secret_masked: Optional[str] = None
+
+    # Only on a resolved copy, never stored: the key that signs sign-ins when it is
+    # not ``session_secret``, and until when ``session_secret`` still verifies one.
+    _session_signing = None
+
+    @property
+    def signing_secret(self) -> str:
+        """Signs and verifies sign-ins. This pairing's devices are filed under ``session_secret``."""
+        return self._session_signing[0] if self._session_signing else self.session_secret
+
+    def session_verifiers(self, now: float) -> tuple[str, ...]:
+        if self._session_signing and now < self._session_signing[1]:
+            return self.signing_secret, self.session_secret
+        return (self.signing_secret,)
 
     def set_path_choice(self, key: str, enabled: bool) -> bool:
         """Record explicit intent even when it matches the default; return whether it changed."""

@@ -18,6 +18,7 @@ import { Button } from '../ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { StatusPill } from '../visual';
 import { QueuedAttachmentGroup, QueuedAttachmentSheet } from './QueuedAttachments';
+import { RowSign } from './topics/RowSign';
 import { backendDisplayLabel } from '@/lib/agentBackends';
 
 const NO_PENDING_ROWS: ReadonlySet<string> = new Set();
@@ -41,7 +42,9 @@ export const QueueRow: React.FC<{
   /** A message the reader just sent that the server has not queued yet
    *  (usePendingSends): drawn as sending, with nothing to recall or remove. */
   pending?: boolean;
-}> = ({ item, onRemove, onRecall, inBotConversation = false, pending = false }) => {
+  /** The server has not answered it at all: pale. */
+  sending?: boolean;
+}> = ({ item, onRemove, onRecall, inBotConversation = false, pending = false, sending = pending }) => {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   // Sent from here: it rises into the queue as a sent message rises into the
@@ -121,7 +124,7 @@ export const QueueRow: React.FC<{
       data-queue-row="true"
       aria-busy={fenced || pending}
       className={clsx(
-        pending && 'opacity-60',
+        sending && 'opacity-60',
         sentHere && 'motion-rise-in',
         'relative flex gap-2 px-2.5 py-1.5 transition-[background-color,box-shadow,border-radius,opacity] hover:z-10 hover:rounded-lg hover:bg-wash hover:ring-1 hover:ring-border focus-within:z-10 focus-within:rounded-lg focus-within:bg-wash focus-within:ring-1 focus-within:ring-border motion-reduce:transition-none',
         hasExpandedContent ? 'items-start' : 'items-center',
@@ -179,6 +182,7 @@ export const QueueRow: React.FC<{
         )}
         {summary && <span className="text-muted">{summary}</span>}
       </div>
+      <RowSign count={0} seen={Boolean(item.seen_at && !item.seen_over)} />
       {/* A sibling of the text, never a child of it: a preview or a disclosure
           click cannot reach the expand/collapse handler above, so inspecting an
           attachment never also rewrites the row it is on. */}
@@ -489,7 +493,7 @@ const NO_MODEL_RETRY_REASONS: ReadonlySet<string> = new Set(['model_supply_refus
 
 const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true;
 
-export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, rows = queue }: {
+export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, sendingIds = pendingIds, rows = queue }: {
   queue: WorkbenchMessage[];
   onRemove: (id: string) => void;
   onRecall: (item: WorkbenchMessage) => void;
@@ -498,10 +502,12 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   /** A Bot's conversation, by the Bot's name. The user's messages there are P1
    *  (docs/plans/bots.md D4): a row here is one still being steered in, or one
    *  the Bot's Turn refused, which reaches the Bot when that Turn ends. The strip
-   *  says so, as not delivered yet, and never calls it a queue. */
+   *  says so, as waiting for the Bot, and never calls it a queue. */
   botName?: string | null;
   /** Rows the reader just sent that the server has not queued yet. */
   pendingIds?: ReadonlySet<string>;
+  /** Those of them it has not answered yet. */
+  sendingIds?: ReadonlySet<string>;
   /** The rows drawn, when some of `queue` is hidden (a Bot's queued Harness input
    *  with "Hide details" on, docs/plans/bots.md D5). Send now keeps reading the
    *  whole `queue`: it promotes the real head, which may be a hidden row. A hidden
@@ -537,7 +543,7 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const title = retryRequired
     ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length || held.length })
     : botName
-      ? t(waiting ? 'bots.conversation.notDelivered' : 'bots.conversation.delivering', { count: rows.length })
+      ? t(waiting ? 'bots.conversation.notDelivered' : 'bots.conversation.delivering', { name: botName, count: rows.length })
       : t('chat.queue.title', { count: rows.length });
   return (
     <div className="motion-appear shrink-0 px-4 md:px-8">
@@ -596,6 +602,7 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
                 onRecall={onRecall}
                 inBotConversation={botName !== null}
                 pending={pendingIds.has(item.id)}
+                sending={sendingIds.has(item.id)}
               />
             ))}
           </div>

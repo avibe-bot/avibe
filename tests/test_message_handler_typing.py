@@ -35,6 +35,7 @@ def _load_message_handler_class():
             base_session_id: str
             composite_session_id: str
             session_key: str
+            stop_failure_reason: str | None = None
             ack_message_id: str | None = None
             subagent_name: str | None = None
             subagent_key: str | None = None
@@ -1789,6 +1790,22 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         result = metadata.render("hello", controller.config)
 
         self.assertEqual(result, "[Input: im:wechat, from \"WeChat User\" <wx-user>]\nhello")
+
+    async def test_only_bare_stop_is_consumed_in_an_idle_thread(self):
+        controller = _StubController(platform="slack", ack_mode="reaction", typing_result=True)
+        controller.agent_service.stop_result = False
+        handler = MessageHandler(controller)
+        handler.set_session_handler(_StubSessionHandler())
+        for mid, text in enumerate(("stop", "stop doing that", "please stop and summarize")):
+            context = MessageContext(user_id="U1", channel_id="C1", thread_id="T1", message_id=str(mid), platform="slack")
+            await handler.handle_user_message(context, text)
+
+        self.assertEqual(len(controller.agent_service.stop_requests), 1)
+        self.assertEqual(controller.im_client.sent_messages, [("C1", "ℹ️ No active session to stop for this channel.")])
+        self.assertEqual(
+            [req.user_message for _, req in controller.agent_service.requests],
+            ["stop doing that", "please stop and summarize"],
+        )
 
     async def test_control_text_handles_mentioned_inline_stop(self):
         controller = _StubController(platform="slack", ack_mode="reaction", typing_result=True)

@@ -16,6 +16,7 @@ from storage import messages_service, restore_points as store, rooms, topic_list
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.context_return import topics_said_in
 from storage.context_versions import PointError, capture, decode, display_ids
+from storage.context_visibility import words_of_an_edit
 from storage.models import agents
 
 logger = logging.getLogger(__name__)
@@ -93,7 +94,7 @@ def _read(conn, sid, point_id, busy):
     disappearing = {
         mid for mid in display_ids(conn, sid)
         if not mid.startswith(rooms.TOPIC_INPUT) and not mid.startswith(messages_service.BOT_PROFILE_ID_PREFIX)
-    }.difference(document["display"])
+    }.difference(set(document["display"]) - words_of_an_edit(document, sid, conn.exec_driver_sql)[0])
     topics = topic_list_setting.enabled(conn) and rooms.topics_of(conn, sid)
     try:
         estimate = _estimate(conn, sid, tokens)
@@ -163,6 +164,7 @@ async def _dispatch(manager, sid, action, payload, language):
 
 async def _return_to_point(manager, sid, point_id, *, save_present, language="en"):
     """Called only after the release gate and owner and target checks."""
+    from core import seen
     from core.inbox_events import bus
     from storage.context_return import switch
 
@@ -183,6 +185,7 @@ async def _return_to_point(manager, sid, point_id, *, save_present, language="en
         manager, adapter, sid, lambda: switch(engine, sid, point_id, save_present=save_present, notice=notice), returning=True)
     for event in result.pop("topic_events"):
         bus.publish(*event)
+    await asyncio.to_thread(seen.turn_over, engine, sid)
     return result
 
 

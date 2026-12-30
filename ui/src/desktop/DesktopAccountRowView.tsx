@@ -26,8 +26,8 @@ export function DesktopAccountRowView({ state, onPresent, localUpdater, instance
     ? state.local.slug ?? t('desktopClient.thisDevice') : state.connection.committed.name;
   const label = signedIn ? instance : t('desktopClient.signIn');
   // Below the sidebar footer's line (Max, 2026-11-22 12:51; `AppShellFooter`): no fill until the pointer is
-  // on it, then the Settings button's wash over a 28 px area with 8 px corners, as on the version beside
-  // it; the 32 px row centres it. From the left, the status dot, then the name. The dot is centred in the
+  // on it, then the Settings button's wash, as on the version beside it, over a 28 px area with 8 px
+  // corners; the 32 px row centres it. From the left, the status dot, then the name. The dot is centred in the
   // button and as far from its left edge as from its top and bottom, 10 px each (Max, 2026-11-22 13:15).
   // A long name truncates; no hover tip, not even for a truncated name (Max, 2026-11-20): the label is
   // the button's name.

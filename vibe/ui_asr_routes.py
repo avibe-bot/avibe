@@ -735,7 +735,7 @@ def asr_status():
                 "app_hold_main_at_touch": getattr(audio_asr_config, "app_hold_main_at_touch", True) is not False,
                 # The earliest a hold's microphone may start in the App, in ms
                 # after touch-down (``audio_asr.app_hold_start_ms``); null: the
-                # App's own default. A value out of 0..500 is said as null.
+                # page's default. A value out of 0..500 is said as null.
                 "app_hold_start_ms": _hold_start_ms(audio_asr_config, "app_hold_start_ms"),
                 # The earliest a mouse hold's microphone may start in the browser
                 # or Desktop App, in ms after press-down
