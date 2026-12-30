@@ -22,8 +22,11 @@ class TargetUnavailable(ValueError):
 
 # Fixed failure codes the host may name; anything else stays host_voice_unavailable.
 HOST_CODES = {"device_voice_unavailable", "deadline_expired", "invalid_device_request", "local_device_only"}
-REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
-           "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed", "chat_interrupted"}
+VOICE_SERVICE_REASONS = {"voice_not_configured", "voice_quota_exhausted"}
+REASONS = VOICE_SERVICE_REASONS | {
+    "voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
+    "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed", "chat_interrupted",
+}
 
 
 def failure_detail(value: object) -> int | str | None:

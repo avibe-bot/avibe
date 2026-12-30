@@ -172,6 +172,8 @@
     },
     "consultVibey": "我问问 Vibey。",
     "chatInterrupted": "回复中断了。",
+    "voiceNotConfigured": "这台 Avibe 还没有开语音",
+    "voiceQuotaExhausted": "这个月的语音用完了",
     "sessionHandoffGeneric": "已经转交了。",
     "sessionHandoff": "我让{name}去办。",
     "fallbackTime": "这里现在是{time}。",

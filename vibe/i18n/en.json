@@ -172,6 +172,8 @@
     },
     "consultVibey": "I'll ask Vibey.",
     "chatInterrupted": "The reply was interrupted.",
+    "voiceNotConfigured": "Voice is not set up for this Avibe yet.",
+    "voiceQuotaExhausted": "This month's voice is used up.",
     "sessionHandoffGeneric": "I've passed that along.",
     "sessionHandoff": "I'll ask {name} to handle it.",
     "fallbackTime": "It's {time} here.",
