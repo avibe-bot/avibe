@@ -90,6 +90,21 @@ def retire_binding(binding, *, epoch=None, now):
         conn.execute(sessions.delete().where(sessions.c.binding == binding))
 
 
+def retire_every_binding(name, *, now):
+    """Retire a binding whose own name cannot be computed any more: whatever this home still files under one.
+
+    ``name`` stands for it, so that remote endpoints which no session accounts for are stopped too.
+    """
+    with get_cached_sqlite_engine().connect() as conn:
+        filed = set(conn.scalars(select(sessions.c.binding).distinct()))
+        if device_channel_release.SHIPS_V1:
+            from storage import device_channel_registry as channel
+
+            filed |= set(conn.scalars(select(channel.links.c.binding).where(channel.links.c.revoked_at.is_(None)).distinct()))
+    for binding in sorted(filed) + [name]:
+        retire_binding(binding, now=now)
+
+
 def registered(conn, binding, subject, sid, now):
     """Whether this instance holds a live row for this binding, subject, and session id."""
     return (

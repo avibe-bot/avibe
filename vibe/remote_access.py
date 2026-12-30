@@ -6208,6 +6208,20 @@ def _pairing_identity_from_cloud(cloud: Any) -> dict[str, Any]:
     }
 
 
+def _source_identity(cloud: Any) -> dict[str, Any]:
+    """The binding that another one may replace. One whose credentials are gone is known by its references to them."""
+    if resolve_remote_access(cloud)[1].state != "needs_reentry":
+        return _pairing_identity_from_cloud(cloud)
+    named = {field: f"{getattr(cloud, field + '_ref', None)}:{getattr(cloud, field + '_generation', None)}"
+             for field in ("tunnel_token", "instance_secret", "session_secret")}
+    return {
+        field: named.get(field) or (bool(cloud.enabled) if field == "enabled" else
+                                    _normalized_instance_kind(cloud.instance_kind) or "" if field == "instance_kind" else
+                                    str(getattr(cloud, field, "") or ""))
+        for field in _PAIRING_IDENTITY_FIELDS
+    }
+
+
 def _pairing_identity_fingerprint(identity: Mapping[str, Any]) -> str:
     canonical = {
         field: identity.get(field)
@@ -6620,9 +6634,10 @@ def _same_pairing_request(record: Mapping[str, Any], backend_url: str, pairing_k
 
 
 def _new_pairing_claim(
-    config: V2Config, backend_url: str, device_name: str, *, pairing_key: str = "",
+    config: V2Config, backend_url: str, device_name: str, *, pairing_key: str = "", damaged: bool = False,
 ) -> dict[str, Any]:
-    source_identity = _pairing_identity_from_cloud(config.remote_access.vibe_cloud)
+    cloud = config.remote_access.vibe_cloud
+    source_identity = _source_identity(cloud) if damaged else _pairing_identity_from_cloud(cloud)
     claim = {
         "schema_version": _PENDING_PAIRING_SCHEMA_VERSION,
         "operation_id": secrets.token_hex(16),
@@ -6630,7 +6645,9 @@ def _new_pairing_claim(
         "source_fingerprint": _pairing_identity_fingerprint(source_identity),
         "source_instance_id": str(source_identity.get("instance_id") or ""),
         "source_backend_url": str(source_identity.get("backend_url") or ""),
-        **({"source_registry_binding": device_binding(config)} if source_identity.get("instance_id") else {}),
+        # The name its devices are filed under went with the credentials of a damaged binding.
+        **({"source_damaged": True} if damaged else
+           {"source_registry_binding": device_binding(config)} if source_identity.get("instance_id") else {}),
         "backend_url": backend_url,
         "device_name": device_name,
         "session_secret": secrets.token_urlsafe(32),
@@ -6847,7 +6864,7 @@ def prepare_pairing_revocation(
         candidate_is_unpaired
         or previous_cloud is None
         or (previous_cloud != current_cloud and
-            _pairing_identity_from_cloud(previous_cloud) != _pairing_identity_from_cloud(current_cloud))
+            _source_identity(previous_cloud) != _source_identity(current_cloud))
     ):
         _stop_direct_lifecycle_before_pairing_discard(base_config)
         from vibe.direct_certificates import discard_direct_certificates
@@ -7062,11 +7079,12 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
 @pairing_operation
 def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: str, installation: str,
                         subject: str, claim_id: str, instance_id: str, hostname: str,
-                        binding_disposition: str | None = None, plain: bool = False) -> dict[str, Any]:
+                        binding_disposition: str | None = None, plain: bool = False, damaged: bool = False) -> dict[str, Any]:
     """Atomic handoff into the same request-bound pairing journal used by Desktop.
 
     ``plain``: an ordinary pairing key. avibe.bot redeems it without a request id, so the journal keeps
     who and what it was for, but neither the key nor a request to repeat.
+    ``damaged``: this computer's binding has lost its credentials and gets back the same Avibe, never another.
     """
     from vibe import desktop_local_instance as local
     from storage.importer import ensure_sqlite_state
@@ -7087,9 +7105,13 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
                     binding_disposition not in ("existing", "new") or not is_constrained_key(key)
                     or not config.remote_access.vibe_cloud.has_credential('instance_secret') or not config.remote_access.vibe_cloud.instance_id):
                 return {"ok": False, "error": "local_binding_changed"}
+        elif damaged:
+            cloud = config.remote_access.vibe_cloud
+            if not plain or instance_id != cloud.instance_id or resolve_remote_access(cloud)[1].state != "needs_reentry":
+                return {"ok": False, "error": "local_binding_changed"}
         elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.has_any_credential() or config.remote_access.vibe_cloud.instance_id:
             return {"ok": False, "error": "local_binding_changed"}
-        claim = (_new_pairing_claim(config, backend_url, device, pairing_key=key) if plain else
+        claim = (_new_pairing_claim(config, backend_url, device, pairing_key=key, damaged=damaged) if plain else
                  _with_redeem_request(_new_pairing_claim(config, backend_url, device), backend_url, device, key))
         claim["personal_claim"] = {"claim_id": claim_id, "installation_id": installation, "account_id": subject,
                                    "instance_id": instance_id, "public_url": "https://" + hostname}
@@ -7340,6 +7362,12 @@ def _redeem_pairing_claim(
     )
 
 
+def _identity_for(record: Mapping[str, Any], config: V2Config) -> dict[str, Any]:
+    """This computer's binding as the journal's own claim saw it."""
+    cloud = config.remote_access.vibe_cloud
+    return _source_identity(cloud) if record.get("source_damaged") else _pairing_identity_from_cloud(cloud)
+
+
 def _persist_pairing_impl(
     result: Mapping[str, Any] | None,
     *,
@@ -7442,7 +7470,7 @@ def _persist_pairing_impl(
                     "detail": f"current pairing identity unavailable: {exc}",
                     "pairing": {"ok": False, "recoverable": False},
                 }
-            current_identity = _pairing_identity_from_cloud(current_config.remote_access.vibe_cloud)
+            current_identity = _identity_for(record, current_config)
             if _pairing_identity_fingerprint(current_identity) != record["source_fingerprint"]:
                 return {
                     "ok": False,
@@ -7534,7 +7562,7 @@ def _persist_pairing_impl(
                 "error": "pairing_recovery_unavailable",
                 "detail": f"current pairing config could not be read: {exc}",
             }
-        current_identity = _pairing_identity_from_cloud(current_config.remote_access.vibe_cloud)
+        current_identity = _identity_for(record, current_config)
         target_identity = record["target_identity"]
         current_fingerprint = _pairing_identity_fingerprint(current_identity)
         target_fingerprint = record["target_fingerprint"]
@@ -7554,7 +7582,14 @@ def _persist_pairing_impl(
                 # The receipt is already sealed; retry publication when it drains.
                 with _connector_lifecycle(timeout=0), cleanup_publication_lock():
                     _check_pairing_home()
-                    if current_identity.get("instance_id"):
+                    if record.get("source_damaged"):
+                        if target_identity["instance_id"] != current_identity["instance_id"]:
+                            return {"ok": False, "error": "local_binding_changed", "status": 409}
+                        from storage import device_registry
+
+                        # Nobody can compute the name they are filed under any more, and no other binding is here.
+                        device_registry.retire_every_binding(record["source_fingerprint"], now=int(time.time()))
+                    elif current_identity.get("instance_id"):
                         from storage import device_registry
                         predecessor = device_binding(current_config)
                         if record.get("source_registry_binding", predecessor) != predecessor:

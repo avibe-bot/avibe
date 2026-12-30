@@ -75,6 +75,25 @@ class _Source:
 
 
 @dataclass(frozen=True, repr=False)
+class _DamagedSource(_Source):
+    """A binding that has lost its credentials. It gets back the Avibe it names, and nothing is cleared first."""
+    instance: str
+
+    @classmethod
+    def load(cls):
+        with config_file_lock():
+            config, pending = local._config(), local._pending()
+            cloud = config.remote_access.vibe_cloud
+            if resolve_remote_access(config)[1].state != "needs_reentry" or not cloud.instance_id:
+                raise ClaimError("local_binding_changed")
+            if pending is not None and not unanswered(pending) and not remote_access._issuer_replay_refused(pending):
+                raise ClaimError("pairing_recovery_required")
+            installation = local.ensure_installation_id()
+            return cls(installation, local.claim_revision(config, installation, pending), socket.gethostname(),
+                       cloud.backend_url, cloud.instance_id)
+
+
+@dataclass(frozen=True, repr=False)
 class _BoundSource(_Source):
     instance: str
     secret: str
@@ -226,10 +245,23 @@ def redirect_origin_allows_auto_accept(origin: str, *, admitted_owner: bool) -> 
     return admitted_owner and local_origin(origin)
 
 
+def _health_connected() -> bool:
+    """Whether a phone brought Health here: it has to be connected once more under the new binding. The days stay."""
+    from sqlalchemy import select
+
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import device_health_links as links
+
+    with get_cached_sqlite_engine().connect() as conn:
+        return conn.scalar(select(links.c.mobile_id).where(
+            links.c.linked_at.is_not(None), links.c.code_hash.is_(None), links.c.cleanup_pending.is_(None)).limit(1)) is not None
+
+
 class _Flow:
     constrained = False
-    def __init__(self, mode, locale, *, origin="", admitted_owner=False, expected=None, expected_account=None, admit=None, begin=None, confirm=None, show=None, on_bound=None):
+    def __init__(self, mode, locale, *, damaged=False, origin="", admitted_owner=False, expected=None, expected_account=None, admit=None, begin=None, confirm=None, show=None, on_bound=None):
         self.on_bound = on_bound
+        self.damaged = damaged
         self._home: ClaimHome | None = None
         self.previous_expiry = None
         self.admitted_owner = admitted_owner
@@ -322,7 +354,10 @@ class _Flow:
             with _claim_config_lock(self._home):
                 if local._config().remote_access.vibe_cloud.backend_url not in ("https://avibe.bot", "https://avibe.bot/"):
                     raise ClaimError("invalid_backend")
-        source = _BoundSource.load(self.on_bound) if self.constrained else _Source.load(self.on_bound, self._home)
+        if self.damaged and self.mode != "login":
+            raise ClaimError("sign_in_unavailable")
+        source = (_BoundSource.load(self.on_bound) if self.constrained else
+                  _DamagedSource.load() if self.damaged else _Source.load(self.on_bound, self._home))
         if self.mode == "desktop" and source.backend not in ("https://avibe.bot", "https://avibe.bot/"):
             raise ClaimError("invalid_backend")
         self.previous_expiry = _outcome().get("expires_at") if not self.constrained else None
@@ -368,7 +403,7 @@ class _Flow:
             self._wait(ticket.interval)
         grant = None
         backoff = ticket.interval
-        mismatch = False
+        mismatch = other = False
         while True:
             self._check_time()
             try:
@@ -386,7 +421,7 @@ class _Flow:
                             # Best effort: a refused decline leaves at most a hold that expires.
                             # Local consent is already fenced, and the person only cancelled. With ``admit``
                             # somebody waits here for this claim to let go: it is said once, never repeated.
-                    self.update("declined", code="subject_mismatch" if mismatch else "declined")
+                    self.update("declined", code="subject_mismatch" if mismatch else "other_avibe" if other else "declined")
                     return
                 if grant is None:
                     self._check_home()
@@ -421,7 +456,12 @@ class _Flow:
                         self._wait(result.delay, interrupt=False)
                         raise ClaimError("invalid_return")
                     if isinstance(result, Grant):
-                        if self.mode == "redirect":
+                        if self.damaged:
+                            # Only the owner of this very Avibe can give it, and it opened this computer before: nothing is
+                            # left to ask, unless somebody is at a terminal.
+                            other = result.instance != source.instance
+                            approved = not other and (self.confirm is None or self._asked(result))
+                        elif self.mode == "redirect":
                             approved = self.returned and redirect_origin_allows_auto_accept(
                                 self.origin, admitted_owner=self.admitted_owner,
                             )
@@ -436,9 +476,7 @@ class _Flow:
                             approved = _names(self.expected_account, result)
                             mismatch = not approved
                         else:
-                            approved = self.mode in ("link", "login") and self.confirm is not None and self.confirm(
-                                result.email, result.hostname, **({"organization": result.organization} if result.organization else {}),
-                                **({"shared": True} if result.shared else {}), **({"replaces": result.replaces} if result.replaces else {})) is True
+                            approved = self.mode in ("link", "login") and self.confirm is not None and self._asked(result)
                         if not approved:
                             self.cancelled = True
                             continue
@@ -473,13 +511,17 @@ class _Flow:
                             or self._target.existing_id is None and result.binding_disposition == "existing"
                         ):
                             raise ClaimError("fresh_claim_required")
+                        if self.damaged and result.instance_id != source.instance:
+                            raise ClaimError("fresh_claim_required")
                         self.update("pairing")
+                        health = self.damaged and _health_connected()
                         paired = remote_access.pair_personal_claim(
                             key=result.key, backend_url=client.base, device=source.device, revision=source.revision,
                             installation=source.installation, subject=grant.subject, claim_id=ticket.id,
                             instance_id=result.instance_id, hostname=grant.hostname,
                             **({"binding_disposition": result.binding_disposition} if self.constrained else {}),
                             **({"plain": True} if result.plain else {}),
+                            **({"damaged": True} if self.damaged else {}),
                         )
                         self._check_home()
                         if not paired.get("ok"):
@@ -497,6 +539,7 @@ class _Flow:
                         self.update("bound", account={"email": grant.email}, hostname=grant.hostname,
                                     **({"organization": grant.organization} if grant.organization else {}),
                                     **({"replaces": grant.replaces} if grant.replaces else {}),
+                                    **({"health_reconnect": True} if health else {}),
                                     **({"binding_disposition": paired["binding_disposition"]} if self.constrained else {}))
                         return
                 delay = max(ticket.interval, result.delay)
@@ -509,6 +552,11 @@ class _Flow:
                 self.update("waiting", code=exc.code, retry_after_seconds=delay)
             # Cancellation fences local consent immediately but may not bypass upstream backoff.
             self._wait(delay, interrupt=(self.mode == "desktop" or self.admit is not None) and not self.accepting)
+
+    def _asked(self, grant) -> bool:
+        return self.confirm(
+            grant.email, grant.hostname, **({"organization": grant.organization} if grant.organization else {}),
+            **({"shared": True} if grant.shared else {}), **({"replaces": grant.replaces} if grant.replaces else {})) is True
 
     def _decline_if_live(self):
         if (not self.accepting and not self._decline_attempted and self._cleanup_client and self.ticket
@@ -835,6 +883,30 @@ class RedirectClaims:
         self._get(claim_id).callback(origin, browser, state)
 
 
+class SignInClaims(RedirectClaims):
+    """The page's way out of a damaged binding: the link of `vibe remote login`, for the Avibe this computer had."""
+
+    def start(self, locale: str, *, on_bound=None):
+        with self._lock:
+            if self._flow and self._flow.view["state"] not in ("bound", "error", "declined"):
+                with self._flow.lock:
+                    ticket = self._flow.ticket
+                    raise ClaimError("claim_in_progress", 0 if ticket else 1,
+                                     claim_id=ticket.id if ticket else None, expires_at=ticket.expiry if ticket else None)
+            flow = self._flow = _Flow(_link_mode(), locale, damaged=True, on_bound=on_bound)
+            threading.Thread(target=flow.run, name="personal-claim", daemon=True).start()
+        flow.ready.wait()
+        with flow.lock:
+            if not flow.ticket:
+                raise ClaimError(flow.view.get("code", "local_claim_unavailable"), flow.view.get("retry_after_seconds", 0))
+            return {"claim_id": flow.ticket.id, "user_url": flow.ticket.url, "expires_at": flow.ticket.expiry}
+
+    def attempt(self):
+        with self._lock:
+            flow = self._flow
+        return self.state(flow.ticket.id) if flow and flow.ticket else None
+
+
 class RebindClaims(RedirectClaims):
     flow_type = _RebindFlow
 
@@ -942,10 +1014,11 @@ class RebindClaims(RedirectClaims):
             recovering = pending is not None and not refused
             _, custody = resolve_remote_access(cfg)
             if custody.error and cloud.instance_id:
-                repair = custody.state == 'needs_reentry' and not recovering
+                repair = custody.state == 'needs_reentry' and (not recovering or unanswered(pending))
                 return {'binding_state': custody.state, 'can_start': False, 'unavailable_reason': custody.state,
                         'next_action': 'confirm_as_new' if repair else None, 'reason_code': custody.error,
-                        'attempt': None, 'connector_still_running': remote_access._is_cloudflared_pid(remote_access._read_pid())}
+                        'can_sign_in': repair and _link_mode() == 'login',
+                        'attempt': sign_in_claims.attempt(), 'connector_still_running': remote_access._is_cloudflared_pid(remote_access._read_pid())}
             state = ("pairing_recovery_required" if recovering else
                      "binding_rejected" if bound and binding_health.rejected_at(cfg) is not None else
                      "bound" if bound else "unpaired")
@@ -969,6 +1042,7 @@ class RebindClaims(RedirectClaims):
 
 redirect_claims = RedirectClaims()
 rebind_claims = RebindClaims()
+sign_in_claims = SignInClaims()
 
 
 def callback_service(claim_id):

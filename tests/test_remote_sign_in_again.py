@@ -1,0 +1,269 @@
+"""A damaged binding gets the same Avibe back by signing in, without being cleared first."""
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from sqlalchemy import insert, select
+
+from config import paths
+from config.v2_config import V2Config
+from storage import device_registry, models
+from storage.db import get_cached_sqlite_engine
+from tests.test_pairing_recovery import _response, pairing_host as pairing_host
+from tests.test_personal_claims import claim_peer as claim_peer
+from tests.test_system_secrets import custody as custody
+from vibe import binding_reset, desktop_local_instance as local, personal_claims as claims, remote_access, system_secrets as system
+
+
+def _cloud():
+    return V2Config.load().remote_access.vibe_cloud
+
+
+def _state():
+    system.invalidate_remote_access_cache()
+    return system.resolve_remote_access(V2Config.load())[1].state
+
+
+def _grants(peer, *, seen="inst_A", issued="inst_A"):
+    """What avibe.bot answers once the owner has signed in and typed the name."""
+    place = {"replaces": {"computer": "MacBook Pro"}}
+    first = {"status": "granted", "account": peer.account, "hostname": peer.hostname, **place, **({"instance_id": seen} if seen else {})}
+    key = {"status": "redeemed", "account": peer.account, **place,
+           "instance": {"id": issued, "hostname": peer.hostname, "slug": "fixture-app", "public_url": "https://" + peer.hostname},
+           "pairing": {"pairing_key": "vrp_again", "expires_at": peer.expiry, "plain": True}}
+    peer.outcomes += [(200, first, None), (200, key, None)]
+
+
+@pytest.fixture
+def damaged(claim_peer, custody, monkeypatch):
+    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
+    monkeypatch.setattr(claims, "sign_in_claims", claims.SignInClaims())
+    answer = SimpleNamespace(body=_response(), sent=[])
+
+    def redeem(_url, payload, **_how):
+        answer.sent.append(payload)
+        if isinstance(answer.body, Exception):
+            raise answer.body
+        return answer.body
+
+    monkeypatch.setattr(remote_access, "_json_request", redeem)
+    assert remote_access.pair("vrp_before", "https://avibe.bot")["ok"]
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.optimization_profile = "low_latency"
+    config.save()
+    installation, before = local.ensure_installation_id(), remote_access.device_binding(config)
+    now = int(time.time())
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(insert(models.remote_access_authorizations).values(_row(models.remote_access_authorizations, instance_id="inst_A")))
+        conn.execute(insert(models.remote_device_sessions).values(_row(
+            models.remote_device_sessions, binding=before, subject="owner-id", session_id="a" * 32, cookie_exp=now + 9999)))
+        conn.execute(insert(models.device_health_links).values(_row(
+            models.device_health_links, binding=before, subject="owner-id", linked_at=now, code_hash=None, cleanup_pending=None)))
+    store = system.SystemSecretStore(allow_remote_access_sealing=True)
+    store.put_and_commit({item.key: getattr(_cloud(), item.field) for item in system.REMOTE_FIELDS})
+    for envelope in (store.root / "remote.vibe_cloud").iterdir():
+        envelope.unlink()
+    assert _state() == "needs_reentry"
+    answer.sent.clear()
+    return SimpleNamespace(peer=claim_peer, answer=answer, binding=before, installation=installation,
+                           settings=paths.get_config_path().read_bytes())
+
+
+def _row(table, **known):
+    """A row of the real table: what it needs and the test does not care about is filled by its type."""
+    values = dict(known)
+    for column in table.columns:
+        if column.name not in values and not column.nullable and column.default is None and column.server_default is None:
+            if not (column.primary_key and column.autoincrement is True):
+                values[column.name] = 0 if column.type.python_type in (int, float, bool) else "x"
+    return values
+
+
+def _run(**how):
+    flow = claims._Flow("login", "en", damaged=True, **how)
+    flow.run()
+    return flow.view
+
+
+def _untouched(damaged):
+    assert paths.get_config_path().read_bytes() == damaged.settings and local._installation_id() == damaged.installation
+    assert _state() == "needs_reentry" and not damaged.answer.sent
+    with get_cached_sqlite_engine().connect() as conn:
+        assert not device_registry.binding_retired(conn, damaged.binding)
+
+
+@pytest.mark.parametrize("sealing", [True, False])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_same_avibe_comes_back_and_only_the_sign_ins_are_new(damaged, monkeypatch, sealing, enabled):
+    monkeypatch.setattr(system, "REMOTE_ACCESS_SEALING_ENABLED", sealing)
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.enabled = enabled
+    config.save()
+    _grants(damaged.peer)
+
+    view = _run()
+
+    assert view["state"] == "bound" and view["health_reconnect"] is True, view
+    cloud = _cloud()
+    assert (cloud.instance_id, cloud.public_url, cloud.enabled) == ("inst_A", "https://fixture.avibe.bot", enabled)
+    assert _state() == "ok" and cloud.has_sealed_credentials() is sealing and cloud.optimization_profile == "low_latency"
+    assert system.require_remote_access(V2Config.load()).instance_secret == "fixture-secret-inst_A"
+    assert local._installation_id() == damaged.installation and not remote_access._pending_pairing_path().exists()
+    assert [call["pairing_key"] for call in damaged.answer.sent] == ["vrp_again"]
+    with get_cached_sqlite_engine().connect() as conn:
+        assert conn.scalar(select(models.remote_access_authorizations.c.instance_id)) == "inst_A"  # Who can open it.
+        assert conn.scalar(select(models.remote_device_sessions.c.session_id)) is None
+        assert device_registry.binding_retired(conn, damaged.binding)
+        assert not device_registry.binding_retired(conn, remote_access.device_binding(V2Config.load()))
+
+
+@pytest.mark.parametrize("seen", ["inst_B", ""])
+def test_another_avibe_is_refused_before_anything_is_accepted(damaged, seen):
+    """An avibe.bot that does not say which one it gives is refused as well."""
+    _grants(damaged.peer, seen=seen)
+    del damaged.peer.outcomes[1]
+
+    assert _run()["code"] == "other_avibe"
+
+    assert damaged.peer.decisions == ["decline"]
+    _untouched(damaged)
+
+
+def test_a_key_for_another_avibe_is_never_redeemed(damaged):
+    _grants(damaged.peer, issued="inst_B")
+
+    assert _run()["state"] == "error"
+    _untouched(damaged)
+
+
+def test_a_person_at_a_terminal_is_still_asked(damaged):
+    _grants(damaged.peer)
+    del damaged.peer.outcomes[1]
+    asked = []
+
+    view = _run(confirm=lambda *who, **more: asked.append((who, more)) or False)
+
+    assert view["code"] == "declined" and asked[0][1] == {"replaces": "MacBook Pro"}
+    _untouched(damaged)
+
+
+def test_a_binding_that_can_be_opened_again_is_not_replaced(damaged, monkeypatch):
+    """The key file came back from a backup while he was signing in."""
+    _grants(damaged.peer)
+    monkeypatch.setattr(remote_access, "_pairing_local_write_preflight", lambda: monkeypatch.setattr(
+        system, "_open_remote", lambda *a, **k: ({}, system.RemoteAccessCredentialStatus())) or system.invalidate_remote_access_cache())
+
+    assert _run()["code"] == "local_binding_changed" and not damaged.answer.sent
+    assert paths.get_config_path().read_bytes() == damaged.settings
+
+
+def test_a_lost_answer_leaves_both_ways_open(damaged, monkeypatch):
+    monkeypatch.setattr("storage.mobile_store.has_synced_health_data", lambda: False)
+    _grants(damaged.peer)
+    damaged.answer.body = OSError("cut off")
+    assert _run()["state"] == "error" and _state() == "needs_reentry"
+    assert paths.get_config_path().read_bytes() == damaged.settings
+
+    overview = claims.rebind_claims.overview()
+    assert overview["can_sign_in"] and overview["next_action"] == "confirm_as_new"
+    assert binding_reset.damaged_snapshot()["instance"] == "inst_A"
+
+    damaged.answer.body = _response()
+    _grants(damaged.peer)
+    assert _run()["state"] == "bound" and _state() == "ok"
+
+
+@pytest.mark.parametrize("settled", [True, False])
+def test_notifications_at_this_computer_go_on_where_its_last_binding_is_proved(damaged, monkeypatch, settled):
+    """The damaged binding cannot say which one it was. A receipt that a listener has attested can."""
+    from storage import web_push_cutover as cutover
+
+    monkeypatch.setattr(system, "REMOTE_ACCESS_SEALING_ENABLED", False)
+    receipt = {"version": 2, "stamp": "a" * 64, "generation": "b" * 64, "origins": [], "peers": []}
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(insert(models.web_push_subscriptions).values(_row(models.web_push_subscriptions, user_key="local", enabled=1)))
+        cutover._put(conn, receipt if settled else {"version": 2, "pending": receipt, "carry_to": None})
+    _grants(damaged.peer)
+
+    with cutover.listener_publications():
+        assert _run()["state"] == "bound"
+
+    with get_cached_sqlite_engine().connect() as conn:
+        assert conn.scalar(select(models.web_push_subscriptions.c.enabled)) == int(settled)
+
+
+def test_a_crash_after_the_key_was_spent_ends_with_the_avibe_back(damaged, monkeypatch):
+    _grants(damaged.peer)
+    save = remote_access._config_for_pairing_record
+    monkeypatch.setattr(remote_access, "_config_for_pairing_record", lambda _record: (_ for _ in ()).throw(SystemExit("killed")))
+    with pytest.raises(SystemExit):
+        _run()
+    assert _state() == "needs_reentry" and _cloud().instance_id == "inst_A"
+
+    monkeypatch.setattr(remote_access, "_config_for_pairing_record", save)
+    record, error = remote_access._read_pending_pairing_record()
+    assert not error and record["phase"] == "redeemed"
+    assert remote_access._persist_pairing(None, device_name="x", operation_id=record["operation_id"])["ok"]
+    assert _state() == "ok" and len(damaged.answer.sent) == 1
+
+
+@pytest.mark.parametrize("size,stays", [(5, False), (0, False), (32, True)])
+def test_a_key_file_cut_short_does_not_stand_in_the_way(damaged, monkeypatch, size, stays):
+    monkeypatch.setattr(system, "REMOTE_ACCESS_SEALING_ENABLED", True)
+    key = system.remote_key_home() / "machine.key"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_bytes(b"k" * size)
+    _grants(damaged.peer)
+
+    assert _run()["state"] == "bound" and key.exists() is stays
+
+
+def test_a_pairing_key_still_does_not_replace_a_damaged_binding(damaged):
+    assert not remote_access.pair("vrp_by_hand", "https://avibe.bot")["ok"]
+    _untouched(damaged)
+
+
+def test_a_computer_that_is_not_damaged_has_no_such_way(damaged):
+    _grants(damaged.peer)
+    assert _run()["state"] == "bound"
+    calls = len(damaged.peer.calls)
+
+    assert _run()["code"] == "local_binding_changed" and len(damaged.peer.calls) == calls
+
+
+def test_asleep_nothing_offers_it(damaged, monkeypatch):
+    monkeypatch.delenv("AVIBE_REMOTE_LOGIN")
+
+    assert claims.rebind_claims.overview()["can_sign_in"] is False
+    with pytest.raises(claims.ClaimError, match="sign_in_unavailable"):
+        claims.sign_in_claims.start("zh")
+    assert not damaged.peer.calls
+    _untouched(damaged)
+
+
+@pytest.mark.asyncio
+async def test_the_page_at_this_computer_starts_it_and_reads_how_it_ends(damaged):
+    from vibe import ui_server
+
+    origin, route = "http://127.0.0.1:5123", "/api/remote-access/rebind/sign-in"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ui_server.app), base_url=origin) as client:
+        assert (await client.get("/api/remote-access/rebind")).json()["can_sign_in"] is True
+        assert (await client.post(route, json={"locale": "zh"})).status_code == 403
+        assert not damaged.peer.calls
+        client.cookies.set(ui_server.CSRF_COOKIE_NAME, "token")
+        headers = {"Origin": origin, ui_server.CSRF_HEADER_NAME: "token"}
+        for wrong in ({**headers, "Origin": "https://elsewhere.test"}, {**headers, "X-Avibe-Delegated-Caller": "1"},
+                      {**headers, "X-Forwarded-For": "203.0.113.9", "X-Forwarded-Host": "fixture.avibe.bot"}):
+            assert (await client.post(route, json={"locale": "zh"}, headers=wrong)).status_code == 403
+        _grants(damaged.peer)
+        started = await client.post(route, json={"locale": "zh"}, headers=headers)
+        assert started.status_code == 201 and started.json()["user_url"] == "https://avibe.bot/connect/" + damaged.peer.code
+        assert damaged.installation not in started.text
+        until = time.monotonic() + 10
+        while (ended := (await client.get(route + "/" + started.json()["claim_id"])).json())["state"] not in ("bound", "error", "declined"):
+            assert time.monotonic() < until
+        assert ended["state"] == "bound" and ended["health_reconnect"] is True, ended
+        assert (await client.get("/api/remote-access/rebind")).json()["binding_state"] == "bound"
+    assert json.loads(paths.get_config_path().read_bytes())["remote_access"]["vibe_cloud"]["instance_id"] == "inst_A"
