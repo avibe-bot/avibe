@@ -273,6 +273,13 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
             replacement="${{launcher}}.new"
             ln -s "$candidate" "$replacement"
             mv -f "$replacement" "$launcher"
+            if [ -n "${{VIBE_TEST_SWITCH_AFTER_ACTIVATION:-}}" ]; then
+                ln -sf "$VIBE_TEST_SWITCH_AFTER_ACTIVATION" "$launcher"
+            fi
+        elif [ "${{1:-}}" = "restart" ]; then
+            [ "$0" = "$VIBE_CURRENT_EXECUTABLE" ] || exit 8
+            printf 'restart %s\\n' "$0" >> "${{VIBE_TEST_CALL_LOG:-/dev/null}}"
+            exit "${{VIBE_TEST_RESTART_EXIT:-0}}"
         elif [ "${{1:-}}" = "--help" ]; then
             echo "usage: vibe"
         elif [ "${{1:-}}" = "version" ]; then
@@ -917,6 +924,38 @@ def test_pipe_to_shell_launch_uses_verified_vibe_path(tmp_path):
     assert install_result.stdout.index("Avibe launched") < install_result.stdout.index("Installation complete!")
     assert call_log.read_text(encoding="utf-8").splitlines() == ["launch"]
     assert version_result.returncode != 0
+
+
+@pytest.mark.parametrize("case", ["ok", "install-failed", "switched", "restart-failed"])
+def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case):
+    home = tmp_path / "home"
+    home.mkdir()
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    calls = tmp_path / "calls"
+    old = tmp_path / "old-vibe"
+    _write_executable(old, '#!/bin/sh\necho old >> "$VIBE_TEST_CALL_LOG"\n')
+    _write_fake_uv(tools / "uv", tmp_path / "uv.log")
+    _write_executable(tools / "curl", '#!/bin/sh\ncat "$VIBE_TEST_INSTALL_SCRIPT"\n')
+    env = dict(os.environ, HOME=str(home), PATH=f"{tools}:/usr/bin:/bin", VIBE_CURRENT_EXECUTABLE=str(old),
+               VIBE_INSTALL_SKIP_NODE="1", VIBE_TEST_INSTALL_SCRIPT=str(INSTALL_SCRIPT), VIBE_TEST_CALL_LOG=str(calls))
+    if case == "install-failed":
+        env["VIBE_TEST_UV_FAIL"] = "1"
+    if case == "switched":
+        env["VIBE_TEST_SWITCH_AFTER_ACTIVATION"] = str(old)
+    if case == "restart-failed":
+        env["VIBE_TEST_RESTART_EXIT"] = "9"
+    result = _run(PUBLIC_INSTALL_COMMAND.replace("--launch", "--restart"), cwd=tmp_path, env=env)
+    if case == "install-failed":
+        assert result.returncode != 0 and not calls.exists()
+    elif case == "switched":
+        assert result.returncode == 0 and "Please restart Avibe" in result.stdout + result.stderr
+        assert not calls.exists()
+    else:
+        assert result.returncode == (9 if case == "restart-failed" else 0), result.stdout + result.stderr
+        candidate = (tools / "vibe").readlink()
+        assert candidate.parent.parent.parent.name == "install-generations"
+        assert calls.read_text().splitlines() == [f"restart {candidate}"]
 
 
 def test_public_install_command_propagates_download_failure(tmp_path):

@@ -50,7 +50,7 @@ describe('pythonRequirementFromUpgradeResult', () => {
 
   it('accepts valid structured payloads, maps official commands statically, and drops unknown fields', () => {
     expect(OFFICIAL_STABLE_INSTALL_COMMANDS).toEqual({
-      posix: "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'",
+      posix: "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'",
       powershell: 'irm https://avibe.bot/install.ps1 | iex',
     });
 

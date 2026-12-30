@@ -9,6 +9,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
 import { VersionBadge } from './VersionBadge';
 import { StatusContext } from '../context/StatusContext';
+import {
+  READY_SERVICE_READINESS,
+  RESTARTING_SERVICE_READINESS,
+  ServiceReadinessContext,
+} from '../lib/useServiceReadiness';
 import { DESKTOP_CLIENT_STATE_EVENT } from '../desktop/bridge';
 import clientStates from '../desktop/__fixtures__/instance-client-v1/states.json';
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
@@ -2748,7 +2753,7 @@ describe('standalone Python version upgrade requirement', () => {
     expect(alert.textContent).toContain('Python 3.12');
     expect(alert.textContent).toContain('3.10');
     expect(alert.querySelector('code')?.textContent).toBe(
-      "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'",
+      "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'",
     );
     expect(alert.textContent).not.toContain('evil.example');
     expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
@@ -2819,5 +2824,129 @@ describe('standalone Python version upgrade requirement', () => {
     expect(await screen.findByText(i18n.t('update.failure.install.title'))).toBeTruthy();
     expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
     expect(document.querySelector('code')).toBeNull();
+  });
+
+  it('reloads onto a new version and clears same-version guidance when service readiness recovers after an external restart without manual refresh', async () => {
+    const posixFailure = {
+      ok: false,
+      message: 'Python 3.12 required',
+      output: null,
+      restarting: false,
+      upgrade_result: { state: 'install_failed', installed_version: null, running_version: '3.2.12' },
+      install_failure: 'python_version',
+      python_requirement: { current: '3.10', minimum: '3.12', installer: 'posix' },
+    } as unknown as UpgradeResult;
+
+    // 1. External restart lands on the new version: readiness recovery triggers reload automatically.
+    const reload = vi.fn();
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...origLocation, reload } });
+    try {
+      api.getVersion.mockResolvedValueOnce(standaloneOffer);
+      api.doUpgrade.mockResolvedValueOnce(posixFailure);
+      const view = render(
+        <I18nextProvider i18n={i18n}>
+          <ServiceReadinessContext.Provider value={READY_SERVICE_READINESS}>
+            <VersionBadge />
+          </ServiceReadinessContext.Provider>
+        </I18nextProvider>,
+      );
+      fireEvent.click(await screen.findByTitle('v3.2.12'));
+      fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+      expect(await screen.findByRole('alert')).toBeTruthy();
+
+      // Service goes restarting, then recovers to ready running 4.0.0 with no focus or manual refresh.
+      view.rerender(
+        <I18nextProvider i18n={i18n}>
+          <ServiceReadinessContext.Provider value={RESTARTING_SERVICE_READINESS}>
+            <VersionBadge />
+          </ServiceReadinessContext.Provider>
+        </I18nextProvider>,
+      );
+      api.getVersion.mockResolvedValueOnce({ ...standaloneOffer, current: '4.0.0', latest: '4.0.0', has_update: false });
+      view.rerender(
+        <I18nextProvider i18n={i18n}>
+          <ServiceReadinessContext.Provider value={READY_SERVICE_READINESS}>
+            <VersionBadge />
+          </ServiceReadinessContext.Provider>
+        </I18nextProvider>,
+      );
+      await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+      view.unmount();
+
+      // 2. External restart returns on the same version string: stale guidance clears without manual refresh.
+      reload.mockClear();
+      api.getVersion.mockResolvedValueOnce(standaloneOffer);
+      api.doUpgrade.mockResolvedValueOnce(posixFailure);
+      const sameView = render(
+        <I18nextProvider i18n={i18n}>
+          <ServiceReadinessContext.Provider value={READY_SERVICE_READINESS}>
+            <VersionBadge />
+          </ServiceReadinessContext.Provider>
+        </I18nextProvider>,
+      );
+      fireEvent.click(await screen.findByTitle('v3.2.12'));
+      fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+      expect(await screen.findByRole('alert')).toBeTruthy();
+
+      sameView.rerender(
+        <I18nextProvider i18n={i18n}>
+          <ServiceReadinessContext.Provider value={RESTARTING_SERVICE_READINESS}>
+            <VersionBadge />
+          </ServiceReadinessContext.Provider>
+        </I18nextProvider>,
+      );
+      api.getVersion.mockResolvedValueOnce(standaloneOffer);
+      sameView.rerender(
+        <I18nextProvider i18n={i18n}>
+          <ServiceReadinessContext.Provider value={READY_SERVICE_READINESS}>
+            <VersionBadge />
+          </ServiceReadinessContext.Provider>
+        </I18nextProvider>,
+      );
+      expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+    }
+  });
+
+  it('reloads onto a new version via foreground polling while Python guidance is open even without a focus event or readiness drop', async () => {
+    await import('./update/UpdatePanel');
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...origLocation, reload } });
+    try {
+      api.getVersion
+        .mockResolvedValueOnce(standaloneOffer)
+        .mockResolvedValueOnce({ ...standaloneOffer, current: '4.0.0', latest: '4.0.0', has_update: false });
+      api.doUpgrade.mockResolvedValueOnce({
+        ok: false,
+        message: 'Python 3.12 required',
+        output: null,
+        restarting: false,
+        upgrade_result: { state: 'install_failed', installed_version: null, running_version: '3.2.12' },
+        install_failure: 'python_version',
+        python_requirement: { current: '3.10', minimum: '3.12', installer: 'posix' },
+      } as unknown as UpgradeResult);
+
+      render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      fireEvent.click(screen.getByTitle('v3.2.12'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(reload).not.toHaveBeenCalled();
+
+      // Next foreground poll (15 s) detects the externally restarted 4.0.0 runtime and reloads.
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+      vi.useRealTimers();
+    }
   });
 });

@@ -655,11 +655,13 @@ it('renders Python version requirement guidance with static copyable commands fo
   const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.8rc2' };
   const update = vi.fn();
   const actions = { update: { run: update }, check: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} };
-  const posixCommand = "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'";
+  const posixCommand = "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'";
   const powershellCommand = 'irm https://avibe.bot/install.ps1 | iex';
+  const zhPosixRestartWarning = '运行后 Avibe 会重启一次，正在做的事会断一下。';
+  const enPosixRestartWarning = 'Avibe will restart once after you run this, and work in progress will be briefly interrupted.';
 
   try {
-    // Chinese POSIX: exact approved copy, copyable POSIX command, small venv hint, no Retry/Update or data promise.
+    // Chinese POSIX: exact approved copy, copyable POSIX --restart command, POSIX-only restart warning, small venv hint, no Retry/Update or data promise.
     await i18n.changeLanguage('zh');
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel
@@ -679,6 +681,7 @@ it('renders Python version requirement guidance with static copyable commands fo
       '新版本要用 Python 3.12 或以上，这里的 Avibe 用的是 3.10，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开终端，运行：',
     );
     expect(zhPosix.querySelector('code')?.textContent).toBe(posixCommand);
+    expect(within(zhPosix).getByText(zhPosixRestartWarning)).toBeTruthy();
     expect(within(zhPosix).getByText('如果你在虚拟环境里，先退出它。')).toBeTruthy();
     expect(screen.queryByText(zh.update.failure.install.title)).toBeNull();
     expect(screen.queryByRole('button', { name: zh.update.action.retry })).toBeNull();
@@ -690,7 +693,7 @@ it('renders Python version requirement guidance with static copyable commands fo
     expect(await within(zhPosix).findByRole('button', { name: zh.common.copied })).toBeTruthy();
     cleanup();
 
-    // Chinese PowerShell: explicitly names PowerShell, dynamic versions, official PowerShell command.
+    // Chinese PowerShell: explicitly names PowerShell, dynamic versions, official PowerShell command, no restart warning.
     writeText.mockClear();
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel
@@ -710,12 +713,14 @@ it('renders Python version requirement guidance with static copyable commands fo
       '新版本要用 Python 3.13 或以上，这里的 Avibe 用的是 3.9，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开 PowerShell，运行：',
     );
     expect(zhPs.querySelector('code')?.textContent).toBe(powershellCommand);
+    expect(within(zhPs).queryByText(zhPosixRestartWarning)).toBeNull();
+    expect(zhPs.textContent).not.toContain('重启');
     expect(within(zhPs).getByText('如果你在虚拟环境里，先退出它。')).toBeTruthy();
     fireEvent.click(within(zhPs).getByRole('button', { name: zh.common.copy }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(powershellCommand));
     cleanup();
 
-    // Chinese RC/custom/unverified (installer: null): reason and still-usable sentence only; no command, Copy, or venv hint.
+    // Chinese RC/custom/unverified (installer: null): reason and still-usable sentence only; no command, restart warning, Copy, or venv hint.
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel
         model={instance({}, {
@@ -735,11 +740,12 @@ it('renders Python version requirement guidance with static copyable commands fo
     );
     expect(zhRc.querySelector('code')).toBeNull();
     expect(within(zhRc).queryByRole('button', { name: zh.common.copy })).toBeNull();
+    expect(within(zhRc).queryByText(zhPosixRestartWarning)).toBeNull();
     expect(within(zhRc).queryByText('如果你在虚拟环境里，先退出它。')).toBeNull();
     expect(screen.queryByRole('button', { name: zh.update.action.retry })).toBeNull();
     cleanup();
 
-    // English POSIX, PowerShell (explicitly named), RC (reason only), and inline copy-failed fallback.
+    // English POSIX, PowerShell (explicitly named, no restart claim), RC (reason only), and inline copy-failed fallback.
     await i18n.changeLanguage('en');
     render(<I18nextProvider i18n={i18n}>
       <UpdatePanel
@@ -759,6 +765,7 @@ it('renders Python version requirement guidance with static copyable commands fo
       "The new version needs Python 3.12 or newer, and this Avibe uses 3.10, so it wasn't updated. Your current version still works. To update, open a terminal on the computer running Avibe and run:",
     );
     expect(enPosix.querySelector('code')?.textContent).toBe(posixCommand);
+    expect(within(enPosix).getByText(enPosixRestartWarning)).toBeTruthy();
     expect(within(enPosix).getByText("If you're in a virtual environment, deactivate it first.")).toBeTruthy();
     expect(enPosix.textContent).not.toMatch(/settings|data|kept|preserved/i);
 
@@ -786,6 +793,8 @@ it('renders Python version requirement guidance with static copyable commands fo
       "The new version needs Python 3.12 or newer, and this Avibe uses 3.10, so it wasn't updated. Your current version still works. To update, open PowerShell on the computer running Avibe and run:",
     );
     expect(enPs.querySelector('code')?.textContent).toBe(powershellCommand);
+    expect(within(enPs).queryByText(enPosixRestartWarning)).toBeNull();
+    expect(enPs.textContent).not.toMatch(/restart/i);
     cleanup();
 
     render(<I18nextProvider i18n={i18n}>
@@ -807,6 +816,7 @@ it('renders Python version requirement guidance with static copyable commands fo
     );
     expect(enRc.querySelector('code')).toBeNull();
     expect(within(enRc).queryByRole('button', { name: en.common.copy })).toBeNull();
+    expect(within(enRc).queryByText(enPosixRestartWarning)).toBeNull();
     expect(within(enRc).queryByText("If you're in a virtual environment, deactivate it first.")).toBeNull();
     expect(update).not.toHaveBeenCalled();
   } finally {

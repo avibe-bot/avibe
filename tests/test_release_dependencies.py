@@ -190,6 +190,10 @@ def test_pip_constraints_do_not_accidentally_enable_partial_hash_mode(tmp_path):
 @pytest.mark.parametrize("current", [(3, 10), (3, 11)])
 @pytest.mark.parametrize("version,requested,stable", [
     ("3.3.1", "avibe-os==3.3.1", True),
+    ("3.3.1", "avibe-os", True),
+    ("3.3.1.post2", "avibe-os==3.3.1.post2", True),
+    ("3.3.1rc1", "avibe-os", False),
+    ("3.3.1rc1.post1", "avibe-os==3.3.1rc1.post1", False),
     ("3.3.1rc1", "avibe-os @ https://example.org/rc.whl", False),
     ("3.3.1", "custom.whl", False),
 ])

@@ -1983,6 +1983,28 @@ def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch, capsys, refused):
     }
 
 
+@pytest.mark.parametrize("stable", [True, False])
+def test_cmd_upgrade_explains_python_floor_and_only_offers_stable_installer(monkeypatch, capsys, stable):
+    version = "3.3.1" if stable else "3.3.1rc1"
+    monkeypatch.setattr(cli, "get_latest_version", lambda: {"error": None, "has_update": True, "latest": version})
+    monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: "/custom/bin/vibe")
+    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: True)
+    monkeypatch.setattr(vibe_upgrade, "build_upgrade_plan", lambda **_: UpgradePlan(["python", "-m", "pip"], {}, "pip"))
+    monkeypatch.setattr(vibe.restart_supervisor, "schedule_restart", lambda **_: pytest.fail("unexpected restart"))
+
+    def refuse(*args, **kwargs):
+        raise vibe_upgrade.UpgradePythonError("3.10", "3.12", stable=stable)
+
+    monkeypatch.setattr(vibe_upgrade, "execute_upgrade_plan", refuse)
+    assert cli.cmd_upgrade() == 1
+    output = capsys.readouterr().out
+    assert "Python 3.12" in output and "Python 3.10" in output
+    assert ("https://avibe.bot/install." in output) is stable
+    if stable and os.name != "nt":
+        assert "briefly interrupting" in output
+        assert "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'" in output
+
+
 def test_cmd_upgrade_rejects_desktop_managed_runtime(monkeypatch, capsys):
     monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "yes")
     monkeypatch.setattr(v2_config.V2Config, "load", lambda: SimpleNamespace(language="en"))

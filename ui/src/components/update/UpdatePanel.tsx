@@ -161,6 +161,7 @@ function useStatusCopy(
       // ui/design: update/panel/windows-pip-self-update
       return { tone: 'neutral', title: status.message, plain: true };
     case 'python-version-required': {
+      // ui/design: update/panel/python-version-required
       const { current, minimum, installer } = status.requirement;
       const key = installer === 'posix'
         ? 'update.failure.pythonVersion.posix'
@@ -320,9 +321,8 @@ function InstallCommandBox({ command }: { command: string }) {
 
 function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: Copy | null }) {
   const { t } = useTranslation();
-  const pythonCommand = status?.kind === 'python-version-required' && status.requirement.installer
-    ? OFFICIAL_STABLE_INSTALL_COMMANDS[status.requirement.installer]
-    : null;
+  const pythonInstaller = status?.kind === 'python-version-required' ? status.requirement.installer : null;
+  const pythonCommand = pythonInstaller ? OFFICIAL_STABLE_INSTALL_COMMANDS[pythonInstaller] : null;
   const renderPlainText = (text: string): ReactNode => text.split(ASCII_URL_SPLIT).map((part, index) => {
     if (index % 2 === 0) return part;
     const trailingMatch = TRAILING_URL_PUNCTUATION.exec(part);
@@ -367,6 +367,9 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
           {pythonCommand && (
             <>
               <InstallCommandBox key={pythonCommand} command={pythonCommand} />
+              {pythonInstaller === 'posix' && (
+                <p className="text-xs leading-5 text-foreground">{t('update.failure.pythonVersion.posixRestartWarning')}</p>
+              )}
               <p className="text-xs leading-5 text-muted">{t('update.failure.pythonVersion.venvHint')}</p>
             </>
           )}

@@ -41,6 +41,7 @@ VIBE_CANDIDATE_BIN_PATH=""
 ASTRAL_PYTHON_INSTALL_MIRROR="https://releases.astral.sh/github/python-build-standalone/releases/download"
 UV_INSTALL_PYTHON_MIRROR=""
 LAUNCH_AFTER_INSTALL=""
+RESTART_AFTER_INSTALL=""
 PURGE_USER_DATA=""
 ASSUME_YES=""
 AVIBE_LAUNCHED=""
@@ -1209,6 +1210,21 @@ pair_remote_access() {
     success "Avibe service started"
 }
 
+restart_installed_vibe() {
+    # PATH can still name the old pip install. Only the generation activated
+    # by this run may request a restart, never a rediscovered executable.
+    local candidate="$VIBE_CANDIDATE_BIN_PATH"
+    if [ ! -x "$candidate" ] || [ ! "$VIBE_TOOL_BIN_DIR/vibe" -ef "$candidate" ]; then
+        warn "Installation complete. Please restart Avibe."
+        return 0
+    fi
+    (
+        cd "$AVIBE_RUNTIME_HOME" || exit 1
+        env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV AVIBE_HOME="$AVIBE_RUNTIME_HOME" \
+            VIBE_CURRENT_EXECUTABLE="$candidate" "$candidate" restart
+    )
+}
+
 launch_vibe() {
     if [ "${LAUNCH_AFTER_INSTALL:-}" != "1" ] || [ "${REMOTE_ACCESS_PAIRED:-}" = "1" ]; then
         return 0
@@ -2133,6 +2149,7 @@ main() {
     for arg in "$@"; do
         case "$arg" in
             --launch) LAUNCH_AFTER_INSTALL="1" ;;
+            --restart) RESTART_AFTER_INSTALL="1" ;;
             --uninstall) uninstall="1" ;;
             --purge) PURGE_USER_DATA="1" ;;
             --yes) ASSUME_YES="1" ;;
@@ -2140,6 +2157,10 @@ main() {
         esac
     done
     # Each option means one thing, so a purge is never implied by another.
+    if [ "$RESTART_AFTER_INSTALL" = "1" ] &&
+        { [ "$uninstall" = "1" ] || [ "$LAUNCH_AFTER_INSTALL" = "1" ] || [ -n "$REMOTE_ACCESS_PAIRING_KEY" ]; }; then
+        error "--restart cannot be combined with --uninstall, --launch or pairing"
+    fi
     if [ "$uninstall" = "1" ] && [ "$LAUNCH_AFTER_INSTALL" = "1" ]; then
         error "--launch cannot be combined with --uninstall"
     fi
@@ -2174,7 +2195,14 @@ main() {
 
     # Install avibe-os
     install_vibe
-    
+
+    # An explicit upgrade is not a fresh launch. Do not search PATH or
+    # start setup when the protected activation did not select our candidate.
+    if [ "$RESTART_AFTER_INSTALL" = "1" ]; then
+        restart_installed_vibe
+        return
+    fi
+
     # Verify
     verify_installation
 

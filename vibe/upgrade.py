@@ -303,7 +303,7 @@ def _check_pip_python(wheel: Path, requested: str, current: tuple[int, int]) -> 
     import zipfile
     from email.parser import BytesHeaderParser
 
-    from vibe.release_dependencies import MAX_METADATA_BYTES
+    from vibe.release_dependencies import MAX_METADATA_BYTES, _public_version
 
     # prepare_release has already verified the artifact and its constraints. Do
     # not fetch another index, inspect the installed distribution, or parse stderr.
@@ -324,7 +324,10 @@ def _check_pip_python(wheel: Path, requested: str, current: tuple[int, int]) -> 
     if current >= floor:
         return
     version = metadata.get("Version", "")
-    stable = bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)) and requested == f"{PACKAGE_NAME}=={version}"
+    release = _public_version(version)
+    # The CLI can request the latest stable by name. An explicit URL or
+    # local wheel is not a request to move to the public stable channel.
+    stable = bool(release and release[2] and requested in (PACKAGE_NAME, f"{PACKAGE_NAME}=={version}"))
     raise UpgradePythonError(f"{current[0]}.{current[1]}", f"{floor[0]}.{floor[1]}", stable=stable)
 
 

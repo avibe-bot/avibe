@@ -15907,6 +15907,14 @@ def cmd_upgrade():
             return 1
     except UpgradePythonError as exc:
         print(str(exc))
+        if exc.stable:
+            print("Your current version still works. To update, leave any virtual environment first.")
+            if os.name == "nt":
+                print("In PowerShell, run:")
+                print("irm https://avibe.bot/install.ps1 | iex")
+            else:
+                print("Avibe will restart once, briefly interrupting work in progress. Run:")
+                print("bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'")
         return 1
     except UpgradeSpaceError as exc:
         print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))

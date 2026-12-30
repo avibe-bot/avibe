@@ -656,6 +656,18 @@ def test_update_check_loop_catches_python_310_asyncio_timeout(monkeypatch, tmp_p
     assert checks == [True, True]
 
 
+def test_perform_update_logs_python_versions(monkeypatch, tmp_path, sqlite_schema_db_factory, caplog):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
+    SettingsStore.reset_instance()
+    checker = UpdateChecker(_StubController(SettingsStore.get_instance()), UpdateConfig())
+    message = "This update requires Python 3.12 or later. Avibe is using Python 3.10."
+    failure = {"ok": False, "message": message, "install_failure": "python_version", "output": None}
+    monkeypatch.setattr("vibe.api.do_upgrade", lambda *args, **kwargs: failure)
+    assert asyncio.run(checker._perform_update("3.3.1")) == failure
+    assert message in caplog.text
+
+
 def test_perform_update_installs_the_release_it_was_given(monkeypatch, tmp_path, sqlite_schema_db_factory):
     """An unattended install resolves its own target, not whatever is newest (a silent release)."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))

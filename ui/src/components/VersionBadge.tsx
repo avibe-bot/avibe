@@ -109,7 +109,8 @@ export const VersionBadge: React.FC<{
   const { t } = useTranslation();
   const api = useApi();
   const statusContext = React.useContext(StatusContext);
-  const { migrating: serviceMigrating } = useServiceReadiness();
+  const { state: serviceReadinessState, migrating: serviceMigrating } = useServiceReadiness();
+  const prevReadinessStateRef = React.useRef(serviceReadinessState);
   const serviceMigratingRef = React.useRef(serviceMigrating);
   const remoteReconnectControllerRef = React.useRef<{ pause: () => void; resume: () => void } | null>(null);
   React.useEffect(() => {
@@ -984,10 +985,32 @@ export const VersionBadge: React.FC<{
     if (document.visibilityState !== 'visible' || Date.now() - lastReadAtRef.current < REFRESH_MIN_INTERVAL_MS) return;
     void readBackgroundVersion();
   }, [isPopupOpen, managedObserver, checking, remoteRequesting, trackingRemoteRequest, followedControlId, readBackgroundVersion]);
-  // Modest foreground poll for a desktop-managed host: discovers host installs without a click and keeps
-  // a recovery read going after a follow timeout while the page stays in front.
+  const activePythonRequirement = standalone ? pythonRequirementFromUpgradeResult(upgradeResult) : null;
+  // Recover from an external restart (such as running the official installer with `--restart`
+  // in a terminal) without requiring a manual refresh or blur/focus cycle: once readiness returns
+  // to `ready`, re-read `/api/version` so a new version reloads cleanly and a same-version restart
+  // clears stale Python-requirement guidance.
+  React.useEffect(() => {
+    const prev = prevReadinessStateRef.current;
+    prevReadinessStateRef.current = serviceReadinessState;
+    if (!standalone || upgrading || restarting || checking) return;
+    if (prev !== 'ready' && serviceReadinessState === 'ready') {
+      if (prev === 'restarting' || prev === 'migrating' || prev === 'stopped') {
+        setUpgradeResult((previous) => (
+          pythonRequirementFromUpgradeResult(previous) ? null : previous
+        ));
+      }
+      void readBackgroundVersion();
+    }
+  }, [standalone, upgrading, restarting, checking, serviceReadinessState, readBackgroundVersion]);
+  // Modest foreground poll for a desktop-managed host (discovers host installs and keeps a
+  // recovery read going after a follow timeout), and for a standalone Runtime while showing
+  // Python-version guidance so a fast side-by-side external restart still reconnects and reloads
+  // without manual refresh or focus change.
   useManagedIdlePoll(
-    managedObserver && !followingInstall && !trackingRemoteRequest && !remoteRequesting && !followedControlId && !checking,
+    ((managedObserver && !followingInstall && !trackingRemoteRequest && !remoteRequesting && !followedControlId)
+      || (standalone && Boolean(activePythonRequirement) && !upgrading && !restarting && !serviceMigrating))
+      && !checking,
     readBackgroundVersion,
   );
 
@@ -1131,7 +1154,7 @@ export const VersionBadge: React.FC<{
             ok: upgradeResult.ok,
             target: upgradeTarget,
             outcome: 'upgrade_result' in upgradeResult ? upgradeResult.upgrade_result ?? null : null,
-            pythonRequirement: pythonRequirementFromUpgradeResult(upgradeResult),
+            pythonRequirement: activePythonRequirement,
           },
           prereleases: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? prereleases : null,
           autoUpdate: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? autoUpdate : null,

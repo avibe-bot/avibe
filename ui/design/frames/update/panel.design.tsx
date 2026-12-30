@@ -6,7 +6,7 @@
 // model comes from that surface's own source through the shipped mapping.
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
-import type { DesktopRemoteUpdateRequest, VersionInfo } from '@/context/ApiContext';
+import type { DesktopRemoteUpdateRequest, UpgradeResult, VersionInfo } from '@/context/ApiContext';
 import type { DesktopUpdateState } from '@/lib/desktopShell';
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
 import windowsPipFixture from '@/components/update/__fixtures__/windows_pip_self_update.json';
@@ -18,6 +18,7 @@ import {
   AutoUpdatePausedFrame,
   DatabaseMigratingFrame,
   Phone,
+  PythonVersionRequiredFrame,
   RestartBlockedFrame,
   SELF_UPDATE_BLOCK_COPY_KEY,
   SelfUpdateBlockedFrame,
@@ -121,6 +122,58 @@ const states: State[] = [
     web: relay({ phase: null, desktop_version: null, prereleases: null, auto_update: null, checked_at: null, host_actions: undefined }),
   },
 ];
+
+// What the Update click gets back when the target release needs a newer Python than this pip install has
+// (`python_version` in vibe/api.py). It names the installer; the command itself is the panel's own.
+const pythonRefusal = (installer: 'posix' | 'powershell' | null): UpgradeResult => ({
+  ok: false,
+  message: 'This update requires Python 3.12 or later. Avibe is using Python 3.10.',
+  output: null,
+  activation_notice: null,
+  restarting: false,
+  upgrade_result: { state: 'install_failed', installed_version: null, running_version: '3.3.0' },
+  install_failure: 'python_version',
+  python_requirement: { current: '3.10', minimum: '3.12', installer },
+});
+
+const pythonVariants: { name: string; title: string; latest: string; installer: 'posix' | 'powershell' | null; copied?: boolean }[] = [
+  { name: '', title: '正式版，给一条命令', latest: '3.3.1', installer: 'posix' },
+  // The screenshot browser replaces the clipboard (scripts/safe-browser.mjs), so this click copies nothing real.
+  { name: '-copied', title: '正式版，命令已复制', latest: '3.3.1', installer: 'posix', copied: true },
+  // Rarely seen: a Windows pip install is normally refused before this (`windows-pip-self-update`).
+  { name: '-powershell', title: '正式版，PowerShell 命令', latest: '3.3.1', installer: 'powershell' },
+  { name: '-rc', title: '预览版，只说原因', latest: '3.3.1rc1', installer: null },
+];
+
+const pythonVersionFrames = pythonVariants.flatMap((variant) => (['zh', 'en'] as const).flatMap((lang) => (
+  [false, true].map((phone): FrameSpec => ({
+    name: `python-version-required${variant.name}${phone ? '-phone' : ''}${lang === 'zh' ? '' : '-en'}`,
+    title: `更新面板 · 新版本需要更高版本的 Python · ${variant.title} · ${phone ? '手机' : '桌面'} · ${lang}`,
+    width: phone ? IPHONE_17_PRO.width : 384,
+    height: phone ? IPHONE_17_PRO.height : variant.installer ? 840 : 560,
+    status: 'shipped',
+    themes: ['light', 'dark'],
+    fixtures: { copy: copyFor(lang === 'en' ? en : zh) },
+    ...(variant.copied ? { click: ['role=button[name="{t:common.copy}"]'] } : {}),
+    render: () => (
+      <PythonVersionRequiredFrame
+        checkedAt={CHECKED_AT}
+        phone={phone}
+        info={{
+          current: '3.3.0',
+          latest: variant.latest,
+          has_update: true,
+          error: null,
+          prereleases: variant.installer === null,
+          auto_update: true,
+          build: { kind: 'package' },
+          install: null,
+        }}
+        result={pythonRefusal(variant.installer)}
+      />
+    ),
+  }))
+)));
 
 const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
   {
@@ -312,6 +365,6 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
       ),
     },
   ];
-})]);
+}), ...pythonVersionFrames]);
 
 export default designFrames;

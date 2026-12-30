@@ -149,7 +149,7 @@ const PYTHON_VERSION = /^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d
 
 /** Official stable installer commands from `docs/UPGRADING.md`. Never taken from server payloads. */
 export const OFFICIAL_STABLE_INSTALL_COMMANDS: Readonly<Record<PythonRequirementInstaller, string>> = {
-  posix: "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'",
+  posix: "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --restart'",
   powershell: 'irm https://avibe.bot/install.ps1 | iex',
 };
 
