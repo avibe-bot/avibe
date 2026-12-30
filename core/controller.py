@@ -1757,6 +1757,15 @@ class Controller:
             logger.error("Failed to start the storage notice delivery: %s", e, exc_info=True)
 
         try:
+            # Said once after an Agent outside Avibe had this computer bound, if it could not be said then.
+            if await self._startup_owner() and getattr(self, "binding_notice_task", None) is None:
+                from core import binding_notice
+
+                self.binding_notice_task = asyncio.create_task(binding_notice.deliver(self._t))
+        except Exception as e:
+            logger.error("Failed to start the binding notice delivery: %s", e, exc_info=True)
+
+        try:
             if await self._startup_owner():
                 from core.live_activities import controller_service
 

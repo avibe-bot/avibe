@@ -23,12 +23,15 @@ from urllib.parse import urlsplit
 COMMAND = "  vibe remote rebind"
 #: The link step leaves an unbound computer: its way on is the command that binds one.
 LOGIN = "  vibe remote login"
+_AGENT_LINK = "A link that an Agent asked for ends with: vibe remote login --cancel\n"
 
 TEXT = {
     "not_interactive": (
         "This command asks questions and changes which Avibe this computer is bound to.\n"
-        "Run it by hand in a terminal on this computer; an SSH session works.\n"
         "It does not run from an Agent, a Task, a script or a pipe.\n"
+        "An Agent tells its user what he can do himself:\n"
+        "  - at this computer: open Avibe and go to Devices\n"
+        "  - run the same command by hand in a terminal on this computer; an SSH session works\n"
         "Nothing changed."
     ),
     "heading": "Remote access on this computer",
@@ -257,6 +260,7 @@ TEXT = {
     "claim_in_progress": (
         "Another request to bind this computer is already open, in Avibe on this\n"
         "computer or in another terminal. Finish or cancel that one first.\n"
+        + _AGENT_LINK +
         "Nothing was bound here."
     ),
     "name_taken": (
@@ -551,7 +555,7 @@ def words(key: str) -> str:
     """While ``vibe remote login`` sleeps, the way on after a link is the command that everybody has."""
     from vibe import remote_login_release
 
-    return TEXT[key] if remote_login_release.awake() else TEXT[key].replace(LOGIN, COMMAND)
+    return TEXT[key] if remote_login_release.awake() else TEXT[key].replace(_AGENT_LINK, "").replace(LOGIN, COMMAND)
 
 
 def _say(key: str, **values) -> None:

@@ -658,6 +658,16 @@ scenarios:
     reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer changes nothing. Only avibe.bot, the connector and the service start are peers.
     supporting_tests:
       - tests/test_remote_login_cli.py
+  - id: AUTH-SETUP-963
+    name: An Agent outside Avibe gets a link at once, only the account it named can bind the server, and the owner is told in his main chat
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_remote_login_scenario.py::test_an_agent_outside_avibe_binds_a_server_for_the_account_it_named
+    reason: The commands and the waiting half run as processes of their own, through the real parser, claim, journal, publication and notice. A stranger's confirmation is declined and named nowhere. Peers are avibe.bot, the tunnel and the start of the service.
+    supporting_tests:
+      - tests/test_remote_login_agent.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered
