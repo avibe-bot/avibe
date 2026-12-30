@@ -492,6 +492,7 @@ scenarios:
       - tests/agent_core/ai/test_hosted_pause_turn.py::test_a_continued_response_is_verified_only_when_every_response_in_it_was_from_one_origin
       - tests/agent_core/ai/test_hosted_pause_turn.py::test_a_counter_past_the_bound_in_any_pause_stays_absent_and_the_response_completes
       - tests/agent_core/ai/test_anthropic_deferred.py::test_mixed_pause_preserves_exact_assistant_and_result_only_user_group
+      - tests/agent_core/ai/test_anthropic_deferred.py::test_chained_search_keeps_tools_until_real_handback_without_repeating_client_calls
       - tests/agent_core/ai/test_anthropic_deferred.py::test_orphan_result_finishes_prior_call_without_repeating_use_and_keeps_usage_here
       - tests/agent_core/ai/test_anthropic_deferred.py::test_later_replay_pairs_once_but_preserves_native_response_boundaries
       - tests/agent_core/ai/test_anthropic_deferred.py::test_a_result_from_another_source_cannot_complete_the_previous_sources_call
@@ -686,6 +687,7 @@ scenarios:
     test: tests/test_model_hub_hosted_pinning.py::test_only_items_outside_the_in_flight_response_need_replay_evidence
     related_tests:
       - tests/test_model_hub_hosted_pinning.py::test_declarations_are_recognized_by_every_vendors_type
+      - tests/test_model_hub_hosted_pinning.py::test_only_linked_deferred_searches_travel_with_the_pinned_tail
   - id: MH-LIMITS-001
     name: Provider rows written before any models.dev copy was cached take its limits once one arrives, keeping every limit already set
     status: covered
