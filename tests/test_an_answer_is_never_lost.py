@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from core import closing_slip, speech
+from core.agent_input import RETRY_HARNESS_SOURCE
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from storage import message_deliveries as store, turn_speech
+from core.show_session_events import SHOW_TRIGGER_KIND
 from tests.agent_core.fakes import assistant
 from tests.test_app_rooms import bind
 from tests.test_closing_slip import ASKED, FROM_A_TASK, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
@@ -249,6 +251,9 @@ DIRECT, GROUP = 'telegram::user::7', 'telegram::channel::-100123'
     (['topic', 'an emoji in another topic'], 'topic'), (['main', 'an emoji in the direct chat'], 'main'),
     # Whoever is no administrator any more reads the answer to his own question and to no other.
     (['telegram::user::9'], 'telegram::user::9'), (['telegram::user::9', 'topic'], 'topic'), (['main', 'telegram::user::9'], 'main'), (['telegram::user::9', DIRECT], DIRECT),
+    # What the system wrote itself is no other place: a wait for the quota, a failure or a Retry it goes on from, the line. A comment is one.
+    *((['telegram::user::9', f'by {name}'], 'telegram::user::9') for name in ('quota_continuation', 'failure_continuation', RETRY_HARNESS_SOURCE, closing_slip.NET)),
+    (['telegram::user::9', f'by {next(iter(SHOW_TRIGGER_KIND.values()))}'], 'main'), (['telegram::user::9', 'by scheduled'], 'main'),
 ])
 async def test_they_stand_in_the_narrowest_place_that_asked(talk, partner, management_http, tmp_path, asked, place):  # noqa: F811
     from storage import projects_service
@@ -273,11 +278,12 @@ async def test_they_stand_in_the_narrowest_place_that_asked(talk, partner, manag
     tid = None
     for n, where in enumerate(asked):
         emoji, where = where.startswith('an emoji'), where.removeprefix('an emoji in ').replace('the direct chat', DIRECT)
-        if '::' in where:
+        if '::' in where or where.startswith('by '):
+            how = _in_a_room('admin', where) if '::' in where else dict(author_name=where[3:], metadata={})
             with engine.begin() as conn:
                 wake = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, state='queued', priority='p1', dispatch_text='And?', snapshot=store.message_snapshot(
                     scope_id=None, session_id=bot.session_id, platform='avibe', author='harness', source='harness', message_type='harness', text='And?',
-                    metadata={**_in_a_room('admin', where)['metadata'], **({'reaction': True} if emoji else {})}))
+                    author_name=how['author_name'], metadata={**how['metadata'], **({'reaction': True} if emoji else {})}))
         else:
             send(owner, room(where), f'What is it, {n}?', key=f'q{n}')
             wake = wakes[-1]

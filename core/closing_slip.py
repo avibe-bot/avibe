@@ -350,7 +350,7 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
 _HEARD = (
     "d.*, m.delivered_at AS heard_at, m.platform AS heard_on, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
     "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number, "
-    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role, "
+    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role, m.author_name AS written_as, "
     "json_extract(m.metadata_json, '$.reaction') IS 1 AS is_emoji "
     "FROM message_deliveries d JOIN messages m ON m.id = d.message_id")
 
@@ -795,16 +795,20 @@ def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard
     asked (Product, 2026-12-30): a direct chat, which one administrator reads, to whom the partner would say all of it; a topic outside
     a Project; one in a Project, which its Viewers read too; the main chat, which every Viewer reads. Of two alike the one he wrote in
     last. Never in a group: there strangers read what cannot be taken back."""
+    from core.agent_input import UNSHOWN_HARNESS_SOURCES
     from core.im_input import sender_role
     from core.scheduled_tasks_models import parse_session_key
     from storage import rooms
+    from storage.quota_continuations import KIND
 
     rows = [row for row in conn.execute(sql(
         f"SELECT {_HEARD} JOIN session_turns t ON t.id = d.turn_id WHERE d.turn_id IN (SELECT value FROM json_each(:turns)) AND +d.state = 'accepted' "
         "ORDER BY t.created_at DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC"),
         {"turns": json.dumps(list(turns))}).mappings().all() if not row["is_emoji"]]  # An emoji asks nothing.
     topics = {topic: row for row in reversed(rows) if (topic := rooms.topic_of(row))}
-    alone = len({rooms.topic_of(row) or row["im_room"] for row in rows}) == 1
+    # What the system wrote itself, to go on or as this very line, asked nothing. Anything else counts as another place.
+    ours = {NET, KIND, *UNSHOWN_HARNESS_SOURCES}
+    alone = len({rooms.topic_of(row) or row["im_room"] for row in rows if row["written_as"] not in ours}) == 1
     for row in rows:
         if row["im_role"] == "admin" and row["im_room"] and not rooms.topic_of(row) and (chat := parse_session_key(row["im_room"])).is_dm:
             # He was one when he wrote. That can have been before a wait for the quota: the answer to others only if he still is.
