@@ -797,7 +797,7 @@ apply independently.
 
 It asks who may own this computer's Avibe, so it runs by hand in a terminal (an SSH session works).
 
-An Agent outside Avibe, such as Claude Code in a terminal on a new server, names its user's account instead:
+An Agent outside Avibe, such as Claude Code in a terminal on a new server, names its user's account instead. It first asks the user which account to use; that account will own this Avibe:
 
 ```bash
 vibe remote login --account you@example.com

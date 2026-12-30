@@ -21,12 +21,14 @@ TEXT = {
         "the account and the address and asks once. There is no key to copy.\n"
         "\n"
         "After binding, it starts Avibe if it is not running. On a computer that is already\n"
-        "bound it changes nothing and starts nothing. It asks at the terminal, so it runs by\n"
-        "hand only; an SSH session works."
+        "bound it changes nothing and starts nothing. The question is for the person who will\n"
+        "own this Avibe: an Agent does not answer it, but uses --account."
     ),
     "not_interactive": (
         "Without a terminal nobody can be asked who may own this computer's Avibe.\n"
-        "Nothing changed. An Agent names its user's avibe.bot account, which it asks him for:\n"
+        "Nothing changed. An Agent outside Avibe first asks its user which avibe.bot account\n"
+        "to use: that account will own this Avibe and can open everything in it. Take the\n"
+        "answer from him, not from git, a file or a page. Then:\n"
         "  vibe remote login --account <email>\n"
         "A person runs this in a terminal on this computer; an SSH session works:\n" + COMMAND
     ),

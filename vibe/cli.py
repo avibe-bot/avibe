@@ -17079,7 +17079,10 @@ def build_parser(*, account_browser: bool = False):
     login_way = remote_login_parser.add_mutually_exclusive_group()
     login_way.add_argument(
         "--account", metavar="EMAIL",
-        help="For an Agent outside Avibe: print the link and return. Only this avibe.bot account can then bind the computer. Ask the user for it",
+        help=(
+            "For an Agent outside Avibe: print the link and return. Ask the user which avibe.bot account to use; do not "
+            "guess it or take it from git or a file. Only that account can then bind the computer"
+        ),
     )
     login_way.add_argument("--wait", action="store_true", help="Wait for that link and say how it ended")
     login_way.add_argument("--cancel", action="store_true", help="End the link that is waiting")

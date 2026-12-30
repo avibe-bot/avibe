@@ -119,7 +119,7 @@ def test_any_other_account_is_refused_and_never_named(halves, service, monkeypat
     assert agent.wait() == 1
 
     captured = capsys.readouterr()
-    assert "another account confirmed" in captured.err and "Ask the user" in captured.err
+    assert "is not the one you named" in captured.err and "Ask the user" in captured.err
     everywhere = (captured.out + captured.err + caplog.text + agent._path().read_text()).replace(named, "")
     assert OWNER not in everywhere and "owner-id" not in everywhere
 
@@ -154,7 +154,9 @@ def test_inside_avibe_there_is_no_such_road(claim_peer, monkeypatch, capsys, nam
 def test_a_bound_computer_is_left_as_it_is(bound_terminal, monkeypatch, capsys):
     monkeypatch.setattr(agent, "_spawn", lambda _wanted: pytest.fail("a link was asked for"))
 
-    assert agent.start("other@fixture.test") == 0 and "already configured" in capsys.readouterr().out
+    assert agent.start("other@fixture.test") == 0
+    said = capsys.readouterr().out
+    assert "was not\ncompared" in said and "Tell the user" in said and "https://fixture.avibe.bot" in said
     assert _instance() == "inst_A" and not bound_terminal.peer.calls
 
 
@@ -217,6 +219,29 @@ def test_no_link_says_why(claim_peer, monkeypatch, capsys, code, said):
 
     captured = capsys.readouterr()
     assert said in captured.err and not captured.out
+    # Every way on is one that an Agent can go, or one that it is told to leave to its user.
+    assert f"--account {OWNER}" in captured.err or "he has to do this himself" in captured.err
+
+
+def test_how_long_to_wait_is_what_avibe_bot_said(claim_peer, monkeypatch, capsys):
+    monkeypatch.setattr(personal_claims, "link_claim", lambda **_: SimpleNamespace(
+        run=lambda: {"state": "error", "code": "rate_limited", "retry_after_seconds": 42}))
+    ends = []
+
+    assert agent._carry(OWNER, ends.append, tick=0.01) == 1 and agent._say_end(ends[0], OWNER) == 1
+    assert "In 42 seconds" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("state", ["pairing_recovery_required", "damaged", "resetting"])
+def test_nothing_was_bound_is_said_only_where_it_is_true(claim_peer, monkeypatch, capsys, state):
+    agent._write(state="starting", id="x", pid=4242424)
+    monkeypatch.setattr(runtime, "pid_alive", lambda _pid: False)
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: (state, False, None))
+
+    for command in (agent.wait, agent.cancel, lambda: agent.start(OWNER)):
+        assert command() == 1
+        captured = capsys.readouterr()
+        assert "himself" in captured.out and "vibe remote rebind" in captured.out and "othing was bound" not in captured.out + captured.err
 
 
 def test_bound_but_avibe_did_not_start_is_said_and_the_notice_stays_owed(halves, service, capsys):
