@@ -11,8 +11,9 @@ itself. Decided by the owner on 2026-12-30; the form is `ui/design` (chat/read-a
   without it. So it is opened and shut for everybody without a new version.
 - **The host holds who may**: `POST /api/sessions/{id}/messages/{id}/aloud` with `{"piece": n}`. Whoever may write in
   that chat, for what a partner said there, asked again on every piece. The page never sends words.
-- **The account is asked once** where the text goes (`core/voice_consent.py`, `about`). One question covers one's own
-  voice and the reading; the two answers are kept apart, so installed Apps and older pages go on as they are.
+- **The account is asked once, for voice both ways** (`core/voice_consent.py`): where one's own words go and where the text
+  of a message goes that is read aloud. One answer; whoever gave it at the microphone, in an installed App or long ago is
+  never asked again (the owner, 2026-12-30). A no is no reading.
 - **The voice** is the partner's own, also in its topics; in an ordinary chat the default one.
 
 ## Pieces

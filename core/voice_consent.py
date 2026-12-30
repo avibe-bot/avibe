@@ -6,12 +6,11 @@ explicit permission before that, so each account answers once on this Avibe. The
 the same account key the home and notification preferences use: ``remote:<sub>`` for a
 signed-in avibe.bot user, ``local`` for this machine's own Workbench.
 
-Having a message read aloud sends its text there. One question asks about both, and its yes counts
-for both (``about="both"``). They are kept apart, because an answer from before the reading, and one
-from an older page or App, says nothing of it, and a no on the first reading leaves the voice alone.
+Having a message read aloud sends its text there too. The same answer is about both ways, and whoever has
+given it is never asked again (the owner, 2026-12-30).
 
 The answer records the disclosure revision it was given against. When what is sent or
-where it goes changes, raise that revision and every account is asked again.
+where it goes changes, raise ``VOICE_DISCLOSURE_REVISION`` and every account is asked again.
 """
 
 from __future__ import annotations
@@ -26,15 +25,9 @@ CONSENT_KEY_PREFIX = "ai_consent:"
 # The revision of the disclosure the voice question shows. An answer given to an older one
 # no longer counts.
 VOICE_DISCLOSURE_REVISION = 1
-READ_ALOUD_DISCLOSURE_REVISION = 1
 
 VoiceConsent = Literal["granted", "declined"]
 VOICE_CONSENT_CHOICES: tuple[VoiceConsent, ...] = ("granted", "declined")
-ConsentAbout = Literal["voice", "read_aloud"]
-
-
-def _revision(about: ConsentAbout) -> int:
-    return READ_ALOUD_DISCLOSURE_REVISION if about == "read_aloud" else VOICE_DISCLOSURE_REVISION
 
 
 def consent_key(user_key: str) -> str:
@@ -45,18 +38,18 @@ def consent_key(user_key: str) -> str:
     return f"{CONSENT_KEY_PREFIX}{user_key.strip()}"
 
 
-def get_voice_consent(user_key: str, *, about: ConsentAbout = "voice", db_path: Path | None = None) -> VoiceConsent | None:
+def get_voice_consent(user_key: str, *, db_path: Path | None = None) -> VoiceConsent | None:
     """The account's current answer, or ``None`` when it has not answered this disclosure."""
 
     document = get_state_meta(consent_key(user_key), db_path=db_path)
-    voice = document.get(about) if isinstance(document, dict) else None
+    voice = document.get("voice") if isinstance(document, dict) else None
     if not isinstance(voice, dict):
         return None
     choice = voice.get("choice")
     revision = voice.get("revision")
     if choice not in VOICE_CONSENT_CHOICES or not isinstance(revision, int) or isinstance(revision, bool):
         return None
-    if revision < _revision(about):
+    if revision < VOICE_DISCLOSURE_REVISION:
         return None
     return choice
 
@@ -69,7 +62,6 @@ def set_voice_consent(
     user_key: str,
     choice: Any,
     *,
-    about: ConsentAbout | Literal["both"] = "voice",
     db_path: Path | None = None,
 ) -> VoiceConsent:
     """Record the account's answer to the current disclosure; other stored features are kept."""
@@ -79,12 +71,11 @@ def set_voice_consent(
 
     def merge(raw: Any) -> dict[str, Any]:
         document = dict(raw) if isinstance(raw, dict) else {}
-        for each in ("voice", "read_aloud") if about == "both" else (about,):
-            document[each] = {
-                "choice": choice,
-                "revision": _revision(each),
-                "at": datetime.now(timezone.utc).isoformat(),
-            }
+        document["voice"] = {
+            "choice": choice,
+            "revision": VOICE_DISCLOSURE_REVISION,
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
         return document
 
     update_state_meta(consent_key(user_key), merge, db_path=db_path)

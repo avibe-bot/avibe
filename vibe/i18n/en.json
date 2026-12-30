@@ -255,7 +255,7 @@
     "voice_unavailable": "Messages cannot be read aloud on this Avibe.",
     "session_send_forbidden": "Only people who can write in this chat can have a message read aloud.",
     "not_found": "There is no such message to read.",
-    "read_aloud_consent_required": "Allow voice first, then tap again.",
+    "voice_consent_required": "Allow voice first, then tap again.",
     "nothing_to_read": "Nothing here to read aloud.",
     "voice_used_up": "Reading aloud is used up for this month.",
     "voice_failed": "It was not read. Tap again."

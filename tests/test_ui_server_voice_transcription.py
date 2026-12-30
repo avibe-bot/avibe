@@ -51,6 +51,7 @@ def test_asr_status_exposes_the_configured_file_limit(monkeypatch):
         "available": True,
         "max_file_bytes": 160_044,
         "consent": "granted",
+        "read_aloud": False,
         "app_hold": True,
         "app_hold_main_at_touch": True,
         "app_hold_start_ms": None,
