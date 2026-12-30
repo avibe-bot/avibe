@@ -806,7 +806,7 @@ vibe remote login --wait
 
 The first command prints the link and returns at once. Only that account can then bind the computer: if another one confirms, nothing is bound. The second waits for it and says how it ended; `--cancel` ends the link. The account can also be given by its id. Afterwards the main chat says to whom the computer belongs and how to undo it. An Agent inside Avibe cannot bind the computer: turn on remote access in Devices, or run the command by hand.
 
-If the address of this computer opens another computer now, avibe.bot refuses the binding that is left here. `vibe remote login` then says so, lists what clearing it costs on this computer, and asks for a typed `yes` before it prints a link. That is also the way to take the address back.
+If avibe.bot refuses the binding that is left on this computer, for example because its address opens another computer now, `vibe remote login` says so, lists what clearing it costs on this computer, and asks for a typed `yes` before it prints a link. If the old Avibe still exists, you can take its address back through that link.
 
 There is no pairing key to copy. If avibe.bot already gave you one, `vibe remote pair <key>` takes it.
 
@@ -826,7 +826,7 @@ To bind a computer again, run this by hand in a terminal on that computer (an SS
 vibe remote rebind
 ```
 
-It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the domain it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
+It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the address it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
 
 ### `vibe screenshot`
 

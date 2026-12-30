@@ -2428,11 +2428,12 @@ def _remote_rebind_help_text() -> str:
 
         Taking the old address back
           If the old Avibe still exists on avibe.bot, open the link that login or rebind
-          prints and choose "Use an address I already have". The people with access keep
-          it, and a computer that uses the address now can no longer be opened from
-          elsewhere. The name of a deleted Avibe is kept for the account that had it for
-          30 days: choose it when avibe.bot asks for a name. avibe.bot decides whether it
-          can be taken.
+          prints, signed in with the account that owns it, and choose to use an address
+          you already have. The people with access keep it. If the address opens another
+          computer now, that computer can no longer be opened remotely once this one is
+          bound. The name of a deleted Avibe is kept for 30 days for the account that had
+          it: choose it when avibe.bot asks for a name. avibe.bot decides whether it can
+          be taken.
 
         Examples:
           vibe remote rebind
@@ -14576,7 +14577,7 @@ def _print_remote_status(result: dict) -> None:
 
 #: Binding states that need the person at this computer; ordinary states add no line.
 _REMOTE_BINDING_STATUS_LINES = {
-    "binding_rejected": "refused by avibe.bot. See: vibe remote rebind",
+    "binding_rejected": "refused by avibe.bot. Bind again, with the same address if you like: vibe remote login",
     "pairing_recovery_required": "an earlier attempt is unfinished. Continue it: vibe remote rebind",
     "resetting": "a reset is unfinished. Continue it: vibe remote rebind",
     "unbinding": "being removed on avibe.bot. See: vibe remote rebind",

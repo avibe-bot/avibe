@@ -10111,7 +10111,7 @@
         "unexplained": "avibe.bot refused this request and gave no reason. Nothing was bound.",
         "otherAccount": "The Avibe this computer used is not under {{email}}. Sign in to avibe.bot with the account that owns it, then try again.",
         "loopbackRequired": "avibe.bot refused: this computer has been bound before, and a computer like that is bound from a browser at its own address. Nothing was bound.",
-        "activeElsewhere": "avibe.bot refused: that Avibe is running on another computer that was active in the last 15 minutes. Nothing was bound. To use its address on this computer: quit Avibe on that computer, wait 15 minutes and try again. If that computer is no longer yours to reach: delete that Avibe on avibe.bot and bind again; its access list is lost, and its name is kept for your account for 30 days.",
+        "activeElsewhere": "avibe.bot refused: that Avibe is running on another computer that was active in the last 15 minutes. Nothing was bound. To use its address on this computer: quit Avibe on that computer, wait 15 minutes and try again. If you cannot reach that computer: clear this computer's binding, turn on remote access again here and choose to use an address you already have. The people with access keep it.",
         "bindingChanged": "This computer's binding has just changed. Nothing more was done here.",
         "inProgress": "Another request to bind this computer is already open. Finish or cancel that one first.",
         "unknown": "avibe.bot did not complete this request. Nothing was bound. (code: {{code}})",

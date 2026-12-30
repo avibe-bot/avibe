@@ -131,7 +131,7 @@ def test_yes_resets_then_binds_only_after_the_account_and_domain_are_accepted(bo
     out = capsys.readouterr().out
     # What is lost is on screen before the one question that discards it.
     question = out.index("Type yes to bind as a new computer.")
-    for loss in ("Remote access through fixture.avibe.bot stops at once.", "signed out", "loses it",
+    for loss in ("Remote access through fixture.avibe.bot stops at once.", "signed out", "can no longer open this computer",
                  "The Avibe on avibe.bot is not deleted.", "No credential is changed",
                  "whoever holds the copy can still use it", "This cannot be undone."):
         assert out.index(loss) < question, loss
@@ -146,7 +146,7 @@ def test_yes_resets_then_binds_only_after_the_account_and_domain_are_accepted(bo
     assert "Bound. This computer's Avibe is at https://fixture.avibe.bot, owned by actual@fixture.test." in out
     assert bound_terminal.peer.decisions == ["owner-id"] and _instance() == "inst_A"
     # Names: thirty days in general words, nothing promised, and never the margin.
-    assert "for 30 days" in out and "48 hours" not in out and "it is\nnot guaranteed" in out
+    assert "for 30 days" in out and "48 hours" not in out and "it is not guaranteed" in out
 
 
 @pytest.mark.parametrize("answer", ["", "n", "yes?", EOFError, KeyboardInterrupt])
@@ -570,7 +570,7 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
     json_off = SimpleNamespace(json=False)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("binding_rejected", True, None))
     assert cli.cmd_remote_status(json_off) == 0
-    assert "  Binding: refused by avibe.bot. See: vibe remote rebind" in capsys.readouterr().out
+    assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in capsys.readouterr().out
     assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
     assert json.loads(capsys.readouterr().out)["binding_state"] == "binding_rejected"
 

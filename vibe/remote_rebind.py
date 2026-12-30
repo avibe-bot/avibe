@@ -90,9 +90,9 @@ TEXT = {
         "bindings, and can then be bound as a new computer, to any account."
     ),
     "reset_lose_way_back": (
-        "  - If this computer was bound to an Avibe before, that one is not taken over\n"
-        "    by itself: neither its address nor the people with access to it. Its owner\n"
-        "    can choose that address again in the link that follows, if it still exists."
+        "  - If this computer was bound to an Avibe before, its address and the people with\n"
+        "    access to it do not come back by themselves. If that Avibe still exists, its owner\n"
+        "    can choose its address again through the link that follows."
     ),
     "reset_lose_heading": "You lose:",
     "reset_lose_access": "  - Remote access through {host} stops at once.",
@@ -101,8 +101,9 @@ TEXT = {
         "    those devices stop."
     ),
     "reset_lose_people": (
-        "  - Everyone you gave access to loses it. The new binding starts with its\n"
-        "    owner only."
+        "  - Everyone you gave access to can no longer open this computer. If you take the old\n"
+        "    address back in the next step, they can again. A new address starts with its owner\n"
+        "    only."
     ),
     "reset_lose_links": "  - Every link already sent (Show Pages, files) stops working.",
     "reset_lose_health": "  - Health data already synced is deleted; connect Health again on the iPhone.",
@@ -111,8 +112,8 @@ TEXT = {
         "    Letters already here stay; those still on their way to it are lost."
     ),
     "reset_lose_name": (
-        "  - {host} does not move with this computer.\n"
-        "    How to take a name back is shown after this step."
+        "  - {host} no longer opens this computer. How to take the address back is shown\n"
+        "    after this step."
     ),
     "current_domain": "the current domain",
     "reset_keep": (
@@ -217,24 +218,23 @@ TEXT = {
     "name_back": (
         "Taking the old address back\n"
         "\n"
-        "If the old Avibe still exists on avibe.bot, its owner can use {old} on\n"
-        "this computer: open the link below, choose \"Use an address I already have\", and\n"
-        "the people with access to it keep it. If another computer uses that address now,\n"
-        "it can no longer be opened from elsewhere.\n"
-        "If the old Avibe was deleted, the account that had it can claim its name again\n"
-        "for 30 days. Choose it when avibe.bot asks for a name; it is\n"
-        "not guaranteed."
+        "If the old Avibe still exists on avibe.bot, you can use {old} on this\n"
+        "computer. Open the link below, signed in with the account that owns that Avibe. Do not\n"
+        "type a new name: below the name field, choose to use an address you already have. The\n"
+        "people with access to it keep it. If the address opens another computer now, that\n"
+        "computer can no longer be opened remotely once this one is bound.\n"
+        "If the old Avibe was deleted, its name is kept for 30 days for the account that had it.\n"
+        "Choose it when avibe.bot asks for a name; it is not guaranteed."
     ),
-    "old_name": "the old name",
+    "old_name": "the old address",
     "name_back_pointer": "Had another address before? See \"Taking the old address back\" in: vibe remote rebind --help",
     "refused_active": (
         "avibe.bot refused: that Avibe is running on another computer that was active in\n"
         "the last 15 minutes. Nothing was bound.\n"
         "To use its address on this computer: quit Avibe on that computer, wait 15 minutes\n"
         "and try again.\n"
-        "If that computer is no longer yours to reach: delete that Avibe on avibe.bot and\n"
-        "bind again; its access list is lost, and its name is kept for your account for\n"
-        "30 days."
+        "If you cannot reach that computer, run vibe remote login here and choose to use\n"
+        "an address you already have. The people with access keep it."
     ),
     "refused_loopback": (
         "avibe.bot refused: this computer has been bound before, and a computer like\n"
@@ -506,8 +506,8 @@ TEXT.update({
         "    it stops at once."
     ),
     "unbind_lose_name": (
-        "  - {host} does not move with this computer. In those 30 days only the account\n"
-        "    that owns it can take the name back."
+        "  - {host} no longer opens this computer. For 30 days, only the account that\n"
+        "    owns it can take the name back."
     ),
     "unbind_unchanged": (
         "This does not change:\n"
@@ -534,7 +534,7 @@ TEXT.update({
         "To clear this computer's binding here only:\n" + RESET_COMMAND
     ),
     "name_back_deleted": (
-        "Taking the old name back\n"
+        "Taking the old address back\n"
         "\n"
         "A name that is given up is kept for the account that had it for 30 days;\n"
         "during that time nobody else can claim it.\n"
