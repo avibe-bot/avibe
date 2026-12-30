@@ -13,7 +13,7 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_sending, mail_threads
+from core import mail, mail_asks, mail_comes_down, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_sending, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
@@ -292,16 +292,16 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
         some = [*conn.scalars(select(c.id).where(c.message_id == answered, _among(c.id, {row.id for row in rows}))), uid]
     full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some, first=_FIRST)}
     result, people = [], grants.contacts(conn, scope)
-    for row in conn.execute(select(c.id, c.body, c.outside, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.display, s.reason.label("why"),
+    for row in conn.execute(select(c.id, c.body, c.outside, c.enclosed, c.stranger, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.digest, s.display, s.reason.label("why"),
                                    (s.approved_at.is_not(None)).label("approved")).outerjoin(
             sending, s.row_id == c.id).where(c.id.in_(some)).order_by(c.date, c.id)):
         if not (head := full.get(row.id)):
             continue
-        facts = mail_quiet._facts(conn, row)
+        text, facts = (row.body, mail_quiet._facts(conn, row)) if row.outside or row.files_json else mail_comes_down.on_page(conn, row, mine=head["mine"])
         files = facts.get("files") or [mail_files.shown(row.id, n, file) for n, file in enumerate(json.loads(row.files_json or "[]"))]
         result.append(dict(
-            id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, preview=head["first"], files=files, later=facts.get("later", []),
-            later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
+            id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=text, preview=head["first"], files=files, later=facts.get("later", []),
+            later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **{key: facts[key] for key in ("up", "changed") if key in facts}, **_sent(head),
             **(_question(conn, scope, row) if head["state"] == "asks" else {}),
             # An ordinary mail of ours as it goes, or went. The page builds its own elements of it by its list of tags; without it the text is all there is.
             # And without a text there is none: he took it back, under a version that left the page behind.

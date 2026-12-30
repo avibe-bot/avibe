@@ -230,3 +230,15 @@ def orphans(scope: dict):
     """Its files are not known here any more: an older version has cleared them away, or a reset has."""
     return select(outbox.c.row_id).filter_by(**scope, state=STATE).where(~select(work.c.id).where(
         work.c.kind == KIND, work.c.slot == outbox.c.row_id, work.c.due_at.is_not(None), *(work.c[key] == value for key, value in scope.items())).exists())
+
+
+def standing(conn, uid: str) -> dict:
+    """For the page of a letter of ours: how far its files are, or why it did not go."""
+    row = conn.execute(select(work.c.payload_json, outbox.c.state).join(outbox, outbox.c.row_id == work.c.slot).where(work.c.kind == KIND, work.c.slot == uid)).first()
+    if not row:
+        return {}
+    said = json.loads(row.payload_json)
+    why = said.get("why") or {}
+    if row.state == STATE:
+        return dict(up=dict(gone=said["gone"], size=sum(each["size"] for each in said["files"]), why=why.get("word"), name=why.get("name"), until=said["until"]))
+    return dict(changed=why["name"]) if row.state == "failed" and why.get("name") else {}

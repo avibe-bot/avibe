@@ -11,6 +11,8 @@ import unicodedata
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass
 
+from sqlalchemy import case, func
+
 from core import mail_files
 from core.mail import MAX_BODY_BYTES, MailError
 from vibe.mail_pieces import LARGEST, PIECE, sealed_length
@@ -93,3 +95,17 @@ def of(route: str, body: str, enclosed: str | None) -> tuple[str, list[Enclosed]
     """The text of a letter and its files, for whoever shows it. Of a letter of ours the end is what we put there; of one that came only what stands beside it
     makes files of it."""
     return apart(body) if route == "outgoing" or enclosed else (body, [])
+
+
+def beginning(route: str, start: str, enclosed: str | None) -> str:
+    """For a line that shows how a letter begins. ``start``: some hundred signs of it. A letter of files alone begins with their names."""
+    if route != "outgoing" and not enclosed:
+        return start
+    text, _, rest = start.partition(_HEAD)
+    return text.rstrip() or ", ".join(name for _, _, name in _LINE.findall(rest))
+
+
+def words(body):
+    """The column of a letter's text without that end, in SQL, for whoever looks for words: a sum is none."""
+    at = func.instr(body, _HEAD)
+    return case((at > 0, func.substr(body, 1, at - 1)), else_=body)

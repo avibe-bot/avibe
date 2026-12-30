@@ -139,7 +139,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
                *(case((f.added_by.is_not_distinct_from("@own") | (c.from_bot == f.name.concat("@").concat(f.instance_id)), column)).label(column.name)
                  for column in (f.nickname, f.display_name)), f.entry_id, f.blocked_at, f.state, b.id.label("block_id"), c.outside, p.payload_json.label("contact")]
     if uid is not None:
-        columns.extend((c.subject, c.body, work.c.due_at))
+        columns.extend((c.subject, c.body, c.enclosed, work.c.due_at))
     query = _current(book.scope, *columns, box=box).outerjoin(friends, (f.instance_id == c.peer_instance_id) &
         (f.backend_origin == refs.c.backend_origin) & (f.local_instance_id == refs.c.local_instance_id)).outerjoin(
         b.id.table, (b.kind == "blocked") & ((b.slot == c.peer_instance_id) | (b.slot == c.from_bot)) &
@@ -153,7 +153,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
         earlier = select(c.id).select_from(refs).where(refs.c.peer_instance_id == row.peer_instance_id,
             *(refs.c[k] == v for k, v in book.scope.items())).join(
             letters, c.id == refs.c.row_id).where(c.route == "incoming", tuple_(c.date, c.id) < (row.date, row.id))
-        facts = _facts(conn, row)
+        facts, (text, came) = _facts(conn, row), (row.body, {}) if row.outside else mail_comes_down.on_page(conn, row, mine=False)
         if facts:
             from core.mail_outside import NOBODY
             from core.mail_people import holds
@@ -167,10 +167,10 @@ def read(conn, book, names, uid=None, *, strangers=False):
         others = conn.scalar(_current(book.scope, func.count(), box=box).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id))
         return dict(id=uid, **_sender(row), to=_receiver(row, names), at=row.date, verified=True,
                     reason=row.stranger if strangers else row.quiet, friend=row.state in ("friend", "stopped"),
-                    first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
+                    first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=text,
                     older=older, more=others,
                     **(dict(gone_at=None, gone_on=None) if row.due_at == FOR_GOOD else dict(
-                        gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())), **facts)
+                        gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())), **facts, **came)
     senders, count = {}, 0
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
         count += 1
