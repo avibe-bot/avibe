@@ -5,6 +5,7 @@ models. An end without words is silence it chose. The scenes are those of the ga
 every program.
 """
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -199,10 +200,21 @@ async def test_it_stands_in_the_room_where_he_asked(talk, partner, management_ht
     def words(reader, room):
         return [row['text'] for row in page(reader, room)['messages'] if row['author'] == 'agent' and row['type'] == 'result']
 
-    assert words(owner, other) == []
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT session_id, content_text FROM messages WHERE author='agent' AND type='result'").all() == ([] if ended else [(here, 'It is 42.')])
     if ended:  # He has closed it, and nobody opens it again.
         return
-    assert words(owner, here) == words(who, here) == ['It is 42.']
+    assert words(owner, other) == [] and words(owner, here) == words(who, here) == ['It is 42.']
+    # Its job is done a moment later, and the Session says the very same with the command after all.
+    from tests.two_rooms import begin, step
+
+    with engine.begin() as conn:
+        wake = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, state='queued', priority='p1', dispatch_text='It ran.', snapshot=store.message_snapshot(
+            scope_id=None, session_id=bot.session_id, platform='avibe', author='harness', source='harness', message_type='harness', text='It ran.'))
+    later = await begin(engine, wake, 'turn_later')
+    for said, there in (('It is 42.', ['It is 42.']), ('It is 43.', ['It is 42.', 'It is 43.']), ('It is 43.', ['It is 42.', 'It is 43.', 'It is 43.'])):
+        await step(engine, later, f'say {len(there)} {said}', address=bot.handle if where == 'main' else topic, words=said, person=bot.session_id)
+        assert words(owner, here) == there  # What it sent itself it may send again.
 
 
 @pytest.mark.parametrize('then', ['the same', 'he asked again', 'something else'])
@@ -266,6 +278,33 @@ async def test_there_too_nothing_twice_and_nothing_nobody_asked_for(world, scene
     await world.ending(second, 'It is 42.')
     assert _on_the_page(world) == []
     assert len(world.lines()) == (scene == 'he spoke in the second')  # What he has said since is asked about like anything he says.
+
+
+async def test_told_while_it_waits_for_the_lock(engine, slip, tmp_path, monkeypatch):  # noqa: F811
+    """A command can be a moment slower than the end of its Turn."""
+    from core import workbench_media
+
+    def meanwhile(text, *_args, **_more):
+        with engine.connect() as conn:
+            tid = conn.exec_driver_sql("SELECT id FROM session_turns WHERE session_id=? AND state!='terminal'", (SID,)).scalar()
+        _sent(engine, tid, room=True)
+        return {}
+
+    monkeypatch.setattr(workbench_media, 'prepare_reply_media', meanwhile)
+    assert _shown(await _ends(engine, tmp_path, 'It is 42.', 'Said.')) == []
+
+
+async def test_another_program_that_fails_there_says_so_and_no_more(world):  # noqa: F811
+    """He sees that it failed, and Retry, as with every Turn: one sentence for one end."""
+    from core.backend_failure import emit_backend_failure
+
+    await world.ending(world.turn(told=False), 'It is 42.')
+    with world.chat.engine.connect() as conn:
+        row = dict(conn.exec_driver_sql("SELECT * FROM message_deliveries WHERE session_id=? AND state='queued'", (world.chat.sid,)).mappings().one())
+    await emit_backend_failure(world.h.controller, world.turn('turn_two', delivery=row, told=False), world.chat.backend, 'overloaded')
+    [notice] = world.h.rows('notify')
+    assert 'overloaded' in notice['content_text'] or json.loads(notice['metadata_json'])['event'] == 'backend_failure'
+    assert _on_the_page(world) == []
 
 
 async def test_a_fault_of_ours_costs_the_turn_nothing_but_the_words(engine, slip, tmp_path, monkeypatch):  # noqa: F811
