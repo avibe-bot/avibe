@@ -3914,7 +3914,9 @@ class ModelHubHostedToolConfig:
 
     def to_payload(self) -> dict:
         out: dict[str, Any] = {"enabled": self.enabled}
-        if self.executor_order is not None:
+        # An all-set-aside order projects to (). Never feed [] back to the
+        # nonempty order grammar: that would disable the entire tool.
+        if self.executor_order:
             out["executor_order"] = list(self.executor_order)
         if self.service_order is not None:
             out["service_order"] = list(self.service_order)
@@ -3930,10 +3932,10 @@ class ModelHubHostedToolConfig:
             out["source_filter_policy"] = policy.to_payload()
         if self.services:
             out["services"] = {source_id: saved.to_payload() for source_id, saved in self.services.items()}
-        if self.executor_order_kinds is not None:
+        if self.executor_order and self.executor_order_kinds is not None:
             out["executor_order_kinds"] = {
                 source_id: kind for source_id, kind in self.executor_order_kinds.items()
-                if source_id in (self.executor_order or ())
+                if source_id in self.executor_order
             }
         if self.executors:
             out["executors"] = {source_id: saved.to_payload() for source_id, saved in self.executors.items()}
@@ -4008,13 +4010,22 @@ class ModelHubConfig(ModelHubSnapshotNode):
     set_aside_orders: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
     _rejected_indices: ClassVar[tuple[int, ...]] = ()
 
+    def _inherit_source_state(self, original: "ModelHubConfig") -> None:
+        self.set_aside_sources = original.set_aside_sources
+        self.reserved_credential_refs = original.reserved_credential_refs
+        self.set_aside_orders = dict(original.set_aside_orders)
+        # Only the live projection is serialized. Keep an unavailable priority
+        # list distinct from an explicit reset (None) across strict clones.
+        for name, prior in original.hosted_tools.items():
+            current = self.hosted_tools.get(name)
+            if prior.executor_order == () and current is not None and current.executor_order is None:
+                self.hosted_tools[name] = replace(current, executor_order=())
+
     def inherit_set_aside(self, original: "ModelHubConfig") -> None:
         """Carry disk-only state through strict in-process clones, not client JSON."""
         if not original.set_aside_sources:
             return
-        self.set_aside_sources = original.set_aside_sources
-        self.reserved_credential_refs = original.reserved_credential_refs
-        self.set_aside_orders = dict(original.set_aside_orders)
+        self._inherit_source_state(original)
         for backend, agent in original.agents.items():
             for model, route in agent.routes.items():
                 if route.set_aside_hops:
@@ -4169,9 +4180,7 @@ class ModelHubConfig(ModelHubSnapshotNode):
         if _repaired_from is not None and _repaired_from.set_aside_sources:
             # Model-id repair moves and merges whole routes, including hidden
             # hops, before we project the result back down to runnable Sources.
-            config.set_aside_sources = _repaired_from.set_aside_sources
-            config.reserved_credential_refs = _repaired_from.reserved_credential_refs
-            config.set_aside_orders = dict(_repaired_from.set_aside_orders)
+            config._inherit_source_state(_repaired_from)
         if config.set_aside_sources:
             hidden = {s.id for s in config.set_aside_sources if s.id} - set(source_ids)
 
@@ -4232,6 +4241,11 @@ class ModelHubConfig(ModelHubSnapshotNode):
     def disk_fields(self) -> dict:
         fields = self.document_fields()
         self.restore_route_hops(fields["model_hub"])
+        if self.set_aside_sources:
+            for name, tool in fields["model_hub"].get("hosted_tools", {}).items():
+                if self.hosted_tools[name].executor_order == ():
+                    # SourceArchive fills these slots before writing the file.
+                    tool["executor_order"] = []
         return fields
 
     def document_fields(self, *, private: bool = True) -> dict:

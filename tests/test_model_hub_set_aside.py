@@ -180,25 +180,54 @@ async def test_hidden_manual_route_follows_model_identity_not_catalog_membership
     _upgrade(path, monkeypatch, original)
 
 
-def test_startup_migration_and_settings_round_trip_keep_private_entries(monkeypatch):
+@pytest.mark.parametrize("order,live", [([B, A], (A,)), ([B], ())])
+def test_startup_migration_and_settings_round_trip_keep_private_entries(monkeypatch, order, live):
     from vibe.api import config_to_payload
 
     path, model, original = _document((A, B), (B,), route=(B,))
     doc = json.loads(path.read_bytes())
     doc["memory"] = {}
     doc["model_hub_target_health"] = {B: {"identity": "future"}}
-    doc["model_hub"]["hosted_tools"] = {"web_search": {"executor_order": [B, A]}}
+    tool = {"enabled": True, "executor_order": order, "executor_order_kinds": {B: "model"}, "prefer_native": False}
+    doc["model_hub"]["hosted_tools"] = {"web_search": tool}
     path.write_bytes(json.dumps(doc, ensure_ascii=False, separators=(", ", " : ")).encode())
     config = V2Config.load(path, persist_migrations=True, recover=False)
     assert "memory" not in json.loads(path.read_bytes())
-    assert config.model_hub.hosted_tools["web_search"].executor_order == (A,)
+    assert config.model_hub.hosted_tools["web_search"].executor_order == live
+    store = V2ModelHubConfigStore()
+    store.save(store.load())
+    saved = store.load().hosted_tools["web_search"]
+    assert saved.enabled and not saved.prefer_native and saved.executor_order == live
+    config = V2Config.load(path, recover=False)
     settings = V2Config.from_payload(config_to_payload(config, include_internal=True, include_secrets=True))
     settings.inherit_load_diagnostics(config)
     settings.save(path)
     document = json.loads(path.read_bytes())
     assert document["model_hub_target_health"][B] == {"identity": "future"}
-    assert document["model_hub"]["hosted_tools"]["web_search"]["executor_order"] == [B, A]
+    assert document["model_hub"]["hosted_tools"]["web_search"] == tool
     assert _upgrade(path, monkeypatch, original).routes[model].hops[0].source_id == B
+
+
+@pytest.mark.asyncio
+async def test_only_hidden_executor_order_survives_other_edits_but_not_explicit_reset(tmp_path):
+    from core.handlers.model_hub.config_store import ModelHubError
+
+    path, _, _ = _document((A, B), (B,))
+    doc = json.loads(path.read_bytes())
+    tool = {"enabled": True, "executor_order": [B], "executor_order_kinds": {B: "model"}}
+    doc["model_hub"]["hosted_tools"] = {"web_search": tool}
+    path.write_text(json.dumps(doc))
+    service, _, _ = _service(tmp_path, V2Config.load(path).model_hub)
+    service.store = V2ModelHubConfigStore()
+    with pytest.raises(ModelHubError) as exc:
+        await service.set_hosted_tool("web_search", {"executor_order": []})
+    assert exc.value.code == "invalid_parameter"
+    await service.set_hosted_tool("web_search", {"prefer_native": False})
+    assert json.loads(path.read_bytes())["model_hub"]["hosted_tools"]["web_search"] == {**tool, "prefer_native": False}
+    await service.set_hosted_tool("web_search", {"executor_order": None})
+    assert json.loads(path.read_bytes())["model_hub"]["hosted_tools"]["web_search"] == {
+        "enabled": True, "prefer_native": False,
+    }
 
 
 @pytest.mark.asyncio

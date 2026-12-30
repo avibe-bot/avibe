@@ -102,6 +102,8 @@ class SourceArchive:
                 if tool is None:
                     continue
                 for key in ("executors", "services", "executor_order_kinds"):
+                    if key == "executor_order_kinds" and "executor_order" not in tool:
+                        continue  # Reset to automatic also clears the saved roles.
                     if isinstance(saved.get(key), dict):
                         for sid in self.ids & saved[key].keys():
                             tool.setdefault(key, {})[sid] = saved[key][sid]
