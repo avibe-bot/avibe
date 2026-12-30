@@ -362,7 +362,7 @@ _DEVICE_ANSWER = (
     "For this device question only, check relevant records with tools, then give the complete verified answer "
     "in one short spoken sentence when possible. Keep any necessary details."
 )
-_DEVICE_NO_REPLY = "If the user is only saying goodbye or needs no reply,"
+_DEVICE_NO_REPLY = "If the user only says goodbye or thanks and asks for nothing,"
 
 
 class VibeyAgent(BaseAgent):
@@ -2735,10 +2735,8 @@ class VibeyAgent(BaseAgent):
         if metadata and metadata.original_hardware_input:
             # Carry finds the handoff at the start of this block; context
             # edits find the original words at its end, before attachments.
-            silence = (
-                "send nothing. If asked again when closing the Turn, return only an empty closing slip ({})."
-                if metadata.speaks_by_send else "use <silent>reason</silent>."
-            )
+            silence = ("send nothing and end without a word."
+                       if metadata.speaks_by_send else "use <silent>reason</silent>.")
             guidance = f"{_DEVICE_ANSWER} {_DEVICE_NO_REPLY} {silence}"
             rendered = composed.header + guidance + "\n" + composed.text[len(composed.header):]
         content = ([text_block(rendered)] if rendered or not images else []) + images

@@ -286,7 +286,7 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
         if recognition == "refusal":
             await asyncio.sleep(0.06)
             return web.Response(status=503)
-        return web.json_response({"text": {"farewell": "先不聊了", "new_farewell": "没 什么了。"}.get(recognition, "")})
+        return web.json_response({"text": {"farewell": "先不聊了", "new_farewell": "退 下吧。"}.get(recognition, "")})
 
     replay.transcribe = transcribe
     async with serving(controller, monkeypatch, tmp_path, replay) as runtime:
