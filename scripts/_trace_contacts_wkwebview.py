@@ -132,19 +132,29 @@ class TrackpadWheelSender:
             self._cg.CGEventPost(0, mv)
             self._cg.CFRelease(mv)
 
-    def _post_tick(self, pt: _CGPoint, delta_px: int, scroll_phase: int, mom_phase: int) -> None:
+    def _post_tick(
+        self,
+        pt: _CGPoint,
+        delta_px: int,
+        scroll_phase: int,
+        mom_phase: int,
+        *,
+        mode: str = "continuous_phased",
+    ) -> None:
         # kCGScrollEventUnitPixel = 0; negative wheel1 scrolls DOWN on macOS
         ev = self._cg.CGEventCreateScrollWheelEvent2(None, 0, 1, int(delta_px), 0, 0)
         if ev:
             self._cg.CGEventSetLocation(ev, pt)
-            self._cg.CGEventSetIntegerValueField(ev, self.kCGScrollWheelEventIsContinuous, 1)
-            self._cg.CGEventSetIntegerValueField(ev, self.kCGScrollWheelEventPointDeltaAxis1, int(delta_px))
-            self._cg.CGEventSetIntegerValueField(ev, self.kCGScrollWheelEventScrollPhase, int(scroll_phase))
-            self._cg.CGEventSetIntegerValueField(ev, self.kCGScrollWheelEventMomentumPhase, int(mom_phase))
+            if mode in ("continuous_phased", "continuous_plain"):
+                self._cg.CGEventSetIntegerValueField(ev, self.kCGScrollWheelEventIsContinuous, 1)
+                self._cg.CGEventSetIntegerValueField(ev, self.kCGScrollWheelEventPointDeltaAxis1, int(delta_px))
+            if mode == "continuous_phased":
+                self._cg.CGEventSetIntegerValueField(ev, self.kCGScrollWheelEventScrollPhase, int(scroll_phase))
+                self._cg.CGEventSetIntegerValueField(ev, self.kCGScrollWheelEventMomentumPhase, int(mom_phase))
             self._cg.CGEventPost(0, ev)
             self._cg.CFRelease(ev)
 
-    def send_gesture(self, *, x: float, y: float, pattern: str) -> dict[str, Any]:
+    def send_gesture(self, *, x: float, y: float, pattern: str, mode: str = "continuous_phased") -> dict[str, Any]:
         pt = _CGPoint(float(x), float(y))
         self._move(pt)
         time.sleep(0.06)
@@ -152,29 +162,43 @@ class TrackpadWheelSender:
         posted_delta_sum = 0
         t0 = time.monotonic()
 
-        if pattern == "steps_momentum":
+        if pattern == "calibrate":
+            for idx in range(12):
+                ph = self.PHASE_BEGAN if idx == 0 else self.PHASE_CHANGED
+                self._post_tick(pt, -24, ph, self.MOM_NONE, mode=mode)
+                posted += 1
+                posted_delta_sum += 24
+                time.sleep(1.0 / 60.0)
+            if mode == "continuous_phased":
+                self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE, mode=mode)
+                posted += 1
+            time.sleep(0.15)
+
+        elif pattern == "steps_momentum":
             # Two realistic trackpad swipes down with small finger steps + smooth momentum decay!
             for _swipe in range(2):
                 finger = [-8, -12, -16, -20, -24, -26, -28, -26, -24, -22, -20, -18, -16, -14, -12, -10]
                 for idx, d in enumerate(finger):
                     ph = self.PHASE_BEGAN if idx == 0 else self.PHASE_CHANGED
-                    self._post_tick(pt, d, ph, self.MOM_NONE)
+                    self._post_tick(pt, d, ph, self.MOM_NONE, mode=mode)
                     posted += 1
                     posted_delta_sum += -d
                     time.sleep(1.0 / 60.0)
-                self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE)
-                posted += 1
-                time.sleep(1.0 / 60.0)
+                if mode == "continuous_phased":
+                    self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE, mode=mode)
+                    posted += 1
+                    time.sleep(1.0 / 60.0)
                 # Momentum tail decaying from -24 down to -2
                 mom = [-24, -22, -20, -18, -16, -15, -13, -12, -10, -9, -8, -7, -6, -5, -4, -3, -2, -2]
                 for idx, d in enumerate(mom):
                     mp = self.MOM_BEGIN if idx == 0 else self.MOM_CONTINUE
-                    self._post_tick(pt, d, self.PHASE_NONE, mp)
+                    self._post_tick(pt, d, self.PHASE_NONE, mp, mode=mode)
                     posted += 1
                     posted_delta_sum += -d
                     time.sleep(1.0 / 60.0)
-                self._post_tick(pt, 0, self.PHASE_NONE, self.MOM_END)
-                posted += 1
+                if mode == "continuous_phased":
+                    self._post_tick(pt, 0, self.PHASE_NONE, self.MOM_END, mode=mode)
+                    posted += 1
                 time.sleep(0.12)
 
         elif pattern == "reversal":
@@ -182,24 +206,26 @@ class TrackpadWheelSender:
             seq = ([-20] * 30) + ([20] * 30)
             for idx, d in enumerate(seq):
                 ph = self.PHASE_BEGAN if idx == 0 else self.PHASE_CHANGED
-                self._post_tick(pt, d, ph, self.MOM_NONE)
+                self._post_tick(pt, d, ph, self.MOM_NONE, mode=mode)
                 posted += 1
                 posted_delta_sum += -d
                 time.sleep(1.0 / 60.0)
-            self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE)
-            posted += 1
+            if mode == "continuous_phased":
+                self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE, mode=mode)
+                posted += 1
             time.sleep(0.12)
 
         elif pattern == "overscroll_top":
             # Starting at y=0, push upward (+24px -> negative deltaY -> pull past top) to test rubber-band
             for idx in range(24):
                 ph = self.PHASE_BEGAN if idx == 0 else self.PHASE_CHANGED
-                self._post_tick(pt, 24, ph, self.MOM_NONE)
+                self._post_tick(pt, 24, ph, self.MOM_NONE, mode=mode)
                 posted += 1
                 posted_delta_sum += -24
                 time.sleep(1.0 / 60.0)
-            self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE)
-            posted += 1
+            if mode == "continuous_phased":
+                self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE, mode=mode)
+                posted += 1
             time.sleep(0.25)
 
         else:
@@ -207,15 +233,17 @@ class TrackpadWheelSender:
             for idx in range(90):
                 d = -28 if idx < 45 else 28
                 ph = self.PHASE_BEGAN if idx == 0 else self.PHASE_CHANGED
-                self._post_tick(pt, d, ph, self.MOM_NONE)
+                self._post_tick(pt, d, ph, self.MOM_NONE, mode=mode)
                 posted += 1
                 posted_delta_sum += -d
                 time.sleep(1.0 / 60.0)
-            self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE)
-            posted += 1
+            if mode == "continuous_phased":
+                self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE, mode=mode)
+                posted += 1
 
         return {
             "pattern": pattern,
+            "mode": mode,
             "events_posted": posted,
             "posted_down_px_net": posted_delta_sum,
             "wall_ms": round((time.monotonic() - t0) * 1000.0, 1),
@@ -879,11 +907,14 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
     const r = target.kind === 'window'
       ? { left: 320, top: 120, width: Math.max(400, window.innerWidth - 360), height: Math.max(300, window.innerHeight - 160) }
       : target.el.getBoundingClientRect();
-    // Convert viewport CSS coords to screen points (window.screenX/Y + top titlebar offset)
-    const chromeY = Math.max(0, (window.outerHeight || window.innerHeight) - window.innerHeight);
-    const sx = (window.screenX || 30) + r.left + r.width * 0.5;
-    const sy = (window.screenY || 30) + chromeY + r.top + r.height * 0.5;
-    return { x: Math.round(sx), y: Math.round(sy), vp_x: Math.round(r.left + r.width * 0.5), vp_y: Math.round(r.top + r.height * 0.5) };
+    // Return viewport-relative CSS coordinates; host converts using REAL macOS Quartz window rect
+    // (WKWebView's window.screenY is unreliable / bottom-origin on macOS!).
+    return {
+      vp_x: Math.round(r.left + r.width * 0.5),
+      vp_y: Math.round(r.top + r.height * 0.5),
+      vp_w: window.innerWidth,
+      vp_h: window.innerHeight,
+    };
   }
 
   function inspectDom(selector) {
@@ -894,11 +925,19 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
     const allEls = document.querySelectorAll('*');
     let fixedAtt = 0, backdropBlur = 0, stickyEls = 0, boxShadows = 0, overflowHiddenTall = 0, dragRegions = 0;
     const tallOverflowSamples = [];
+    const stickySamples = [];
+    const blurSamples = [];
     for (const el of allEls) {
       const cs = getComputedStyle(el);
       if (cs.backgroundAttachment && cs.backgroundAttachment.includes('fixed')) fixedAtt++;
-      if ((cs.backdropFilter && cs.backdropFilter !== 'none') || (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none')) backdropBlur++;
-      if (cs.position === 'sticky') stickyEls++;
+      if ((cs.backdropFilter && cs.backdropFilter !== 'none') || (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none')) {
+        backdropBlur++;
+        if (blurSamples.length < 4) blurSamples.push({ tag: el.tagName, cls: (el.className || '').toString().slice(0, 70) });
+      }
+      if (cs.position === 'sticky') {
+        stickyEls++;
+        if (stickySamples.length < 4) stickySamples.push({ tag: el.tagName, cls: (el.className || '').toString().slice(0, 70) });
+      }
       if (cs.boxShadow && cs.boxShadow !== 'none') boxShadows++;
       if (el.hasAttribute('data-tauri-drag-region')) dragRegions++;
       if ((cs.overflow === 'hidden' || cs.overflowY === 'hidden') && el.getBoundingClientRect().height > 600) {
@@ -949,7 +988,9 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       css_counts: {
         fixed_attachment: fixedAtt,
         backdrop_blur: backdropBlur,
+        backdrop_blur_samples: blurSamples,
         sticky: stickyEls,
+        sticky_samples: stickySamples,
         box_shadow: boxShadows,
         drag_regions: dragRegions,
         overflow_hidden_tall: overflowHiddenTall,
@@ -977,6 +1018,8 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       `;
     } else if (mode === 'no_drag_region') {
       st.textContent = '[data-tauri-drag-region] { display: none !important; pointer-events: none !important; }';
+    } else if (mode === 'no_blur_sticky') {
+      st.textContent = '* { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; } [class*="sticky"] { position: static !important; }';
     }
     document.head.appendChild(st);
   }
@@ -990,7 +1033,7 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
     return resp.json().catch(() => ({}));
   }
 
-  async function runTrackpadWheel(selector, pattern, tag) {
+  async function runTrackpadWheel(selector, pattern, tag, wheelMode) {
     const target = resolveScrollTarget(selector || 'auto');
     if (pattern === 'overscroll_top') {
       writeScrollY(target, 0);
@@ -1062,7 +1105,8 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       event: 'trackpad_run',
       pattern,
       tag,
-      center: { x: center.x, y: center.y },
+      mode: wheelMode || 'continuous_phased',
+      vp_center: center,
     });
     // Allow momentum/rubber-band settle frames
     await sleep(300);
@@ -1192,7 +1236,7 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       return { page: inspectDom(cmd.selector || 'auto') };
     }
     if (cmd.action === 'trackpad') {
-      return await runTrackpadWheel(cmd.selector || 'auto', cmd.pattern || 'steps_momentum', cmd.tag || 'tp');
+      return await runTrackpadWheel(cmd.selector || 'auto', cmd.pattern || 'steps_momentum', cmd.tag || 'tp', cmd.mode || 'continuous_phased');
     }
     if (cmd.action === 'scroll_raf') {
       return await runRafScroll(cmd.selector || 'auto', cmd.duration_ms || 3000, cmd.step_px || 48, cmd.tag || 'raf');
@@ -1247,6 +1291,7 @@ class DiagControllerServer(base.ProbeControllerServer):
     def __init__(self, *, evidence_dir: Path, sample_tags: set[str], get_tracked_pids: Any) -> None:
         super().__init__(evidence_dir=evidence_dir, sample_tags=sample_tags, get_tracked_pids=get_tracked_pids)
         self._tp = TrackpadWheelSender()
+        self.win_rect: dict[str, float] = {"x": 30.0, "y": 30.0, "w": 1360.0, "h": 700.0}
 
     def _handle_marker(self, body: dict[str, Any]) -> dict[str, Any]:
         ev = str(body.get("event") or "")
@@ -1255,7 +1300,14 @@ class DiagControllerServer(base.ProbeControllerServer):
 
         tag = str(body.get("tag") or "tp")
         pattern = str(body.get("pattern") or "steps_momentum")
-        center = body.get("center") or {"x": 800, "y": 460}
+        mode = str(body.get("mode") or "continuous_phased")
+        vp_c = body.get("vp_center") or {}
+        vp_x = float(vp_c.get("vp_x") or 700)
+        vp_y = float(vp_c.get("vp_y") or 340)
+        vp_h = float(vp_c.get("vp_h") or self.win_rect["h"])
+        chrome_y = max(0.0, self.win_rect["h"] - vp_h)
+        sx = self.win_rect["x"] + vp_x
+        sy = self.win_rect["y"] + chrome_y + vp_y
         pids0 = self.get_tracked_pids()
         snap0 = base._snapshot_cpu_rss(pids0)
         t0 = time.monotonic()
@@ -1285,9 +1337,10 @@ class DiagControllerServer(base.ProbeControllerServer):
                     _log(f"sample spawn failed ({tag}/{role}): {exc!r}")
 
         wheel_info = self._tp.send_gesture(
-            x=float(center.get("x") or 800),
-            y=float(center.get("y") or 460),
+            x=sx,
+            y=sy,
             pattern=pattern,
+            mode=mode,
         )
         t1 = time.monotonic()
         pids1 = self.get_tracked_pids()
@@ -1391,7 +1444,7 @@ async def _avibe_perf_probe_proxy_mw(starlette_request, call_next):
         if path == "/api/mail/threads":
             return _JSONResp({{"available": True, "threads": fx["threads"], "more": False, "tabs": {{"strangers": True}}, "of": None}}, headers={{"Cache-Control": "no-store"}})
         if path == "/api/mail/threads/thread":
-            return _JSONResp({{"available": True, **fx["thread_001"]}}, headers={{"Cache-Control": "no-store"}})
+            return _JSONResp({{"available": True, "thread": fx["thread_001"]}}, headers={{"Cache-Control": "no-store"}})
         if path in ("/api/mail/quiet", "/api/mail/strangers"):
             return _JSONResp({{"available": True, "items": [], "more": False}}, headers={{"Cache-Control": "no-store"}})
         if path == "/api/mail/sending":
@@ -1462,17 +1515,31 @@ def _foreground_and_size_window() -> dict[str, Any]:
             "-e",
             'tell application "System Events" to tell process "Avibe" to '
             'if (count of windows) > 0 then set {position of window 1, size of window 1} to {{30, 30}, {1360, 860}}',
+            "-e", 'delay 0.3',
+            "-e",
+            'tell application "System Events" to tell process "Avibe" to '
+            'if (count of windows) > 0 then return {position of window 1, size of window 1}',
         ],
         capture_output=True,
         text=True,
         timeout=15,
         check=False,
     )
-    time.sleep(1.0)
-    return {"rc": cp.returncode, "out": cp.stdout.strip(), "err": cp.stderr.strip()[:200]}
+    time.sleep(0.8)
+    nums = [float(x.strip()) for x in cp.stdout.replace("{", "").replace("}", "").split(",") if x.strip().lstrip("-").isdigit()]
+    rect = {"x": nums[0], "y": nums[1], "w": nums[2], "h": nums[3]} if len(nums) >= 4 else {"x": 30.0, "y": 30.0, "w": 1360.0, "h": 700.0}
+    return {"rc": cp.returncode, "out": cp.stdout.strip(), "err": cp.stderr.strip()[:200], "rect": rect}
 
 
-def _measure_page(ctrl: DiagControllerServer, *, key: str, url: str, selector: str, themes: tuple[str, ...]) -> dict[str, Any]:
+def _measure_page(
+    ctrl: DiagControllerServer,
+    *,
+    key: str,
+    url: str,
+    selector: str,
+    themes: tuple[str, ...],
+    wheel_mode: str,
+) -> dict[str, Any]:
     ctrl.run_cmd("set_theme", theme="light")
     nav = ctrl.run_cmd("navigate", url=url, selector=selector, settle_ms=2200)
     page_info = nav.get("page") or {}
@@ -1485,15 +1552,17 @@ def _measure_page(ctrl: DiagControllerServer, *, key: str, url: str, selector: s
     res: dict[str, Any] = {"url": url, "page": page_info, "themes": {}}
     for theme in themes:
         ctrl.run_cmd("set_theme", theme=theme, selector=selector)
-        tp_steps = ctrl.run_cmd("trackpad", selector=selector, pattern="steps_momentum", tag=f"{key}_{theme}_tp_steps")
-        tp_rev = ctrl.run_cmd("trackpad", selector=selector, pattern="reversal", tag=f"{key}_{theme}_tp_rev")
-        tp_over = ctrl.run_cmd("trackpad", selector=selector, pattern="overscroll_top", tag=f"{key}_{theme}_tp_over")
-        raf_48 = ctrl.run_cmd("scroll_raf", selector=selector, duration_ms=2500, step_px=48, tag=f"{key}_{theme}_raf48")
+        tp_steps = ctrl.run_cmd("trackpad", selector=selector, pattern="steps_momentum", mode=wheel_mode, tag=f"{key}_{theme}_tp_steps")
+        tp_rev = ctrl.run_cmd("trackpad", selector=selector, pattern="reversal", mode=wheel_mode, tag=f"{key}_{theme}_tp_rev")
+        tp_over = ctrl.run_cmd("trackpad", selector=selector, pattern="overscroll_top", mode=wheel_mode, tag=f"{key}_{theme}_tp_over")
+        raf_48 = ctrl.run_cmd("scroll_raf", selector=selector, duration_ms=2000, step_px=48, tag=f"{key}_{theme}_raf48")
+        raf_160 = ctrl.run_cmd("scroll_raf", selector=selector, duration_ms=1500, step_px=160, tag=f"{key}_{theme}_raf160")
         res["themes"][theme] = {
             "trackpad_steps_momentum": tp_steps,
             "trackpad_reversal": tp_rev,
             "trackpad_overscroll_top": tp_over,
             "raf_smooth_48": raf_48,
+            "raf_fast_160": raf_160,
         }
         wc = (tp_steps.get("host_metrics") or {}).get("cpu_rss", {}).get("webcontent", {}).get("cpu_pct")
         gpu = (tp_steps.get("host_metrics") or {}).get("cpu_rss", {}).get("gpu", {}).get("cpu_pct")
@@ -1504,8 +1573,8 @@ def _measure_page(ctrl: DiagControllerServer, *, key: str, url: str, selector: s
             f"wh={tp_steps.get('wheel_events')} sc={tp_steps.get('scroll_events')} prev={tp_steps.get('default_prevented')} "
             f"eff={tp_steps.get('scroll_efficiency_ratio')} lat={tp_steps.get('wheel_to_first_scroll_ms')}ms "
             f"over={tp_over.get('overscroll_top_px')}px WC={wc}% GPU={gpu}% APP={app_c}% | "
-            f"TP rev: fps={tp_rev.get('fps')} eff={tp_rev.get('scroll_efficiency_ratio')} | "
-            f"rAF48: fps={raf_48.get('fps')} p95={raf_48.get('dt_p95_ms')}ms"
+            f"TP rev: fps={tp_rev.get('fps')} sc={tp_rev.get('scroll_events')} maxSeen={tp_rev.get('max_seen_y')} endY={tp_rev.get('end_y')} | "
+            f"rAF48={raf_48.get('fps')}fps(p95={raf_48.get('dt_p95_ms')}ms) rAF160={raf_160.get('fps')}fps(p95={raf_160.get('dt_p95_ms')}ms)"
         )
     return res
 
@@ -1645,9 +1714,32 @@ def main() -> int:
         if not ctrl.ready_event.wait(timeout=60.0):
             raise TraceError("wkwebview_probe_never_connected")
         win_resize = _foreground_and_size_window()
+        ctrl.win_rect = win_resize["rect"]
         report["webview_ready"] = ctrl.ready_payload
         report["window_resize"] = win_resize
         _log(f"WKWebView connected! ua={ctrl.ready_payload.get('ua', '')[:90]} resize={win_resize}")
+
+        # Startup CGEvent calibration on /vaults: prove wheel_events>0 & scroll_events>0 across 3 CGEvent modes!
+        ctrl.run_cmd("set_theme", theme="light")
+        ctrl.run_cmd("navigate", url="/vaults", settle_ms=2000)
+        cal: dict[str, Any] = {}
+        chosen_mode = "continuous_phased"
+        for m in ("continuous_phased", "continuous_plain", "pixel_plain"):
+            c = ctrl.run_cmd("trackpad", selector="auto", pattern="calibrate", mode=m, tag=f"cal_{m}")
+            cal[m] = {
+                "wheel_events": c.get("wheel_events"),
+                "scroll_events": c.get("scroll_events"),
+                "actual_scroll_delta_y": c.get("actual_scroll_delta_y"),
+                "wheel_delta_y_sum": c.get("wheel_delta_y_sum"),
+                "target": (c.get("host_metrics") or {}).get("wheel", {}).get("target"),
+            }
+            _log(f"[calibrate {m}] {cal[m]}")
+        for m in ("continuous_phased", "continuous_plain", "pixel_plain"):
+            if (cal[m]["wheel_events"] or 0) > 0 and abs(cal[m]["actual_scroll_delta_y"] or 0) > 20:
+                chosen_mode = m
+                break
+        report["wheel_calibration"] = {"chosen_mode": chosen_mode, "modes": cal}
+        _log(f"Calibration selected wheel_mode={chosen_mode}")
 
         pages_matrix: dict[str, Any] = {}
         page_specs = [
@@ -1661,19 +1753,19 @@ def main() -> int:
             ("chat", f"/chat/{long_chat_sid}", "chat_auto", ("light", "dark")),
         ]
         for key, url, sel, themes in page_specs:
-            pages_matrix[key] = _measure_page(ctrl, key=key, url=url, selector=sel, themes=themes)
+            pages_matrix[key] = _measure_page(ctrl, key=key, url=url, selector=sel, themes=themes, wheel_mode=chosen_mode)
         report["pages"] = pages_matrix
 
-        # Built-in causal ablations on /vaults (5500px) and /contacts/product (1700px) in Light mode!
+        # Built-in causal ablations on /vaults (5301px) and /contacts/product (2029px) in Light mode!
         ablations: dict[str, Any] = {}
         for ab_key, ab_url in (("vaults", "/vaults"), ("contacts_partner", "/contacts/product")):
             ctrl.run_cmd("set_theme", theme="light")
             ctrl.run_cmd("navigate", url=ab_url, settle_ms=2000)
             ab_res: dict[str, Any] = {}
-            for arm in ("stock", "glow_off", "inner_main_scroller", "no_drag_region"):
+            for arm in ("stock", "glow_off", "inner_main_scroller", "no_drag_region", "no_blur_sticky"):
                 ctrl.run_cmd("apply_ablation", mode=arm)
-                tp = ctrl.run_cmd("trackpad", selector="auto", pattern="steps_momentum", tag=f"ablation_{ab_key}_{arm}_tp")
-                over = ctrl.run_cmd("trackpad", selector="auto", pattern="overscroll_top", tag=f"ablation_{ab_key}_{arm}_over")
+                tp = ctrl.run_cmd("trackpad", selector="auto", pattern="steps_momentum", mode=chosen_mode, tag=f"ablation_{ab_key}_{arm}_tp")
+                over = ctrl.run_cmd("trackpad", selector="auto", pattern="overscroll_top", mode=chosen_mode, tag=f"ablation_{ab_key}_{arm}_over")
                 ab_res[arm] = {"trackpad_steps_momentum": tp, "trackpad_overscroll_top": over}
                 _log(
                     f"[ablation {ab_key} {arm}] target={tp.get('resolved_selector')} fps={tp.get('fps')} "
