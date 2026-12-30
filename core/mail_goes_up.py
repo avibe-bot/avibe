@@ -13,7 +13,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from core import mail, mail_enclosed, mail_files, mail_friends, mail_html, mail_own, mail_paths, mail_sources
@@ -227,9 +227,10 @@ def rows(conn, scope: dict) -> list[Row]:
 
 
 def orphans(scope: dict):
-    """Its files are not known here any more: an older version has cleared them away, or a reset has."""
-    return select(outbox.c.row_id).filter_by(**scope, state=STATE).where(~select(work.c.id).where(
-        work.c.kind == KIND, work.c.slot == outbox.c.row_id, work.c.due_at.is_not(None), *(work.c[key] == value for key, value in scope.items())).exists())
+    """Its files are not known here any more: an older version has cleared them away. Or it was unpaired under one that does not know this state, and left it
+    standing without a pairing."""
+    known = select(work.c.id).where(work.c.kind == KIND, work.c.slot == outbox.c.row_id, work.c.due_at.is_not(None), *(work.c[key] == value for key, value in scope.items()))
+    return select(outbox.c.row_id).where(outbox.c.state == STATE, outbox.c.backend_origin.is_(None) | and_(*(outbox.c[key] == value for key, value in scope.items()), ~known.exists()))
 
 
 #: Why a letter with files did not go, where it was for the files.
