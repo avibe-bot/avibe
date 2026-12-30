@@ -39,6 +39,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import _opencode_cut_helper as oc_helper  # noqa: E402
 import _probe_rc37_row3_signed as row3  # noqa: E402
+import _rc2_extras_helper as rc2_extras  # noqa: E402
 import macos_ax_helper as ax_helper  # noqa: E402
 
 HOPS = int(os.environ.get("HANDOVER_HOPS", "10"))
@@ -46,6 +47,7 @@ FORCED_FAULT = os.environ.get("HANDOVER_FORCED_FAULT", "0") == "1"
 PRE_7003 = os.environ.get("HANDOVER_PRE_7003", "0") == "1"
 VERIFY_CRON_TASK = os.environ.get("HANDOVER_VERIFY_CRON_TASK", "0") == "1"
 WITH_OPENCODE = os.environ.get("ROW3_WITH_OPENCODE", "1") == "1"
+VERIFY_RC2_EXTRAS = os.environ.get("ROW3_VERIFY_RC2_EXTRAS", "0") == "1"
 
 
 def _read_handover_json(avibe_home: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -664,6 +666,7 @@ def main() -> int:
         raise RuntimeError(f"v1_sha256_mismatch:{v1_ref['dmg_sha256']}")
     if row3.V2_SHA256 and v2_ref["dmg_sha256"] != row3.V2_SHA256:
         raise RuntimeError(f"v2_sha256_mismatch:{v2_ref['dmg_sha256']}")
+    v1_cua_sig = rc2_extras.inspect_cua_driver_signature(v1_ref["app"]) if VERIFY_RC2_EXTRAS else None
 
     dummy_key = f"h10x-dummy-{uuid.uuid4().hex}"
     upstream = row3.MultiTurnMockUpstream(dummy_key=dummy_key)
@@ -1117,6 +1120,29 @@ def main() -> int:
                 "version": s_v2_reopened["version"],
             }
             row3._log(f"[h10x] Final clean App quit+reopen PASS: {report['final_app_quit_reopen']}")
+
+        if HOPS > 0 and VERIFY_RC2_EXTRAS:
+            cur_v2 = s_v2_reopened or s_v2
+            row3._log("[h10x] Running 3.3.0rc2 Row 9 (#7137 cua-driver signing + harmless MCP/CLI check)...")
+            report["cua_driver_7137"] = rc2_extras.verify_cua_driver_harmless(v1_cua_sig or {}, app_dest)
+            row3._log(f"[h10x] Row 9 cua-driver PASS: {json.dumps(report['cua_driver_7137'])}")
+
+            row3._log("[h10x] Running 3.3.0rc2 Row 7b (#7104 Dock badge with window closed <=2s + clear on read)...")
+            report["dock_badge_7104"] = rc2_extras.verify_dock_badge_7104(
+                api=api,
+                app_pid=int(cur_v2["app_pid"]),
+                project_id=project_id,
+                model_id=row3.MID,
+                upstream=upstream,
+            )
+            row3._log(f"[h10x] Row 7b Dock badge PASS: {json.dumps(report['dock_badge_7104'])}")
+
+            row3._log("[h10x] Running 3.3.0rc2 Row 7c (#7109 standalone app window open, reload while loading, close early)...")
+            report["app_window_7109"] = rc2_extras.verify_app_window_7109(
+                api=api,
+                app_pid=int(cur_v2["app_pid"]),
+            )
+            row3._log(f"[h10x] Row 7c App window PASS: {json.dumps(report['app_window_7109'])}")
 
         # Forced-fault checks (HANDOVER_FORCED_FAULT=1, required for rc45 List A.2 / #7003):
         #   Scenario A (skipped when PRE_7003=1): Forced code 2 (HandoverFailed) -> cleared during 30s pause -> App auto-retries by itself -> V2 up!
