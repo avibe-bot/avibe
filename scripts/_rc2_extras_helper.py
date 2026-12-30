@@ -617,7 +617,9 @@ def _cg_drag(x0: float, y0: float, x1: float, y1: float, steps: int = 12) -> Non
     time.sleep(0.15)
 
 
-def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) -> dict[str, Any]:
+def verify_appshell_scroll_7167(
+    *, api: row3.LoopbackApiClient, app_pid: int, evidence_dir: Path | None = None
+) -> dict[str, Any]:
     """Verify #7167 in signed Avibe.app: /agents, /skills, /vaults, /inbox each open,
     wheel-scroll, open & close Settings over them, and drag the window by its upper edge."""
     import _probe_rc37_row3_signed as row3
@@ -674,7 +676,16 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
             ax_helper.match_nodes(
                 ns,
                 in_web_area=True,
-                label_substrings=("close settings", "关闭设置", "remote access", "远程访问", "advanced settings", "高级设置"),
+                label_substrings=(
+                    "back to avibe",
+                    "返回应用",
+                    "settings sections",
+                    "设置分区",
+                    "close settings",
+                    "关闭设置",
+                    "remote access",
+                    "远程访问",
+                ),
             )
         )
 
@@ -708,7 +719,7 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
         _cg_scroll(cx, cy, 40, steps=4)
         time.sleep(0.2)
 
-        # Open Settings overlay (Cmd+, with sidebar Settings button fallback)
+        # Open Settings overlay (Cmd+, with sidebar Settings toggle fallback)
         _activate_and_key('keystroke "," using command down')
         try:
             row3.wait_until(_settings_open, timeout=5.0, interval=0.3, label=f"appshell_settings_open_{slug}")
@@ -717,7 +728,7 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
                 app_pid,
                 roles=frozenset({"AXButton", "AXLink"}),
                 in_web_area=True,
-                label_substrings=("settings", "设置"),
+                label_substrings=("settings", "open control panel", "设置", "进入控制面板"),
                 require_frame=True,
                 settle_seconds=0.5,
             )
@@ -725,15 +736,22 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
                 raise RuntimeError(f"appshell_7167_settings_open_failed:{slug}:res={s_click}")
             row3.wait_until(_settings_open, timeout=6.0, interval=0.3, label=f"appshell_settings_open_btn_{slug}")
 
-        # Close Settings overlay (Escape, with Close Settings button fallback)
+        if evidence_dir is not None:
+            subprocess.run(
+                ["/usr/sbin/screencapture", "-x", str(evidence_dir / f"appshell-7167-{slug}-settings.png")],
+                check=False,
+                timeout=10,
+            )
+
+        # Close Settings overlay (Escape, with Back to Avibe / Close Settings button fallback)
         _activate_and_key("key code 53")
         time.sleep(0.4)
         if _settings_open():
             ax_helper.click_matching_element(
                 app_pid,
-                roles=frozenset({"AXButton"}),
+                roles=frozenset({"AXButton", "AXLink"}),
                 in_web_area=True,
-                label_substrings=("close settings", "关闭设置"),
+                label_substrings=("back to avibe", "返回应用", "close settings", "关闭设置"),
                 require_frame=True,
                 settle_seconds=0.5,
             )

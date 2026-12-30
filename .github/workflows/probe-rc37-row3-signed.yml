@@ -45,7 +45,7 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run 3.3.0rc5 Row 6 & Row 8 signed App gate (Phase 1 artifact back.sh + #7104/#7109/#7167/#7137)
+      - name: Run 3.3.0rc5 List A Phase 2 REAL Desktop button gate (rc1 -> rc5 -> rc1 -> rc5 + OpenCode)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -57,12 +57,12 @@ jobs:
           ROW3_V2_TAG: gh-v3.3.0rc5
           ROW3_V2_DMG: Avibe_3.3.0-rc.5_aarch64-apple-darwin.dmg
           ROW3_V2_SHA256: b95222c940899eb0b93c92e456df3c972b8e6a9fb272961d6ed4eba7e2b59c69
-          ROW3_V2_RUN_ID: "52791135266"
-          ROW3_V2_ARTIFACT_NAME: "avibe-desktop-3.3.0-rc.5-aarch64-apple-darwin"
-          ROW3_ARTIFACT_ONLY: "1"
-          ROW3_VERIFY_RC2_EXTRAS: "1"
+          ROW3_V2_RUN_ID: ""
+          ROW3_V2_ARTIFACT_NAME: ""
+          ROW3_ARTIFACT_ONLY: "0"
+          ROW3_VERIFY_RC2_EXTRAS: "0"
           ROW3_EXPECT_DB_SUBSTR: "0162"
-          ROW3_REQUIRE_BUTTON: "0"
+          ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
           ROW3_WITH_OPENCODE: "1"
           HANDOVER_HOPS: "2"
