@@ -302,7 +302,7 @@ def test_project_priority_cap_recent_windows_and_history_query_plans(db):
         if not sql.lstrip().upper().startswith("SELECT"):
             continue
         plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-        if "FROM session_turns WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
+        if "FROM session_turns" in sql and "WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
             index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
             assert any(index in step for step in plan), (sql, plan)
         elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
@@ -1063,7 +1063,7 @@ def test_roster_snapshot_batches_sql_in_constant_queries_across_sessions(db):
         if not sql.lstrip().upper().startswith("SELECT"):
             continue
         plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-        if "FROM session_turns WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
+        if "FROM session_turns" in sql and "WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
             index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
             assert any(index in step for step in plan), (sql, plan)
         elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
@@ -1653,3 +1653,78 @@ def test_prefetch_assignments_stays_bounded_with_sparse_delegation_and_deep_harn
     assert ticks_3300 < ticks_300 * 2 + 200, (
         f"tied delivered_at scan grew unexpectedly: {ticks_300} -> {ticks_3300}"
     )
+
+
+def test_busy_coordinator_dispatch_peers_and_live_turns_stay_index_bounded(db):
+    """Coordinators with >32 historical delegations intersect recent/live indexes instead of scanning dead peers."""
+    session(db, "coord")
+    old_ts = "2026-11-01T00:00:00Z"
+    recent_ts = "2026-11-29T10:00:00Z"
+    for i in range(45):
+        sid = f"dead_{i:02d}"
+        session(db, sid, at=old_ts)
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES('coord',?,?,?, 'answered', NULL, ?)",
+            (sid, f"m_{sid}", f"r_{sid}", old_ts),
+        )
+    # Four edge peers that MUST still surface from dispatch_peers(active_since=cutoff):
+    # 1) recent active peer, 2) >24h peer with active turn, 3) >24h peer with live run, 4) >24h peer with quota wait.
+    for sid, ts in (("peer_recent", recent_ts), ("peer_turn", old_ts), ("peer_run", old_ts), ("peer_quota", old_ts)):
+        session(db, sid, at=ts)
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES('coord',?,?,?, 'answered', NULL, ?)",
+            (sid, f"m_{sid}", f"r_{sid}", ts),
+        )
+    # Archived peer with recent timestamp must remain excluded.
+    session(db, "peer_archived", at=recent_ts)
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='peer_archived'")
+    db.exec_driver_sql(
+        "INSERT INTO session_delegations VALUES('coord','peer_archived','m_arch','r_arch','answered',NULL,?)",
+        (recent_ts,),
+    )
+    db.exec_driver_sql(
+        "INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,"
+        "start_attempt_id,dispatch_text,dispatch_sha256,start_receipt_outcome,created_at,updated_at,started_at) "
+        "VALUES('t_live','peer_turn','d_turn','active','vibey','a_turn','go','hash','accepted',?,?,?)",
+        (old_ts, old_ts, old_ts),
+    )
+    run(db, "run_live", "peer_run", "agent_run", "running", "coord")
+    from storage.message_deliveries import insert_delivery
+
+    insert_delivery(
+        db,
+        delivery_id="d_quota",
+        session_id="peer_quota",
+        priority="p3",
+        state="queued",
+        snapshot={"session_id": "peer_quota"},
+        dispatch_text="quota wait",
+        dedupe_key="quota:peer_quota",
+        now=old_ts,
+    )
+    # Also test delivered_at tie-breaking without temp B-tree on ix_who_messages_legacy
+    message(db, "peer_recent", "msg_tie_1", "result", "first tie", recent_ts)
+    message(db, "peer_recent", "msg_tie_2", "result", "second tie", recent_ts)
+    db.exec_driver_sql(
+        "UPDATE messages SET delivered_at=? WHERE id IN ('msg_tie_1','msg_tie_2')",
+        (recent_ts,),
+    )
+
+    stmts = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: stmts.append((s, p)))
+    roster = Roster(db, "coord", NOW)
+    snap = roster.snapshot(all_rows=True)
+    peer_ids = {row["session_id"] for row in snap["dispatched"] + snap["recent_dispatched"]}
+    assert peer_ids == {"peer_recent", "peer_turn", "peer_run", "peer_quota"}
+    recent_row = next(r for r in snap["recent_dispatched"] if r["session_id"] == "peer_recent")
+    assert recent_row["last"] == "second tie"
+
+    for sql, params in list(stmts):
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        if "FROM session_turns" in sql and "WHERE state" in sql:
+            assert not any("ix_session_turns_vibey_interrupted" in step for step in plan), (sql, plan)
+            assert any("uq_session_turns_live_session" in step or "uq_session_turns_waiting_successor" in step for step in plan), (sql, plan)
+        if "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
+            assert not any("TEMP B-TREE" in step for step in plan), (sql, plan)
