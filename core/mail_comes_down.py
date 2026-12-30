@@ -7,9 +7,11 @@ wants them, and a program of a stranger never. A piece counts from the very pair
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
+from functools import partial
 
 from sqlalchemy import and_, select
 
@@ -59,7 +61,8 @@ def _missing(uid: str, item: dict) -> int:
 
 
 def states(conn, uid: str, facts: dict, stranger: str | None) -> list[dict]:
-    """As for ordinary mail, and besides: `no_room` (`need`: bytes that are missing here), `again`, sealed for a key that is gone, and a stranger's `program`."""
+    """As for ordinary mail, and besides: `no_room` (`need`: bytes that are missing here), `again`, sealed for a key that is gone, a stranger's `program`, and of
+    one that is `coming` whether it `rests`: nothing of its letter has moved for some minutes."""
     why = {item["n"]: item.get("why") or {} for item in (facts.get("later") or {}).get("files", ())}
     found = []
     for item in mail_fetch.states(conn, uid, facts, AVIBES):
@@ -70,18 +73,56 @@ def states(conn, uid: str, facts: dict, stranger: str | None) -> list[dict]:
             item = dict(item, state="again") if said["word"] == "again" else dict(item, no_room=True)
         elif item["state"] == "coming" and said.get("word") == "no_room":
             item = dict(item, state="no_room", need=said["need"])
+        elif item["state"] == "coming" and mail_goes_up.still(_moved(conn, uid)):
+            item = dict(item, rests=True)
         found.append(item)
     return found
+
+
+def _moved(conn, uid: str) -> str | None:
+    """When something last came of this letter's files, or somebody last asked for them. The disk knows the first (``FromAvibes._piece``)."""
+    asked, folder = (mail_fetch._wanted(conn, uid, AVIBES) or {}).get("asked"), LargeFiles._beside(uid, 0).parent
+    try:
+        came = max(path.stat().st_mtime for path in (folder, *folder.glob(".coming-*")))
+    except OSError:
+        return asked
+    return max(filter(None, (asked, datetime.fromtimestamp(came, timezone.utc).isoformat())))
 
 
 def shown(conn, uid: str, body: str, enclosed: str | None, stranger: str | None) -> dict:
     """A letter that came, for whoever reads it: its text, the files that are here, and those that are not. ``without``: its end names files, and this Avibe
     could take none when it came."""
-    text, named = mail_enclosed.of("incoming", body, enclosed)
+    text, named = mail_enclosed.of(body, enclosed)
     if not named:
         return dict(text=body, **(dict(without=True) if mail_enclosed.apart(body)[1] else {}))
     facts = json.loads(enclosed)
     return dict(text=text, files=facts["files"], later=states(conn, uid, facts, stranger), until=(facts.get("later") or {}).get("until"))
+
+
+def on_page(conn, row, *, mine: bool) -> tuple[str, dict]:
+    """The same for his pages: the text, and of a letter with files what `mail_quiet._facts` says of an ordinary mail. Of one of ours besides `up`: how much of
+    them has gone, of how much, and what it rests for. ``row``: id, body, enclosed, stranger."""
+    text, named = mail_enclosed.of(row.body, row.enclosed)
+    if not named:
+        return row.body, {}
+    kept = json.loads(row.enclosed)
+    facts = dict(files=[mail_files.shown(row.id, n, file) for n, file in enumerate(kept["files"])], cut=False, missing=[], more_missing=0, later=[])
+    if mine:
+        return text, facts | mail_goes_up.standing(conn, row.id, sum(file.size for file in named))
+    if later := states(conn, row.id, kept, row.stranger):
+        facts.update(later=later, later_until=kept["later"]["until"])
+    return text, facts
+
+
+def way(conn, uid: str) -> dict:
+    """`up` alone, for the line of a letter of ours in a list."""
+    files = stored(conn.scalar(select(letters.c.enclosed).where(letters.c.id == uid, letters.c.route == "outgoing")))
+    return mail_goes_up.standing(conn, uid, sum(file["size"] for file in files)) if files else {}
+
+
+def stored(enclosed: str | None) -> list[dict]:
+    """The files that lie beside a letter, in the order in which a page names them."""
+    return json.loads(enclosed or "{}").get("files", [])
 
 
 class FromAvibes(LargeFiles):
@@ -109,6 +150,9 @@ class FromAvibes(LargeFiles):
             raise Never()
         if (missing := _missing(uid, item)) > 0:
             raise Rests("no_room", 600, need=missing)
+        from core import mail_store
+
+        self._moving = mail_store.signs(partial(os.utime, self._beside(uid, 0).parent))
         super()._piece(uid, later, item)
 
     def _fetched(self, later: dict, item: dict, piece: int) -> bytes:
@@ -127,7 +171,7 @@ class FromAvibes(LargeFiles):
                 raise Never() from None
             raise RelayError(Failure.UNAVAILABLE) from None
         which = Piece(later["letter"], item["sha256"], piece, item["size"])
-        sealed = mail_store.get(address, which.sealed, self.stop)
+        sealed = mail_store.get(address, which.sealed, self.stop, self._moving)
         if isinstance(sealed, mail_store.Said):
             raise RelayError(Failure.NETWORK, why=sealed.why)
         data = identity.open_piece(turn.snapshot, sender=custody.MailRecipient(*later["sender"]), piece=which, sealed=sealed, config=turn.config)

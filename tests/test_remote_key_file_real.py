@@ -78,6 +78,24 @@ def test_a_key_file_cut_short_is_replaced_once_everything_is_sealed_anew(sealed)
     assert not status.error and cloud.tunnel_token == 'again-tunnel_token' and key.stat().st_size == 32
 
 
+def test_a_copied_home_opens_again(sealed):
+    """A plain copy: open modes on POSIX, the entries of the new place on Windows."""
+    home = system.remote_key_home()
+    copy = home.with_name('copied')
+    copy.mkdir()
+    for path in home.iterdir():
+        (copy / path.name).write_bytes(path.read_bytes())
+        if os.name != 'nt':
+            (copy / path.name).chmod(0o644)
+    if os.name != 'nt':
+        copy.chmod(0o755)
+    shutil.rmtree(home)
+    copy.rename(home)
+    cloud, status = reopen(sealed)
+    assert not status.error and cloud.tunnel_token == 'fixture-tunnel_token'
+    system._verify(system._SESSION_KEY, b'fixture')
+
+
 def test_a_missing_or_foreign_key_is_damage_and_is_never_replaced(sealed):
     key = system.remote_key_home() / 'machine.key'
     original = key.read_bytes()

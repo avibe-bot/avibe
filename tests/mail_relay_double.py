@@ -500,7 +500,7 @@ class RelayDouble:
             self.reports.setdefault((name, body["from"].get("instance_id", "mail"), body["letter_id"]), body)
             return 200, {"reported": True}
         if action == "notes":
-            assert len(body["kept"]) <= 128
+            assert len(body["kept"]) <= 192
             for key in body["kept"]:
                 if key in self.receipts and self.receipts[key][0] == name:
                     del self.receipts[key]
@@ -509,7 +509,8 @@ class RelayDouble:
                 if key in self.rows and self.rows[key].sender == name and self.rows[key].expires <= self.now:
                     del self.rows[key]
             receipts = [item for owner, item, expires in self.receipts.values() if owner == name and expires > self.now]
-            return 200, {"notes": list(self.visible(name))[:64], "receipts": receipts[:64]}
+            files = {"files": self.files.unfetched(name, body["kept"])} if self.files and self.word == "files" else {}
+            return 200, {"notes": list(self.visible(name))[:64], "receipts": receipts[:64], **files}
         if (name not in self.keys or body["key_id"] != self.keys[name].key_id
                 or (action in ("send", "pull") and not self.live(name))):
             return 409, {"error": "state_changed"}

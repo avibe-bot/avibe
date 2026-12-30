@@ -2509,6 +2509,7 @@ final class MobileOnboardingTests: XCTestCase {
             "voice.holdReject",
             "voice.holdSurfaces",
             "voice.permission",
+            "voice.requestPermission",
         ]
         for method in requiredPageMethods {
             XCTAssertNotNil(

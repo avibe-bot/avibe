@@ -197,9 +197,7 @@ class ShowFence:
 
         config_stamp = _stamp(self.config_path)
         config = V2Config.load()
-        if config.whole_config_recovery or any(
-            section.startswith("remote_access") for section in config.recovered_sections
-        ):
+        if config.remote_binding_unreadable:
             raise ValueError("unreadable remote configuration")
         if not config.remote_access.vibe_cloud.enabled or not _remote_access_host_allowed(config, self.host):
             raise ShowAccessEnded("invalid_identity")

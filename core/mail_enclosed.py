@@ -11,6 +11,8 @@ import unicodedata
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass
 
+from sqlalchemy import case, func
+
 from core import mail_files
 from core.mail import MAX_BODY_BYTES, MailError
 from vibe.mail_pieces import LARGEST, PIECE, sealed_length
@@ -19,6 +21,7 @@ MOST, BYTES = 100, LARGEST
 _HEAD = "-- \nIf you can read this line, the files of this letter did not come. Update this Avibe, then ask for them again:\n"
 _LINE = re.compile(r"- (0|[1-9][0-9]{0,9}) ([A-Za-z0-9_-]{43}) ([^\n]+)")
 _BLOCK = re.compile(r"(?:\A|\n\n)" + re.escape(_HEAD) + r"((?:" + _LINE.pattern + r")(?:\n" + _LINE.pattern + r")*)\Z")
+_TO_THE_END = re.compile(r"(?:- [^\n]*\n)*(?:-(?: [^\n]*)?)?")  # Nothing but files behind that line, the last of them perhaps cut short.
 
 
 @dataclass(frozen=True)
@@ -89,7 +92,37 @@ def facts(body: str, opened) -> str | None:
                for n, file in enumerate(files)])), ensure_ascii=False) if files else None
 
 
-def of(route: str, body: str, enclosed: str | None) -> tuple[str, list[Enclosed]]:
-    """The text of a letter and its files, for whoever shows it. Of a letter of ours the end is what we put there; of one that came only what stands beside it
-    makes files of it."""
-    return apart(body) if route == "outgoing" or enclosed else (body, [])
+def ours(files: list[tuple[str, int]]) -> str:
+    """The same beside a letter of ours: its files by name and size, and where each lies beside it. So no page has to read a letter to know that it has some."""
+    return json.dumps(dict(files=[dict(name=name, size=size, path=name) for name, size in files]), ensure_ascii=False)
+
+
+def of(body: str, enclosed: str | None) -> tuple[str, list[Enclosed]]:
+    """The text of a letter and its files, for whoever shows it. Only what stands beside a letter makes files of its end."""
+    return apart(body) if enclosed else (body, [])
+
+
+def beginning(start: str, enclosed: str | None) -> str:
+    """For a line that shows how a letter begins. ``start``: all of it or some hundred signs. A letter of files alone begins with their names. Who quotes such an
+    end in his text has written text: after the real one there are files to the last line."""
+    text, head, rest = start.rpartition(_HEAD) if enclosed else ("", "", "")
+    if not head or not _TO_THE_END.fullmatch(rest):
+        return start
+    return text.rstrip() or ", ".join(name for _, _, name in _LINE.findall(rest))
+
+
+def told(c):
+    """In SQL: which files of a letter of ours nobody fetched in seven days, as it stands there, or null."""
+    return func.json_extract(case((func.json_valid(c.enclosed), c.enclosed)), "$.unfetched")
+
+
+def unfetched(c):
+    return told(c).is_not(None)
+
+
+def words(c):
+    """The text of a letter without that end, in SQL, for whoever looks for words: a sum is none. SQL finds only the first such line. Where somebody quotes one in
+    his text there are two, and then all of it is looked through: a sum too many is found there, but no word is lost."""
+    at = func.instr(c.body, _HEAD)
+    alone = func.instr(func.substr(c.body, at + len(_HEAD)), _HEAD) == 0
+    return case((c.enclosed.is_not(None) & (at > 0) & alone, func.substr(c.body, 1, at - 1)), else_=c.body)

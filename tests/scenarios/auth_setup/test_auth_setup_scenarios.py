@@ -73,6 +73,8 @@ from tests.test_device_health_consent import phones as phones
 from tests.test_device_health_cleanup import install as install
 from tests.test_rebind_routes import machine as rebind_machine
 from tests.test_remote_rebind_cli import bound_terminal as bound_terminal, terminal as terminal
+from tests.test_remote_sign_in_again import _grants as grant_avibe_again, damaged as damaged
+from tests.test_system_secrets import custody as custody
 from storage import remote_access_authorization_service
 from tests.scenario_harness.model_hub_native_oauth import (
     CustodiedNativeOAuthScenarioHarness,
@@ -659,6 +661,58 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     code, shown = vibe("remote", "login")
     assert code == 0 and "already configured" in shown.out and len(terminal.peer.calls) == sent and len(starts) == 1
     assert V2Config.load().remote_access.vibe_cloud.instance_secret == cloud.instance_secret
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_binding_gets_its_avibe_back_by_signing_in(damaged):
+    """AUTH-SETUP-966: the credentials of a binding are lost -> another device is told so, and the page at the computer
+    offers to sign in -> avibe.bot gives another Avibe: declined, nothing changed -> the owner opens the next link ->
+    the same Avibe answers at the same address -> the sign-in from before is refused, a new one is let in."""
+    from config.v2_config import V2Config
+    from vibe import remote_access, ui_server
+
+    here, address = "http://127.0.0.1:5123", "https://fixture.avibe.bot"
+    route = "/api/remote-access/rebind"
+    headers = {"Origin": here, ui_server.CSRF_HEADER_NAME: "token", "Cookie": f"{ui_server.CSRF_COOKIE_NAME}=token"}
+
+    def signed_in():
+        return remote_access.make_session_cookie(V2Config.load(), "actual@fixture.test", "owner-id", session_claims={
+            "vibe_instance_id": "inst_A", "vibe_instance_role": "owner", "vibe_instance_access_source": "owner",
+            "vibe_instance_authorization_revision": 1})
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ui_server.app), base_url=here) as computer, \
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=ui_server.app), base_url=address) as phone:
+
+        async def from_the_phone(cookie):
+            return (await phone.get("/api/config", headers={
+                "X-Forwarded-Proto": "https", "Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie}"})).status_code
+
+        async def sign_in():
+            started = await computer.post(route + "/sign-in", json={"locale": "zh"}, headers=headers)
+            assert started.status_code == 201 and started.json()["user_url"].startswith("https://avibe.bot/connect/")
+            until = time.monotonic() + 10
+            while (ended := (await computer.get(f"{route}/sign-in/{started.json()['claim_id']}")).json())["state"] not in ("bound", "error", "declined"):
+                assert time.monotonic() < until
+                await asyncio.sleep(0.01)
+            return ended
+
+        assert await from_the_phone(damaged.cookie) == 503
+        shown = (await computer.get(route)).json()
+        assert (shown["binding_state"], shown["can_sign_in"], shown["next_action"]) == ("needs_reentry", True, "confirm_as_new")
+
+        grant_avibe_again(damaged.peer, seen="inst_B")
+        del damaged.peer.outcomes[1]
+        assert (await sign_in())["code"] == "other_avibe" and await from_the_phone(damaged.cookie) == 503
+        assert (await computer.get(route)).json()["can_sign_in"] is True and not damaged.answer.sent
+
+        grant_avibe_again(damaged.peer)
+        ended = await sign_in()
+        assert ended["state"] == "bound" and ended["hostname"] == "fixture.avibe.bot" and ended["health_reconnect"] is True
+        assert (await computer.get(route)).json()["binding_state"] == "bound"
+        assert V2Config.load().remote_access.vibe_cloud.instance_id == "inst_A"
+        assert await from_the_phone(damaged.cookie) == 401 and await from_the_phone(signed_in()) == 200
+        # Nothing is damaged any more, so there is nothing to sign in for.
+        assert (await computer.post(route + "/sign-in", json={"locale": "zh"}, headers=headers)).status_code == 409
 
 
 def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):

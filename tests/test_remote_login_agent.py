@@ -316,6 +316,21 @@ def test_a_withdrawal_in_the_instant_the_link_is_written_stands(claim_peer, monk
     assert claim_peer.decisions == ["decline"] and not _instance() and agent._read()["state"] == "ended"
 
 
+@pytest.mark.parametrize("trouble", [agent.MigrationLockTimeout("held"), PermissionError("unreadable")])
+def test_a_record_that_nobody_can_change_is_a_link_that_has_not_ended(pairing_host, monkeypatch, capsys, trouble):
+    """`vibe remote stop` goes on and says so. It never fails over the link."""
+    def refuse(*_a, **_k):
+        raise trouble
+
+    agent._write(state="waiting", id="x", account=OWNER, url=LINK, expires_at="2999-01-01T00:00:00Z", **agent._me())
+    monkeypatch.setattr(agent, "MigrationFileLock", refuse)
+
+    assert agent.end_waiting(seconds=0) is False
+    end_waiting = agent.end_waiting
+    monkeypatch.setattr(agent, "end_waiting", lambda: end_waiting(seconds=0))
+    assert agent.still_runs() is True and "has not ended" in capsys.readouterr().err
+
+
 def test_a_link_withdrawn_before_the_acceptance_never_binds(claim_peer, monkeypatch, service):
     """The person cancels while the answer of avibe.bot is under way, and before the watcher looks."""
     told = []

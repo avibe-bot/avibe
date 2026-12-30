@@ -336,21 +336,25 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
     The work of the Turn was done by then, and its final is the answer before that place, also across a restart.
     Whatever comes in later is new work.
     """
-    from storage.agent_transcript import INPUT_TYPES
+    from storage.agent_transcript import INPUT_TYPES, _STOP_WAITING_INPUT
     from storage.messages_service import EXCLUDE_CONTEXT_FACTS_SQL
 
     types = ", ".join(f"'{kind}'" for kind in INPUT_TYPES)
     last = conn.execute(sql(
         f"SELECT context_seq, author, author_name, {MESSAGE_TURN_ID_SQL} FROM messages WHERE session_id = :sid AND context_seq IS NOT NULL "
         f"AND type IN ({types}) AND {EXCLUDE_CONTEXT_FACTS_SQL} ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
-    return last[0] if last and tuple(last[1:]) == ("harness", NET, turn_id) else None
+    if not last or tuple(last[1:]) != ("harness", NET, turn_id):
+        return None
+    # A steer already belongs to this Turn at acceptance, even before it has a
+    # context position. Like Stop, don't treat the work as done in that gap.
+    return None if conn.scalar(_STOP_WAITING_INPUT, {"tid": turn_id}) is not None else last[0]
 
 
 #: An input of a Turn with what it says of who wrote it, and where.
 _HEARD = (
     "d.*, m.delivered_at AS heard_at, m.platform AS heard_on, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
     "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number, "
-    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role, m.author AS written_by, m.author_name AS written_as, "
+    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role, m.author_name AS written_as, "
     "json_extract(m.metadata_json, '$.reaction') IS 1 AS is_emoji "
     "FROM message_deliveries d JOIN messages m ON m.id = d.message_id")
 
@@ -444,8 +448,13 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
     gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
+    # A crash or an input arriving during the closing check can leave a private row behind.
+    # Reuse its id, but the new end may concern a different question, room or wait.
     if left := _left_behind(conn, turn_id):
-        return left[0], left[1]
+        if left[1] != line:
+            conn.execute(sql("UPDATE messages SET content_text = :line WHERE id = :id AND context_seq IS NULL"),
+                         {"line": line, "id": left[0]})
+        return left[0], line
     row = messages_service.append(
         conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
@@ -791,24 +800,34 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
 def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard: Mapping[str, Any] | None) -> tuple[str, int | None, bool]:
     """The room for words that were written for nobody, the number of his message there, and whether it is one of a chat app.
 
-    One text can answer all that its Turn has heard, and name in it what stood in a topic, which a Viewer of the main chat does not
-    read (reader of #7117). So they go to a topic among these rooms, which only who manages this instance reads. To a direct chat only
-    where all that was asked stood in it: it is that of one administrator, who would read the answer to another, and that one none (gate
-    deputy). Else to the main chat. Never to a group: there strangers read."""
+    One text can answer all that its Turn has heard, and name in it what stood elsewhere. So they stand in the narrowest place that
+    asked (Product, 2026-12-30): a direct chat, which one administrator reads, to whom the partner would say all of it; a topic outside
+    a Project; one in a Project, which its Viewers read too; the main chat, which every Viewer reads. Of two alike the one he wrote in
+    last. Never in a group: there strangers read what cannot be taken back."""
+    from core.agent_input import UNSHOWN_HARNESS_SOURCES
+    from core.im_input import sender_role
     from core.scheduled_tasks_models import parse_session_key
-    from core.show_session_events import SHOW_TRIGGER_KIND
     from storage import rooms
+    from storage.quota_continuations import KIND
 
-    rows = conn.execute(sql(f"SELECT {_HEARD} JOIN session_turns t ON t.id = d.turn_id WHERE d.turn_id IN (SELECT value FROM json_each(:turns)) AND +d.state = 'accepted' "
-                            "ORDER BY t.created_at DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC"),
-                        {"turns": json.dumps(list(turns))}).mappings().all()
-    if topic := next((row for row in rows if rooms.topic_of(row)), None):
-        return *_where(conn, session_id, {**topic, "im_room": None}), False
-    # What he writes, a comment on a Show Page too, whose place is the page. An emoji asks nothing.
-    asked = [row for row in rows if row["im_role"] == "admin" or not row["is_emoji"] and (
-        row["written_by"] == "user" or row["written_by"] == "harness" and row["written_as"] in SHOW_TRIGGER_KIND.values())]
-    if len({row["im_room"] for row in asked}) == 1 and asked[0]["im_room"] and parse_session_key(asked[0]["im_room"]).is_dm:
-        return asked[0]["im_room"], asked[0]["im_number"], True
+    rows = [row for row in conn.execute(sql(
+        f"SELECT {_HEARD} JOIN session_turns t ON t.id = d.turn_id WHERE d.turn_id IN (SELECT value FROM json_each(:turns)) AND +d.state = 'accepted' "
+        "ORDER BY t.created_at DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC"),
+        {"turns": json.dumps(list(turns))}).mappings().all() if not row["is_emoji"]]  # An emoji asks nothing.
+    topics = {topic: row for row in reversed(rows) if (topic := rooms.topic_of(row))}
+    # What the system wrote itself, to go on or as this very line, asked nothing. Anything else counts as another place.
+    ours = {NET, KIND, *UNSHOWN_HARNESS_SOURCES}
+    alone = len({rooms.topic_of(row) or row["im_room"] for row in rows if row["written_as"] not in ours}) == 1
+    for row in rows:
+        if row["im_role"] == "admin" and row["im_room"] and not rooms.topic_of(row) and (chat := parse_session_key(row["im_room"])).is_dm:
+            # He was one when he wrote. That can have been before a wait for the quota: the answer to others only if he still is.
+            if alone or sender_role(conn, chat.platform, chat.scope_id) == "admin":
+                return row["im_room"], row["im_number"], True
+    if topics:
+        outside = set(conn.execute(sql("SELECT id FROM agent_sessions WHERE id IN (SELECT value FROM json_each(:ids)) AND scope_id IS NULL"),
+                                   {"ids": json.dumps(list(topics))}).scalars())
+        last = next(row for row in rows if (topic := rooms.topic_of(row)) and (topic in outside or not outside))
+        return *_where(conn, session_id, {**last, "im_room": None}), False
     return *(_where(conn, session_id, heard) if heard and not heard["im_room"] else (rooms.address_of(session_id), None)), False
 
 
@@ -825,12 +844,17 @@ def _before_and_after_the_line(conn: Connection, session_id: str, turn_id: str, 
     """The words behind the line, None where it broke off before its end; those before it, their place, and the Turn they ended.
     Without a line all is silence."""
     from storage import message_deliveries as store
-    from storage.agent_transcript import last_response
+    from storage.agent_transcript import committed_final, last_response
     from storage.session_delegations import turn_took_person_input
 
     line = came_back(conn, session_id, turn_id)
     if line or _left_behind(conn, turn_id):  # Vibey: the same Turn went on for one step, or was about to.
-        before, last = last_response(conn, session_id, before=line), last_response(conn, session_id)
+        if line:
+            before, last = last_response(conn, session_id, before=line), last_response(conn, session_id)
+        else:
+            # A steer can win while the line is being prepared. Use the restart owner's
+            # test for a final: it rules out both queued and already consumed later inputs.
+            before = last = committed_final(conn, session_id, turn_id)
         if not before or before.turn_id != turn_id:
             return "", "", None, turn_id
         ended = line and last.context_seq > line and not last.has_tool_calls and last.stop_reason == "stop"

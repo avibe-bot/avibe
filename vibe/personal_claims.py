@@ -13,7 +13,7 @@ import time
 
 from config import paths
 from config.atomic_io import write_atomic
-from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
+from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from vibe.binding_admission import OperationBusy, admitted
 from vibe import desktop_local_instance as local, remote_access
@@ -848,7 +848,10 @@ class RedirectClaims:
             saved = _outcome(self.flow_type.constrained)
             bound = saved.get("bound", {})
             if bound.get("claim_id") == claim_id:
-                identity = remote_access._pairing_identity_from_cloud(local._config().remote_access.vibe_cloud)
+                try:
+                    identity = remote_access._pairing_identity_from_cloud(local._config().remote_access.vibe_cloud)
+                except RemoteCredentialUnavailable:
+                    raise ClaimError("claim_unavailable") from None  # Whether it still stands cannot be read.
                 if _binding_stamp(identity) != bound["generation"]:
                     return {"state": "error", "code": "local_binding_changed"}
                 if view and view["state"] == "bound":
@@ -919,10 +922,14 @@ class SignInClaims(RedirectClaims):
         return {**view, "user_url": self._get(claim_id).ticket.url} if view["state"] in ("pending", "waiting") else view
 
     def attempt(self):
+        """The one under way. An ended one is not asked: how it stands is read with the binding's credentials."""
+        ended = ("bound", "error", "declined")
         with self._lock:
             flow = self._flow
-        view = self.state(flow.ticket.id) if flow and flow.ticket else None
-        return view if view and view["state"] not in ("bound", "error", "declined") else None
+        if not flow or not flow.ticket or flow.view["state"] in ended:
+            return None
+        view = self.state(flow.ticket.id)
+        return view if view["state"] not in ended else None
 
 
 class RebindClaims(RedirectClaims):
@@ -1015,6 +1022,13 @@ class RebindClaims(RedirectClaims):
             raise ClaimError('operation_in_progress') from None
 
     def overview(self):
+        view = self._overview()
+        if 'can_sign_in' in view:
+            # Outside the config lock: a flow takes that one while it holds its own.
+            view['attempt'] = sign_in_claims.attempt()
+        return view
+
+    def _overview(self):
         from vibe import binding_health, binding_reset, instance_address
         from vibe.binding_admission import reset_in_progress
 
@@ -1040,7 +1054,7 @@ class RebindClaims(RedirectClaims):
                 return {'binding_state': custody.state, 'can_start': False, 'unavailable_reason': custody.state,
                         'next_action': 'confirm_as_new' if repair else None, 'reason_code': custody.error,
                         'can_sign_in': repair and _link_mode() == 'login',
-                        'attempt': sign_in_claims.attempt(), 'connector_still_running': remote_access._is_cloudflared_pid(remote_access._read_pid())}
+                        'connector_still_running': remote_access._is_cloudflared_pid(remote_access._read_pid())}
             state = ("pairing_recovery_required" if recovering else
                      "binding_rejected" if bound and binding_health.rejected_at(cfg) is not None else
                      "bound" if bound else "unpaired")

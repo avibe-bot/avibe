@@ -180,6 +180,15 @@ class Returned:
 
 
 @dataclass(frozen=True)
+class Unfetched:
+    """Files of a letter of ours, by their place in it, that lay at avibe.bot for seven days and were fetched by nobody. That somebody did is never told."""
+
+    id: str
+    letter_id: str
+    files: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class Note:
     id: str
     letter_id: str
@@ -900,10 +909,10 @@ class Relay:
         _require((status == 409) == (len(stale) == len(rows)))
         return stale
 
-    def notes(self, kept: list[str]) -> list[Note | Returned]:
+    def notes(self, kept: list[str]) -> list[Note | Returned | Unfetched]:
         _, obj = self._call("notes", {"kept": kept})
-        _exact(obj, "notes", "receipts")
-        notes: list[Note | Returned] = []
+        _exact(obj, "notes", "receipts", *(("files",) if isinstance(obj, dict) and "files" in obj else ()))  # Those only for who has said that it takes files.
+        notes: list[Note | Returned | Unfetched] = []
         seen = set(kept)
         for item in _batch(obj, "receipts"):
             _exact(item, "id", "letter_id", "receipt")
@@ -918,4 +927,10 @@ class Relay:
             _require(row_id not in seen and isinstance(item["reason"], str) and item["reason"] in mail.RELAY_NOTES)
             seen.add(row_id)
             notes.append(Note(row_id, _uuid(item["letter_id"]), item["reason"]))
+        for item in _batch(obj, "files") if "files" in obj else ():
+            _exact(item, "id", "letter_id", "files")
+            row_id, ns = _uuid(item["id"]), item["files"]
+            _require(row_id not in seen and type(ns) is list and 0 < len(ns) <= 100 and all(type(n) is int and 0 <= n < 100 for n in ns) and len(set(ns)) == len(ns))
+            seen.add(row_id)
+            notes.append(Unfetched(row_id, _uuid(item["letter_id"]), tuple(ns)))
         return notes

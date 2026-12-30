@@ -24,8 +24,13 @@ enum AppLockPolicy: String, CaseIterable, Equatable {
 /// Answers `appLock.status` and `appLock.setPolicy` with the contract's JSON objects.
 @MainActor
 protocol AppLockBridging: AnyObject {
+    var isCovered: Bool { get }
     func status() -> [String: Any]
     func setPolicy(_ policy: AppLockPolicy) async -> [String: Any]
+}
+
+extension AppLockBridging {
+    var isCovered: Bool { false }
 }
 
 @MainActor

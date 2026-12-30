@@ -165,7 +165,7 @@ class V2ModelHubConfigStore:
                         raise MigrationConflictError
                     for name, value in values.items():
                         setattr(target, name, value)
-                config.model_hub = ModelHubConfig.from_payload(model_hub.to_payload())
+                config.model_hub = model_hub.revalidated()
             self._seed(path, config.model_hub)
 
     def load(self) -> ModelHubConfig:
@@ -201,7 +201,7 @@ class V2ModelHubConfigStore:
             raise ModelHubError("config_recovery", status=409)
 
     def save(self, model_hub: ModelHubConfig) -> None:
-        model_hub = ModelHubConfig.from_payload(model_hub.to_payload())
+        model_hub = model_hub.revalidated()
         self.ensure_writable()
         from config.v2_config import config_file_lock, update_config_fields
 
@@ -228,6 +228,10 @@ class V2ModelHubConfigStore:
         section is settled the way a load settles it (the one repairing door).
         """
 
+        if model_hub.set_aside_sources:
+            # Re-read the merged positions (including an explicit route reset).
+            self._read(path)
+            return
         identity = _file_identity(path)
         if identity is not None:
             settled = freeze_model_hub(ModelHubConfig.from_payload(model_hub.to_payload(), repairing=True))

@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from config import paths
 from config.atomic_io import write_atomic
-from storage.lock import MigrationFileLock
+from storage.lock import MigrationFileLock, MigrationLockTimeout
 from vibe import remote_login, remote_rebind
 
 TEXT = {
@@ -135,7 +135,7 @@ def _write(**facts) -> None:
 def _turn(attempt: str | None, before: tuple[str, ...], **facts) -> bool:
     """That attempt goes on to its next state, but only from one of ``before``. One hand at a time: a link that
     was withdrawn is never written over by the half that shows it, nor an attempt by one that has ended."""
-    with MigrationFileLock(paths.get_state_dir() / "remote-login.lock"):
+    with MigrationFileLock(paths.get_state_dir() / "remote-login.lock", timeout_seconds=5):
         now = _read()
         if now.get("id") != attempt or now.get("state") not in before:
             return False
@@ -192,7 +192,8 @@ def end_waiting(seconds: float = 30) -> bool | None:
     if not _lives(saved):
         return None
     until = time.monotonic() + seconds
-    _turn(saved.get("id"), ("asking", "waiting"), state="withdrawn")
+    with suppress(MigrationLockTimeout, OSError):  # A stopped process holds the record: the link has not ended, and is said not to have.
+        _turn(saved.get("id"), ("asking", "waiting"), state="withdrawn")
     while _lives(saved):
         if time.monotonic() >= until:
             return False

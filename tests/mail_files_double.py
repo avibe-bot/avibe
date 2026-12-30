@@ -61,7 +61,7 @@ class Files:
 
     # The store
 
-    def _get(self, address, length, stop):
+    def _get(self, address, length, stop, moving):
         key = re.fullmatch(rf"https://{re.escape(_HOST)}/files/(\S+)\?get", address).group(1)
         self.gets.append(key)
         said = self.gives.pop(0) if self.gives else None
@@ -70,7 +70,7 @@ class Files:
         data = said or self.lies.get(key)
         return data if data is not None and len(data) == length else Said(Answer.UNKNOWN, "the store says 404")
 
-    def _put(self, address, sealed, stop):
+    def _put(self, address, sealed, stop, moving):
         said = self._answer(address, sealed)
         return Said(said, "" if said == Answer.ASK else f"a stand-in says {said.value}")
 
@@ -179,6 +179,16 @@ class Files:
             return 409, {"error": "files_missing"}
         if row:
             row["sent"] = True
+
+    def unfetched(self, name, kept):
+        """What NOTES says to the sender once the seven days are over, until it says that it has it."""
+        found = []
+        for (who, letter_id), row in self.rows.items():
+            left = [n for n in range(len(row["files"])) if n not in row.get("done", ())]
+            if who == name and row["sent"] and self.over and left:
+                row["told"] = row.get("told") or row.setdefault("id", str(uuid4())) in kept
+                found += [] if row["told"] else [dict(id=row["id"], letter_id=letter_id, files=left)]
+        return found[:16]
 
     def beside(self, name, letter):
         """What PULL says to who bears the word: only of a letter that has gone, for the pair it was sealed to."""
