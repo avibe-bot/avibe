@@ -20,7 +20,7 @@ describe('one address, one entry', () => {
   beforeEach(() => i18n.changeLanguage('zh'));
   afterEach(cleanup);
 
-  it('takes an address in at once: no note, no sender, no request', async () => {
+  it('takes an address in at once: no word to the other side, no sender, no request', async () => {
     const found = parseFriendFindResult({ result: 'found', avibe: 'rk', same_owner: false })!;
     const onAddFriend = vi.fn().mockResolvedValue({ ok: true, data: friend('testt@rk') });
     const onAdded = vi.fn();
@@ -32,7 +32,7 @@ describe('one address, one entry', () => {
     fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'testt@rk' } });
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe('有 rk 这台 Avibe。'), { timeout: 3000 });
     expect(screen.getByText('加进来以后，它来信会叫醒伙伴，伙伴也能直接给它写信。')).toBeTruthy();
-    expect(screen.getAllByRole('textbox')).toHaveLength(2); // The address, and how he calls it.
+    expect(screen.getAllByRole('textbox')).toHaveLength(3); // The address, and for himself what he calls it and a note.
     fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
     await waitFor(() => expect(onAdded).toHaveBeenCalled());
     expect(onAddFriend).toHaveBeenCalledWith({ address: 'testt@rk' });
