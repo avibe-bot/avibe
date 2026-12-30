@@ -642,14 +642,14 @@ describe('useHoldToTalk', () => {
       expect(track.stop).not.toHaveBeenCalled();
     });
 
-    // One number for every surface (Product, 2026-11-28): the instance's start for the iPhone
-    // App's holds, else the App's own default, for a finger and a mouse alike.
-    it('starts it when the instance says, the iPhone App\'s default where it says nothing', async () => {
+    // Where the instance says nothing: 100 ms for a finger, 200 for a mouse, as the owner has it (2026-11-28 and
+    // 11-30; everybody's default, Product 2026-12-30). What it says is for both, unless the mouse has its own.
+    it('starts it when the instance says, at the pointer\'s own default where it says nothing', async () => {
       openStream();
       noteAppVoice({ app_hold_start_ms: null });
       const el = await mouse();
       down(el, 500, 'mouse');
-      await elapse(49);
+      await elapse(199);
       await flush();
       expect(opened()).toBe(0);
       await elapse(1);
@@ -658,7 +658,6 @@ describe('useHoldToTalk', () => {
       up(el);
       await flush();
 
-      noteAppVoice({ app_hold_start_ms: 100 });
       down(el);
       await elapse(99);
       await flush();
@@ -666,6 +665,17 @@ describe('useHoldToTalk', () => {
       await elapse(1);
       await flush();
       expect(opened()).toBe(2);
+      up(el);
+      await flush();
+
+      noteAppVoice({ app_hold_start_ms: 80 });
+      down(el, 500, 'mouse');
+      await elapse(79);
+      await flush();
+      expect(opened()).toBe(2);
+      await elapse(1);
+      await flush();
+      expect(opened()).toBe(3);
       up(el);
       await flush();
     });
@@ -914,10 +924,10 @@ describe('useHoldToTalk', () => {
 
         const el = await mountFreshMouse();
         down(el, 500, 'mouse');
-        await elapse(50);
+        await elapse(200);
         await flush();
         expect(opened()).toBe(1);
-        await elapse(300);
+        await elapse(150);
         await flush();
         expect(pipeline.takes.at(-1)!.input.stream).toBeDefined();
         expect(opened()).toBe(1);
@@ -959,7 +969,7 @@ describe('useHoldToTalk', () => {
         // A non-denial failure (missing device) does not invalidate macOS authorization.
         vi.mocked(navigator.mediaDevices.getUserMedia).mockRejectedValueOnce(new DOMException('Missing', 'NotFoundError'));
         down(el, 500, 'mouse');
-        await elapse(50);
+        await elapse(200);
         await flush();
         expect(opened()).toBe(1);
         up(el);
@@ -968,7 +978,7 @@ describe('useHoldToTalk', () => {
         // Next press still uses the authorized marker; now macOS refuses (withdrawn grant).
         vi.mocked(navigator.mediaDevices.getUserMedia).mockRejectedValueOnce(new DOMException('Blocked', 'NotAllowedError'));
         down(el, 500, 'mouse');
-        await elapse(50);
+        await elapse(200);
         await flush();
         expect(opened()).toBe(2);
         up(el);
@@ -1140,12 +1150,12 @@ describe('useHoldToTalk', () => {
         });
         expect(event).not.toHaveProperty('holdTaps');
 
-        // When status sets no override, source is `default` at 50 ms.
+        // When status sets no override, source is `default` at the mouse's 200 ms.
         noteAppVoice({ app_hold_start_ms: null });
         down(el, 500, 'mouse');
         await elapse(350);
         await flush();
-        expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 50, source: 'default' });
+        expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 200, source: 'default' });
         fireEvent.keyDown(window, { key: 'Escape' });
         await flush();
       } finally {
