@@ -77,6 +77,12 @@ TEXT = {
         "You can bind it again: move that Avibe back if it still exists, or claim a new\n"
         "address. What is left of the old binding on this computer is cleared first."
     ),
+    "refused_by_hand": (
+        "avibe.bot refuses the binding that is left on this computer. To bind it again, by hand in\n"
+        "a terminal on this computer:\n"
+        "  vibe remote login\n"
+        "It says what clearing the old binding costs here and asks before it gives a link."
+    ),
     "refused_unchanged": (
         "This does not change:\n"
         "  - The Avibe on avibe.bot, its address, the people with access, and the computer it\n"
@@ -113,7 +119,7 @@ def standing() -> int | None:
     # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
     remote_rebind._print_state(now, tunnel, remote_rebind._context(), reason)
     print()
-    print(TEXT["again_by_hand" if now == "needs_reentry" else "elsewhere"])
+    print(TEXT[{"needs_reentry": "again_by_hand", "binding_rejected": "refused_by_hand"}.get(now, "elsewhere")])
     return 1
 
 
