@@ -11,6 +11,7 @@ import zh from '@/i18n/zh.json';
 import type { VaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { Dialog } from './dialog';
 import {
+  VaultPasskeyChangeIntroView,
   VaultPasskeyChangeVerifyView,
   VaultPasskeySettingsView,
   type VaultPasskeyRowNote,
@@ -386,23 +387,24 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
   it('always labels the Add button addSecond (never addInBrowser) and shows the fallback note when passkeyHandoff is fallback', () => {
     const keys = [makeKey({ id: 'vaf_1', provider_id: 'apple_passwords' })];
 
-    // Even when needsBrowserForAdd is true (desktop handoff), the button label stays addSecond.
+    // Even when needsBrowserForAdd is true (desktop handoff), the button label stays addSecond and no failure note shows.
     const desktopView = renderSettings(keys, 'zh', {
       needsBrowserForAdd: true,
       passkeyHandoff: 'desktop',
     });
     expect(desktopView.getByRole('button', { name: zh.vaults.settings.passkey.addSecond })).toBeTruthy();
     expect(desktopView.queryByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeNull();
+    expect(desktopView.queryByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeNull();
     desktopView.unmount();
 
-    // After an in-app failure (fallback), shows browserNote; with prfFallback, shows browserPrfFallbackNote.
+    // After an in-app failure (fallback), shows browserFallbackNote; with prfFallback, shows browserPrfFallbackNote.
     const fallbackView = renderSettings(keys, 'zh', {
       needsBrowserForAdd: true,
       passkeyHandoff: 'fallback',
       prfFallback: false,
     });
     expect(fallbackView.getByRole('button', { name: zh.vaults.settings.passkey.addSecond })).toBeTruthy();
-    expect(fallbackView.getByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeTruthy();
+    expect(fallbackView.getByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeTruthy();
     fallbackView.unmount();
 
     const prfFallbackView = renderSettings(keys, 'zh', {
@@ -411,6 +413,68 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
       prfFallback: true,
     });
     expect(prfFallbackView.getByText(zh.vaults.protectedUnlock.browserPrfFallbackNote)).toBeTruthy();
+  });
+
+  it('VaultPasskeyChangeIntroView splits desktop (browserNote) vs fallback (browserFallbackNote / browserPrfFallbackNote) copy', () => {
+    const i18n = makeI18n('zh');
+    const desktopIntro = render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open onOpenChange={() => {}}>
+          <VaultPasskeyChangeIntroView
+            protectedCount={2}
+            busy={false}
+            error={null}
+            browserHandoff
+            passkeyHandoff="desktop"
+            onOpenInBrowser={() => {}}
+            onCancel={() => {}}
+            onStart={() => {}}
+          />
+        </Dialog>
+      </I18nextProvider>,
+    );
+    expect(desktopIntro.getByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeTruthy();
+    expect(desktopIntro.queryByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeNull();
+    desktopIntro.unmount();
+
+    const fallbackIntro = render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open onOpenChange={() => {}}>
+          <VaultPasskeyChangeIntroView
+            protectedCount={2}
+            busy={false}
+            error={null}
+            browserHandoff
+            passkeyHandoff="fallback"
+            onOpenInBrowser={() => {}}
+            onCancel={() => {}}
+            onStart={() => {}}
+          />
+        </Dialog>
+      </I18nextProvider>,
+    );
+    expect(fallbackIntro.getByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeTruthy();
+    expect(fallbackIntro.queryByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeNull();
+    fallbackIntro.unmount();
+
+    const prfIntro = render(
+      <I18nextProvider i18n={i18n}>
+        <Dialog open onOpenChange={() => {}}>
+          <VaultPasskeyChangeIntroView
+            protectedCount={2}
+            busy={false}
+            error={null}
+            browserHandoff
+            passkeyHandoff="fallback"
+            prfFallback
+            onOpenInBrowser={() => {}}
+            onCancel={() => {}}
+            onStart={() => {}}
+          />
+        </Dialog>
+      </I18nextProvider>,
+    );
+    expect(prfIntro.getByText(zh.vaults.protectedUnlock.browserPrfFallbackNote)).toBeTruthy();
   });
 
   it('VaultPasskeyChangeVerifyView adapts title to mode (add vs replace) and omits step when step={null}', () => {

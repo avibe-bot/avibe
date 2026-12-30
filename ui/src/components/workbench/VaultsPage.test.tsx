@@ -2397,12 +2397,12 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
     const passkeyChange = await import('../../lib/vaultPasskeyChange');
     const handoff = await import('../../lib/vaultBrowserHandoff');
     const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow').mockImplementationOnce(async () => {
-      handoff.recordVaultPasskeyOutcome({ code: 'authorization_window_stalled' });
+      handoff.recordVaultPasskeyOutcome({ code: 'authorization_popup_blocked' });
       return {
         ok: false,
         stage: 'before-create',
         reason: 'browser_fallback',
-        code: 'authorization_window_stalled',
+        code: 'authorization_popup_blocked',
       };
     });
 
@@ -2411,7 +2411,7 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
       fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
 
       expect(await screen.findByRole('dialog')).toBeTruthy();
-      expect(await screen.findByText(en.vaults.settings.passkey.changeDialog.browserNote)).toBeTruthy();
+      expect(await screen.findByText(en.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeTruthy();
     } finally {
       flowSpy.mockRestore();
       Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');

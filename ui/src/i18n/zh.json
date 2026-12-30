@@ -4553,7 +4553,6 @@
     "sandbox_browser_required": "请在浏览器中继续此受保护的 Vault 操作，而不是在桌面应用中。",
     "sandbox_reset": "本次受保护保险库操作已取消或重置。请从 Avibe 重试，以重新验证沙箱。",
     "authorization_window_closed": "安全窗口在这一步完成前关闭了，没有批准、签名或显示任何内容。请再试一次。",
-    "authorization_window_stalled": "安全窗口未能及时加载，请重试。",
     "authorization_window_timeout": "安全窗口已超时，请重试。",
     "sandbox_request_timeout": "等了太久没有回应，请重试。",
     "setup_window_closed": "设置窗口被关闭了，请再点一次。",
@@ -8131,7 +8130,8 @@
           "close": "关闭",
           "cancel": "取消",
           "openInBrowser": "在浏览器中更换",
-          "browserNote": "这一步没能在桌面端完成，请在浏览器中继续（同一个 Avibe）。",
+          "browserNote": "在浏览器中完成通行密钥更换。",
+          "browserFallbackNote": "这一步没能在桌面端完成，请在浏览器中继续（同一个 Avibe）。",
           "errors": {
             "popupBlocked": "请允许此站点打开弹窗，然后重试。",
             "prfUnavailable": "存在这个位置的通行密钥打不开保护档，没有加到保险库里。请选别的位置再试一次。",

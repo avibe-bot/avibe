@@ -4553,7 +4553,6 @@
     "sandbox_browser_required": "Continue this protected Vault step in your browser, not the desktop app.",
     "sandbox_reset": "This protected Vault attempt was cancelled or reset. Retry from Avibe to verify a fresh sandbox.",
     "authorization_window_closed": "The secure window closed before this step finished, so nothing was approved, signed or shown. Try again.",
-    "authorization_window_stalled": "The secure window didn't load in time. Please try again.",
     "authorization_window_timeout": "The secure window timed out. Please try again.",
     "sandbox_request_timeout": "There was no answer in time. Please try again.",
     "setup_window_closed": "The setup window closed. Please try again.",
@@ -8131,7 +8130,8 @@
           "close": "Close",
           "cancel": "Cancel",
           "openInBrowser": "Change in browser",
-          "browserNote": "This step didn't work in the app, so continue in your browser, on this same Avibe.",
+          "browserNote": "Finish changing your passkey in your browser.",
+          "browserFallbackNote": "This step didn't work in the app, so continue in your browser, on this same Avibe.",
           "errors": {
             "popupBlocked": "Allow popups for this site and try again.",
             "prfUnavailable": "A passkey saved there can't open Protected, so it wasn't added to the vault. Try another place.",

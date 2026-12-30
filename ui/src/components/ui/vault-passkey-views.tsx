@@ -513,7 +513,7 @@ export function VaultPasskeySettingsView({
                         {t(
                           prfFallback
                             ? 'vaults.protectedUnlock.browserPrfFallbackNote'
-                            : 'vaults.settings.passkey.changeDialog.browserNote',
+                            : 'vaults.settings.passkey.changeDialog.browserFallbackNote',
                         )}
                       </span>
                     ) : null}
@@ -634,7 +634,7 @@ export function VaultPasskeySettingsView({
                       {t(
                         prfFallback
                           ? 'vaults.protectedUnlock.browserPrfFallbackNote'
-                          : 'vaults.settings.passkey.changeDialog.browserNote',
+                          : 'vaults.settings.passkey.changeDialog.browserFallbackNote',
                       )}
                     </span>
                   )}
@@ -680,6 +680,7 @@ export function VaultPasskeyChangeIntroView({
   error,
   entryIssue,
   browserHandoff,
+  passkeyHandoff = null,
   prfFallback = false,
   onOpenInBrowser,
   onCancel,
@@ -690,6 +691,7 @@ export function VaultPasskeyChangeIntroView({
   error: string | null;
   entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
   browserHandoff?: boolean;
+  passkeyHandoff?: VaultPasskeyHandoff | null;
   prfFallback?: boolean;
   onOpenInBrowser?: () => void;
   onCancel: () => void;
@@ -723,7 +725,9 @@ export function VaultPasskeyChangeIntroView({
             {t(
               prfFallback
                 ? 'vaults.protectedUnlock.browserPrfFallbackNote'
-                : 'vaults.settings.passkey.changeDialog.browserNote',
+                : passkeyHandoff === 'fallback'
+                  ? 'vaults.settings.passkey.changeDialog.browserFallbackNote'
+                  : 'vaults.settings.passkey.changeDialog.browserNote',
             )}
           </p>
         ) : null}

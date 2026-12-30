@@ -1617,6 +1617,7 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
 
     await renderDialog('zh');
     const addBtn = await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond });
+    expect(screen.queryByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeNull();
     fireEvent.click(addBtn);
     expect(openVaultsInBrowser).toHaveBeenCalledWith({ kind: 'passkey-add' });
 
@@ -1836,13 +1837,13 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     api.getVaultSettings.mockResolvedValue(settingsResponse(singleKeyStatus));
     runTwoPasskeysSingleWindowFlow.mockImplementationOnce(async () => {
       act(() => {
-        recordVaultPasskeyOutcome({ code: 'authorization_window_stalled' });
+        recordVaultPasskeyOutcome({ code: 'authorization_popup_blocked' });
       });
       return {
         ok: false,
         stage: 'before-create',
         reason: 'browser_fallback',
-        code: 'authorization_window_stalled',
+        code: 'authorization_popup_blocked',
       };
     });
 
@@ -1851,7 +1852,7 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     fireEvent.click(addBtn);
 
     // Settings re-renders immediately with the browser fallback note.
-    expect(await screen.findByText(zh.vaults.settings.passkey.changeDialog.browserNote)).toBeTruthy();
+    expect(await screen.findByText(zh.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeTruthy();
     expect(openVaultsInBrowser).not.toHaveBeenCalled();
 
     // Next click hands off directly to the browser without retrying in-app.

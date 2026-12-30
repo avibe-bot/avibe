@@ -1,11 +1,10 @@
 // @vitest-environment jsdom
 
-import { webcrypto } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18next from 'i18next';
 
 import { VaultSandboxClient, authorizationWindowFeatures, openVaultAuthorizationWindow, resetVaultSandboxClient } from './vaultSandboxClient';
-import { releaseResponse, sandboxMessage, stubBlankPopup, stubReleaseFetch } from './__fixtures__/vaultSandboxTransport';
+import { sandboxMessage, stubBlankPopup, stubReleaseFetch } from './__fixtures__/vaultSandboxTransport';
 import {
   VAULT_SANDBOX_EXPECTED_BUILD_HASH,
   VAULT_SANDBOX_IFRAME_URL,
@@ -1658,105 +1657,32 @@ describe('VaultAuthorizationWindow cold reload via about:blank', () => {
   );
 });
 
-describe('VaultSandboxClient 10s about:blank stalled-window watchdog', () => {
+describe('VaultSandboxClient slow browser popup navigation', () => {
   afterEach(() => {
     vi.useRealTimers();
     resetVaultSandboxClient();
-    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
-    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_VAULT_PASSKEY__');
   });
 
-  function makeWatchdogPopup(opts: { stallOnBlank: boolean }) {
+  it('allows an ordinary browser popup that takes 12s to leave about:blank and pair to succeed cleanly without closing at 10s', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    stubReleaseFetch();
+
     let crossOrigin = false;
-    const replace = vi.fn((target: string) => {
-      if (!opts.stallOnBlank && target.startsWith(VAULT_SANDBOX_ORIGIN)) {
-        crossOrigin = true;
-      }
-    });
-    const location = {
-      replace,
-      get href(): string {
-        if (crossOrigin) throw new DOMException('Blocked cross-origin frame', 'SecurityError');
-        return 'about:blank';
-      },
-    };
+    const replace = vi.fn();
     const popup = {
       closed: false,
-      location,
+      location: {
+        replace,
+        get href(): string {
+          if (crossOrigin) throw new DOMException('Blocked cross-origin frame', 'SecurityError');
+          return 'about:blank';
+        },
+      },
       close: vi.fn(function () {
         popup.closed = true;
       }),
     };
     vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
-    return { popup, replace };
-  }
-
-  it('rejects a popup stuck on about:blank at 10s with authorization_window_stalled, closes it, and triggers Desktop fallback on 1st occurrence', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
-    vi.resetModules();
-    (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
-    (window as unknown as { __AVIBE_DESKTOP_VAULT_PASSKEY__?: boolean }).__AVIBE_DESKTOP_VAULT_PASSKEY__ = true;
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url.startsWith('/api/vault/')) return new Response('{}', { status: 200 });
-      return releaseResponse(url);
-    }));
-    vi.stubGlobal('isSecureContext', true);
-    vi.stubGlobal('crypto', webcrypto);
-
-    const clientMod = await import('./vaultSandboxClient');
-    const handoffMod = await import('./vaultBrowserHandoff');
-    const { popup, replace } = makeWatchdogPopup({ stallOnBlank: true });
-
-    const iframe = document.createElement('iframe');
-    document.body.appendChild(iframe);
-    const instance = Object.create(clientMod.VaultSandboxClient.prototype) as TestVaultSandboxClient;
-    Object.assign(instance, {
-      iframe,
-      backdrop: null,
-      pending: new Map(),
-      readyPromise: Promise.resolve({}),
-      handshaken: true,
-      modalVisible: false,
-      interactiveRequests: new Set(),
-      surfaceRefreshTimer: null,
-    });
-    const postMessage = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => undefined);
-
-    const authorization = clientMod.openVaultAuthorizationWindow('passkey_change')!;
-    const settled = vi.fn();
-    const pending = instance.request(
-      'authorizePasskeyRotate',
-      {},
-      { interactive: true, authorizationWindow: authorization.id, timeoutMs: 5 * 60_000 },
-    );
-    pending.then((value) => settled({ value }), (error: unknown) => settled({ error }));
-
-    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
-    expect(replace).toHaveBeenCalledTimes(1);
-
-    // Just before 10s, the popup has not stalled yet.
-    await vi.advanceTimersByTimeAsync(9_750);
-    expect(settled).not.toHaveBeenCalled();
-    expect(popup.closed).toBe(false);
-    expect(handoffMod.vaultPasskeyHandoff()).toBeNull();
-
-    // At 10s, watchdog closes the popup, rejects early with authorization_window_stalled, and trips Desktop fallback.
-    await vi.advanceTimersByTimeAsync(300);
-    expect(popup.close).toHaveBeenCalledTimes(1);
-    expect(popup.closed).toBe(true);
-    expect(settled).toHaveBeenCalledWith({
-      error: expect.objectContaining({ code: 'authorization_window_stalled' }),
-    });
-    expect(handoffMod.vaultPasskeyHandoff()).toBe('fallback');
-    expect(handoffMod.isVaultPasskeyFallback(settled.mock.calls[0][0].error)).toBe(true);
-    iframe.remove();
-  });
-
-  it('disarms the 10s watchdog once the popup commits cross-origin so long ceremonies never time out at 10s', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
-    stubReleaseFetch();
-    const { popup, replace } = makeWatchdogPopup({ stallOnBlank: false });
 
     const iframe = document.createElement('iframe');
     document.body.appendChild(iframe);
@@ -1785,67 +1711,22 @@ describe('VaultSandboxClient 10s about:blank stalled-window watchdog', () => {
     await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
     expect(replace).toHaveBeenCalledTimes(1);
 
-    // Advance well past 10s (60s Touch ID / 1Password ceremony): popup remains open and pending.
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(settled).not.toHaveBeenCalled();
+    // Popup remains on same-origin about:blank for 12s on a slow connection: must NOT close or reject at 10s.
+    await vi.advanceTimersByTimeAsync(12_000);
     expect(popup.closed).toBe(false);
+    expect(popup.close).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
 
+    // At 12s the popup finally leaves about:blank, pairs cross-origin, and completes the ceremony.
+    crossOrigin = true;
     const [wire] = postMessage.mock.calls[0];
     const req = instance.pending.get((wire as { id: string }).id)!;
     window.clearTimeout(req.timer);
     req.resolve({ ok: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(settled).toHaveBeenCalledWith({ value: { ok: true } });
+
     authorization.close();
-    iframe.remove();
-  });
-
-  it('preserves authorization_window_stalled and triggers Desktop fallback even when the popup stalls before the RPC reaches send()', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
-    vi.resetModules();
-    (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
-    (window as unknown as { __AVIBE_DESKTOP_VAULT_PASSKEY__?: boolean }).__AVIBE_DESKTOP_VAULT_PASSKEY__ = true;
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url.startsWith('/api/vault/')) return new Response('{}', { status: 200 });
-      return releaseResponse(url);
-    }));
-    vi.stubGlobal('isSecureContext', true);
-    vi.stubGlobal('crypto', webcrypto);
-
-    const clientMod = await import('./vaultSandboxClient');
-    const handoffMod = await import('./vaultBrowserHandoff');
-    const { popup, replace } = makeWatchdogPopup({ stallOnBlank: true });
-
-    const iframe = document.createElement('iframe');
-    document.body.appendChild(iframe);
-    const instance = Object.create(clientMod.VaultSandboxClient.prototype) as TestVaultSandboxClient;
-    Object.assign(instance, {
-      iframe,
-      backdrop: null,
-      pending: new Map(),
-      readyPromise: Promise.resolve({}),
-      handshaken: true,
-      modalVisible: false,
-      interactiveRequests: new Set(),
-      surfaceRefreshTimer: null,
-    });
-
-    // Reserve the popup, let integrity verification navigate it, then stall for 10s BEFORE
-    // request()/send() is ever called (simulating a slow /begin or initial sandbox handshake).
-    const authorization = clientMod.openVaultAuthorizationWindow('passkey_change')!;
-    await vi.waitFor(() => expect(replace).toHaveBeenCalledTimes(1));
-    await vi.advanceTimersByTimeAsync(10_050);
-    expect(popup.closed).toBe(true);
-
-    // When the caller finally dispatches the RPC, it observes authorization_window_stalled
-    // (NOT sandbox_reset) and trips Desktop fallback on the 1st occurrence.
-    const err = await instance
-      .request('authorizePasskeyRotate', {}, { interactive: true, authorizationWindow: authorization.id })
-      .catch((caught: unknown) => caught);
-    expect(err).toMatchObject({ code: 'authorization_window_stalled' });
-    expect(handoffMod.vaultPasskeyHandoff()).toBe('fallback');
-    expect(handoffMod.isVaultPasskeyFallback(err)).toBe(true);
     iframe.remove();
   });
 });

@@ -989,6 +989,7 @@ export const VaultSettingsDialog: React.FC<{
             error={changeError}
             entryIssue={nonDesktopEntryIssue}
             browserHandoff={needsBrowserForChange}
+            passkeyHandoff={passkeyHandoff}
             prfFallback={prfFallback}
             onOpenInBrowser={() => openVaultsInBrowser({ kind: 'passkey-change' })}
             onCancel={() => {
