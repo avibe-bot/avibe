@@ -8608,6 +8608,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             self.recovery.release(source.id, target, generation)
         return event_reason, persisted
 
+    def _has_ready_backup(self, resolved: ResolvedInvocation) -> bool:
+        """Whether the next request like this one could run through the Hub on another Source right now."""
+
+        _config, resolution = self._inspect_terminal_chain(
+            backend=resolved.backend, model_id=resolved.requested_model_id, reasoning_effort=resolved.routing_effort,
+        )
+        return any(
+            hop.runnable and hop.source is not None and hop.source.supply_channel == "hub"
+            and hop.source_id != resolved.source_id
+            for hop in resolution.inspected_hops
+        )
+
     def _inspect_terminal_chain(
         self,
         *,
@@ -9066,9 +9078,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 None,
             )
             if source is not None:
+                rest = decision
+                if outcome.dropped_stream and self._has_ready_backup(resolved):
+                    # Left without a rest, a Source that cuts every answer would never give way to it.
+                    rest = replace(
+                        decision, cooldown_seconds=RETRY_DELAYS["server_error"][0], retry_delays=None, write_health=True,
+                    )
                 _reason, source_transition_persisted = await self._settle_fallback_source(
                     source,
-                    decision,
+                    rest,
                     backend=resolved.backend,
                     model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
                     settlement_generation=resolved.settlement_generation,

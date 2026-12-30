@@ -50,6 +50,46 @@ async def test_a_dropped_answer_never_rests_its_source(tmp_path, drop):
     assert calls == 4 and clock.delays == []
 
 
+async def test_a_source_that_cuts_every_answer_gives_way_to_a_backup(tmp_path):
+    """MH-RETRY-DROP-001: with another Source ready, the request after the cut goes there at once."""
+    sources = [_source("src_exact001", "First"), _source("src_spare001", "Backup")]
+    service, clock, models = configured_service(tmp_path, sources=sources)
+    asked = []
+
+    async def respond(request):
+        asked.append((await request.json())["model"])  # The engine is asked for each Source by a name of its own.
+        return stream(TEXT + DROPS["cpa-error"] if asked[-1] == asked[0] else WHOLE)
+
+    async with loopback_engine(tmp_path, service, respond):
+        async with gateway_client(service, "codex", models["codex"]) as (_, client, url, headers):
+            answers = [(await ask(client, url, headers))[1] for _ in range(4)]
+    assert answers == [TEXT + DROPS["cpa-error"], WHOLE, WHOLE, WHOLE] and clock.delays == []
+
+
+@pytest.mark.parametrize("second", ["own-sign-in", "cuts-too"])
+async def test_a_backup_that_cannot_answer_brings_no_wait_back(tmp_path, second):
+    """MH-RETRY-DROP-001: a program's own sign-in is out of the Hub's reach; of two that cut, the last stands alone."""
+    channel = "native_cli" if second == "own-sign-in" else "hub"
+    sources = [_source("src_exact001", "First"), _source("src_spare001", "Second", channel=channel)]
+    service, clock, models = configured_service(tmp_path, sources=sources)
+    asked = []
+
+    async def respond(request):
+        asked.append((await request.json())["model"])
+        return stream(TEXT + DROPS["cpa-error"])
+
+    async with loopback_engine(tmp_path, service, respond):
+        if channel == "native_cli":  # The loopback engine gave every Source a key; an own sign-in has none.
+            config = service.store.load()
+            config.sources[1].credential_ref = None
+            service.store.save(config)
+        async with gateway_client(service, "codex", models["codex"]) as (_, client, url, headers):
+            for _ in range(4):
+                assert await ask(client, url, headers) == (200, TEXT + DROPS["cpa-error"])
+    assert len(asked) == 4 and clock.delays == []
+    assert len(set(asked)) == (1 if second == "own-sign-in" else 2)
+
+
 async def test_a_dropped_answer_does_not_hold_the_other_chats(tmp_path):
     """MH-RETRY-DROP-001: one chat thinks on its second try; another asks the same Source meanwhile."""
     service, clock, models = configured_service(tmp_path)
