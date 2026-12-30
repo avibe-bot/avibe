@@ -668,6 +668,16 @@ scenarios:
     reason: The commands and the waiting half run as processes of their own, through the real parser, claim, journal, publication and notice. A stranger's confirmation is declined and named nowhere. Peers are avibe.bot, the tunnel and the start of the service.
     supporting_tests:
       - tests/test_remote_login_agent.py
+  - id: AUTH-SETUP-964
+    name: A server goes into an organisation without a key, and a lost answer is followed by a new link
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_remote_login_scenario.py::test_a_server_goes_into_an_organisation_although_the_first_answer_is_lost
+    reason: Real processes, parser, claim, journal and publication as in AUTH-SETUP-963. avibe.bot answers with an ordinary pairing key; its first redemption is taken and never answered. The choice itself is made at avibe.bot and tested there.
+    supporting_tests:
+      - tests/test_remote_login_choices.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered
