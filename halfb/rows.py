@@ -156,12 +156,13 @@ def matter(s):
     def ask(sid, case, words=""):
         s.say(sid, f"CASE-{case} {words}".strip())
 
-    def open_still(name, words, calm=6):
+    def open_still(name, words, calm=6, times=0):
         time.sleep(calm)
         h = hand(room)
         must(h.get("quote", (0, 1))[1] is None, f"{name}: the matter is open {h}")
         must(not woken(waiter) and "cards" in standing(waiter), f"{name}: who waits is not woken and still waits ({woken(waiter)}, {standing(waiter)})")
-        must(sum(words in t for t in told(room)) <= 1, f"{name}: nothing is told twice")
+        n = sum(words in t for t in told(room))
+        must(n == times, f"{name}: {words!r} was told him {n} times, {times} is right")
         no_slip(name)
 
     def no_slip(name):
@@ -193,7 +194,7 @@ def matter(s):
     ask(second, "M-WAITB")
     s.until(lambda: standing(waiter) == ["cards"] and standing(second) == ["list"], 60, "both wait")
     s.idle(waiter), s.idle(second)
-    open_still("at the start", "The offer is begun.", 1)
+    open_still("at the start", "The offer is begun.", 1, 1)
 
     def press(name, case, when):
         since = len(tape.SEEN)
@@ -224,7 +225,7 @@ def matter(s):
         s.until(lambda: len(tape.SEEN) > since + 1, 120, f"{name}: the Turn goes on")
         s.idle(room, 120)
         print("      steps", steps(since), "| turns", s.rows("SELECT state, terminal_outcome, settled_by FROM session_turns WHERE session_id=? ORDER BY created_at DESC LIMIT 2", room), flush=True)
-        open_still(name, "It never says this.")
+        open_still(name, "Still at it.", times=2 if hard else 1)
 
     name, since = "RESTART while the slip is written", len(tape.SEEN)
     tape.PACE[0] = 0.03
@@ -242,7 +243,7 @@ def matter(s):
     must(told(second).count("It is done, go ahead.") == 1 and not standing(second), f"{name}: who waited told his user once {told(second)}")
     must(sum("The prices are in." in t for t in told(room)) == 1, f"{name}: the partner told him once")
     print("      steps", steps(since), flush=True)
-    open_still(name + ", the other matter", "It never says this.")
+    open_still(name + ", the other matter", "The prices are in.", times=1)
 
     name = "an ordinary end"
     ask(room, "M-END")
