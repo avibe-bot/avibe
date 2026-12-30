@@ -303,7 +303,7 @@ def _whole(conn, book, uid, strangers) -> dict:
     if any(conn.execute(query.where(c.id == uid)).first() for box in ("all", "junk") for _, query in _sources(book.scope, box, None, None, strangers)):
         if row := conn.execute(select(c.outside, c.enclosed, sending.c.files_json).outerjoin(sending, sending.c.row_id == c.id).where(c.id == uid)).first():
             if row.outside or row.files_json:
-                return json.loads(row.outside or "{}") or dict(files=json.loads(row.files_json))
+                return json.loads(row.outside or "{}") or dict(files=json.loads(row.files_json or "[]"))
             return dict(files=mail_comes_down.stored(row.enclosed), enclosed=bool(row.enclosed))
     raise MailError("changed")
 

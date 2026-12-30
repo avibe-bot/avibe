@@ -124,7 +124,7 @@ def mail_failure_notice_text(count: int, unfetched: int = 0) -> str:
     verb = "was" if count == 1 else "were"
     said = [f"{count} {noun} you sent {verb} not delivered, or that is not certain."] if count else []
     if unfetched:
-        said.append(f"Files of {unfetched} {'letter' if unfetched == 1 else 'letters'} you sent: avibe.bot has not heard within seven days that they arrived, and has deleted them there.")
+        said.append(f"avibe.bot has not heard within seven days that the files of {unfetched} {'letter' if unfetched == 1 else 'letters'} you sent arrived, and has deleted those files there.")
     return " ".join([*said, "`vibe outbox` shows which."])
 
 

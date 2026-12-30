@@ -262,12 +262,16 @@ _LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no lon
           "again": "cannot be opened here any more; its sender has to send it again", "program": "a program from somebody who is not in your user's contacts, so it is not brought here"}
 
 
+#: Why nothing moves, on either way: which of these it is, is not known here.
+_HELD_UP = "because avibe.bot cannot be reached, or other files {} first, or this computer asks your user for something on its screen"
+
+
 def _how(file: dict[str, Any]) -> str:
     said = _LATER[file["state"]]
     if file["state"] == "coming" and type(file.get("here")) is int and type(file.get("size")) is int and file["here"] > 0:
         said = f"{said}, {min(99, 100 * file['here'] // max(1, file['size']))}%"
     if file.get("rests") is True:
-        said += "; nothing has come for some minutes, it goes on by itself"
+        said += f"; nothing has come for some minutes, {_HELD_UP.format('come')}; after that it goes on by itself"
     if file["state"] == "no_room":
         return f"{said}: {_size(file.get('need'))} more have to be free, then it comes by itself. Tell your user"
     return f"{said}; there was no room for it here in time" if file.get("no_room") is True else said
@@ -281,7 +285,7 @@ def _later(later: list[dict[str, Any]], until: Any, number: int) -> list[str]:
         return []
     lines = ["files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_how(f)}" for f in later)]
     if any(f["state"] in ("waits", "coming", "no_room") for f in later):
-        lines.append(f"`vibe inbox fetch {number}` brings what still waits, and waits for what is on its way, until {_local_time(until)}.")
+        lines.append(f"`vibe inbox fetch {number}` brings what still waits, and shows how far the rest is. They can be had until {_local_time(until)}.")
     return lines
 
 
@@ -304,7 +308,8 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
     return lines
 
 
-#: Why the files of a letter rest just now. All of it passes without anybody's doing, but for a Keychain that asks, one of the cases of the last.
+#: Why the files of a letter rest just now. All of it passes without anybody's doing, but for a Keychain that asks, one of the cases of the last, and a store
+#: that this version does not know.
 _RESTS = {
     "day_full": "what may go up in one day is used up",
     "account_full": "your user's account has as much waiting at avibe.bot as it may",
@@ -313,9 +318,12 @@ _RESTS = {
     "too_many_letters": "too many letters with files are on their way at once",
     "too_slow": "the connection is too slow",
     "store_refuses": "the store at avibe.bot does not take them now",
-    "store_unknown": "the store at avibe.bot does not take them now",
-    "not_now": "nothing has gone up for some minutes, because there is no connection, or other files go first, or this computer asks your user for something on its screen",
+    "store_unknown": "this version of Avibe does not know the place where avibe.bot takes files now; an update may help. Tell your user",
+    "not_now": f"nothing has gone up for some minutes, {_HELD_UP.format('go')}",
 }
+
+
+_AFTER = {"not_now": " after that", "store_unknown": " once it does"}
 
 
 def _going_up(up: dict[str, Any]) -> str:
@@ -326,7 +334,7 @@ def _going_up(up: dict[str, Any]) -> str:
     if why == "no_such_file":
         said = f"its files stopped at {at}: {_quote_subject(str(up.get('name') or ''))} is not where it was. Once it is back there, or its disk is connected, they go on by themselves."
     elif why:
-        said = f"its files stopped at {at}{': ' + _RESTS[why] if why in _RESTS else ''}. They go on by themselves{' after that' if why == 'not_now' else ', there is nothing to do'}."
+        said = f"its files stopped at {at}{': ' + _RESTS[why] if why in _RESTS else ''}. They go on by themselves{_AFTER.get(why, ', there is nothing to do')}."
     else:
         said = f"its files go to avibe.bot first, {at} so far. Then the letter goes by itself."
     return f"Not sent yet: {said}" + (f" If they are not all there by {_local_time(up['until'])}, it is not sent." if up.get("until") else "")
@@ -338,12 +346,13 @@ def _letter_reason(item: dict[str, Any]) -> str | None:
     up, names = item.get("up") or {}, [_quote_subject(str(name)) for name in item.get("unfetched") or ()]
     if up and not up.get("ended"):
         return _going_up(up)
-    if names:
+    if names and item.get("state") != "not_delivered":  # That it did not arrive is said, and says it of its files too.
         more = f" and {len(names) - 5} more" if len(names) > 5 else ""
         it = "it" if len(names) == 1 else "them"
         # What avibe.bot knows is that nobody said "it is here". A line that broke at that very moment is no proof that it is not.
         lost = (f"avibe.bot has not heard within seven days that {', '.join(names[:5])}{more} arrived, and has deleted {it} there. "
-                f"Ask whether they have {it} before you send {it} again.")
+                + ("The letter itself still waits there. " if item.get("state") == "waiting" else "")
+                + f"Ask whether they have {it} before you send {it} again.")
         return " ".join(filter(None, (_outcome_reason(item), lost)))
     said = _outcome_reason(item)
     return f"{said} The file: {_quote_subject(str(up['name']))}." if said and up.get("name") else said
@@ -601,7 +610,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         if time.monotonic() + _WAIT_STEP > until:
             if seen and not away:
                 sys.stdout.write("\n".join(_later(seen["later"], seen["until"], _pos(seen["number"]))) + "\n")
-            large = not away and sum(f["size"] for f in seen["later"] if f["state"] in _UNDER_WAY) > 50_000_000
+            large = not away and sum(f["size"] for f in seen["later"] if f["state"] == "coming") > 50_000_000  # One without room comes only once somebody has made some.
             hint = f" They keep coming without you. To be woken when they are here: vibe watch add -- vibe inbox fetch {args.address}" if large else ""
             sys.stderr.write(f"{away or 'Not all of them yet.'}{hint}\n")
             return 75

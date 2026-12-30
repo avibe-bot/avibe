@@ -43,6 +43,12 @@ def test_mail_failure_notice_text_exact_bytes(count: int, expected: str) -> None
     assert mail_failure_notice_text(count) == expected
 
 
+def test_the_notice_of_files_says_of_the_files_and_not_of_the_letters_that_nobody_heard() -> None:
+    files = "avibe.bot has not heard within seven days that the files of {} you sent arrived, and has deleted those files there. `vibe outbox` shows which."
+    assert mail_failure_notice_text(0, 1) == files.format("1 letter")
+    assert mail_failure_notice_text(2, 1) == "2 letters you sent were not delivered, or that is not certain. " + files.format("1 letter")
+
+
 def test_mail_trigger_renders_harness_mail_label_and_notice() -> None:
     spec = {
         "task_trigger_kind": "mail",

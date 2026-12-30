@@ -934,13 +934,14 @@ class PeerMailStore:
                 self._keep_collecting(conn, letter_id, datetime.fromisoformat(left) + timedelta(days=8))
 
     def unfetched(self, letter_id: str, ns: tuple[int, ...]) -> None:
-        """Its partner hears once which files nobody has said to have. Nothing ever says that somebody did."""
+        """Its partner hears once which files nobody has said to have. Nothing ever says that somebody did. Of a letter that was not delivered it has
+        heard already: avibe.bot keeps those files their seven days all the same."""
         with self.store._connection(write=True, durable=True) as conn:
-            row = conn.execute(select(letters.c.id, letters.c.enclosed).join(outbox, outbox.c.row_id == letters.c.id).where(
+            row = conn.execute(select(letters.c.id, letters.c.enclosed, outbox.c.state, outbox.c.reason).join(outbox, outbox.c.row_id == letters.c.id).where(
                 outbox.c.letter_id == letter_id, *(outbox.c[key] == value for key, value in asdict(self.binding).items()))).first()
             facts = json.loads(row.enclosed or "{}") if row else {}
             ns = [n for n in ns if n < len(facts.get("files", ()))]
-            if not ns or "unfetched" in facts:
+            if not ns or "unfetched" in facts or row.state == "failed" and row.reason not in mail.UNCERTAIN:
                 return
             conn.execute(letters.update().where(letters.c.id == row.id).values(enclosed=json.dumps(facts | dict(unfetched=ns), ensure_ascii=False)))
             mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id, letters.c.date).where(letters.c.id == row.id), failed_at=mail._now().isoformat())

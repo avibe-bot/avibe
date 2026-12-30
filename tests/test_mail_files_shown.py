@@ -202,7 +202,9 @@ def test_what_comes_and_does_not_move_says_so_too(down, small):
         os.utime(path, (past, past))
     homes.relay.advance(310)
     file, = down.states()["later"]
-    assert file["rests"] is True and cli_box._how(file) == "on its way, 50%; nothing has come for some minutes, it goes on by itself"
+    assert file["rests"] is True and cli_box._how(file) == (
+        "on its way, 50%; nothing has come for some minutes, because avibe.bot cannot be reached, or other files come first, or this computer asks your user for "
+        "something on its screen; after that it goes on by itself")
     assert _thread(homes, "Two", uid)["later"][0]["rests"] is True
     down.run(steps=1)  # The next piece ends it.
     file, = down.states()["later"]
@@ -219,6 +221,8 @@ def test_every_reason_for_a_rest_has_its_words(up, shell, small):
     up.run()
     assert "its files stopped at 0% of 98 KB: as much already waits at avibe.bot for that Avibe as may. They go on by themselves, there is nothing to do." in shell("One", "outbox")[1]
     assert cli_box._going_up(dict(gone=1, size=4, why="of a later version")) == "Not sent yet: its files stopped at 25% of 4 B. They go on by themselves, there is nothing to do."
+    newer = cli_box._going_up(dict(gone=1, size=4, why="store_unknown"))
+    assert "an update may help. Tell your user. They go on by themselves once it does." in newer and "nothing to do" not in newer
     assert ", 99% of 4 B so far" in cli_box._going_up(dict(gone=4, size=4))  # All of it is only there when avibe.bot has said so.
 
 
@@ -227,6 +231,32 @@ def test_a_letter_that_may_not_have_arrived_keeps_that_reason_beside_its_files()
 
     said = _letter_reason(dict(letter=True, address="bob@two", state="not_certain", reason="expired", unfetched=["a.pdf"]))
     assert said.startswith("Not confirmed within 14 days") and said.endswith("Ask whether they have it before you send it again.")
+
+
+def test_what_is_said_of_its_files_fits_what_became_of_the_letter():
+    from vibe.cli_box import _letter_reason
+
+    of = lambda state, reason=None: _letter_reason(dict(letter=True, address="bob@two", state=state, reason=reason, unfetched=["a.pdf"])) or ""  # noqa: E731
+    assert "has not heard" in of("delivered") and "still waits" not in of("delivered")
+    assert "The letter itself still waits there. Ask whether they have it" in of("waiting")
+    assert of("not_delivered", "refused").startswith("Not delivered: bob@two") and "has not heard" not in of("not_delivered", "refused")
+
+
+def test_of_a_letter_that_was_refused_nobody_hears_twice(up, shell, small):
+    """avibe.bot keeps its files their seven days all the same, and then says that nobody fetched them."""
+    from core import mail_failures
+
+    letter = up.write(("film.mov", _data(small)), to="nobody")
+    up.run()
+    homes = up.homes  # noqa: F811
+    homes.tick("One"), homes.tick("Two"), homes.tick("One")
+    count = lambda: mail_failures.count(homes.services["One"].engine.connect(), "alice")  # noqa: E731
+    assert homes.outcome("One", letter.letter_id) == "refused" and count() == 1
+    assert "Not delivered: nobody@two" in shell("One", "outbox")[1] and count() == 0
+    homes.relay.advance(7 * 86_400 + 600)
+    up.over = True
+    homes.tick("One")
+    assert count() == 0 and "has not heard" not in shell("One", "outbox", "--all")[1]
 
 
 def test_what_nobody_fetched_is_told_once_and_by_a_letter_that_has_long_arrived(down, shell, small):
