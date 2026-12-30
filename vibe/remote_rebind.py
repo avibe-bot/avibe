@@ -12,6 +12,7 @@ open and the account and domain avibe.bot reports for the person to accept.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import os
 import re
@@ -20,6 +21,8 @@ from textwrap import indent
 from urllib.parse import urlsplit
 
 COMMAND = "  vibe remote rebind"
+#: The link step leaves an unbound computer: its way on is the command that binds one.
+LOGIN = "  vibe remote login"
 
 TEXT = {
     "not_interactive": (
@@ -156,16 +159,18 @@ TEXT = {
         "To continue that same attempt:\n" + COMMAND
     ),
     "link_intro": (
-        "Bind this computer\n"
+        "Connect this computer to your avibe.bot account (\"bind\" it), so that you can\n"
+        "open its Avibe from your phone or another computer.\n"
         "\n"
-        "Open a link on any device, sign in to avibe.bot and name this computer's Avibe\n"
-        "there. This terminal then shows the account and the domain and asks you to\n"
-        "accept them. Nothing is bound before that."
+        "You will get a link. Open it on any device, sign in and choose a name. Then come\n"
+        "back here: this terminal shows the account and the domain and asks you to confirm.\n"
+        "Nothing is bound before that."
     ),
     "link_show": (
-        "Open this link:\n"
+        "Open this link on your phone or any other device, within 15 minutes:\n"
         "  {url}\n"
-        "Waiting for it to be approved on avibe.bot. Ctrl+C stops."
+        "If you type it, keep the capital letters.\n"
+        "Waiting for you to finish there. Ctrl+C stops."
     ),
     "link_confirm": (
         "avibe.bot reports that this request was approved by:\n"
@@ -176,17 +181,21 @@ TEXT = {
         "expect, answer no."
     ),
     "link_question": "Bind this computer to this account at this domain? [y/N] ",
+    "link_accepted": (
+        "Binding this computer and starting the tunnel. The first time, this also\n"
+        "downloads the tunnel program."
+    ),
     "bound": "Bound. This computer's Avibe is at https://{host}, owned by {email}.",
     "bound_sign_in": "Sign in at that address on your other devices.",
     "tunnel_not_running": "The tunnel is not running yet. Start it with:\n  vibe remote start",
     "remote_disabled": "Remote access is disabled in this computer's settings and stays disabled.",
-    "link_declined": "Not bound. You answered no, so nothing was bound. To try again:\n" + COMMAND,
-    "link_stopped": "Stopped. Nothing was bound; this computer is not bound. To continue:\n" + COMMAND,
+    "link_declined": "Not bound: the answer was not yes, so nothing was bound. To try again:\n" + LOGIN,
+    "link_stopped": "Stopped. Nothing was bound; this computer is not bound. To continue:\n" + LOGIN,
     "link_stopped_after_accept": (
         "Stopped after you accepted. This computer is not bound. avibe.bot may have\n"
-        "recorded the request. Run this and approve once more:\n" + COMMAND
+        "recorded the request. Run this and approve once more:\n" + LOGIN
     ),
-    "link_expired": "The link expired before it was approved. Nothing was bound. For a new link:\n" + COMMAND,
+    "link_expired": "The link expired before it was approved. Nothing was bound. For a new link:\n" + LOGIN,
     "already_bound": "This computer is already bound. Nothing changed.",
     "name_back": (
         "Taking the old name back\n"
@@ -223,17 +232,27 @@ TEXT = {
         "access."
     ),
     "offer_new": "If you cannot do that, this computer can be bound as a new computer instead.",
+    "new_elsewhere": (
+        "If you cannot do that, this computer can be bound as a new computer. This shows\n"
+        "what that costs, and asks first:\n" + COMMAND
+    ),
+    "bound_stopped": (
+        "Stopped before Avibe and its tunnel were started, so the address may not open\n"
+        "yet. Start them with:\n"
+        "  vibe start\n"
+        "  vibe remote start"
+    ),
     "unreachable": (
         "avibe.bot could not be reached, so nothing was bound. Check this computer's\n"
-        "network, then run:\n" + COMMAND
+        "network, then run:\n" + LOGIN
     ),
     "rate_limited": (
         "avibe.bot asked this computer to wait, so nothing was bound. Wait {seconds}\n"
-        "seconds, then run:\n" + COMMAND
+        "seconds, then run:\n" + LOGIN
     ),
     "reply_lost": (
         "The reply from avibe.bot was lost after you accepted, and it cannot be asked\n"
-        "for again. This computer is not bound. Run this and approve once more:\n" + COMMAND
+        "for again. This computer is not bound. Run this and approve once more:\n" + LOGIN
     ),
     "claim_in_progress": (
         "Another request to bind this computer is already open, in Avibe on this\n"
@@ -242,7 +261,7 @@ TEXT = {
     ),
     "name_taken": (
         "This name is already registered. Nothing was bound.\n"
-        "Run this and choose another:\n" + COMMAND
+        "Run this and choose another:\n" + LOGIN
     ),
     # The address is the account that confirmed the refusal at avibe.bot, never the Owner's.
     # A computer that was bound before takes a claim only from a browser at its own address
@@ -258,14 +277,14 @@ TEXT = {
     ),
     "refused_unexplained": (
         "avibe.bot refused this request and gave no reason. Nothing was bound.\n"
-        "To try again:\n" + COMMAND
+        "To try again:\n" + LOGIN
     ),
     "binding_changed": (
         "This computer's binding changed while this was running. Nothing more was done\n"
         "here. To see where it stands now:\n" + COMMAND
     ),
     "link_failed": (
-        "avibe.bot did not complete this request. Nothing was bound. To try again:\n" + COMMAND + "\n"
+        "avibe.bot did not complete this request. Nothing was bound. To try again:\n" + LOGIN + "\n"
         "(code: {code})"
     ),
     "continue_attempt": (
@@ -528,15 +547,23 @@ TEXT.update({
 })
 
 
+def words(key: str) -> str:
+    """While ``vibe remote login`` sleeps, the way on after a link is the command that everybody has."""
+    from vibe import remote_login_release
+
+    return TEXT[key] if remote_login_release.awake() else TEXT[key].replace(LOGIN, COMMAND)
+
+
 def _say(key: str, **values) -> None:
-    print(TEXT[key].format(**values))
+    print(words(key).format(**values))
 
 
 def _interactive() -> bool:
+    from core.caller_context import started_by_avibe
     from vibe.authorization import current_invocation_authority
     from vibe.cli import _cli_invocation_authority
 
-    return (current_invocation_authority() is None and _cli_invocation_authority() is None
+    return (current_invocation_authority() is None and _cli_invocation_authority() is None and not started_by_avibe()
             and sys.stdin.isatty() and sys.stdout.isatty())
 
 
@@ -1058,7 +1085,8 @@ def _offer_keep_binding(view: dict) -> dict | None:
     return result
 
 
-def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, deleted: bool = False) -> int:
+def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, deleted: bool = False,
+          finish: Callable[[str, str], int] | None = None) -> int:
     from vibe import personal_claims
 
     accepted = False
@@ -1077,6 +1105,9 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
             print()
             return False
         accepted = answer.strip().lower() in ("y", "yes")
+        if accepted:
+            print()
+            print(TEXT["link_accepted"], flush=True)
         return accepted
 
     print()
@@ -1093,7 +1124,10 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
             _say("recovery_required")
         elif state in ("bound", "binding_rejected"):
             _say("continue_finished", url=_context().url)
-            return 0
+            if finish is None:
+                return 0
+            print()
+            _say("bound_stopped")
         else:
             _say("link_stopped_after_accept" if accepted else "link_stopped")
         return 1
@@ -1101,6 +1135,8 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     state, code = view.get("state"), str(view.get("code") or "")
     if state == "bound":
         _say("bound", host=view["hostname"], email=view["account"]["email"])
+        if finish is not None:
+            return finish(view["hostname"], view["account"]["email"])
         _say("bound_sign_in" if read_state()[1] else "tunnel_not_running")
         if not after_reset:
             print()
@@ -1134,6 +1170,9 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     if not may_offer_reset:
         if code in DAMAGED_CODES:
             _say("link_failed", code=code)
+        elif finish is not None:
+            print()
+            _say("new_elsewhere")
         return 1
     outcome = _offer_reset(ctx, intro=intro, bound=False)
     if outcome == "reset":

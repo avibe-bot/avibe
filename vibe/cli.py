@@ -14954,7 +14954,21 @@ def cmd_remote_pair(args):
     return _run_remote_pair(args, guided=False)
 
 
+def cmd_remote_login(args):
+    from vibe import remote_login, remote_login_release
+
+    if not remote_login_release.awake():
+        print("To turn on remote access, run:\n  vibe remote", file=sys.stderr)
+        return 2
+    return remote_login.run()
+
+
 def cmd_remote_setup(args):
+    """Bare `vibe remote`: the guided pairing. Awake, it finishes a saved pairing and otherwise signs in."""
+    from vibe import remote_access, remote_login_release
+
+    if remote_login_release.awake() and not remote_access.pending_pairing_record_exists():
+        return cmd_remote_login(args)
     return _run_remote_pair(args, guided=True)
 
 
@@ -17089,6 +17103,16 @@ def build_parser(*, account_browser: bool = False):
     remote_subparsers = remote_parser.add_subparsers(
         dest="remote_command",
         metavar="[command]",
+    )
+
+    from vibe.remote_login import TEXT as _login_text
+
+    # No ``help``: the list of commands does not name it while it sleeps.
+    remote_subparsers.add_parser(
+        "login",
+        description=_login_text["description"],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe remote login --help",
     )
 
     remote_pair_parser = remote_subparsers.add_parser(
@@ -19560,6 +19584,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "status"): "member",
     ("remote", "start"): "member",
     ("remote", "stop"): "member",
+    ("remote", "login"): "owner",
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
     ("remote", "reset"): "owner",
@@ -20143,6 +20168,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
     if args.command == "remote":
         if args.remote_command is None:
             sys.exit(cmd_remote_setup(args))
+        if args.remote_command == "login":
+            sys.exit(cmd_remote_login(args))
         if args.remote_command == "pair":
             sys.exit(cmd_remote_pair(args))
         if args.remote_command == "rebind":

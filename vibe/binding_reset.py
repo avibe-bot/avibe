@@ -450,12 +450,13 @@ def _released_reset_health(release, store, path):
 
 
 def _require_local_terminal():
+    from core.caller_context import started_by_avibe
     from vibe.authorization import current_invocation_authority
     from vibe.cli import _cli_invocation_authority
     from vibe.ui_request_context import has_request_context
 
     if (current_invocation_authority() is not None or has_request_context() or _cli_invocation_authority() is not None
-            or not sys.stdin.isatty() or not sys.stdout.isatty()):
+            or started_by_avibe() or not sys.stdin.isatty() or not sys.stdout.isatty()):
         raise ClaimError('local_operator_required')
 
 

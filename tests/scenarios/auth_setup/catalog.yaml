@@ -648,6 +648,16 @@ scenarios:
       - tests/test_remote_rebind_cli.py
       - tests/test_binding_reset.py
       - tests/test_binding_recovery.py
+  - id: AUTH-SETUP-962
+    name: A fresh server is bound by signing in at a link, only after the account shown is accepted at its terminal, and Avibe then runs
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_terminal_login_binds_a_fresh_server_with_one_yes
+    reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer changes nothing. Only avibe.bot, the connector and the service start are peers.
+    supporting_tests:
+      - tests/test_remote_login_cli.py
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered

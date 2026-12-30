@@ -440,6 +440,16 @@ def _origin_workspace_id(platform: str, payload: Mapping[str, object] | None) ->
     return None
 
 
+def started_by_avibe(env: Mapping[str, str] | None = None) -> bool:
+    """Whether Avibe started this process for an Agent, a Task or a Watch, with a Session of its own or without.
+
+    For what only a person may answer at a terminal: a terminal alone does not tell, an Agent can have one.
+    """
+
+    source = env if env is not None else os.environ
+    return any(_clean(source.get(name)) for name in (AVIBE_SESSION_ID_ENV, AVIBE_RUN_ID_ENV, AVIBE_CALLER_SOURCE_ENV))
+
+
 def caller_context_from_env(env: Mapping[str, str] | None = None) -> Optional[CallerContext]:
     """Resolve caller context from process env.
 
