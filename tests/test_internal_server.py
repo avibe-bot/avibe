@@ -1150,8 +1150,8 @@ def test_backend_auth_endpoint_rejects_invalid_shape():
     assert resp.json() == {"ok": False, "error": "model must be a string"}
 
 
-async def _dispatch_round_trip(body: dict) -> httpx.Response:
-    app = internal_server.create_app(_build_controller_double())
+async def _dispatch_round_trip(body: dict, *, app=None) -> httpx.Response:
+    app = app or internal_server.create_app(_build_controller_double())
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.post("/internal/dispatch_async", json=body)
@@ -1384,6 +1384,53 @@ def test_dispatch_forwards_session_routing_into_platform_specific(monkeypatch, t
     # self-anchor to their id.
     assert target.get("session_anchor") == session_id
     assert target.get("metadata", {}).get("fork_source_native_session_id") == "thread-source"
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_dispatch_readbacks_share_routing_connection_and_reuse_acceptance(monkeypatch, tmp_path, accepted):
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine, session = _create_test_session(tmp_path, native_id="dispatch_reads")
+    with engine.begin() as conn:
+        delivery = _reserve_submission(conn, scope_id=session["scope_id"], session_id=session["id"], text="hi")
+    controller = _build_controller_double()
+    app = internal_server.create_app(controller)
+    manager = controller.session_turns
+    submit = manager.submit
+    checkouts = []
+    phase = "routing"
+
+    def opened(conn):
+        if phase:
+            checkouts.append(phase)
+
+    async def run(_sid, context, _text, **kwargs):
+        if accepted:
+            _bind_test_native_start(engine, context)
+
+    async def observe_submit(*args, **kwargs):
+        nonlocal phase
+        # Count only the HTTP adapter's work, never the delivery owner's transactions.
+        phase = None
+        result = await submit(*args, **kwargs)
+        phase = "settlement"
+        return result
+
+    manager._run = run
+    manager.submit = observe_submit
+    event.listen(Engine, "engine_connect", opened)
+    try:
+        response = asyncio.run(_dispatch_round_trip({
+            "session_id": session["id"], "user_message_id": delivery["id"],
+        }, app=app))
+    finally:
+        event.remove(Engine, "engine_connect", opened)
+    assert response.status_code == 202
+    assert response.json()["delivery_state"] == ("accepted" if accepted else "claimed")
+    assert response.json()["message_id"] == (delivery["id"] if accepted else None)
+    assert checkouts == (["routing"] if accepted else ["routing", "settlement"])
 
 
 def test_dispatch_async_starts_turn_and_returns_202(monkeypatch, tmp_path):
@@ -1845,9 +1892,9 @@ def test_dispatch_async_restores_message_kind_from_reserved_delivery(
     dispatch_kinds: list[object] = []
     build_dispatch_payload = internal_server._build_dispatch_payload
 
-    async def observe_dispatch_payload(payload):
+    def observe_dispatch_payload(payload, *, conn):
         dispatch_kinds.append(payload.get("message_kind"))
-        return await build_dispatch_payload(payload)
+        return build_dispatch_payload(payload, conn=conn)
 
     monkeypatch.setattr(
         internal_server,
