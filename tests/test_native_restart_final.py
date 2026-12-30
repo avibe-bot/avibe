@@ -390,11 +390,10 @@ def test_recover_exact_completed_native_turn(isolated_state, tmp_path, monkeypat
 def test_recovered_claude_slip_uses_the_original_turn_marks(isolated_state, tmp_path, monkeypatch, told, prose):
     """Unlike live delivery, the new controller must rebuild the context before ending this Turn."""
     from core.controller import Controller
-    from storage import topic_list_setting, turn_speech
+    from storage import turn_speech
     from storage.db import create_sqlite_engine
 
     with create_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         turn_speech.set_every_session(conn, True)
         turn_speech.set_backend(conn, "claude", True)
         turn_speech.set_slip(conn, True)
