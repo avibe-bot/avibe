@@ -85,11 +85,14 @@ export const GatewayCard: FC<{
   const bad = phase === 'failed' || phase === 'unsupported';
   const progressMb = phase === 'installing' ? formatDownloadProgressMb(downloadProgress) : null;
   const stoppedDownload = phase === 'failed' && downloadStopped;
-  const statusLine = phase === 'installing' && progressMb !== null
-    ? t('onboarding.providers.gatewayInstallingProgress', progressMb)
+  const liveStatusLine = phase === 'installing'
+    ? t('onboarding.providers.gatewayInstalling')
     : stoppedDownload
       ? t('onboarding.providers.gatewayDownloadStopped')
       : t(PHASE_LINE[phase]);
+  const statusLine = phase === 'installing' && progressMb !== null
+    ? t('onboarding.providers.gatewayInstallingProgress', progressMb)
+    : liveStatusLine;
 
   return (
     <div
@@ -97,11 +100,12 @@ export const GatewayCard: FC<{
       data-state={phase}
       {...(bad && failedStep ? { 'data-failed-step': failedStep } : {})}
       {...(stoppedDownload ? { 'data-failure-kind': 'download-stopped' } : {})}
-      // The whole card is one status: a reader should hear what the gateway is
-      // doing, not a name and then, separately, a line that changed.
-      role="status"
-      aria-live="polite"
     >
+      {/* Announce phase transitions once without re-reading the changing MB count
+          to screen readers on every 2 s progress poll. */}
+      <span className="sr-only" role="status" aria-live="polite">
+        {`${t('onboarding.providers.gatewayName')} ${liveStatusLine}`}
+      </span>
       <span className="setup-gateway-name">{t('onboarding.providers.gatewayName')}</span>
       <span className="setup-gateway-tagline" {...(bad ? { 'data-tone': 'error' } : {})}>
         {busy && (

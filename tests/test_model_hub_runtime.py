@@ -1548,6 +1548,8 @@ def test_supervisor_status_reads_live_stager_download_progress_without_changing_
     partial.parent.mkdir(parents=True, exist_ok=True)
 
     lock_acquired = threading.Event()
+    rename_to_cache = threading.Event()
+    renamed_to_cache = threading.Event()
     release_lock = threading.Event()
     worker_errors: list[BaseException] = []
 
@@ -1557,6 +1559,9 @@ def test_supervisor_status_reads_live_stager_download_progress_without_changing_
         try:
             partial.write_bytes(b"x" * 2_500_000)
             lock_acquired.set()
+            assert rename_to_cache.wait(timeout=5)
+            partial.replace(_cached)
+            renamed_to_cache.set()
             assert release_lock.wait(timeout=5)
         except BaseException as exc:  # noqa: BLE001
             worker_errors.append(exc)
@@ -1581,12 +1586,26 @@ def test_supervisor_status_reads_live_stager_download_progress_without_changing_
             "downloaded_bytes": 2_500_000,
             "total_bytes": archive.size,
         }
+
+        # Once the partial archive is renamed into cache, unpacking/verification still
+        # holds the installer lock; progress must stay non-null (full size) so the
+        # setup card never flashes red during unpack.
+        rename_to_cache.set()
+        assert renamed_to_cache.wait(timeout=5)
+        unpacking = supervisor.status()
+        assert unpacking["status"]["health"] == "not_installed"
+        assert unpacking["status"]["download_progress"] == {
+            "downloaded_bytes": archive.size,
+            "total_bytes": archive.size,
+        }
+        validator.validate({"contract_version": 23, **unpacking})
     finally:
+        rename_to_cache.set()
         release_lock.set()
         worker.join(timeout=5)
     assert not worker_errors
 
-    # Once lock is released, stale partial file is not reported as active progress.
+    # Once lock is released, cached archive alone is not reported as active progress.
     after_release = supervisor.status()
     assert after_release["status"]["download_progress"] is None
     validator.validate({"contract_version": 23, **after_release})

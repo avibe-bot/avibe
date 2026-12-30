@@ -298,4 +298,53 @@ describe('Model Hub runtime pill', () => {
     expect(result.failedStep).toBe('install');
     expect(observed).toHaveLength(2);
   });
+
+  it('pauses active download polling while the document is hidden and resumes when visible', async () => {
+    vi.useFakeTimers();
+    const hadDocument = 'document' in globalThis;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const listeners = new Set<() => void>();
+    let visibility: DocumentVisibilityState = 'hidden';
+    const fakeDocument = {
+      get visibilityState() { return visibility; },
+      addEventListener: (_type: string, fn: () => void) => { listeners.add(fn); },
+      removeEventListener: (_type: string, fn: () => void) => { listeners.delete(fn); },
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: fakeDocument });
+    try {
+      const downloading: RuntimeDependency = {
+        ...runtime('not_installed'),
+        status: {
+          installed_version: null,
+          verified: false,
+          listening: null,
+          health: 'not_installed',
+          last_check: null,
+          download_progress: { downloaded_bytes: 12_000_000, total_bytes: 54_000_000 },
+        },
+      };
+      const ready = runtime('ok');
+      const api = {
+        installRuntime: vi.fn(),
+        startRuntime: vi.fn(),
+        getRuntimeStatus: vi.fn().mockResolvedValue(ready),
+      };
+      const pending = resumeInstallAndStartRuntime(api, downloading, vi.fn(), 50);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(api.getRuntimeStatus).not.toHaveBeenCalled();
+
+      visibility = 'visible';
+      for (const listener of listeners) listener();
+      const result = await pending;
+      expect(api.getRuntimeStatus).toHaveBeenCalledOnce();
+      expect(result.failedStep).toBeNull();
+      expect(result.runtime).toEqual(ready);
+      expect(listeners.size).toBe(0);
+    } finally {
+      if (hadDocument) Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: originalDocument });
+      else delete (globalThis as { document?: unknown }).document;
+      vi.useRealTimers();
+    }
+  });
 });

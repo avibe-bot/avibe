@@ -38,6 +38,7 @@ import {
   resumeInstallAndStartRuntime,
   runtimeDownloadStopped,
   runtimeIsRunning,
+  runtimeNeedsDownload,
 } from '@/components/settings/models/runtimeLifecycle';
 import type { AgentBackend, AgentSupply, RuntimeDependency, RuntimeDownloadProgress, Source } from '@/components/settings/models/types';
 
@@ -447,7 +448,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       const superseded = () => attemptedRef.current !== gatewayToken;
       setGatewayRun({
         kind: 'running',
-        step: resumeStep,
+        step: resumeStep === 'install' || runtimeNeedsDownload(runtime) ? 'install' : 'start',
         downloadProgress: runtime.status.download_progress ?? null,
       });
       void (async () => {
@@ -466,7 +467,7 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
             if (!superseded() && step !== 'complete') {
               setGatewayRun({
                 kind: 'running',
-                step,
+                step: runtimeNeedsDownload(value) ? 'install' : step,
                 downloadProgress: value.status.download_progress ?? null,
               });
             }
@@ -517,11 +518,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     // the same snapshot, ahead of the shell and on evidence already known to be stale.
     const [resumeRequested, setResumeRequested] = React.useState(false);
     const requestedAgainstRef = React.useRef<GatewayEvidence | null>(null);
+    const autoStartAttemptedRef = React.useRef(false);
 
     const retryGateway = React.useCallback(() => {
       // One owner at a time: an attempt that has not reported still owns the engine, and
       // a second press over it is a second install or start on the same machine.
       if (gatewayRun.kind === 'running') return;
+      autoStartAttemptedRef.current = false;
       requestedAgainstRef.current = { runtimeRead, gatewayEnabled, capability };
       setResumeRequested(true);
       // The shell owns the authoritative read. Asking for it is all this does.
@@ -617,13 +620,19 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
       return pollRuntimeStatus(modelsApi, (nextRuntime) => {
         setObservedRuntime({ forRead: runtimeReadRef.current, runtime: nextRuntime });
         runtimeObservedRef.current?.(nextRuntime);
+        if (nextRuntime.status.download_progress != null) {
+          autoStartAttemptedRef.current = false;
+        }
         if (runtimeIsRunning(nextRuntime)) {
+          autoStartAttemptedRef.current = false;
           setGatewayRun({ kind: 'idle' });
         } else if (
           nextRuntime.status.download_progress == null
           && nextRuntime.status.health === 'not_started'
           && nextRuntime.status.verified
+          && !autoStartAttemptedRef.current
         ) {
+          autoStartAttemptedRef.current = true;
           setGatewayRun((previous) => (previous.kind === 'failed' ? { kind: 'idle' } : previous));
           setGatewayToken((token) => token + 1);
         } else if (nextRuntime.status.download_progress == null && runtimeDownloadStopped(nextRuntime)) {

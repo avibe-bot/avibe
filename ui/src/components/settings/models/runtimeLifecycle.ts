@@ -51,6 +51,14 @@ export const runtimeDownloadStopped = (
     || errorReasonOf(error) === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON;
 };
 
+export const runtimeNeedsDownload = (runtime: RuntimeDependency | null | undefined): boolean =>
+  runtime != null && !runtime.status.verified && (
+    runtime.status.health === 'not_installed'
+    || runtime.status.health === 'installing'
+    || runtime.status.download_progress != null
+    || runtime.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
+  );
+
 export type InstallAndStartStep = 'install' | 'start' | 'complete';
 
 export const INSTALL_AND_START_STEP = {
@@ -76,8 +84,23 @@ export const runtimeCanAttemptInstall = (runtime: RuntimeDependency): boolean =>
   return runtime.manifest.resolution !== 'unsupported';
 };
 
-const waitForPoll = (intervalMs: number): Promise<void> => new Promise((resolve) => {
-  globalThis.setTimeout(resolve, intervalMs);
+const waitForPoll = (intervalMs: number, pauseWhenHidden = false): Promise<void> => new Promise((resolve) => {
+  const isHidden = (): boolean =>
+    pauseWhenHidden && typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  const settleWhenVisible = () => {
+    if (!isHidden()) {
+      resolve();
+      return;
+    }
+    const onVisibilityChange = () => {
+      if (!isHidden()) {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        resolve();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  };
+  globalThis.setTimeout(settleWhenVisible, intervalMs);
 });
 
 export async function installRuntimeUntilSettled(
@@ -106,7 +129,7 @@ export async function installRuntimeUntilSettled(
         && errorReasonOf(error) === ENGINE_INSTALL_ALREADY_RUNNING_REASON
         && intervalMs > 0
       ) {
-        await waitForPoll(intervalMs);
+        await waitForPoll(intervalMs, true);
         runtime = await api.getRuntimeStatus().catch(() => null);
       }
     } finally {
@@ -117,7 +140,7 @@ export async function installRuntimeUntilSettled(
   if (!runtime) return { runtime: null, failed: true, error: installError };
   onRuntime(runtime);
   while (runtimeIsDownloading(runtime)) {
-    await waitForPoll(intervalMs);
+    await waitForPoll(intervalMs, intervalMs > 0);
     runtime = await api.getRuntimeStatus().catch(() => null);
     if (!runtime) return { runtime: null, failed: true };
     onRuntime(runtime);
@@ -150,7 +173,7 @@ export async function startRuntimeWithStatusRefresh(
       && errorReasonOf(error) === ENGINE_INSTALL_ALREADY_RUNNING_REASON
       && pollIntervalMs > 0
     ) {
-      await waitForPoll(pollIntervalMs);
+      await waitForPoll(pollIntervalMs, true);
       runtime = await api.getRuntimeStatus().catch(() => null);
     }
     return {

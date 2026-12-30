@@ -2152,6 +2152,8 @@ describe('ProvidersScreen — the engine', () => {
 
     await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
     expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
+    // The polite live region announces only the stable phase sentence without re-reading MB on every poll.
+    expect(within(gatewayCard()).getByRole('status').textContent).toBe('Model Hub Downloading what the models need…');
     // Startup is already fetching: do not start a second install beside it.
     expect(modelsApi.installRuntime).not.toHaveBeenCalled();
 
@@ -2248,6 +2250,14 @@ describe('ProvidersScreen — the engine', () => {
           download_progress: { downloaded_bytes: 23_000_000, total_bytes: 54_000_000 },
         },
       });
+      const unpacking = runtimeOf('down', {
+        status: {
+          verified: false,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: { downloaded_bytes: 54_000_000, total_bytes: 54_000_000 },
+        },
+      });
       const ready = runtimeOf('ok', {
         status: {
           verified: true,
@@ -2263,6 +2273,7 @@ describe('ProvidersScreen — the engine', () => {
       vi.mocked(modelsApi.getRuntimeStatus)
         .mockResolvedValueOnce(stopped)
         .mockResolvedValueOnce(fetching)
+        .mockResolvedValueOnce(unpacking)
         .mockResolvedValue(ready);
 
       const onRuntimeObserved = vi.fn();
@@ -2281,7 +2292,12 @@ describe('ProvidersScreen — the engine', () => {
       expect(gatewayCard().dataset.state).toBe('installing');
       expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
 
-      // Download finishes and engine comes up (2s progress poll): card turns ready and primary button unlocks.
+      // Archive finishes downloading and is being unpacked under the installer lock (full size reported): never flashes red.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(gatewayCard().dataset.state).toBe('installing');
+      expect(within(gatewayCard()).getByText('Downloading what the models need… 54 of 54 MB')).toBeTruthy();
+
+      // Engine finishes staging and starts (2s progress poll): card turns ready and primary button unlocks.
       await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
       expect(gatewayCard().dataset.state).toBe('running');
       expect(within(gatewayCard()).queryByRole('button', { name: 'Retry' })).toBeNull();
@@ -2352,5 +2368,32 @@ describe('ProvidersScreen — the engine', () => {
       else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
       vi.useRealTimers();
     }
+  });
+
+  it('shows downloading copy (not Starting Model Hub) while retrying an unverified stopped download', async () => {
+    const stopped = runtimeOf('down', {
+      status: {
+        verified: false,
+        health: 'down',
+        error_reason: 'model_hub_engine_archive_download_failed',
+        download_progress: null,
+      },
+    });
+    const retrying = deferred<RuntimeDependency>();
+    serve({ runtime: stopped });
+    vi.mocked(modelsApi.startRuntime).mockReturnValueOnce(retrying.promise);
+
+    renderScreen({ runtimeRead: readyRegion(stopped) });
+
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
+    expect(within(gatewayCard()).getByText('Downloading what the models need…')).toBeTruthy();
+    expect(within(gatewayCard()).queryByText('Starting Model Hub…')).toBeNull();
+    expect(modelsApi.startRuntime).toHaveBeenCalledTimes(1);
+
+    const err = new ApiCallError('engine_down', 'down');
+    err.reason = 'model_hub_engine_archive_download_failed';
+    await act(async () => { retrying.reject(err); });
+    await waitFor(() => expect(gatewayCard().dataset.state).toBe('failed'));
+    expect(within(gatewayCard()).getByText('The download stopped. It goes on by itself when you are online.')).toBeTruthy();
   });
 });
