@@ -42,7 +42,9 @@ def test_a_letter_of_ours_says_how_far_it_is(down, small):
     homes.relay.advance(700)
     down.up.run()
     seen = _thread(homes, "One", uid)
-    assert "up" not in seen and seen["changed"] == "film.mov" and seen["delivery"]["reason"] == "file_changed"
+    ended = dict(gone=2 * small, size=400_005, why="file_changed", name="film.mov", until=None, ended=True)
+    assert seen["up"] == ended and seen["delivery"]["reason"] == "file_changed"
+    assert _api(homes, "One", "threads")["threads"][0]["newest"]["up"] == ended
 
 
 def test_a_letter_that_came_says_what_is_here_and_what_is_not(down, small):
@@ -68,7 +70,7 @@ def test_no_list_shows_the_end_of_it_and_no_search_finds_a_sum(down, small, body
         row, = _nothing_technical(_api(homes, name, "letters"))["letters"]
         assert row["first"] == begins and row["files"] == 1
         thread, = _nothing_technical(_api(homes, name, "threads"))["threads"]
-        assert thread
+        assert thread["files"] is True and "up" not in thread["newest"]  # It has left.
         found = [len(_api(homes, name, "letters", q=q)["letters"]) for q in ("they", mail_enclosed.apart(_came(down.up)[0].body)[1][0].sha256[5:12])]
         assert found == [int(bool(body)), 0]
 

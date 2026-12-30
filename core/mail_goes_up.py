@@ -232,13 +232,17 @@ def orphans(scope: dict):
         work.c.kind == KIND, work.c.slot == outbox.c.row_id, work.c.due_at.is_not(None), *(work.c[key] == value for key, value in scope.items())).exists())
 
 
-def standing(conn, uid: str) -> dict:
-    """For the page of a letter of ours: how far its files are, or why it did not go."""
-    row = conn.execute(select(work.c.payload_json, outbox.c.state).join(outbox, outbox.c.row_id == work.c.slot).where(work.c.kind == KIND, work.c.slot == uid)).first()
-    if not row:
+#: Why a letter with files did not go, where it was for the files.
+ENDED = frozenset({"file_changed", "file_is_ours", "takes_no_files", "files_full", "files_missing", "not_up"})
+
+
+def standing(conn, uid: str, size: int) -> dict:
+    """For the page of a letter of ours that names files of so many bytes: how far they are, or why it did not go. Nothing once it has left."""
+    row = conn.execute(select(outbox.c.state, outbox.c.reason, work.c.payload_json).select_from(outbox.outerjoin(
+        work, (work.c.slot == outbox.c.row_id) & (work.c.kind == KIND))).where(outbox.c.row_id == uid)).first()
+    if not row or row.state != STATE and not (row.state == "failed" and row.reason in ENDED):
         return {}
-    said = json.loads(row.payload_json)
-    why = said.get("why") or {}
-    if row.state == STATE:
-        return dict(up=dict(gone=said["gone"], size=sum(each["size"] for each in said["files"]), why=why.get("word"), name=why.get("name"), until=said["until"]))
-    return dict(changed=why["name"]) if row.state == "failed" and why.get("name") else {}
+    said = json.loads(row.payload_json or "{}")
+    why, ended = said.get("why") or {}, row.state != STATE
+    return dict(up=dict(gone=said.get("gone", 0), size=size, why=row.reason if ended else why.get("word"), name=why.get("name"),
+                        until=None if ended else said.get("until"), **(dict(ended=True) if ended else {})))

@@ -93,11 +93,18 @@ def on_page(conn, row, *, mine: bool) -> tuple[str, dict]:
     here = [dict(name=file.name, size=file.size, path=file.name) for file in named] if mine else json.loads(row.enclosed)["files"]
     facts = dict(files=[mail_files.shown(row.id, n, file) for n, file in enumerate(here)], cut=False, missing=[], more_missing=0, later=[])
     if mine:
-        return text, facts | mail_goes_up.standing(conn, row.id)
+        return text, facts | mail_goes_up.standing(conn, row.id, sum(file.size for file in named))
     kept = json.loads(row.enclosed)
     if later := states(conn, row.id, kept, row.stranger):
         facts.update(later=later, later_until=kept["later"]["until"])
     return text, facts
+
+
+def way(conn, uid: str) -> dict:
+    """`up` alone, for the line of a letter of ours in a list."""
+    body = conn.scalar(select(letters.c.body).where(letters.c.id == uid)) or ""
+    named = mail_enclosed.apart(body)[1]
+    return mail_goes_up.standing(conn, uid, sum(file.size for file in named)) if named else {}
 
 
 def stored(body: str, route: str, enclosed: str | None) -> list[dict]:

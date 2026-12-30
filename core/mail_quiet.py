@@ -10,7 +10,7 @@ import json
 
 from sqlalchemy import case, func, select, tuple_
 
-from core import mail, mail_comes_down, mail_fetch, mail_files, mail_key_notices
+from core import mail, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_key_notices
 from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
@@ -284,7 +284,7 @@ def reported(conn, book, uid):
     from core.mail_outside import NOBODY
 
     c = letters.c
-    row = conn.execute(_current(book.scope, c.from_addr, c.peer_instance_id, c.date, c.subject, c.body, c.outside,
+    row = conn.execute(_current(book.scope, c.from_addr, c.peer_instance_id, c.date, c.subject, c.body, c.outside, c.enclosed,
                                 box=c.stranger.is_not(None)).where(c.id == uid)).first()
     if not row:
         raise mail.MailError("changed")
@@ -296,7 +296,8 @@ def reported(conn, book, uid):
         raise mail.MailError("invalid_request")  # Without a usable address it names nobody.
     who = dict(address=row.from_addr) if row.outside else dict(instance_id=row.peer_instance_id, name=name)
     # Our own number for it. The one it came with is its writer's, and could be words of his.
-    return {"letter_id": uid, "received_at": row.date, "from": who, "subject": row.subject, "text": row.body}
+    return {"letter_id": uid, "received_at": row.date, "from": who, "subject": row.subject,
+            "text": mail_enclosed.of("incoming", row.body, row.enclosed)[0]}
 
 
 def _hush(conn, scope, peer, who=None):

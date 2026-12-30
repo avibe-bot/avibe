@@ -242,7 +242,8 @@ def _rows(conn, scope, names, threads) -> list[dict]:
             reason=full[last.id]["reason"] if last and last.id in full and box != "all" else None,
             deleteOn=max(ends[row.id] for row in came[key]) if last and box != "all" and all(row.id in ends for row in came[key]) else None,
             unread=bool(last and box != "junk" and (last.date, last.id) > marks[key]),
-            newest=dict(id=newest["id"], at=newest["at"], mine=newest["mine"], text=newest["first"], **_sent(newest)),
+            newest=dict(id=newest["id"], at=newest["at"], mine=newest["mine"], text=newest["first"], **_sent(newest),
+                        **(mail_comes_down.way(conn, newest["id"]) if newest["mine"] and newest["files"] and not newest["ordinary"] else {})),
             asks=next((row.id for row in reversed(rows) if row.asks), None)))
     return result
 
@@ -301,7 +302,7 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
         files = facts.get("files") or [mail_files.shown(row.id, n, file) for n, file in enumerate(json.loads(row.files_json or "[]"))]
         result.append(dict(
             id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=text, preview=head["first"], files=files, later=facts.get("later", []),
-            later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **{key: facts[key] for key in ("up", "changed") if key in facts}, **_sent(head),
+            later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **({"up": facts["up"]} if "up" in facts else {}), **_sent(head),
             **(_question(conn, scope, row) if head["state"] == "asks" else {}),
             # An ordinary mail of ours as it goes, or went. The page builds its own elements of it by its list of tags; without it the text is all there is.
             # And without a text there is none: he took it back, under a version that left the page behind.
