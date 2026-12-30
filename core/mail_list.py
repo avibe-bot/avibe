@@ -282,7 +282,7 @@ def _rows(conn, scope, names, ids, first=_FIRST) -> list[dict]:
     """Whole letters are read for one page only. The names stand beside them as in the two boxes."""
     c, o, f, p, b, s = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c, sending.c
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.peer_instance_id, c.subject, func.substr(c.body, 1, 600).label("body"),
-                   c.read_at, c.quiet, c.stranger, c.outside, c.enclosed, case((c.route == "outgoing", func.instr(c.body, mail_enclosed._HEAD) > 0), else_=False).label("sent_files"), o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
+                   c.read_at, c.quiet, c.stranger, c.outside, c.enclosed, mail_enclosed.ours(c).label("sent_files"), o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
                    select(refs.c.row_id).where(refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).exists().label("abroad"), o.stranger.label("other_road"), settings.in_his_threads(c.id).label("in_his_threads"), settings.not_added(scope).label("not_added"),
                    s.state.label("sent"), s.reason.label("why"), f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
         outbox, o.row_id == c.id).outerjoin(sending, s.row_id == c.id).outerjoin(

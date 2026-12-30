@@ -109,3 +109,8 @@ def words(body):
     """The column of a letter's text without that end, in SQL, for whoever looks for words: a sum is none."""
     at = func.instr(body, _HEAD)
     return case((at > 0, func.substr(body, 1, at - 1)), else_=body)
+
+
+def ours(c):
+    """In SQL, without reading the letter: one of ours to another Avibe that names files at its end."""
+    return case(((c.route == "outgoing") & (func.instr(func.coalesce(c.peer_instance_id, ""), "@") == 0), func.instr(c.body, _HEAD) > 0), else_=False)

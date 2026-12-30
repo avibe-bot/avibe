@@ -13,7 +13,7 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_asks, mail_comes_down, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_sending, mail_threads
+from core import mail, mail_asks, mail_comes_down, mail_enclosed, mail_files, mail_friends as grants, mail_list, mail_names, mail_people, mail_quiet, mail_sending, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
@@ -51,7 +51,8 @@ def _heads(conn, sources, keys, *, asked=None) -> dict[str, list]:
     threads alone to the conditions, never the other way: those begin at everything that ever went out or lies with the strangers.
     `asked`: the letter whose own place, its card, asks for it. That one is here, whatever became of it."""
     at, ours = letters.alias("at"), sending.alias("ours")
-    c, facts = at.c, case((func.json_valid(at.c.outside), at.c.outside))
+    c = at.c
+    facts, came = (case((func.json_valid(column), column)) for column in (c.outside, c.enclosed))
     sent = select(func.json_array_length(ours.c.files_json)).where(ours.c.row_id == c.id).scalar_subquery()
     stands = select(outbox.c.row_id).where(outbox.c.row_id == c.id, mail_threads.stands(outbox.c)).exists()
     asks = or_(select(outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "asks").exists(),
@@ -60,7 +61,8 @@ def _heads(conn, sources, keys, *, asked=None) -> dict[str, list]:
         _key(c).label("key"), c.id, c.date, c.route, c.from_addr, c.to_addr, c.stranger, c.quiet, c.peer_instance_id,
         case((c.route == "outgoing", stands), else_=False).label("ours"),
         case((c.route == "outgoing", asks), else_=False).label("asks"),
-        (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)).label("files"),
+        (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)
+         + _count(came, "$.files") + _count(came, "$.later.files") + mail_enclosed.ours(c)).label("files"),
     ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys), or_(c.id == asked, ~_replaced(c)),
             or_(*(query.where(letters.c.id == c.id).exists() for _, query in sources)))).all()
     threads = {}
