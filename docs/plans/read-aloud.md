@@ -9,8 +9,6 @@ itself. Decided by the owner on 2026-12-30; the form is `ui/design`: chat/read-a
   avibe-backend `READ_ALOUD_INSTANCES`). A missing word is a no. `core/read_aloud.py` keeps the last answer for this
   instance, `GET /api/asr/status` tells the page (`read_aloud`, absent while it is not offered), and the route refuses
   without it. So it is opened and shut for everybody without a new version.
-- **The owner can say no** with the switch for voice that stands in Settings › Messages (`audio_asr.enabled`): off is off
-  for both ways, what is said to Avibe and what it says.
 - **The host holds who may**: `POST /api/sessions/{id}/messages/{id}/aloud` with `{"piece": n}`. Whoever may write in
   that chat, for what a partner said there, asked again on every piece. The page never sends words.
 - **The account is asked once, for voice both ways** (`core/voice_consent.py`): where one's own words go and where the text

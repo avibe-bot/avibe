@@ -189,7 +189,7 @@ describe('reading', () => {
     ['a tap on the bars', () => fireEvent.click(document.querySelector('[data-aloud]')!)],
     ['the microphone, of the page, the App or a hold', () => claimVoiceCapture(() => {}).release()],
     ['a yes taken back in another window', () => noteVoiceStatus({ available: true, consent: 'declined', read_aloud: true })],
-    ['voice switched off for this Avibe', () => noteVoiceStatus({ available: false, consent: 'granted' })],
+    ['avibe.bot no longer offering it', () => noteVoiceStatus({ available: false, consent: 'granted' })],
     ['a sample of a voice', () => takeSound(vi.fn())],
     ['a call, or the button of a headset', () => player().pause()],
     ['another chat', (view) => view.rerender(<Chat room="other" />)],
@@ -316,7 +316,7 @@ describe('reading', () => {
   });
 });
 
-describe('voice switched off for this Avibe', () => {
+describe('no longer offered', () => {
   it('takes the buttons away at the next press', async () => {
     noteVoiceStatus({ available: true, consent: 'granted', read_aloud: true });
     const answered = net.fetch.getMockImplementation()!;
@@ -362,23 +362,22 @@ describe('the one answer to voice', () => {
     expect(question()).toBeNull();
   });
 
-  it('a no reads nothing, and the next press says where to allow it', async () => {
+  it('a no reads nothing, and the next press asks again, as at the microphone', async () => {
     stands(null);
     render(<Chat />);
     await press();
     await choose('deny');
     expect([told(), sign(), line(), asked]).toEqual([[{ choice: 'declined' }], null, null, []]);
     await press();
-    expect([question(), sign(), line(), asked]).toEqual([null, null, 'chat.aloud.notAllowed', []]);
+    expect([question() !== null, sign(), line(), asked]).toEqual([true, null, null, []]);
   });
 
-  it.each([[null, true, null], ['declined', false, 'chat.aloud.notAllowed']])('is the host\'s, where this page held an older yes (%s)', async (now, asks, says) => {
+  it.each([[null], ['declined']])('is the host\'s, where this page held an older yes (%s)', async (now) => {
     statusConsent = now;
     answer = () => ({ status: 403, body: { code: 'voice_consent_required' } });
     render(<Chat />);
     await press();
-    expect([sign(), question() !== null, line()]).toEqual([null, asks, says]);
-    if (!asks) return;
+    expect([sign(), question() !== null, line()]).toEqual([null, true, null]);
     answer = () => ({ status: 200, count: 1 });
     await choose('allow');
     expect([sign(), asked]).toEqual(['speaking', [0, 0]]);

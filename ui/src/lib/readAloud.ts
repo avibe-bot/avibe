@@ -19,9 +19,9 @@ import {
 
 /** Between the tap and the first sound, and while it sounds. */
 export type AloudPhase = 'waiting' | 'speaking';
-/** Why it could not: this month's part is used up (until `again`, a day), voice is not allowed by this account, he is speaking
- *  himself, nothing in it can be said, or it did not come. */
-export type AloudTrouble = { why: 'usedUp'; again: string } | { why: 'notAllowed' | 'recording' | 'nothing' | 'failed' };
+/** Why it could not: this month's part is used up (until `again`, a day), he is speaking himself, nothing in it can
+ *  be said, or it did not come. */
+export type AloudTrouble = { why: 'usedUp'; again: string } | { why: 'recording' | 'nothing' | 'failed' };
 
 /** How long the line that says why it could not stands there before it goes by itself. */
 const SAID_MS = 4000;
@@ -186,17 +186,13 @@ function askThenRead(room: string, message: WorkbenchMessage): void {
   settle();
 }
 
-/** Must run in the tap itself: see `player`. Who has never said whether voice may go to the service that speaks is asked first,
- *  and it reads after a yes; who has said no is told where to allow it. */
+/** Must run in the tap itself: see `player`. Without a yes to voice, never given or refused, it asks first and reads after one,
+ *  as a press on the microphone does. */
 export function readAloud(room: string, message: WorkbenchMessage): void {
   stopAloud();
   // A recording that goes on would hear it, and he would find the partner's words among his own.
   if (isAnyVoiceCaptureActive()) {
     cannot(message.id, { why: 'recording' });
-    return;
-  }
-  if (knownVoiceConsent() === 'declined') {
-    cannot(message.id, { why: 'notAllowed' });
     return;
   }
   if (knownVoiceConsent() !== 'granted') {
@@ -273,8 +269,7 @@ async function read(room: string, message: WorkbenchMessage, mine: number, first
       await refreshVoiceConsent();
       // In answer to his tap, never in the middle of a message: a yes taken back meanwhile just ends it.
       if (n > 0 || turn !== now) return;
-      if (knownVoiceConsent() === 'declined') cannot(id, { why: 'notAllowed' });
-      else if (knownVoiceConsent() !== 'granted') askThenRead(room, message);
+      if (knownVoiceConsent() !== 'granted') askThenRead(room, message);
     } else if (error instanceof DOMException && error.name === 'NotAllowedError' && piece) {
       cannot(id, { why: 'failed' });
       kept = { id, n, piece };

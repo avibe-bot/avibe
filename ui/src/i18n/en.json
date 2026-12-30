@@ -6064,8 +6064,7 @@
     "desktopRemoteUpdateLocalRequest": "An update to {{target}} was requested remotely. Install it now or ignore this request.",
     "desktopRemoteUpdateIgnore": "Ignore this request",
     "runtimeVersionSkew": "This app is v{{app}}, but it is connected to an Avibe Runtime at v{{runtime}}",
-    "audioTranscriptionDisclosure": "When on, voice messages from chat apps go to a third-party AI speech service to be turned into text. avibe.bot doesn't keep the recordings.",
-    "audioTranscriptionReadAloud": "Turning this off also ends reading messages aloud."
+    "audioTranscriptionDisclosure": "When on, voice messages from chat apps go to a third-party AI speech service to be turned into text. avibe.bot doesn't keep the recordings."
   },
   "doctor": {
     "title": "System Status",
@@ -7936,7 +7935,6 @@
       "speaking": "Reading aloud",
       "usedUp": "Used up for this month. Back on {{date}}",
       "failed": "It was not read. Tap again",
-      "notAllowed": "Allow voice in Settings › General first",
       "recording": "You are recording. Tap again after",
       "nothing": "Nothing here to read aloud"
     }

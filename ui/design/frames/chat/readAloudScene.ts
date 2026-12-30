@@ -45,7 +45,7 @@ const ANSWERS = {
 };
 export type AloudCase = keyof typeof ANSWERS;
 
-export const aloudFixtures = (answer: AloudCase = 'waiting', consent: 'granted' | 'declined' | null = 'granted'): WorkbenchFixtures => chatFixtures({
+export const aloudFixtures = (answer: AloudCase = 'waiting', consent: 'granted' | null = 'granted'): WorkbenchFixtures => chatFixtures({
   session: {
     id: TOPIC_ID, title: pick('这一天', 'The day'), visibility: 'topic', partner: partner.handle,
     project_id: null, agent_name: null, agent_backend: null, model: null,

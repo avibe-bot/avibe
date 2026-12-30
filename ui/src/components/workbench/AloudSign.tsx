@@ -17,7 +17,6 @@ function dayOf(date: string, language: string): string {
 }
 
 const LINES = {
-  notAllowed: 'chat.aloud.notAllowed',
   recording: 'chat.aloud.recording',
   nothing: 'chat.aloud.nothing',
   failed: 'chat.aloud.failed',
