@@ -296,28 +296,64 @@ class BaseIMClient(ABC):
             logger.debug("Falling back to disabled plain bind alias", exc_info=True)
             return False
 
-    def _spawn_scoped_stop(
-        self, scope_key: str, context: MessageContext, handler: Callable[..., Any], args: str, *, notice: str
-    ) -> None:
-        async def _run() -> None:
+    async def _run_stop(self, context: MessageContext, handler: Callable[..., Any], args: str) -> None:
+        """Only an authorized Stop callback may send the fallback notice."""
+        try:
+            await handler(context, args)
+        except Exception:
+            logger.exception("%s stop command failed", type(self).__name__)
             try:
-                await handler(context, args)
+                await self.send_message(context, self._t("error.stopFailedShort", channel_id=context.channel_id))
             except Exception:
-                logger.exception("%s stop command failed", type(self).__name__)
-                try:
-                    await self.send_message(context, notice)
-                except Exception:
-                    logger.warning("Failed to send stop error notice", exc_info=True)
+                logger.warning("Failed to send stop error notice", exc_info=True)
 
-        task = asyncio.create_task(_run())
+    def _spawn_scoped_stop(self, scope_key: str, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
         self._stop_tasks.add(task)
         scoped = self._scoped_stop_tasks.setdefault(scope_key, set())
         scoped.add(task)
-        task.add_done_callback(lambda t: (self._stop_tasks.discard(t), scoped.discard(t), None if scoped else self._scoped_stop_tasks.pop(scope_key, None)))
+
+        def finished(done: asyncio.Task) -> None:
+            self._stop_tasks.discard(done)
+            scoped.discard(done)
+            if not scoped:
+                self._scoped_stop_tasks.pop(scope_key, None)
+
+        task.add_done_callback(finished)
+        return task
 
     async def _wait_scoped_stops(self, scope_key: str) -> None:
         if pending := tuple(self._scoped_stop_tasks.get(scope_key, ())):
-            await asyncio.wait(pending)
+            from core.session_turns import SessionTurnManager
+
+            await asyncio.wait(pending, timeout=SessionTurnManager.END_ANSWER_SECONDS)
+
+    @staticmethod
+    def _is_inline_stop(text: str, thread: bool) -> bool:
+        return thread and text.strip().lower() in {"stop", "/stop"}
+
+    async def _order_inbound(self, scope_key: str, text: str, dispatch: Callable, *args, threaded: bool = True) -> None:
+        """Register before identity/room lookups, without changing auth or callback selection.
+
+        Each event already has its own task. Keep it responsible for draining its
+        Stop; only ordinary messages wait for earlier Stops in the same scope.
+        """
+        command = self.extract_command_action(text)
+        if command == "stop" or self._is_inline_stop(text, threaded):
+            await self._spawn_scoped_stop(scope_key, dispatch(*args))
+            return
+        if command not in self.on_command_callbacks:
+            await self._wait_scoped_stops(scope_key)
+        await dispatch(*args)
+
+    async def _dispatch_message(self, context: MessageContext, text: str) -> None:
+        if not self.on_message_callback:
+            return
+        control = (context.platform_specific or {}).get("control_text", text)
+        if self._is_inline_stop(control, bool(context.thread_id)):
+            await self._run_stop(context, self.on_message_callback, text)
+        else:
+            await self.on_message_callback(context, text)
 
     async def dispatch_text_command(self, context: MessageContext, text: str, allow_plain_bind: bool = False) -> bool:
         """Dispatch slash-style text command if registered.
@@ -331,7 +367,10 @@ class BaseIMClient(ABC):
         handler = self.on_command_callbacks.get(command)
         if not handler:
             return False
-        await handler(context, args)
+        if command == "stop":
+            await self._run_stop(context, handler, args)
+        else:
+            await handler(context, args)
         return True
 
     async def authorize_message(self, *, message_id, reply_thread=None, stop_text=None, **kwargs):
@@ -342,7 +381,7 @@ class BaseIMClient(ABC):
         text = kwargs.get("text", "") if stop_text is None else stop_text
         thread = kwargs.get("thread_id") or reply_thread
         stop = (kwargs.get("action") == "stop" or self.extract_command_action(text) == "stop"
-                or (thread and text.strip().lower() in {"stop", "/stop"}))
+                or self._is_inline_stop(text, bool(thread)))
         error = None
         try:
             result = self.check_authorization(**kwargs)

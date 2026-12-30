@@ -86,9 +86,7 @@ class DiscordReplyAnchorTests(unittest.IsolatedAsyncioTestCase):
     async def test_human_active_thread_requires_fresh_mention_when_require_mention_enabled(self):
         import modules.im.discord as discord_module
 
-        bot = object.__new__(DiscordBot)
-        bot.config = DiscordConfig(require_mention=True)
-        bot._controller = None
+        bot = DiscordBot(DiscordConfig(require_mention=True))
         bot.client = SimpleNamespace(user=SimpleNamespace(id=42))
         bot.on_message_callback = AsyncMock()
 
@@ -138,9 +136,7 @@ class DiscordReplyAnchorTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduled_active_thread_bypasses_mention_requirement(self):
         import modules.im.discord as discord_module
 
-        bot = object.__new__(DiscordBot)
-        bot.config = DiscordConfig(require_mention=True)
-        bot._controller = None
+        bot = DiscordBot(DiscordConfig(require_mention=True))
         bot.client = SimpleNamespace(user=SimpleNamespace(id=42))
         bot.on_message_callback = AsyncMock()
         bot.sessions = _FakeSessions()
@@ -183,9 +179,7 @@ class DiscordReplyAnchorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.on_message_callback.await_args.args[1], "scheduled follow-up context")
 
     async def test_native_file_message_publishes_ordinary_attachment_fact(self):
-        bot = object.__new__(DiscordBot)
-        bot.config = DiscordConfig(require_mention=False)
-        bot._controller = None
+        bot = DiscordBot(DiscordConfig(require_mention=False))
         bot.client = SimpleNamespace(user=SimpleNamespace(id=42))
         bot.on_message_callback = AsyncMock()
         bot.sessions = None
@@ -250,9 +244,7 @@ class DiscordUnenabledChannelHintTests(unittest.IsolatedAsyncioTestCase):
     async def _deliver(self, *, content: str, mentions: list, is_dm: bool = False):
         import modules.im.discord as discord_module
 
-        bot = object.__new__(DiscordBot)
-        bot.config = DiscordConfig(require_mention=True)
-        bot._controller = None
+        bot = DiscordBot(DiscordConfig(require_mention=True))
         bot.client = SimpleNamespace(user=SimpleNamespace(id=42))
         bot.sessions = None
         bot.settings_manager = None
