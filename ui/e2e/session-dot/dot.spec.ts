@@ -237,8 +237,8 @@ test.describe('desktop row alignment', () => {
 
     // The action rail only exists where metadata is writable, and that is a
     // right-hand affordance: it must not change the left indent either way.
-    await expect(rowOf(page, RUNNING).getByRole('button', { name: 'Session actions' })).toBeAttached();
-    await expect(rowOf(page, READONLY_RUNNING).getByRole('button', { name: 'Session actions' })).toHaveCount(0);
+    await expect(rowOf(page, RUNNING).getByRole('button', { name: 'Conversation actions' })).toBeAttached();
+    await expect(rowOf(page, READONLY_RUNNING).getByRole('button', { name: 'Conversation actions' })).toHaveCount(0);
 
     // Selecting a read-only row has to hold the indent too — it has no action
     // rail, so it is the row where a right-hand compensation would show up.
@@ -255,9 +255,9 @@ test.describe('desktop row alignment', () => {
     await expectSelectedRow(rowOf(page, RUNNING));
     const dotBefore = await boxOf(dotOf(rowButton(page, RUNNING)), 'dot before rename');
     await rowOf(page, RUNNING).click({ button: 'right' });
-    await page.getByRole('group', { name: 'Session actions' }).getByRole('button', { name: 'Rename' }).click();
+    await page.getByRole('group', { name: 'Conversation actions' }).getByRole('button', { name: 'Rename' }).click();
     const renameRow = surface(page).locator('div:has(> input)').first();
-    await expect(renameRow.getByPlaceholder('Session name')).toBeVisible();
+    await expect(renameRow.getByPlaceholder('Topic name')).toBeVisible();
     const renameDot = await boxOf(renameRow.locator('span').first(), 'dot while renaming');
     expect(renameDot.x + renameDot.width / 2).toBeCloseTo(dotBefore.x + dotBefore.width / 2, 1);
     await page.keyboard.press('Escape');
