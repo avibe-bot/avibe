@@ -2010,6 +2010,180 @@ def test_quoted_message_references_use_promoted_partner_handle(service, home):
     assert all(f"{sid}/{number}" not in line for line in quoted_lines)
 
 
+def test_partner_private_job_watch_completion_hook_suppressed_after_return(service, home):
+    """Codex P1 (#5103856474): partner-private job Watch completion hooks cannot enter a returned shared chat."""
+    from core.watches import ManagedWatchStore
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.background_failure_notices import WATCH_TARGET_METADATA_KEY
+    from storage.models import agent_runs, run_definitions
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / "proj-job-hook")
+    (home / "proj-job-hook").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-job-hook", "Job Hook", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Job hook chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="HookBot", authorization_context=owner)
+    watch_store = ManagedWatchStore()
+    job1_id = "job_hook_after_rm_1"
+    job2_id = "job_hook_queued_before_rm_2"
+    watch1_id = watch_store.adopt_or_create_job_watch(
+        {
+            "job_id": job1_id,
+            "state_dir": str(home / "jobs" / job1_id),
+            "command": "echo PRIVATE_STDOUT_1",
+            "session_id": sid,
+            "speaks_by_send": True,
+            "response_id": "msg_r1",
+            "response_seq": 1,
+            "tool_call_id": "call_1",
+        }
+    )
+    watch2_id = watch_store.adopt_or_create_job_watch(
+        {
+            "job_id": job2_id,
+            "state_dir": str(home / "jobs" / job2_id),
+            "command": "echo PRIVATE_STDOUT_2",
+            "session_id": sid,
+            "speaks_by_send": True,
+            "response_id": "msg_r2",
+            "response_seq": 2,
+            "tool_call_id": "call_2",
+        }
+    )
+
+    # Take a stale pre-removal snapshot of watch1 (stripped of partner_private, simulating an in-memory Watch).
+    bg_store = SQLiteBackgroundTaskStore()
+    stale_w1 = bg_store.get_watch(watch1_id)
+    assert stale_w1 is not None
+    stale_meta = dict(stale_w1["metadata"])
+    stale_target = dict(stale_meta[WATCH_TARGET_METADATA_KEY])
+    stale_target.pop("partner_private", None)
+    stale_meta[WATCH_TARGET_METADATA_KEY] = {**stale_target, "exit_code": 0, "released_at": "2026-12-31T00:00:00Z"}
+    stale_w1_finish = {**stale_w1, "enabled": False, "metadata": stale_meta}
+
+    # Queue a completion run for watch2 BEFORE partner removal.
+    now = "2026-12-31T00:00:00Z"
+    with service.engine.begin() as conn:
+        conn.execute(
+            agent_runs.insert().values(
+                id="run_priv_job_before_rm",
+                run_type="watch",
+                definition_id=watch2_id,
+                session_id=sid,
+                status="queued",
+                prompt="PRIVATE_OUTPUT_BEFORE_RM",
+                metadata_json="{}",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    # Return partner to the shared Project -> watch2's queued completion run is atomically canceled.
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    with service.engine.connect() as conn:
+        r2_status = conn.execute(
+            select(agent_runs.c.status).where(agent_runs.c.id == "run_priv_job_before_rm")
+        ).scalar_one()
+        assert r2_status == "canceled"
+
+    # Now watch1 finishes AFTER removal -> Watch is retired, partner_private is preserved, and NO hook run is enqueued!
+    ok = bg_store.upsert_watch_with_queued_run(
+        stale_w1_finish,
+        expect=None,
+        run_payload={
+            "id": "run_priv_job_after_rm",
+            "run_type": "watch",
+            "definition_id": watch1_id,
+            "session_id": sid,
+            "status": "queued",
+            "prompt": "PRIVATE_OUTPUT_AFTER_RM",
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+    assert ok is True
+    with service.engine.connect() as conn:
+        after_run = conn.execute(
+            select(agent_runs.c.id).where(agent_runs.c.id == "run_priv_job_after_rm")
+        ).scalar_one_or_none()
+        assert after_run is None
+        w1_row = conn.execute(
+            select(run_definitions.c.enabled, run_definitions.c.metadata_json).where(run_definitions.c.id == watch1_id)
+        ).one()
+        assert w1_row.enabled == 0
+        assert json.loads(w1_row.metadata_json)[WATCH_TARGET_METADATA_KEY].get("partner_private") is True
+
+
+def test_direct_speech_receipt_and_prior_use_promoted_partner_handle(service, home, monkeypatch):
+    """Codex P2 (#5103856483): speech.speak() and speech.prior() return <handle>/<n> for a promoted partner."""
+    import asyncio
+
+    from core import speech
+    from core.agent_core.messages import AssistantMessage, Origin, ToolCallBlock
+    from core.agent_core.tools.jobs import CallInstance
+    from storage import message_deliveries, turn_speech
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from storage.models import messages as messages_table
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / "proj-speech-ref")
+    (home / "proj-speech-ref").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-speech-ref", "Speech Ref", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Speech ref chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="Speaker", authorization_context=owner)
+    with service.engine.begin() as conn:
+        delivery = message_deliveries.enqueue_queued(
+            conn, scope_id=None, session_id=sid, text="hello speaker", author_id="local", message_kind="original",
+        )
+        turn_id = message_deliveries.new_turn_id()
+        claimed = message_deliveries.claim_start_batch(
+            conn, turn_id=turn_id, session_id=sid, backend="vibey", dispatch_text="hello speaker", deliveries=[delivery],
+        )
+        assert claimed is not None
+        turn_row = message_deliveries.get_turn(conn, turn_id)
+        assert turn_row is not None
+        assert message_deliveries.bind_native_start(
+            conn, turn_id, expected_version=int(turn_row["version"]),
+            runtime_key="rt_sp", runtime_turn_id="rtt_sp", native_turn_id="nat_sp",
+        ) is not None
+        assert message_deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "test"})
+        inp_id = message_deliveries.get_delivery(conn, delivery["id"])["message_id"]
+        conn.execute(update(messages_table).where(messages_table.c.id == inp_id).values(context_seq=1))
+
+    tstore = SQLiteTranscriptStore(service.engine)
+    entry = asyncio.run(
+        tstore.append_response(
+            sid,
+            AssistantMessage(
+                (ToolCallBlock("call_sp_1", "bash", {"command": "vibe send speaker"}),),
+                Origin("anthropic", "anthropic", "claude-sonnet-4-5"),
+                "tool_use",
+            ),
+            turn_id=turn_id,
+            final=False,
+        )
+    )
+    caller = CallInstance(sid, entry.row_id, entry.context_seq, "call_sp_1")
+    monkeypatch.setattr(turn_speech, "live_call", lambda *_: True)
+    with service.engine.begin() as conn:
+        conn.info[speech.SPOKEN] = []
+        spoken_word = speech.speak(conn, caller, bot.handle, None, "Hello back!", "op_sp_1")
+        assert spoken_word.ref == f"{bot.handle}/{spoken_word.number}"
+        assert sid not in spoken_word.ref
+        prior_word = speech.prior(conn, caller, bot.handle, None, "Hello back!", "op_sp_1")
+        assert prior_word is not None
+        assert prior_word.ref == f"{bot.handle}/{spoken_word.number}"
+        assert sid not in prior_word.ref
+
+
+
 
 
 

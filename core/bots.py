@@ -1370,6 +1370,45 @@ class BotService:
                          AND json_type(metadata_json, '$.watch_target.speaks_by_send') = 'true'""",
                     (bot.session_id,),
                 )
+                # Cancel any not-yet-started completion hooks / deliveries from partner-private
+                # job Watches so private command reports cannot drain into the returned shared chat.
+                from storage import background as bg_store
+                from storage.models import agent_runs
+
+                private_job_runs = conn.exec_driver_sql(
+                    """SELECT r.id, r.delivery_id
+                       FROM agent_runs r
+                       JOIN run_definitions d ON d.id = r.definition_id
+                       WHERE d.definition_type = 'watch'
+                         AND d.session_id = ?
+                         AND json_valid(d.metadata_json)
+                         AND json_type(d.metadata_json, '$.watch_target.partner_private') = 'true'
+                         AND r.status = 'queued'""",
+                    (bot.session_id,),
+                ).all()
+                now_iso = bg_store._utc_now_iso()
+                for run_id, delivery_id in private_job_runs:
+                    if delivery_id:
+                        md_store.retire_queued_with_run(conn, bot.session_id, str(delivery_id))
+                    else:
+                        stopped = conn.execute(
+                            update(agent_runs)
+                            .where(
+                                agent_runs.c.id == str(run_id),
+                                agent_runs.c.status == "queued",
+                                agent_runs.c.delivery_id.is_(None),
+                            )
+                            .values(
+                                status="canceled",
+                                cancel_requested=1,
+                                cancel_requested_at=now_iso,
+                                completed_at=now_iso,
+                                updated_at=now_iso,
+                            )
+                            .returning(agent_runs)
+                        ).mappings().all()
+                        if stopped:
+                            bg_store._defer_run_rows_updated_from_connection(conn, stopped)
                 conn.execute(
                     update(agents)
                     .where(agents.c.id == bot.agent.id)

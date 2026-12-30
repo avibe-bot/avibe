@@ -358,7 +358,7 @@ def prior(conn, caller, address, number, text, key) -> Spoken | None:
         return None
     if not saved.room_message_id or saved.fingerprint != _fingerprint(caller, address, number, text):
         raise RoomRefused('room_unavailable')
-    return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.answers, address if '::' in address else None)
+    return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.answers, address if '::' in address else None, conn=conn)
 
 
 def opened(conn, caller, text, key) -> Spoken | None:
@@ -539,7 +539,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         for link in process_reply(row['text'], keep_file_links=True).files:
             raise RoomRefused('room_file_refused', file=link.path, reason='not_registered')
     _stamp(conn, caller, turn, row, sid, key, fingerprint, answers)
-    word = _word(sid, row['id'], assigned, answers)
+    word = _word(sid, row['id'], assigned, answers, conn=conn)
     if todo:
         from core.todos import put_with
 
