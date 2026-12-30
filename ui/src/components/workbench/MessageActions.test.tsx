@@ -153,7 +153,6 @@ describe('the bar of a message', () => {
     const long = (from: number) => ({ top: from, bottom: from + 2_400, left: 16, right: 374 });
 
     it('goes along with the words when his tap closes the keyboard, and stays', () => {
-      vi.useFakeTimers();
       boxes.chat.bottom = 436;
       boxes.bubble = long(-900);
       expect(tap(186, 223).top).toBe(223 + 56 + 8);
@@ -162,41 +161,85 @@ describe('the bar of a message', () => {
       boxes.bubble = long(-900 + 294);
       fireEvent(window, new Event('resize'));
       expect(top()).toBe(223 + 294 - 56 - 8 - HEIGHT);
-      vi.advanceTimersByTime(300);
       boxes.bubble = long(-900 + 280);
       fireEvent.scroll(screen.getByTestId('chat'));
       expect(top()).toBe(223 + 280 - 56 - 8 - HEIGHT);
-      // Later it is he who scrolls.
-      vi.advanceTimersByTime(800);
-      fireEvent.scroll(screen.getByTestId('chat'));
-      expect(bar()).toBeNull();
-      vi.useRealTimers();
     });
 
-    it('stays in Safari too, where the window keeps its size', () => {
-      const viewport = Object.assign(new EventTarget(), { offsetTop: 0, height: 440 });
+    it('stays when the page had its new size before the tap was told, and only scrolls after it', () => {
+      boxes.bubble = long(-900);
+      tap(186, 420);
+      boxes.bubble = long(-700);
+      fireEvent.scroll(screen.getByTestId('chat'));
+      expect(top()).toBe(620 - 56 - 8 - HEIGHT);
+      fireEvent.scroll(window);
+      expect(top()).toBe(620 - 56 - 8 - HEIGHT);
+    });
+
+    it('stays in Safari too: the chat gets its height back without a word, and the page is moved back later', () => {
+      const viewport = Object.assign(new EventTarget(), { offsetTop: 150, height: 250, scale: 1 });
+      let sized = () => {};
       vi.stubGlobal('visualViewport', viewport);
-      boxes.chat.bottom = 340;
+      vi.stubGlobal('ResizeObserver', class { constructor(told: () => void) { sized = told; } observe() {} disconnect() {} });
+      boxes.chat.bottom = 400;
       boxes.bubble = long(-900);
-      tap(186, 223);
-      // The chat gets its height back before the browser says that the keyboard has gone.
+      expect(tap(186, 223).top).toBe(223 + 56 + 8);
+      viewport.height = 694;
       boxes.chat.bottom = 730;
-      fireEvent.scroll(screen.getByTestId('chat'));
-      expect(top()).toBeGreaterThanOrEqual(103 + 8);
-      viewport.height = 844;
-      fireEvent(viewport, new Event('resize'));
+      sized();
       expect(top()).toBe(223 + 56 + 8);
+      viewport.offsetTop = 0;
+      boxes.bubble = long(-900 + 150);
+      fireEvent(viewport, new Event('scroll'));
+      expect(top()).toBe(373 - 56 - 8 - HEIGHT);
     });
 
-    it('goes when he scrolls, and when the chat gets narrower', () => {
+    it('goes when the words he touched are out of view, or their bubble is gone', () => {
       boxes.bubble = long(-900);
       tap(186, 420);
+      boxes.bubble = long(-900 - 330);
       fireEvent.scroll(screen.getByTestId('chat'));
       expect(bar()).toBeNull();
+      boxes.bubble = long(-900);
       tap(186, 420);
-      boxes.chat.right = 300;
-      fireEvent(window, new Event('resize'));
+      screen.getByTestId('bubble').remove();
+      fireEvent.scroll(screen.getByTestId('chat'));
       expect(bar()).toBeNull();
+    });
+
+    it('keeps to the part in view for a press that named no point', () => {
+      boxes.bubble = long(-900);
+      tap(0, 0);
+      boxes.bubble = long(-600);
+      fireEvent.scroll(screen.getByTestId('chat'));
+      expect(top()).toBe(103 + 56 + 8);
+    });
+
+    it('goes with the wheel, a key that scrolls, a press beside it, and a chat that gets narrower or is zoomed', () => {
+      const viewport = Object.assign(new EventTarget(), { offsetTop: 0, height: 844, scale: 1 });
+      vi.stubGlobal('visualViewport', viewport);
+      const ends: (() => void)[] = [
+        () => fireEvent.wheel(screen.getByTestId('chat')),
+        () => fireEvent.keyDown(screen.getByTestId('chat'), { key: 'PageDown' }),
+        () => fireEvent.pointerDown(screen.getByTestId('chat')),
+        () => { boxes.chat.right = 300; fireEvent(window, new Event('resize')); },
+        () => { viewport.scale = 2; fireEvent(viewport, new Event('resize')); },
+      ];
+      boxes.bubble = long(-900);
+      for (const end of ends) {
+        tap(186, 420);
+        expect(bar()).not.toBeNull();
+        end();
+        expect(bar()).toBeNull();
+      }
+    });
+
+    it('stays while its own buttons are used by key or wheel', () => {
+      tap(118, 322);
+      const button = screen.getAllByRole('button')[0];
+      fireEvent.wheel(button);
+      fireEvent.keyDown(button, { key: ' ' });
+      expect(bar()).not.toBeNull();
     });
   });
 });

@@ -30,12 +30,12 @@ const NEAR = 200;
 /** The press that closed the bar ends in a tap on the same bubble: that one opens nothing. */
 const SAME_TAP_MS = 600;
 const COPIED_MS = 800;
-/** So long after the chat got higher or lower its scrolling is still the page's own. */
-const SETTLES_MS = 700;
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
 /** The two small buttons beside a bubble, and the gap to them. */
 const BESIDE = 58;
 const GAP = 6;
 const OWN_TAP = 'a, button, input, textarea, select, summary, img, video, audio, [role="button"], [contenteditable="true"]';
+const TEXT_FIELD = 'input, textarea, select, [contenteditable="true"]';
 const BUBBLE = '[data-message-bubble], [data-own-bubble]';
 
 /** A message, or some words of it, among all that can be pointed at. */
@@ -55,9 +55,10 @@ export type MessageDeeds = {
   onReact?: (message: WorkbenchMessage, emoji: string, words?: Passage | null) => void;
 };
 export type EmojiTarget = { id: string; words?: Passage | null };
-/** Where the finger or the mouse came down: across the window, and down from the top of the bubble, which may move. */
-type Point = { x: number; y: number };
-const pointOn = (bubble: HTMLElement, x: number, y: number): Point => ({ x, y: y - bubble.getBoundingClientRect().top });
+/** Where the finger or the mouse came down: across the window, and down from the top of the bubble, which may move.
+ *  A press by the keyboard or a screen reader may name no point: `null`, the nearest of the bubble in view. */
+type Point = { x: number; y: number | null };
+const pointOn = (bubble: HTMLElement, x: number, y: number): Point => ({ x, y: x || y ? y - bubble.getBoundingClientRect().top : null });
 
 /** `pickFor`: the message he looks for another emoji for, in the whole set. */
 export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQuote, onReact, todoPlace }: MessageDeeds & {
@@ -147,7 +148,7 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
           bubble={near.bubble}
           row={near.row}
           onQuote={() => onQuote(beside)}
-          onEmojis={(at) => setOpen({ id: near.id, bubble: near.bubble, at: pointOn(near.bubble, at.x, at.y), emojisOnly: true })}
+          onEmojis={(x, y) => setOpen({ id: near.id, bubble: near.bubble, at: pointOn(near.bubble, x, y), emojisOnly: true })}
         />
       )}
       {onReact ? (
@@ -228,12 +229,13 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
   const place = useCallback(() => {
     const el = bar.current;
     const chat = scrollRef.current?.getBoundingClientRect();
-    if (!el || !chat) return;
+    if (!el || !chat || !bubble.isConnected) return false;
     const box = bubble.getBoundingClientRect();
     const lines = words ? passageBoxes(bubble, keyOf(words)) : [];
     const [first, last] = [lines[0], lines[lines.length - 1]];
-    // A press by the keyboard or a screen reader may name no point: then the nearest of the bubble in view.
-    const y = last ? (first.top + last.bottom) / 2 : Math.max(box.top, chat.top, Math.min(box.top + at.y, box.bottom, chat.bottom));
+    const touched = last ? { top: first.top, bottom: last.bottom } : at.y === null ? box
+      : { top: Math.min(box.top + at.y, box.bottom), bottom: Math.min(box.top + at.y, box.bottom) };
+    const y = last ? (first.top + last.bottom) / 2 : Math.max(box.top, chat.top, Math.min(touched.top, chat.bottom));
     const over = (edge: number) => edge - BAR_GAP - el.offsetHeight;
     const under = (edge: number) => edge + BAR_GAP;
     const places = last ? [under(last.bottom), over(first.top)] : [
@@ -247,46 +249,57 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
     const x = last ? (own ? first.left : last.right) : Math.max(box.left, Math.min(at.x, box.right));
     el.style.top = `${top}px`;
     el.style.left = `${Math.max(chat.left + BAR_GAP, Math.min(chat.right - el.offsetWidth - BAR_GAP, x - el.offsetWidth / 2))}px`;
+    return touched.bottom >= chat.top && touched.top <= chat.bottom;
   }, [at, bubble, scrollRef, words]);
-  useLayoutEffect(place, [place]);
-  // A tap takes the focus from the input box: the keyboard goes, the chat gets higher and scrolls by itself, and the bar
-  // goes along with the words. Any other scrolling closes it, and a chat that gets wider or narrower.
+  useLayoutEffect(() => void place(), [place]);
+  // What the page does by itself takes the bar along with the words, until they are out of view: a tap takes the focus
+  // from the input box, the keyboard goes, the chat gets higher and scrolls. What he does closes it: a press (a finger
+  // scrolls with one), the wheel, a key that scrolls; and so does a chat that gets wider or narrower, or a zoom.
   useEffect(() => {
-    const size = () => scrollRef.current?.getBoundingClientRect() ?? { left: 0, right: 0, top: 0, bottom: 0 };
-    let was = size();
-    let settled = 0;
-    const moved = (event: Event) => {
-      const now = size();
-      if (event.type === 'resize' || now.top !== was.top || now.bottom !== was.bottom) settled = performance.now() + SETTLES_MS;
-      const wide = now.right - now.left !== was.right - was.left;
-      was = now;
-      if (wide || performance.now() >= settled) onClose();
-      else place();
+    const scroller = scrollRef.current;
+    const viewport = window.visualViewport;
+    const across = () => {
+      const chat = scroller?.getBoundingClientRect();
+      return `${chat?.left} ${chat?.right} ${viewport?.scale}`;
     };
+    const was = across();
+    const moved = () => {
+      if (across() !== was || !place()) onClose();
+    };
+    const sized = typeof ResizeObserver === 'undefined' || !scroller ? null : new ResizeObserver(moved);
+    if (scroller) sized?.observe(scroller);
     window.addEventListener('scroll', moved, true);
     window.addEventListener('resize', moved);
-    window.visualViewport?.addEventListener('resize', moved);
+    viewport?.addEventListener('resize', moved);
+    viewport?.addEventListener('scroll', moved);
     return () => {
+      sized?.disconnect();
       window.removeEventListener('scroll', moved, true);
       window.removeEventListener('resize', moved);
-      window.visualViewport?.removeEventListener('resize', moved);
+      viewport?.removeEventListener('resize', moved);
+      viewport?.removeEventListener('scroll', moved);
     };
   }, [onClose, place, scrollRef]);
   useEffect(() => {
+    const inBar = (event: Event) => event.target instanceof Node && Boolean(bar.current?.contains(event.target));
     const press = (event: Event) => {
-      if (event.target instanceof Node && bar.current?.contains(event.target)) return;
-      onPressedAway(name);
+      if (!inBar(event)) onPressedAway(name);
     };
     const key = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.stopPropagation();
+      if (event.key === 'Escape') event.stopPropagation();
+      else if (!SCROLL_KEYS.has(event.key) || inBar(event) || (event.target instanceof Element && event.target.closest(TEXT_FIELD))) return;
       onClose();
+    };
+    const wheel = (event: Event) => {
+      if (!inBar(event)) onClose();
     };
     document.addEventListener('pointerdown', press, true);
     document.addEventListener('keydown', key, true);
+    document.addEventListener('wheel', wheel, { capture: true, passive: true });
     return () => {
       document.removeEventListener('pointerdown', press, true);
       document.removeEventListener('keydown', key, true);
+      document.removeEventListener('wheel', wheel, true);
     };
   }, [name, onClose, onPressedAway]);
   useEffect(() => {
@@ -355,7 +368,7 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
 }
 
 /** With a mouse: beside the bubble under the pointer, on the side where the column is empty. */
-function BesideBubble({ bubble, row, onQuote, onEmojis }: { bubble: HTMLElement; row: HTMLElement; onQuote: () => void; onEmojis: (at: Point) => void }) {
+function BesideBubble({ bubble, row, onQuote, onEmojis }: { bubble: HTMLElement; row: HTMLElement; onQuote: () => void; onEmojis: (x: number, y: number) => void }) {
   const { t } = useTranslation();
   const buttons = useRef<HTMLDivElement>(null);
   const column = bubble.parentElement!;
@@ -380,7 +393,7 @@ function BesideBubble({ bubble, row, onQuote, onEmojis }: { bubble: HTMLElement;
         className="size-7 rounded-full text-muted hover:bg-surface hover:text-foreground"
         onClick={({ currentTarget }) => {
           const button = currentTarget.getBoundingClientRect();
-          onEmojis({ x: button.left + button.width / 2, y: button.top + button.height / 2 });
+          onEmojis(button.left + button.width / 2, button.top + button.height / 2);
         }}
       >
         <SmilePlus className="size-3.5" />
