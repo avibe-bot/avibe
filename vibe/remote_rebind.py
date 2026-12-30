@@ -85,19 +85,29 @@ TEXT = {
         "computer."
     ),
     "needs_reentry_again": (
-        "The saved binding of this computer is damaged or missing. To get the same Avibe\n"
-        "back, sign in again:\n"
+        "The saved binding of this computer is damaged or missing. To get the same Avibe back, do\n"
+        "not go on here: press Enter at the question below, then run\n"
         "  vibe remote login\n"
         "\n"
-        "If you cannot sign in to the account that owns it, this computer can be bound as a\n"
-        "new computer instead."
+        "Go on here only if you cannot sign in to the account that owns it, or if that Avibe was\n"
+        "deleted. This computer is then bound as a new one."
     ),
     "again_other": (
-        "What was confirmed at avibe.bot is not the Avibe of this computer. Nothing changed.\n"
-        "To try again:\n"
+        "What was confirmed at avibe.bot is not the Avibe this computer had, so nothing on this\n"
+        "computer changed. If you made a new Avibe there, it stays there without a computer.\n"
+        "To try again, sign in with the account that owns the old one:\n"
+        "  vibe remote login\n"
+        "If the old Avibe no longer exists, bind this computer as a new one:\n"
+        "  vibe remote rebind"
+    ),
+    "again_other_account": (
+        "The Avibe this computer had is not under {email}. Nothing changed. Sign in with the\n"
+        "account that owns it:\n"
         "  vibe remote login"
     ),
-    "again_health": "On your iPhone, connect Health once more. The days that are here stay.",
+    "again_health": (
+        "On your iPhone, connect Health once more. The Health data already on this computer stays."
+    ),
     "stale_attempt_note": "Binding as a new computer clears that record.",
     "reset_title": "Bind as a new computer",
     "reset_intro": (
@@ -1186,10 +1196,12 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     state, code = view.get("state"), str(view.get("code") or "")
     if state == "bound":
         _say("bound", host=view["hostname"], email=view["account"]["email"])
-        if view.get("health_reconnect"):
-            _say("again_health")
         if finish is not None:
-            return finish(view["hostname"], view["account"]["email"])
+            ended = finish(view["hostname"], view["account"]["email"])
+            if view.get("health_reconnect"):
+                print()
+                _say("again_health")  # Last: on the iPhone it needs the address to open.
+            return ended
         _say("bound_sign_in" if read_state()[1] else "tunnel_not_running")
         if not after_reset:
             print()
@@ -1205,6 +1217,9 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         from vibe.personal_claim_client import confirming_email
 
         email = confirming_email(view.get("confirming_account_email"))
+        if damaged and email:
+            _say("again_other_account", email=email)
+            return 1
         _say("refused_other_account", email=email, port=ctx.port) if email else _say("refused_unexplained")
         return 1
     if code in LINK_REFUSALS:

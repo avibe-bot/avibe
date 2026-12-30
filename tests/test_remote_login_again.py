@@ -25,9 +25,10 @@ def test_the_same_avibe_comes_back_after_one_yes(damaged, terminal, capsys):
     assert _login() == 0
 
     said = capsys.readouterr().out
-    assert "damaged or missing. Sign in again" in said and "who can open it" in said and "Account: actual@fixture.test" in said
+    assert "damaged or missing. If its Avibe still exists" in said and "can open it, the workspace" in said and "Account: actual@fixture.test" in said
     # Nothing of a new computer: neither the introduction to a first binding, nor a reset.
-    assert "choose a name" not in said and "Type yes" not in said and "connect Health once more" in said
+    assert "choose a name" not in said and "Type yes" not in said
+    assert said.index("come back here") < said.index("Account:") < said.index("Ready.") < said.index("connect Health once more")
     assert _state() == "ok" and _cloud().instance_id == "inst_A" and local._installation_id() == damaged.installation
     assert damaged.peer.calls[0][1]["mode"] == "login" and remote_login.state() == "bound"
 
@@ -50,7 +51,7 @@ def test_another_avibe_changes_nothing_and_asks_nothing(damaged, terminal, capsy
     _grants(damaged.peer, seen="inst_B", issued="inst_B")
     terminal.answers = []
 
-    assert _login() == 1 and "not the Avibe of this computer. Nothing changed." in capsys.readouterr().out
+    assert _login() == 1 and "not the Avibe this computer had, so nothing on this\ncomputer changed" in capsys.readouterr().out
     _untouched(damaged)
 
 
@@ -70,11 +71,31 @@ def test_rebind_points_to_it_and_still_offers_a_new_computer(damaged, terminal, 
 
     remote_rebind.run()
 
-    assert "vibe remote login" in offered[0] and "new computer instead" in offered[0]
+    assert "press Enter at the question below, then run\n  vibe remote login" in offered[0] and "then bound as a new one" in offered[0]
     assert "Binding: the saved binding on this computer is damaged or missing" in capsys.readouterr().out
     monkeypatch.delenv("AVIBE_REMOTE_LOGIN")
     remote_rebind.run()
     assert "vibe remote login" not in offered[1]
+
+
+def test_the_wrong_account_is_told_so_and_may_try_again(damaged, terminal, capsys):
+    damaged.peer.start_fields = {"ordinary_decision_readback": True}
+    damaged.peer.outcomes.append((409, {"error": "binding_unavailable", "reason": "other_account", "confirming_account_email": "else@fixture.test"}, None))
+
+    assert _login() == 1
+
+    said = capsys.readouterr().out
+    assert "is not under else@fixture.test. Nothing changed." in said and "ssh" not in said.lower()
+    _untouched(damaged)
+
+
+@pytest.mark.parametrize("awake", [True, False])
+def test_the_status_says_what_to_run(damaged, terminal, monkeypatch, capsys, awake):
+    if not awake:
+        monkeypatch.delenv("AVIBE_REMOTE_LOGIN")
+    cli.cmd_remote_status(SimpleNamespace(json=False))
+    said = capsys.readouterr().out
+    assert "Binding: damaged or missing. " + ("Sign in again: vibe remote login" if awake else "See: vibe remote rebind") in said
 
 
 def test_whoever_cannot_sign_in_there_starts_as_a_new_computer(damaged, terminal, monkeypatch):

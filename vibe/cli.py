@@ -14569,6 +14569,10 @@ def _print_remote_status(result: dict) -> None:
         print(f"  Sign-in: a link is waiting until {link['expires_at']}. See: vibe remote login --wait")
     binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
     if binding_line:
+        from vibe import remote_login_release
+
+        if not remote_login_release.awake():
+            binding_line = binding_line.replace("Sign in again: vibe remote login", "See: vibe remote rebind")
         print(f"  Binding: {binding_line}")
     if result.get("error"):
         print(f"  Error: {result.get('error')}")
@@ -14583,6 +14587,7 @@ _REMOTE_BINDING_STATUS_LINES = {
     "resetting": "a reset is unfinished. Continue it: vibe remote rebind",
     "unbinding": "being removed on avibe.bot. See: vibe remote rebind",
     "reset_repair_required": "a reset cannot finish. See: vibe remote rebind",
+    "needs_reentry": "damaged or missing. Sign in again: vibe remote login",
 }
 
 #: `vibe remote start` refusals that are about the binding, not the tunnel.

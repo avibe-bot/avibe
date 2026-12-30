@@ -40,12 +40,15 @@ TEXT = {
         "is not bound. A new link takes its place."
     ),
     "again": (
-        "The saved binding of this computer is damaged or missing. Sign in again with the\n"
-        "account that owns its Avibe, and it is as before: the address, who can open it, the\n"
-        "workspace and the chats stay. Phones and browsers have to sign in once more.\n"
+        "The saved binding of this computer is damaged or missing. If its Avibe still exists on\n"
+        "avibe.bot, you get it back by signing in with the account that owns it. The address, who\n"
+        "can open it, the workspace and the chats stay. Phones and browsers have to sign in once\n"
+        "more.\n"
         "\n"
-        "You will get a link. Open it on any device. If you cannot sign in to that account,\n"
-        "this computer can only be bound as a new one:\n"
+        "You will get a link. Open it on any device and sign in. Then come back here: this\n"
+        "terminal shows the account and the address and asks you to confirm.\n"
+        "If you cannot sign in to that account, or the Avibe was deleted, this computer can only\n"
+        "be bound as a new one:\n"
         "  vibe remote rebind"
     ),
     "again_by_hand": (
