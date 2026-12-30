@@ -330,9 +330,13 @@ const playing = new WeakMap<HTMLElement, () => void>();
 /** It stands still at once, and what flew for it is gone. */
 export const stopEmoji = (home: HTMLElement): void => playing.get(home)?.();
 
+/** It just comes, and is at rest. */
+const COMES: Motion = { ms: 60, at: () => ({ s: 1 }) };
+
 /** Brings the emoji into `home` (a `Drawing`) and plays its motion once: from under the finger when it was tapped in a
- *  menu just now, else it comes where it stands. `on`: what it stands on, which appears under it when it is `fresh`. */
-export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false, wait = 0 }: { on?: HTMLElement | null; fresh?: boolean; wait?: number } = {}): void {
+ *  menu just now, else it comes where it stands. `on`: what it stands on, which appears under it when it is `fresh`.
+ *  `only`: it `comes` and is at rest, or it stands there already and `moves`. */
+export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false, wait = 0, only }: { on?: HTMLElement | null; fresh?: boolean; wait?: number; only?: 'comes' | 'moves' } = {}): void {
   const start = tapped && tapped.emoji === bare(emoji) && performance.now() - tapped.at < 500 ? tapped : null;
   if (start) tapped = null;
   stopEmoji(home);
@@ -341,8 +345,9 @@ export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false,
   // Nor where nobody looks: in another tab, or in a chat that something else covers.
   if (!glyph || !size || document.hidden || !canAnimate(glyph) || prefersReducedMotion()) return;
   const unit = size * PLAYS;
-  const motion: Motion = MOTIONS[motionOf(emoji)];
+  const motion: Motion = only === 'comes' ? COMES : MOTIONS[motionOf(emoji)];
   const first = motion.at(0);
+  const before = only === 'moves' ? { s: 1 } : { ...first, s: first.s * 0.6 };
   const flown = new Set<HTMLElement>();
   const runs: Animation[] = [];
   const undo: (() => void)[] = [];
@@ -369,7 +374,7 @@ export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false,
     runs.push(home.animate([{ opacity: 0 }, { opacity: 0 }], { duration: arrives }));
   } else {
     runs.push(glyph.animate(
-      [{ transform: drawn({ ...first, s: first.s * 0.6 }, size, motion.pivot), opacity: 0 }, { transform: drawn(first, size, motion.pivot), opacity: first.o ?? 1 }],
+      [{ transform: drawn(before, size, motion.pivot), opacity: only === 'moves' ? 1 : 0 }, { transform: drawn(first, size, motion.pivot), opacity: first.o ?? 1 }],
       { duration: 130, delay: wait, easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)', fill: 'backwards' },
     ));
     arrives = wait + 130;

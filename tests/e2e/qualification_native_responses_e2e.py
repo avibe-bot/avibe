@@ -627,26 +627,13 @@ async def test_on_real_engine_ws_upgrade_426_not_sent_hands_back_same_source_htt
 
 
 @pytest.mark.asyncio
-async def test_on_real_engine_previous_response_not_found_is_terminal_on_v2(
-    engine, tmp_path, monkeypatch
-) -> None:
-    """Lost parent is terminal on responses.native.v2.
+async def test_on_real_engine_forgotten_parent_is_sent_again_in_full(engine, tmp_path, monkeypatch) -> None:
+    """A provider that no longer holds the last turn costs one full resend, not the answer.
 
-    Avibe negotiates only ``responses.native.v2``. In the engine
-    (``avibe-bot/CLIProxyAPI`` @ ``5c828a66``:
-    ``sdk/api/handlers/openai/openai_responses_native.go:130,175,241-256``,
-    ``sdk/cliproxy/executor/native_turn.go:65-81,129-130,154-156,192-200``,
-    ``internal/runtime/executor/codex_websockets_native_reader.go:52-63``), v2
-    sets ``ProviderScoped=true``, strips local ``event_id`` before sending
-    upstream, and routes frames through ``observeProviderFrame``, which refuses
-    to let an uncorrelated pre-``response.created`` error (including
-    ``previous_response_not_found``) authorize replay. The real engine therefore
-    emits ``native.rejected`` with ``disposition="unknown"`` rather than
-    ``parent_rejected``, and Avibe fails closed with a terminal non-retryable,
-    non-continuable ``ProviderError``, zero WS rebuild, and zero HTTP fallback.
-    (Avibe's own ``parent_rejected`` rebuild handler remains covered by the
-    synthetic-peer unit test
-    ``tests/test_vibey_native_responses.py::test_adapter_uses_only_committed_parent_across_real_turn_admissions``.)
+    The provider keeps the previous response only in the memory of one connection
+    and answers ``previous_response_not_found`` when it is gone. The engine reports
+    that exact answer as ``parent_rejected``, and Avibe sends the whole history once,
+    on a new connection to the same Source: no HTTP fallback and no other Source.
     """
     sid = "ses_native_e2e_lost_parent"
     async with _native_harness(
@@ -664,23 +651,29 @@ async def test_on_real_engine_previous_response_not_found_is_terminal_on_v2(
 
         history += (r1.message, UserMessage((TextBlock("which marker?"),)))
         _hop2, obs2, _ev2, r2 = await _run_turn(env, engine, sid, "turn_lp_1", history)
-        assert isinstance(r2, ProviderError), (r2, env.record)
-        assert not r2.retryable and not r2.continuable
+        assert isinstance(r2, Done), (r2, env.record)
+        assert r2.message.content[0].text == "violet"
 
-        _assert_v2_ready(env.record, expected_count=1)
+        _assert_v2_ready(env.record, expected_count=2)
         provider = env.record["provider"]
-        assert [p["kind"] for p in provider] == ["ws", "ws"]
+        assert [p["kind"] for p in provider] == ["ws", "ws", "ws"]
         assert all(not p["has_event_id"] for p in provider)
-        assert not provider[0]["has_parent"] and provider[1]["parent"] == "resp_1"
-        assert len(env.record["dials"]) == len(env.record["upgrades"]) == 1
-        assert len(env.record["engine_tx"]) == 2
-        assert env.record["engine_tx"][1]["previous"] == "resp_1"
-        turn2_event_id = env.record["engine_tx"][1]["event_id"]
+        assert provider[1]["parent"] == "resp_1"
+        assert _input_texts(provider[1]["input"]) == ["which marker?"]
+        assert not provider[2]["has_parent"]
+        assert _input_texts(provider[2]["input"]) == ["remember violet", "violet", "which marker?"]
+        assert len(env.record["dials"]) == len(env.record["upgrades"]) == 2
         assert not env.record["ordinary"]
         assert not any(p["authorization"] == f"Bearer {KEY_BACKUP}" for p in provider)
+        refused_event_id = env.record["engine_tx"][1]["event_id"]
         rejected = [frame for frame in env.record["engine_rx"] if frame["type"] == "native.rejected"]
-        assert rejected == [{"type": "native.rejected", "event_id": turn2_event_id, "disposition": "unknown"}]
-        assert [a["mode"] for a in obs2.attempts] == ["continue"]
+        assert rejected == [
+            {"type": "native.rejected", "event_id": refused_event_id, "disposition": "parent_rejected"}
+        ]
+        assert [(a["mode"], a["outcome"]) for a in obs2.attempts] == [
+            ("continue", "parent_rejected"),
+            ("recovery", "committed"),
+        ]
 
 
 @pytest.mark.asyncio

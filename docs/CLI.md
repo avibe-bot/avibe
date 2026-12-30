@@ -8,7 +8,7 @@ vibe start        # Start Avibe if needed (opens web UI)
 vibe start --no-open-browser  # Start/reuse Avibe without opening a browser
 vibe status       # Check service status
 vibe restart      # Restart all services (use --delay-seconds when agent-triggered)
-vibe remote       # Bind this computer and turn on remote access
+vibe remote       # Guided Avibe Cloud remote-access setup
 vibe screenshot   # Capture a local desktop screenshot
 vibe stop         # Stop all services
 ```
@@ -64,8 +64,8 @@ and one output rule.
 - **Operator commands** for a person at a terminal print text. `version`,
   `check-update`, `doctor`, `runtime`, `remote` and `autostart` subcommands,
   `screenshot`, and `data retention` print the JSON envelope with `--json`. The service lifecycle
-  commands `start`, `stop`, `restart`, `upgrade`, `vibe remote` and `vibe remote login`
-  only print progress text and take no `--json`.
+  commands `start`, `stop`, `restart`, `upgrade`, and the guided `vibe remote`
+  setup only print progress text and take no `--json`.
 - **Language.** CLI help, errors, hints, and notices are English, whatever the
   configured UI language. IM, the Web UI, and notifications follow the
   configured language; the Web doctor panel shows the same diagnostics as
@@ -229,13 +229,13 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
 
 By default, the Web UI binds to `127.0.0.1:5123` on the machine where Avibe is running.
 
-If you want to open the Web UI from another device, or you installed Avibe on a remote server, bind this computer to your avibe.bot account:
+If you want to open the Web UI from another device, or you installed Avibe on a remote server, use the guided remote-access setup:
 
 ```bash
-vibe remote login
+vibe remote
 ```
 
-The command prints a link. Open it on any device, sign in and choose a name; the terminal then shows the account and the address and asks you to confirm. After that it starts the secure tunnel, and Avibe if it is not running.
+The command walks you through signing in at `https://avibe.bot`, creating a remote-access bot, claiming your personal domain, pasting the one-time pairing key, and starting the secure tunnel.
 
 
 ### `vibe`
@@ -775,13 +775,11 @@ asking again.
 
 ### `vibe remote`
 
-Bind this computer to an avibe.bot account and turn on remote access.
+Start the guided Avibe Cloud remote-access setup.
 
 ```bash
-vibe remote login
+vibe remote
 ```
-
-`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel.
 
 The remote Workbench uses the same Instance role and Project/Agent/Show Page ACLs
 as the local UI. Viewers can read permitted resources, Editors can use runtime
@@ -790,25 +788,16 @@ the Instance. Connection, Origin/CSRF, approval, and path-safety checks still
 apply independently.
 
 **Flow:**
-- The command prints a link. Open it on any device, sign in to avibe.bot (or create an account) and choose a name.
-- Back in the terminal, check the account and the address it shows, and confirm. Nothing is bound before that.
-- Avibe then saves the binding, starts the tunnel, and starts Avibe if it is not running. The first time this also downloads the tunnel program.
-- The command shows your address. When you open it, sign in with the same avibe.bot account.
+- The CLI explains what remote access does before asking for anything.
+- Open `https://avibe.bot`, sign up or log in, create a new remote-access bot, claim your personal domain, and copy the one-time pairing key.
+- Press Enter in the CLI and paste the pairing key. The CLI reports as soon as the binding is saved. If a tunnel download is needed and the running Avibe can take over, pairing returns while Avibe prepares the tunnel in the background. Otherwise the CLI also reports the result of the tunnel start.
+- The CLI prints your remote URL and the next commands for checking or stopping the tunnel. `vibe remote status` shows the cloudflared download in bytes while it is in progress. When you open the URL, sign in with the same avibe.bot account.
 
-It asks who may own this computer's Avibe, so it runs by hand in a terminal (an SSH session works).
-
-An Agent outside Avibe, such as Claude Code in a terminal on a new server, names its user's account instead. It first asks the user which account to use; that account will own this Avibe:
+If you already have a pairing key and want to skip the guided copy, use:
 
 ```bash
-vibe remote login --account you@example.com
-vibe remote login --wait
+vibe remote pair vrp_abc123
 ```
-
-The first command prints the link and returns at once. Only that account can then bind the computer: if another one confirms, nothing is bound. The second waits for it and says how it ended; `--cancel` ends the link. The account can also be given by its id. Afterwards the main chat says to whom the computer belongs and how to undo it. An Agent inside Avibe cannot bind the computer: turn on remote access in Devices, or run the command by hand.
-
-If the Avibe of this computer was moved to another computer, avibe.bot refuses the binding that is left here. `vibe remote login` then says so, lists what clearing it costs on this computer, and asks for a typed `yes` before it prints a link. That is also the way to move the Avibe back.
-
-There is no pairing key to copy. If avibe.bot already gave you one, `vibe remote pair <key>` takes it.
 
 Useful follow-up commands:
 
@@ -1562,9 +1551,9 @@ a circle, each of them is idle. A letter that itself answers one of theirs opens
 These forms are old:
 
 - `--bot` and `--session-id`, with `--queue` or `--no-reply`: this is `vibe send` now
-  (`--when next` for `--queue`). Through 3.2.16 the words still arrive, by the same
+  (`--when next` for `--queue`). Through 3.3.1 the words still arrive, by the same
   road; the command to use is printed on standard error, and whoever receives them
-  reads that they came by an old command. From 3.2.17 on they are refused.
+  reads that they came by an old command. From 3.3.2 on they are refused.
 - `--sync` and `--wait-timeout`: refused before anything is sent, with the command to
   use now and exit code 2, since the answer comes as a letter.
 - `--callback`, `--callback-session-id` and `--no-callback`, and `--queue` and

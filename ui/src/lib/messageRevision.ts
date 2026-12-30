@@ -173,9 +173,12 @@ const reactionsAfter = (held: WorkbenchMessage, next: WorkbenchMessage, words = 
 /** The sign by the later of two copies: what a Stop put back goes out anew, and that nothing came of it stays so. */
 const seenAfter = (held: WorkbenchMessage, next: WorkbenchMessage) => {
   const [had, has] = [held.seen_at ?? '', next.seen_at ?? ''];
-  const { seen_at, seen_over } = had > has || (had === has && held.seen_over) ? held : next;
-  return { seen_at, seen_over };
+  const { seen_at, seen_waits, seen_read, seen_over } = had > has || (had === has && (held.seen_over || (next.seen_waits && !held.seen_waits))) ? held : next;
+  return { seen_at, seen_waits, seen_read, seen_over };
 };
+const sameSign = (one: WorkbenchMessage, other: Pick<WorkbenchMessage, 'seen_at' | 'seen_waits' | 'seen_read' | 'seen_over'>) => (
+  one.seen_at === other.seen_at && one.seen_waits === other.seen_waits && one.seen_read === other.seen_read && one.seen_over === other.seen_over
+);
 /** `next` in the place of `held`, by any road: an event, a read, a window swapped in. What was changed since that copy
  *  was made stays: words that were taken back, emojis, the sign, the place it moved to. */
 export const inPlaceOf = (held: WorkbenchMessage, next: WorkbenchMessage): WorkbenchMessage => {
@@ -183,7 +186,7 @@ export const inPlaceOf = (held: WorkbenchMessage, next: WorkbenchMessage): Workb
   const delivered_at = placeAfter(held, next);
   const sign = seenAfter(held, next);
   if (quoteAfter(held, next) === next.quote && emojis.reactions_count === next.reactions_count && delivered_at === next.delivered_at
-    && sign.seen_at === next.seen_at && sign.seen_over === next.seen_over) return next;
+    && sameSign(next, sign)) return next;
   return { ...next, quote: quoteAfter(held, next), ...emojis, delivered_at, ...sign };
 };
 /** The instance's answer to a tap, unless the row has heard of a later change already. */

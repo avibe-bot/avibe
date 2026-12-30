@@ -1,7 +1,7 @@
 // What stands on a bubble's inner top corner, straddling its edge (ui/design: chat/seen, chat/reactions): the emojis put
-// on the message, and the eyes on the last one of the reader's side that went out to the model. The eyes tell only
-// that; when a face appears below they slide there (useSeenSign), an emoji of the partner takes their place, and when
-// the Turn ends with neither they blink and are gone.
+// on the message, and the eyes on the last one of the reader's side, as soon as the instance has it. They come at rest,
+// and their pupils go once round when it is known that the message was read. When a face answers it they slide there
+// (useSeenSign), an emoji of the partner takes their place, and when the Turn ends with neither they blink and are gone.
 import { useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -21,12 +21,14 @@ const LEAVES_MS = 90;
 const MARGIN = 4;
 
 /** Each emoji that stood there, by how far it was from the side the pill keeps, and its drawing. */
-type Stood = { width: number; each: Map<string, { count: number; from: number; home: HTMLElement }> };
+type Stood = { width: number; read: boolean; each: Map<string, { count: number; from: number; home: HTMLElement }> };
 
-/** `seen`: the eyes, `live` when they have just been put there. `own`: the reader's side, whose inner corner is the left one. */
-export function MessageMarks({ reactions, seen, own, onReact }: {
+/** `seen`: the eyes, `live` when they have just been put there; `read`: a request to the model is known to have left with
+ *  the message. `own`: the reader's side, whose inner corner is the left one. */
+export function MessageMarks({ reactions, seen, read = false, own, onReact }: {
   reactions?: MessageReaction[];
   seen?: 'live' | 'still';
+  read?: boolean;
   own: boolean;
   onReact?: (emoji: string) => void;
 }) {
@@ -37,11 +39,11 @@ export function MessageMarks({ reactions, seen, own, onReact }: {
   const eyes = Boolean(seen) && !reactions?.some((each) => each.by === 'agent');
   // What stood there when the row was drawn is put back still; only what comes while it stands there moves.
   const before = useRef<Stood | null>(null);
-  const now = [...items.map((each) => `${each.emoji} ${each.count}`), ...(eyes ? [SEEN_EYES] : [])].join('|');
+  const now = [...items.map((each) => `${each.emoji} ${each.count}`), ...(eyes ? [`${SEEN_EYES}${read ? ' read' : ''}`] : [])].join('|');
   useLayoutEffect(() => {
     const el = pill.current;
     const had = before.current;
-    const stands: Stood = { width: el?.offsetWidth ?? 0, each: new Map() };
+    const stands: Stood = { width: el?.offsetWidth ?? 0, read, each: new Map() };
     before.current = stands;
     if (!el) return;
     // Never past the row's own edge: at a bubble of full width it moves in over the corner.
@@ -67,7 +69,9 @@ export function MessageMarks({ reactions, seen, own, onReact }: {
       left = true;
     }
     for (const [emoji, { count, home }] of stands.each) {
-      if (count > (stood.get(emoji)?.count ?? 0)) playEmoji(home, emoji, { on: capsule.current, fresh: !stood.size, wait: left ? LEAVES_MS : 0 });
+      if (count > (stood.get(emoji)?.count ?? 0)) {
+        playEmoji(home, emoji, { on: capsule.current, fresh: !stood.size, wait: left ? LEAVES_MS : 0, only: emoji === SEEN_EYES && !read ? 'comes' : undefined });
+      } else if (emoji === SEEN_EYES && read && had && !had.read) playEmoji(home, emoji, { only: 'moves' });
     }
     // What stays moves over, and what they stand on grows with it.
     if (!stood.size || !had?.width || had.width === stands.width || !canAnimate(el) || prefersReducedMotion()) return;

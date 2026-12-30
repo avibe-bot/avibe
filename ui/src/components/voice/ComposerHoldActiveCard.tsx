@@ -3,7 +3,7 @@ import { Trans, useTranslation } from 'react-i18next';
 
 import { Button } from '../ui/button';
 import type { ComposerHoldView, HoldPointer } from './ComposerHold';
-import type { HoldOver } from './useHoldToTalk';
+import { useHoldLive, type HoldOver } from './useHoldToTalk';
 import { fallbackVoiceArc, viewportArcRoot } from './voiceArc';
 import { VoiceArcOverlay } from './VoiceArcOverlay';
 import { VoiceCard } from './VoiceCard';
@@ -24,8 +24,17 @@ export function ComposerHoldActiveCard({
 }) {
   const { t, i18n } = useTranslation();
   const { phase } = hold;
-  const heard = Boolean(`${hold.text}${hold.stash}`.trim());
-  const over: HoldOver = hold.over ?? (phase === 'armed' ? (pointer === 'mouse' ? 'away' : 'cancel') : 'home');
+  const fallbackOver: HoldOver = hold.over ?? (phase === 'armed' ? (pointer === 'mouse' ? 'away' : 'cancel') : 'home');
+  const live = useHoldLive(hold.liveStore, {
+    text: hold.text,
+    stash: hold.stash,
+    seconds: hold.seconds,
+    over: fallbackOver,
+  });
+  const heard = Boolean(`${live.text}${live.stash}`.trim());
+  const over: HoldOver = hold.liveStore
+    ? (live.over === 'home' && phase === 'armed' ? (pointer === 'mouse' ? 'away' : 'cancel') : live.over)
+    : fallbackOver;
   const label = to.title ?? t('voice.to', { name: to.name });
   const geo = hold.geo ?? fallbackVoiceArc('composer', viewportArcRoot());
 
@@ -33,9 +42,9 @@ export function ComposerHoldActiveCard({
     <VoiceCard
       to={to}
       phase={phase as Exclude<ComposerHoldView['phase'], 'idle' | 'pressing' | 'editing'>}
-      text={hold.text}
-      stash={hold.stash}
-      seconds={hold.seconds}
+      text={live.text}
+      stash={live.stash}
+      seconds={live.seconds}
       reason={hold.interruptReason ?? 'dropped'}
       level={hold.level}
       liveUnavailable={hold.liveUnavailable}
@@ -74,7 +83,7 @@ export function ComposerHoldActiveCard({
       phase={phase as Exclude<ComposerHoldView['phase'], 'idle' | 'pressing' | 'editing'>}
       over={over}
       pointer={pointer}
-      seconds={hold.seconds}
+      seconds={live.seconds}
       heard={heard}
       interruptReason={hold.interruptReason}
       starting={hold.micStarting}

@@ -10,6 +10,9 @@
 const MEDIA_TOKEN_PATH_RE = /^\/api\/media\/(?!letter_)[^/?#]+$/;
 const POSITIVE_INT_RE = /^[1-9]\d*$/;
 const DEFAULT_THUMB_WIDTH = 800;
+export const LARGE_MEDIA_THUMB_WIDTH = 1600;
+const CONVERTIBLE_IMAGE_EXT = new Set(['heic', 'heif', 'avif']);
+const CONVERTIBLE_IMAGE_MIME = new Set(['image/heic', 'image/heif', 'image/avif']);
 
 function isDimensionHintOnlyQuery(query: string): boolean {
   const params = new URLSearchParams(query);
@@ -23,15 +26,42 @@ function isDimensionHintOnlyQuery(query: string): boolean {
   return count > 0;
 }
 
-export function toMediaThumbUrl(url: string, width = DEFAULT_THUMB_WIDTH): string {
-  if (!url || url.includes('#')) return url;
+function eligibleMediaBasePath(url: string): string | null {
+  if (!url || url.includes('#')) return null;
   const queryIndex = url.indexOf('?');
   const path = queryIndex >= 0 ? url.slice(0, queryIndex) : url;
   const query = queryIndex >= 0 ? url.slice(queryIndex + 1) : '';
-  if (!MEDIA_TOKEN_PATH_RE.test(path)) return url;
-  if (query && !isDimensionHintOnlyQuery(query)) return url;
+  if (!MEDIA_TOKEN_PATH_RE.test(path)) return null;
+  if (query && !isDimensionHintOnlyQuery(query)) return null;
+  return path;
+}
+
+export function toMediaThumbUrl(url: string, width = DEFAULT_THUMB_WIDTH): string {
+  const path = eligibleMediaBasePath(url);
+  if (!path) return url;
   const normalizedWidth = Number.isFinite(width) && width > 0 ? Math.round(width) : DEFAULT_THUMB_WIDTH;
   return `${path}/thumb?w=${normalizedWidth}`;
+}
+
+export function toMediaMetaUrl(url: string): string | null {
+  const path = eligibleMediaBasePath(url);
+  return path ? `${path}/meta` : null;
+}
+
+export function isBrowserConvertibleImage(
+  name?: string | null,
+  mime?: string | null,
+  serverExt?: string | null,
+): boolean {
+  const baseMime = (mime || '').split(';')[0].trim().toLowerCase();
+  if (CONVERTIBLE_IMAGE_MIME.has(baseMime)) return true;
+  if (baseMime.startsWith('image/')) return false;
+  const normalizedExt = (serverExt || '').replace(/^\.+/, '').toLowerCase();
+  if (normalizedExt) return CONVERTIBLE_IMAGE_EXT.has(normalizedExt);
+  const baseName = (name || '').split(/[\\/]/).pop() || '';
+  const dot = baseName.lastIndexOf('.');
+  const nameExt = dot > 0 ? baseName.slice(dot + 1).toLowerCase() : '';
+  return CONVERTIBLE_IMAGE_EXT.has(nameExt);
 }
 
 export function toMediaPreviewUrl(url: string): string {

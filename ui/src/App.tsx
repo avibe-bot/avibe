@@ -285,6 +285,7 @@ const ACCESS_BLOCKED_CODES = new Set<string>([
     'remote_access_public_url_invalid',
     'remote_access_disabled',
     'remote_access_session_secret_missing',
+    'remote_access_credentials_corrupt',
 ]);
 
 // Return the blocking code when a failed config/session fetch is a recognized
@@ -717,6 +718,18 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             });
         }).catch(async (error) => {
             if (superseded()) return;
+            // 503 remote_access_credentials_corrupt from /api/session is a
+            // definitive answer that the saved binding cannot be read, not an
+            // unreachable server or an unconfigured install.
+            if (error instanceof ApiError && error.code === 'remote_access_credentials_corrupt') {
+                provisionalRef.current = false;
+                setProvisional(false);
+                forgetBootSession();
+                console.warn('[AuthGuard] access blocked', error);
+                setBlockedCode(error.code);
+                setGuardStatus('access-blocked');
+                return;
+            }
             // In the App the shell may be the instance's last page from the
             // App's cache. While it is the replayed (provisional) shell, a
             // check that could not reach the instance (no network, a timeout,
@@ -828,7 +841,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             }
             // Blocked or needs setup: a gate either way.
             forgetBootSession();
-            const blocked = accessBlockedCode(error);
+            const retryCorrupt = retryFailure instanceof ApiError && retryFailure.code === 'remote_access_credentials_corrupt'
+                ? retryFailure.code
+                : null;
+            const blocked = accessBlockedCode(error) ?? retryCorrupt;
             if (blocked) {
                 // Server is up and the session probe was fine, but it refused
                 // the config read on policy grounds (e.g. the entry host isn't

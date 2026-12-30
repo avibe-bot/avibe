@@ -622,6 +622,7 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     from vibe import cli, desktop_local_instance, remote_access, runtime
 
     starts = []
+    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     monkeypatch.setattr(runtime, "verified_service_running", lambda: bool(starts))
     monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: bool(starts))
     monkeypatch.setattr(cli, "_start_from_cli", lambda: starts.append(True) or 0)

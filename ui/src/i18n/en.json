@@ -4541,7 +4541,12 @@
     "body": "Avibe is running, but it does not open at this address.",
     "hint": "Open it on the computer that runs Avibe. If this Avibe is bound to an account, you can also sign in at avibe.bot and open it from your list.",
     "code": "Reason: {{code}}",
-    "retry": "Retry"
+    "retry": "Retry",
+    "remoteCredentialsCorrupt": {
+      "title": "Remote access has stopped",
+      "body": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
+      "hint": "On that computer, open Avibe and bind it again under Settings · Devices; its workspace and chats stay."
+    }
   },
   "errors": {
     "sandbox_integrity_failed": "Protected Vault was not opened because its security code could not be verified. Check your connection and update Avibe, then retry. Do not bypass verification or recreate your passkey.",
@@ -4570,6 +4575,7 @@
     "stale_login_session": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",
     "restart_to_link_phone": "Restart Avibe once to use phone features.",
     "outside_gui_session": "Avibe is running outside your desktop session, so credentials kept in the Keychain (GitHub CLI, Vault) are unavailable. Restart Avibe from a terminal on this Mac's desktop.",
+    "remote_access_credentials_corrupt": "The computer that runs Avibe can't read its saved binding, so this address cannot open.",
     "invalid_field_name": "Use 1–64 lowercase letters, digits or underscores for field names, starting with a letter.",
     "cache_ttl_unsupported": "That cache lifetime is not supported by this route. Use the built-in estimate or a provider-compatible value.",
     "field_exists": "A field with this name already exists. Choose a different name.",
@@ -5293,6 +5299,7 @@
       "notifications": {
         "checking": "Checking notifications",
         "unsupported": "This browser can't receive push notifications",
+        "unsupportedLockdown": "Lockdown Mode stops browsers from getting push notifications. Use the Avibe App to get them.",
         "androidUpdateRequired": "Update the Avibe Android app to manage notifications",
         "localOnly": "Notifications unavailable for this account",
         "installFirst": "Add to Home Screen first",
@@ -6575,7 +6582,7 @@
       "placeholder": "Message {{name}}…",
       "working": "{{name}} is on it — you can keep talking…",
       "delivering": "Delivering · {{count}}",
-      "notDelivered": "Not delivered yet · {{count}}",
+      "notDelivered": "Waiting for {{name}} · {{count}}",
       "undelivered": "Not delivered yet",
       "notDeliveredHint": "{{name}} is in the middle of something and will see what you sent as soon as it's done.",
       "sendDeferred": "{{name}} is still in the middle of something and will see what you sent as soon as it's done.",
@@ -7086,8 +7093,8 @@
     },
     "selection": {
       "quote": "Quote",
-      "askInNew": "Ask in a new session",
-      "askInNewTopic": "Ask in a new topic",
+      "askInNew": "New session",
+      "askInNewTopic": "New topic",
       "copy": "Copy",
       "selectAll": "Select all",
       "askFailed": "Couldn't start a new session from the selection."
@@ -7317,7 +7324,7 @@
     "forkedEmptyBody": "This session has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue the conversation here.",
     "forkedFromPrefix": "Forked from",
     "forkedSource": "Open source session",
-    "seen": "Seen",
+    "seen": "Delivered",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
       "onWords": "{{emoji}} {{words}}",
@@ -8075,6 +8082,7 @@
         "statusMemberCountEmpty": "{{keyCount}} set up · No Protected items",
         "noteNone": "Set up the first time you move an item to Protected.",
         "noteMember": "Only the owner can add or change passkeys.",
+        "noteMemberStage1": "Only the instance owner can change or reset it.",
         "noteConversionInFlight": "A move to Protected is in progress. You can reset once it finishes.",
         "notePasskeyChangeInFlight": "A passkey change is in progress. You can reset once it finishes.",
         "noteAdded": "Both passkeys are ready. You can use either one to open the vault.",
@@ -8090,6 +8098,7 @@
         "noteExtraAuthz_one": "{{count}} more passkey only approves requests. It can't open Protected entries.",
         "noteExtraAuthz_other": "{{count}} more passkeys only approve requests. They can't open Protected entries.",
         "noteRevokeRollbackPending": "Open the vault once with the remaining passkey to make sure it works. Then you can add or change passkeys.",
+        "noteRevokeRollbackPendingStage1": "Open the vault once with the remaining passkey to make sure it works.",
         "openNow": "Open it now",
         "faultDeadBadge": "Stopped",
         "faultDriftedBadge": "May have stopped",
@@ -8120,6 +8129,7 @@
           "stoppedText": "{{failed}} can no longer open Protected. Use {{other}} for now.",
           "stoppedAction": "Change",
           "driftedText": "{{failed}} gave a different key and may no longer open Protected. Test with {{other}} and change it now.",
+          "driftedTextStage1": "{{failed}} gave a different key and may no longer open Protected. Try opening with {{other}}.",
           "driftedAction": "Open Vault settings"
         },
         "lostLink": "Lost your passkey?",
@@ -8128,6 +8138,7 @@
           "sandboxUnsupported": "Update Avibe to change your passkey.",
           "legacyRegistrationMissing": "This older passkey can't be changed here.",
           "revokeRollbackPending": "Open the vault once with the remaining passkey to make sure it works. Then you can add or change passkeys.",
+          "revokeRollbackPendingStage1": "Open the vault once with the remaining passkey to make sure it works. Then you can change your passkey.",
           "maxKeys": "You already have two passkeys. You can't add another.",
           "factorUnavailable": "Can't change the passkey right now."
         },
@@ -9500,7 +9511,7 @@
     "inputPlaceholder": "Message Vibey…",
     "send": "Send",
     "queued": "Queued — it will run after the current turn.",
-    "queuedForBot": "Not delivered yet: {{name}} gets it as soon as this turn ends.",
+    "queuedForBot": "{{name}} will see it as soon as it's done.",
     "moreInAvibe": "More replies in Avibe",
     "empty": "No messages yet. Say something to get started.",
     "vaultRequest": "Approval needed — open in Avibe",
@@ -9634,6 +9645,7 @@
     "micBusy": "The microphone is in use by the system or another app. Hold again once it is free, or tap to type.",
     "noDevice": "No microphone was found. Connect an input device, then hold to try again.",
     "micFailed": "The microphone could not start. Hold to try again, or type instead.",
+    "lockdownBlocked": "Lockdown Mode stops browsers from recording. Use the Avibe App to speak, or type instead.",
     "noSoundNow": "No sound from the microphone",
     "asking": "If a microphone permission prompt appears, allow access, then hold again.",
     "deniedTitle": "The microphone is off",
@@ -10069,6 +10081,12 @@
       "optimizing": "Connected; optimizing the route",
       "connecting": "Connecting…",
       "connected": "Connected",
+      "held": {
+        "statusDamaged": "Stopped: this computer's binding can't be read",
+        "damagedLead": "This computer needs to be bound again",
+        "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
+        "damagedAction": "Go to Bind again"
+      },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
       "appRelayPageTunnel": "The App is connected over the relay ({{ms}}); this page is still on the Cloudflare tunnel.",
       "notMeasured": "Couldn't measure"
@@ -10082,7 +10100,7 @@
       "domain": "The domain is {{host}}.",
       "cancelOther": "Cancel that one",
       "problem": {
-        "linkRequired": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there; on a server with no browser, run vibe remote login in its terminal.",
+        "linkRequired": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there; on a server with no browser, run vibe remote rebind in its terminal.",
         "organization": "This Avibe belongs to an organization; remote access is not turned on here.",
         "invalidReturn": "Not turned on: the return from avibe.bot did not pass verification, so nothing was bound. Turn it on again.",
         "expired": "The request expired before it was approved. Nothing was bound.",
@@ -10565,8 +10583,11 @@
         "whose": "The Avibe this computer is bound to belongs to another account ({{hint}}).",
         "whosePlain": "The Avibe this computer is bound to belongs to another account.",
         "refusedLead": "avibe.bot did not accept this deletion: the key this computer keeps no longer works.",
+        "damagedLead": "The saved binding on this computer is damaged or missing, so it can't be restored.",
         "localAction": "Clear this computer's binding only"
       },
+      "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
+      "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
       "nameBack": {
@@ -10610,6 +10631,7 @@
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
       "lostLetters": "Every mailbox closes, and contacts have to be added again. Letters still on their way may be lost; those already on this computer stay.",
+      "lostHealthDamaged": "Health data synced from your phone to this computer will be cleared.",
       "nameKept": "{{host}} stays with your account until {{date}}; until then you can take it back on this or another computer.",
       "nameKeptDays_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on this or another computer.",
       "nameKeptDays_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on this or another computer.",
@@ -10714,6 +10736,7 @@
     }
   },
   "topics": {
+    "partnerGone": "This Bot is no longer here. Read only.",
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "unreadCount": "{{count}} unread",
@@ -11395,6 +11418,20 @@
         "block": "Block",
         "addHint": "Add to Contacts: its letters wake {{partner}} from now on. The other side gets no notice.",
         "blockHint": "Block: its letters go straight to Junk. The other side is not told.",
+        "blocking": {
+          "title": "Block {{who}}?",
+          "titleWhole": "Block the Avibe {{avibe}}?",
+          "text": "Its letters go straight to Junk from now on. The other side is not told.",
+          "report": "Also report this letter",
+          "reportSends": "Sends this letter’s subject and text, the sender’s address and your Avibe’s name to the Avibe team. Attachments are not sent. The other side gets no notice.",
+          "andReport": "Block and report",
+          "unsent": "Blocked, but the report was not sent.",
+          "tryAgain": "Try again",
+          "usedUp": "Blocked.",
+          "usedUpWhy": "You have used up today’s reports, so this one was not sent.",
+          "done": "Blocked",
+          "doneReported": "Blocked and reported"
+        },
         "askElsewhere": "To be sure who it is, ask in some other way.",
         "outside": {
           "reason": {

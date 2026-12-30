@@ -1,4 +1,5 @@
 import { apiFetch } from './apiFetch';
+import { blobToBase64 } from './blobToBase64';
 import {
   avibeFetch,
   CLOUD_TOKEN_MINT_TIMEOUT_MS,
@@ -351,25 +352,6 @@ const responsePayload = async (response: Response): Promise<VoiceServerResponse>
   throw new VoiceTranscriptionError('failed', { status: response.status });
 };
 
-const readBlobAsBase64 = async (blob: Blob): Promise<string> => {
-  if (typeof FileReader === 'undefined') {
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    let binary = '';
-    for (const byte of bytes) binary += String.fromCharCode(byte);
-    return btoa(binary);
-  }
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error);
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      const comma = dataUrl.indexOf(',');
-      resolve(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
-    };
-    reader.readAsDataURL(blob);
-  });
-};
-
 const transcribeLocally = async (
   blob: Blob | null,
   localFetch: VoiceFetch,
@@ -380,7 +362,7 @@ const transcribeLocally = async (
     if (signal.aborted) {
       throw signal.reason ?? new DOMException('request aborted', 'AbortError');
     }
-    const data = blob ? await readBlobAsBase64(blob) : undefined;
+    const data = blob ? await blobToBase64(blob) : undefined;
     if (signal.aborted) {
       throw signal.reason ?? new DOMException('request aborted', 'AbortError');
     }

@@ -155,7 +155,7 @@ def test_account_question_declines_and_leaves_the_computer_unbound(terminal, cap
 
     out = capsys.readouterr().out
     assert "Account: actual@fixture.test" in out and "nothing was bound" in out
-    assert out.rstrip().endswith("vibe remote login")
+    assert out.rstrip().endswith("vibe remote rebind")
     assert terminal.peer.decisions == ["decline"] and not _instance()
 
 
@@ -176,21 +176,28 @@ def test_output_and_logs_carry_no_identity_or_proof(bound_terminal, capsys, capl
     assert [value for value in secrets if value in shown] == []
 
 
+def test_the_way_on_after_a_link_is_a_command_that_everybody_has(monkeypatch):
+    """No sentence of this command names `vibe remote login` while that one sleeps."""
+    assert not [key for key in remote_rebind.TEXT if "vibe remote login" in remote_rebind.words(key)]
+    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
+    assert remote_rebind.words("link_declined").endswith("  vibe remote login")
+
+
 LINK_REFUSALS = [
     ("active_pairing_recent", "active in\nthe last 15 minutes", "quit Avibe on that computer, wait 15 minutes"),
     ("paired_installation_loopback_required", "not through a link", "ssh -L 5123:127.0.0.1:5123"),
-    ("control_plane_unreachable", "could not be reached, so nothing was bound", "vibe remote login"),
-    ("rate_limited", "Wait 42\nseconds", "vibe remote login"),
+    ("control_plane_unreachable", "could not be reached, so nothing was bound", "vibe remote rebind"),
+    ("rate_limited", "Wait 42\nseconds", "vibe remote rebind"),
     ("pairing_recovery_required", "may have completed on avibe.bot", "Do not start another one."),
-    ("expired", "expired before it was approved", "vibe remote login"),
+    ("expired", "expired before it was approved", "vibe remote rebind"),
     ("fresh_claim_required", "lost after you accepted", "approve once more"),
     ("claim_in_progress", "already open", "Finish or cancel that one first."),
     (
         "name_taken",
-        "This name is already registered. Nothing was bound.\nRun this and choose another:\n  vibe remote login",
-        "vibe remote login",
+        "This name is already registered. Nothing was bound.\nRun this and choose another:\n  vibe remote rebind",
+        "vibe remote rebind",
     ),
-    ("binding_unavailable", "gave no reason", "vibe remote login"),
+    ("binding_unavailable", "gave no reason", "vibe remote rebind"),
     ("some_new_code", "did not complete this request", "(code: some_new_code)"),
     ("Not A Code!", "did not complete this request", "(code: unknown)"),
 ]
@@ -206,7 +213,7 @@ def test_each_link_refusal_says_what_is_true_and_the_way_out(terminal, monkeypat
     out = capsys.readouterr().out
     assert truth in out and way_out in out
     if code == "name_taken":
-        assert remote_rebind.TEXT["name_taken"] == truth
+        assert remote_rebind.words("name_taken") == truth
     # A computer with nothing left on it has nothing to reset, so nothing is asked.
     assert not terminal.prompts and "reset" not in out.lower()
 
@@ -248,7 +255,7 @@ def test_interrupt_while_waiting_says_where_the_computer_stands(terminal, monkey
 
     out = capsys.readouterr().out
     assert "Stopped. Nothing was bound; this computer is not bound." in out
-    assert out.rstrip().endswith("vibe remote login")
+    assert out.rstrip().endswith("vibe remote rebind")
 
 
 def test_reset_stopped_midway_names_its_state_and_the_same_command_continues_it(bound_terminal, monkeypatch, capsys):

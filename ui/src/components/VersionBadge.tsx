@@ -1192,7 +1192,7 @@ export const VersionBadge: React.FC<{
 
   return (
     <Popover open={isPopupOpen} onOpenChange={(open) => { if (open) setIsPopupOpen(true); else closePopup(); }}>
-      <div className={cn('relative', size === 'row' && 'min-w-0 max-w-full')} ref={popupRef}>
+      <div className={cn('relative flex', size === 'row' && 'min-w-0 max-w-full')} ref={popupRef}>
         {/* Version Badge trigger */}
         <PopoverTrigger asChild>
           <VersionChip

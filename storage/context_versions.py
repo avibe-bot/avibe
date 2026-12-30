@@ -169,7 +169,9 @@ def capture(conn: Connection, session_id: str) -> Version:
     if boundary:
         previous, _ = boundary.read(conn)
         if "rewrite" in previous:
-            document["rewrite"] = previous["rewrite"]
+            # From here on it is written down: what a later memo folds could not be told any more.
+            document["rewrite"] = {**previous["rewrite"], "words": context_visibility.words_of_an_edit(
+                previous, session_id, conn.exec_driver_sql)[1]}
     tokens = messages_tokens(view.messages)
     save_activity(conn, session_id, document)
     version = pack(head, document, tokens)
