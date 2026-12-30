@@ -112,7 +112,7 @@ export function isEditableMeta(meta: { kind: string; size: number | null; name: 
 
 // Raster image extensions an <img> tag can render directly. SVG is handled separately because it's
 // ALSO editable text (it keeps its 'source' previewKind), so it can be both edited and rendered.
-const RASTER_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'heic', 'heif', 'bmp', 'ico', 'apng']);
+const RASTER_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico', 'apng']);
 
 // Mirrors the backend content cap (core/file_browser_service.MAX_FILE_BYTES): `/api/files/content`
 // refuses anything larger with 413, so an oversized image can't be rendered — it must download.

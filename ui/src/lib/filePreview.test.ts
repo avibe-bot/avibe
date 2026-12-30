@@ -8,8 +8,6 @@ describe('File Browser open classification', () => {
   it.each([
     ['photo.png', 'image'],
     ['photo.avif', 'image'],
-    ['photo.heic', 'image'],
-    ['photo.heif', 'image'],
     ['voice.wav', 'audio'],
     ['clip.mp4', 'video'],
     ['document.pdf', 'pdf'],
@@ -40,6 +38,13 @@ describe('File Browser open classification', () => {
     expect(previewWindowKind(entry('archive.bin'))).toBeNull();
     expect(isEditableMeta({ ...entry('archive.bin'), text: false })).toBe(false);
     expect(previewWindowKind(entry('large.csv', PREVIEW_MAX_BYTES + 1))).toBeNull();
+  });
+
+  it('keeps local File Browser HEIC/HEIF files on download routing while chat media with image MIME previews', () => {
+    expect(previewWindowKind(entry('photo.heic'))).toBeNull();
+    expect(previewWindowKind(entry('photo.heif'))).toBeNull();
+    expect(previewRenderKind('photo.heic', 'image/heic', 'heic')).toBe('image');
+    expect(previewRenderKind('photo.heif', 'image/heif', 'heif')).toBe('image');
   });
 });
 
