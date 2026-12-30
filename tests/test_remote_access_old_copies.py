@@ -89,6 +89,24 @@ def test_while_the_binding_cannot_be_opened_the_copies_keep_everything(ready, cu
     assert system.maintain_config_credentials() and copy.read_bytes() == whole
 
 
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a file its user may not read")
+def test_one_copy_that_refuses_does_not_keep_the_others(ready):
+    path = paths.get_config_path()
+    whole = path.read_bytes()
+    first, second = (path.with_name(f"{path.name}.bak-{label}-{digit * 20}") for label, digit in (("invalid-json", "1"), ("recovery", "2")))
+    for copy in (first, second):
+        copy.write_bytes(whole)
+    values = [value.encode() for value in _values(ready)]
+    assert system.maintain_config_credentials()
+    _a_later_start()
+    first.chmod(0)
+    try:
+        assert system.maintain_config_credentials()
+    finally:
+        first.chmod(0o600)
+    assert first.read_bytes() == whole and not any(value in second.read_bytes() for value in values)
+
+
 @pytest.mark.parametrize("saves", [True, False])
 def test_a_blanked_copy_that_is_put_back_keeps_the_binding(ready, saves):
     path = paths.get_config_path()

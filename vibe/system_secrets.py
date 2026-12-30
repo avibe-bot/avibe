@@ -1018,21 +1018,24 @@ def _blank_old_copies(config: V2Config, path: Path) -> None:
     # From the opening quote on: a damaged file may end before the closing one.
     values = [json.dumps(value, ensure_ascii=ascii)[:-1].encode()
               for item in REMOTE_FIELDS if (value := getattr(cloud, item.field)) for ascii in (True, False)]
-    blanked = 0
+    blanked = kept = 0
     for copy_path in own_config_copies(path):
-        info = copy_path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            continue
-        old = new = copy_path.read_bytes()  # As bytes: a copy of a damaged file is not JSON, and holds them all the same.
-        for value in values:
-            new = new.replace(value, b'"')
-        if new != old:
-            write_atomic(copy_path, new, mode=stat.S_IMODE(info.st_mode))
-            os.utime(copy_path, ns=(info.st_atime_ns, info.st_mtime_ns))
-            blanked += 1
+        try:
+            info = copy_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue
+            old = new = copy_path.read_bytes()  # As bytes: a copy of a damaged file is not JSON, and holds them all the same.
+            for value in values:
+                new = new.replace(value, b'"')
+            if new != old:
+                write_atomic(copy_path, new, mode=stat.S_IMODE(info.st_mode))
+                os.utime(copy_path, ns=(info.st_atime_ns, info.st_mtime_ns))
+                blanked += 1
+        except OSError:  # One that refuses keeps its own values only; the next start tries it again.
+            kept += 1
     _old_copies_blanked = True
-    if blanked:
-        logger.info("Remote access credentials blanked in older copies of the settings: %d", blanked)
+    if blanked or kept:
+        logger.info("Remote access credentials blanked in older copies of the settings: %d, not possible in %d", blanked, kept)
 
 
 def maintain_config_credentials(cancel_event=None) -> bool:
