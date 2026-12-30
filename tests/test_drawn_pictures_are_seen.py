@@ -113,6 +113,17 @@ async def test_said_before_a_cut_and_drawn_after_it(world, drawn, monkeypatch): 
 
 
 @pytest.mark.asyncio
+async def test_a_source_it_names_is_written_out(world, drawn):  # noqa: F811
+    from core.citations import CitationSource, register_citations
+    from tests.test_codex_citations import GUIDE_URL, marker
+
+    text, sources = register_citations(f"Drawn after this.{marker('turn0view0')}", {'turn0view0': CitationSource(ref_id='turn0view0', url=GUIDE_URL, title='T')}, unresolved_label='source')
+    mine = replace(drawn, said=text)
+    await world.ending(world.turn(told=False), mine.below(text), replace(terminal_turn_output(), metadata={closing_slip.DRAWN: mine}), citations=sources)
+    assert _page(world) == [f'Drawn after this. [developers.openai.com]({GUIDE_URL})\n\nP']
+
+
+@pytest.mark.asyncio
 async def test_what_he_asked_after_the_word_is_answered_with_them(world, drawn):  # noqa: F811
     from tests.test_other_backends_speak import joins
 
