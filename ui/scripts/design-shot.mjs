@@ -252,12 +252,16 @@ async function newDeviceWalk() {
   const walker = await launchSafeBrowser({ contextOptions: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 } });
   const SWITCH = '[data-guard] [role="switch"]';
   const LINES = '[data-guard-just-on]';
+  // What was seen is written after every part, so a walk that is cut short still says how far it came. A
+  // page that never opened is not walked further.
   const part = async (where, name, what) => {
+    if (name !== 'open' && !seen[where].atStart) return;
     try {
       await what();
     } catch (error) {
       errors.push(`${where} · ${name}: ${String(error).slice(0, 400)}`);
     }
+    await writeFile(join(dir, 'newdevice.json'), JSON.stringify({ seen, errors }, null, 2));
   };
   const text = (scope, selector) => scope.locator(selector).first().innerText({ timeout: 8000 }).catch(() => null);
   const count = (scope, selector) => scope.locator(selector).count();
@@ -288,6 +292,7 @@ async function newDeviceWalk() {
   await part('phone', 'open', async () => {
     await phone.goto(address);
     await phone.locator('[data-around="phone"]').waitFor({ timeout: 40_000 });
+    await picture(phone, 'phone-00-opened');
     await known.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
     await phone.waitForTimeout(500);
     P.atStart = { bar: await text(phone, '[data-around-bar]'), switchOn: await checked(known), devices: await names(known), panesLoaded: await count(phone, 'iframe[data-pane]') };

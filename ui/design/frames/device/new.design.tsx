@@ -7,7 +7,7 @@
 // by side on a wide screen; they share one state, and the page itself is what answers a pane that opens late.
 // Every name, address and sentence of a person here is made up. 203.0.113.0/24 is an address range kept for
 // examples; the city beside it is made up too.
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -417,8 +417,19 @@ const HELD: ReadonlyArray<{ id: HeldPane; label: string; wide: string }> = [
 ];
 const HOST_PANE = { width: 1280, height: 800 };
 /** A pane is a frame of this same address. */
-const paneSrc = (pane: string, theme: HeldTheme) => `?${new URLSearchParams({ frame: `device/new/try-${pane}`, lang: 'zh', theme }).toString()}`;
+const paneSrc = (pane: string, theme: HeldTheme) =>
+  new URL(`?${new URLSearchParams({ frame: `device/new/try-${pane}`, lang: 'zh', theme }).toString()}`, window.location.href).href;
 const BAR = '#101014';
+
+/** The canvas answers an iframe's `src` from the frame's fixtures, so that a frame reaches nothing outside
+ *  itself. The lab's panes are its own documents: each is opened by its window's address instead. */
+function PaneFrame({ pane, theme, title, style }: { pane: string; theme: HeldTheme; title: string; style: CSSProperties }) {
+  const ref = useRef<HTMLIFrameElement>(null);
+  useEffect(() => {
+    ref.current?.contentWindow?.location.replace(paneSrc(pane, theme));
+  }, [pane, theme]);
+  return <iframe ref={ref} data-pane={pane} title={title} style={style} />;
+}
 
 function Pick<T extends string>({ value, options, onChange, name }: { value: T; options: ReadonlyArray<{ id: T; label: string }>; onChange: (next: T) => void; name: string }) {
   return (
@@ -500,11 +511,11 @@ function Around() {
           <button type="button" data-around-reset="" onClick={fromStart} style={small}>重来</button>
         </div>
         {HELD.filter((each) => opened.includes(each.id)).map((each) => (
-          <iframe
+          <PaneFrame
             key={`${each.id}-${round}-${theme}`}
-            data-pane={each.id}
+            pane={each.id}
+            theme={theme}
             title={each.label}
-            src={paneSrc(each.id, theme)}
             style={{ position: 'fixed', inset: '44px 0 0 0', width: '100%', height: 'calc(100% - 44px)', border: 0, visibility: pane === each.id ? 'visible' : 'hidden', pointerEvents: pane === each.id ? 'auto' : 'none' }}
           />
         ))}
@@ -535,7 +546,7 @@ function Around() {
             <section key={id} className="shrink-0">
               <h2 className="mb-2 text-[13px] font-medium text-muted">{each.wide}</h2>
               <div className="overflow-hidden rounded-3xl border border-border" style={PHONE}>
-                <iframe key={`${round}-${theme}`} data-pane={id} title={each.wide} src={paneSrc(id, theme)} style={{ ...PHONE, border: 0, display: 'block' }} />
+                <PaneFrame key={`${round}-${theme}`} pane={id} theme={theme} title={each.wide} style={{ ...PHONE, border: 0, display: 'block' }} />
               </div>
             </section>
           );
@@ -544,7 +555,7 @@ function Around() {
       <section className="mt-8 pb-8">
         <h2 className="mb-2 text-[13px] font-medium text-muted">运行 Avibe 的那台电脑：这里不用登录，同样会问</h2>
         <div className="overflow-hidden rounded-xl border border-border" style={{ width: Math.round(HOST_PANE.width * scale), height: Math.round(HOST_PANE.height * scale) }}>
-          <iframe key={`${round}-${theme}`} data-pane="host" title="运行 Avibe 的那台电脑" src={paneSrc('host', theme)} style={{ ...HOST_PANE, border: 0, display: 'block', transform: `scale(${scale})`, transformOrigin: '0 0' }} />
+          <PaneFrame key={`${round}-${theme}`} pane="host" theme={theme} title="运行 Avibe 的那台电脑" style={{ ...HOST_PANE, border: 0, display: 'block', transform: `scale(${scale})`, transformOrigin: '0 0' }} />
         </div>
       </section>
     </main>
