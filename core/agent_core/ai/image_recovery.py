@@ -17,6 +17,7 @@ from PIL import Image
 from core.agent_core.ai.body_budget import BodyBudget
 from core.agent_core.ai.image_limits import MAX_DECODE_PIXELS, LoadedImage, fit_image
 from core.agent_core.messages import ImageBlock
+from core.media_types import registered_image_formats
 
 _IMAGE_ERROR = re.compile(
     r"\b(?:input_image image_url could not parse image|(?:could not|unable to|failed to) (?:process|decode) (?:the |input )?image|"
@@ -41,7 +42,7 @@ def unreadable(block: ImageBlock) -> LoadedImage:
 def _suspect(data: str, mime: str, limit: re.Match | None, *, encoded_limit: bool) -> bool:
     try:
         raw = base64.b64decode(data, validate=True)
-        with Image.open(io.BytesIO(raw)) as image:
+        with Image.open(io.BytesIO(raw), formats=registered_image_formats()) as image:
             if limit:
                 n, unit = int(limit[1]), limit[2].lower()
                 scale = {"mb": 1048576, "kb": 1024, "bytes": 1}.get(unit)

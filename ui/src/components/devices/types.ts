@@ -129,9 +129,9 @@ export type Reach =
   /** Bound, and this browser stopped being this computer the moment it was: it opened Avibe at a
    *  private-network address, which now needs a sign-in. `host` only when the local API said it. */
   | { state: 'moved'; host?: string }
-  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean }
+  | { state: 'on'; host: string; account?: string; tunnel: TunnelStatus['state']; ms?: number; direct?: boolean; busy?: boolean; damaged?: boolean; organization?: boolean }
   /** Bound, switched off: the domain is kept. */
-  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean }
+  | { state: 'paused'; host: string; account?: string; busy?: boolean; damaged?: boolean; organization?: boolean }
   /** The state is being read for the first time. */
   | { state: 'loading' }
   /** The state could not be read. */
@@ -351,7 +351,7 @@ export type RebindState =
   | { state: 'asNewOffered'; reason: 'predecessor_unrecoverable' | 'other_account'; hint?: string; busy?: boolean; refusal?: RebindRefusal }
   /** Sealed binding credentials are damaged or missing (`needs_reentry`): only binding as a new
    *  computer from this page can recover it (ui/design: remote-access/avault-recovery/connection-damaged*). */
-  | { state: 'damaged'; busy?: boolean; refusal?: RebindRefusal }
+  | { state: 'damaged'; busy?: boolean; refusal?: RebindRefusal; organization?: boolean }
   /** A reset was started and has not finished: Avibe continues it. */
   | { state: 'resetting' }
   /** Something this page cannot handle: the terminal command can. */
@@ -364,12 +364,12 @@ export type RebindDialog =
   /** After avibe.bot did not accept deleting the old binding (this computer's key no longer
    *  works), or when the saved link on this computer is damaged/missing (`damaged: true`): clear
    *  this computer only, then bind as a new computer. */
-  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean; damaged?: boolean }
+  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean; damaged?: boolean; organization?: boolean }
   /** Binding as a new computer by first deleting the old binding at avibe.bot (the instance's new
    *  preview). `releaseAt` / `holdDays`: how long the name stays the original account's. */
   | { kind: 'asNewCloud'; healthConnected: boolean; hasOpenMailbox?: boolean; releaseAt?: string; holdDays?: number }
   /** The reset finished: this computer is no longer bound. `oldHost`: the name it had. */
-  | { kind: 'resetDone'; oldHost?: string }
+  | { kind: 'resetDone'; oldHost?: string; organization?: boolean }
   /** Bound again. */
   | { kind: 'bound'; disposition: 'existing' | 'new' | 'unknown'; host?: string };
 

@@ -10,7 +10,7 @@ import json
 
 from sqlalchemy import case, func, select, tuple_
 
-from core import mail, mail_fetch, mail_files, mail_key_notices
+from core import mail, mail_comes_down, mail_fetch, mail_files, mail_key_notices
 from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
@@ -208,6 +208,8 @@ def _release(conn, rows, now, *, hand_over=False, befriended=False):
         for uid, facts in conn.execute(select(c.id, c.outside).where(
                 c.id.in_(ids), c.quiet.is_(None), c.stranger.is_(None), func.json_extract(c.outside, "$.later").is_not(None))).all():
             mail_fetch.by_itself(conn, uid, json.loads(facts), now)
+        for uid in conn.scalars(select(c.id).where(c.id.in_(ids), c.quiet.is_(None), c.stranger.is_(None), c.enclosed.is_not(None))).all():
+            mail_comes_down.arrived(conn, uid, now)
         # A stranger's letter goes back among the strangers', for what is left of its days.
         forget(conn, set(ids).difference(conn.scalars(select(letters.c.id).where(letters.c.id.in_(ids), letters.c.stranger.is_not(None)))))
         # Do not re-arm for a different, already announced unread letter.
