@@ -14966,7 +14966,7 @@ def cmd_remote_login(args):
     from vibe import remote_login, remote_login_agent, remote_login_release
 
     if not remote_login_release.awake():
-        print("This command is not ready yet. To turn on remote access, run:\n  vibe remote", file=sys.stderr)
+        print("To turn on remote access, run:\n  vibe remote", file=sys.stderr)
         return 2
     if getattr(args, "carry", False):
         return remote_login_agent.carry()
