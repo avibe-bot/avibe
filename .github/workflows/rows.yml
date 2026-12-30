@@ -21,13 +21,9 @@ jobs:
       fail-fast: false
       matrix:
         round: [1]
-        what: ["up v336"]
+        what: ["moved v337"]
         mend: [""]
         entries: ["0 0"]
-        include:
-          - {round: 1, what: "last v336", mend: "", entries: "0 0"}
-          - {round: 1, what: "command v336", mend: "", entries: "0 0"}
-          - {round: 5, what: "up v336", mend: "", entries: "0 0"}
     name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
     env:
       WHAT: ${{ matrix.what }}
@@ -43,7 +39,7 @@ jobs:
           version: "0.13.7"
           enable-cache: false
       - run: halfb/wheel.sh "${WHAT#* }"
-      - if: startsWith(matrix.what, 'rc1 ') || startsWith(matrix.what, 'up ')
+      - if: startsWith(matrix.what, 'rc1 ') || startsWith(matrix.what, 'up ') || startsWith(matrix.what, 'moved ')
         run: V=$([ $ROUND = 5 ] && echo v335 || echo v331); halfb/wheel.sh $V && echo "HALFB_OLD=$RUNNER_TEMP/$V" >> "$GITHUB_ENV"
       - if: startsWith(matrix.what, 'pair ')
         run: halfb/wheel.sh v331 && halfb/pair.sh rc50 v331 5

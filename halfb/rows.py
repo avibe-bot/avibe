@@ -1112,6 +1112,63 @@ def wakes(s):
     must(all(len(turns(r["id"])) <= 2 for r in s.rows("SELECT id FROM agent_sessions")), "half a minute later nobody has been woken a second time")
 
 
+def moved(s):
+    """List B of 3.3.0rc7 (#7211): a bound home of rc1 with its three keys in plain sight; the new version takes over, the keys move into
+    avault; then four answers, with one `vibe restart` in the middle of a Turn. Everything made up, no tunnel starts."""
+    names = ("tunnel_token", "instance_secret", "session_secret")
+    for switch in ("+every", "+slip"):
+        s.vibe("bot", "speaking", switch, "on")
+    room = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]["session_id"]
+    told = lambda: [r["text"] for r in s.page(room) if r["author"] != "user" and (r.get("text") or "").strip()]  # noqa: E731
+    tape.THERE[0] = lambda word: any(word in t.split() for t in told())
+
+    def written():
+        cloud = json.loads((s.home / "config" / "config.json").read_text())["remote_access"]["vibe_cloud"]
+        return {n: "PLAIN" if cloud.get(n) else "moved" if cloud.get(n + "_ref") and cloud.get(n + "_generation") else "NOTHING" for n in names}
+
+    def main_pid():
+        return int(json.loads((s.home / "runtime" / "status.json").read_text())["service_pid"] or 0)
+
+    def ask(word, label):
+        t0 = time.time()
+        s.say(room, f"CASE-{word} What is it today?")
+        s.until(lambda: any(f"DONE-{word}" in t.split() for t in told()), 120, f"{label}: {word} is answered")
+        s.idle(room)
+        must(sum(f"DONE-{word}" in t.split() for t in told()) == 1, f"{label}: {word} is answered once, after {time.time() - t0:.1f} s")
+
+    must(set(written().values()) == {"PLAIN"}, f"on {s.version}: the three keys stand in plain sight {written()}")
+    ask("W-ONE1", s.version)
+    pid = main_pid()
+    s.venv = VENV
+    print("      restart:", s.vibe("restart").strip().replace("\n", " | ")[:160], flush=True)
+    s.until(lambda: not Path(f"/proc/{pid}").exists() and main_pid() not in (0, pid), 120, "the old service is gone")
+    s.until(lambda: s.api("version")["current"], 120, "it answers again")
+    t0 = time.time()
+    s.ready()
+    now = s.api("version")["current"]
+    s.until(lambda: set(written().values()) == {"moved"}, 900, f"{now}: the three keys have moved {written()}")
+    print(f"      moved {time.time() - t0:.0f} s after it answered", flush=True)
+    whole = "\n".join(p.read_text(errors="replace") for p in (s.home / "config").rglob("*") if p.is_file())
+    must(not [v for v in ("made-up-tunnel-token", "instance-secret", "session-secret") if v in whole.replace('"instance_secret', "").replace('"session_secret', "")], f"{now}: no key stands in plain sight in the config folder")
+    ask("W-ONE2", f"{now}, after the move")
+    ask("W-ONE3", f"{now}, after the move")
+    since = len(tape.SEEN)
+    s.say(room, "CASE-W-BUSY4 Run the long one, then tell me.")
+    s.until(lambda: any("W-BUSY4: the long" in x["step"] for x in tape.SEEN[since:]), 60, "the Turn runs")
+    time.sleep(2)
+    s.say(room, "CASE-W-TWO4 And this one waits.")
+    pid, t0 = main_pid(), time.time()
+    s.vibe("restart")
+    s.until(lambda: not Path(f"/proc/{pid}").exists() and main_pid() not in (0, pid), 120, "the service is a new one")
+    s.ready()
+    s.until(lambda: all(any(w in t.split() for t in told()) for w in ("DONE-W-BUSY4", "DONE-W-TWO4")), 180, "both are answered")
+    s.idle(room, 120)
+    must([sum(w in t.split() for t in told()) for w in ("DONE-W-BUSY4", "DONE-W-TWO4")] == [1, 1], f"{now}, restarted after the move: both are answered once, after {time.time() - t0:.0f} s")
+    must(set(written().values()) == {"moved"}, f"{now}, restarted: the keys are where they were {written()}")
+    ask("W-ONE5", f"{now}, restarted after the move")
+    must({r["state"] for r in s.rows("SELECT state FROM message_deliveries WHERE session_id=?", room)} == {"accepted"}, "nothing is left waiting")
+
+
 def main():
     from kit import start
     WORK.mkdir(parents=True, exist_ok=True)
@@ -1128,7 +1185,9 @@ def main():
         (site / "halfb_sql.py").write_text(HOOK)
         (site / "halfb_sql.pth").write_text("import halfb_sql\n")
         os.environ["HALFB_SQL"] = str(WORK.resolve() / "sql")
-    s = start(os.environ["HALFB_OLD"] if LANE == "up" else VENV, WORK, slack=LANE if LANE in ("concise", "off") else None)
+    if LANE == "moved":
+        os.environ["HALFB_BOUND"] = "1"
+    s = start(os.environ["HALFB_OLD"] if LANE in ("up", "moved") else VENV, WORK, slack=LANE if LANE in ("concise", "off") else None)
     try:
         if LANE == "page":
             for case in ("TEXT-ZH", "TEXT-EN", "TWO-ZH", "TWO-EN", "SEAMS-EN", "LIST-ZH", "LIST-EN", "CODE", "INDENT", "SILENT-ZH", "SILENT-EN", "PAIR-ZH", "PAIR-EN", "LT-ZH", "LT-EN", "TOOL-ARGS", "TOOL-DONE"):
@@ -1151,6 +1210,8 @@ def main():
             starts(s)
         elif LANE == "waiting":
             waiting(s)
+        elif LANE == "moved":
+            moved(s)
         elif LANE == "wakes":
             wakes(s)
         elif LANE in ("command", "button", "frozen", "rc1", "up"):

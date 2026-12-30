@@ -30,6 +30,10 @@ style = os.environ.get('HALFB_SLACK')
 if style:
     c.platforms.enabled = ['slack']; c.platforms.primary = c.platform = 'slack'; c.agent_progress_style = style
     c.slack.team_id = 'T00006972'; c.slack.app_id = 'A00006972'; c.slack.bot_token = 'xoxb-inert-6972-fixture'; c.slack.app_token = 'xapp-inert-6972-fixture'
+if os.environ.get('HALFB_BOUND'):  # bound to an address, everything made up, as in way-back/moved.py of check/moved-key: three keys in plain sight
+    v = c.remote_access.vibe_cloud; v.enabled = True; v.instance_kind = 'personal'; v.public_url = 'https://alex.avibe.bot'; v.client_id = 'vr_client_123'; v.instance_id = 'inst_123'
+    v.instance_secret = 'instance-secret'; v.session_secret = 'session-secret'; v.tunnel_token = 'made-up-tunnel-token'; v.backend_url = 'https://localhost:29515/backend'
+    v.authorization_endpoint = 'https://localhost:29515/backend/oauth/authorize'; v.redirect_uri = 'https://alex.avibe.bot/auth/callback'
 c.save(paths.get_config_path())
 """
 # Whom Slack's direct messages belong to. Only once the service has made its Agents.
@@ -49,9 +53,9 @@ class Service:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar()))
 
     def env(self):
-        keep = {k: os.environ[k] for k in ("LANG", "TERM", "HALFB_SQL") if k in os.environ}
+        keep = {k: os.environ[k] for k in ("LANG", "TERM", "HALFB_SQL", "HALFB_BOUND") if k in os.environ}
         return {**keep, "PATH": f"{self.venv}/bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(self.work / "home"), "AVIBE_HOME": str(self.home),
-                "VIBE_SHOW_RUNTIME_OFFLINE": "1", "VIBE_ASKILL_AUTO_UPDATE": "0", "VIBE_INSTALL_SKIP_ASKILL": "1", **({"HALFB_SLACK": self.slack} if self.slack else {})}
+                "VIBE_SHOW_RUNTIME_OFFLINE": "1", "VIBE_ASKILL_AUTO_UPDATE": "0", "VIBE_INSTALL_SKIP_ASKILL": "1", **({"VIBE_CLOUDFLARED_OFFLINE": "1"} if "HALFB_BOUND" in keep else {}), **({"HALFB_SLACK": self.slack} if self.slack else {})}
 
     def vibe(self, *words):
         done = subprocess.run([f"{self.venv}/bin/vibe", *words], env=self.env(), cwd=self.work, capture_output=True, text=True, timeout=300)
