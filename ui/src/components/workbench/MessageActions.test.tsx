@@ -52,6 +52,17 @@ describe('the bar of a message', () => {
     for (const y of [301, 322, 343]) expect(tap(118, y).top).toBe(300 - 8 - HEIGHT);
   });
 
+  it('covers no word of one that is wholly in view, unless its ends are far from the finger', () => {
+    boxes.bubble = { top: 300, bottom: 480, left: 16, right: 374 };
+    for (const y of [301, 390, 479]) expect(tap(195, y).top).toBe(300 - 8 - HEIGHT);
+    // High in the chat: under it.
+    boxes.bubble = { top: 115, bottom: 295, left: 16, right: 374 };
+    for (const y of [116, 200, 294]) expect(tap(195, y).top).toBe(295 + 8);
+    boxes.bubble = { top: 220, bottom: 700, left: 16, right: 374 };
+    expect(tap(195, 420).top).toBe(220 - 8 - HEIGHT);
+    expect(tap(195, 460).top).toBe(460 - 56 - 8 - HEIGHT);
+  });
+
   it('stands just over the finger on one longer than the screen, and just under it where that has no room', () => {
     boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
     expect(tap(195, 420).top).toBe(420 - 56 - 8 - HEIGHT);
