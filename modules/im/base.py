@@ -308,6 +308,10 @@ class BaseIMClient(ABC):
                 logger.warning("Failed to send stop error notice", exc_info=True)
 
     def _spawn_scoped_stop(self, scope_key: str, coro) -> asyncio.Task:
+        if not hasattr(self, "_stop_tasks"):
+            self._stop_tasks = set()
+        if not hasattr(self, "_scoped_stop_tasks"):
+            self._scoped_stop_tasks = {}
         task = asyncio.create_task(coro)
         self._stop_tasks.add(task)
         scoped = self._scoped_stop_tasks.setdefault(scope_key, set())
@@ -323,7 +327,7 @@ class BaseIMClient(ABC):
         return task
 
     async def _wait_scoped_stops(self, scope_key: str) -> None:
-        if pending := tuple(self._scoped_stop_tasks.get(scope_key, ())):
+        if pending := tuple(getattr(self, "_scoped_stop_tasks", {}).get(scope_key, ())):
             from core.session_turns import SessionTurnManager
 
             await asyncio.wait(pending, timeout=SessionTurnManager.END_ANSWER_SECONDS)
@@ -342,18 +346,19 @@ class BaseIMClient(ABC):
         if command == "stop" or self._is_inline_stop(text, threaded):
             await self._spawn_scoped_stop(scope_key, dispatch(*args))
             return
-        if command not in self.on_command_callbacks:
+        if command not in getattr(self, "on_command_callbacks", ()):
             await self._wait_scoped_stops(scope_key)
         await dispatch(*args)
 
     async def _dispatch_message(self, context: MessageContext, text: str) -> None:
-        if not self.on_message_callback:
+        callback = getattr(self, "on_message_callback", None)
+        if not callback:
             return
         control = (context.platform_specific or {}).get("control_text", text)
         if self._is_inline_stop(control, bool(context.thread_id)):
-            await self._run_stop(context, self.on_message_callback, text)
+            await self._run_stop(context, callback, text)
         else:
-            await self.on_message_callback(context, text)
+            await callback(context, text)
 
     async def dispatch_text_command(self, context: MessageContext, text: str, allow_plain_bind: bool = False) -> bool:
         """Dispatch slash-style text command if registered.
@@ -364,7 +369,7 @@ class BaseIMClient(ABC):
         if not parsed:
             return False
         command, args = parsed
-        handler = self.on_command_callbacks.get(command)
+        handler = getattr(self, "on_command_callbacks", {}).get(command)
         if not handler:
             return False
         if command == "stop":
