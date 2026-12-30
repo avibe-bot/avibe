@@ -63,7 +63,12 @@ def reset_in_progress():
     return os.path.lexists(reset_intent_path())
 
 
-def check_rename_admission():
+def check_rename_admission(*, clearing_damaged=False):
+    """No change of the address may be under way.
+
+    ``clearing_damaged``: an open change does not hold up clearing a binding that has lost its credentials. Nothing
+    can go on with it, and the clearing takes it away.
+    """
     from vibe import instance_address
     state = instance_address._state_path()
     try:
@@ -75,6 +80,10 @@ def check_rename_admission():
     if state.is_symlink():
         raise OperationBusy()
     binding = instance_address.current_binding()
+    if binding is None and (instance := instance_address.damaged_instance()):
+        if not clearing_damaged and instance_address._load_state(instance).get('journal') is not None:
+            raise OperationBusy()
+        return
     if binding is None and paths.get_config_path().exists():
         raise OperationBusy()
     if binding and instance_address._journal(binding) is not None:

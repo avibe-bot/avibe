@@ -132,7 +132,7 @@ def _damaged_candidate():
     from vibe.binding_unbind import root_stamp
     if gate.reset_in_progress():
         raise ClaimError('operation_in_progress')
-    gate.check_rename_admission()
+    gate.check_rename_admission(clearing_damaged=True)
     cfg = local._config()
     _, status = resolve_remote_access(cfg)
     if status.state != 'needs_reentry' or not cfg.remote_access.vibe_cloud.instance_id:

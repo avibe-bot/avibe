@@ -6604,7 +6604,7 @@ def pending_pairing_status(config: V2Config | None) -> dict[str, Any] | None:
             _pairing_identity_from_cloud(config.remote_access.vibe_cloud)
         )
     if config is not None and phase in {"redeemed", "applied"}:
-        current_identity = _pairing_identity_from_cloud(config.remote_access.vibe_cloud)
+        current_identity = _identity_for(record, config)
         current_fingerprint = _pairing_identity_fingerprint(current_identity)
         can_resume = current_fingerprint == record["target_fingerprint"] or (
             phase == "redeemed" and current_fingerprint == record["source_fingerprint"]
@@ -7597,8 +7597,12 @@ def _persist_pairing_impl(
                             return {"ok": False, "error": "local_binding_changed", "status": 409}
                         from storage import device_registry
 
+                        from vibe.account_session_revoke import pairing_epoch_for_identity
+
                         # Nobody can compute the name they are filed under any more, and no other binding is here.
-                        device_registry.retire_every_binding(record["source_fingerprint"], now=int(time.time()))
+                        device_registry.retire_every_binding(
+                            record["source_fingerprint"], now=int(time.time()), successor=pairing_epoch_for_identity(
+                                target_identity["backend_url"], target_identity["instance_id"], target_identity["instance_secret"]))
                     elif current_identity.get("instance_id"):
                         from storage import device_registry
                         predecessor = device_binding(current_config)

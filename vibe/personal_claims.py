@@ -999,6 +999,13 @@ class RebindClaims(RedirectClaims):
             raise ClaimError('operation_in_progress') from None
 
     def overview(self):
+        view = self._overview()
+        if 'can_sign_in' in view:
+            # Outside the config lock: a flow takes that one while it holds its own.
+            view['attempt'] = sign_in_claims.attempt()
+        return view
+
+    def _overview(self):
         from vibe import binding_health, binding_reset, instance_address
         from vibe.binding_admission import reset_in_progress
 
@@ -1024,7 +1031,7 @@ class RebindClaims(RedirectClaims):
                 return {'binding_state': custody.state, 'can_start': False, 'unavailable_reason': custody.state,
                         'next_action': 'confirm_as_new' if repair else None, 'reason_code': custody.error,
                         'can_sign_in': repair and _link_mode() == 'login',
-                        'attempt': sign_in_claims.attempt(), 'connector_still_running': remote_access._is_cloudflared_pid(remote_access._read_pid())}
+                        'connector_still_running': remote_access._is_cloudflared_pid(remote_access._read_pid())}
             state = ("pairing_recovery_required" if recovering else
                      "binding_rejected" if bound and binding_health.rejected_at(cfg) is not None else
                      "bound" if bound else "unpaired")

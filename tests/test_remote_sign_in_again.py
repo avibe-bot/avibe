@@ -14,7 +14,9 @@ from storage.db import get_cached_sqlite_engine
 from tests.test_pairing_recovery import _response, pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
 from tests.test_system_secrets import custody as custody
-from vibe import binding_reset, desktop_local_instance as local, personal_claims as claims, remote_access, system_secrets as system
+from vibe.account_session_revoke import pairing_epoch
+from vibe import (binding_reset, browser_channel_identity as browser, desktop_local_instance as local, instance_address,
+                  personal_claims as claims, remote_access, system_secrets as system)
 
 
 def _cloud():
@@ -61,16 +63,19 @@ def damaged(claim_peer, custody, monkeypatch):
             models.remote_device_sessions, binding=before, subject="owner-id", session_id="a" * 32, cookie_exp=now + 9999)))
         conn.execute(insert(models.device_health_links).values(_row(
             models.device_health_links, binding=before, subject="owner-id", linked_at=now, code_hash=None, cleanup_pending=None)))
+    # As on every computer in use: avibe.bot has told it about its address. And as after a restart: nothing is remembered.
+    instance_address._update_state("inst_A", lambda state: state.update(generation=3, generation_hostname="fixture.avibe.bot"))
+    monkeypatch.setattr(instance_address, "_BINDING_CACHE", None)
     store = system.SystemSecretStore(allow_remote_access_sealing=True)
     store.put_and_commit({item.key: getattr(_cloud(), item.field) for item in system.REMOTE_FIELDS})
-    secret = system.require_remote_access(V2Config.load()).session_secret
+    secret, epoch = system.require_remote_access(V2Config.load()).session_secret, pairing_epoch(V2Config.load())
     envelopes = {path: path.read_bytes() for path in (store.root / "remote.vibe_cloud").iterdir()}
     for envelope in envelopes:
         envelope.unlink()
     assert _state() == "needs_reentry"
     answer.sent.clear()
     return SimpleNamespace(peer=claim_peer, answer=answer, binding=before, installation=installation,
-                           settings=paths.get_config_path().read_bytes(), secret=secret,
+                           settings=paths.get_config_path().read_bytes(), secret=secret, epoch=epoch,
                            back=lambda: [path.write_bytes(content) for path, content in envelopes.items()] and None)
 
 
@@ -152,6 +157,37 @@ def test_a_person_at_a_terminal_is_still_asked(damaged):
     _untouched(damaged)
 
 
+def _change_under_way(phase="intent"):
+    instance_address._save_state({**instance_address._load_state("inst_A"), "journal": {"origin": "local", "phase": phase}})
+
+
+def test_a_change_of_the_address_under_way_holds_it_up_but_not_the_clearing(damaged, monkeypatch):
+    monkeypatch.setattr("storage.mobile_store.has_synced_health_data", lambda: False)
+    _change_under_way()
+
+    assert _run()["code"] == "operation_in_progress" and not damaged.peer.calls
+    assert binding_reset.damaged_snapshot()["instance"] == "inst_A"
+    _untouched(damaged)
+
+
+def test_clearing_works_on_a_computer_that_knows_its_address(damaged, monkeypatch):
+    monkeypatch.setattr("storage.mobile_store.has_synced_health_data", lambda: False)
+    monkeypatch.setattr(remote_access, "stop", lambda *_a: {"ok": True})
+    monkeypatch.setattr(remote_access, "_stop_direct_lifecycle_before_pairing_discard", lambda *_a: None)
+    _change_under_way()
+
+    assert binding_reset.reset_damaged(binding_reset.damaged_snapshot()) == {"state": "unpaired"}
+    assert not _cloud().instance_id and not instance_address._state_path().exists()
+
+
+def test_the_overview_never_asks_a_running_sign_in_under_the_config_lock(damaged, monkeypatch):
+    """The sign-in takes the config lock while it holds its own: the other order would stop both for good."""
+    from config.v2_config import config_file_locked
+
+    monkeypatch.setattr(claims.SignInClaims, "attempt", lambda _self: {"locked": config_file_locked()})
+    assert claims.rebind_claims.overview()["attempt"] == {"locked": False}
+
+
 def test_a_binding_that_can_be_opened_again_is_not_replaced(damaged, monkeypatch):
     """The key file came back from a backup while he was signing in, a moment after it was last looked at."""
     _grants(damaged.peer)
@@ -194,7 +230,8 @@ def test_a_lost_answer_leaves_both_ways_open(damaged, monkeypatch):
     assert _run()["state"] == "bound" and _state() == "ok"
 
 
-def test_nothing_stays_filed_under_a_binding_without_sessions(damaged):
+@pytest.mark.parametrize("channel,key", [("f" * 64, None), (None, "9" * 64)])
+def test_nothing_stays_filed_under_a_binding_without_sessions(damaged, monkeypatch, channel, key):
     """All sign-ins had run out. What else was filed under the old name is retired all the same."""
     from storage import browser_channel_lifecycle as lifecycle
 
@@ -202,7 +239,9 @@ def test_nothing_stays_filed_under_a_binding_without_sessions(damaged):
         conn.execute(models.remote_device_sessions.delete())
         conn.execute(insert(models.remote_account_refs).values(_row(models.remote_account_refs, cookie_binding=damaged.binding)))
         conn.execute(insert(models.remote_device_push_links).values(_row(models.remote_device_push_links, binding="c" * 64)))
-        lifecycle._write(conn, lifecycle.Transition("d" * 32, "on", ("inst_A", "e" * 64, "f" * 64)))
+        lifecycle._write(conn, lifecycle.Transition("d" * 32, "on", ("inst_A", "e" * 64, channel or damaged.epoch)))
+    monkeypatch.setattr(browser, "_read_key", lambda: {"active": {"pairing_epoch": key or damaged.epoch}})
+    with get_cached_sqlite_engine().begin() as conn:
         columns = conn.exec_driver_sql("SELECT name, type FROM pragma_table_info('remote_device_proofs') WHERE \"notnull\"").all()
         conn.exec_driver_sql(f"INSERT INTO remote_device_proofs ({', '.join(name for name, _ in columns)}) VALUES ("
                              + ", ".join("7" if kind == "INTEGER" else "'x'" for _, kind in columns) + ")")
@@ -212,6 +251,9 @@ def test_nothing_stays_filed_under_a_binding_without_sessions(damaged):
 
     with get_cached_sqlite_engine().connect() as conn:
         assert all(device_registry.binding_retired(conn, name) for name in (damaged.binding, "c" * 64, "e" * 64))
+        # Otherwise the browser key made under the old pairing would stand in the way of a new one for good.
+        assert device_registry.pairing_retired(conn, epoch=channel or key)
+        assert pairing_epoch(V2Config.load()) == damaged.epoch and not device_registry.pairing_retired(conn, epoch=damaged.epoch)
         assert conn.scalar(select(models.remote_account_refs)) is None and conn.scalar(select(models.remote_device_push_links)) is None
         assert conn.exec_driver_sql("SELECT count(*) FROM remote_device_proofs WHERE revoked_at IS NULL").scalar() == 0
         assert lifecycle.read(conn).phase == "off"
@@ -251,6 +293,7 @@ def test_a_crash_after_the_key_was_spent_ends_with_the_avibe_back(damaged, monke
 
     record, error = remote_access._read_pending_pairing_record()
     assert not error and record["phase"] == "redeemed"
+    assert remote_access.pending_pairing_status(V2Config.load()) == {"phase": "redeemed", "can_resume": True}
     assert remote_access._persist_pairing(None, device_name="x", operation_id=record["operation_id"])["ok"]
     assert _state() == "ok" and len(damaged.answer.sent) == 1 and not remote_access._pending_pairing_path().exists()
     assert claims.rebind_claims.overview()["binding_state"] == "bound"
