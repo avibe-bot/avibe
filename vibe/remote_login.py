@@ -20,8 +20,9 @@ TEXT = {
         "link. Open it on any device, sign in and choose a name; this terminal then shows\n"
         "the account and the address and asks once. There is no key to copy.\n"
         "\n"
-        "On a computer that is already bound it changes nothing. Avibe is started if it is\n"
-        "not running. It asks at the terminal, so it runs by hand only; an SSH session works."
+        "After binding, it starts Avibe if it is not running. On a computer that is already\n"
+        "bound it changes nothing and starts nothing. It asks at the terminal, so it runs by\n"
+        "hand only; an SSH session works."
     ),
     "not_interactive": (
         "This command asks who may own this computer's Avibe, so it runs by hand only:\n"
@@ -29,16 +30,19 @@ TEXT = {
         "Agent, a Task, a script or a pipe. Nothing changed.\n"
         "Ask the user to run it there:\n" + COMMAND
     ),
-    "starting": "Starting Avibe, so that the address opens.",
+    "starting": "Starting Avibe on this computer.",
     "start_failed": (
         "This computer is bound, but Avibe did not start, so the address does not open\n"
         "yet. Start it with:\n"
         "  vibe start"
     ),
-    "no_key": (
-        "You no longer need a pairing key. Bind this computer by signing in instead:\n" + COMMAND
+    "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
+    "tunnel_not_running": (
+        "The tunnel is not running yet, so the address does not open. Start it with:\n"
+        "  vibe remote start"
     ),
-    "key_prompt": "If avibe.bot gave you a key, paste it (input hidden). Press Enter to stop: ",
+    "key_prompt": "If avibe.bot gave you a pairing key, paste it (input hidden). No key? Press Enter: ",
+    "no_key": "You do not need a key. Bind this computer by signing in:\n" + COMMAND,
 }
 
 
@@ -56,12 +60,27 @@ def run() -> int:
     if state != "unpaired":
         # Unfinished, refused or damaged: said, and continued, in one place.
         return remote_rebind._from_state(context, state, tunnel, reason)
-    code = remote_rebind._link(context, after_reset=False)
-    if code or remote_rebind.read_state()[0] != "bound" or cli._runtime_process_was_running():
-        return code
+    return remote_rebind._link(context, after_reset=False, finish=_finish)
+
+
+def _finish(host: str, email: str) -> int:
+    """The binding stands. Avibe runs before the person is told that his address opens."""
+    from vibe import cli
+
+    if not cli._runtime_process_was_running():
+        print()
+        print(TEXT["starting"], flush=True)
+        if cli._start_from_cli():
+            print(TEXT["start_failed"], file=sys.stderr)
+            return 1
     print()
-    print(TEXT["starting"], flush=True)
-    if cli._start_from_cli():
-        print(TEXT["start_failed"], file=sys.stderr)
+    if not remote_rebind.read_state()[1]:
+        if remote_rebind._remote_access_disabled():
+            # A setting, not a failure: `vibe remote start` would refuse it.
+            remote_rebind._say("remote_disabled")
+            print("\n".join(cli._remote_disabled_lines()))
+            return 0
+        print(TEXT["tunnel_not_running"], file=sys.stderr)
         return 1
+    print(TEXT["ready"].format(host=host, email=email))
     return 0

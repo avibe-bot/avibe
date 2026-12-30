@@ -535,7 +535,7 @@ bind vr-a3x9k2
 | `vibe restart` | 停止后重新启动 |
 | `vibe status` | 以 JSON 信封输出运行状态 |
 | `vibe doctor` | 运行诊断；`vibe doctor repair` 显式执行安全修复 |
-| `vibe remote` | 引导式配置 Avibe Cloud 远程 Web UI |
+| `vibe remote` | 绑定这台电脑，开启远程访问 |
 | `vibe screenshot` | 截取本机桌面截图 |
 | `vibe version` | 查看当前版本 |
 | `vibe check-update` | 检查是否有新版本 |

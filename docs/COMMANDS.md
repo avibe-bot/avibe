@@ -616,7 +616,7 @@ to the calling shell. See
 | `vibe restart` | Stop then start again |
 | `vibe status` | Print runtime status as the JSON envelope |
 | `vibe doctor` | Run diagnostics; `vibe doctor repair` applies explicit safe repairs |
-| `vibe remote` | Guided Avibe Cloud remote Web UI setup |
+| `vibe remote` | Bind this computer and turn on remote access |
 | `vibe screenshot` | Capture a local desktop screenshot |
 | `vibe computer ...` | Use the Controller-owned Computer Use surface from an active Agent Turn |
 | `vibe version` | Show installed version |
@@ -743,7 +743,7 @@ vibe remote
 
 - on a computer that is not bound yet, does the same as `vibe remote login`: prints a link; open it on any device, sign in and choose a name, then confirm the account and the address in the terminal
 - on a bound computer, shows the address and the state of the tunnel
-- saves the remote-access credentials, starts the secure tunnel, and starts Avibe if it is not running
+- after binding, saves the remote-access credentials, starts the secure tunnel, and starts Avibe if it is not running
 
 Useful follow-up commands:
 

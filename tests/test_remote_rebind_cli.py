@@ -246,7 +246,7 @@ def test_reset_stopped_midway_names_its_state_and_the_same_command_continues_it(
     assert _walk(bound_terminal, ["y"]) == 0
     second = capsys.readouterr().out
     assert "Binding: a reset is unfinished" in second and "Finishing it now." in second
-    assert "Type yes" not in second and second.index("no longer bound to any Avibe") < second.index("Open this link:")
+    assert "Type yes" not in second and second.index("no longer bound to any Avibe") < second.index("Open this link on your phone")
     assert not gate.reset_in_progress() and bound_terminal.peer.decisions == ["owner-id"]
 
 
@@ -487,7 +487,7 @@ def test_a_reset_that_cannot_continue_is_replaced_only_by_asking_for_a_new_reset
 
     assert _walk(bound_terminal, ["yes", "y"]) == 0
     out = capsys.readouterr().out
-    assert out.index("no longer bound to any Avibe") < out.index("Open this link:")
+    assert out.index("no longer bound to any Avibe") < out.index("Open this link on your phone")
     assert not gate.reset_in_progress() and bound_terminal.peer.decisions == ["owner-id"]
 
 

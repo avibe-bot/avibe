@@ -2373,7 +2373,7 @@ def _remote_pair_examples_text() -> str:
     return dedent(
         """\
         Guidance:
-          Only for a key that avibe.bot still gave you. Without one, sign in instead:
+          Only if you already have a key from avibe.bot. Without one, sign in instead:
           `vibe remote login`. This command goes away in a later version.
           To bind a computer again, or to bind it to another account, use
           `vibe remote rebind`; it needs no key.
@@ -13752,10 +13752,12 @@ def cmd_start(
         print("Web UI:")
         print(f"  {ui_url}")
         print("")
-        print("Want to open this Web UI from another device or a remote server?")
-        print("  Run: vibe remote")
-        print("  Avibe will guide you through creating a private avibe.bot URL.")
-        print("")
+        cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
+        if not getattr(cloud, "instance_id", ""):
+            print("Want to open this Web UI from another device?")
+            print("  Run: vibe remote login")
+            print("  It prints a link. Sign in there and choose a name.")
+            print("")
 
         # If running over SSH, avoid trying to open a browser on the server.
         should_open_browser = config.ui.open_browser if open_browser is None else open_browser
@@ -14635,7 +14637,7 @@ def _print_remote_pair_failure(result: dict) -> None:
     if error_code in {"pairing_request_failed", "backend_http_error"}:
         print("Could not reach Avibe Cloud.", file=sys.stderr)
         print("Check your network connection, then run:", file=sys.stderr)
-        print("  vibe remote login", file=sys.stderr)
+        print("  vibe remote pair", file=sys.stderr)
         if result.get("detail"):
             print(f"Detail: {result['detail']}", file=sys.stderr)
         return
@@ -14649,7 +14651,7 @@ def _print_remote_pair_failure(result: dict) -> None:
         if result.get("detail"):
             print(f"Detail: {result['detail']}", file=sys.stderr)
         print("Fix the local config problem, then run:", file=sys.stderr)
-        print("  vibe remote login", file=sys.stderr)
+        print("  vibe remote pair", file=sys.stderr)
         return
     if error_code == "pairing_save_failed_after_redeem":
         orphan = result.get("orphaned_binding") or {}
@@ -14829,13 +14831,13 @@ def _run_remote_pair(args) -> int:
         if getattr(args, "json", False):
             _print_cli_payload("remote_pair", ok=False, error="missing_pairing_key", hint="Run 'vibe remote login'.")
             return 1
-        print(login_text["no_key"], file=sys.stderr)
-        # avibe.bot's page for older versions still hands out a key and sends people here.
+        # Whoever comes from avibe.bot's page for older versions has a key: ask for it first.
         try:
             pairing_key = getpass.getpass(login_text["key_prompt"]).strip()
         except (EOFError, KeyboardInterrupt):
             print("", file=sys.stderr)
         if not pairing_key:
+            print(login_text["no_key"], file=sys.stderr)
             return 1
 
     json_output = getattr(args, "json", False)

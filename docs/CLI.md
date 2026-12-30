@@ -8,7 +8,7 @@ vibe start        # Start Avibe if needed (opens web UI)
 vibe start --no-open-browser  # Start/reuse Avibe without opening a browser
 vibe status       # Check service status
 vibe restart      # Restart all services (use --delay-seconds when agent-triggered)
-vibe remote       # Guided Avibe Cloud remote-access setup
+vibe remote       # Bind this computer and turn on remote access
 vibe screenshot   # Capture a local desktop screenshot
 vibe stop         # Stop all services
 ```
@@ -64,8 +64,8 @@ and one output rule.
 - **Operator commands** for a person at a terminal print text. `version`,
   `check-update`, `doctor`, `runtime`, `remote` and `autostart` subcommands,
   `screenshot`, and `data retention` print the JSON envelope with `--json`. The service lifecycle
-  commands `start`, `stop`, `restart`, `upgrade`, and the guided `vibe remote`
-  setup only print progress text and take no `--json`.
+  commands `start`, `stop`, `restart`, `upgrade`, `vibe remote` and `vibe remote login`
+  only print progress text and take no `--json`.
 - **Language.** CLI help, errors, hints, and notices are English, whatever the
   configured UI language. IM, the Web UI, and notifications follow the
   configured language; the Web doctor panel shows the same diagnostics as

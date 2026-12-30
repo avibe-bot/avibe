@@ -619,11 +619,12 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     """AUTH-SETUP-962: a server without a screen -> `vibe remote login` -> a stranger's sign-in is refused at the
     terminal -> the next link binds the account shown and accepted, Avibe is started, and no key is asked for."""
     from config.v2_config import V2Config
-    from vibe import cli, desktop_local_instance
+    from vibe import cli, desktop_local_instance, remote_access
 
     starts = []
     monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: False)
     monkeypatch.setattr(cli, "_start_from_cli", lambda: starts.append(True) or 0)
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda _pid: True)  # The connector is a peer.
     monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: pytest.fail("a key was asked for"))
 
     def vibe(*argv):
@@ -644,7 +645,7 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     code, shown = vibe("remote", "login")
     assert code == 0 and not shown.err and len(starts) == 1
     out = shown.out
-    assert out.index("/connect/ABCD234567") < out.index("Account: actual@fixture.test") < out.index("Bound.") < out.index("Starting Avibe")
+    assert out.index("/connect/ABCD234567") < out.index("Account: actual@fixture.test") < out.index("Bound.") < out.index("Starting Avibe") < out.index("Ready.")
     cloud = V2Config.load().remote_access.vibe_cloud
     assert cloud.is_runtime_paired() and desktop_local_instance._installation_id() == first
     assert terminal.peer.decisions == ["decline", "owner-id"]

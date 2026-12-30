@@ -190,7 +190,7 @@ does not need an IM chat to complete this smoke test.
 | Slack bot silent | App installed, Socket Mode token, bot token scopes, bot invited to channel |
 | Telegram group silent | Bot privacy mode, mention requirements, discovered chat list |
 | Discord silent | Bot token, guild/channel selection, gateway intents |
-| Web UI unreachable from phone | Use `vibe remote`; localhost only works on the same machine |
+| Web UI unreachable from phone | Ask the user to run `vibe remote login` in a terminal on that computer; localhost only works on the same machine |
 
 ## Uninstall
 

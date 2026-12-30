@@ -163,7 +163,7 @@ vibe doctor
 | Slack 没反应 | App 是否安装、Socket Mode token、bot token scopes、bot 是否被邀请进频道 |
 | Telegram 群里没反应 | Bot privacy mode、是否需要 @、聊天是否已被发现 |
 | Discord 没反应 | Bot token、服务器/频道选择、gateway intents |
-| 手机打不开 Web UI | 使用 `vibe remote`；localhost 只适合同一台机器 |
+| 手机打不开 Web UI | 请用户在那台电脑的终端里运行 `vibe remote login`；localhost 只适合同一台机器 |
 
 ## 卸载
 

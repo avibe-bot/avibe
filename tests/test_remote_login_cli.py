@@ -16,7 +16,8 @@ from vibe import authorization, cli, desktop_local_instance as local, personal_c
 
 @pytest.fixture(autouse=True)
 def service(monkeypatch):
-    seen = SimpleNamespace(running=False, starts=0, code=0)
+    seen = SimpleNamespace(running=False, starts=0, code=0, tunnel=True)
+    read_state = remote_rebind.read_state
 
     def start():
         seen.starts += 1
@@ -24,6 +25,7 @@ def service(monkeypatch):
 
     monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: seen.running)
     monkeypatch.setattr(cli, "_start_from_cli", start)
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: (read_state()[0], seen.tunnel, read_state()[2]))
     return seen
 
 
@@ -48,7 +50,9 @@ def test_one_link_one_yes_and_avibe_runs(terminal, service, monkeypatch, capsys,
 
     out = capsys.readouterr().out
     link, account = out.index("https://avibe.bot/connect/ABCD234567"), out.index("Account: actual@fixture.test")
-    assert link < account < out.index("[y/N]") < out.index("Binding this computer") < out.index("Bound.") < out.index("Starting Avibe")
+    assert link < account < out.index("[y/N]") < out.index("Binding this computer") < out.index("Bound.") < out.index("Starting Avibe") < out.index("Ready.")
+    # What he reads last is what he does next, and nothing speaks of a name he never had.
+    assert out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.") and "another name" not in out
     assert len(terminal.prompts) == 1 and terminal.peer.decisions == ["owner-id"] and service.starts == 1
     assert _binding()[0] == "inst_A" and "pairing key" not in out.lower() and terminal.peer.key not in out
 
@@ -107,6 +111,18 @@ def test_binding_stands_when_avibe_does_not_start(terminal, service, capsys):
 
     captured = capsys.readouterr()
     assert _binding()[0] == "inst_A" and "is bound, but Avibe did not start" in captured.err and "vibe start" in captured.err
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_address_is_not_called_ready_without_a_tunnel(terminal, service, monkeypatch, capsys, enabled):
+    monkeypatch.setattr(remote_rebind, "_remote_access_disabled", lambda: not enabled)
+    terminal.answers, service.tunnel = ["y"], False
+
+    assert remote_login.run() == (1 if enabled else 0)
+
+    captured = capsys.readouterr()
+    assert _binding()[0] == "inst_A" and service.starts == 1 and "Ready." not in captured.out
+    assert ("so the address does not open" in captured.err) if enabled else ("disabled in this computer's settings" in captured.out)
 
 
 def test_a_running_avibe_is_not_started_again(terminal, service):

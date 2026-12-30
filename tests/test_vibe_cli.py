@@ -1683,10 +1683,25 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     assert bool(start_runtime.opened) == (open_browser is None)
     assert output == (
         "Web UI:\n  http://127.0.0.1:5123\n\n"
-        "Want to open this Web UI from another device or a remote server?\n"
-        "  Run: vibe remote\n"
-        "  Avibe will guide you through creating a private avibe.bot URL.\n\n"
+        "Want to open this Web UI from another device?\n"
+        "  Run: vibe remote login\n"
+        "  It prints a link. Sign in there and choose a name.\n\n"
     )
+
+
+def test_cmd_start_does_not_send_a_bound_computer_to_bind_again(monkeypatch, capsys, start_runtime):
+    from config.v2_config import RemoteAccessConfig
+
+    config = cli._ensure_config()
+    config.remote_access = RemoteAccessConfig()
+    config.remote_access.vibe_cloud.instance_id = "inst_A"
+    monkeypatch.setattr(cli, "_ensure_config", lambda: config)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+
+    assert cli.cmd_start(open_browser=False) == 0
+
+    output = capsys.readouterr().out
+    assert "http://127.0.0.1:5123" in output and "vibe remote" not in output
 
 
 def test_cmd_start_refuses_occupied_ui_port_even_if_health_probe_would_succeed(

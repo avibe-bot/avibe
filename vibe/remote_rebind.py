@@ -12,6 +12,7 @@ open and the account and domain avibe.bot reports for the person to accept.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import os
 import re
@@ -158,16 +159,18 @@ TEXT = {
         "To continue that same attempt:\n" + COMMAND
     ),
     "link_intro": (
-        "Bind this computer\n"
+        "Connect this computer to your avibe.bot account (\"bind\" it), so that you can\n"
+        "open its Avibe from your phone or another computer.\n"
         "\n"
-        "Open a link on any device, sign in to avibe.bot and name this computer's Avibe\n"
-        "there. This terminal then shows the account and the domain and asks you to\n"
-        "accept them. Nothing is bound before that."
+        "You will get a link. Open it on any device, sign in and choose a name. Then come\n"
+        "back here: this terminal shows the account and the domain and asks you to confirm.\n"
+        "Nothing is bound before that."
     ),
     "link_show": (
-        "Open this link:\n"
+        "Open this link on your phone or any other device, within 15 minutes:\n"
         "  {url}\n"
-        "Waiting for it to be approved on avibe.bot. Ctrl+C stops."
+        "If you type it, keep the capital letters.\n"
+        "Waiting for you to finish there. Ctrl+C stops."
     ),
     "link_confirm": (
         "avibe.bot reports that this request was approved by:\n"
@@ -186,7 +189,7 @@ TEXT = {
     "bound_sign_in": "Sign in at that address on your other devices.",
     "tunnel_not_running": "The tunnel is not running yet. Start it with:\n  vibe remote start",
     "remote_disabled": "Remote access is disabled in this computer's settings and stays disabled.",
-    "link_declined": "Not bound. You answered no, so nothing was bound. To try again:\n" + LOGIN,
+    "link_declined": "Not bound: the answer was not yes, so nothing was bound. To try again:\n" + LOGIN,
     "link_stopped": "Stopped. Nothing was bound; this computer is not bound. To continue:\n" + LOGIN,
     "link_stopped_after_accept": (
         "Stopped after you accepted. This computer is not bound. avibe.bot may have\n"
@@ -1064,7 +1067,8 @@ def _offer_keep_binding(view: dict) -> dict | None:
     return result
 
 
-def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, deleted: bool = False) -> int:
+def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, deleted: bool = False,
+          finish: Callable[[str, str], int] | None = None) -> int:
     from vibe import personal_claims
 
     accepted = False
@@ -1110,6 +1114,8 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     state, code = view.get("state"), str(view.get("code") or "")
     if state == "bound":
         _say("bound", host=view["hostname"], email=view["account"]["email"])
+        if finish is not None:
+            return finish(view["hostname"], view["account"]["email"])
         _say("bound_sign_in" if read_state()[1] else "tunnel_not_running")
         if not after_reset:
             print()
