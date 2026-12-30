@@ -16855,6 +16855,9 @@ async def sessions_messages_create(session_id: str):
         pending = True
     if pending:
         return _taken_message({**current, "delivery_state": state, "queued": state == "reserved" or bool(current.get("queued"))})
+    # The row was read after the dispatch had answered: a Turn may have taken in between what waited then.
+    if state not in ENQUEUED_SUBMISSION_STATES:
+        body = {**body, "queued": False}
     return jsonify({**current, **body}), 202
 
 

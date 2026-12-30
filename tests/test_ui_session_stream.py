@@ -556,6 +556,34 @@ def test_a_refused_send_leaves_its_uploaded_attachment_sendable_again(
 
 
 @in_every_room
+def test_an_answer_does_not_call_a_message_queued_that_a_turn_has_taken(isolated_state, tmp_path):
+    """The dispatch found it waiting, and the next Turn took it before its row was read for the answer: the page would
+    draw it in the queue."""
+    from vibe.ui_server import app
+
+    _, session_id = _make_session(tmp_path)
+    client = app.test_client()
+    for state, queued in (("queued", True), ("claimed", False)):
+        async def dispatch(payload):
+            if state == "queued":
+                _settle_reserved_delivery(payload, state=state)
+            else:
+                with create_sqlite_engine().begin() as conn:
+                    row = message_deliveries.get_delivery(conn, payload["user_message_id"])
+                    turn = message_deliveries.new_turn_id()
+                    message_deliveries.insert_turn(conn, turn_id=turn, session_id=row["session_id"], initial_delivery_id=row["id"],
+                                                   state="starting", backend="claude")
+                    message_deliveries.open_start_attempt(conn, row["id"], expected_version=row["version"], turn_id=turn,
+                                                          attempt_id=message_deliveries.new_attempt_id())
+            return {"status_code": 202, "body": {"ok": True, "queued": True, "delivery_state": state}}
+
+        with patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=dispatch)):
+            answer = client.post(f"/api/sessions/{session_id}/messages", json={"text": state}, headers=csrf_headers(client))
+        assert answer.status_code == 202
+        assert (answer.get_json()["state"], answer.get_json()["queued"]) == (state, queued)
+
+
+@in_every_room
 def test_queued_projection_carries_the_uploaded_file_identity(isolated_state, tmp_path):
     """A queued message names the file it is waiting to send, in the shape the
     queue strip draws (issue #2042).

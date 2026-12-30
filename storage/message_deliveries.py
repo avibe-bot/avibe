@@ -955,10 +955,14 @@ def _shown_state(row: Mapping[str, Any]) -> str:
 
 
 def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
-    """It met a Turn that was just ending (``run_closed``), and the next one begins with it. Whatever that one does not
-    take along (``core.session_turns._collect_delivery_segment``), or a hold on the queue lets stand, waits."""
+    """It met a Turn that was just ending (``run_closed``) or already over (``not_active``, for whatever reason a backend
+    gives), and the next one begins with it. Whatever that one does not take along
+    (``core.session_turns._collect_delivery_segment``), or a hold on the queue lets stand, waits."""
     last = last_history_event(row) if row["state"] == "queued" else {}
-    if (last.get("kind"), last.get("outcome"), (last.get("receipt") or {}).get("reason")) != ("steer", "refused", "run_closed"):
+    ended = last.get("outcome") == "not_active" or (
+        last.get("outcome") == "refused" and (last.get("receipt") or {}).get("reason") == "run_closed"
+    )
+    if last.get("kind") != "steer" or not ended:
         return False
     live = active_turn(conn, row["session_id"])
     if live is not None and live["id"] != last.get("turn_id"):
