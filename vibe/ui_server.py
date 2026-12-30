@@ -2325,7 +2325,7 @@ def _redirect_to_vibe_cloud_login(
     next_target = _strip_oauth_retry_param(raw_next)
     rid = secrets.token_urlsafe(18)
     state = _make_oauth_state(
-        cloud.session_secret,
+        cloud.signing_secret,
         next_target=next_target,
         retry=_oauth_retry_requested(raw_next),
         rid=rid,
@@ -2346,11 +2346,11 @@ def _redirect_to_vibe_cloud_login(
         nonce=nonce,
         code_verifier=code_verifier,
         next_target=next_target,
-        device_hash=_oauth_device_hash(cloud.session_secret, device_id),
+        device_hash=_oauth_device_hash(cloud.signing_secret, device_id),
         redirect_uri=redirect_uri,
     )
     oauth_cookie = _make_oauth_cookie(
-        cloud.session_secret,
+        cloud.signing_secret,
         {
             "state": state,
             "nonce": nonce,
@@ -2393,7 +2393,7 @@ def _restart_vibe_cloud_login_from_state(config: V2Config, state: str | None):
     cloud, custody = resolve_remote_access(config)
     if custody.error:
         return jsonify(_remote_failure({'error': custody.error})), 503
-    payload = _read_oauth_state(cloud.session_secret, state)
+    payload = _read_oauth_state(cloud.signing_secret, state)
     if not payload or payload.get("retry"):
         return None
     next_target = _safe_remote_redirect_target(payload.get("next"))
@@ -10458,8 +10458,8 @@ def remote_access_auth_callback():
     if _auth_rate_limited():
         return _auth_rate_limit_response()
     url_state_token = _oauth_callback_arg("state")
-    cookie_state = _read_oauth_cookie(cloud.session_secret, request.cookies.get(REMOTE_OAUTH_COOKIE_NAME))
-    url_state = _read_oauth_state(cloud.session_secret, url_state_token)
+    cookie_state = _read_oauth_cookie(cloud.signing_secret, request.cookies.get(REMOTE_OAUTH_COOKIE_NAME))
+    url_state = _read_oauth_state(cloud.signing_secret, url_state_token)
     # Single-use: consume any server-side handshake for this verified state id, even
     # when we ultimately use the cookie, so the store stays clean.
     store_record = remote_access.pop_oauth_handshake(url_state.get("r")) if url_state else None
@@ -10474,7 +10474,7 @@ def remote_access_auth_callback():
         handshake_nonce = cookie_state.get("nonce")
         next_target = cookie_state.get("next")
         redirect_uri = str(cookie_state.get("redirect_uri") or cloud.redirect_uri)
-    elif store_record is not None and _oauth_store_record_device_bound(cloud.session_secret, store_record):
+    elif store_record is not None and _oauth_store_record_device_bound(cloud.signing_secret, store_record):
         # Store-fallback for the iOS standalone PWA case, where the handshake cookie's
         # state desyncs (authorize ran in a separate in-app-browser context). Gated on
         # the stable device cookie matching the handshake record, which proves this is

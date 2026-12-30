@@ -32,6 +32,33 @@ def _clear_recent_delivery_dispositions():
         web_push_notifications._BADGE_RECONCILIATIONS.clear()
 
 
+def _guard_push_pool(monkeypatch):
+    """Fail a synchronous send's second checkout, even in best-effort writes/recounts."""
+    from contextlib import contextmanager
+    from storage.db import get_cached_sqlite_engine
+
+    pool = get_cached_sqlite_engine().pool
+    connect = pool.connect
+
+    def checkout():
+        if pool.checkedout():
+            pytest.fail("nested push pool checkout")
+        return connect()
+
+    lock = web_push_notifications._owner_delivery_lock
+
+    @contextmanager
+    def delivery_lock(owner):
+        if pool.checkedout():
+            pytest.fail("waiting for an owner lock with a push connection")
+        with lock(owner):
+            yield
+
+    monkeypatch.setattr(pool, "connect", checkout)
+    monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", delivery_lock)
+    return pool
+
+
 def _remote_authorization_record(
     user_key: str,
     *,
@@ -750,12 +777,14 @@ def owner_badges(workspace_push, monkeypatch):
 
     def drain():
         keys = []
-        while w.workers:
-            target, (key,) = w.workers.pop(0)
-            assert key not in keys, "A badge follow-up must not fan out again"
-            keys.append(key)
-            web_push_notifications._BADGE_RECONCILIATIONS[key].delay_seconds = 0
-            target(key)
+        with monkeypatch.context() as patch:
+            _guard_push_pool(patch)
+            while w.workers:
+                target, (key,) = w.workers.pop(0)
+                assert key not in keys, "A badge follow-up must not fan out again"
+                keys.append(key)
+                web_push_notifications._BADGE_RECONCILIATIONS[key].delay_seconds = 0
+                target(key)
         assert not w.sent and not web_push_notifications._BADGE_RECONCILIATIONS
         return set(keys)
 
@@ -874,6 +903,7 @@ def test_folder_alert_all_stale_uses_backoff_not_sent(workspace_push):
 
 def test_folder_alert_goes_only_to_the_live_owner(workspace_push, monkeypatch):
     w = workspace_push
+    _guard_push_pool(monkeypatch)
     push = web_push_notifications.push_folder_alert
     assert not push('folder', lambda: False)
     # A stale subscription cannot turn the linked phone's success into a retry.
@@ -894,6 +924,15 @@ def test_folder_alert_goes_only_to_the_live_owner(workspace_push, monkeypatch):
 def test_workspace_last_resort_push(workspace_push, monkeypatch):
     """HFR-515: only the marked last resort, never a general missing-owner fallback."""
     w = workspace_push
+    pool = _guard_push_pool(monkeypatch)
+    resolve = web_push_notifications._resolve_owner_authorization_decisions
+
+    def check_authorization(*args, **kwargs):
+        # Even the no-retry recheck can need a binding bootstrap write.
+        assert pool.checkedout() == 0
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(web_push_notifications, "_resolve_owner_authorization_decisions", check_authorization)
     with w.engine.begin() as conn:
         scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
                                       now="2026-07-11T00:00:00Z")
@@ -925,12 +964,19 @@ def test_what_waits_in_his_contacts_rings_for_the_owner_and_opens_that_very_thin
 def test_a_first_letter_rings_for_the_owner_without_a_message_and_not_once_he_has_seen_it(workspace_push, monkeypatch):
     from types import SimpleNamespace
 
+    from core import mail_key_notices
+    from storage.db import get_cached_sqlite_engine
+
     w = workspace_push
+    _guard_push_pool(monkeypatch)
+    engine = get_cached_sqlite_engine()
     monkeypatch.setattr(web_push_notifications.threading, "Thread", lambda target, args, daemon: SimpleNamespace(start=lambda: target(*args)))
     monkeypatch.setattr(web_push_notifications, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0)
-    web_push_notifications.push_first_letter("vibey@rk 第一次写信给歪比。", "l-3", lambda: True)
-    web_push_notifications.push_first_letter("3 位第一次写信给你。", None, lambda: True)
-    web_push_notifications.push_first_letter("seen meanwhile", "l-4", lambda: False)
+    # Like _ring_first, check the real Inbox again at each gate, including under the lock.
+    monkeypatch.setattr(mail_key_notices, "rows", lambda conn: [{"letter": "l-3"}])
+    web_push_notifications.push_first_letter("vibey@rk 第一次写信给歪比。", "l-3", lambda: mail_key_notices._waits(engine, "l-3"))
+    web_push_notifications.push_first_letter("3 位第一次写信给你。", None, lambda: mail_key_notices._waits(engine, None))
+    web_push_notifications.push_first_letter("seen meanwhile", "l-4", lambda: mail_key_notices._waits(engine, "l-4"))
     assert [(each["subscription"]["user_key"], each["payload"]["body"], each["payload"]["url"]) for each in w.sent] == [
         ("remote:alice", "vibey@rk 第一次写信给歪比。", "/contacts?view=mail&tab=strangers&open=l-3&from=inbox"),
         ("remote:alice", "3 位第一次写信给你。", "/contacts?view=mail&tab=strangers")]
@@ -981,6 +1027,7 @@ def test_workspace_push_requires_current_owner(workspace_push, case, monkeypatch
             else:
                 assert case == "read"
                 conn.execute(messages.update().where(messages.c.id == payload["message_id"]).values(read_at="now"))
+    _guard_push_pool(monkeypatch)
     w.send(payload)
     assert not w.sent
     reasons = {"disabled_cloud": "workspace_remote_disabled", "down": "workspace_issuer_unavailable",
@@ -989,8 +1036,8 @@ def test_workspace_push_requires_current_owner(workspace_push, case, monkeypatch
     attempt = web_push_notifications.recent_delivery_dispositions()[0]
     if case in reasons:
         assert attempt["reason"] == reasons[case]
-    elif case == "no_subscription":
-        assert attempt["disposition"] == "no_subscription"
+    elif case in {"no_subscription", "muted", "read"}:
+        assert attempt["disposition"] == ("suppressed_read" if case == "read" else case)
 
 
 @pytest.mark.parametrize("workspace_push", ["organization"], indirect=True)
@@ -1000,6 +1047,7 @@ def test_workspace_push_rechecks_under_delivery_lock(workspace_push, monkeypatch
     from storage.models import remote_device_push_links as links
 
     w = workspace_push
+    _guard_push_pool(monkeypatch)
     locked = []
     lock = web_push_notifications._owner_delivery_lock
 
@@ -2345,7 +2393,11 @@ def test_merged_delivery_reports_provider_failure_per_owner(monkeypatch, tmp_pat
         message = _append_result(conn, scope_id=scope_id, session_id="ses_push_partial_failure")
         _upsert_subscriptions(conn, "remote:user-a", "remote:user-b")
 
+    pool = _guard_push_pool(monkeypatch)
+
     def _send(*, subscription, payload):
+        if pool.checkedout():
+            pytest.fail("provider called with a push connection")
         if subscription["endpoint"].endswith("remote:user-b"):
             raise RuntimeError("push provider rejected endpoint")
 
@@ -2523,6 +2575,7 @@ def test_read_suppressed_attempt_is_attributed_to_its_owners(monkeypatch, tmp_pa
         lambda *, subscription, payload: sends.append((subscription, payload)),
     )
 
+    _guard_push_pool(monkeypatch)
     web_push_notifications._send_to_enabled_subscriptions(
         {
             "title": "Suppressed Push",
@@ -2679,8 +2732,11 @@ def test_message_read_during_authorization_retry_is_not_sent(monkeypatch, tmp_pa
         message = _append_result(conn, scope_id=scope_id, session_id="ses_push_read_during_retry")
         _upsert_subscriptions(conn, "remote:user-a")
 
+    pool = _guard_push_pool(monkeypatch)
+
     def _open_message_during_retry(config):
         # The user opens the message while the bounded watermark retry blocks.
+        assert pool.checkedout() == 0
         with engine.begin() as conn:
             messages_service.mark_session_read(
                 conn,
@@ -4106,8 +4162,10 @@ def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch
                 web_push_notifications.record_on_screen(conn, 'ses_multi_owner', a, [message['id']])
 
     sends, waits = [], []
+    pool = _guard_push_pool(monkeypatch)
 
     def sleep(seconds):
+        assert pool.checkedout() == 0
         waits.append(seconds)
         if len(waits) == 2:
             with engine.begin() as conn:
@@ -4138,6 +4196,10 @@ def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch
     else:
         assert waits == [3, 27]
         assert sends == ([(b, 3), (a, 30)] if screen == 'idle' else [(b, 3)])
+        early, late = reversed(web_push_notifications.recent_delivery_dispositions())
+        assert set(early['owners']) == {b} and set(late['owners']) == {a}
+        if screen == 'read':
+            assert late['disposition'] == 'suppressed_read'
 
 
 def test_send_to_enabled_subscriptions_ignores_untrusted_author_id(monkeypatch, tmp_path):
@@ -4801,6 +4863,46 @@ def test_clear_record_waiting_for_ordinary_push_repairs_already_read_badge(local
     assert phone == [0, 1, 0]
     with engine.connect() as conn:
         assert web_push_service.get_last_successful_badge(conn, endpoint=endpoint) == 0
+
+
+def test_web_push_test_route_releases_pool_before_provider_send(local_badge, monkeypatch):
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe.ui_server import app
+
+    _, endpoint, _ = local_badge
+    client = app.test_client()
+    headers = csrf_headers(client)
+    pool = _guard_push_pool(monkeypatch)
+    sent = []
+
+    def send(*, subscription, payload):
+        assert pool.checkedout() == 0
+        sent.append(payload["badge_count"])
+
+    monkeypatch.setattr("core.web_push.send_web_push", send)
+    response = client.post("/api/web-push/test", json={"endpoint": endpoint}, headers=headers)
+    assert response.status_code == 200
+    assert sent == [0]
+
+
+def test_badge_recount_reads_fresh_preferences_without_nested_checkout(local_badge, monkeypatch):
+    from core.notification_preferences import set_notification_preferences
+
+    engine, _, scope = local_badge
+    with engine.begin() as conn:
+        _append_result(conn, scope_id=scope, session_id="ordinary")
+    set_notification_preferences("local", {"enabled": False})
+    sent = []
+
+    def relay(*, badge, **kwargs):
+        sent.append(badge)
+        if len(sent) == 1:
+            set_notification_preferences("local", {"enabled": True})
+
+    _guard_push_pool(monkeypatch)
+    monkeypatch.setattr("core.web_push.send_badge_update", relay)
+    web_push_notifications._reconcile_badge_for_owner("local", None)
+    assert sent == [0, 1]
 
 
 def test_badge_recount_error_preserves_committed_success(local_badge, monkeypatch):

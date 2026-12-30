@@ -10,7 +10,6 @@ from datetime import datetime
 from core.mail import MAX_BODY_BYTES, MAX_HOPS, MAX_SUBJECT_CHARS, _LABEL
 from core.mail_html import clean
 from core.mail_names import check_name
-from vibe.mail_custody import MailCustodyError, decode_field
 
 _HEADER_BYTES = 16_380
 _CONTENT_TYPE = "text/plain; charset=utf-8"
@@ -80,6 +79,8 @@ class Content:
             if self.receipt is not None or len(self.subject) > 64 or len(self.body) > 100 or _CONTROL.search(self.body):
                 raise ValueError
         else:
+            from vibe.mail_custody import MailCustodyError, decode_field
+
             try:
                 decode_field(self.receipt, 32)
             except MailCustodyError:
