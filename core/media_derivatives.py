@@ -63,14 +63,32 @@ SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
 SIPS_BIN = "/usr/bin/sips"
 SIPS_TIMEOUT_SECONDS = 15
 MAX_CONCURRENT_SIPS_JOBS = 2
-_SIPS_SANDBOX_PROFILE = (
-    '(version 1)'
-    '(allow default)'
-    '(deny network*)'
-    '(deny file-write*)'
-    '(allow file-write* (subpath (param "WORK")) (literal "/dev/null"))'
-    '(allow file-write* (subpath (param "TMP")))'
-)
+# The picture may come from anybody. Whoever takes the decoder over reads that one file and nothing else of the user, starts
+# nothing, reaches nobody and writes only beside its result. HEVC itself is decoded by Apple's own service: without it, and
+# without shared surfaces, sips returns an empty picture and no error.
+_SIPS_SANDBOX_PROFILE = """(version 1)
+(allow default)
+(deny network*)
+(deny file-write*)
+(deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/folders") (subpath "/private/var/db")
+    (subpath "/private/var/root") (subpath "/private/tmp"))
+(allow file-read-metadata)
+(allow file-read* (literal (param "SRC")))
+(allow file-read* file-write* (subpath (param "WORK")) (literal "/dev/null"))
+(allow file-read* file-write* (regex (string-append "^" (regex-quote (param "TMP")) "/[.]?[0-9A-F-]+(-[A-Za-z0-9]+)?$")))
+(deny process-exec*)
+(allow process-exec* (literal "/usr/bin/sips"))
+(deny process-fork)
+(deny signal (target others))
+(deny appleevent-send)
+(deny job-creation)
+(deny mach-register)
+(deny mach-lookup)
+(allow mach-lookup (global-name "com.apple.lsd.mapdb") (xpc-service-name "com.apple.coremedia.videodecoder"))
+(deny iokit-open)
+(allow iokit-open (iokit-user-client-class "IOSurfaceRootUserClient"))
+(deny ipc-posix-shm-write-create)
+"""
 
 # Formats that browsers in Lockdown Mode (or Chrome/Firefox for HEIC) cannot
 # render natively: keep their converted WebP even when larger than the original.
@@ -538,13 +556,15 @@ def _darwin_user_temp_dir() -> str | None:
     return resolved
 
 
-def _sandboxed_sips_cmd(work_dir: str, user_tmp: str, *sips_args: str) -> list[str]:
+def _sandboxed_sips_cmd(work_dir: str, user_tmp: str, source: str, *sips_args: str) -> list[str]:
     return [
         SANDBOX_EXEC_BIN,
         "-D",
         f"WORK={work_dir}",
         "-D",
         f"TMP={user_tmp}",
+        "-D",
+        f"SRC={source}",
         "-p",
         _SIPS_SANDBOX_PROFILE,
         SIPS_BIN,
@@ -552,10 +572,14 @@ def _sandboxed_sips_cmd(work_dir: str, user_tmp: str, *sips_args: str) -> list[s
     ]
 
 
-def _run_sips(cmd: list[str], *, capture_stdout: bool = False) -> subprocess.CompletedProcess[bytes]:
-    """Run sandboxed ``/usr/bin/sips`` with no shell, a hard timeout, and guaranteed kill on expiry."""
+def _run_sips(cmd: list[str], *, work_dir: str, capture_stdout: bool = False) -> subprocess.CompletedProcess[bytes]:
+    """Run sandboxed ``/usr/bin/sips`` with no shell, a hard timeout, and guaranteed kill on expiry.
+
+    Nothing of this process's environment goes along: it may hold keys. ``TMPDIR`` is where sips stages its output."""
     proc = subprocess.Popen(
         cmd,
+        env={"PATH": "/usr/bin:/bin", "HOME": work_dir, "TMPDIR": work_dir, "LC_ALL": "C.UTF-8"},
+        cwd=work_dir,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -641,7 +665,8 @@ def _decode_with_sips_to_png(
             if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
                 return None, None, False
             probe = _run_sips(
-                _sandboxed_sips_cmd(work_dir_str, user_tmp, "-g", "pixelWidth", "-g", "pixelHeight", canonical),
+                _sandboxed_sips_cmd(work_dir_str, user_tmp, canonical, "-g", "pixelWidth", "-g", "pixelHeight", canonical),
+                work_dir=work_dir_str,
                 capture_stdout=True,
             )
             if probe.returncode != 0:
@@ -663,7 +688,8 @@ def _decode_with_sips_to_png(
             if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
                 return None, None, False
             completed = _run_sips(
-                _sandboxed_sips_cmd(work_dir_str, user_tmp, *sips_args),
+                _sandboxed_sips_cmd(work_dir_str, user_tmp, canonical, *sips_args),
+                work_dir=work_dir_str,
                 capture_stdout=False,
             )
         if completed.returncode != 0:

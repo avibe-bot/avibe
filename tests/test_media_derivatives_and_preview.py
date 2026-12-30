@@ -1759,6 +1759,8 @@ def test_heic_sips_hanging_kills_inner_process_cleans_up_work_dir_and_does_not_n
         )
         hang_script.chmod(0o700)
         monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(hang_script))
+        # The real profile starts nothing but sips; this one is about the kill.
+        monkeypatch.setattr(media_derivatives, "_SIPS_SANDBOX_PROFILE", "(version 1)(allow default)")
 
         if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
             # Emulate sandbox-exec's execve behavior on non-Mac POSIX CI runners.
@@ -1831,102 +1833,57 @@ def test_heic_sips_hanging_kills_inner_process_cleans_up_work_dir_and_does_not_n
     sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file(),
     reason="requires macOS /usr/bin/sandbox-exec",
 )
-def test_real_mac_sandbox_profile_blocks_outside_writes_and_local_network_beside_control(tmp_path):
-    """Real macOS Seatbelt proof: inside _SIPS_SANDBOX_PROFILE a write outside WORK/TMP fails
-    and a local loopback TCP connect fails, while both succeed in the unsandboxed control."""
+def test_real_mac_a_taken_over_decoder_reaches_nothing_but_its_picture(tmp_path):
+    """Real macOS Seatbelt proof, each beside a control outside of it: what runs in place of sips reads the one picture,
+    no other file, writes only beside its result, starts nothing and reaches no address."""
     import socket
 
-    work_dir = Path(os.path.realpath(str(tmp_path / "work")))
-    tmp_dir = Path(os.path.realpath(str(tmp_path / "tmp")))
-    outside_dir = Path(os.path.realpath(str(tmp_path / "outside")))
-    for d in (work_dir, tmp_dir, outside_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    work, tmp, elsewhere = (Path(os.path.realpath(tmp_path)) / name for name in ("work", "tmp", "elsewhere"))
+    for folder in (work, tmp, elsewhere):
+        folder.mkdir()
+    source, secret, of_others = elsewhere / "a.heic", elsewhere / "secret.txt", tmp / "of-another-app.txt"
+    for path in (source, secret, of_others, work / "own.txt"):
+        path.write_text("x")
+    tools = "/bin/cat", "/usr/bin/touch", "/usr/bin/nc"
+    profile = media_derivatives._SIPS_SANDBOX_PROFILE + "(allow process-exec* " + " ".join(f'(literal "{each}")' for each in tools) + ")"
+    inside = media_derivatives._sandboxed_sips_cmd(str(work), str(tmp), str(source))
+    inside = [profile if each == media_derivatives._SIPS_SANDBOX_PROFILE else each for each in inside[:-1]]
 
-    probe_code = (
-        "import pathlib, socket, sys\n"
-        "target, host, port = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])\n"
-        "write_ok = False\n"
-        "try:\n"
-        "    target.write_text('x', encoding='utf-8')\n"
-        "    write_ok = True\n"
-        "except OSError:\n"
-        "    pass\n"
-        "net_ok = False\n"
-        "try:\n"
-        "    with socket.create_connection((host, port), timeout=1.0):\n"
-        "        net_ok = True\n"
-        "except OSError:\n"
-        "    pass\n"
-        "print(f'write={write_ok} net={net_ok}')\n"
-    )
+    def goes(*command) -> tuple[bool, bool]:
+        return tuple(subprocess.run([*before, *map(str, command)], capture_output=True).returncode == 0 for before in ([], inside))
 
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.bind(("127.0.0.1", 0))
-    server.listen(4)
-    port = server.getsockname()[1]
-    try:
-        # 1. Control without sandbox-exec: both write outside WORK/TMP and local connect succeed.
-        ctrl_file = outside_dir / "control.txt"
-        ctrl = subprocess.run(
-            [sys.executable, "-c", probe_code, str(ctrl_file), "127.0.0.1", str(port)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert ctrl.stdout.strip() == "write=True net=True"
-        assert ctrl_file.exists()
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        assert goes("/bin/cat", source) == goes("/bin/cat", work / "own.txt") == goes("/usr/bin/touch", work / "new") == (True, True)
+        assert goes("/bin/cat", secret) == goes("/bin/cat", of_others) == (True, False)
+        assert goes("/usr/bin/touch", elsewhere / "new") == goes("/usr/bin/touch", tmp / "new.txt") == (True, False)
+        assert goes("/usr/bin/nc", "-z", "-w", "2", "127.0.0.1", port) == goes("/bin/date") == (True, False)
 
-        # 2. Inside _SIPS_SANDBOX_PROFILE: write outside WORK/TMP fails and local connect fails.
-        blocked_file = outside_dir / "blocked.txt"
-        jailed = subprocess.run(
-            [
-                media_derivatives.SANDBOX_EXEC_BIN,
-                "-D",
-                f"WORK={work_dir}",
-                "-D",
-                f"TMP={tmp_dir}",
-                "-p",
-                media_derivatives._SIPS_SANDBOX_PROFILE,
-                sys.executable,
-                "-c",
-                probe_code,
-                str(blocked_file),
-                "127.0.0.1",
-                str(port),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert jailed.stdout.strip() == "write=False net=False"
-        assert not blocked_file.exists()
 
-        # 3. Inside _SIPS_SANDBOX_PROFILE: writes inside WORK are still permitted while network stays blocked.
-        allowed_file = work_dir / "allowed.txt"
-        jailed_work = subprocess.run(
-            [
-                media_derivatives.SANDBOX_EXEC_BIN,
-                "-D",
-                f"WORK={work_dir}",
-                "-D",
-                f"TMP={tmp_dir}",
-                "-p",
-                media_derivatives._SIPS_SANDBOX_PROFILE,
-                sys.executable,
-                "-c",
-                probe_code,
-                str(allowed_file),
-                "127.0.0.1",
-                str(port),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert jailed_work.stdout.strip() == "write=True net=False"
-        assert allowed_file.exists()
-    finally:
-        server.close()
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/sips").is_file() or not Path("/usr/bin/sandbox-exec").is_file(),
+    reason="requires macOS sips and sandbox-exec",
+)
+@pytest.mark.parametrize("width", [800, 1600])
+def test_real_mac_a_photo_as_large_as_a_phone_takes_it_is_not_empty(tmp_path, monkeypatch, width):
+    """Without Apple's decoder sips writes an empty picture and says nothing. A small one-coloured file does not show it."""
+    from PIL import ImageChops, ImageStat
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("A_KEY_OF_HIS", "nothing of ours goes along")
+    seen, started = [], subprocess.Popen
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", lambda *a, **k: seen.append(k.get("env")) or started(*a, **k))
+    photo, heic = tmp_path / "photo.png", tmp_path / "photo.heic"
+    drawn = Image.effect_mandelbrot((4032, 3024), (-2.2, -1.2, 1.0, 1.2), 60).convert("RGB")
+    drawn.paste((220, 30, 30), (0, 0, 800, 400))
+    drawn.save(photo)
+    subprocess.run(["/usr/bin/sips", "-s", "format", "heic", "--out", str(heic), str(photo)], check=True, capture_output=True)
+    seen.clear()
+    result = media_derivatives.get_or_create_image_thumbnail(heic, max_width=width)
+    assert result is not None and seen and all(env is not None and "A_KEY_OF_HIS" not in env for env in seen)
+    with Image.open(result.path) as shown:
+        against = drawn.resize(shown.size, Image.Resampling.LANCZOS)
+        assert max(ImageStat.Stat(ImageChops.difference(shown.convert("RGB"), against)).mean) < 6
 
 
 @pytest.mark.skipif(
