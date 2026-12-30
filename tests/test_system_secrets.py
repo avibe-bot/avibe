@@ -188,14 +188,17 @@ def custody(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "avault_supports_system_secrets", lambda: True)
     values, calls = {}, []
 
-    def seal(key, value):
+    def seal(key, value, *, home=None):
+        assert home == (system.remote_key_home() if key.startswith("sys.remote.") else None)
         token = uuid.uuid4().hex
-        values[key, token] = value
+        values[home, key, token] = value
         return {"key": key, "domain": "system", "id": token}
 
-    def unseal(key, env):
+    def unseal(key, env, *, home=None):
+        if home is not None:
+            calls.append([key])  # One-shot command; the resident agent has no such store.
         try:
-            return values[key, env.get("id")]
+            return values[home, key, env.get("id")]
         except KeyError:
             raise api.AvaultError("invalid envelope") from None
 

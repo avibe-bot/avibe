@@ -1552,7 +1552,7 @@ def _require_preserved_config_access(current: V2Config, candidate: V2Config) -> 
 def _vibe_cloud_payload(config: V2Config, include_secrets: bool) -> dict:
     """Project remote-access pairing state while redacting credentials."""
     vibe_cloud = config.remote_access.vibe_cloud
-    payload = vibe_cloud.__dict__.copy()
+    payload = {key: value for key, value in vibe_cloud.__dict__.items() if not key.startswith("_")}
     payload.pop("direct_choice", None)
     payload.pop("public_relay_choice", None)
     payload["paired"] = vibe_cloud.is_runtime_paired()
@@ -13649,7 +13649,8 @@ def _system_unseal_failure(stderr: bytes, env: dict[str, str]) -> str | None:
     }.get(message)
 
 
-def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
+def _system_credential_command(operation: str, key: str, data: bytes, home: Path | None = None) -> bytes:
+    """``home`` selects a key file of its own there, instead of this host's default avault store."""
     from config.credential_fields import validate_system_key
 
     validate_system_key(key)
@@ -13662,8 +13663,11 @@ def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     # an incompatible executable could reflect its stdin to stderr.
     try:
         env = _avault_subprocess_env(launch.exec_path, deliver_run=False)
+        args = ["system", operation, "--key", key]
+        if home is not None:
+            env["AVAULT_HOME"] = str(home)
         proc = subprocess.run(
-            [launch.exec_path, *_avault_args(["system", operation, "--key", key])],
+            [launch.exec_path, *(["--store", "file", *args] if home is not None else _avault_args(args))],
             input=data,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if operation == 'unseal' else subprocess.DEVNULL,
@@ -13683,9 +13687,9 @@ def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     return proc.stdout
 
 
-def avault_system_seal(key: str, plaintext: bytes) -> dict[str, Any]:
+def avault_system_seal(key: str, plaintext: bytes, *, home: Path | None = None) -> dict[str, Any]:
     try:
-        envelope = json.loads(_system_credential_command("seal", key, plaintext))
+        envelope = json.loads(_system_credential_command("seal", key, plaintext, home))
     except (UnicodeError, ValueError):
         raise AvaultError("invalid system credential envelope") from None
     if not isinstance(envelope, dict) or envelope.get("domain") != "system" or envelope.get("key") != key:
@@ -13693,12 +13697,12 @@ def avault_system_seal(key: str, plaintext: bytes) -> dict[str, Any]:
     return envelope
 
 
-def avault_system_unseal(key: str, envelope: dict[str, Any]) -> bytes:
+def avault_system_unseal(key: str, envelope: dict[str, Any], *, home: Path | None = None) -> bytes:
     if envelope.get('domain') != 'system':
         raise AvaultSystemEnvelopeError('invalid_domain')
     if envelope.get('key') != key:
         raise AvaultSystemEnvelopeError('key_mismatch')
-    return _system_credential_command("unseal", key, json.dumps(envelope).encode())
+    return _system_credential_command("unseal", key, json.dumps(envelope).encode(), home)
 
 
 def _avault_supports_keychain_authorization(path: str | None) -> bool:
