@@ -891,7 +891,7 @@ _NAMED = 'Model "upstream-first" is not supported by any configured account in t
     # A code that says what it was, beside the generic kind.
     (404, "not_found_error", "previous_response_not_found", _NAMED, False), (404, "not_found_error", "thread_not_found", None, False),
     # A bad request in kind, and in words a model that is not served: a relay's own answer (2026-12-31), sub2api, OpenAI,
-    # OpenRouter, Mistral, ChatGPT; DeepSeek, SiliconFlow and Zhipu do not repeat the name.
+    # OpenRouter, Mistral, ChatGPT; DeepSeek, Alibaba, SiliconFlow and Zhipu do not repeat the name.
     (400, "invalid_request_error", None, 'Model "upstream-first" cannot be resolved to any platform in this composite group '
                                          "(no explicit route or built-in detector match)", True),
     (404, "invalid_request_error", None, _NAMED, True), (400, "not_found_error", None, _NAMED, True),
@@ -900,6 +900,8 @@ _NAMED = 'Model "upstream-first" is not supported by any configured account in t
     (400, None, None, "The 'upstream-first' model is not supported when using Codex with a ChatGPT account.", True),
     (400, "invalid_request_error", "invalid_request_error", "Model Not Exist", True),
     (400, None, "20012", "Model does not exist. Please check it carefully.", True), (400, None, "1211", "模型不存在，请检查模型代码。", True),
+    (400, "invalid_request_error", "1211", "[1211][模型不存在，请检查模型代码。][20260723142613ab]", True),
+    (400, "InvalidParameter", "InvalidParameter", "Model not exist.", True), (404, None, "404", "No endpoints found for upstream-first.", True),
     # A request that names the model can be a bad one all the same.
     (400, "invalid_request_error", None, "upstream-first does not support this parameter", False),
     (400, "invalid_request_error", None, "Model upstream-first is not supported with this tool type", False),

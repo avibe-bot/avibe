@@ -104,11 +104,13 @@ _MODEL_MISSING_WORDS = re.compile(
     r"(?:^|^the |\bmodel:? )\0(?: model)? (?:is |was )?(?:not found|not exist|does not exist|not a valid model|"
     r"cannot be resolved to any platform|not supported (?:by any configured account|when using codex with a chatgpt account))\b"
     r"|\b(?:no such|unknown|invalid|not found the|no available (?:channel|account)s? for) model:? \0(?![\w-])"
+    r"|^no endpoints found for \0(?![\w-])"
 )
-# The whole answer of DeepSeek, SiliconFlow and Zhipu, which do not repeat the name.
-_MODEL_MISSING_ANSWERS = frozenset({
-    "model not exist", "model does not exist. please check it carefully.", "模型不存在，请检查模型代码。",
-})
+# The whole answer of DeepSeek and Alibaba, SiliconFlow and Zhipu, which do not repeat the name.
+_MODEL_MISSING_ANSWER = re.compile(
+    r"model not exist\.?|model does not exist\. please check it carefully\.?|"
+    r"(?:\[1211\]\[)?模型不存在，请检查模型代码。?(?:\](?:\[\w+\])?)?"
+)
 
 
 @dataclass(frozen=True)
@@ -302,18 +304,18 @@ def names_model_refusal(outcome: RawCallOutcome) -> bool:
 
 
 def _words_say_the_model_is_missing(outcome: RawCallOutcome) -> bool:
-    """Whether a request error without any telling code states in words that this very model is not served."""
+    """Whether a request error states in words that this very model is not served, and no code of it says otherwise."""
 
-    if outcome.http_status not in (400, 404, 422) or not all(
-        code == "invalid_request_error" or code.isdigit() or _NOT_FOUND_KIND.fullmatch(code)
-        for code in machine_error_codes(outcome)
-    ):
+    if outcome.http_status not in (400, 404, 422):
         return False
     said = " ".join(re.sub("[\"'`“”‘’]", "", outcome.upstream_detail or "").casefold().split())
-    if said in _MODEL_MISSING_ANSWERS:
+    if _MODEL_MISSING_ANSWER.fullmatch(said):
         return True
     model = re.escape((outcome.model_id or "").casefold())
-    return bool(model) and bool(_MODEL_MISSING_WORDS.search(re.sub(rf"(?<![\w./-]){model}(?![\w/-])", "\0", said)))
+    return bool(model) and all(
+        code == "invalid_request_error" or code.isdigit() or _NOT_FOUND_KIND.fullmatch(code)
+        for code in machine_error_codes(outcome)
+    ) and bool(_MODEL_MISSING_WORDS.search(re.sub(rf"(?<![\w./-]){model}(?![\w/-])", "\0", said)))
 
 
 def _model_is_what_was_not_found(outcome: RawCallOutcome) -> bool:
