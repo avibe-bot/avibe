@@ -75,8 +75,10 @@ time in it is the half hour a maker rests before he is asked.
 - **The user's answer** to a message is a quote of it, a button on it, or a strike on his list. The Session's own words
   then stand before that very input. Preparing an input only reads; the transaction in which a Turn accepts it binds them
   to the message, which has them also when a restart reads it again. Anything else he says there ends no wait; but from then
-  on the wait no longer keeps others from being told that the Session rests. An hour after his words, when the Turn that took
-  them in has ended and the wait still stands, the Session is asked once whether the answer has come. A wait written anew after
+  on the wait no longer keeps others from being told that the Session rests. An hour after his words, when every Turn that took
+  such words in has done its work and the wait still stands, the Session is asked once whether the answer has come. After a
+  Stop or a failure it is not: there the last word may be one he called off. His words are those of the person the wait was
+  written for, in that very room. A wait written anew after
   his words is a word of its own, and is not asked about.
 - **A circle** is told to everybody in it, and only where it is certain: a matter waits for another one if its Session wrote
   a wait of the same name. **A Session that is put away** takes its matters with it, and whoever waited is told.
