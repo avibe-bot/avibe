@@ -7937,6 +7937,7 @@
       "usedUp": "Used up for this month. Back on {{date}}",
       "failed": "It was not read. Tap again",
       "notAllowed": "Allow voice in Settings › General first",
+      "recording": "You are recording. Tap again after",
       "nothing": "Nothing here to read aloud"
     }
   },

@@ -16,6 +16,13 @@ function dayOf(date: string, language: string): string {
   return new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' }).format(Date.UTC(year, month - 1, day));
 }
 
+const LINES = {
+  notAllowed: 'chat.aloud.notAllowed',
+  recording: 'chat.aloud.recording',
+  nothing: 'chat.aloud.nothing',
+  failed: 'chat.aloud.failed',
+} as const;
+
 export function AloudSign({ phase, trouble }: { phase: AloudPhase | null; trouble: AloudTrouble | null }) {
   const { t, i18n } = useTranslation();
   return (
@@ -41,7 +48,7 @@ export function AloudSign({ phase, trouble }: { phase: AloudPhase | null; troubl
       {trouble && (
         <span data-aloud-line={trouble.why} role="status" className="relative whitespace-nowrap px-1 text-[11px] leading-none text-gold-ink">
           {trouble.why === 'usedUp' ? t('chat.aloud.usedUp', { date: dayOf(trouble.again, i18n.resolvedLanguage ?? i18n.language) })
-            : t(trouble.why === 'nothing' ? 'chat.aloud.nothing' : trouble.why === 'notAllowed' ? 'chat.aloud.notAllowed' : 'chat.aloud.failed')}
+            : t(LINES[trouble.why])}
         </span>
       )}
     </>

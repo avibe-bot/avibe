@@ -254,6 +254,16 @@ describe('reading', () => {
     expect([sign(), live()]).toEqual([null, []]);
   });
 
+  it('does not begin while he is recording, and says so', async () => {
+    const take = claimVoiceCapture(() => {});
+    render(<Chat />);
+    await press();
+    expect([sign(), line(), asked, Player.played]).toEqual([null, 'chat.aloud.recording', [], []]);
+    take.release();
+    await press();
+    expect(sign()).toBe('speaking');
+  });
+
   it('ends what sounded before it', async () => {
     const before = vi.fn();
     takeSound(before);
@@ -368,5 +378,9 @@ describe('the one answer to voice', () => {
     render(<Chat />);
     await press();
     expect([sign(), question() !== null, line()]).toEqual([null, asks, says]);
+    if (!asks) return;
+    answer = () => ({ status: 200, count: 1 });
+    await choose('allow');
+    expect([sign(), asked]).toEqual(['speaking', [0, 0]]);
   });
 });
