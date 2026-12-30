@@ -371,7 +371,7 @@ async def test_the_wrapper_enforces_the_deadline_while_no_host_runs(tmp_path):
 
 
 async def test_terminating_the_wrapper_ends_its_tree_and_records_no_reason(tmp_path):
-    """``TerminateProcess`` cannot be caught: the job object ends the tree, and T2 settles the call as interrupted."""
+    """``TerminateProcess`` ends the tree without a receipt; recovery warns the command may have taken effect."""
     host = _host(tmp_path)
     job_id = await _start(host, tmp_path, _tree(tmp_path))
     shell, grandchild = _tree_pids(tmp_path)
@@ -382,7 +382,12 @@ async def test_terminating_the_wrapper_ends_its_tree_and_records_no_reason(tmp_p
     recovery = _host(tmp_path)
     assert recovery.status(job_id).state == "gone"
     assert recovery.stop_reason(job_id) is None
-    assert await settle_bash_call(recovery, instance()) is None  # the caller commits the interrupted result
+    result = await settle_bash_call(recovery, instance())
+    assert result is not None and result.is_error
+    assert result_text(result) == (
+        "[command cut off; no result recorded. It may already have taken effect, "
+        "in part or whole: check before running it again]"
+    )
 
 
 async def test_a_job_outlives_the_host_process_that_started_it(tmp_path):

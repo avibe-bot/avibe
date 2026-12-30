@@ -3212,6 +3212,7 @@ class Controller:
             return None
         return {"days": policy.days}
 
+    @track_read_op("agent_events_retention")
     def _run_agent_events_retention_pass(
         self, cancel_event: Optional[threading.Event] = None
     ) -> dict[str, Any]:

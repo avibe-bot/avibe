@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager
+import logging
 from math import ceil
 from threading import BoundedSemaphore, Lock
 from time import monotonic
@@ -27,6 +28,7 @@ from vibe.system_secrets import (
 )
 
 
+logger = logging.getLogger(__name__)
 # The only caller is the owner Web process. Never retain credentials, share
 # exchange quotas, or hold this small lock during a directory request.
 _previews = WeakKeyDictionary()
@@ -270,6 +272,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
         # Only this answer is about the address. Any other 404 says that avibe.bot has no letters for us right now.
         if exc.code == Failure.NO_MAILBOX:
             return refused("unknown_avibe")
+        # The page says "later" to most of them. Which it was stands here: what he did and one of our own words, never an address or a letter.
+        logger.warning("Contacts: avibe.bot was asked for %s and did not do it: %s", action, exc.code.value)
         if exc.code == Failure.LIMIT:
             return refused("limit", retry_after=exc.retry_after or 60)
         return refused("later", 503)
