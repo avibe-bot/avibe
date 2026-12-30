@@ -13192,8 +13192,6 @@ class SessionTurnManager:
                     except asyncio.TimeoutError:
                         pass
                     wake.clear()
-                    if self._shutting_down:
-                        return
                     try:
                         with self._sqlite_engine().connect() as conn:
                             if turn_id is not None:

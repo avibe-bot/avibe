@@ -1594,8 +1594,9 @@ class Controller:
             self.folder_monitor = FolderMonitor(self)
         await self._restore_active_polls(workbench_platforms)
         self._log_startup_phase("restore_active_polls", restore_started_at)
-        hold_startup_dispatches = getattr(self.session_turns, "hold_startup_dispatches", None)
-        release_startup_dispatches = getattr(self.session_turns, "release_startup_dispatches", None)
+        session_turns = getattr(self, "session_turns", None)
+        hold_startup_dispatches = getattr(session_turns, "hold_startup_dispatches", None)
+        release_startup_dispatches = getattr(session_turns, "release_startup_dispatches", None)
         if callable(hold_startup_dispatches):
             hold_startup_dispatches()
         try:
@@ -1629,17 +1630,25 @@ class Controller:
                 except Exception as exc:
                     logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
             if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                if callable(release_startup_dispatches):
+                    release_startup_dispatches()
                 return
-
-            readiness_started_at = time.monotonic()
-            self._publish_readiness_unless_im_runtime_failed()
-            try:
-                self._log_startup_phase("ready", readiness_started_at)
-            except Exception:
-                logger.exception("Failed to log startup readiness phase")
-        finally:
+        except BaseException:
             if callable(release_startup_dispatches):
                 release_startup_dispatches()
+            raise
+
+        readiness_started_at = time.monotonic()
+        self._publish_readiness_unless_im_runtime_failed()
+        try:
+            self._log_startup_phase("ready", readiness_started_at)
+        except Exception:
+            logger.exception("Failed to log startup readiness phase")
+        try:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
+        except Exception:
+            logger.exception("Failed to release startup recovery dispatches")
         try:
             # Accept, read and reply span multiple loop turns. Leave a probe
             # interval free of optional imports and first-tick work, without
