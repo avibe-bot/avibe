@@ -1417,6 +1417,10 @@ pre,
 :root[data-nav-motion="pop"]::view-transition-new(root) { animation-name: motion-nav-return; }
 :root[data-nav-motion="fade"]::view-transition-old(root),
 :root[data-nav-motion="fade"]::view-transition-new(root) {
+  /* The two snapshots add up, so what both show (the sidebar, the header, the composer) holds still. The
+     browser's own cross-fade does this in the animation the names below replace; without it the whole
+     page thins towards its background halfway through, seen as a flash. */
+  mix-blend-mode: plus-lighter;
   animation-duration: var(--motion-duration-fast);
   animation-timing-function: var(--motion-ease-move);
   animation-fill-mode: both;

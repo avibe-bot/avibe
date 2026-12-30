@@ -223,8 +223,9 @@ const ConfigRecoveryNotice: React.FC<{ config: ConfigRecoveryProjection | null }
 /** The real sidebar footer layout, shared with design consumers. `divided`: the desktop app's line between
  *  the tools and the bottom row, across the whole sidebar, from its left edge to its right one, through the
  *  sidebar's `px-4` (Max, 2026-11-22 13:00). It has twice the space above it that it has below, the room
- *  the 28 px bottom row's 32 px slot leaves around its buttons, so the text sits as far below the line as
- *  the Apps button sits above it. */
+ *  the bottom row's 32 px slot leaves around its buttons, so the text sits as far below the line as the
+ *  Apps button sits above it. The column's `gap-4` leaves the Apps button the same 16 px above it, so the
+ *  list gets the rest (owner, 2026-12-30). */
 export function AppShellFooter({ tools, divided = false, children }: { tools: React.ReactNode; divided?: boolean; children: React.ReactNode }) {
   return <div data-sidebar-footer className="relative flex shrink-0 flex-col gap-2">
     <div className="flex h-[39px] items-stretch gap-2">{tools}</div>
@@ -925,7 +926,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       {/* Windows cover the sidebar (z-10 < z-20). AppsLauncher portals its button and Dock
           above the window layer so app switching remains reachable even when maximized. */}
       {/* Sidebar (ui/design: workbench/home/desktop) — 248 wide by default, 16px horizontal and 8px bottom padding,
-          a 16px native brand inset and the original 10px web inset. The top group and bottom
+          10px above the brand on every surface (owner, 2026-12-30). The top group and bottom
           cluster pushed apart. The brand row, navigation and projects are one unit
           inside WorkbenchSidebar; this frame owns only the column and the bottom.
           The width is SidebarResizer's --app-sidebar-w, shared with Workbench
@@ -937,11 +938,8 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         aria-hidden={settingsCoversSidebar || undefined}
         inert={settingsCoversSidebar || undefined}
         className={clsx(
-          'fixed inset-y-0 left-0 z-10 hidden w-[var(--app-sidebar-w)] flex-col justify-between gap-6 bg-[var(--sidebar-background)] px-4 pb-2 md:flex',
+          'fixed inset-y-0 left-0 z-10 hidden w-[var(--app-sidebar-w)] flex-col justify-between gap-4 bg-[var(--sidebar-background)] px-4 pb-2 pt-[calc(0.625rem+var(--shell-titlebar-inset))] md:flex',
           desktopDragRegion() === undefined && 'border-r border-border',
-          desktopDragRegion() !== undefined
-            ? 'pt-[calc(1rem+var(--shell-titlebar-inset))]'
-            : 'pt-[calc(0.625rem+var(--shell-titlebar-inset))]',
           settingsCoversSidebar && 'invisible pointer-events-none',
         )}
       >
