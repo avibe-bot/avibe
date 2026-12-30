@@ -75,7 +75,7 @@ test.describe('with a mouse', () => {
     await page.mouse.move(at.x + 120, at.y + 60, { steps: 4 });
     await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintCancel);
     await page.mouse.up();
-    await expect(page.getByRole('status').filter({ hasText: en.voice.cancelled })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: en.voice.cancelledShort })).toBeVisible();
 
     await page.mouse.move(at.x, at.y);
     await page.mouse.down();
@@ -156,7 +156,7 @@ test.describe('with a finger', () => {
     await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintCancel);
     await sendTouch('touchEnd');
     await cdp.detach();
-    await expect(page.getByRole('status').filter({ hasText: en.voice.cancelled })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: en.voice.cancelledShort })).toBeVisible();
     expect(await posted(page)).toHaveLength(1);
   });
 

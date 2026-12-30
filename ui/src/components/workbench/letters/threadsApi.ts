@@ -102,6 +102,7 @@ function parseLetter(raw: unknown): MailLetter | null {
     ...(isRecord(raw.lookalike) && like ? { lookalike: { address: like, name: nonEmptyStr(raw.lookalike.name) ?? like } } : {}),
     ...(raw.mine ? { from: nonEmptyStr(raw.from), fromName: nonEmptyStr(raw.fromName), subject: nonEmptyStr(raw.subject), otherSubject: raw.otherSubject === true } : {}),
     id, who, at: strOrEmpty(raw.at), mine: raw.mine, text: strOrEmpty(raw.text),
+    ...(typeof raw.preview === 'string' ? { preview: raw.preview } : {}),
     ...(typeof raw.html === 'string' ? { html: raw.html } : {}),
     files, later, laterUntil, left: missing, moreLeft: moreMissing, cut,
     replyTo: nullableStr(raw.replyTo), ...sent(raw),

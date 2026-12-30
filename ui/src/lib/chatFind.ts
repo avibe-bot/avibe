@@ -461,7 +461,7 @@ const processorCache = new Map<string, ReturnType<typeof createMarkdownProcessor
 function createMarkdownProcessor(softBreaks: boolean, annotateCitations: boolean) {
   const proc = unified()
     .use(remarkParse)
-    .use(remarkGfm)
+    .use(remarkGfm, { singleTilde: false })
     .use(remarkCjkFriendly);
   if (softBreaks) proc.use(remarkBreaks);
   if (annotateCitations) proc.use(remarkCitationSpans);

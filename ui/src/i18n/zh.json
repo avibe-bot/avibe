@@ -4268,7 +4268,7 @@
         "title": "语音硬件设备",
         "summary": "用支持语音对话的硬件设备和 AI 伙伴聊天。",
         "subtitle": "把一台支持语音对话的硬件设备配对到这台电脑，用它和 AI 伙伴说话。",
-        "recordingNote": "开启之后，你对它说的话会录音，经 avibe.bot 发给语音服务商（阿里云）；它念出来的话也在那里合成，其中可能有你问到的健康数据。",
+        "recordingNote": "开启之后，你对它说的话会录音，经 avibe.bot 发给语音服务商（阿里云）；它念出来的话也在那里合成，其中可能有你的健康数据。",
         "pair": {
           "title": "配对设备",
           "descriptionOn": "语音硬件联网之后，屏幕上会显示六位数字，输进来就绑上了。",
@@ -11121,7 +11121,14 @@
         "leftWhy": "附件太多或太大，放不下了。",
         "moreLeft_one": "还有 {{count}} 个没带过来",
         "moreLeft_other": "还有 {{count}} 个没带过来",
-        "stranger": "不在通讯录里，以后来信不叫醒伙伴，也不提醒你。"
+        "stranger": "不在通讯录里，以后来信不叫醒伙伴，也不提醒你。",
+        "fold": "收起{{name}}的信",
+        "unfold": "展开{{name}}的信",
+        "openCard": "看{{name}}的名片",
+        "senderDetails": "看{{name}}的地址",
+        "imageTapToLoad": "图片，点一下才加载",
+        "imageLoadFailed": "图片加载失败",
+        "linkAddress": "({{url}})"
       },
       "send": {
         "send": "发送",

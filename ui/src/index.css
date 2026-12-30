@@ -656,6 +656,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --bot-mascot-shadow: none;
   --bot-emoji-well-saturation: 35%;
   --bot-emoji-well-lightness: 20%;
+  --bot-emoji-ink-lightness: 78%;
   --bot-initial-saturation: 45%;
   --bot-initial-lightness: 38%;
   --sidebar-background: #0e0e18;
@@ -893,6 +894,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --bot-mascot-shadow: drop-shadow(0 0.5px 0.5px rgba(8, 8, 18, 0.45)) drop-shadow(0 1px 2px rgba(8, 8, 18, 0.3));
     --bot-emoji-well-saturation: 85%;
     --bot-emoji-well-lightness: 92%;
+    --bot-emoji-ink-lightness: 28%;
     --bot-initial-saturation: 70%;
     --bot-initial-lightness: 45%;
     --sidebar-background: #fcfcfe;
@@ -1073,6 +1075,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --bot-mascot-shadow: drop-shadow(0 0.5px 0.5px rgba(8, 8, 18, 0.45)) drop-shadow(0 1px 2px rgba(8, 8, 18, 0.3));
   --bot-emoji-well-saturation: 85%;
   --bot-emoji-well-lightness: 92%;
+  --bot-emoji-ink-lightness: 28%;
   --bot-initial-saturation: 70%;
   --bot-initial-lightness: 45%;
 
@@ -1872,6 +1875,24 @@ pre,
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+.vr-markdown[data-untrusted-markdown] ol[data-ol-digits] {
+  padding-left: var(--vr-ol-indent, 1.4em);
+}
+/* Cap cumulative indentation from deep nesting (blockquotes, lists, or interleaved)
+   so 20+ nested levels cannot push letter words off a phone screen, and keep list
+   markers inside once indentation stops growing. */
+.vr-markdown[data-untrusted-markdown] :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol),
+.vr-markdown[data-untrusted-markdown] :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol) ol[data-ol-digits] {
+  padding-left: 0;
+}
+.vr-markdown[data-untrusted-markdown] :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol) blockquote {
+  border-left-width: 0;
+  margin: 0;
+  padding: 0;
+}
+.vr-markdown[data-untrusted-markdown] :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(blockquote, ul, ol) :is(ul, ol) {
+  list-style-position: inside;
+}
 
 /* Compact inline-ish markdown for inbox previews: inherit the host row's small
    font-size + color, collapse block spacing, and tame headings / code blocks so
@@ -2071,6 +2092,7 @@ html[data-dragging] * {
 /* Bot avatars: `--bot-hue` is set per avatar; the theme supplies the rest. */
 .bot-avatar-emoji {
   background: hsl(var(--bot-hue) var(--bot-emoji-well-saturation) var(--bot-emoji-well-lightness));
+  color: hsl(var(--bot-hue) 68% var(--bot-emoji-ink-lightness));
 }
 .bot-avatar-initial {
   background: hsl(var(--bot-hue) var(--bot-initial-saturation) var(--bot-initial-lightness));

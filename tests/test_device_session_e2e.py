@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import base64
 from contextlib import suppress
 from dataclasses import replace
@@ -110,7 +111,7 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
         from core.speech_route import ENV
 
         request = replace(new_request("message.send", {
-            "message": arguments["message"], "address": "main", "queue": False,
+            "message": arguments["message"], "address": arguments.get("address", "main"), "queue": False,
             "no_reply": False, "speech_call": context.env[ENV], "operation_key": uuid4().hex,
         }), caller_env={"AVIBE_SESSION_ID": context.session_id})
         response = await handle_control_request(controller, request.to_payload())
@@ -249,7 +250,7 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
             controller.vibe_agent_store.close()
 
 
-async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runtime):
+async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runtime, monkeypatch):
     """Voice waiting ends; real admitted work completes and publishes its committed Web row once."""
     from avibe_device import v2_service
     from avibe_device.codec import Codec
@@ -316,6 +317,69 @@ async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runti
             runtime.release.set()
             await asyncio.wait_for(runtime.finished.wait(), 8)
             await _until(lambda: runtime.session_id not in runtime.controller.session_turns.in_flight, "Session terminal")
+            # A new managed listener and owner recover the committed reply
+            # without another transcript, even if no completion tick survived.
+            child = listeners._launches[voicebox_settings.DEFAULT_MODEL][1]
+            await asyncio.to_thread(v2_service.stop, root)
+            await asyncio.to_thread(child.wait, timeout=5)
+            from core.handlers.device_session import DeviceSessions
+            previous_owner = runtime.controller.device_sessions
+            runtime.controller.device_sessions = DeviceSessions(runtime.controller, listeners, previous_owner.wakes)
+            restarted = await listeners.ensure_async(voicebox_settings.DEFAULT_MODEL)
+            assert restarted.launch_id != launch.launch_id
+            address = v2_service.status(root)["listener"]
+            base = f'https://127.0.0.1:{address["port"]}/device/v2'
+            from tests.test_device_host_compatibility import _drain
+
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                await ws.send_json({"type": "hello", "version": 2, "features": {"avibe_voice": 1}, "audio_params": AUDIO})
+                hello = await ws.receive_json(timeout=8)
+                await ws.send_json({"type": "listen", "state": "detect", "protocol_version": 1,
+                                    "route_revision": 4, "wakeword_id": "xiaowai-xiaowai", "session_id": hello["session_id"]})
+                start = await ws.receive_json(timeout=8)
+                assert start["type"] == "listen" and start["state"] == "start"
+                await ws.send_json(start)
+                stop = await ws.receive_json(timeout=8)
+                assert stop == {**start, "state": "stop"}
+                await ws.send_json(stop)
+                # Exercise the actual signed connection's drain IPC while a
+                # second connection owns SQLite's writer. Only release it in
+                # the retry gap after BEGIN IMMEDIATE returned SQLITE_BUSY.
+                import threading
+                import time
+                from core.handlers import device_session
+
+                loop = asyncio.get_running_loop()
+                busy, resume = asyncio.Event(), threading.Event()
+                def pause(seconds):
+                    loop.call_soon_threadsafe(busy.set)
+                    assert resume.wait(5)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(device_session, "time", SimpleNamespace(
+                        time=time.time, monotonic=time.monotonic, monotonic_ns=time.monotonic_ns, sleep=pause))
+                    blocker = runtime.engine.connect()
+                    blocker.exec_driver_sql("BEGIN IMMEDIATE")
+                    draining = asyncio.create_task(_drain(ws))
+                    waiting = asyncio.create_task(busy.wait())
+                    try:
+                        done, _ = await asyncio.wait({draining, waiting}, timeout=8, return_when=asyncio.FIRST_COMPLETED)
+                        if draining in done:
+                            await draining
+                        assert waiting in done and not draining.done()
+                        blocker.rollback()
+                        resume.set()
+                        following = await asyncio.wait_for(draining, 8)
+                    finally:
+                        resume.set()
+                        blocker.rollback()
+                        blocker.close()
+                        waiting.cancel()
+                        draining.cancel()
+                        await asyncio.gather(waiting, draining, return_exceptions=True)
+                assert following["request_id"] != start["request_id"]
+                assert runtime.speech_texts[-1] == ANSWER
+                await ws.close()
         assert runtime.effect.read_text(encoding="utf-8") == "已完成"
         assert len(runtime.tool.calls) == 1
         with runtime.engine.connect() as conn:
@@ -343,6 +407,11 @@ async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runti
         rows = await runtime.harness.context_rows()
         assert [row.kind for row in rows] == ["input", "response", "tool_result", "response", "tool_result", "response"]
         assert len(runtime.speech_receipts) == 1
+        from storage.models import state_meta
+        with runtime.engine.connect() as conn:
+            raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == voice_hardware_setting.PENDING_KEY))
+        [entry] = json.loads(raw)["requests"].values()
+        assert list(entry["settled"]) == [replies[0]["id"]]
         from core.speech import spoken
         with runtime.engine.connect() as conn:
             [committed] = spoken(conn, turn["id"])

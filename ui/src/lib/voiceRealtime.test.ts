@@ -107,6 +107,36 @@ describe('voice realtime client protocol', () => {
     });
   });
 
+  it('sends nothing, neither context nor buffered audio, once aborted while the socket was opening', async () => {
+    vi.stubGlobal('WebSocket', { OPEN: 1, CLOSED: 3 });
+    const sockets = [new FakeSocket(), new FakeSocket()];
+    // Aborted before the socket is handed over, and before it opens.
+    for (const [index, socket] of sockets.entries()) {
+      let hand!: () => void;
+      const session = new VoiceRealtimeSession({
+        before: 'draft',
+        after: '',
+        openSocket: () => new Promise((resolve) => {
+          hand = () => resolve({ socket: socket as unknown as WebSocket, capabilities: [] });
+        }),
+      });
+      const started = session.start().catch((error: unknown) => error);
+      session.sendPcm(new Int16Array([1, 2]));
+      if (index === 1) {
+        hand();
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      session.abort();
+      hand();
+      await Promise.resolve();
+      socket.open();
+      await expect(started).resolves.toBeInstanceOf(Error);
+      expect(socket.sent).toEqual([]);
+      expect(socket.readyState).not.toBe(0);
+    }
+  });
+
   it('preserves a socket failure that happens before finish', async () => {
     vi.stubGlobal('WebSocket', { OPEN: 1 });
     const socket = new FakeSocket();

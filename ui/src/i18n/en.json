@@ -4268,7 +4268,7 @@
         "title": "Voice hardware",
         "summary": "Talk to an AI partner using voice-enabled hardware.",
         "subtitle": "Pair a voice-capable hardware device with this computer and talk with an AI partner through it.",
-        "recordingNote": "Once it is on, what you say to it is recorded and goes through avibe.bot to a speech provider (Alibaba Cloud); what it reads aloud is made there too, and may include Health data you asked about.",
+        "recordingNote": "Once it is on, what you say to it is recorded and goes through avibe.bot to a speech provider (Alibaba Cloud); what it reads aloud is made there too, and may include your Health data.",
         "pair": {
           "title": "Pair a device",
           "descriptionOn": "Once the voice hardware is online it shows six digits on its screen. Type them here and it is bound.",
@@ -11121,7 +11121,14 @@
         "leftWhy": "There were too many files, or they were too large.",
         "moreLeft_one": "{{count}} more left behind",
         "moreLeft_other": "{{count}} more left behind",
-        "stranger": "Not in your contacts: its letters wake no Bot and do not notify you."
+        "stranger": "Not in your contacts: its letters wake no Bot and do not notify you.",
+        "fold": "Fold {{name}}’s letter",
+        "unfold": "Unfold {{name}}’s letter",
+        "openCard": "Open {{name}}’s card",
+        "senderDetails": "Address for {{name}}",
+        "imageTapToLoad": "Image. Tap to load it",
+        "imageLoadFailed": "Could not load image",
+        "linkAddress": "({{url}})"
       },
       "send": {
         "send": "Send",

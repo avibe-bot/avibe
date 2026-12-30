@@ -469,21 +469,51 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
     if not isinstance(sessions, DeviceSessions):
         return _failure(controller, "device_voice_unavailable", "unavailable")
     try:
-        await run_sync(lambda: sessions.listeners.verify_peer(peer))
+        launch = await run_sync(lambda: sessions.listeners.verify_peer(peer))
         if action == "status" and set(args) == {"action"}:
             from core.audio_asr import AudioAsrService
 
             payload = {"execution_policy": POLICY,
                        "asr_available": await run_sync(AudioAsrService(controller.config).is_available),
-                       "tts_available": "requires_cloud_capability"}
+                       "tts_available": "requires_cloud_capability", "idle_link": True}
         elif action == "open":
-            payload = await sessions.open(peer, args)
+            payload = await sessions.open(peer, args, launch=launch, deadline=request.deadline)
+        elif action == "idle_connected" and set(args) == {"action", "conversation_id"}:
+            await sessions.idle_connected(peer, args["conversation_id"])
+            payload = {}
+        elif action == "idle_wait" and set(args) == {"action", "conversation_id"}:
+            payload = {"refresh": await sessions.idle_wait(peer, args["conversation_id"])}
+        elif action in {"idle_begin", "idle_end"} and set(args) == {"action", "conversation_id"}:
+            await sessions.idle_transition(peer, args["conversation_id"], idle=action == "idle_end")
+            payload = {}
+        elif action == "idle_status" and set(args) == {"action", "conversation_id", "allow_offer"}:
+            if type(args["allow_offer"]) is not bool:
+                raise ValueError("invalid_device_request")
+            payload = await sessions.idle_status(peer, args["conversation_id"], allow_offer=args["allow_offer"])
+        elif action == "idle_validate" and set(args) == {"action", "conversation_id", "request_id"}:
+            payload = {"valid": await sessions.idle_validate(peer, args["conversation_id"], args["request_id"])}
+        elif action == "idle_validate" and set(args) == {"action", "conversation_id", "request_id", "allow_notice"}:
+            if type(args["allow_notice"]) is not bool:
+                raise ValueError("invalid_device_request")
+            payload = await sessions.idle_notify_authorize(peer, args["conversation_id"], args["request_id"],
+                                                          args["allow_notice"])
+        elif action == "idle_retry" and set(args) == {"action", "conversation_id", "request_id"}:
+            payload = {"notify_id": await sessions.idle_retry(peer, args["conversation_id"], args["request_id"])}
+        elif action == "idle_release" and set(args) == {"action", "conversation_id", "request_id", "retire"}:
+            if type(args["retire"]) is not bool:
+                raise ValueError("invalid_device_request")
+            await sessions.idle_release(peer, args["conversation_id"], args["request_id"], retire=args["retire"])
+            payload = {}
         elif action == "close" and set(args) == {"action", "conversation_id"}:
             await sessions.close(peer, args["conversation_id"])
             payload = {}
+        elif action == "close_epoch" and set(args) == {"action", "device_id", "generation", "counter", "epoch", "open_until"}:
+            await sessions.close_epoch(peer, args["device_id"], args["generation"], args["counter"],
+                                       args["epoch"], args["open_until"], launch=launch)
+            payload = {}
         elif action == "close_device" and set(args) == {"action", "device_id"}:
             for cid, conversation in list(sessions.conversations.items()):
-                if conversation.binding.binding_id == args["device_id"]:
+                if conversation.epoch is None and conversation.binding.binding_id == args["device_id"]:
                     await sessions.close(peer, cid)
             payload = {}
         elif (action == "transcribe"
@@ -518,14 +548,19 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             payload = await sessions.answer(peer, args["conversation_id"], args["request_id"], args["text"], emit, deadline=request.deadline)
         elif (action == "playback"
               and set(args) in ({"action", "conversation_id", "request_id", "segment_ids"},
-                                {"action", "conversation_id", "request_id", "segment_ids", "phase"})):
-            await sessions.playback(peer, args["conversation_id"], args["request_id"], args["segment_ids"],
-                                    phase=args.get("phase", "drained"))
-            payload = {}
+                                {"action", "conversation_id", "request_id", "segment_ids", "phase"},
+                                {"action", "conversation_id", "request_id", "segment_ids", "phase", "playback_id"})):
+            phase = args.get("phase", "drained")
+            accepted = await sessions.playback(peer, args["conversation_id"], args["request_id"], args["segment_ids"],
+                                    phase=phase, deadline=request.deadline, playback_id=args.get("playback_id"))
+            if phase == "started":
+                payload = {"check_first_frame": True} if accepted else {}
+            else:
+                payload = {"result_settled": True} if accepted and args.get("playback_id") is not None else {}
         elif action == "playback_unavailable" and set(args) == {
                 "action", "conversation_id", "request_id", "segment_ids", "reason"}:
             await sessions.playback_unavailable(peer, args["conversation_id"], args["request_id"],
-                                                args["segment_ids"], args["reason"])
+                                                args["segment_ids"], args["reason"], deadline=request.deadline)
             payload = {}
         else:
             raise ValueError("invalid_device_request")

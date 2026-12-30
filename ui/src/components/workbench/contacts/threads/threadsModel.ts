@@ -7,8 +7,9 @@ import type { LargeFile, LetterFile } from '@/components/workbench/letters/lette
 import type { QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { formatBytes } from '@/lib/formatBytes';
+import { stripInvisibleSigns } from '@/lib/letterReading';
 
-import { sanitizeDisplayText, sanitizeStrangerName } from '../friendsModel';
+import { sanitizeStrangerName } from '../friendsModel';
 
 /** Who stands on the other side of a letter. A name a stranger gave itself is its own claim. */
 export interface MailParty {
@@ -107,6 +108,8 @@ export interface MailLetter {
   /** The other side of THIS letter: its writer, or whom ours is written to. */
   who: MailParty;
   text: string;
+  /** First words for the folded row, with Markdown already removed by the server when formatted. */
+  preview?: string;
   /** Formatted HTML of an outgoing ordinary mail, made once on this Avibe; rendered without re-parsing Markdown. */
   html?: string;
   files: LetterFile[];
@@ -197,7 +200,7 @@ export interface MailThread extends ThreadFacts {
   addable?: boolean;
 }
 
-const oneLine = (raw: string) => sanitizeDisplayText(raw).replace(/\s+/g, ' ').trim();
+const oneLine = (raw: string) => stripInvisibleSigns(raw).replace(/\s+/g, ' ').trim();
 
 export const partyName = (who: MailParty) => (who.name && sanitizeStrangerName(who.name).trim()) || who.address;
 
@@ -211,7 +214,7 @@ export function threadPeople(thread: MailThread): MailParty[] {
   return [...seen.values()];
 }
 
-export const firstWords = (letter: { text: string }) => oneLine(letter.text);
+export const firstWords = (letter: { text: string; preview?: string }) => oneLine(letter.preview ?? letter.text);
 
 /** Names one after another, joined as the reader's language joins them. */
 export const nameList = (names: readonly string[], language: string) => new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(names);

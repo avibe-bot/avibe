@@ -295,7 +295,7 @@ describe('voice hardware settings', () => {
     routeApi({ [`GET ${BASE}`]: () => answer(status) });
     await renderPage('owner');
     const press = await screen.findByRole(role, { name });
-    const note = screen.getByText(/what you say to it is recorded and goes through avibe\.bot to a speech provider .* may include Health data you asked about/);
+    const note = screen.getByText(/what you say to it is recorded and goes through avibe\.bot to a speech provider .* may include your Health data/);
     expect(note.compareDocumentPosition(press) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 

@@ -49,6 +49,7 @@ capability:
     - tests/test_model_hub_retry_lifecycle.py
     - tests/test_model_hub_streamed_overload.py
     - tests/test_model_hub_streamed_transport.py
+    - tests/test_model_hub_dropped_stream.py
     - tests/test_model_hub_streamed_overload_lifecycle.py
     - tests/test_model_hub_recovery_evidence.py
     - tests/test_model_hub_progress.py
@@ -835,6 +836,21 @@ scenarios:
       - tests/test_model_hub_streamed_transport.py::test_replacement_streams_live_and_cannot_replay_again
       - tests/test_model_hub_streamed_transport.py::test_replacement_refusal_settles_source_without_another_send
       - tests/test_model_hub_streamed_transport.py::test_stop_before_replacement_admission
+  - id: MH-RETRY-DROP-001
+    name: A stream that closes without an ending rests its Source as a lost connection, not as an outage
+    status: covered
+    kind: recovery
+    layer: unit
+    test:
+      - tests/test_model_hub_dropped_stream.py::test_a_dropped_answer_never_rests_its_source
+      - tests/test_model_hub_dropped_stream.py::test_a_source_that_cuts_every_answer_gives_way_to_a_backup
+      - tests/test_model_hub_dropped_stream.py::test_a_backup_that_cannot_answer_brings_no_wait_back
+      - tests/test_model_hub_dropped_stream.py::test_a_dropped_answer_does_not_hold_the_other_chats
+      - tests/test_model_hub_dropped_stream.py::test_a_drop_before_output_waits_like_a_lost_connection
+      - tests/test_model_hub_dropped_stream.py::test_a_verdict_of_the_provider_keeps_its_rest
+      - tests/test_model_hub_dropped_stream.py::test_a_refusal_with_the_code_follows_its_status
+      - tests/test_model_hub_dropped_stream.py::test_only_the_engines_own_report_is_a_lost_connection
+      - tests/test_model_hub_dropped_stream.py::test_a_whole_answer_that_is_an_error_is_no_stream
   - id: MH-RETRY-OVERLOAD-001
     name: Exact Responses overload discards the first body and replays once with independent accounting
     status: covered

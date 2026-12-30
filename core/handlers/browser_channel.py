@@ -313,7 +313,10 @@ class BrowserChannel:
                 return
             connection.admission = replace(admission, account=replace(grant, authority=authority, checked_at=checked_at))
             connection.authority_paused = False
-            connection.deferred_hold_id = None
+            # The stream can park a read while this writer waits. Consume only
+            # the custody check requested before the write, not a later one.
+            if deferred:
+                connection.deferred_hold_id = None
             if row is not None:
                 if row["ended_reason"]:
                     self._clear_ended_grant(connection, row)

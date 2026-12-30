@@ -359,17 +359,30 @@ async def test_responses_stream_with_zero_bytes_is_a_failed_turn(tmp_path, monke
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 async def test_upstream_drop_mid_stream_is_not_a_clean_completion(tmp_path, monkeypatch, protocol) -> None:
+    healthy = await _healthy(protocol)
+    calls = 0
+
     async def handler(request, body):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return await healthy(request, body)
         return await _stream(request, _partial_frames(protocol), close="abort")
 
     async with _through_engine(tmp_path, monkeypatch, protocol, handler) as harness:
         url, body = _frontend_request(protocol, harness.hop, stream=True)
         observed = await _post(url, harness.hop, body)
         outcome = await harness.outcome()
+        harness.hop = await harness.router.resolve_hop("menu-alias", process_scope="vibey:wire", turn_id=_TURN + "-2")
+        url, body = _frontend_request(protocol, harness.hop, stream=True)
+        following = await _post(url, harness.hop, body)
     _record(tmp_path, {"protocol": protocol, "observed": observed, "tail": _frames(observed["raw"])[-3:],
-                       "outcome": outcome})
+                       "outcome": outcome,
+                       "next_request": {key: following[key] for key in ("status", "seconds", "transport_error")}})
     assert "partial" in observed["raw"]
     assert outcome["provenance_outcome"] != "served", outcome
+    # One lost connection never rests the Source, so the next request goes out at once.
+    assert following["status"] == 200 and following["seconds"] < 10, following
     if protocol == "openai_responses":
         # The in-stream shape of an incomplete Codex Responses stream (the
         # astra-style drop) is what Vibey's retry policy keys on.
@@ -425,7 +438,7 @@ async def test_chat_stream_terminal_depends_on_finish_reason(tmp_path, monkeypat
         assert "[DONE]" not in tail, tail
         assert any("error" in frame for frame in _json_frames(observed["raw"])), tail
         assert outcome["provenance_outcome"] != "served", outcome
-    assert following["status"] == 200, following
+    assert following["status"] == 200 and following["seconds"] < 10, following
 
 
 @pytest.mark.parametrize(("vendor", "encrypted"), [("custom", _ENCRYPTED), ("xai", _XAI_ENCRYPTED)],

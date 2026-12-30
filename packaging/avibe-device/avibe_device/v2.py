@@ -29,6 +29,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import continuity
+
 PROTOCOL = "avibe-device-v2"
 CODE_SECONDS = 300
 REQUEST_SECONDS = 1800
@@ -218,7 +220,7 @@ def descriptor(host: str, port: int, fingerprint: str) -> str:
     return f"https://{host}:{port}/device/v2#{fingerprint}"
 
 
-def _atomic_write(path: Path, data: bytes, mode: int) -> None:
+def _atomic_write(path: Path, data: bytes, mode: int, *, witness: bool = False, cancelled=None) -> None:
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
         os.fchmod(fd, mode)
@@ -226,10 +228,17 @@ def _atomic_write(path: Path, data: bytes, mode: int) -> None:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(name, path)
         dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
+            slot = continuity.stage(path, name, dirfd) if witness else None
+            if cancelled is not None and cancelled.is_set():
+                if slot is not None:
+                    slot.unlink(missing_ok=True)
+                raise PairingError("listener_cancelled")
+            os.replace(name, path)
             os.fsync(dirfd)
+            if witness:
+                continuity.prune(path, slot)
         finally:
             os.close(dirfd)
     finally:
@@ -329,8 +338,12 @@ class Store:
             raise PairingError("state_unavailable")  # Identity lost or replaced.
         return row
 
-    def _write(self, row: dict) -> None:
-        _atomic_write(self.path, json.dumps(row, sort_keys=True).encode(), 0o600)
+    def _write(self, row: dict, *, cancelled=None) -> None:
+        witness = continuity.prepare(self.path, row)
+        _atomic_write(self.path, json.dumps(row, sort_keys=True).encode(), 0o600, witness=witness,
+                      **({"cancelled": cancelled} if cancelled is not None else {}))
+        if not witness:
+            continuity.prune(self.path, None)
 
     def initialize(self, identity: "Identity") -> str:
         """Listener start, under its lease: create or verify state and identity, crash-consistently.
@@ -367,6 +380,7 @@ class Store:
             identity.key_path.unlink(missing_ok=True)
             identity.cert_path.unlink(missing_ok=True)
             self.path.unlink(missing_ok=True)
+            continuity.prune(self.path, None)
 
     def _code_hash(self, row: dict, request_id: str, code: str) -> str:
         return hmac.new(bytes.fromhex(row["pepper"]), f"{request_id}:{code}".encode(), "sha256").hexdigest()
@@ -462,13 +476,44 @@ class Store:
             if binding.get("confirmed_at") is None:
                 binding["confirmed_at"] = now
             self._write(row)
-            return {"binding_id": binding["binding_id"], "generation": row["generation"], "bot": binding["bot"]}
+            return {"binding_id": binding["binding_id"], "generation": row["generation"], "bot": binding["bot"],
+                    "counter": counter}
 
-    def active(self, binding_id: str, generation: int) -> bool:
+    def activate(self, admitted: dict, epoch: str) -> None:
+        """Only a validated handshake acquires publication rights."""
+        with self._locked():
+            self._activate_locked(admitted, epoch)
+
+    def _activate_locked(self, admitted: dict, epoch: str, *, cancelled=None) -> None:
+        """Also used by the managed owner, under the same flock as its drain."""
+        row = self._read()
+        binding = row["binding"]
+        counter = admitted["counter"]
+        if (not binding or binding["binding_id"] != admitted["binding_id"]
+                or row["generation"] != admitted["generation"] or binding["bot"] != admitted["bot"]
+                or type(counter) is not int or not 0 < counter <= binding["counter"]
+                or not isinstance(epoch, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", epoch)):
+            raise PairingError("binding_changed")
+        owner = binding.get("connection", {})
+        prior = owner.get("counter", 0) if isinstance(owner, dict) else None
+        if type(prior) is not int or not 0 <= prior <= binding["counter"]:
+            # A damaged optional owner can only be replaced by the newest
+            # signed admission. Older, delayed candidates cannot acquire it.
+            if counter != binding["counter"]:
+                raise PairingError("unauthorized")
+        elif counter <= prior:
+            raise PairingError("unauthorized")
+        binding["connection"] = {"counter": counter, "epoch": epoch}
+        self._write(row, cancelled=cancelled)
+
+    def active(self, binding_id: str, generation: int, epoch: str | None = None, *, bot: str | None = None) -> bool:
         with self._locked():
             row = self._read()
-        binding = row["binding"]
-        return bool(binding and binding["binding_id"] == binding_id and row["generation"] == generation)
+            binding = row["binding"]
+            owner = binding.get("connection") if binding else None
+            return bool(binding and binding["binding_id"] == binding_id and row["generation"] == generation
+                        and (bot is None or binding["bot"] == bot)
+                        and (epoch is None or isinstance(owner, dict) and owner.get("epoch") == epoch))
 
     # Owner side (called only after the host verified instance-Owner admission) ---------------
 
@@ -530,7 +575,12 @@ class Store:
             row = self._read()
             if row["binding"] is None:
                 raise PairingError("pair_device_first")
-            row["binding"]["bot"] = bot
+            binding = row["binding"]
+            if binding["bot"] != bot:
+                # Retarget invalidates the active epoch and every previously
+                # authenticated candidate, even for an A -> B -> A sequence.
+                binding["connection"] = {"counter": binding["counter"], "epoch": None}
+                binding["bot"] = bot
             self._write(row)
             return self._project(row)
 
@@ -557,12 +607,24 @@ class BindingGate:
         self.binding_id = admitted["binding_id"]
         self.generation = admitted["generation"]
         self.bot = admitted["bot"]
+        self.admitted = admitted
+        self.epoch = None
 
     def read(self) -> dict:
         return {"bot": self.bot, "binding_id": self.binding_id, "generation": self.generation}
 
+    def activate(self, epoch: str) -> None:
+        self.store.activate(self.admitted, epoch)
+        self.epoch = epoch
+
+    def adopt(self, epoch: str) -> None:
+        """The managed Controller already acquired this epoch in its owner step."""
+        if not self.store.active(self.binding_id, self.generation, epoch, bot=self.bot):
+            raise PairingError("binding_changed")
+        self.epoch = epoch
+
     def active(self, generation: int) -> bool:
-        return generation == self.generation and self.store.active(self.binding_id, generation)
+        return generation == self.generation and self.store.active(self.binding_id, generation, self.epoch, bot=self.bot)
 
     def accepts(self, device_id: str, authorization: str, *, generation: int | None = None) -> bool:
         return device_id == self.binding_id and self.active(self.generation if generation is None else generation)

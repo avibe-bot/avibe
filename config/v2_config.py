@@ -2080,6 +2080,11 @@ class RuntimeConfig:
     agent_events_trace_retention_days: int = 30
     skill_observability_enabled: bool = True
     computer_use_desktop_enabled: bool = False
+    # Voice hardware reads these optional preferences defensively. A malformed
+    # value disables proactive audio without preventing configuration loading.
+    voice_hardware_timezone: Optional[str] = None
+    voice_hardware_quiet_start: str = "22:00"
+    voice_hardware_quiet_end: str = "08:00"
 
     def __post_init__(self) -> None:
         if not isinstance(self.skill_observability_enabled, bool):
@@ -5453,6 +5458,9 @@ class V2Config:
                 "agent_events_trace_retention_days": self.runtime.agent_events_trace_retention_days,
                 "skill_observability_enabled": self.runtime.skill_observability_enabled,
                 "computer_use_desktop_enabled": self.runtime.computer_use_desktop_enabled,
+                "voice_hardware_timezone": self.runtime.voice_hardware_timezone,
+                "voice_hardware_quiet_start": self.runtime.voice_hardware_quiet_start,
+                "voice_hardware_quiet_end": self.runtime.voice_hardware_quiet_end,
             },
             "agents": {
                 "opencode": self.agents.opencode.__dict__,
