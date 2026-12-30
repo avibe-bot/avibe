@@ -232,6 +232,23 @@ async def test_a_look_has_a_bound_however_much_was_written(talk, here, turn, mon
     assert work(look)[0] == 0 and work(page)[0] is True and (work(look)[1], work(page)[1]) <= (some[0] + 200, some[1] + 200)
 
 
+@pytest.mark.parametrize('between, asks', [(10, True), (400, False)])
+async def test_who_has_not_been_heard_to_the_end_is_not_asked_about(talk, here, turn, monkeypatch, between, asks):  # noqa: F811
+    """Behind so many words of others stands perhaps one of his that he stopped."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
+    monkeypatch.setattr(matters, 'PORTIONS', 3)
+    _say(owner, here, 'Which one was it?', 'first')
+    await takes(engine, wakes[-1], 'turn_first')
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) "
+                             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) SELECT 'theirs_' || printf('%05d', i), ?, 'avibe', 'user', 'user', 'user', 'x', '{}', ?, ?, ? FROM n",
+                             (between, here, json.dumps({'resource_user_context': {'sub': 'somebody'}}), *['9999-01-01T00:00:00.000000Z'] * 2))
+        assert len(matters.he_wrote_since(conn, datetime.now(timezone.utc) + timedelta(seconds=2))) == asks
+
+
 async def test_two_who_wait_for_the_same_message_wait_each_for_its_own_person(talk, here, turn, management_http):  # noqa: F811
     engine, owner, wakes = talk
     row, ref = await _one(talk, here, turn)
@@ -278,9 +295,11 @@ async def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
     with engine.begin() as conn:
         event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, parameters, *_: asked.append((statement, parameters)))
         matters.he_wrote_since(conn, datetime.now(timezone.utc))
+        matters.he_wrote_since(conn, datetime.now(timezone.utc), PERSON)
         conn.execute(text(matters.ROWS_OF_A_ROOM), dict(room='r', at='a', last='z', heard='topic:')).all()
         plans = [[row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)] for statement, parameters in list(asked)]
-    waiting, words = plans
+    waiting, its, words = plans
+    assert 'SEARCH w USING INDEX sqlite_autoindex_session_waits_1 (session_id=?)' in its, its
     assert not [step for step in waiting + words if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN h') and ' e VIRTUAL TABLE' not in step], plans
     assert any('SEARCH r USING INDEX sqlite_autoindex_runtime_records_1 (id=?)' in step for step in waiting), waiting
     assert any('ix_messages_session_type_created_id (session_id=? AND type=? AND (created_at,id)>(?,?))' in step for step in words), words

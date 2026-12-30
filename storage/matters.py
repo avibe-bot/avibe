@@ -571,13 +571,13 @@ ROWS_OF_A_ROOM = (
 IN_THE_QUEUE = timedelta(hours=1)
 
 
-def _his_words(conn: Connection, wait: Mapping[str, Any], *, since: str = "") -> Iterator[Mapping[str, Any]]:
+def _his_words(conn: Connection, wait: Mapping[str, Any], *, since: str = "") -> Iterator[Mapping[str, Any] | None]:
     """What the person for whom this wait was written has said since in the room of its message, the oldest first, or only what was
     taken in after ``since``. An emoji is no word. What he says in a topic is remembered under the partner's own id too, and was
     not said in the main chat. A member's "yes" is not the owner's, wherever it stands, and what cannot be read is nobody's.
 
     Whoever asks stops where he knows enough, and nobody is compared twice: a person is dear to restore from his snapshot. Behind
-    thousands of rows his words are not looked for: then he counts as one who has not written."""
+    thousands of rows his words are not looked for: then the last thing given is None."""
     from storage.message_deliveries import admitted_authority
 
     said = conn.execute(sql("SELECT said.session_id, said.created_at FROM agent_messages a CROSS JOIN messages said ON said.id = a.room_message_id WHERE a.number = :n"),
@@ -600,6 +600,7 @@ def _his_words(conn: Connection, wait: Mapping[str, Any], *, since: str = "") ->
         if len(rows) < PORTION:
             return
         at, last = rows[-1]["created_at"], rows[-1]["id"]
+    yield None
 
 
 def _his_to_answer(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> dict[str, tuple[str, str]]:
@@ -636,9 +637,11 @@ _ASKED = "wait_asked:"
 #: Waits for the user's answer that stand, of Sessions that are there, and that were not asked about.
 WAITS_FOR_HIM = (
     "SELECT w.* FROM session_waits w CROSS JOIN agent_sessions s ON s.id = w.session_id LEFT JOIN agents a ON a.id = s.agent_id "
-    f"WHERE w.on_number IS NOT NULL AND w.came_with IS NULL AND w.heard IS NULL AND w.session_id = coalesce(:sid, w.session_id) AND {_THERE} "
+    f"WHERE w.on_number IS NOT NULL AND w.came_with IS NULL AND w.heard IS NULL AND {_THERE} "
     f"AND NOT EXISTS (SELECT 1 FROM runtime_records r WHERE r.id = '{_ASKED}' || w.session_id || ':' || w.key AND json_extract(r.payload_json, '$.since') = w.written_at) "
     "ORDER BY w.written_at, w.key")
+#: The same of one Session alone, for under the writer's lock.
+ITS_WAITS_FOR_HIM = WAITS_FOR_HIM.replace("WHERE ", "WHERE w.session_id = :sid AND ", 1)
 
 
 #: Whether one of these words was taken in by no Turn that has done its work: he stopped it, it failed, or it is still at it.
@@ -652,13 +655,15 @@ def he_wrote_since(conn: Connection, now: datetime, session_id: str | None = Non
     One that he stopped, or that failed, is no reason to go on: nobody is asked then. Nor where he has written more than a
     portion since: whoever has heard him so often needs no reminder. ``session_id``: of this one alone."""
     due, rested = [], (now - HIS_REST).isoformat()[:19]
-    for wait in conn.execute(sql(WAITS_FOR_HIM), {"sid": session_id}).mappings().all():
+    for wait in (conn.execute(sql(ITS_WAITS_FOR_HIM), {"sid": session_id}) if session_id else conn.execute(sql(WAITS_FOR_HIM))).mappings().all():
         words = _his_words(conn, wait, since=wait["written_at"])
         first = next(words, None)
         if first is None or first["heard_at"] > rested:
             continue
-        ids = [first["id"], *(row["id"] for row in islice(words, PORTION))]
-        if len(ids) <= PORTION and conn.execute(sql(NOT_DONE_WITH), {"ids": json.dumps(ids), "heard": TOPIC_INPUT}).first() is None:
+        more = list(islice(words, PORTION))
+        if len(more) == PORTION or None in more:  # There may be a word that was not looked at, and that one stopped.
+            continue
+        if conn.execute(sql(NOT_DONE_WITH), {"ids": json.dumps([row["id"] for row in (first, *more)]), "heard": TOPIC_INPUT}).first() is None:
             due.append(dict(wait))
     return due
 
