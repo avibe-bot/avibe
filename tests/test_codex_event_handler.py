@@ -821,6 +821,32 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         assert str(old_image.resolve()) not in result_text
         agent._maybe_backfill_session_title.assert_called_once_with(request, "thread-1")
 
+    async def test_where_nobody_reads_the_last_message_what_was_drawn_is_told_by_itself(self):
+        from core.closing_slip import DRAWN
+        from core.message_output import terminal_turn_output
+
+        for speaks, draws in ((True, True), (True, False), (False, True)):
+            with self.subTest(speaks=speaks, draws=draws), tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
+                agent = _StubAgent()
+                handler = CodexEventHandler(agent)
+                context = SimpleNamespace(platform_specific={"speaks_by_send": True} if speaks else {})
+                request = SimpleNamespace(base_session_id="session-1", context=context, started_at=0, output=terminal_turn_output())
+                agent._turn_registry.register_turn("turn-1", request)
+                agent._turn_registry.get_turn("turn-1").pending_assistant = ("Here it is.", "markdown")
+                thread_dir = Path(tmpdir) / "generated_images" / "thread-1"
+                thread_dir.mkdir(parents=True)
+                handler.snapshot_generated_images("thread-1", "session-1")
+                handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
+                if draws:
+                    (thread_dir / "cat.png").write_bytes(b"new")
+                await handler._on_turn_completed({"threadId": "thread-1", "turn": {"id": "turn-1", "status": "completed"}}, request)
+
+                link = f"![generated image]({(thread_dir / 'cat.png').resolve().as_uri()})"
+                [call] = agent.emit_result_message.await_args_list
+                assert call.args[1] == ("Here it is.\n\n" + link if draws else "Here it is.")
+                assert call.kwargs["request"].output.metadata == ({DRAWN: f"Generated image:\n\n{link}"} if speaks and draws else {})
+                assert call.kwargs["request"].output.completes_turn
+
     async def test_empty_success_result_falls_back_when_generated_image_path_is_reused(self):
         agent = _StubAgent()
         handler = CodexEventHandler(agent)

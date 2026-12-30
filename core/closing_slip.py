@@ -540,7 +540,9 @@ IN_VAIN = "in_vain"
 #: In the metadata of the output that ends a Turn of Vibey: its last text, which that output does not carry. Without it nothing is
 #: read: a refusal of the provider is no text of the Session.
 SAID = "last_text"
-#: Beside it: the Session may have been told in this very Turn that the person sees nothing (Vibey, whose Turn goes on for that one step).
+#: Beside it, of a program that draws by itself: links to the pictures of this Turn, with a line above them.
+DRAWN = "drawn"
+#: And: the Session may have been told in this very Turn that the person sees nothing (Vibey, whose Turn goes on for that one step).
 CAME_BACK = "came_back"
 #: A last message of so many characters says no more than the emoji the Session has put on his, or the card with his mail. Tried on 2026-12-28 with Claude Code
 #: (Opus 5.6, Sonnet 5.5) and Codex (GPT-6.3), 475 Turns: behind an emoji it had 71 at most, and the line, 27 times, brought no
@@ -889,25 +891,54 @@ def _before_and_after_the_line(conn: Connection, session_id: str, turn_id: str, 
     return words_left(conn, session_id, said, slip=slip), words_left(conn, session_id, first or "", slip=slip), None, origin["id"]
 
 
-def bring_out(engine: Engine, session_id: str, turn_id: str, said: str) -> Mapping[str, Any] | None:
-    """He is shown them, as an ordinary message where he asked, and once. The row, where a chat app has yet to be told."""
+#: A picture in the words of a message, as it was written and as a page has it.
+_PICTURE = re.compile(r"!\[[^\]]*\]\((?:file://|/api/media/)")
+
+
+def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: str) -> Unsaid | None:
+    """PICTURES a program has drawn by itself hang on its last message, which nobody reads. Where a person waits and was told
+    nothing, he has that message as he would always have had it: the pictures say to whom it speaks. Else they follow what the
+    Session has said, there where it said it, unless it has shown one itself."""
+    from core.speech import spoken
+    from storage import turn_speech
+    from storage.message_revisions import work_of
+
+    if turn_speech.chat_app(conn, session_id):  # As in ``unsaid``.
+        return None
+    waits, heard = lost(conn, turn_id, True)
+    if waits:
+        words = words_left(conn, session_id, said, slip=_facts(conn, turn_id).get("slip") is True)
+        return Unsaid(words or drawn, *_among_fewest(conn, session_id, work_of(conn, turn_id), heard), place=None)
+    if told := [word for word in spoken(conn, turn_id) if word.kind != "session"]:
+        rows = conn.execute(sql("SELECT content_text FROM messages WHERE id IN (SELECT value FROM json_each(:ids))"), {"ids": json.dumps([word.message_id for word in told])})
+        if any(_PICTURE.search(text or "") for text in rows.scalars()):
+            return None
+        return Unsaid(drawn, told[-1].ref.rpartition("/")[0], None, told[-1].kind == "app", place=None)
+    return None
+
+
+def bring_out(engine: Engine, session_id: str, turn_id: str, said: str, drawn: str | None = None) -> Mapping[str, Any] | None:
+    """He is shown what nobody has said to him, as an ordinary message where he asked, and once. Its row."""
     from core import speech
     from core.workbench_media import prepare_reply_media
     from storage.agent_session_rows import reserve_write_lock
     from storage.background_turn_runs import run_update_event_transaction
 
+    def look(conn: Connection) -> Unsaid | None:
+        return drawn and undrawn(conn, session_id, turn_id, said, drawn) or unsaid(conn, session_id, turn_id, said)
+
     with engine.connect() as conn:  # Nearly no Turn has any, and none takes the writer's lock for that.
-        found = unsaid(conn, session_id, turn_id, said)
+        found = look(conn)
     if not found:
         return None
     prepared = prepare_reply_media(found.words)
     with run_update_event_transaction(engine) as conn:
         reserve_write_lock(conn)
-        if unsaid(conn, session_id, turn_id, said) != found:
+        if look(conn) != found:
             return None
         row = speech.bring_out(conn, session_id, turn_id, found, prepared=prepared)
     logger.warning("The last words of Turn=%s were shown: the model did not send them", turn_id)
-    return row if row.get(speech.TO_CARRY) else None
+    return row
 
 
 def beside_a_step(engine: Engine, session_id: str, turn_id: str, said: str, *, authority: Mapping[str, Any] | None = None) -> str:

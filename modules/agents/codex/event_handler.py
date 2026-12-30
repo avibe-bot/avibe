@@ -11,12 +11,14 @@ import os
 import re
 import tempfile
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Collection, Mapping
 
 from vibe.i18n import t as i18n_t
 from core.agent_output import Narration, Reply, ToolActivity, emit_output
 from core.backend_failure import emit_backend_failure
+from core.closing_slip import DRAWN
 from core.message_output import MessageOutput
 from core.citations import (
     CitationBundle,
@@ -277,7 +279,12 @@ class CodexEventHandler:
         pending_text, citations = await self._register_citations(
             pending_text, params, tracked_request
         )
-        result_text = self._append_generated_images(pending_text, params, tracked_request)
+        drawn = self._generated_images(params, tracked_request)
+        result_text = self._append_generated_images(pending_text, drawn, tracked_request)
+        if drawn and (getattr(tracked_request.context, "platform_specific", None) or {}).get("speaks_by_send") is True:
+            # Nobody reads that text there. What was drawn is shown all the same (``core.closing_slip``).
+            output = tracked_request.output
+            tracked_request.output = replace(output, metadata={**output.metadata, DRAWN: self._append_generated_images(None, drawn, tracked_request)})
         self._agent._turn_registry.pop_turn(turn_id)
         if pending and (pending[0] or "").strip():
             _, pending_parse_mode = pending
@@ -776,27 +783,22 @@ class CodexEventHandler:
             return error.get("message", "Unknown error")
         return str(error)
 
-    def _append_generated_images(
-        self,
-        text: str | None,
-        params: dict[str, Any],
-        request: AgentRequest,
-    ) -> str | None:
+    def _generated_images(self, params: dict[str, Any], request: AgentRequest) -> list[Path]:
+        """What this Turn has drawn, the oldest first."""
         self._claim_generated_image_snapshot(params, request)
         turn_id = self._extract_turn_id(params)
-        if not turn_id:
-            return text
-
-        snapshot = self._image_snapshots_by_turn.pop(turn_id, None)
+        snapshot = self._image_snapshots_by_turn.pop(turn_id, None) if turn_id else None
         if snapshot is None:
-            return text
+            return []
         thread_id, before = snapshot
 
         current = self._list_generated_images(thread_id)
-        generated = sorted(
+        return sorted(
             (path for path, signature in current.items() if before.get(path) != signature),
             key=lambda path: current[path][0],
         )
+
+    def _append_generated_images(self, text: str | None, generated: list[Path], request: AgentRequest) -> str | None:
         if not generated:
             return text
 
