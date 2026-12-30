@@ -16,8 +16,13 @@ import { seenChats, useSeenChat } from '../../lib/seenChats';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => ({}) }));
+/** The dots on the partners' avatars. */
+const dots = vi.hoisted(() => ({} as Record<string, string>));
 vi.mock('../../context/BotsContext', () => ({
-  useBots: () => ({ botForSession: () => undefined, botForHandle: () => undefined, displayName: () => '' }),
+  useBots: () => ({
+    botForSession: () => undefined, botForHandle: (handle: string) => (handle === 'ada' ? { handle, session_id: 'ses_ada' } : undefined),
+    displayName: () => '', statusBySession: dots,
+  }),
 }));
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../context/WindowManagerContext')>()),
@@ -99,6 +104,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   seenChats.clear();
+  delete dots.ses_ada;
   vi.unstubAllGlobals();
   Element.prototype.animate = animate;
   Reflect.deleteProperty(Element.prototype, 'getAnimations');
@@ -195,10 +201,13 @@ describe('the eyes on the last message of his that the instance has', () => {
     expect(listed()).toBe(true);
     page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, working: true, seenLater: null });
     expect(listed()).toBe(false);
-    // A topic does not tell whether its partner works: that stands in the main chat.
-    const topic = { ...page.session, visibility: 'topic' as const };
-    page.show([his('one', 1, 2)], { session: topic, unreadHydrated: true, working: false });
-    expect(listed()).toBe(true);
+    // A topic does not tell whether its partner works: that stands in the main chat, and on its avatar.
+    for (const [dot, stands] of [[undefined, false], ['running', true], ['idle', false], ['failed', false]] as const) {
+      if (dot) dots.ses_ada = dot;
+      const topic = { ...page.session, visibility: 'topic' as const, partner: 'ada' };
+      page.show([his('one', 1, 2)], { session: topic, unreadHydrated: true, working: false });
+      expect([dot, listed()]).toEqual([dot, stands]);
+    }
   });
 
   describe('its pupils', () => {
@@ -235,12 +244,18 @@ describe('the eyes on the last message of his that the instance has', () => {
       expect(turned).toHaveLength(had);
     });
 
-    it('go round in a topic too, where nothing tells of its work', () => {
+    it('go round in a topic for as long as its partner has the dot of one at work', () => {
       const page = open([his('one', 1, 2)], { isLiveMessage: () => false });
       vi.advanceTimersByTime(60_000);
       expect(turned).toHaveLength(0);
-      page.show([his('one', 1, 2)], { session: { ...page.session, visibility: 'topic' } });
+      const topic = () => page.show([his('one', 1, 2)], { session: { ...page.session, visibility: 'topic', partner: 'ada' } });
+      dots.ses_ada = 'running';
+      topic();
       vi.advanceTimersByTime(3000);
+      expect(turned).toHaveLength(1);
+      dots.ses_ada = 'idle'; // As after a crash that took the Turn with it.
+      topic();
+      vi.advanceTimersByTime(60_000);
       expect(turned).toHaveLength(1);
     });
 
