@@ -46,9 +46,16 @@ def arrived(conn, uid: str, now: datetime) -> None:
 def wanted(conn, uid: str, ns: list[int], now: datetime) -> None:
     """Somebody asks. Of a stranger's program he hears why not (``states``)."""
     row = conn.execute(select(letters.c.enclosed, letters.c.stranger).where(letters.c.id == uid)).first()
-    there = {item["n"]: item for item in states(conn, uid, json.loads(row.enclosed), row.stranger) if item["state"] in ("waits", "no_room")} if row and row.enclosed else {}
-    if ns := [n for n in ns if n in there]:
+    there = {item["n"]: item for item in states(conn, uid, json.loads(row.enclosed), row.stranger)} if row and row.enclosed else {}
+    # One that waits for room is taken up at once when there is some, and otherwise keeps its time.
+    if ns := [n for n in ns if n in there and (there[n]["state"] == "waits" or there[n]["state"] == "no_room" and _missing(uid, there[n]) <= 0)]:
         mail_fetch.want(conn, uid, ns, now, AVIBES)
+
+
+def _missing(uid: str, item: dict) -> int:
+    """How many bytes are missing here for the rest of this file."""
+    ensure_private_directory(mail_files.root())
+    return item["size"] - mail_fetch._here(uid, item["n"]) + FREE - shutil.disk_usage(mail_files.root()).free
 
 
 def states(conn, uid: str, facts: dict, stranger: str | None) -> list[dict]:
@@ -100,9 +107,7 @@ class FromAvibes(LargeFiles):
             row = conn.execute(select(letters.c.quiet, letters.c.stranger).where(letters.c.id == uid)).first()
         if not row or row.quiet == "blocked" or row.stranger and program(item["name"]):
             raise Never()
-        ensure_private_directory(mail_files.root())
-        missing = item["size"] - mail_fetch._here(uid, item["n"]) + FREE - shutil.disk_usage(mail_files.root()).free
-        if missing > 0:
+        if (missing := _missing(uid, item)) > 0:
             raise Rests("no_room", 600, need=missing)
         super()._piece(uid, later, item)
 

@@ -224,6 +224,30 @@ def test_who_asks_again_does_not_wait_for_the_rest(down, small):
     assert down.states()["later"] == []
 
 
+def test_whoever_asks_every_few_seconds_wipes_nobodys_pause(down, small):
+    """`vibe inbox fetch` asks for all of them again and again while it waits."""
+    down.write(("film.mov", _data(9 * small)), ("report.pdf", _data(2 * small)))
+    down.room.free, down.up.gives = mail_comes_down.FREE + 3 * small, [Answer.UNKNOWN]
+    down.run()
+    assert len(down.up.gets) == 1 and [each["state"] for each in down.states()["later"]] == ["no_room", "coming"]
+
+    def asks():
+        with down.engine.begin() as conn:
+            mail_comes_down.wanted(conn, _came(down.up)[0].id, [0, 1], down.up.homes.relay.now)
+
+    for _ in range(10):
+        asks()
+        assert down.run() == 0 and len(down.up.gets) == 1
+        down.up.homes.relay.advance(2)
+    down.room.free = 1 << 40
+    asks()  # Now there is room: that one goes at once, and the other still has its own time.
+    down.run()
+    assert len(down.up.gets) == 10 and [each["name"] for each in down.states()["later"]] == ["report.pdf"]
+    down.up.homes.relay.advance(11)
+    down.run()
+    assert down.states()["later"] == []
+
+
 def test_without_room_until_the_end_it_says_why_it_is_gone(down, small):
     down.write(("a.bin", _data(small)))
     down.room.free = 0
