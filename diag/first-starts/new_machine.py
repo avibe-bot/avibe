@@ -26,6 +26,7 @@ plain = kit.Service.env
 s.env = lambda: {**plain(s), "HTTPS_PROXY": proxy, "https_proxy": proxy, "NO_PROXY": "127.0.0.1,localhost"}
 s.python(kit.SEED.replace("c.setup_completed = True", f"c.setup_completed = {HOW == 'api'}"))
 line.RATE[0] = int(LINE) * 125 if LINE.isdigit() else 0
+LIMIT_S = 560
 begin = time.monotonic()
 line.OFF_UNTIL[0] = begin + OFF
 at = lambda: round(time.monotonic() - begin, 1)  # noqa: E731
@@ -61,7 +62,7 @@ if HOW == "api":
     sent = at()
     s.say(chat, "CASE-M-FIRST")
     known = 0
-    while at() < sent + 900:
+    while at() < sent + LIMIT_S:
         rows = s.page(chat)
         for row in rows[known:]:
             print(f"{at():7} s  [{row['type']} / {row['author']}] {row.get('text')!r}; engine {health()}", flush=True)
@@ -69,7 +70,18 @@ if HOW == "api":
         if any("very first answer" in (r.get("text") or "") for r in rows):
             break
         time.sleep(1)
-    print("RESULT api", LINE, f"written at {sent} s,", f"answered at {at()} s" if at() < sent + 900 else "NOT ANSWERED within 900 s", flush=True)
+    if at() >= sent + LIMIT_S:
+        for row in s.rows("SELECT id, state, turn_id, error_code, substr(delivery_history_json,1,1500) h FROM message_deliveries ORDER BY rowid" if "error_code" in {c["name"] for c in s.rows("PRAGMA table_info(message_deliveries)")} else "SELECT id, state, turn_id, substr(delivery_history_json,1,1500) h FROM message_deliveries ORDER BY rowid"):
+            print("DELIVERY", json.dumps(row)[:1900], flush=True)
+        for row in s.rows("SELECT key, substr(value_json,1,400) v FROM state_meta WHERE key LIKE 'harness_outage%'"):
+            print("META", json.dumps(row), flush=True)
+        for row in s.rows("SELECT id, state, terminal_outcome, substr(terminal_evidence_json,1,900) e FROM session_turns ORDER BY rowid"):
+            print("TURN", json.dumps(row)[:1400], flush=True)
+        for path in sorted((s.home / "logs").glob("vibe*.log")):
+            for each in path.read_text(errors="replace").splitlines():
+                if any(w in each for w in ("odel Hub", "outage", "held", "model_hub_engine", "Traceback", "Error")):
+                    print("LOG", each[:330], flush=True)
+    print("RESULT api", LINE, f"written at {sent} s,", f"answered at {at()} s" if at() < sent + LIMIT_S else f"NOT ANSWERED within {LIMIT_S} s", flush=True)
 else:
     from playwright.sync_api import sync_playwright
 
