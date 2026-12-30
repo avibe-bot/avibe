@@ -336,14 +336,18 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
     The work of the Turn was done by then, and its final is the answer before that place, also across a restart.
     Whatever comes in later is new work.
     """
-    from storage.agent_transcript import INPUT_TYPES
+    from storage.agent_transcript import INPUT_TYPES, _STOP_WAITING_INPUT
     from storage.messages_service import EXCLUDE_CONTEXT_FACTS_SQL
 
     types = ", ".join(f"'{kind}'" for kind in INPUT_TYPES)
     last = conn.execute(sql(
         f"SELECT context_seq, author, author_name, {MESSAGE_TURN_ID_SQL} FROM messages WHERE session_id = :sid AND context_seq IS NOT NULL "
         f"AND type IN ({types}) AND {EXCLUDE_CONTEXT_FACTS_SQL} ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
-    return last[0] if last and tuple(last[1:]) == ("harness", NET, turn_id) else None
+    if not last or tuple(last[1:]) != ("harness", NET, turn_id):
+        return None
+    # A steer already belongs to this Turn at acceptance, even before it has a
+    # context position. Like Stop, don't treat the work as done in that gap.
+    return None if conn.scalar(_STOP_WAITING_INPUT, {"tid": turn_id}) is not None else last[0]
 
 
 #: An input of a Turn with what it says of who wrote it, and where.

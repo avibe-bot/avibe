@@ -892,6 +892,49 @@ async def test_C4_live_admission_during_transcript_io(window):
     assert not agent.closed and await agent.take_pending_inputs() == ()
 
 
+@pytest.mark.parametrize("window", ["closing", "response", "failed_response", "failed_line"])
+async def test_C4_only_real_inputs_return_to_the_adapter_if_closing_breaks_off(window):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        entered.set()
+        await release.wait()
+        if window.startswith("failed_"):
+            raise OSError("write failed")
+
+    async def closing(message):
+        if window == "closing":
+            await pause()
+        return input_row("line", "line")
+
+    class Store(InMemoryTranscriptStore):
+        async def append_response(self, *args, **kwargs):
+            if window in {"response", "failed_response"}:
+                await pause()
+            return await super().append_response(*args, **kwargs)
+
+        async def consume_input(self, session_id, message_id, message):
+            if message_id == "line":
+                await pause()
+            return await super().consume_input(session_id, message_id, message)
+
+    agent = make_agent(ScriptedProvider([[Done(assistant("first"))]]), store=Store(), closing=closing)
+    run = asyncio.create_task(collect(agent))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if window != "closing":
+            assert await asyncio.wait_for(agent.follow_up(input_row("real", "real")), 1)
+        if not window.startswith("failed_"):
+            agent.abort()
+    finally:
+        release.set()
+        events = await run
+    assert events[-1].reason == ("error" if window.startswith("failed_") else "aborted")
+    assert not agent.closed
+    assert [r.row_id for r in await agent.store.load("session") if r.kind == "input"] == ["input"]
+    assert [item.message_id for item in await agent.take_pending_inputs()] == ([] if window == "closing" else ["real"])
+
+
 async def test_C4_reject_input_while_checking_a_blank_final_on_resume():
     entered, release = asyncio.Event(), asyncio.Event()
 

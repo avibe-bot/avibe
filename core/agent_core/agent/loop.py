@@ -1709,10 +1709,13 @@ class Agent:
         async with self._lock:
             # The host may have been reading the transcript while real work arrived.
             # Decide once, here: a later arrival cannot change this response's flags.
-            if line is not None and not self._steers and not self._follow_ups:
-                self._follow_ups.append(line)
-            queue = self._steers or self._follow_ups
+            queue: Optional[deque[AgentInput]] = self._steers or self._follow_ups
             pending = tuple(queue) if natural_end else ()
+            if line is not None and not pending and not self._ctx.cancel.cancelled:
+                # A closing line belongs to this attempt, never to the adapter's
+                # pending inputs if the response or the line fails to commit.
+                queue = None
+                pending = (line,)
             final = not message.tool_calls and not pending and not failed
             if (final or failed) and not keep_open:
                 self._open = False
@@ -1728,7 +1731,7 @@ class Agent:
             if not discard:
                 row = await self._response(message, final=final, replied=replied, superseded=superseded)
             for item in pending:
-                await self._consume_queued(queue, item, closing=item is line)
+                await self._consume_queued(queue, item)
                 if queue is self._steers:
                     consumed.append(item)
         finally:
@@ -2039,16 +2042,17 @@ class Agent:
             if steerable:
                 await self._drain_steers(emit)
 
-    async def _consume_queued(self, queue: deque[AgentInput], item: AgentInput, *, closing: bool = False) -> None:
+    async def _consume_queued(self, queue: Optional[deque[AgentInput]], item: AgentInput) -> None:
         # Only the worker removes heads; admission only appends. Leave the head in place on
         # failure, and join a successful write through acknowledgement even if a concurrent
         # steer holds the lock for its admission callback when the consumer closes.
         async def commit() -> None:
             await self._consume(item)
             async with self._lock:
-                assert queue[0] is item
-                queue.popleft()
-                if closing and not self._steers and not self._follow_ups:
+                if queue is not None:
+                    assert queue[0] is item
+                    queue.popleft()
+                elif not self._steers and not self._follow_ups:
                     self.closed = True
 
         await self._scope.call(commit, interruptible=False)
