@@ -15,7 +15,10 @@ import kit  # noqa: E402
 import tape  # noqa: E402
 
 OFF = float(sys.argv[4][3:]) if sys.argv[4].startswith("off") else 0  # seconds without a net, then the full speed
-RATE = 0 if OFF else int(sys.argv[4]) * 125
+BLOCKED = {"nogithub": ("github.com", "githubusercontent.com"), "nomirror": ("dl.avibe.bot",)}.get(sys.argv[4], ())
+RATE = int(sys.argv[4]) * 125 if sys.argv[4].isdigit() else 0
+LIMIT = float(os.environ.get("LIMIT", "330"))
+passed = []
 BEGIN = [float("inf")]
 
 
@@ -27,6 +30,10 @@ class Slow(socketserver.BaseRequestHandler):
         while b"\r\n\r\n" not in head:
             head += self.request.recv(4096)
         host, port = head.split()[1].decode().rsplit(":", 1)
+        if host.endswith(BLOCKED) and BEGIN[0] != float("inf"):
+            passed.append((host, "refused"))
+            return
+        total, opened = 0, time.monotonic()
         with socket.create_connection((host, int(port)), 30) as far:
             self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
 
@@ -40,8 +47,10 @@ class Slow(socketserver.BaseRequestHandler):
             threading.Thread(target=up, daemon=True).start()
             while data := far.recv(16384):
                 self.request.sendall(data)
+                total += len(data)
                 if RATE:
                     time.sleep(len(data) / RATE)
+            passed.append((host, total, round(time.monotonic() - opened, 1)))
 
 
 class Server(socketserver.ThreadingTCPServer):
@@ -82,7 +91,7 @@ sent, last, shown = False, None, set()
 s.say(chat, "CASE-M-DURING")
 print("written after", at(), "s", flush=True)
 answered = None
-while time.monotonic() - begin < 330:
+while time.monotonic() - begin < LIMIT:
     try:
         rows = s.page(chat)
         for r in rows:
@@ -103,7 +112,8 @@ while time.monotonic() - begin < 330:
     except (OSError, RuntimeError, KeyError) as e:
         print(f"  {at():6} s  {str(e)[:200]}", flush=True)
     time.sleep(1)
-print("RESULT the message written while it loaded:", f"answered after {answered} s" if answered else "NEVER ANSWERED", flush=True)
+print("through the line:", json.dumps(passed[-14:]), flush=True)
+print("RESULT", sys.argv[4], "the message written while it loaded:", f"answered after {answered} s" if answered else "NEVER ANSWERED", flush=True)
 if not answered:
     s.say(chat, "CASE-M-AFTER")
     try:

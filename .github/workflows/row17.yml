@@ -1,0 +1,170 @@
+name: A new engine over a bad line (one-off)
+
+# A scratch branch, never merged. Read-only token, no environment, no secret. halfb/ is the prober's; row17/hands_win.py, as-user.ps1 are
+# those of check/signed-app-back (sesns6uxuju3h); Native.cs is master's.
+on:
+  push:
+    branches: [diag/row17-ses5zu9ky337q]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  line:
+    name: stopped, started, ${{ matrix.line }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {line: nogithub, limit: 330}
+          - {line: nomirror, limit: 330}
+          - {line: "1000", limit: 900}
+          - {line: off900, limit: 1500}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: rc1 and the wheel with avibe-bot/avibe#7175 (ff76aeb3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          halfb/wheel.sh v331
+          gh run download 52768883782 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci
+          diag/first-starts/renumber.sh ci new
+          uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" new/*.whl
+      - name: Write while it loads
+        run: LIMIT=${{ matrix.limit }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/write_while_loading.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" "${{ matrix.line }}"
+  old-engine:
+    name: rc4 with the engine of ${{ matrix.engine }}, ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [v3.2.14, gh-v3.3.0rc1]
+        part: [wire, rest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: e0ff37d4b6284072d7975fbad907cd0ff40e8b5b
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22.23.4"
+      - name: As the release suite prepares it, but with the older engine
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ui/dist; printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
+          npm install -g @openai/codex opencode-ai
+          curl -fsSL -o "$RUNNER_TEMP/old.json" "https://raw.githubusercontent.com/avibe-bot/avibe/${{ matrix.engine }}/vibe/model_hub_runtime/cliproxyapi_manifest.json"
+          python - <<'EOF'
+          import hashlib, json, os, pathlib
+          from scripts.release_asset_download import download_to_path
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"]); manifest = json.loads((temp / "old.json").read_text()); root = temp / "engine"; root.mkdir()
+          (asset,) = [item for item in manifest["assets"] if item["platform"] == "linux-amd64"]
+          archive = root / asset["url"].rsplit("/", 1)[1]
+          download_to_path(asset["url"], archive, max_bytes=asset["size_bytes"])
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == asset["sha256"]
+          asset["url"] = archive.as_uri(); (root / "offline-manifest.json").write_text(json.dumps(manifest)); print("THE ENGINE", manifest["asset_release_tag"])
+          EOF
+          echo "VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH=$RUNNER_TEMP/engine/offline-manifest.json" >> "$GITHUB_ENV"
+      - name: The release suite
+        run: |
+          W="tests/e2e/test_model_hub_engine_wire.py tests/e2e/test_model_hub_mock_upstream.py"
+          if [ "${{ matrix.part }}" = wire ]; then T="$W"; else T="tests/e2e $(printf -- '--ignore=%s ' $W)"; fi
+          bash scripts/ci_loopback_only.sh python -m pytest -m e2e_model_hub $T -p no:cacheprovider -q -rfE --tb=line --basetemp="$RUNNER_TEMP/e2e"
+  windows-app:
+    name: Windows, the signed App of rc1, a rehearsal of row 17a
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - shell: bash
+        env:
+          UV_PYTHON_INSTALL_DIR: C:\leg3\py
+        run: |
+          set -eo pipefail
+          source row17/win.env
+          mkdir -p /c/leg3/w /c/leg3/way; cd /c/leg3
+          curl -fsSL -o old.exe "$OLD_URL"; curl -fsSL -o new.exe "$NEW_URL"
+          echo "$OLD_SUM *old.exe" | sha256sum -c -; echo "$NEW_SUM *new.exe" | sha256sum -c -
+          cat "$GITHUB_WORKSPACE"/row17/{hands_win,end_win}.py > way/leg3win.py
+          cp "$GITHUB_WORKSPACE"/row17/{scene.py,line.py,as-user.ps1,Native.cs} way/; cp -r "$GITHUB_WORKSPACE/halfb" way/halfb
+          uv python install 3.12; uv venv --python 3.12 --python-preference only-managed v; uv pip install -q --python v/Scripts/python.exe websocket-client
+          echo "NEW_VERSION=$NEW_VERSION" >> "$GITHUB_ENV"
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $password = ConvertTo-SecureString ('aA1!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $user = New-LocalUser -Name 'leg3walker' -Password $password -AccountExpires (Get-Date).AddHours(2)
+          Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user -ErrorAction SilentlyContinue
+          icacls C:\leg3 /grant 'leg3walker:(OI)(CI)RX' /T /Q | Out-Null; icacls C:\leg3\w /grant 'leg3walker:(OI)(CI)M' /T /Q | Out-Null
+          $psi = [Diagnostics.ProcessStartInfo]::new((Get-Command pwsh.exe).Source)
+          $psi.WorkingDirectory = 'C:\leg3\w'; $psi.UseShellExecute = $false; $psi.LoadUserProfile = $true
+          $psi.UserName = $user.Name; $psi.Domain = $env:COMPUTERNAME; $psi.Password = $password
+          $keep = @{}; foreach ($key in 'SystemRoot', 'SystemDrive', 'COMPUTERNAME', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'windir', 'ComSpec', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE') { $keep[$key] = [Environment]::GetEnvironmentVariable($key) }
+          $psi.Environment.Clear(); foreach ($key in $keep.Keys) { $psi.Environment[$key] = $keep[$key] }
+          $psi.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$(Split-Path $psi.FileName)"
+          foreach ($each in '-NoLogo', '-NoProfile', '-NonInteractive', '-File', 'C:\leg3\way\as-user.ps1', '-Base', 'C:\leg3', '-Version', $env:NEW_VERSION) { $psi.ArgumentList.Add($each) }
+          $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+          $walk = [Diagnostics.Process]::Start($psi); $errors = $walk.StandardError.ReadToEndAsync()
+          while ($null -ne ($line = $walk.StandardOutput.ReadLine())) { Write-Host $line }
+          $walk.WaitForExit(); Write-Host $errors.Result; exit $walk.ExitCode
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: shots-windows
+          path: C:\leg3\w\shots
+          if-no-files-found: ignore
+          retention-days: 7
+  windows-command:
+    name: Windows, vibe upgrade from 3.2.14 (row 17b)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: e0ff37d4b6284072d7975fbad907cd0ff40e8b5b
+          path: m
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+      - run: |
+          set -eo pipefail
+          (cd m && uv sync --python 3.12 --locked --no-install-project --no-dev)
+          gh run download 52768883782 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci
+          diag/first-starts/renumber.sh ci new
+          cd m && uv run --no-sync python ../row17/win_command.py . ../new/*.whl "$RUNNER_TEMP/w17"
