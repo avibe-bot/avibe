@@ -535,7 +535,7 @@ bind vr-a3x9k2
 | `vibe restart` | 停止后重新启动 |
 | `vibe status` | 以 JSON 信封输出运行状态 |
 | `vibe doctor` | 运行诊断；`vibe doctor repair` 显式执行安全修复 |
-| `vibe remote` | 引导式配置 Avibe Cloud 远程 Web UI |
+| `vibe remote` | 绑定这台电脑，开启远程访问 |
 | `vibe screenshot` | 截取本机桌面截图 |
 | `vibe version` | 查看当前版本 |
 | `vibe check-update` | 检查是否有新版本 |
@@ -659,10 +659,9 @@ vibe doctor repair tmux --yes
 vibe remote
 ```
 
-- 启动 Avibe Cloud 远程访问的引导式配置
-- 先解释远程访问的作用，再请求 pairing key
-- 引导用户打开 `https://avibe.bot`，创建 remote-access bot，领取个人域名，并复制一次性 pairing key
-- 绑定后保存远程访问凭证，并启动安全 tunnel
+- 这台电脑还没有绑定时，和 `vibe remote login` 一样：给出一个链接，在任何设备上打开、登录、取名，再回到终端确认账号和地址
+- 已经绑定时，显示地址和隧道状态
+- 绑定后保存远程访问凭证、启动安全隧道；Avibe 没有运行时一并启动
 
 常用后续命令：
 
@@ -672,11 +671,7 @@ vibe remote start
 vibe remote stop
 ```
 
-如果你已经拿到 pairing key：
-
-```bash
-vibe remote pair vrp_abc123
-```
+不需要复制配对密钥。如果 avibe.bot 已经给过你一个，用 `vibe remote pair <密钥>`。
 
 重新绑定一台电脑，在那台电脑的终端里手动运行：
 

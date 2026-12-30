@@ -10100,7 +10100,7 @@
       "domain": "The domain is {{host}}.",
       "cancelOther": "Cancel that one",
       "problem": {
-        "linkRequired": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there; on a server with no browser, run vibe remote rebind in its terminal.",
+        "linkRequired": "Remote access cannot be turned on from this address. Open Avibe on the computer that runs it and turn it on there; on a server with no browser, run vibe remote login in its terminal.",
         "organization": "This Avibe belongs to an organization; remote access is not turned on here.",
         "invalidReturn": "Not turned on: the return from avibe.bot did not pass verification, so nothing was bound. Turn it on again.",
         "expired": "The request expired before it was approved. Nothing was bound.",
