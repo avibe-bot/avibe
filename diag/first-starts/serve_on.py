@@ -110,7 +110,7 @@ s.stop()
 start(NEW, True)
 threading.Thread(target=look, daemon=True).start()
 n, waits, since_new, restarted = 1, [], 0, LINE != "1000"
-while since_new < 4 and at() < 1700:
+while since_new < 4 and at() < 2400:
     sent, took = at(), ask(n)
     waits.append((sent, took))
     if took is None or took > 3:

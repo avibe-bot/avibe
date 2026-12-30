@@ -54,7 +54,7 @@ jobs:
         include:
           - {old: "3.2.14", line: "5000"}
           - {old: "3.2.14", line: fast}
-          - {old: "3.2.14", line: off600}
+          - {old: "3.2.14", line: off900}
           - {old: "3.3.0rc1", line: "1000"}
           - {old: "3.3.0rc1", line: fast}
     env:
