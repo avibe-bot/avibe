@@ -489,12 +489,8 @@ async def test_responses_stream_with_reasoning_and_tool_call(tmp_path, monkeypat
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
 async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, monkeypatch, protocol) -> None:
-    """A consumer that stops reading cancels the upstream call and leaves the Source routable.
-
-    An initial Responses stream is held until its upstream terminal (one exact overload replay,
-    docs/plans/openai-streamed-overload-retry.md), so its consumer sees no headers while the
-    upstream is still writing: it gives up while waiting instead of after the first bytes.
-    """
+    """MH-RETRY-HTTP2-001: stop after visible output, while the upstream is still streaming."""
+    text_started = asyncio.Event()
     upstream_closed: asyncio.Future = asyncio.get_running_loop().create_future()
     healthy = await _healthy(protocol)
     calls = 0
@@ -508,8 +504,13 @@ async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, mo
         await response.prepare(request)
         frames = _partial_frames(protocol)
         try:
-            for frame in frames:
+            for frame in frames[:-1]:
                 await response.write(frame)
+            if protocol == "openai_responses":
+                # Only creation and message metadata so far. Give premature headers time to arrive.
+                await asyncio.sleep(1.5)
+            text_started.set()
+            await response.write(frames[-1])
             for _ in range(150):
                 await asyncio.sleep(0.2)
                 await response.write(frames[-1])
@@ -523,18 +524,13 @@ async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, mo
         url, body = _frontend_request(protocol, harness.hop, stream=True)
         headers = {"Authorization": f'Bearer {harness.hop["token"]}', **harness.hop["request_headers"]}
         async with aiohttp.ClientSession() as client:
-            if protocol == "openai_responses":
-                request = asyncio.ensure_future(client.post(url, headers=headers, json=body))
-                done, _ = await asyncio.wait({request}, timeout=1.5)
-                assert not done, "a held Responses stream committed headers before its upstream terminal"
-                request.cancel()
-                await asyncio.gather(request, return_exceptions=True)
+            async with client.post(url, headers=headers, json=body) as response:
+                assert response.status == 200
+                if protocol == "openai_responses":
+                    assert text_started.is_set(), "Responses committed headers for the private prelude"
+                assert (await response.content.readuntil(b"partial")).endswith(b"partial")
+                assert not upstream_closed.done()
                 cancelled_at = time.monotonic()
-            else:
-                async with client.post(url, headers=headers, json=body) as response:
-                    assert response.status == 200
-                    await response.content.readuntil(b"partial")
-                    cancelled_at = time.monotonic()
         try:
             lag = round(await asyncio.wait_for(asyncio.shield(upstream_closed), timeout=10) - cancelled_at, 3)
         except asyncio.TimeoutError:
@@ -543,7 +539,8 @@ async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, mo
         state = harness.service.store.load().sources[0].state_for(MODEL).status
     _record(tmp_path, {"protocol": protocol, "upstream_close_lag_seconds": lag, "next_status": again["status"],
                        "source_status_after": state})
-    assert lag is not None and lag < 2, lag
+    assert lag is not None and 0 <= lag < 2, lag
+    assert calls == 2  # The cancelled request and the health check, never a replay.
     assert again["status"] == 200, again
     assert state != "cooldown", state
 
