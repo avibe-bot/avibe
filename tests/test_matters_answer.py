@@ -164,7 +164,7 @@ async def test_his_words_are_read_in_portions_and_none_is_left_out(talk, here, t
         _say(owner, here, f'Word {n}', f'word{n}')
         await takes(engine, wakes[-1], f'turn_word{n}')
     monkeypatch.setattr(matters, 'PORTION', portion)
-    monkeypatch.setattr(matters, 'HIS_WORDS', matters.HIS_WORDS.replace('LIMIT 50', f'LIMIT {portion}'))
+    monkeypatch.setattr(matters, 'ROWS_OF_A_ROOM', matters.ROWS_OF_A_ROOM.replace('LIMIT 100', f'LIMIT {portion}'))
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE messages SET created_at = (SELECT max(created_at) FROM messages) WHERE type = 'user' AND content_text LIKE 'Word %'")  # All in one moment.
         [wait] = matters.waits(conn, PERSON)
@@ -172,39 +172,47 @@ async def test_his_words_are_read_in_portions_and_none_is_left_out(talk, here, t
         assert len(ids) == len(set(ids)) == 4 and ids == sorted(ids)
 
 
-async def test_a_look_has_a_bound_however_much_was_written(talk, here, turn, monkeypatch, management_http):  # noqa: F811
-    """Of a wait nobody will ever be asked about, as behind a Stop, the look comes again and again (Codex, 2026-12-30)."""
-    from sqlalchemy import event
-
+async def test_a_look_has_a_bound_however_much_was_written(talk, here, turn, monkeypatch):  # noqa: F811
+    """Of a wait nobody will ever be asked about, as behind a Stop, the look comes again and again. What is counted is the work of
+    SQLite, not the statements: one that finds nothing can read everything (Codex, 2026-12-30)."""
     engine, owner, wakes = talk
     row, ref = await _one(talk, here, turn)
-    waits(engine, ref)
     monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
-    monkeypatch.setattr(matters, 'PORTION', 2)
-    monkeypatch.setattr(matters, 'PORTIONS', 2)
-    monkeypatch.setattr(matters, 'HIS_WORDS', matters.HIS_WORDS.replace('LIMIT 50', 'LIMIT 2'))
-    asked = []
-    event.listen(engine, 'before_cursor_execute', lambda _c, _cur, statement, *_: asked.append(statement))
+    monkeypatch.setattr(matters, 'PORTIONS', 3)
 
-    def look():
-        asked.clear()
+    def work(ask):
         with engine.begin() as conn:
-            return len(matters.he_wrote_since(conn, datetime.now(timezone.utc) + timedelta(seconds=2))), len(asked)
+            steps, raw = [0], conn.connection.driver_connection
+            raw.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1), 1)
+            try:
+                return ask(conn), steps[0]
+            finally:
+                raw.set_progress_handler(None, 0)
 
-    for n in range(5):
-        _say(owner, here, f'Word {n}', f'word{n}')
-        await takes(engine, wakes[-1], f'turn_word{n}')
-        due, cost = look()
-        assert due == (n < 2) and cost <= 5, (n, due, cost)  # Whoever has heard him oftener than that needs no reminder.
-    member = management_http('member')
-    with engine.begin() as conn:  # Written anew: what he said before does not count.
-        matters.wait(conn, PERSON, 'cards', {'after': ref, 'message': 'once more'}, datetime.now(timezone.utc))
-    for n in range(5):
-        _say(member, here, f'Theirs {n}', f'theirs{n}')
-        await takes(engine, wakes[-1], f'turn_theirs{n}')
-    _say(owner, here, 'Behind them all', 'behind')
-    await takes(engine, wakes[-1], 'turn_behind')
-    assert look()[0] == 0 and look()[1] <= 5
+    def fill(name, at, count, snapshot):
+        with engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) "
+                                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) SELECT ? || printf('%05d', i), ?, 'avibe', 'user', 'user', 'user', 'x', '{}', ?, ?, ? FROM n",
+                                 (count, name, here, json.dumps(snapshot), at, at))
+
+    look = lambda conn: len(matters.he_wrote_since(conn, datetime.now(timezone.utc) + timedelta(seconds=2)))  # noqa: E731
+    with engine.begin() as conn:  # The message is old, and the wait for it was written anew.
+        conn.exec_driver_sql("UPDATE messages SET created_at = '2025-01-01T00:00:00.000000Z'")
+        conn.exec_driver_sql("UPDATE messages SET created_at = '2026-01-01T00:00:00.000000Z' WHERE id = ?", (row['id'],))
+    waits(engine, ref)
+    before = work(look)[1]
+    fill('his_old_', '2026-02-01T00:00:00.000000Z', 4000, {})
+    found, steps = work(look)
+    assert found == 0 and steps <= before  # Not one step more: the seek begins at the wait.
+    page = lambda conn: matters.user_is_awaited(conn, matters.waits(conn, PERSON))  # noqa: E731
+    assert work(page)[0] is False and work(page)[1] < 9000  # The first word says it, and one portion is read.
+    # Words of somebody else, however many: three portions, and then he counts as one who has not written.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM messages WHERE id LIKE 'his_old_%'")
+    fill('theirs_', '9999-01-01T00:00:00.000000Z', 300, {'resource_user_context': {'sub': 'somebody'}})
+    some = work(look)[1], work(page)[1]
+    fill('theirs_more_', '9999-01-02T00:00:00.000000Z', 4000, {'resource_user_context': {'sub': 'somebody'}})
+    assert work(look)[0] == 0 and work(page)[0] is True and (work(look)[1], work(page)[1]) <= (some[0] + 200, some[1] + 200)
 
 
 async def test_two_who_wait_for_the_same_message_wait_each_for_its_own_person(talk, here, turn, management_http):  # noqa: F811
@@ -253,10 +261,10 @@ async def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
     with engine.begin() as conn:
         event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, parameters, *_: asked.append((statement, parameters)))
         matters.he_wrote_since(conn, datetime.now(timezone.utc))
-        conn.execute(text(matters.HIS_WORDS), dict(room='r', at='a', last='z', heard='topic:', since='')).all()
+        conn.execute(text(matters.ROWS_OF_A_ROOM), dict(room='r', at='a', last='z', heard='topic:')).all()
         plans = [[row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)] for statement, parameters in list(asked)]
     waiting, words = plans
-    assert not [step for step in waiting + words if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN n') and ' e VIRTUAL TABLE' not in step], plans
+    assert not [step for step in waiting + words if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN n', 'SCAN h') and ' e VIRTUAL TABLE' not in step], plans
     assert any('ix_agent_runs_source_session (source_kind=? AND session_id=? AND source_actor=?)' in step for step in waiting), waiting
     assert any('ix_messages_session_type_created_id (session_id=? AND type=? AND (created_at,id)>(?,?))' in step for step in words), words
 

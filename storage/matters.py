@@ -554,25 +554,28 @@ def user_is_awaited(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> boo
     return bool(_his_to_answer(conn, waits))
 
 
-#: A wait may be weeks old, and mostly the first word decides. So they are read in portions, each to its end, and never more than
-#: so many: this is asked at every look at the page, and a part of it under the writer's lock.
-PORTION, PORTIONS = 50, 10
-HIS_WORDS = (
-    "SELECT h.id, h.created_at, coalesce(h.delivered_at, h.created_at) AS heard_at, coalesce(kept.metadata_json, h.metadata_json, '{}') AS metadata_json "
-    "FROM messages h LEFT JOIN messages kept ON kept.id = :heard || h.id "
-    "WHERE h.session_id = :room AND h.type = 'user' AND (h.created_at, h.id) > (:at, :last) AND h.id NOT LIKE :heard || '%' AND coalesce(h.delivered_at, h.created_at) > :since "
-    "AND CASE WHEN json_valid(coalesce(kept.metadata_json, h.metadata_json, '{}')) AND json_valid(coalesce(h.metadata_json, '{}')) "
-    " THEN json_type(coalesce(kept.metadata_json, h.metadata_json, '{}')) = 'object' AND json_extract(h.metadata_json, '$.reaction') IS NOT 1 ELSE 0 END "
-    f"ORDER BY h.created_at, h.id LIMIT {PORTION}")
+#: A wait may be weeks old, and mostly the first word decides. So the rows of a room are looked at in portions, each to its end,
+#: and never more than so many: this is asked at every look at the page, and a part of it under the writer's lock. The index cuts
+#: them off before anything else is asked of them.
+PORTION, PORTIONS = 100, 20
+ROWS_OF_A_ROOM = (
+    "SELECT h.id, h.created_at, coalesce(h.delivered_at, h.created_at) AS heard_at, "
+    "CASE WHEN h.id LIKE :heard || '%' OR NOT json_valid(coalesce(h.metadata_json, '{}')) OR NOT json_valid(coalesce(kept.metadata_json, h.metadata_json, '{}')) THEN NULL "
+    " WHEN json_extract(h.metadata_json, '$.reaction') IS 1 OR json_type(coalesce(kept.metadata_json, h.metadata_json, '{}')) <> 'object' THEN NULL "
+    " ELSE coalesce(kept.metadata_json, h.metadata_json, '{}') END AS metadata_json "
+    "FROM (SELECT id, created_at, delivered_at, metadata_json FROM messages WHERE session_id = :room AND type = 'user' AND (created_at, id) > (:at, :last) "
+    f" ORDER BY created_at, id LIMIT {PORTION}) h LEFT JOIN messages kept ON kept.id = :heard || h.id ORDER BY h.created_at, h.id")
+#: So long before a wait was written a word may have been sent that was taken in only after it.
+IN_THE_QUEUE = timedelta(hours=1)
 
 
 def _his_words(conn: Connection, wait: Mapping[str, Any], *, since: str = "") -> Iterator[Mapping[str, Any]]:
-    """What the person for whom this wait was written has said since in the room of its message, the oldest first, or only after
-    ``since``. An emoji is no word. What he says in a topic is remembered under the partner's own id too, and was not said in the
-    main chat. A member's "yes" is not the owner's, wherever it stands, and what cannot be read is nobody's.
+    """What the person for whom this wait was written has said since in the room of its message, the oldest first, or only what was
+    taken in after ``since``. An emoji is no word. What he says in a topic is remembered under the partner's own id too, and was
+    not said in the main chat. A member's "yes" is not the owner's, wherever it stands, and what cannot be read is nobody's.
 
     Whoever asks stops where he knows enough, and nobody is compared twice: a person is dear to restore from his snapshot. Behind
-    hundreds of words of others his are not looked for: then he counts as one who has not written."""
+    thousands of rows his words are not looked for: then he counts as one who has not written."""
     from storage.message_deliveries import admitted_authority
 
     said = conn.execute(sql("SELECT said.session_id, said.created_at FROM agent_messages a CROSS JOIN messages said ON said.id = a.room_message_id WHERE a.number = :n"),
@@ -580,9 +583,13 @@ def _his_words(conn: Connection, wait: Mapping[str, Any], *, since: str = "") ->
     if said is None:
         return
     room, at, last, known = said[0], said[1], "~", {}  # Behind every id of that very moment.
+    if since:
+        at = max(at, (datetime.fromisoformat(since.replace("Z", "+00:00")) - IN_THE_QUEUE).isoformat(timespec="milliseconds"))
     for _ in range(PORTIONS):
-        rows = conn.execute(sql(HIS_WORDS), {"room": room, "at": at, "last": last, "heard": TOPIC_INPUT, "since": since}).mappings().all()
+        rows = conn.execute(sql(ROWS_OF_A_ROOM), {"room": room, "at": at, "last": last, "heard": TOPIC_INPUT}).mappings().all()
         for row in rows:
+            if row["metadata_json"] is None or row["heard_at"] <= since:
+                continue
             whose_words = _json(admitted_authority(dict(row)))
             if whose_words not in known:
                 known[whose_words] = _same_person(wait["authority_json"], whose_words)
