@@ -95,6 +95,20 @@ def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writ
         assert response.status_code == 422 and response.get_json() == {"error": error}
 
 
+def test_a_contact_who_is_blocked_reads_the_same_as_before(homes):
+    """What the page promises, "the other side is not told": his letter is taken, and he hears that it arrived."""
+    homes.start()
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_friends.update().values(entry_id="entry", name="alice"))
+    before = homes.send()
+    homes.tick("Two"), homes.tick("One")
+    assert _api(homes, "Two", "block", id="entry") == {}
+    after = homes.send()
+    homes.tick("Two"), homes.tick("One")
+    assert homes.outcome("One", before.letter_id) == homes.outcome("One", after.letter_id) == "taken"
+    assert _api(homes, "Two", "quiet")["count"] == 1
+
+
 def test_proposal_is_local_bound_to_the_actual_bot_and_does_not_grant_mail(homes):
     one, _ = _two(homes)
     calls = homes.relay.calls.copy()
