@@ -216,15 +216,19 @@ function diagnosticFlowForSandboxOp(op: VaultSandboxOp): VaultPasskeyDiagnosticF
   }
 }
 // Cancels that an in-app failure produces too, so they count toward the same in-a-row rule as a
-// passkey cancel: the protected seed-phrase window turns every WebAuthn refusal into its own cancel,
-// and a window this page reserved that the sandbox never loads into ends, at the frame's pairing
-// timeout, as a closed window. That window is still open then (the app gives up on it only later);
-// one that reads closed was closed by the user or declined by the app while it was not in front,
-// and either is a plain cancel: trying again works.
-function cancelMayBeFailure(op: VaultSandboxOp, reserved: ReservedWindow | undefined, error: unknown): boolean {
+// passkey cancel: the protected seed-phrase window turns every WebAuthn refusal into its own cancel.
+function cancelMayBeFailure(op: VaultSandboxOp, error: unknown): boolean {
   const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
-  return (op === PROTECTED_HD_OP && code === 'authorization_cancelled')
-    || (reserved !== undefined && code === 'authorization_window_closed' && !reserved.windowClosed());
+  return op === PROTECTED_HD_OP && code === 'authorization_cancelled';
+}
+
+// A reserved window that is still open when the sandbox iframe reports `authorization_window_closed`
+// never paired and was never closed by the user (one that reads closed was closed by the user or
+// declined by the app while it was not in front). Close the lingering popup and switch to the
+// browser on the first occurrence instead of waiting for two stalls.
+function openWindowPairingFailed(reserved: ReservedWindow | undefined, error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return reserved !== undefined && code === 'authorization_window_closed' && !reserved.windowClosed();
 }
 
 // Steps that end early once their reserved window has closed and no answer came within the grace,
@@ -525,6 +529,8 @@ function randomId(): string {
 export type VaultAuthorizationWindow = {
   id: string;
   close: () => void;
+  /** Whether the underlying popup window itself reports closed. */
+  windowClosed?: () => boolean;
   /**
    * Detaches this still-open popup from Sandbox #1 so `resetVaultSandboxClient()` does not close
    * it, then returns a launcher that hops the SAME popup through `about:blank` to unload Sandbox #1
@@ -1327,9 +1333,11 @@ export class VaultSandboxClient {
           });
         }
       }
+      const openPairingFailed = openWindowPairingFailed(reserved, error);
+      if (openPairingFailed) reserved?.close();
       if (op === 'setup' && code === 'setup_window_closed' && canRunDesktopVaultPasskey()) {
         reportVaultPasskeyHandoff('setup', 'present', code);
-      } else if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, reserved, error))) {
+      } else if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, error), openPairingFailed)) {
         const operation = op === 'setup' || op === 'unlock' ? op : op === 'seal' ? 'static_seal' : 'approval';
         if (op !== 'seal' || staticSeal) {
           reportVaultPasskeyHandoff(operation, stage, code);

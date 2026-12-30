@@ -8063,7 +8063,6 @@
         "reset": "Reset",
         "resetBadge": "Reset",
         "addSecond": "Add a second one",
-        "addInBrowser": "Add in browser",
         "statusNone": "Not set up yet",
         "statusEmpty": "Set up · No Protected items",
         "statusProtected_one": "Set up · Protecting {{count}} item",
@@ -8144,6 +8143,7 @@
           "verifySubtitle": "New passkey created.",
           "verifyFactTestOpen": "Test-open the vault once with your new passkey.",
           "verifyFactStillActive": "The switch only happens if that succeeds; your old passkey is still active.",
+          "verifyFactStillActiveAdd": "Once it succeeds, both passkeys work; if it fails, nothing changes.",
           "verifyAction": "Test-open with new passkey",
           "confirming": "Checking result…",
           "confirmingUncertain": "Couldn't confirm whether the passkey changed. Keep both the old and new passkeys for now, then check again.",
@@ -8153,6 +8153,7 @@
           "cancel": "Cancel",
           "openInBrowser": "Change in browser",
           "browserNote": "Finish changing your passkey in your browser.",
+          "browserFallbackNote": "This step didn't work in the app, so continue in your browser, on this same Avibe.",
           "errors": {
             "popupBlocked": "Allow popups for this site and try again.",
             "prfUnavailable": "A passkey saved there can't open Protected, so it wasn't added to the vault. Try another place.",

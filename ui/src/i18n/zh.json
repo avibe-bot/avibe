@@ -8063,7 +8063,6 @@
         "reset": "重置",
         "resetBadge": "已重置",
         "addSecond": "添加第二把",
-        "addInBrowser": "在浏览器中添加",
         "statusNone": "还没有设置",
         "statusEmpty": "已设置 · 没有保护档条目",
         "statusProtected_one": "已设置 · 保护着 {{count}} 个条目",
@@ -8144,6 +8143,7 @@
           "verifySubtitle": "新通行密钥已创建。",
           "verifyFactTestOpen": "用新通行密钥试开一次保险库。",
           "verifyFactStillActive": "试开成功才换过去；现在旧通行密钥还在用。",
+          "verifyFactStillActiveAdd": "试开通过后两把同时可用；没通过不会改动现有设置。",
           "verifyAction": "用新通行密钥试开",
           "confirming": "正在确认结果…",
           "confirmingUncertain": "暂时无法确认更换结果。请先保留新旧两个通行密钥，稍后重新确认。",
@@ -8153,6 +8153,7 @@
           "cancel": "取消",
           "openInBrowser": "在浏览器中更换",
           "browserNote": "在浏览器中完成通行密钥更换。",
+          "browserFallbackNote": "这一步没能在桌面端完成，请在浏览器中继续（同一个 Avibe）。",
           "errors": {
             "popupBlocked": "请允许此站点打开弹窗，然后重试。",
             "prfUnavailable": "存在这个位置的通行密钥打不开保护档，没有加到保险库里。请选别的位置再试一次。",
