@@ -107,8 +107,9 @@ def test_one_copy_that_refuses_does_not_keep_the_others(ready):
     assert first.read_bytes() == whole and not any(value in second.read_bytes() for value in values)
 
 
+@pytest.mark.parametrize("stale", [False, True])
 @pytest.mark.parametrize("saves", [True, False])
-def test_a_blanked_copy_that_is_put_back_keeps_the_binding(ready, saves):
+def test_a_blanked_copy_that_is_put_back_keeps_the_binding(ready, saves, stale):
     path = paths.get_config_path()
     copy = _backup_config_file(path, "recovery")
     assert system.maintain_config_credentials()
@@ -116,7 +117,10 @@ def test_a_blanked_copy_that_is_put_back_keeps_the_binding(ready, saves):
     assert system.maintain_config_credentials()
     before = V2Config.load().remote_access.vibe_cloud
 
-    path.write_bytes(copy.read_bytes())
+    document = json.loads(copy.read_text())
+    if stale:  # From before the token was renewed: not in force, so it was not looked for.
+        document["remote_access"]["vibe_cloud"]["tunnel_token"] = "an-older-token"
+    path.write_text(json.dumps(document))
     system.invalidate_remote_access_cache()
     assert V2Config.load().remote_access.vibe_cloud == before
     if saves:

@@ -5022,7 +5022,8 @@ class V2Config:
         migrated_payload, migrated, migration_warnings = _migrate_config_payload_on_load(payload)
         config = cls._recover_payload(migrated_payload)
         cloud = config.remote_access.vibe_cloud
-        if config.remote_binding_unreadable or cloud.instance_id and not cloud.has_any_credential():
+        if config.remote_binding_unreadable or cloud.instance_id and not all(
+                cloud.has_credential(name) for name in ('tunnel_token', 'instance_secret', 'session_secret')):
             # Or an older copy was put back whose credentials have been blanked: it still names the Avibe.
             config = config._with_saved_binding(path, of=cloud.instance_id)
         hub = config.model_hub
