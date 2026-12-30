@@ -14,7 +14,7 @@ export const CONTACTS_ROSTER_RETRY_MS = 60_000;
 
 export type BotActivityFields = Pick<
   Bot,
-  'line' | 'line_set_at' | 'last_turn_failed' | 'last_turn_error'
+  'line' | 'line_set_at' | 'matters' | 'last_turn_failed' | 'last_turn_error'
 >;
 
 export type TimedBotCard = {
@@ -51,6 +51,12 @@ export type PartnerCardOwnLine = {
   when: string | null;
 };
 
+/** One thing it has in hand: its name, where it stands, and when it last touched it. */
+export type PartnerCardMatter = { name: string; line: string; when: string | null };
+
+/** `shown`: how many of them stand there at once, touched within a day and never more than five. The rest opens in place. */
+export type PartnerCardMattersModel = { items: PartnerCardMatter[]; shown: number };
+
 export type PartnerCardInterruptModel =
   | { kind: 'written'; text: string; when: string | null }
   | { kind: 'empty' };
@@ -75,6 +81,7 @@ export type PartnerCardModel = {
   settingsHref: string | null;
   failedTurn: PartnerCardFailedTurn | null;
   doing: PartnerCardOwnLine | null;
+  matters: PartnerCardMattersModel | null;
   interrupt: PartnerCardInterruptModel | null;
   waits: PartnerCardWaitsModel | null;
   running: PartnerCardRunningModel | null;
@@ -210,6 +217,8 @@ export function createGatheredRefresh(
   };
 }
 
+const MATTERS_AT_ONCE = 5;
+
 // ----- Shared activity reconciliation (row & card agree on the newer read) -----
 
 /**
@@ -227,6 +236,7 @@ export function selectNewerActivity(
   const cardHasActivity =
     card.line !== undefined ||
     card.line_set_at !== undefined ||
+    card.matters !== undefined ||
     card.last_turn_failed !== undefined ||
     card.last_turn_error !== undefined;
   if (!cardHasActivity) return partner;
@@ -234,6 +244,7 @@ export function selectNewerActivity(
     return {
       line: card.line !== undefined ? card.line : partner.line,
       line_set_at: card.line_set_at !== undefined ? card.line_set_at : partner.line_set_at,
+      matters: card.matters ?? partner.matters,
       last_turn_failed: card.last_turn_failed !== undefined ? card.last_turn_failed : partner.last_turn_failed,
       last_turn_error: card.last_turn_error !== undefined ? card.last_turn_error : partner.last_turn_error,
     };
@@ -458,7 +469,20 @@ export function resolvePartnerCardModel({
       }
     : null;
 
-  const doingText = typeof activity.line === 'string' ? normalizeMultilinePlainText(activity.line) : '';
+  const inHand = activity.matters ?? [];
+  const matters: PartnerCardMattersModel | null = inHand.length
+    ? {
+        items: inHand.map((matter) => ({
+          name: normalizeSingleLine(matter.name),
+          line: normalizeSingleLine(matter.line),
+          when: formatRelativeTimestamp(matter.set_at, t, now),
+        })),
+        shown: Math.min(MATTERS_AT_ONCE, inHand.filter((matter) => !isOlderThanOneDay(matter.set_at, now)).length),
+      }
+    : null;
+
+  // Beside its matters that line has nothing to say: it holds their names.
+  const doingText = !matters && typeof activity.line === 'string' ? normalizeMultilinePlainText(activity.line) : '';
   const doing: PartnerCardOwnLine | null = doingText && !isOlderThanOneDay(activity.line_set_at, now)
     ? {
         text: doingText,
@@ -505,6 +529,7 @@ export function resolvePartnerCardModel({
     settingsHref,
     failedTurn,
     doing,
+    matters,
     // Server contract sends `when: null`; section stays hidden until the server supports writing one.
     interrupt: null,
     waits,

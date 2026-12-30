@@ -45,7 +45,8 @@ const designFrames = frames([
   phoneFrame('book', '通讯录 · 列表与出问题的定时', <BookScene mode="book" />),
   phoneFrame('book-first-day', '通讯录 · 第一天（无异常、无等待）', <BookScene mode="first-day" />),
   phoneFrame('book-rows', '通讯录 · 伙伴行的几种状态', <BookScene mode="rows" />),
-  phoneFrame('partner-card', '通讯录 · 伙伴的名片', <PartnerCardScene />),
+  phoneFrame('partner-card', '通讯录 · 伙伴的名片（手上的事，一件一行）', <PartnerCardScene />),
+  { ...phoneFrame('partner-card-all-matters', '通讯录 · 按了「全部 7 件」', <PartnerCardScene />), click: ['[data-partner-matters-all]'] },
   phoneFrame('partner-card-failed', '通讯录 · 上一轮出错的名片', <PartnerCardScene failed />),
   phoneFrame('partner-card-topics-error', '通讯录 · 伙伴的话题暂时读不到', <PartnerCardScene topicsError />),
   {

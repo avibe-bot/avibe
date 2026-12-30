@@ -102,6 +102,26 @@ describe('contactsModel: partner row secondary line (book-rows)', () => {
     expect(doing(ONE_DAY_MS)).toEqual([role?.text, undefined]);
   });
 
+  it('gives what it has in hand a row each, and keeps what rested for a day behind all of them', () => {
+    const at = (age: number) => new Date(NOW - age).toISOString();
+    const matters = [
+      ...['a', 'b', 'c', 'd', 'e', 'f'].map((name, n) => ({ name, line: `${name} waits\nfor him`, set_at: at((n + 1) * 60_000) })),
+      { name: 'old', line: '', set_at: at(ONE_DAY_MS) },
+    ];
+    const card = (list: typeof matters) => resolvePartnerCardModel({
+      partner: makeBot({ line: 'a · b', line_set_at: at(0), matters: list }),
+      card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t: tZh, now: NOW,
+    });
+    const model = card(matters);
+    expect(model?.doing).toBeNull();
+    expect(model?.matters?.shown).toBe(5);
+    expect(model?.matters?.items.map((item) => item.name)).toEqual(matters.map((item) => item.name));
+    expect(model?.matters?.items[0]).toEqual({ name: 'a', line: 'a waits for him', when: '1 分钟前' });
+    expect(card(matters.slice(-1))?.matters?.shown).toBe(0);
+    // With nothing in hand by name its own line stands there as before.
+    expect(card([])).toMatchObject({ matters: null, doing: { text: 'a · b' } });
+  });
+
   it('falls back to role when own line is missing or blank, and omits role (including mainRole) for viewers', () => {
     expect(resolvePartnerRowLine(makeBot({ line: null }), tZh, NOW)).toEqual({
       text: '版本发布与验收',

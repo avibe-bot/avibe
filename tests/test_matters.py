@@ -673,3 +673,30 @@ def test_a_wait_for_the_answer_to_its_own_letter_hears_what_is_true(h, how, why,
         matters.hold(conn, LEAD, 'none', {'332': 'a matter that is called so'}, NOW)
         matters.wait(conn, DESIGN, 'cards', {'after': 'sesA/332', 'message': 'go'}, NOW)  # A matter of that name comes first.
         assert [row['on_key'] for row in matters.waits(conn, DESIGN)] == ['332']
+
+
+@pytest.mark.parametrize('written,read', [
+    ('tagged 11:34 on ed6773f7, Stage 1 runs', 'tagged 11:34, Stage 1 runs'), ('frozen 11:32 at d5f682d6 (rc46 plus #7032 alone)', 'frozen 11:32 (rc46 plus #7032 alone)'),
+    ('samples sent to him (product/35584); phone waits', 'samples sent to him; phone waits'), ('Watch b9c3ed35577d calls me', 'Watch calls me'),
+    ('merged for rc46 (#7033); the reader said PASS (36162)', 'merged for rc46 (#7033); the reader said PASS'), ('asked in topcg42nd9rjj, on his to-do list', 'asked, on his to-do list'),
+    ('ses2cy36p3y3m, first after the stable', 'first after the stable'), ('等 #<ses2cy36p3y3m> 回话（/36123）', '等 回话'), ('@<bot:product> decides', 'product decides'),
+    ('S1 今晚：运维 /36097、QA /36123 均暂扣', 'S1 今晚：运维、QA 均暂扣'), ('等客户签字，12-31 07:00', '等客户签字，12-31 07:00'), ('the topography of 1234567 sessions, 3.8 GB, on/off', 'the topography of 1234567 sessions, 3.8 GB, on/off'),
+    ('d5f682d6', ''),
+])
+def test_no_id_stands_on_a_page(written, read):
+    """As they stood in the slips of 2026-12-30."""
+    assert matters.for_a_person(written) == read
+
+
+def test_on_the_page_the_one_touched_last_comes_first(h):
+    hold(h, LEAD, {'old': 'waits', 'd5f682d6': 'being signed', 'over': 'x'})
+    hold(h, LEAD, {'new': 'just begun', 'over': {'done': 'x'}}, at=NOW + timedelta(minutes=1))
+    hold(h, LEAD, {'old': 'moves again (product/35584)'}, at=NOW + timedelta(minutes=2))
+    hold(h, WRITER, {'walk': ''})
+    with h.engine.connect() as conn:
+        seen = matters.on_the_page(conn, [LEAD, WRITER, DESIGN])
+    assert {sid: [(row['name'], row['line']) for row in rows] for sid, rows in seen.items()} == {
+        LEAD: [('old', 'moves again'), ('new', 'just begun'), ('d5f682d6', 'being signed')], WRITER: [('walk', '')]}
+    assert seen[LEAD][0]['set_at'] > seen[LEAD][1]['set_at']
+    _, plan = _plan(h, lambda conn: matters.on_the_page(conn, [LEAD]))
+    assert 'SCAN m' not in plan and 'session_id=?' in plan, plan

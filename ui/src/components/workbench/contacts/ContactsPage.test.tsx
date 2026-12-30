@@ -335,6 +335,33 @@ describe('ContactsPage', () => {
     expect(screen.queryByRole('link', { name: '打开对话' })).toBeNull();
   });
 
+  it('lists what a partner has in hand as rows without links, opens all of them in place, and closes them with the card', () => {
+    const now = Date.now();
+    const i18n = createI18n('zh');
+    const t = i18n.t.bind(i18n);
+    const card = (handle: string) => {
+      const matters = ['一', '二', '三', '四', '五', '六'].map((n, index) => ({
+        name: `第${n}件`, line: index ? `${n}在等` : '', set_at: new Date(now - (index + 1) * 60_000).toISOString(),
+      }));
+      const model = resolvePartnerCardModel({
+        partner: { ...RELEASE_BOT, handle, line: matters.map((matter) => matter.name).join(' · '), matters },
+        card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t, now,
+      });
+      return <I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} /></MemoryRouter></I18nextProvider>;
+    };
+    const { rerender, container } = render(card('release'));
+    const section = screen.getByRole('heading', { name: '现在在做' }).closest('section')!;
+    const names = (): (string | null)[] => [...container.querySelectorAll('[data-partner-matter]')].map((row) => row.textContent);
+    expect(names()).toEqual(['第一件1 分钟前', '第二件二在等2 分钟前', '第三件三在等3 分钟前', '第四件四在等4 分钟前', '第五件五在等5 分钟前']);
+    expect(within(section).queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/它自己写的/)).toBeNull();
+    fireEvent.click(within(section).getByRole('button', { name: '全部 6 件' }));
+    expect(names()).toHaveLength(6);
+    expect(screen.queryByRole('button', { name: '全部 6 件' })).toBeNull();
+    rerender(card('cso'));
+    expect(names()).toHaveLength(5);
+  });
+
   it('renders desktop two-column layout with partner lines, plain-text status, exact links, and standalone running sessions row', async () => {
     renderContacts({ initialEntries: ['/contacts/release'] });
 

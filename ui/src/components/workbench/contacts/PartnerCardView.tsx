@@ -19,7 +19,7 @@ import type { TopicRowData } from '@/lib/topicList/types';
 import type { PartnerTopicsState } from '@/lib/topicList/usePartnerTopics';
 
 import { ContactAvatar } from './ContactAvatar';
-import type { PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
+import type { PartnerCardMatter, PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
 import {
   CARD_BUTTON,
   CARD_MENU_ITEM,
@@ -94,6 +94,26 @@ function PartnerTopicRow({ topic, unread, onNavigate }: { topic: TopicRowData; u
   );
 }
 
+/** One thing it has in hand, as a topic's row on this card, without a way to anywhere: it has no page of its own. */
+function MatterRow({ matter }: { matter: PartnerCardMatter }) {
+  const when = matter.when ? (
+    <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">{matter.when}</span>
+  ) : null;
+  return (
+    <div data-partner-matter="" className="flex min-h-[3.375rem] min-w-0 items-center px-3 py-2">
+      <ConversationRowBody
+        face={null}
+        title={
+          <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">{matter.name}</span>
+        }
+        line1End={matter.line ? null : when}
+        summary={matter.line || null}
+        time={matter.line ? when : null}
+      />
+    </div>
+  );
+}
+
 /** A partner's own words, plain text only (no Markdown, no links), with optional relative timestamp. */
 function OwnBlock({ own }: { own: PartnerCardOwnLine }) {
   const { t } = useTranslation();
@@ -130,6 +150,7 @@ export function PartnerCardView({
   const { t } = useTranslation();
   // Whose menu is open: another partner's card begins with its menu closed.
   const [menuOpenFor, setMenuOpenFor] = useState<string | null>(null);
+  const [allMattersFor, setAllMattersFor] = useState<string | null>(null);
 
   if (notFound || !model) {
     return (
@@ -257,6 +278,27 @@ export function PartnerCardView({
         <section className="flex flex-col gap-1.5">
           <PageSectionTitle title={t('contacts.card.doing')} />
           <OwnBlock own={model.doing} />
+        </section>
+      ) : null}
+
+      {model.matters ? (
+        <section data-partner-matters="" className="flex flex-col gap-1.5">
+          <PageSectionTitle title={t('contacts.card.doing')} />
+          <div className="flex flex-col gap-0.5 rounded-xl border border-edge bg-surface px-2 py-2 shadow-elevation-0">
+            {(allMattersFor === model.handle ? model.matters.items : model.matters.items.slice(0, model.matters.shown)).map((matter, index) => (
+              <MatterRow key={`${index}:${matter.name}`} matter={matter} />
+            ))}
+            {allMattersFor !== model.handle && model.matters.items.length > model.matters.shown ? (
+              <button
+                type="button"
+                data-partner-matters-all=""
+                onClick={() => setAllMattersFor(model.handle)}
+                className="press press-surface rounded-lg px-3 py-2 text-left text-xs font-medium text-muted transition-colors hover:bg-wash hover:text-foreground"
+              >
+                {t('contacts.card.allWaits', { count: model.matters.items.length })}
+              </button>
+            ) : null}
+          </div>
         </section>
       ) : null}
 

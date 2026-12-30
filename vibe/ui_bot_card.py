@@ -8,7 +8,7 @@ from sqlalchemy import func, literal_column, select
 
 from core.bots import BotService
 from core.im_reply import bound_room_counts
-from storage import context_visibility, message_deliveries, project_access_service, quota_waits
+from storage import context_visibility, matters, message_deliveries, project_access_service, quota_waits
 from storage.db import get_cached_sqlite_engine
 from storage.models import (
     MESSAGE_TURN_ID_SQL, agent_runs, agent_sessions, messages, session_turns, session_who_lines,
@@ -59,6 +59,7 @@ def _add_activity(conn, rows):
         agent_sessions.outerjoin(session_who_lines, w.session_id == s.id).outerjoin(session_turns, t.id == latest)
     ).where(s.id.in_([row["session_id"] for row in rows]))
     facts = {sid: values for sid, *values in conn.execute(stmt)}
+    in_hand = matters.on_the_page(conn, facts)
     # A pending self-continuation isn't a final failure for anyone. Use only
     # membership here; bots_list separately fences wait details by subject.
     failed = [sid for sid, values in facts.items() if values[3] == "failed"]
@@ -66,8 +67,10 @@ def _add_activity(conn, rows):
     for row in rows:
         sid = row["session_id"]
         line, stamp, turn, outcome, at = facts.get(sid, (None,) * 5)
+        if mine := in_hand.get(sid, []):  # Its line was made of these, for other Agents. In a list their names say enough.
+            line, stamp = " · ".join(matter["name"] for matter in mine), mine[0]["set_at"]
         error = _failure(conn, sid, turn, at) if outcome == "failed" and sid not in pending else None
-        row.update(line=line, line_set_at=stamp, last_turn_failed=error is not None,
+        row.update(line=line, line_set_at=stamp, matters=mine, last_turn_failed=error is not None,
                    last_turn_error=error)
 
 
