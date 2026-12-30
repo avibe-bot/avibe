@@ -83,12 +83,12 @@ class MatterNews:
         """Below the line, where the Session wrote nothing for itself: with the very slip that answers a question. Nobody
         knows which of several waits he has answered: there one stands as an example, and the sentence says so."""
         if facts["kind"] == "his":
-            key, slip = "harness.matterHis" if len(facts["waits"]) == 1 else "harness.matterHisSeveral", {"next": {facts["waits"][0]["name"]: None}}
+            key, slips = "harness.matterHis" if len(facts["waits"]) == 1 else "harness.matterHisSeveral", {"slip": {"next": {facts["waits"][0]["name"]: None}}}
         elif facts["kind"] == "ask":
-            key, slip = "harness.matterAsk", {"doing": {facts["matter"]: {"done": "…"}}}
+            key, slips = "harness.matterAsk", {"going": {"doing": {facts["matter"]: "…"}}, "over": {"doing": {facts["matter"]: {"done": "…"}}}}
         else:
-            return self.service._t("harness.matterNobodyWaits")
-        return self.service._t(key, slip=json.dumps(slip, ensure_ascii=False))
+            key, slips = "harness.matterNobodyWaits", {}
+        return self.service._t(key, **{name: json.dumps(slip, ensure_ascii=False) for name, slip in slips.items()})
 
     def _tell(self, observation: Mapping[str, Any]) -> bool:
         from core.message_priority import delivery_intent_for_trigger

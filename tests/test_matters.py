@@ -10,7 +10,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from core import closing_slip
 from core.agent_input import AgentInputMetadata, harness_hint, harness_source
 from core.handlers.matter_news import MatterNews
 from core.runtime_work import RuntimeWorkItem
@@ -189,8 +188,9 @@ async def test_the_maker_is_asked_once_where_somebody_waits(h, ended, watches, a
             turn(conn, LEAD, f'later_{n}', at=NOW + timedelta(minutes=n + 1))
     asked = await told(h)
     assert [(sid, above) for sid, above, _ in asked] == ([(LEAD, '1 is waiting for your rc36, which still says "signing"')] if asks else [])
-    for _, _, words in asked:  # With the slip that ends it, as it would be read.
-        assert words.startswith('Where does it stand?') and words.endswith('If not, write there how far it is.') and closing_slip.read(words).facts['matters'] == {'rc36': {'done': '…'}}
+    for _, _, words in asked:
+        assert words == ('Where does it stand? Write it in your closing slip: {"doing": {"rc36": "…"}} while you are at it, '
+                         '{"doing": {"rc36": {"done": "…"}}} once it is over, or "dropped" for "done" if you gave it up.')
     with h.engine.begin() as conn:
         conn.exec_driver_sql("UPDATE agent_runs SET status = 'succeeded'")
         for n in range(20, 40):
@@ -603,6 +603,7 @@ def _plan(h, ask):
 
 def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     """Through all of one the first took 13 to 15 seconds on the owner's data, with the writer's lock in hand."""
+    from core import closing_slip
     from sqlalchemy import text
 
     statement, plan = _plan(h, lambda conn: closing_slip._writes_before(conn, LEAD, 'this one'))
