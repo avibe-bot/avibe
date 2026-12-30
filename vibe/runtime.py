@@ -5131,7 +5131,9 @@ def _settle_desktop_roles(
     return list(survivors.values())
 
 
-def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
+def stop_desktop_runtime(
+    runtime_id: str, *, before_signal: Callable[[], None] | None = None,
+) -> DesktopRuntimeStopResult:
     """Stop only what the desktop Runtime ``runtime_id`` started.
 
     Discovery is one scan of this user's processes for the id they inherited
@@ -5175,6 +5177,10 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     def targets(role: str) -> list[psutil.Process]:
         return [entry.process for entry in found if entry.report.role == role and not entry.lineage]
 
+    # Forward updates bind the handoff to this snapshot, before any signal.
+    # Use the captured process handles even if the owner changes after proof.
+    if before_signal is not None:
+        before_signal()
     with _SERVICE_LOCK:
         _stop_desktop_processes(targets("service"))
     _stop_desktop_processes(targets("ui"))

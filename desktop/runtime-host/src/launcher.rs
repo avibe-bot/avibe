@@ -323,12 +323,14 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
     /// Private forward-update preflight. Older launchers do not implement it.
     fn managed_restart_drain(
         &self,
-        _operation: &str,
-        _token: &str,
-        _runtime_id: &str,
+        _args: &[&str],
         _home: &Path,
-    ) -> crate::update_drain::DrainOutcome {
-        crate::update_drain::DrainOutcome::Unsupported
+    ) -> (crate::update_drain::DrainOutcome, Option<String>) {
+        (crate::update_drain::DrainOutcome::Unsupported, None)
+    }
+
+    fn update_drain_runtime_paths(&self) -> Option<(&Path, &Path)> {
+        None
     }
 
     /// Stops the Runtime whose identity is `runtime_id`, and nothing else.
@@ -880,22 +882,14 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         self.wants_runtime_replaced.load(Ordering::SeqCst)
     }
 
-    fn managed_restart_drain(
-        &self,
-        operation: &str,
-        token: &str,
-        runtime_id: &str,
-        home: &Path,
-    ) -> crate::update_drain::DrainOutcome {
-        let mut command = lifecycle_command(
-            &self.command,
-            &["__desktop-update-drain", operation, token, runtime_id],
-            None,
-        );
+    fn managed_restart_drain(&self, args: &[&str], home: &Path) -> (crate::update_drain::DrainOutcome, Option<String>) {
+        let mut command = lifecycle_command(&self.command, &["__desktop-update-drain"], None);
+        command.args(args);
         command.env(AVIBE_HOME_ENV, home);
+        let operation = args[0];
         // The Controller caps its grace at 30 seconds. Leave five seconds for
         // launching Python and the identity-bound IPC response; never stop here.
-        let outcome = crate::update_drain::run_helper(
+        let result = crate::update_drain::run_receipt_helper(
             &mut command,
             if operation == "prepare" {
                 Duration::from_secs(35)
@@ -905,9 +899,14 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         );
         self.log.record(
             "update.drain",
-            &[("operation", operation.into()), ("outcome", format!("{outcome:?}"))],
+            &[("operation", operation.into()), ("outcome", format!("{:?}", result.0))],
         );
-        outcome
+        result
+    }
+
+    fn update_drain_runtime_paths(&self) -> Option<(&Path, &Path)> {
+        let pointer = self.pointer.as_ref()?;
+        Some((&pointer.python, &pointer.runtime_root))
     }
 
     fn stop(&self, runtime_id: &str) -> CliOutcome {
@@ -2326,6 +2325,9 @@ fn spawn_detached_with_receipt(
     }
     if hand_over {
         command.arg(HAND_OVER_ARG);
+        if let Some(proof) = crate::update_drain::successor_proof() {
+            command.env(crate::update_drain::HANDOFF_ENV, proof);
+        }
     }
     command.spawn()
 }
@@ -2429,6 +2431,7 @@ fn lifecycle_command(runtime: &RuntimeCommand, args: &[&str], inherited_path: Op
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .env_remove(crate::update_drain::HANDOFF_ENV)
         .env(DESKTOP_SHELL_ENV, "1");
 
     #[cfg(unix)]
@@ -3442,14 +3445,14 @@ mod tests {
         let executable = write_fake_runtime(
             &dir,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" \"home=$AVIBE_HOME\" \"shell=$AVIBE_DESKTOP_SHELL\" > \"{}\"\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" \"home=$AVIBE_HOME\" \"shell=$AVIBE_DESKTOP_SHELL\" > \"{}\"\nprintf '%s\\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
                 recording.display()
             ),
         );
         let resolved = identified(executable);
         assert_eq!(
-            resolved.managed_restart_drain("prepare", "token", "owned", &dir),
-            crate::update_drain::DrainOutcome::Prepared
+            resolved.managed_restart_drain(&["prepare", "token", "owned", "holder"], &dir),
+            (crate::update_drain::DrainOutcome::Prepared, Some("a".repeat(32)))
         );
         let recorded = std::fs::read_to_string(&recording).unwrap();
         assert_eq!(
@@ -3459,6 +3462,7 @@ mod tests {
                 "prepare",
                 "token",
                 "owned",
+                "holder",
                 &format!("home={}", dir.display()),
                 "shell=1"
             ]

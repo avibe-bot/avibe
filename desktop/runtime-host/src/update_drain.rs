@@ -2,10 +2,12 @@
 //! Dropping an uncommitted attempt withdraws its token; a Controller lease covers
 //! process loss. Neither ordinary shell exit nor rollback creates this guard.
 use std::{
-    path::PathBuf,
-    process::Command,
+    fs,
+    io::{self, Read, Seek},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::launcher::ResolvedRuntimeLauncher;
@@ -17,12 +19,41 @@ pub enum DrainOutcome {
     Refused,
 }
 
+const HANDOFF_DIR: &str = "update-handoff";
+const TICKET: &str = "ticket.json";
+const ACK: &str = "ack";
+pub const HANDOFF_ARGUMENT: &str = "--update-handoff";
+pub const HANDOFF_ENV: &str = "AVIBE_DESKTOP_UPDATE_HANDOFF";
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Ticket {
+    token: String,
+    instance: String,
+    runtime_id: String,
+    home: PathBuf,
+    python: PathBuf,
+    runtime_root: PathBuf,
+    worker_holder: String,
+    successor_holder: String,
+    target_version: String,
+    target_executable: PathBuf,
+    issued_unix: u64,
+}
+
 pub struct UpdateDrain {
     launcher: Arc<dyn ResolvedRuntimeLauncher>,
     runtime_id: String,
     home: PathBuf,
     token: String,
-    withdraw: bool,
+    holder: String,
+    instance: Option<String>,
+    directory: Option<PathBuf>,
+    committed: bool,
+}
+
+fn operation_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 impl UpdateDrain {
@@ -31,40 +62,381 @@ impl UpdateDrain {
             launcher,
             runtime_id,
             home,
-            token: uuid::Uuid::new_v4().to_string(),
-            withdraw: false,
+            token: operation_id(),
+            holder: operation_id(),
+            instance: None,
+            directory: None,
+            committed: false,
         }
     }
 
     pub fn prepare(&mut self) -> Result<(), String> {
-        // Arm before dispatch: an interrupted helper may have reached the service.
-        self.withdraw = true;
-        match self
+        let (outcome, instance) = self
             .launcher
-            .managed_restart_drain("prepare", &self.token, &self.runtime_id, &self.home)
-        {
-            DrainOutcome::Prepared => Ok(()),
-            DrainOutcome::Unsupported => {
-                self.withdraw = false;
-                Ok(())
-            }
-            DrainOutcome::Refused => Err("runtime_update_drain_refused".into()),
+            .managed_restart_drain(&["prepare", &self.token, &self.runtime_id, &self.holder], &self.home);
+        self.instance = instance;
+        match outcome {
+            DrainOutcome::Prepared if self.instance.is_some() => Ok(()),
+            DrainOutcome::Unsupported => Ok(()),
+            _ => Err("runtime_update_drain_refused".into()),
         }
     }
 
-    /// Replacement succeeded and ownership passed to the existing restart path.
+    /// Allocate the same per-attempt private directory for the installer and
+    /// successor. Do not publish the ticket until the verified install edge.
+    pub fn stage(&mut self, app_data: &Path) -> Result<&Path, String> {
+        let root = app_data.join(HANDOFF_DIR);
+        make_private_directory(&root, true).map_err(|e| e.to_string())?;
+        let dir = root.join(&self.token);
+        make_private_directory(&dir, false).map_err(|e| e.to_string())?;
+        self.directory = Some(dir);
+        Ok(self.directory.as_deref().unwrap())
+    }
+
+    pub fn publish(&mut self, version: &str, executable: &Path, transfer_to_worker: bool) -> Result<(), String> {
+        let Some(instance) = &self.instance else { return Ok(()) };
+        let directory = self.directory.as_ref().ok_or("update handoff not staged")?;
+        let (python, runtime_root) = self
+            .launcher
+            .update_drain_runtime_paths()
+            .ok_or("update launcher unavailable")?;
+        let next = if transfer_to_worker {
+            operation_id()
+        } else {
+            self.holder.clone()
+        };
+        let ticket = Ticket {
+            token: self.token.clone(),
+            instance: instance.clone(),
+            runtime_id: self.runtime_id.clone(),
+            home: self.home.clone(),
+            python: python.into(),
+            runtime_root: runtime_root.into(),
+            worker_holder: next.clone(),
+            successor_holder: operation_id(),
+            target_version: version.into(),
+            target_executable: executable.into(),
+            issued_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs(),
+        };
+        if transfer_to_worker {
+            let result = self.launcher.managed_restart_drain(
+                &["renew", &self.token, &self.runtime_id, &self.holder, instance, &next],
+                &self.home,
+            );
+            if result.0 != DrainOutcome::Prepared {
+                return Err("runtime_update_handoff_transfer_failed".into());
+            }
+            self.holder = next;
+        }
+        write_ticket(directory, &ticket).map_err(|e| e.to_string())
+    }
+
     pub fn commit(&mut self) {
-        self.withdraw = false;
+        self.committed = true;
+    }
+
+    pub fn selector(&self) -> Option<&str> {
+        self.instance.as_ref().map(|_| self.token.as_str())
+    }
+
+    pub fn successor_acknowledged(&self) -> bool {
+        self.directory.as_ref().is_some_and(|dir| {
+            [ACK, "finished"]
+                .iter()
+                .any(|marker| private_entry(&dir.join(marker), false))
+        })
+    }
+
+    pub fn complete_successor(&mut self) {
+        self.commit();
+        if let Some(dir) = self.directory.take() {
+            let _ = crate::private_runtime::remove_path_no_follow(&dir);
+        }
+    }
+
+    pub fn renew(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| {
+            self.launcher
+                .managed_restart_drain(
+                    &["renew", &self.token, &self.runtime_id, &self.holder, instance],
+                    &self.home,
+                )
+                .0
+                == DrainOutcome::Prepared
+        })
     }
 }
 
 impl Drop for UpdateDrain {
     fn drop(&mut self) {
-        if self.withdraw {
-            self.launcher
-                .managed_restart_drain("abort", &self.token, &self.runtime_id, &self.home);
+        if self.committed {
+            return;
+        }
+        if let Some(instance) = &self.instance {
+            self.launcher.managed_restart_drain(
+                &["abort", &self.token, &self.runtime_id, &self.holder, instance],
+                &self.home,
+            );
+        }
+        if let Some(dir) = self.directory.as_ref() {
+            let _ = crate::private_runtime::remove_path_no_follow(dir);
         }
     }
+}
+
+fn private_entry(path: &Path, directory: bool) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || (if directory { !meta.is_dir() } else { !meta.is_file() }) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = path
+            .parent()
+            .and_then(|parent| fs::metadata(parent).ok())
+            .map(|parent| parent.uid());
+        if Some(meta.uid()) != owner || meta.mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn make_private_directory(path: &Path, allow_existing: bool) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && allow_existing && private_entry(path, true) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_ticket(directory: &Path, ticket: &Ticket) -> io::Result<()> {
+    use std::io::Write;
+    if !private_entry(directory, true) {
+        return Err(io::Error::other("invalid handoff directory"));
+    }
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut file, ticket)?;
+    file.flush()?;
+    file.persist_noclobber(directory.join(TICKET)).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
+}
+
+fn instance_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Ticket {
+    fn read(app_data: &Path, selector: &str, version: &str, exe: &Path) -> Option<(Self, PathBuf)> {
+        if !uuid(selector) {
+            return None;
+        }
+        let root = app_data.join(HANDOFF_DIR);
+        let directory = root.join(selector);
+        let path = directory.join(TICKET);
+        if !private_entry(&root, true) || !private_entry(&directory, true) || !private_entry(&path, false) {
+            return None;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = options.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let value: Ticket = serde_json::from_reader(file.take(16 * 1024)).ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let pointer_path = app_data.join(crate::trampoline::CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let pointer = crate::trampoline::read_current_runtime_pointer(&pointer_path)?;
+        if value.token != selector
+            || !instance_id(&value.instance)
+            || !uuid(&value.worker_holder)
+            || !uuid(&value.successor_holder)
+            || value.target_version != version
+            || value.target_executable.canonicalize().ok()? != exe.canonicalize().ok()?
+            || value.runtime_id != pointer.runtime_id
+            || value.runtime_root != pointer.runtime_root
+            || value.python != pointer.python
+            || !value.home.is_absolute()
+            || now.checked_sub(value.issued_unix)? >= 15 * 60
+            || !crate::trampoline::is_current_runtime_pointer_usable(&pointer_path)
+        {
+            return None;
+        }
+        Some((value, directory))
+    }
+
+    fn call(&self, operation: &str, holder: &str, next: Option<&str>) -> bool {
+        let mut command = Command::new(&self.python);
+        command.args([
+            "-I",
+            "-B",
+            "-m",
+            "vibe",
+            "__desktop-update-drain",
+            operation,
+            &self.token,
+            &self.runtime_id,
+            holder,
+            &self.instance,
+        ]);
+        if let Some(next) = next {
+            command.arg(next);
+        }
+        command
+            .env("AVIBE_HOME", &self.home)
+            .env("AVIBE_DESKTOP_RUNTIME_ROOT", &self.runtime_root)
+            .env("AVIBE_DESKTOP_RUNTIME_ID", &self.runtime_id)
+            .env("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+            .env("AVIBE_DESKTOP_SHELL", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        run_helper(&mut command, Duration::from_secs(3)) == DrainOutcome::Prepared
+    }
+}
+
+// Only the verified forward successor has a launch proof. Runtime start uses
+// it immediately before its existing old-Controller stop boundary.
+static SUCCESSOR_PROOF: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn successor_proof() -> Option<String> {
+    SUCCESSOR_PROOF.lock().unwrap().clone()
+}
+
+pub struct UpdateSuccessor {
+    ticket: Ticket,
+    directory: PathBuf,
+    release: std::sync::mpsc::Sender<()>,
+    renewal: Option<std::thread::JoinHandle<()>>,
+    attached: bool,
+}
+
+impl UpdateSuccessor {
+    pub fn attach(app_data: &Path, selector: &str, version: &str, exe: &Path) -> Option<Self> {
+        let (ticket, directory) = Ticket::read(app_data, selector, version, exe)?;
+        // A second launcher, including a delayed launch command from an earlier
+        // attempt, cannot start a second owner from this ticket.
+        write_marker(&directory.join("claimed")).ok()?;
+        let attached = ticket.call("renew", &ticket.worker_holder, Some(&ticket.successor_holder))
+            || ticket.call("renew", &ticket.successor_holder, None);
+        let (release, wait) = std::sync::mpsc::channel();
+        let owner = ticket.clone();
+        let renewal = attached.then(|| {
+            std::thread::spawn(move || {
+                while matches!(
+                    wait.recv_timeout(Duration::from_secs(2)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    if !owner.call("renew", &owner.successor_holder, None) {
+                        break;
+                    }
+                }
+            })
+        });
+        let guard = Self {
+            ticket,
+            directory,
+            release,
+            renewal,
+            attached,
+        };
+        if attached {
+            write_marker(&guard.directory.join(ACK)).ok()?;
+        }
+        *SUCCESSOR_PROOF.lock().unwrap() = Some(serde_json::to_string(&guard.ticket).ok()?);
+        Some(guard)
+    }
+
+    pub fn ready(&self) {
+        if !self.attached && private_entry(&self.directory, true) {
+            let _ = write_marker(&self.directory.join("finished"));
+        }
+    }
+}
+
+fn write_marker(path: &Path) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map(|_| ())
+}
+
+impl Drop for UpdateSuccessor {
+    fn drop(&mut self) {
+        *SUCCESSOR_PROOF.lock().unwrap() = None;
+        let _ = self.release.send(());
+        if let Some(task) = self.renewal.take() {
+            let _ = task.join();
+        }
+        if self.attached {
+            self.ticket.call("abort", &self.ticket.successor_holder, None);
+        }
+        // The predecessor may still be observing ACK. The next verified
+        // update can discard stale tickets; no ticket re-arms a dead lease.
+    }
+}
+
+pub(crate) fn run_receipt_helper(command: &mut Command, budget: Duration) -> (DrainOutcome, Option<String>) {
+    // A private helper prints at most its instance id; capture in an unnamed
+    // file so a malformed helper cannot fill a pipe while we await its exit.
+    let Ok(mut output) = tempfile::tempfile() else {
+        return (DrainOutcome::Refused, None);
+    };
+    let Ok(writer) = output.try_clone() else {
+        return (DrainOutcome::Refused, None);
+    };
+    command.stdout(writer);
+    let outcome = run_helper(command, budget);
+    let mut receipt = String::new();
+    let instance = output
+        .rewind()
+        .ok()
+        .and_then(|_| output.take(128).read_to_string(&mut receipt).ok())
+        .filter(|_| instance_id(receipt.trim()))
+        .map(|_| receipt.trim().to_owned());
+    (outcome, instance)
 }
 
 /// No pipes to drain and no unbounded wait. Exit 2 is the older CLI's argparse
@@ -120,11 +492,15 @@ mod tests {
         fn launch(&self, _: bool) -> Result<LaunchedRuntime, LaunchError> {
             panic!("must not restart")
         }
-        fn managed_restart_drain(&self, op: &str, token: &str, id: &str, home: &std::path::Path) -> DrainOutcome {
+        fn managed_restart_drain(&self, args: &[&str], home: &std::path::Path) -> (DrainOutcome, Option<String>) {
+            let (op, token, id) = (args[0], args[1], args[2]);
             assert_eq!(id, "owned-runtime");
             assert_eq!(home, std::path::Path::new("/test-owned-home"));
             self.calls.lock().unwrap().push((op.into(), token.into()));
-            self.result
+            (
+                self.result,
+                (self.result != DrainOutcome::Unsupported).then(|| "a".repeat(32)),
+            )
         }
     }
     fn guard(launcher: Arc<Launcher>) -> UpdateDrain {
@@ -250,5 +626,79 @@ mod tests {
             DrainOutcome::Refused
         );
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_exact_forward_successor_can_claim_a_private_ticket_once() {
+        use crate::trampoline::{CurrentRuntimePointer, CURRENT_RUNTIME_POINTER_FILE_NAME};
+        use std::os::unix::fs::PermissionsExt;
+
+        let app_data = tempfile::tempdir().unwrap();
+        let root = app_data.path().join("runtime").join("a tree – 陶");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".avibe-runtime.json"), b"{}").unwrap();
+        let python = root.join("python");
+        let calls = root.join("calls");
+        fs::write(
+            &python,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n", calls.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = app_data.path().join("new app");
+        let unrelated = app_data.path().join("other app");
+        fs::write(&target, b"").unwrap();
+        fs::write(&unrelated, b"").unwrap();
+        let pointer = CurrentRuntimePointer::new(
+            "1.2.3".into(),
+            "a".repeat(64),
+            root.clone(),
+            python.clone(),
+            root.join("node"),
+            root.join("npm"),
+            app_data.path().join("backends"),
+        );
+        fs::write(
+            app_data.path().join(CURRENT_RUNTIME_POINTER_FILE_NAME),
+            serde_json::to_vec(&pointer).unwrap(),
+        )
+        .unwrap();
+        let handoffs = app_data.path().join(HANDOFF_DIR);
+        make_private_directory(&handoffs, false).unwrap();
+        let ticket = Ticket {
+            token: operation_id(),
+            instance: "e".repeat(32),
+            runtime_id: pointer.runtime_id,
+            home: app_data.path().join("our home"),
+            python,
+            runtime_root: root,
+            worker_holder: operation_id(),
+            successor_holder: operation_id(),
+            target_version: "1.2.4".into(),
+            target_executable: target.clone(),
+            issued_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+        };
+        let directory = handoffs.join(&ticket.token);
+        make_private_directory(&directory, false).unwrap();
+        write_ticket(&directory, &ticket).unwrap();
+        assert!(UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &unrelated).is_none());
+        assert!(UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.3", &target).is_none());
+        assert!(!calls.exists());
+        let successor = UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &target).unwrap();
+        assert!(directory.join(ACK).is_file());
+        assert!(UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &target).is_none());
+        drop(successor);
+        let calls = fs::read_to_string(calls).unwrap();
+        let ops: Vec<_> = calls.lines().collect();
+        assert_eq!(ops.len(), 2);
+        assert!(ops[0].contains(&format!(
+            "renew {} {} {} {} {}",
+            ticket.token, ticket.runtime_id, ticket.worker_holder, ticket.instance, ticket.successor_holder
+        )));
+        assert!(ops[1].contains(&format!(
+            "abort {} {} {} {}",
+            ticket.token, ticket.runtime_id, ticket.successor_holder, ticket.instance
+        )));
     }
 }

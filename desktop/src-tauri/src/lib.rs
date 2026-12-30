@@ -1170,14 +1170,42 @@ pub(crate) async fn shutdown_computer_use(app: &AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn restart_after_computer_use_shutdown(app: AppHandle) {
+pub(crate) fn restart_after_computer_use_shutdown(
+    app: AppHandle,
+    target: Option<std::path::PathBuf>,
+    drain: Option<avibe_runtime_host::update_drain::UpdateDrain>,
+) {
     if !claim_exit_cleanup(&app) {
         return;
     }
     authorize_exit(&app);
     tauri::async_runtime::spawn(async move {
-        shutdown_computer_use(&app).await;
-        app.restart();
+        let _ = tokio::time::timeout(Duration::from_secs(5), shutdown_computer_use(&app)).await;
+        let (Some(target), Some(mut drain)) = (target, drain) else {
+            app.restart();
+        };
+        let Some(selector) = drain.selector() else {
+            drop(drain);
+            app.restart();
+        };
+        release_single_instance_for_restart(&app);
+        if update_install::spawn_macos_update_successor(&target, selector).is_err() {
+            drop(drain);
+            app.restart();
+        }
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if drain.successor_acknowledged() {
+                    drain.complete_successor();
+                    return;
+                }
+                let _ = drain.renew();
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })
+        .await;
+        app.exit(0);
     });
 }
 
@@ -2101,6 +2129,7 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                 if status.phase == BootstrapPhase::Ready {
                     break status;
                 }
+                finish_forward_update_handoff(&app, false).await;
                 match updater::handle_launch_failure(&app, &host, trigger, &status).await {
                     D::RolledBack => return,
                     D::NewRuntimeReady => break host.bootstrap(&sink, BootstrapTrigger::Recovery).await,
@@ -2161,6 +2190,7 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let status = host.bootstrap(&sink, trigger).await;
+        finish_forward_update_handoff(&app, status.phase == BootstrapPhase::Ready).await;
         if status.phase == BootstrapPhase::Ready {
             open_workbench(&app, &status, activity);
         } else {
@@ -2186,6 +2216,21 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
         }
         refresh_latest_tray(&app);
     });
+}
+
+async fn finish_forward_update_handoff(app: &AppHandle, ready: bool) {
+    let handoff = app
+        .try_state::<Mutex<Option<avibe_runtime_host::update_drain::UpdateSuccessor>>>()
+        .and_then(|state| state.lock().ok()?.take());
+    if let Some(handoff) = handoff {
+        let _ = tokio::task::spawn_blocking(move || {
+            if ready {
+                handoff.ready();
+            }
+            drop(handoff);
+        })
+        .await;
+    }
 }
 
 /// Passively polls an adopted externally managed Runtime origin at a slow
@@ -3712,10 +3757,44 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
 
 pub fn run() {
     let context = desktop_context();
-    let startup_args: Vec<String> = std::env::args_os()
+    let mut startup_args: Vec<String> = std::env::args_os()
         .skip(1)
         .filter_map(|a| a.into_string().ok())
         .collect();
+    let handoff = if startup_args
+        .first()
+        .is_some_and(|arg| arg == avibe_runtime_host::update_drain::HANDOFF_ARGUMENT)
+    {
+        if startup_args.len() != 2 {
+            return;
+        }
+        let selector = startup_args.pop().unwrap();
+        startup_args.clear();
+        let target = std::env::current_exe().ok();
+        #[cfg(target_os = "windows")]
+        let data = dirs::data_local_dir();
+        #[cfg(target_os = "macos")]
+        let data =
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join("Library/Application Support"));
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let data: Option<std::path::PathBuf> = None;
+        let data = data
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join(&context.config().identifier));
+        let Some(handoff) = data.zip(target).and_then(|(data, exe)| {
+            avibe_runtime_host::update_drain::UpdateSuccessor::attach(
+                &data,
+                &selector,
+                &context.package_info().version.to_string(),
+                &exe,
+            )
+        }) else {
+            return;
+        };
+        Some(handoff)
+    } else {
+        None
+    };
     let start_hidden = login_launch::take_login_launch_at_startup(&context.package_info().name, &startup_args);
     #[cfg(windows)]
     let autostart_plugin = tauri_plugin_autostart::Builder::new()
@@ -3724,6 +3803,7 @@ pub fn run() {
     #[cfg(not(windows))]
     let autostart_plugin = tauri_plugin_autostart::Builder::new().build();
     let builder = tauri::Builder::default()
+        .manage(Mutex::new(handoff))
         .manage(Mutex::new(DeepLinks::default()))
         .manage(show_entry::Entries::default())
         .manage(PendingDesktopUpdateOpen::default())

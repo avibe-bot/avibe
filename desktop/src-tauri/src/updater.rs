@@ -2389,10 +2389,11 @@ fn install_in_generation(
                     let before_exit_remote = install_remote.clone();
                     let before_exit_app = handle.clone();
                     let mut drain = handle.state::<super::Shell>().host.update_drain()?;
-                    super::update_install::install_with_before_exit(
+                    let target = super::update_install::install_with_before_exit(
                         &handle,
                         data,
                         &install_version,
+                        &mut drain,
                         || {
                             install_edge_current(
                                 &handle,
@@ -2400,12 +2401,11 @@ fn install_in_generation(
                                 install_remote.as_ref(),
                                 automatic,
                                 &install_version,
-                            )?;
-                            // Readiness is checked before fencing admissions. A newly
-                            // queued message must not undo an already-draining install.
-                            if let Some(drain) = &mut drain {
-                                drain.prepare()?;
-                            }
+                            )
+                        },
+                        || {
+                            // A newly queued message must not undo an already-draining
+                            // install. Recheck intent and generation, not readiness.
                             install_intent_current(
                                 &handle,
                                 generation,
@@ -2433,19 +2433,15 @@ fn install_in_generation(
                             }
                         },
                     )?;
-                    if let Some(drain) = &mut drain {
-                        drain.commit();
-                    }
-                    Ok(())
+                    Ok((target, drain))
                 })
             })
             .await
-            .map_err(|_| "installer task failed")??;
-            Ok::<(), String>(())
+            .map_err(|_| "installer task failed")?
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok((_target, _drain)) => {
                 if let Some(remote) = &remote {
                     set_remote_phase(
                         &app,
@@ -2462,7 +2458,7 @@ fn install_in_generation(
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    super::restart_after_computer_use_shutdown(app);
+                    super::restart_after_computer_use_shutdown(app, _target, _drain);
                 }
             }
             Err(error) => {

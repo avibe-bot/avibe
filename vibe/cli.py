@@ -13459,6 +13459,9 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     from vibe import internal_client
     from vibe.desktop_runtime import desktop_runtime_id
 
+    # Per-launch native receipt: explicitly remove it before spawning either
+    # daemon. It never becomes service configuration or survives an app launch.
+    update_receipt = os.environ.pop("AVIBE_DESKTOP_UPDATE_HANDOFF", None)
     expected_runtime_id = desktop_runtime_id()
     if expected_runtime_id is None:
         return 0
@@ -13485,9 +13488,33 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
         return 3
     else:
         superseded = "superseded desktop-managed Avibe Runtime"
+    fresh_handoff = None
+    if update_receipt is not None:
+        if not allowed or os.environ.get("AVIBE_DESKTOP_SHELL") != "1":
+            return 3
+
+    def confirm_cut() -> None:
+        nonlocal fresh_handoff
+        fresh_handoff = _confirm_desktop_update_cut(update_receipt, actual_runtime_id)
+
     # Health names the Runtime that answered; the stop signals only processes
     # that carry its id.
-    result = runtime.stop_desktop_runtime(actual_runtime_id)
+    result = None
+    try:
+        if update_receipt is None:
+            result = runtime.stop_desktop_runtime(actual_runtime_id)
+        else:
+            try:
+                result = runtime.stop_desktop_runtime(actual_runtime_id, before_signal=confirm_cut)
+            except (OSError, TypeError, ValueError):
+                print("Desktop update handoff could not be confirmed at the service cut.", file=sys.stderr)
+                return 3
+    finally:
+        if fresh_handoff is not None and (result is None or result.refusal is not None or result.remaining):
+            token, holder, instance = fresh_handoff
+            internal_client.desktop_update_handoff_sync(
+                "abort", token, runtime_id=actual_runtime_id, holder=holder, instance=instance,
+            )
     if result.refusal is not None:
         print(f"Refused to stop the {superseded}: {result.refusal}", file=sys.stderr)
         return 3
@@ -13514,6 +13541,43 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
             return 2
     # Normal startup still claims the service and UI before reusing either.
     return 0
+
+
+def _confirm_desktop_update_cut(receipt: str, runtime_id: str) -> tuple[str, str, str] | None:
+    """Check the ticket at the native cut, not at bundle extraction."""
+    import re
+    from uuid import UUID, uuid4
+
+    from vibe.internal_client import desktop_update_handoff_sync
+
+    data = json.loads(receipt)
+    if not isinstance(data, dict) or data.get("runtime_id") != runtime_id:
+        raise ValueError("different Controller runtime")
+    issued = data.get("issued_unix")
+    if type(issued) is not int or not 0 <= int(time.time()) - issued < 15 * 60:
+        raise ValueError("update receipt expired")
+    home = data.get("home")
+    if not isinstance(home, str) or paths.physical_home(Path(home)) != paths.physical_home(paths.get_vibe_remote_dir()):
+        raise ValueError("different Controller home")
+    token, holder, instance = (data.get(key) for key in ("token", "successor_holder", "instance"))
+    if (not isinstance(token, str) or str(UUID(token)) != token or not isinstance(holder, str)
+            or str(UUID(holder)) != holder or not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance)):
+        raise ValueError("invalid update receipt")
+    renewed, matched = desktop_update_handoff_sync("renew", token, runtime_id=runtime_id, holder=holder, instance=instance)
+    if renewed is True:
+        return None
+    if matched != instance:
+        # A disappearing Controller is handled by normal startup. Do not
+        # inherit authority over a different Controller that took its place.
+        raise ValueError("different Controller incarnation")
+    # The short lease may have elapsed in a cold launch. Re-drain anything
+    # admitted since before cutting, with a fresh token on the same Controller.
+    token = str(uuid4())
+    prepared, _ = desktop_update_handoff_sync("prepare", token, runtime_id=runtime_id, holder=holder, instance=instance)
+    if prepared is not True:
+        desktop_update_handoff_sync("abort", token, runtime_id=runtime_id, holder=holder, instance=instance)
+        raise ValueError("fresh handoff not confirmed")
+    return token, holder, instance
 
 
 _CLI_UPGRADE_RESTART_BLOCKED_MESSAGE = (
@@ -20011,19 +20075,32 @@ def _desktop_update_drain(argv: list[str]) -> int:
 
         if current_invocation_authority() is not None or _cli_invocation_authority() is not None:
             return 3
-        if len(argv) != 3 or argv[0] not in {"prepare", "abort"}:
+        if len(argv) not in (4, 5, 6) or argv[0] not in {"prepare", "renew", "abort"}:
             return 3
-        operation, token, expected_runtime_id = argv
-        if str(UUID(token)) != token:
+        operation, token, expected_runtime_id, holder, *rest = argv
+        instance = rest[0] if rest else None
+        next_holder = rest[1] if len(rest) == 2 else None
+        if any(str(UUID(v)) != v for v in (token, holder, *([next_holder] if next_holder else []))):
+            return 3
+        if (operation == "prepare" and rest) or (operation != "prepare" and not instance):
+            return 3
+        if next_holder is not None and operation != "renew":
             return 3
         if os.environ.get(DESKTOP_SHELL_ENV) != "1" or desktop_caller_provenance() != {expected_runtime_id}:
             return 3
         from vibe import internal_client
 
-        helper = getattr(internal_client, "managed_restart_drain_sync", None)
+        helper = getattr(internal_client, "desktop_update_handoff_sync", None)
         if helper is None:
             return 4
-        result = helper(operation, token, expected_runtime_id=expected_runtime_id)
+        result, generation = helper(
+            operation, token, runtime_id=expected_runtime_id, holder=holder, instance=instance,
+            next_holder=next_holder,
+        )
+        if operation == "prepare" and generation is not None:
+            # Return the incarnation even on an ambiguous attempt so the old
+            # shell can withdraw only its own fence. This is not an IPC secret.
+            print(generation)
         return 0 if result is True else 4 if result is None else 3
     except Exception:
         # A possibly dispatched operation is not proof of an unsupported peer.

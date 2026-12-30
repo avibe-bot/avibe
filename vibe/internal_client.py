@@ -1784,6 +1784,46 @@ def managed_restart_drain_sync(
         return False  # The request may have reached the old service. Do not assert it drained.
 
 
+def desktop_update_handoff_sync(
+    operation: str,
+    token: str,
+    *,
+    runtime_id: str,
+    holder: str,
+    instance: str | None = None,
+    next_holder: str | None = None,
+) -> tuple[bool | None, str | None]:
+    """Prepare or extend a fence on the named private Controller incarnation."""
+    try:
+        endpoint = _resolve_endpoint(None)
+    except (InternalServerUnavailable, OSError):
+        return None, None
+    descriptor = endpoint.descriptor
+    if descriptor is None:
+        return None, None
+    if instance is not None and descriptor.instance_id != instance:
+        return False, None
+    if operation != "prepare" and instance is None:
+        return False, None
+    generation = descriptor.instance_id
+    timeout = httpx.Timeout(34.0 if operation == "prepare" else 1.5, connect=1.0)
+    try:
+        with httpx.Client(
+            transport=_sync_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+            timeout=timeout,
+        ) as client:
+            response = client.post("/internal/restart/desktop-update", json={
+                "operation": operation, "token": token, "holder": holder, "next_holder": next_holder,
+                "expected_runtime_id": runtime_id, "expected_instance": generation,
+            })
+            _validate_response(response, endpoint)
+            if response.status_code == 404:
+                return None, None
+            return response.status_code == 200 and response.json().get("ok") is True, generation
+    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable):
+        return False, generation
+
+
 def schedule_restart_sync(
     request: dict[str, Any],
     socket_path: Optional[Path] = None,
