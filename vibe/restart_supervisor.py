@@ -1024,7 +1024,8 @@ def remote_restart_refusal() -> dict | None:
     def prove():
         try:
             _, status = system_secrets.resolve_remote_access(cloud, bypass_agent=True)
-            if status.state in ('needs_mac_approval', 'outside_gui_session'):
+            # What this version cannot read is paused already; the way out is an update.
+            if status.state in ('needs_mac_approval', 'outside_gui_session') and status.reason != 'unsupported_credential':
                 result.append(refused(status.reason, status.error))
             elif binding() != cloud:
                 result.append(refused('credential_changed'))

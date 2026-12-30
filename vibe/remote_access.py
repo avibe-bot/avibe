@@ -5378,6 +5378,12 @@ def rotate_session_secret(config: V2Config) -> None:
     from vibe.system_secrets import SystemSecretStore
 
     store = SystemSecretStore()
+    held = config.remote_access.vibe_cloud
+    if not held.has_sealed_credentials():
+        live = V2Config.load().remote_access.vibe_cloud
+        if (live.has_sealed_credentials() and live.instance_id == held.instance_id
+                and resolve_remote_access(live)[0].session_secret == held.session_secret):
+            config.remote_access.vibe_cloud = live  # The move came between the caller's save and now.
     key = 'sys.remote.vibe_cloud.default.session_secret'
     new_secret = secrets.token_urlsafe(32)
     # Rotation must not turn an unmigrated binding into a one-field cutover.

@@ -238,11 +238,26 @@ class SystemSecretStore:
                 setattr(target, item.field + "_masked", update.masked if update else None)
             yield
         except BaseException:
-            for path in published:
-                path.unlink(missing_ok=True)
+            # The settings file is the commit point. An interruption after it was
+            # replaced must not take back what it names; unsure, garbage
+            # collection decides later.
+            if published and not self._names_any(prepared):
+                for path in published:
+                    path.unlink(missing_ok=True)
             raise
         for path in deleted:
             path.unlink(missing_ok=True)
+
+    def _names_any(self, prepared: Mapping[str, Prepared | None]) -> bool:
+        """Whether the settings file on disk names one of these generations, or cannot say."""
+        try:
+            live = json.loads(read_snapshot(self.config_path))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, RecursionError):
+            return True
+        return any(update and _section(live, BY_KEY[key]).get(BY_KEY[key].field + "_generation") == update.generation
+                   for key, update in prepared.items())
 
     def put_and_commit(
         self, updates: Mapping[str, str | None], *, expected_plaintext: Mapping[str, str] | None = None
@@ -391,7 +406,9 @@ class SystemSecretStore:
             # A partially unreadable config can have its own recoverable refs.
             # Validate under the writer lock without making recovery backups,
             # then index the raw bytes (not normalized/defaulted sections).
-            V2Config.load(self.config_path, recover=False)
+            config = V2Config.load(self.config_path, recover=False)
+            if self.allow_remote_access_sealing:
+                config.refresh_saved_binding(self.config_path)
             live = json.loads(read_snapshot(self.config_path))
             if not isinstance(live, dict):
                 raise ValueError("invalid live config for garbage collection")

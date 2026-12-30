@@ -1604,15 +1604,16 @@ def _saved_binding_path(path: Path) -> Optional[Path]:
     return paths.get_remote_binding_path() if path.absolute() == paths.get_config_path().absolute() else None
 
 
-def _save_binding(path: Path, payload: dict) -> None:
+def _save_binding(path: Path, payload: dict, *, before_commit: bool = False) -> None:
     """Keep the last good ``remote_access`` section, whose credentials are references only.
 
     A settings file that can no longer be read then does not take Remote Access
     with it: the way to repair it stays open from another device.
 
-    Never raises. The settings file is already replaced, and a caller that saw a
-    failure here would take back the envelopes it now names. A copy that could
-    not follow is removed: none is better than one that names an older binding.
+    ``before_commit`` only removes a copy that the new settings file would leave
+    behind, so that no crash lets an older binding outlive a newer file. Never
+    raises: once the settings file is replaced, a caller that saw a failure here
+    would take back the envelopes it now names.
     """
     target = _saved_binding_path(path)
     if target is None:
@@ -1620,6 +1621,7 @@ def _save_binding(path: Path, payload: dict) -> None:
     cloud = payload["remote_access"]["vibe_cloud"]
     names = ("tunnel_token", "instance_secret", "session_secret")
     try:
+        content = None
         if all(cloud.get(name + "_ref") and not cloud.get(name) for name in names):
             content = json.dumps({"schema_version": 1, "remote_access": payload["remote_access"]}, indent=2)
             try:
@@ -1627,15 +1629,11 @@ def _save_binding(path: Path, payload: dict) -> None:
                     return
             except (OSError, UnicodeDecodeError):
                 pass
-            if target.parent.is_dir():  # avault makes that folder, for its owner only.
-                try:
-                    write_atomic(target, content)
-                    return
-                except OSError:
-                    logger.warning("The saved Remote Access binding could not be written", exc_info=True)
         target.unlink(missing_ok=True)
+        if content and not before_commit and target.parent.is_dir():  # avault makes that folder, for its owner only.
+            write_atomic(target, content)
     except OSError:
-        logger.warning("The saved Remote Access binding could not be removed", exc_info=True)
+        logger.warning("The saved Remote Access binding could not follow the settings file", exc_info=True)
 
 
 def _write_config_payload(path: Path, payload: dict) -> None:
@@ -5495,9 +5493,19 @@ class V2Config:
         guard = _active_recovery_guard(self)
         payload = (self._persisted_payload() if guard is None
                    else guard.preserve_stored_regions(path, self._persisted_document()))
+        readable = guard is None or not any(region[0] == "remote_access" for region, _ in guard.regions)
+        if readable:
+            _save_binding(path, payload, before_commit=True)
         _write_config_payload(path, payload)
-        if guard is None or not any(region[0] == "remote_access" for region, _ in guard.regions):
+        if readable:
             _save_binding(path, payload)
+
+    def refresh_saved_binding(self, path: Path) -> None:
+        """Bring the copy up to a settings file just read whole, under its lock.
+
+        A release that does not know the copy may have changed the binding.
+        """
+        _save_binding(path, self._persisted_document())
 
     def _persisted_document(self) -> dict:
         """The saved form as plain JSON values, detached from this object."""

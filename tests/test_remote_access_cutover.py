@@ -185,6 +185,86 @@ def test_a_binding_copy_that_cannot_be_written_takes_nothing_back(ready, monkeyp
     assert saved.exists()
 
 
+@pytest.mark.parametrize('rotation', [False, True])
+def test_an_interruption_after_the_commit_takes_nothing_back(ready, monkeypatch, rotation):
+    from config import v2_config
+
+    if rotation:
+        assert system.maintain_config_credentials()
+    save, config = v2_config._save_binding, V2Config.load()
+
+    def interrupted(path, payload, *, before_commit=False):
+        save(path, payload, before_commit=before_commit)
+        if not before_commit:
+            raise SystemExit('asked to stop')
+
+    monkeypatch.setattr(v2_config, '_save_binding', interrupted)
+    with pytest.raises(SystemExit):
+        remote.rotate_session_secret(config) if rotation else system.maintain_config_credentials()
+    system.invalidate_remote_access_cache()
+    assert system.require_remote_access(_sealed()).tunnel_token == 'fixture-tunnel_token'
+
+
+@pytest.mark.parametrize('kill', ['before', 'after'])
+def test_no_crash_leaves_an_older_binding_beside_newer_settings(ready, monkeypatch, kill):
+    from config import v2_config
+
+    assert system.maintain_config_credentials()
+    config, write = V2Config.load(), v2_config._write_config_payload
+    config.remote_access.vibe_cloud.enabled = False
+
+    def killed(path, payload):
+        if kill == 'after':
+            write(path, payload)
+        raise SystemExit('killed')
+
+    monkeypatch.setattr(v2_config, '_write_config_payload', killed)
+    with pytest.raises(SystemExit):
+        config.save()
+    assert not paths.get_remote_binding_path().exists()
+    assert system.maintain_config_credentials()  # The next pass brings the copy back, from the file as it stands.
+    saved = json.loads(paths.get_remote_binding_path().read_text())['remote_access']['vibe_cloud']
+    assert saved['enabled'] is (kill == 'before')
+
+
+@pytest.mark.parametrize('change', ['off', 'reset'])
+def test_the_way_back_and_forward_leaves_no_older_binding(ready, monkeypatch, change):
+    """The release before this one changes the settings and does not know the copy."""
+    from config import v2_config
+
+    assert system.maintain_config_credentials()
+    with monkeypatch.context() as before:
+        before.setattr(v2_config, '_save_binding', lambda *a, **kw: None)
+        config = V2Config.load()
+        config.remote_access.vibe_cloud.enabled = False
+        cleared = {i.key: None for i in system.REMOTE_FIELDS} if change == 'reset' else {}
+        with system.config_file_lock(), system.SystemSecretStore().publishing(config, config, cleared):
+            config.save()
+    assert json.loads(paths.get_remote_binding_path().read_text())['remote_access']['vibe_cloud']['enabled'] is True
+    assert system.maintain_config_credentials()
+    paths.get_config_path().write_text('')
+    cloud = V2Config.load().remote_access.vibe_cloud
+    assert not cloud.enabled and cloud.has_sealed_credentials() == (change == 'off')
+
+
+def test_switching_off_while_the_move_runs_still_changes_the_signing_key(ready):
+    held = V2Config.load()
+    assert system.maintain_config_credentials()
+    before = system.require_remote_access(_sealed())
+    remote.rotate_session_secret(held)
+    after = system.require_remote_access(_sealed())
+    assert after.signing_secret not in (before.signing_secret, before.session_secret)
+    assert after.session_verifiers(time.time()) == (after.signing_secret,)
+    assert held.remote_access.vibe_cloud.session_secret_generation == _sealed().remote_access.vibe_cloud.session_secret_generation
+
+
+def test_a_session_document_of_a_later_release_does_not_hold_up_the_update(ready):
+    assert system.maintain_config_credentials()
+    system.SystemSecretStore().put_and_commit({system._SESSION_KEY: json.dumps({'v': 2})})
+    assert system.resolve_remote_access(_sealed())[1].reason == 'unsupported_credential'
+    assert supervisor.remote_restart_refusal() is None
+
+
 def test_the_saved_binding_follows_while_another_section_waits_for_repair(ready):
     path = paths.get_config_path()
     assert system.maintain_config_credentials()
