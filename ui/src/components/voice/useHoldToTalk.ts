@@ -1455,7 +1455,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (!adopt && !pageLiveWait) current.startedAt = Date.now();
       // The speak-now cue (the haptic and the listening card) only now that the microphone is
       // capturing: on an iPhone it opens about 0.5 s (p90 1 s) after the hold, and words spoken at
-      // an earlier cue were lost (11-20). Until then the press stays as it was, its ring full.
+      // an earlier cue were lost (11-20). Until then the press stays as it was, its ring not quite closed.
       // Armed (released now, it cancels): no speak-now cue; the card shows once disarmed.
       // On `voiceHold` 4+, the speak-now vibration comes only at `live` / first non-zero audio.
       if (current.locked) {

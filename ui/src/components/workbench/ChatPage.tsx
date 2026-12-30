@@ -805,7 +805,7 @@ export const ChatPage: React.FC = () => {
   );
 
   // Chat-selection toolbar actions. "Quote" puts the selected words into the
-  // composer, at the cursor; "Ask in a new session" forks this session and seeds the
+  // composer, at the cursor; "New session" forks this session and seeds the
   // fork's draft with them, then navigates to it.
   const onDraftChangeRef = useRef<(text: string) => void>(() => undefined);
   const setDraftQuote = useCallback((quote: MessageQuote | null) => {

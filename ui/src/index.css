@@ -2307,7 +2307,7 @@ html[data-dragging] * {
 }
 @keyframes voice-press-ring {
   from { stroke-dashoffset: var(--voice-press-ring-circumference); }
-  to { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: var(--voice-press-ring-gap, 0); }
 }
 .voice-edge-live {
   box-shadow:

@@ -5150,7 +5150,7 @@ describe('plain release within 500 ms converts to a tap', () => {
     expect(hold.ringDurationMs).toBeNull();
   });
 
-  it('renders PressRing with CSS animation while filling and static strokeDasharray for snapshots or full ring', () => {
+  it('fills PressRing by CSS animation and never closes it: it stands only until the microphone is open', () => {
     const { container, rerender } = render(<PressRing progress={0.01} durationMs={250} />);
     const wrapper = container.firstElementChild as HTMLElement;
     expect(wrapper.style.contain).toBe('layout style');
@@ -5160,15 +5160,19 @@ describe('plain release within 500 ms converts to a tap', () => {
     expect(fill.style.getPropertyValue('--voice-press-ring-duration')).toBe('250ms');
     expect(Number(fill.style.getPropertyValue('--voice-press-ring-circumference'))).toBeCloseTo(2 * Math.PI * 15, 5);
 
+    expect(Number(fill.style.getPropertyValue('--voice-press-ring-gap'))).toBeCloseTo(2 * Math.PI * 15 * 0.1, 5);
+    expect(Number(fill.getAttribute('stroke-dashoffset'))).toBeCloseTo(2 * Math.PI * 15 * 0.1, 5);
+
     // At holdReached (progress === 1, durationMs === null) or static design frames: no CSS animation class.
     rerender(<PressRing progress={1} durationMs={null} />);
     const full = container.querySelectorAll('circle')[1] as SVGCircleElement;
     expect(full.getAttribute('class')).not.toContain('voice-press-ring-fill');
+    expect(Number(full.getAttribute('stroke-dasharray')!.split(' ')[0])).toBeCloseTo(2 * Math.PI * 15 * 0.9, 5);
 
     rerender(<PressRing progress={0.55} />);
     const snapshot = container.querySelectorAll('circle')[1] as SVGCircleElement;
     expect(snapshot.getAttribute('class')).not.toContain('voice-press-ring-fill');
-    expect(snapshot.getAttribute('stroke-dasharray')).toContain(String(2 * Math.PI * 15 * 0.55));
+    expect(snapshot.getAttribute('stroke-dasharray')).toContain(String(2 * Math.PI * 15 * 0.9 * 0.55));
   });
 });
 
