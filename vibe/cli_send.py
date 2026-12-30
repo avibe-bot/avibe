@@ -711,7 +711,8 @@ def _send_letter(args: argparse.Namespace) -> int:
                     return _refusal(exc.code, exc.name, exc.suffix, "")
         return _error(f"Not sent: {reason}")
     # Read by the service, so the whole path. Only what is there: an older service knows none of them.
-    ordinary = "." in args.address.rpartition("@")[2]
+    # As the service reads it (``core.mail_box.parse``): an Avibe's address may be written out, and an answer names a number behind it.
+    ordinary = "." in args.address.lower().rpartition("@")[2].partition("/")[0].removesuffix(".avibe.email")
     files: list = [os.path.abspath(name) for name in args.files or ()]
     if files and not ordinary:
         from core import mail_goes_up

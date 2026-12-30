@@ -52,6 +52,16 @@ def test_files_go_with_a_letter_and_the_partner_reads_what_becomes_of_them(send,
     assert came.body == body
 
 
+def test_an_avibes_address_written_out_is_no_ordinary_mail(send, small):
+    code, said = send("a.txt", a_txt=b"x", to="Bob@Two.avibe.email")
+    assert code == 0 and said.startswith("Kept as bob@two/1, not sent yet: its file (1 B)"), said
+    came = _letters(send.up)[0].id
+    with send.up.homes.services["One"].engine.connect() as conn:
+        number = conn.scalar(select(models.mail_numbers.c.number).where(models.mail_numbers.c.row_id == came))
+    code, said = send("a.txt", a_txt=b"x", to=f"bob@two.avibe.email/{number}")  # Behind the number it is one of his own, so it cannot be answered. But it is a letter.
+    assert "ordinary mail" not in said, said
+
+
 def test_large_files_stay_where_they_are_and_he_is_told_to_leave_them(send, small, monkeypatch):
     monkeypatch.setattr(mail_goes_up, "COPIED", 1000)
     code, said = send("film.mov", film_mov=_data(small))
