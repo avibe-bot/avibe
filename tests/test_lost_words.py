@@ -141,7 +141,7 @@ async def test_a_letter_that_was_left_unread_does_not_ask_his_question_again(tal
 
 @pytest.mark.parametrize('told', [False, True])
 @pytest.mark.parametrize('ids', [('turn_a', 'turn_b'), ('turn_b', 'turn_a')])
-async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, ids, told):  # noqa: F811
+async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, monkeypatch, ids, told):  # noqa: F811
     engine, owner, wakes = talk
     owner = local_owner()
     topic = create(owner, 'main')
@@ -160,6 +160,11 @@ async def test_of_two_questions_behind_one_wait_the_last_one_counts(talk, ids, t
             {**json.loads(one['delivery_history_json']), 'events': [{'kind': quota.KIND, 'cut_turn_id': turn} for turn in ids]}), one['id']))
         one = store.get_delivery(conn, one['id'])
     assert _comes_back(engine, await begin(engine, one, 'turn_later')) == (None if told else _his_address(owner, PERSON))
+    # He is asked about the last one. Words that nobody was to read can answer both, and stand where the fewest read.
+    monkeypatch.setattr(closing_slip, '_before_and_after_the_line', lambda _conn, _sid, turn, said, **_: (said, '42, and 43.', None, turn))
+    with engine.connect() as conn:
+        shown = closing_slip.unsaid(conn, PERSON, 'turn_later', 'I said so.')
+    assert (shown and (shown.words, shown.address, shown.app)) == (None if told else ('42, and 43.', topic, False))
 
 
 @pytest.mark.parametrize('asked, mail, length, comes', [

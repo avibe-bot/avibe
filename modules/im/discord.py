@@ -1120,6 +1120,18 @@ class DiscordBot(BaseIMClient):
         if not content and not files:
             return
 
+        normalized = content
+        if self.client.user:
+            bot_id = str(self.client.user.id)
+            normalized = content.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "").strip()
+        scope_key = f"{channel_id}:{thread_id or ''}:{message.author.id}"
+        await self._order_inbound(
+            scope_key, normalized, self._dispatch_inbound, message, content, normalized, files, threaded=bool(thread_id)
+        )
+
+    async def _dispatch_inbound(self, message: discord.Message, content: str, normalized: str, files):
+        channel = message.channel
+        channel_id, thread_id = self._extract_context_ids(channel)
         # Determine if this is a DM
         is_dm = isinstance(channel, discord.DMChannel)
         # An old Agent anchor does not address a Bot (nor does scheduled thread activity).
@@ -1134,10 +1146,6 @@ class DiscordBot(BaseIMClient):
 
         mentioned_bot = bool(self.client.user and message.mentions and self.client.user in message.mentions)
 
-        normalized = content
-        if self.client.user:
-            bot_id = str(self.client.user.id)
-            normalized = content.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "").strip()
         addressed = not bot_room or mentioned_bot or not self.settings_manager.get_require_mention(
             channel_id, global_default=self.config.require_mention
         )
@@ -1231,8 +1239,7 @@ class DiscordBot(BaseIMClient):
             message_kind=discord_message_kind(message, files),
         )
 
-        if self.on_message_callback:
-            await self.on_message_callback(context, content)
+        await self._dispatch_message(context, content)
 
     # ---------------------------------------------------------------------
     # Discord UI helpers (modals and selects)

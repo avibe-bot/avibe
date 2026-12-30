@@ -1948,6 +1948,10 @@ class VibeyAgent(BaseAgent):
                 from storage.agent_transcript import render_text
 
                 output = replace(output, metadata={**output.metadata, SAID: render_text(final) if final else ''})
+            if run.came_back or context.platform_specific.get('vibey_resume'):  # Only the record knows what came before a restart.
+                from core.closing_slip import CAME_BACK
+
+                output = replace(output, metadata={**output.metadata, CAME_BACK: True})
             return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
                                                   request=request, output=output)
         if final is not None:

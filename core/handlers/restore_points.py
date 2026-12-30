@@ -16,6 +16,7 @@ from storage import messages_service, restore_points as store, rooms
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.context_return import topics_said_in
 from storage.context_versions import PointError, capture, decode, display_ids
+from storage.context_visibility import words_of_an_edit
 from storage.models import agents
 
 logger = logging.getLogger(__name__)
@@ -93,7 +94,7 @@ def _read(conn, sid, point_id, busy):
     disappearing = {
         mid for mid in display_ids(conn, sid)
         if not mid.startswith(rooms.TOPIC_INPUT) and not mid.startswith(messages_service.BOT_PROFILE_ID_PREFIX)
-    }.difference(document["display"])
+    }.difference(set(document["display"]) - words_of_an_edit(document, sid, conn.exec_driver_sql)[0])
     topics = rooms.topics_of(conn, sid)
     try:
         estimate = _estimate(conn, sid, tokens)

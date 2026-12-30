@@ -279,7 +279,7 @@ then records from the cue, so what is said in the first moment of the press is n
 ### Set when a hold's microphone may start in the iPhone App
 
 From TestFlight 52.1, the iPhone App prepares the microphone when a finger comes down on the
-composer or the main Bot, and starts it only if the finger is still down at a set moment: 50 ms
+composer or the main Bot, and starts it only if the finger is still down at a set moment: 100 ms
 after touch-down by default. A tap that has lifted by then never opens the microphone (no orange
 dot); a longer moment spares longer taps, and a hold records from that moment on. To set it, in
 whole ms from 0 to 500, use `POST /api/config`:
@@ -292,10 +292,10 @@ whole ms from 0 to 500, use `POST /api/config`:
 }
 ```
 
-Send `null` to go back to the App's own default. If the orange dot shows on plain taps, raise
+Send `null` to go back to the default. If the orange dot shows on plain taps, raise
 `app_hold_start_ms` first: the dot comes with the microphone's start, and a tap that has lifted by
 the start opens nothing. On desktop browsers and the Desktop App, `audio_asr.mouse_hold_start_ms`
-(also whole ms from 0 to 500, or `null` to fall back to `app_hold_start_ms`) sets a separate start
+(also whole ms from 0 to 500, or `null` to fall back to `app_hold_start_ms`, and to 200 where that is unset too) sets a separate start
 delay for mouse presses while touch and pen keep `app_hold_start_ms`: the microphone opens at the
 configured delay or that surface's hold recognition (e.g. 350 ms on the composer and Bot avatars),
 whichever comes first. `"app_hold_prepare_at_touch": false` is only a safety valve, in case

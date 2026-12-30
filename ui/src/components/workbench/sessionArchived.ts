@@ -32,7 +32,7 @@ import { isBotSessionId } from '../../lib/bots';
 export const WORKSPACE_NOTICE_SESSION_ID = 'ses-workspace-notices';
 
 /** A topic with a partner that was ended. Its box stays open: who writes in it brings it back. Only an archived
- *  Project keeps it shut. */
+ *  Project keeps it shut (and its Show Page stays online too unless the Project is archived). */
 export const isEndedTopic = (session: WorkbenchSession | null): boolean =>
   session?.status === 'archived' && session.visibility === 'topic' && session.restorable !== false;
 
@@ -171,7 +171,7 @@ export const archiveRequestIsLive = (
 
 /** Which text-selection actions the transcript offers.
  *
- *  "Quote" appends into the composer and "Ask in a new session" forks — a
+ *  "Quote" appends into the composer and "New session" forks — a
  *  read-only session can do neither: its composer is disabled, and the fork
  *  endpoint refuses an archived source outright (archive is terminal, there is no
  *  resume or fork out of it). Fork also needs a bound native, the pre-existing
@@ -181,7 +181,7 @@ export const transcriptSelectionActions = (
   readOnly: boolean,
 ): { quote: boolean; askInNew: boolean } => ({
   quote: !readOnly,
-  // "Ask in a new session" forks an ordinary chat. With a partner it begins a new topic
+  // "New session" forks an ordinary chat. With a partner it begins a new topic
   // instead, never a copy of it (owner, 2026-12-25); ChatPage offers that where topics are on.
   askInNew: !readOnly && (Boolean(session.native_session_id) || isBotSessionId(session.id) || session.visibility === 'topic'),
 });

@@ -239,7 +239,15 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
   // Inbox hover popover stays OUT of any overflow box below, so it is never clipped.
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
-      <div className="flex shrink-0 items-center gap-2 pb-3">
+      {/* Brand row — the whole brand opens the new-conversation home. The
+          mark keeps the approved chip treatment (32px, mint hairline over a
+          mint well, resting glow that strengthens on hover) inside this
+          sidebar's own padding, so the adjustable width still governs the
+          column. The Inbox is the icon at the row's right end (docs/plans/bots.md
+          D5): hover opens the same floating popover, a click the full Inbox. At
+          zero unread there is no badge node at all and the icon stays
+          uncoloured; both reads come from the same real counter. */}
+      <div className="flex shrink-0 items-center gap-2 pb-1.5">
         <Link
           to="/"
           className="group flex min-w-0 items-center gap-2.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
