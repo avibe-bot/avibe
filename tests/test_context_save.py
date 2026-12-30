@@ -631,12 +631,16 @@ async def test_a_version_saved_before_words_were_asked_about_shows_none_without_
     with monkeypatch.context() as older:
         _written_as_before(older, engine)
         saved = await save(ready, session, {'op': 'delete', 'id': two.row_id} if how == 'taken out' else change(two.row_id, 'Sent, and shortened.', 1))
-    assert saved['ok'], saved
+        assert saved['ok'], saved
+        old = _save(engine, session)
     left = ['word one'] if how == 'taken out' else ['word one', 'word two']
     assert _heard(engine, session) == left
     # The next edit writes it down, and the way back is what it was.
     assert (await save(ready, session, insert('something else')))['ok'] and _heard(engine, session) == left
     assert (await back(ready, session, saved['saved_point_id']))['ok'] and _heard(engine, session) == ['word one', 'word two']
+    with engine.connect() as conn:
+        assert points_api._read(conn, session, old, None)['messages_removed'] == 2 - len(left)
+    assert (await back(ready, session, old))['ok'] and _heard(engine, session) == left
 
 
 @pytest.mark.parametrize('condensed', ['by this version', 'by the one before'])

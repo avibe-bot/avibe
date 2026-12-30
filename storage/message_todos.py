@@ -331,7 +331,7 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         if type(data.get('kept')) is not bool:
             raise ValueError('invalid_request')
         if data['kept']:
-            if not there:
+            if not there and 'at' not in data:  # Undo names the time it was kept at.
                 raise LookupError
             from sqlalchemy.dialects.sqlite import insert
 

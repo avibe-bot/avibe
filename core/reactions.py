@@ -57,7 +57,7 @@ def _about_target(conn: Connection, chat: str, message_id: str, entry: dict) -> 
     room = entry.get("room") or chat  # That a topic has ended is told in the main chat, and only while it is so.
     if entry.get("emoji") == "ended" and not is_session_archived(conn, room):
         return None
-    return target(conn, room, message_id)
+    return target(conn, room, message_id, gone="who" in entry)  # A to-do stands, and can be waited for, when its message was taken out.
 
 
 def _whose(key: str, entry: dict) -> str:

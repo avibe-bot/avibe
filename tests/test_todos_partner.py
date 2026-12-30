@@ -115,12 +115,13 @@ async def test_a_to_do_stands_when_the_partner_goes_back_before_it(talk, here, t
         assert not message_todos.listed(conn, None)["todos"]
 
 
-async def test_what_was_taken_out_loses_its_mark_by_his_hand_and_gets_no_new_one(talk, turn):  # noqa: F811
-    """His lists still show it, so all he can do there works: strike it, hurry it, take it back, keep it no longer."""
+async def test_what_was_taken_out_loses_its_mark_by_his_hand_and_gets_no_new_one(talk, turn, clock, teller):  # noqa: F811
+    """His lists still show it, so all he can do there works: strike it, hurry it, take it back, keep it no longer, and undo that.
+    The partner may wait for the to-do by its number, so it is told of the strike."""
     from storage import context_return, restore_points
     from tests.test_restore_points import _save
 
-    engine, owner, _ = talk
+    engine, owner, wakes = talk
     with engine.begin() as conn:
         restore_points.set_enabled(conn, True)
     point = _save(engine, PERSON)
@@ -141,6 +142,14 @@ async def test_what_was_taken_out_loses_its_mark_by_his_hand_and_gets_no_new_one
     assert press(row, "todo", hurry="urgent", n=0) == 200 and todo(engine, row)["hurry"] == "urgent"
     for waits, state in ((False, "struck"), (True, "waits"), (False, "struck")):
         assert press(row, "todo", waits=waits, n=0) == 200 and todo(engine, row)["state"] == state
+    with engine.connect() as conn:
+        assert [each["message_id"] for each in message_todos.keeps(conn, None)["keeps"]] == [row["id"]]
+    clock(20)
+    await teller()
+    assert await lines(engine, wakes[-1]) == [f'The user struck your to-do main/{row["number"]}: "choose A or B".']
+    with engine.connect() as conn:
+        at = conn.exec_driver_sql("SELECT kept_at FROM message_keeps").scalar()
+    assert [press(row, "keep", kept=False), press(row, "keep", kept=True), press(row, "keep", kept=True, at=at)] == [200, 404, 200]
     with engine.connect() as conn:
         assert [each["message_id"] for each in message_todos.keeps(conn, None)["keeps"]] == [row["id"]]
     assert press(row, "keep", kept=False) == 200
