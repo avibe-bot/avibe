@@ -20,7 +20,7 @@ beforeEach(() => {
   // The title bar ends at 103, the input box begins at 730.
   boxes = { chat: { top: 103, bottom: 730, left: 0, right: 390 }, bubble: { top: 300, bottom: 344, left: 16, right: 220 } };
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function box(this: HTMLElement) {
-    return (boxes[this.dataset.testid ?? ''] ?? { top: 0, bottom: 0, left: 0, right: 0 }) as DOMRect;
+    return { top: 0, bottom: 0, left: 0, right: 0, ...boxes[this.dataset.testid ?? ''] } as DOMRect;
   });
   vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(WIDTH);
   vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(HEIGHT);
@@ -101,7 +101,7 @@ describe('the bar of a message', () => {
 
   it('stays over a keyboard that lies over the page, and off the finger there', () => {
     // Safari: the page is as tall as before, moved up a little; the chat still reaches down behind the keyboard.
-    vi.stubGlobal('visualViewport', { offsetTop: 120, height: 260 });
+    vi.stubGlobal('visualViewport', Object.assign(new EventTarget(), { offsetTop: 120, height: 260 }));
     boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
     for (let y = 121; y < 380; y += 3) {
       const bar = tap(195, y).top;
@@ -145,5 +145,58 @@ describe('the bar of a message', () => {
     boxes.chat.bottom = 300;
     boxes.line = { top: 196, bottom: 290, left: 40, right: 200 };
     expect(tap(60, 280, keyOf(WORDS)).top).toBe(103 + 8);
+  });
+
+  describe('while it is open', () => {
+    const bar = () => screen.queryByRole('toolbar');
+    const top = () => Number.parseFloat(bar()!.style.top);
+    const long = (from: number) => ({ top: from, bottom: from + 2_400, left: 16, right: 374 });
+
+    it('goes along with the words when his tap closes the keyboard, and stays', () => {
+      vi.useFakeTimers();
+      boxes.chat.bottom = 436;
+      boxes.bubble = long(-900);
+      expect(tap(186, 223).top).toBe(223 + 56 + 8);
+      // The chat stood at its end: it gets higher, and its words move down by what the keyboard took.
+      boxes.chat.bottom = 730;
+      boxes.bubble = long(-900 + 294);
+      fireEvent(window, new Event('resize'));
+      expect(top()).toBe(223 + 294 - 56 - 8 - HEIGHT);
+      vi.advanceTimersByTime(300);
+      boxes.bubble = long(-900 + 280);
+      fireEvent.scroll(screen.getByTestId('chat'));
+      expect(top()).toBe(223 + 280 - 56 - 8 - HEIGHT);
+      // Later it is he who scrolls.
+      vi.advanceTimersByTime(800);
+      fireEvent.scroll(screen.getByTestId('chat'));
+      expect(bar()).toBeNull();
+      vi.useRealTimers();
+    });
+
+    it('stays in Safari too, where the window keeps its size', () => {
+      const viewport = Object.assign(new EventTarget(), { offsetTop: 0, height: 440 });
+      vi.stubGlobal('visualViewport', viewport);
+      boxes.chat.bottom = 340;
+      boxes.bubble = long(-900);
+      tap(186, 223);
+      // The chat gets its height back before the browser says that the keyboard has gone.
+      boxes.chat.bottom = 730;
+      fireEvent.scroll(screen.getByTestId('chat'));
+      expect(top()).toBeGreaterThanOrEqual(103 + 8);
+      viewport.height = 844;
+      fireEvent(viewport, new Event('resize'));
+      expect(top()).toBe(223 + 56 + 8);
+    });
+
+    it('goes when he scrolls, and when the chat gets narrower', () => {
+      boxes.bubble = long(-900);
+      tap(186, 420);
+      fireEvent.scroll(screen.getByTestId('chat'));
+      expect(bar()).toBeNull();
+      tap(186, 420);
+      boxes.chat.right = 300;
+      fireEvent(window, new Event('resize'));
+      expect(bar()).toBeNull();
+    });
   });
 });

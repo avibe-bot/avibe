@@ -30,6 +30,8 @@ const NEAR = 200;
 /** The press that closed the bar ends in a tap on the same bubble: that one opens nothing. */
 const SAME_TAP_MS = 600;
 const COPIED_MS = 800;
+/** So long after the chat got higher or lower its scrolling is still the page's own. */
+const SETTLES_MS = 700;
 /** The two small buttons beside a bubble, and the gap to them. */
 const BESIDE = 58;
 const GAP = 6;
@@ -53,8 +55,9 @@ export type MessageDeeds = {
   onReact?: (message: WorkbenchMessage, emoji: string, words?: Passage | null) => void;
 };
 export type EmojiTarget = { id: string; words?: Passage | null };
-/** Where the finger or the mouse came down, in the window. */
+/** Where the finger or the mouse came down: across the window, and down from the top of the bubble, which may move. */
 type Point = { x: number; y: number };
+const pointOn = (bubble: HTMLElement, x: number, y: number): Point => ({ x, y: y - bubble.getBoundingClientRect().top });
 
 /** `pickFor`: the message he looks for another emoji for, in the whole set. */
 export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQuote, onReact, todoPlace }: MessageDeeds & {
@@ -90,7 +93,7 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
       if (words && !canReactRef.current) return;
       if (closed.current?.id === nameOf({ id, words }) && performance.now() - closed.current.at < SAME_TAP_MS) return;
       if (words) lightLines(bubble, passageBoxes(bubble, keyOf(words)).map((box) => within(bubble, box)));
-      setOpen({ id, bubble, at: { x: event.clientX, y: event.clientY }, words: words && { text: words.text, nth: words.nth }, emojisOnly: Boolean(words) });
+      setOpen({ id, bubble, at: pointOn(bubble, event.clientX, event.clientY), words: words && { text: words.text, nth: words.nth }, emojisOnly: Boolean(words) });
     };
     const mouse = window.matchMedia?.('(hover: hover) and (pointer: fine)').matches;
     const over = (event: MouseEvent) => {
@@ -144,7 +147,7 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
           bubble={near.bubble}
           row={near.row}
           onQuote={() => onQuote(beside)}
-          onEmojis={(at) => setOpen({ id: near.id, bubble: near.bubble, at, emojisOnly: true })}
+          onEmojis={(at) => setOpen({ id: near.id, bubble: near.bubble, at: pointOn(near.bubble, at.x, at.y), emojisOnly: true })}
         />
       )}
       {onReact ? (
@@ -220,9 +223,9 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
   const [copied, setCopied] = useState(false);
   const name = nameOf({ id: message.id, words });
   // Above or under the bubble where that end is near the finger, on a longer one just over the finger or under it, and
-  // always between the title bar and the input box (owner, 2026-12-30). At words: under the end of their last line, so that they stay in sight, and
-  // above them only where there is no room.
-  useLayoutEffect(() => {
+  // always between the title bar and the input box (owner, 2026-12-30). At words: under the end of their last line, so
+  // that they stay in sight, and above them only where there is no room.
+  const place = useCallback(() => {
     const el = bar.current;
     const chat = scrollRef.current?.getBoundingClientRect();
     if (!el || !chat) return;
@@ -230,7 +233,7 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
     const lines = words ? passageBoxes(bubble, keyOf(words)) : [];
     const [first, last] = [lines[0], lines[lines.length - 1]];
     // A press by the keyboard or a screen reader may name no point: then the nearest of the bubble in view.
-    const y = last ? (first.top + last.bottom) / 2 : Math.max(box.top, chat.top, Math.min(at.y, box.bottom, chat.bottom));
+    const y = last ? (first.top + last.bottom) / 2 : Math.max(box.top, chat.top, Math.min(box.top + at.y, box.bottom, chat.bottom));
     const over = (edge: number) => edge - BAR_GAP - el.offsetHeight;
     const under = (edge: number) => edge + BAR_GAP;
     const places = last ? [under(last.bottom), over(first.top)] : [
@@ -245,6 +248,30 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
     el.style.top = `${top}px`;
     el.style.left = `${Math.max(chat.left + BAR_GAP, Math.min(chat.right - el.offsetWidth - BAR_GAP, x - el.offsetWidth / 2))}px`;
   }, [at, bubble, scrollRef, words]);
+  useLayoutEffect(place, [place]);
+  // A tap takes the focus from the input box: the keyboard goes, the chat gets higher and scrolls by itself, and the bar
+  // goes along with the words. Any other scrolling closes it, and a chat that gets wider or narrower.
+  useEffect(() => {
+    const size = () => scrollRef.current?.getBoundingClientRect() ?? { left: 0, right: 0, top: 0, bottom: 0 };
+    let was = size();
+    let settled = 0;
+    const moved = (event: Event) => {
+      const now = size();
+      if (event.type === 'resize' || now.top !== was.top || now.bottom !== was.bottom) settled = performance.now() + SETTLES_MS;
+      const wide = now.right - now.left !== was.right - was.left;
+      was = now;
+      if (wide || performance.now() >= settled) onClose();
+      else place();
+    };
+    window.addEventListener('scroll', moved, true);
+    window.addEventListener('resize', moved);
+    window.visualViewport?.addEventListener('resize', moved);
+    return () => {
+      window.removeEventListener('scroll', moved, true);
+      window.removeEventListener('resize', moved);
+      window.visualViewport?.removeEventListener('resize', moved);
+    };
+  }, [onClose, place, scrollRef]);
   useEffect(() => {
     const press = (event: Event) => {
       if (event.target instanceof Node && bar.current?.contains(event.target)) return;
@@ -257,13 +284,9 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
     };
     document.addEventListener('pointerdown', press, true);
     document.addEventListener('keydown', key, true);
-    window.addEventListener('scroll', onClose, true);
-    window.addEventListener('resize', onClose);
     return () => {
       document.removeEventListener('pointerdown', press, true);
       document.removeEventListener('keydown', key, true);
-      window.removeEventListener('scroll', onClose, true);
-      window.removeEventListener('resize', onClose);
     };
   }, [name, onClose, onPressedAway]);
   useEffect(() => {
