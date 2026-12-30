@@ -49,6 +49,33 @@ const onRemote = (status: 'remote_connected' | 'remote_unreachable', instances: 
 const dotLabel = (id: string) => document.querySelector(`[data-instance-id="${id}"] [data-status-indicator]`)?.getAttribute('aria-label') ?? null;
 const rowText = (id: string) => document.querySelector(`[data-instance-id="${id}"]`)!.textContent!;
 
+it('shows the last reported versions beside names across availability and ownership', () => {
+  const shared = item('team', false, { relationship: 'shared', owner_email: 'long-shared-owner@example.com', version: '3.2.15rc42' });
+  view(base([item('local', true, { version: '3.2.15-rc.45' }), item('studio', true, { version: 'v3.2.15rc44' }),
+    item('weekend', false, { version: '3.2.14' }), shared, item('old-shell', false),
+    item('null', false, { version: null }), item('blank', true, { version: '  ' }),
+    item('unsafe', false, { version: '3.2.\u200b15' }), item('oversized', true, { version: '3'.repeat(81) }),
+    item('wrong-type', true, { version: 42 as unknown as string })]));
+  const chip = (id: string) => document.querySelector(`[data-instance-id="${id}"] [data-instance-version]`);
+  for (const [id, expected] of [['local', 'v3.2.15rc45'], ['studio', 'v3.2.15rc44'], ['weekend', 'v3.2.14'], ['team', 'v3.2.15rc42']]) {
+    const label = chip(id)!;
+    expect(label.textContent).toBe(expected);
+    expect(label.className).toContain('bg-field');
+    expect(label.previousElementSibling?.textContent).toBe(id === 'local' ? 'max' : id);
+  }
+  expect(rowText('team')).toContain(en.desktopAccount.offline);
+  expect(rowText('team')).toContain(shared.owner_email);
+  expect(chip('team')!.parentElement?.parentElement?.children[1].textContent).toContain(shared.owner_email);
+  for (const id of ['old-shell', 'null', 'blank', 'unsafe', 'oversized', 'wrong-type']) expect(chip(id)).toBeNull();
+});
+
+it('shows the current remote version from the validated native identity even when unreachable', () => {
+  const current = { ...studio, version: '3.2.15rc45' };
+  view(onRemote('remote_unreachable', [current], current));
+  expect(document.querySelector('[data-instance-id="studio"] [data-instance-version]')?.textContent).toBe('v3.2.15rc45');
+  expect(rowText('studio')).toContain(en.desktopAccount.offline);
+});
+
 it('reads other rows from the catalog: green reachable, grey offline, gold only for the row being opened', () => {
   view(base([item('local', true), item('studio', true), item('weekend', false), item('team', true, { relationship: 'shared' }), item('lab', false, { relationship: 'shared' })]), { pendingId: 'studio' });
   expect(tone('studio')).toBe('connecting');

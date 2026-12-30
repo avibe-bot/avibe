@@ -2575,6 +2575,40 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertTrue(configuration.websiteDataStore === store)
     }
 
+    func testCatalogVersionDecodesAndProjectsWithoutAffectingAvailability() throws {
+        for available in [true, false] {
+            let original = MobileInstance(id: instance.id, name: instance.name, host: instance.host,
+                url: instance.url, relationship: instance.relationship, ownerEmail: nil, available: available)
+            for (input, expected): (Any?, String?) in [
+                (nil, nil), (NSNull(), nil), (" \u{FEFF}3.2.15rc45 ", "3.2.15rc45"),
+                ("3.2.15-rc.45", "3.2.15-rc.45"), (" ", nil), (42, nil),
+                ("3.2.\u{001B}15", nil), ("3.2.\u{200B}15", nil), ("3.2.15\u{0085}", nil),
+                (String(repeating: "3", count: 81), nil),
+            ] {
+                var wire = original.jsonObject
+                wire["version"] = input
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "account": ["id": "account-1", "email": "max@example.com"],
+                    "instances": [wire],
+                ])
+                let snapshot = try JSONDecoder().decode(MobileSessionSnapshot.self, from: data)
+                let decoded = try XCTUnwrap(snapshot.instances.first)
+                XCTAssertEqual(decoded.available, available)
+                XCTAssertEqual(decoded.version, expected)
+                XCTAssertEqual(decoded, original, "Version changes must not change native selection equality")
+                let projection = MobileSessionState.signedIn(snapshot: snapshot, selectedInstanceID: nil).jsonObject
+                let rows = try XCTUnwrap(projection["instances"] as? [[String: Any]])
+                if let expected {
+                    XCTAssertEqual(rows.first?["version"] as? String, expected)
+                    XCTAssertEqual(decoded.jsonObject["version"] as? String, expected)
+                } else {
+                    XCTAssertTrue(rows.first?["version"] is NSNull)
+                    XCTAssertTrue(decoded.jsonObject["version"] is NSNull)
+                }
+            }
+        }
+    }
+
     func testSessionJSONUsesExplicitNulls() throws {
         let state = MobileSessionState.signedIn(
             snapshot: snapshot(accountID: "account-1"),
@@ -6022,7 +6056,9 @@ final class MobileOnboardingTests: XCTestCase {
     func testTheLastGoodSessionRestoresTheSelectionAndGoesWithASignOut() async throws {
         let defaults = makeDefaults()
         let first = FakeMobileAuthTransport()
-        first.session = snapshot(accountID: "account-1")
+        let reported = MobileInstance(id: instance.id, name: instance.name, host: instance.host,
+            url: instance.url, relationship: instance.relationship, ownerEmail: nil, available: true, version: "3.2.15rc45")
+        first.session = snapshot(accountID: "account-1", instances: [reported])
         let signedIn = makeCoordinator(defaults: defaults, transports: [first] + (0..<3).map { _ in FakeMobileAuthTransport() })
         signedIn.activateAccountSurface()
         _ = try await signedIn.bootstrap()
@@ -6037,6 +6073,7 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertEqual(relaunched.currentAccount?.id, "account-1")
         let runtime = try XCTUnwrap(relaunched.restorableRuntime(from: try XCTUnwrap(restored)))
         XCTAssertEqual(runtime.instance.id, instance.id)
+        XCTAssertEqual(runtime.instance.version, "3.2.15rc45")
 
         // Another account's selection, or a selected instance the stored
         // list shows unavailable: nothing opens first, and the stored

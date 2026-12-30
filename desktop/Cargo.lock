@@ -374,6 +374,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "minisign-verify",
+ "regex",
  "reqwest 0.12.28",
  "semver",
  "serde",
