@@ -44,7 +44,7 @@ function LocationSpy() {
   return <div data-testid="loc">{`${location.pathname}${location.hash}`}</div>;
 }
 
-function mountDevices(path = '/settings/remote-access') {
+function mountDevices(path = '/settings/remote-access', instanceKind: 'personal' | 'organization' = 'personal') {
   const capabilities = {
     ...DENIED_INSTANCE_CAPABILITIES,
     can_manage_instance: true,
@@ -52,7 +52,7 @@ function mountDevices(path = '/settings/remote-access') {
   };
   return render(
     <InstanceAuthorizationContext.Provider
-      value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities }}
+      value={{ remote: false, instanceKind, instanceRole: 'owner', capabilities }}
     >
       <MemoryRouter initialEntries={[path]}>
         <Routes>
@@ -135,13 +135,17 @@ describe('Remote access damaged binding · Devices & Connection', () => {
     expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
     expect(screen.getByText(zh.devices.reach.held.damagedLead)).toBeTruthy();
     expect(screen.getByText(zh.devices.reach.held.damagedBody)).toBeTruthy();
-    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false');
+    const toggle = screen.getByRole('switch') as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(toggle.disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: zh.devices.reach.copyAddress })).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.devices.reach.openAddress })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: zh.devices.reach.held.damagedAction }));
     await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/settings/remote-access/connection#rebind'));
   });
 
-  it('flips the switch off after a successful stop while keeping damaged-binding guidance visible', async () => {
+  it('flips the switch off after a successful stop, disables turning back on, and hides address actions while damaged', async () => {
     let running = true;
     vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
       ok: true,
@@ -166,17 +170,68 @@ describe('Remote access damaged binding · Devices & Connection', () => {
 
     mountDevices();
     expect(await screen.findByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
-    expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('true');
+    // While damaged, the address text stays, but copy and open buttons are hidden.
+    expect(screen.getByText(HOST)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: zh.devices.reach.copyAddress })).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.devices.reach.openAddress })).toBeNull();
 
-    fireEvent.click(screen.getByRole('switch'));
+    const toggle = screen.getByRole('switch') as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(toggle.disabled).toBe(false);
+
+    fireEvent.click(toggle);
     await waitFor(() => expect(stopSpy).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false'));
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'));
+    expect(toggle.disabled).toBe(true);
     expect(screen.getByText(zh.devices.reach.held.statusDamaged)).toBeTruthy();
     expect(screen.getByText(zh.devices.reach.held.damagedLead)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('switch'));
-    await waitFor(() => expect(startSpy).toHaveBeenCalledTimes(1));
+    // Once off and damaged, turning it back on is disabled (the server always refuses).
+    fireEvent.click(toggle);
+    expect(startSpy).not.toHaveBeenCalled();
     expect(stopSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an organization computer on the organization notice with no rebind offer even when damaged', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: false,
+      running: false,
+      pid_state: 'none',
+      public_url: `https://${HOST}`,
+    } as never);
+    const healthSpy = vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+
+    mountDevices('/settings/remote-access', 'organization');
+    expect(await screen.findByText(said(zh.devices.claim.problem.organization))).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.held.damagedLead)).toBeNull();
+    expect(screen.queryByRole('button', { name: zh.devices.reach.held.damagedAction })).toBeNull();
+    expect(healthSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders the Devices page without waiting when /api/health never answers', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: true,
+      pid_state: 'cloudflared',
+      public_url: `https://${HOST}`,
+      tunnel_quality: {
+        state: 'good',
+        sampled_at: new Date().toISOString(),
+        ha_connections: 4,
+        rtt_ms: { median: 42 },
+        recovery: { state: 'idle' },
+      },
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockReturnValue(new Promise(() => {}));
+
+    mountDevices();
+    expect(await screen.findByText(HOST)).toBeTruthy();
+    expect(screen.getByText(macbook.name)).toBeTruthy();
+    expect(screen.queryByText(zh.devices.reach.held.statusDamaged)).toBeNull();
   });
 
   it.each([false, true] as const)(

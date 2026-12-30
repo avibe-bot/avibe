@@ -341,7 +341,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           </div>
         </div>
         <div className="flex items-center gap-1.5 max-md:pl-[50px] md:shrink-0">
-          {on && (
+          {on && !damaged && (
             <>
               <Button variant="ghost" size="2xs" aria-label={t('devices.reach.copyAddress')} onClick={actions.onCopyAddress}><Copy /></Button>
               <Button variant="ghost" size="2xs" aria-label={t('devices.reach.openAddress')} onClick={actions.onOpenAddress}><ExternalLink /></Button>
@@ -351,7 +351,7 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           <span className="ml-auto pl-2 text-[12px] text-muted md:ml-1">{t('devices.reach.title')}</span>
           <ToggleSwitch
             enabled={on}
-            disabled={reach.busy}
+            disabled={reach.busy || (damaged && !on)}
             onClick={() => actions.onRemoteAccessChange?.(!on)}
             label={t('devices.reach.title')}
           />
