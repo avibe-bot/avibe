@@ -71,6 +71,14 @@ home, avibe_home, env = gate._prepare_env(WORK)
 (WORK / "cwd").mkdir()
 (avibe_home / "config/config.json").write_text((HERE / "config-3214.json").read_text().replace("@WORK@", str(WORK / "cwd")))
 env = {k: v for k, v in env.items() if k != "VIBE_MODEL_HUB_ENGINE_OFFLINE"}
+# A person's Mac has a login Keychain, unlocked since he signed in. Without one no provider key can be kept.
+keychain, word = home / "Library/Keychains/login.keychain-db", os.urandom(9).hex()
+keychain.parent.mkdir(parents=True, exist_ok=True)
+(home / "Library/Preferences").mkdir(parents=True, exist_ok=True)
+for words in (["create-keychain", "-p", word, keychain], ["set-keychain-settings", keychain], ["unlock-keychain", "-p", word, keychain],
+              ["list-keychains", "-d", "user", "-s", keychain], ["default-keychain", "-d", "user", "-s", keychain], ["default-keychain", "-d", "user"]):
+    done = subprocess.run(["/usr/bin/security", *map(str, words)], env=env, capture_output=True, text=True, timeout=30)
+    must(done.returncode == 0, f"keychain: {words[0]} {done.stdout.strip()[-60:]} {done.stderr.strip()[-160:]}")
 env.update(HTTPS_PROXY=scene.line.open_line(), NO_PROXY="127.0.0.1,localhost")
 try:
     process = start("v3.2.14", fetch("v3.2.14"))
