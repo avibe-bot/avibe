@@ -2,11 +2,13 @@ import base64
 import importlib.util
 import os
 import sys
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
+from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -820,6 +822,29 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         assert f"![generated image]({new_image.resolve().as_uri()})" in result_text
         assert str(old_image.resolve()) not in result_text
         agent._maybe_backfill_session_title.assert_called_once_with(request, "thread-1")
+
+    async def test_a_picture_codex_has_kept_itself_stands_once(self):
+        """Codex 0.180, 2026-12-31: it saves what it draws in the folder of the thread and names the file, and he saw it twice."""
+        for kept in ("in the folder", "elsewhere", "gone", "empty", "with no ending", None):
+            with self.subTest(kept=kept), tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
+                agent = _StubAgent()
+                handler = CodexEventHandler(agent)
+                request = SimpleNamespace(base_session_id="session-1", context=object(), started_at=0)
+                agent._turn_registry.register_turn("turn-1", request)
+                handler.snapshot_generated_images("thread-1", "session-1")
+                handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
+                folder = Path(tmpdir) / ("elsewhere" if kept == "elsewhere" else "generated_images/thread-1")
+                folder.mkdir(parents=True)
+                image = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+                file = folder / ("call_1" if kept == "with no ending" else "call_1.png")
+                if kept not in ("gone", None):
+                    file.write_bytes(b"" if kept == "empty" else image)
+                item = {"type": "imageGeneration", "id": "call_1", "status": "completed", "result": base64.b64encode(image).decode(),
+                        **({"savedPath": str(file)} if kept else {})}
+                await handler._on_item_completed({"threadId": "thread-1", "turnId": "turn-1", "item": item}, request)
+                await handler._on_turn_completed({"threadId": "thread-1", "turn": {"id": "turn-1", "status": "completed", "items": [item]}}, request)
+                links = re.findall(r"!\[generated image\]\(([^)]+)\)", agent.emit_result_message.await_args.args[1])
+                assert [Path(unquote(urlparse(link).path)).read_bytes() for link in links] == [image]
 
     async def test_where_nobody_reads_the_last_message_what_was_drawn_is_told_by_itself(self):
         from core.closing_slip import DRAWN, Drawn

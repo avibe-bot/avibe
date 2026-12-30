@@ -165,16 +165,38 @@ def _move_from() -> int | None:
     return start if type(start) is int and start <= time.time() + REMOTE_ACCESS_MOVE_WAIT_SECONDS else None
 
 
-def _write_move_note(start: int) -> None:
-    write_atomic(paths.get_remote_access_move_path(), json.dumps({"from": start}))
+def _write_move_note(start: int, **more: bool) -> None:
+    write_atomic(paths.get_remote_access_move_path(), json.dumps({"from": start, **more}))
 
 
 def note_new_home() -> None:
-    """No earlier version has run here, so nobody goes back to one."""
+    """This version has just made the home's database: no earlier one has run here, so nobody goes back to one."""
+    from vibe.runtime import read_service_instance_lock_record
+
     try:
-        _write_move_note(0)
+        # A command may do it before any service has run: the installer with a pairing key does.
+        _write_move_note(0, **({} if read_service_instance_lock_record() else {"before_first_start": True}))
     except OSError:
         logger.info("The note of a new home was not written; its remote access moves after the usual wait")
+
+
+def begin_move_wait_anew() -> None:
+    """The version that ran last cannot open the moved form, and somebody who went back to it may do it again.
+
+    A home that a command of this version has made, and in which no service has run yet, looks the same and does not wait.
+    """
+    note = paths.get_remote_access_move_path()
+    try:
+        made_here = json.loads(read_snapshot(note, encoding="utf-8")).get("before_first_start") is True
+    except (OSError, ValueError, AttributeError, RecursionError):
+        made_here = False
+    try:
+        if made_here:
+            _write_move_note(0)
+        else:
+            note.unlink(missing_ok=True)
+    except OSError:  # Never in the way of a start. A folder that refuses this refuses the move as well.
+        logger.warning("The date of the remote access move could not be taken back", exc_info=True)
 
 
 def _move_is_due() -> bool:
