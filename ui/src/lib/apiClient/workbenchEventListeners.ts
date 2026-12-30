@@ -87,6 +87,26 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
     });
   });
 
+  source.addEventListener('todos.changed', (e: MessageEvent) => {
+    const envelope = parseEnvelope<{ session_id?: string }>(e.data);
+    if (!envelope) return;
+    transport.clearReadCacheMatching((path) => path.startsWith('/api/todos'));
+    dispatch((handlers) => {
+      handlers.onAny?.(envelope);
+      handlers.onTodosChanged?.(envelope.data ?? {});
+    });
+  });
+
+  source.addEventListener('keeps.changed', (e: MessageEvent) => {
+    const envelope = parseEnvelope<Record<string, never>>(e.data);
+    if (!envelope) return;
+    transport.clearReadCacheMatching((path) => path.startsWith('/api/keeps'));
+    dispatch((handlers) => {
+      handlers.onAny?.(envelope);
+      handlers.onKeepsChanged?.();
+    });
+  });
+
   source.addEventListener('experiments.changed', () => {
     if (isActiveSource()) noteStreamFrame('other');
     announceExperimentsChanged();
@@ -295,7 +315,7 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
   source.addEventListener('mail.friends.updated', (e: MessageEvent) => {
     const envelope = parseEnvelope<Record<string, unknown>>(e.data);
     if (!envelope) return;
-    transport.clearReadCacheMatching((path) => path.startsWith('/api/mail/friends'));
+    transport.clearReadCacheMatching((path) => path.startsWith('/api/mail/friends') || path.startsWith('/api/inbox'));
     dispatch((handlers) => {
       handlers.onAny?.(envelope);
       handlers.onFriendsUpdated?.();

@@ -370,14 +370,15 @@ failover, and is refused unpinned (C-6 item 7). What changes is what happens aft
     **every** opaque payload of that Source identity dropped for the rest of the turn: signatures, encrypted reasoning
     and native hosted payloads, since the refusal does not say which one failed. Once per (turn, identity); no
     evidence is written (§3.2).
-- **Anthropic search compatibility is request-scoped** (C-2 `provider.md`, `search-history-recovery.md`). A precise
+- **Anthropic search compatibility** (C-2 `provider.md`, `search-history-recovery.md`). A precise
   ciphertext/citation rejection must correspond to native search ciphertext actually sent. The exact prefill error
   allows only a guarded trial on a valid mixed server/client continuation with completed native search history; it
   is not a permanent capability diagnosis. Once per identity per run, render that history with `replay=False` on the
   same hop, preserving native execution and the in-flight exchange. An explicit refusal of remaining current
   ciphertext can still use the existing hosted-opaque fallback. Both paths may replace an uncommitted failed partial
   in the model-request loop: audit usage, do not publish duplicate narration/search cards or rerun completed client
-  tools. The history-only decision stays in memory; no new persisted refusal payload or gateway evidence rule is added.
+  tools. Only explicit refusals (including a named `web_search/replay` handback) bind future turns of this
+  Session and Source identity. Prefill trials stay in memory. No new payload kind or gateway evidence rule is added.
 - **The cost is one cold prompt prefix.** Dropping a native declaration changes the tools block, so the resend and
   the next turns start a new cache prefix: once per (Source, model, tool), since evidence is per model (another
   model of the same Source may run the tool), when the refusal is first learned, and again only
@@ -591,8 +592,11 @@ those results: it would close the still-open server-tool turn and the provider r
 wait until the deferred result has arrived, including after a restart: T3 derives the open barrier from the
 persisted transcript and owning Turn, leaves accepted inputs unconsumed, and restores them to `Agent.resume`'s
 queue before it opens admission. A stopped/settled Turn has no continuation barrier and admits them normally.
-A subsequent internal `pause_turn` preserves the entire linked exchange
-natively without requiring historical replay evidence.
+A subsequent internal `pause_turn` or client tool call continues the entire linked exchange. Both the compiler
+and the Hub keep it native without requiring historical replay evidence. On the pinned wire with native search
+still declared, the Hub follows result-only search IDs back to the previous response's pending uses across
+matching client results. A self-contained use/result pair does not link responses. Unrelated history still
+needs replay permission; an actual pin refusal still triggers the usual handback.
 
 A failed partial and every client-tool result owned by that failed response are omitted together from the effective request history used by in-flight discovery, completion pairing and wire compilation. Their durable rows remain audit facts, and reused client call ids become eligible again only after the next valid assistant response resets that failed-attempt scope. For the same
 Anthropic origin/account's deferred exchange, the partial neither closes the in-flight request nor completes a pair for

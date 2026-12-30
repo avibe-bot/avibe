@@ -586,7 +586,20 @@ def _migrate_legacy_model_hub_payload(payload: dict) -> tuple[dict, bool, tuple[
                 )
             except (TypeError, ValueError):
                 return payload, False, ()
-    for backend in ("claude", "codex"):
+    legacy_backends = ("claude", "codex")
+    opencode = agents.get("opencode")
+    # v3.0.8 and v3.0.9 wrote an empty mappings list instead of routes.
+    # A nonempty legacy menu used provider-qualified selections, which cannot
+    # be treated as the current catalog's source-independent model IDs.
+    if (
+        isinstance(opencode, dict)
+        and set(opencode) <= {"backend", "mode", "menu_kind", "sources", "mappings", "menu"}
+        and opencode.get("mappings") == []
+        and isinstance(menu := opencode.get("menu"), dict)
+        and menu.get("checked") == []
+    ):
+        legacy_backends += ("opencode",)
+    for backend in legacy_backends:
         agent = agents.get(backend)
         if agent is None:
             continue
@@ -604,7 +617,8 @@ def _migrate_legacy_model_hub_payload(payload: dict) -> tuple[dict, bool, tuple[
             "removed_model_ids",
         }:
             return payload, False, ()
-        if agent.get("backend") != backend or agent.get("menu_kind") != "fixed":
+        menu_kind = "open" if backend == "opencode" else "fixed"
+        if agent.get("backend") != backend or agent.get("menu_kind") != menu_kind:
             return payload, False, ()
         if "mode" in agent:
             mode = agent["mode"]
@@ -655,7 +669,7 @@ def _migrate_legacy_model_hub_payload(payload: dict) -> tuple[dict, bool, tuple[
         or any(
             isinstance(agents.get(backend), dict)
             and "mappings" in agents[backend]
-            for backend in ("claude", "codex")
+            for backend in legacy_backends
         )
         or any(
             isinstance(source, dict)
@@ -701,13 +715,13 @@ def _migrate_legacy_model_hub_payload(payload: dict) -> tuple[dict, bool, tuple[
 
     warnings: list[str] = []
     migrated_agents: dict[str, object] = copy.deepcopy(agents)
-    for backend in ("claude", "codex"):
+    for backend in legacy_backends:
         raw_agent = agents.get(backend)
         if not isinstance(raw_agent, dict):
             continue
 
         agent = copy.deepcopy(raw_agent)
-        source_order = _legacy_source_order(migrated_model_hub, sources_by_id, agent, backend)
+        source_order = _legacy_source_order(model_hub, sources_by_id, agent, backend)
         source_settings = {"order": source_order}
         route_ids = list(model_hub_fixed_menu_ids(backend))
 
@@ -748,12 +762,12 @@ def _migrate_legacy_model_hub_payload(payload: dict) -> tuple[dict, bool, tuple[
         allowed_agent = {
             key: value
             for key, value in agent.items()
-            if key in {"backend", "mode", "menu_kind", "menu", "models"}
+            if key in {"menu", "models", "removed_model_ids"}
         }
         allowed_agent["backend"] = backend
         agent_mode = agent.get("mode")
         allowed_agent["mode"] = agent_mode if isinstance(agent_mode, str) and agent_mode in {"hub", "direct"} else "direct"
-        allowed_agent["menu_kind"] = "fixed"
+        allowed_agent["menu_kind"] = "open" if backend == "opencode" else "fixed"
         allowed_agent["sources"] = source_settings
         allowed_agent["routes"] = routes
         migrated_agents[backend] = allowed_agent
@@ -2066,6 +2080,11 @@ class RuntimeConfig:
     agent_events_trace_retention_days: int = 30
     skill_observability_enabled: bool = True
     computer_use_desktop_enabled: bool = False
+    # Voice hardware reads these optional preferences defensively. A malformed
+    # value disables proactive audio without preventing configuration loading.
+    voice_hardware_timezone: Optional[str] = None
+    voice_hardware_quiet_start: str = "22:00"
+    voice_hardware_quiet_end: str = "08:00"
 
     def __post_init__(self) -> None:
         if not isinstance(self.skill_observability_enabled, bool):
@@ -4441,6 +4460,7 @@ class _NetworkCloud(NamedTuple):
     instance_secret_generation: str | None = None
     tunnel_token_generation: str | None = None
     session_secret_generation: str | None = None
+    cloudflared_path: str = ""
     has_credential = VibeCloudRemoteAccessConfig.has_credential
     has_any_credential = VibeCloudRemoteAccessConfig.has_any_credential
     has_sealed_credentials = VibeCloudRemoteAccessConfig.has_sealed_credentials
@@ -4498,6 +4518,7 @@ class NetworkConfigSnapshot(NamedTuple):
                 cloud.instance_secret, cloud.session_secret, cloud.tunnel_token, cloud.client_id,
                 cloud._plaintext_credentials(), cloud.instance_secret_ref, cloud.tunnel_token_ref, cloud.session_secret_ref,
                 cloud.instance_secret_generation, cloud.tunnel_token_generation, cloud.session_secret_generation,
+                cloud.cloudflared_path,
             )),
             config.load_warnings, config._recovery_guard,
         )
@@ -5437,6 +5458,9 @@ class V2Config:
                 "agent_events_trace_retention_days": self.runtime.agent_events_trace_retention_days,
                 "skill_observability_enabled": self.runtime.skill_observability_enabled,
                 "computer_use_desktop_enabled": self.runtime.computer_use_desktop_enabled,
+                "voice_hardware_timezone": self.runtime.voice_hardware_timezone,
+                "voice_hardware_quiet_start": self.runtime.voice_hardware_quiet_start,
+                "voice_hardware_quiet_end": self.runtime.voice_hardware_quiet_end,
             },
             "agents": {
                 "opencode": self.agents.opencode.__dict__,

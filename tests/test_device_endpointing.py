@@ -447,6 +447,8 @@ class ScriptedDevice:
 
 
 class ScriptedScope:
+    activate = None  # Legacy scripted transport has no signed takeover gate.
+
     def __init__(self, *, delays=None, fail=None):
         self.calls = []
         self.delays = delays or {}

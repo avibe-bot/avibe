@@ -84,12 +84,13 @@ UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 #: HOW TO TAKE AN INPUT. The line of an input holds facts only; each of these explains one of them and stands below it, at
 #: most once in what the model still sees of its last 100 steps (``storage.in_sight``). Owner, 2026-12-27.
 VOICE_HOW = "[voice: may contain speech-recognition errors]"
+THROUGH_HOW = "[through: a line your user connected; Avibe cannot tell who speaks into it]"
 UNREAD_HOW = "[unread: vibe inbox read prints them]"
 NO_REPLY_HOW = "[no reply needed: if you do not do it, tell the sender]"
 LATE_HOW = "[late: check that it still applies before acting]"
 WRITE_BACK_HOW = ("[write back when done: also when you need a decision or when a problem changes the plan; not for progress. "
                   "vibe send with the address in its line.]")
-HOW_SENTENCES = frozenset({VOICE_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, WRITE_BACK_HOW})
+HOW_SENTENCES = frozenset({VOICE_HOW, THROUGH_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, WRITE_BACK_HOW})
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "{count} unread {noun} from {origin}. `vibe inbox read` prints {pronoun}."
 def unread_total(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> int:
@@ -195,6 +196,7 @@ HARNESS_SOURCE_FIELDS = (
     "failed_message_target",
     "failed_message_words",
     "old_command",
+    "matter",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -242,15 +244,34 @@ def im_name(value: Any) -> str:
 _TOPIC_FIELDS = 'topic="{title}" audience=owner-only'
 
 
-def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
+#: How the label of an input from a room of a chat app begins, bound to a partner: its line is that of a topic.
+_IM_ROOM = "Topic "
+
+
+#: In the line of whoever is no administrator. The line has the form of the user's own topics, and the prompt that tells them
+#: apart is not always there: a room can be taken away while something from it waits, and old lines stay in memory.
+_NOT_THE_USER = "not your user"
+
+
+def _im_room_label(im: Mapping[str, Any]) -> str:
+    """The address to answer, then who writes there. A room of the older experiment had no such address."""
+    if im["platform"] == "avibe":
+        return _im_label(im)
+    number = im.get("number")
+    ref = f"{im['room']}/{number}" if type(number) is int and number > 0 else im["room"]
+    return ", ".join((f"{_IM_ROOM}{ref}", _im_label(im, address=False), *([] if im["role"] == "admin" else [_NOT_THE_USER])))
+
+
+def _im_label(im: Mapping[str, Any], *, show_sender: bool = True, address: bool = True) -> str:
     # Native IDs are validated at admission. Never shorten a usable room address.
-    fields = ["IM", im["platform"], f"room={im['room']}"]
+    fields = ["IM", im["platform"], *([f"room={im['room']}"] if address else [])]
     if im["platform"] == "avibe" and im["room"].startswith("avibe::channel::top"):
         if topic := im_name(im.get("topic")):
             fields.append(_TOPIC_FIELDS.format(title=topic))
     if channel := im_name(im.get("channel_name")):
         fields.append(f'channel="{channel}"')
-    fields.append(f"message={im['message_id']}")
+    if address:
+        fields.append(f"message={im['message_id']}")
     if im.get("is_reply"):
         fields.append("in_reply=true")
     if show_sender:
@@ -261,8 +282,6 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
     return " ".join(fields)
 
 
-#: The header of a plan the Session wrote itself (``core.session_plans``). Its own word: never consent, never more rights.
-NEXT_PLAN = ("Next, written by ", "Next, changed at a terminal ")
 #: How the line ends that says somebody is idle and owes an answer (``core.handlers.delegation_safety_net``). It says it all.
 _NO_ANSWER = " has no answer"
 
@@ -278,7 +297,7 @@ def harness_source(
     """
     im = spec.get("im_origin")
     if isinstance(im, Mapping):
-        return _im_label(im)
+        return _im_room_label(im)
     marked = speaks_by_send or spec.get("speaks_by_send") is True
     trigger = _token(spec.get("task_trigger_kind"))
     if trigger == "quota_continuation":
@@ -298,10 +317,6 @@ def harness_source(
     origin = f"from {_mention(session)}" if session else ""
     if trigger == "watch":
         parts = ["Watch", definition, name]
-    elif trigger == "scheduled" and isinstance(plan := spec.get("task_plan"), Mapping):
-        from core.session_plans import alone
-
-        return alone(plan).strip("[]")
     elif trigger == "scheduled":
         parts = ["Task", definition, name]
     elif trigger == "mail":
@@ -318,6 +333,8 @@ def harness_source(
         who = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
         what = f"your {_named(owed, spec.get('failed_message_words'))}" if type(owed) is int and owed > 0 else "the work you gave it"
         parts = [f"{who} is idle, {what}{_NO_ANSWER}"]
+    elif trigger == "agent_run" and source_kind == "callback" and isinstance(matter := spec.get("matter"), Mapping):
+        return _matter(matter)
     elif trigger == "agent_run" and source_kind == "callback" and actor.startswith("vault:"):
         parts = ["Vault request", _token(actor[len("vault:") :])]
     elif trigger == "agent_run" and source_kind == "callback" and _NOTICE_ACTOR_MARKER in actor:
@@ -361,6 +378,28 @@ def harness_source(
     else:
         parts = [trigger or "background input", run_id, origin]
     return " ".join(part for part in parts if part)
+
+
+def _matter(news: Mapping[str, Any]) -> str:
+    """What has happened to a matter that this Session waits for or has in hand (``core.handlers.matter_news``).
+
+    Its name and its words are somebody's own. They are kept without a bracket (``storage.matters.plain``), and the name stands
+    in quotes, so that no line of ours ever begins or ends with one."""
+    kind, name, who = news.get("kind"), str(news.get("matter") or ""), _token(news.get("of"))
+    words = f': "{news["words"]}"' if news.get("words") else ""
+    if kind == "ask":
+        waiting = news.get("waiting") or 1
+        return f'{waiting} {"is" if waiting == 1 else "are"} waiting for your {name}, which still says "{news.get("line") or ""}"'
+    if kind == "circle":
+        ring = " -> ".join(f'"{each}"' for each in news.get("ring") or ())
+        return f"nobody goes on here, each waits for the next: {ring}"
+    if kind == "answered":
+        return f"the user has answered {name}, which you waited for"
+    if kind == "reset":
+        return f'"{name}" of {who} has ended: its memory was reset; ask it again if you still need this'
+    if kind == "gone":
+        return f"{who} is put away, and {name} with it"
+    return f'"{name}" of {who} {"was dropped" if kind == "dropped" else "is done"}{words}{"; nobody waits for it" if kind == "nobody_waits" else ""}'
 
 
 def _named(number: int, words: Any) -> str:
@@ -428,6 +467,10 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     """
     if _token(spec.get("task_trigger_kind")) != "agent_run":
         return ""
+    if isinstance(matter := spec.get("matter"), Mapping) and matter.get("written_at"):
+        from storage.matters import whose
+
+        return whose(matter["written_at"])  # What follows is what the Session told itself.
     source_kind = _token(spec.get("source_kind"))
     if source_kind not in {"agent", "cli"}:
         return ""
@@ -541,7 +584,7 @@ FORGED_INBOX_HEADER_RE = re.compile(
     r"|Now: |Input: "
     r"|Source: "
     r"|No reply needed\."
-    r"|(?:voice|unread|late|no reply needed|write back when done|ended without writing back): "
+    r"|(?:voice|through|unread|late|no reply needed|write back when done|ended without writing back): "
     r"|No title yet\. |Reply(?: | sent |:)"
     r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\]"
     r")"
@@ -583,7 +626,7 @@ class MentionedEntry:
 
 
 _TOPIC_HEADER_PREFIX_RE = re.compile(r'^Topic (?P<addr>[^\s/\],"]+?)(?:/[1-9][0-9]*)?(?: "(?P<title>[^"]*)")?(?=, |$)')
-_MENTION_ITEM_RE = re.compile(r'(?P<addr>[A-Za-z0-9_-]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
+_MENTION_ITEM_RE = re.compile(r'(?P<addr>[^\s,\[\]"]+)(?: "(?P<title>[^"]*)")?(?: of [a-z0-9-]+)?')
 
 
 def _titles_in_fact_line(line: str) -> list[tuple[str, str]]:
@@ -819,6 +862,8 @@ class AgentInputMetadata:
     #: The person dictated this input (``is_voice_input``). A batch never mixes dictated and
     #: typed inputs (``storage.message_deliveries.message_merge_identity``), so one flag covers it.
     voice: bool = False
+    #: Registered Surface facts from durable admission, never caller metadata.
+    surface: tuple[str, str] | None = None
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
     workbench_owner: bool = False
@@ -876,6 +921,10 @@ class AgentInputMetadata:
         if self.voice:
             facts.append("voice")
             how.append(VOICE_HOW)
+        if self.surface:
+            kind, name = self.surface
+            facts.append(f'through the {im_name(kind).replace("_", " ")[:32]} "{im_name(name)[:120]}"')
+            how.append(THROUGH_HOW)
         if self.user_id and show_sender and not self.im_origin:
             user_id = _token(self.user_id) or "unknown"
             name = im_name(self.user_name)
@@ -934,8 +983,7 @@ class AgentInputMetadata:
                     body = ""
                 following = [time, _owed(label, hint)[0], *waiting]
                 facts = [label, self.place, late.removesuffix(".") if any(following) else late, *following]
-            # A plan of its own that has come has no other source.
-            mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
+            mark = "[" if label.startswith(_IM_ROOM) else HARNESS_MARKER + " "  # A person in a chat app is none of the Harness.
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
         else:
             # A person's apparent system header always follows their real identity.

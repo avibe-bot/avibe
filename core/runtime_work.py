@@ -109,6 +109,8 @@ class RuntimeWorkLane(str, Enum):
     MAIL_EXCHANGE = "mail_exchange"
     MAIL_JUNK = "mail_junk"
     MAIL_FILES = "mail_files"
+    MAIL_FILES_UP = "mail_files_up"
+    MAIL_SENDING = "mail_sending"
     TASK_DEFINITIONS = "task_definitions"
     WATCH_DEFINITIONS = "watch_definitions"
     REQUESTS = "requests"
@@ -118,6 +120,7 @@ class RuntimeWorkLane(str, Enum):
     FAILURE_NOTICES = "failure_notices"
     STALE_RUNS = "stale_runs"
     DELEGATION_SAFETY_NET = "delegation_safety_net"
+    MATTER_NEWS = "matter_news"
 
 
 @dataclass(frozen=True)
@@ -189,7 +192,7 @@ _EVENT_LANES = {
     "mail.updated": (RuntimeWorkLane.MAIL_NOTICES,),
     MAILBOXES_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES),
     MAIL_FRIENDS_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK,
-                                 RuntimeWorkLane.MAIL_FILES),
+                                 RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_FILES_UP, RuntimeWorkLane.MAIL_SENDING),
     QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET),
     RUNS_UPDATED_EVENT: (
         RuntimeWorkLane.REQUESTS,
@@ -197,6 +200,7 @@ _EVENT_LANES = {
         RuntimeWorkLane.FAILURE_NOTICES,
         RuntimeWorkLane.STALE_RUNS,
         RuntimeWorkLane.DELEGATION_SAFETY_NET,
+        RuntimeWorkLane.MATTER_NEWS,
     ),
     VAULTS_UPDATED_EVENT: (RuntimeWorkLane.VAULT_CALLBACKS,),
     DEFINITIONS_UPDATED_EVENT: (

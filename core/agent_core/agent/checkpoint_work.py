@@ -70,6 +70,10 @@ class Step:
     files: dict[str, str] | None
     usage: Usage | None
     complete: bool
+    # The next request can be the recovery itself, or a normal follow-up
+    # after recovery returned a tool call. Neither may substitute another batch.
+    refusal_recovery: bool = False
+    recovery_spent: bool = False
 
     def encode(self) -> str:
         record = dict(
@@ -77,6 +81,8 @@ class Step:
             messages=[message_to_dict(m) for m in self.messages], rounds=self.rounds,
             repair=self.repair, closed=self.closed, files=self.files,
             usage=usage_to_dict(self.usage) if self.usage is not None else None, complete=self.complete,
+            **({"refusal_recovery": True} if self.refusal_recovery else {}),
+            **({"recovery_spent": True} if self.recovery_spent else {}),
         )
         return _encode([_digest(record), record])
 
@@ -102,6 +108,8 @@ class Step:
         return step
 
     def _validate(self) -> None:
+        if type(self.refusal_recovery) is not bool or type(self.recovery_spent) is not bool:
+            raise ValueError("invalid checkpoint recovery state")
         messages = iter(self.messages)
         rounds, repaired, complete = 0, False, False
         for message in messages:

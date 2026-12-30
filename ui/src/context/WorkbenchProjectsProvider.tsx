@@ -26,6 +26,7 @@ import { overwritesRefusedFields, useCoalescedWrite } from '../lib/useCoalescedW
 import { errorMessage } from '@/lib/errorMessage';
 import { announceExperimentsChanged } from '@/lib/experimentsChanged';
 import { useConsumerActivation } from '@/lib/useConsumerActivation';
+import { WORKBENCH_LIST_PAGE_SIZE } from '../lib/workbenchListPageSize';
 import {
   createWorkbenchSessionReadOwnership,
   type WorkbenchSessionReadStamp,
@@ -65,11 +66,10 @@ import { useTopicListStore } from '../lib/topicList/useTopicListStore';
 // How many sessions to load per page under a project. The server clamps the
 // /api/sessions limit (to 200) and returns a cursor (next_before_id); both the
 // desktop sidebar and the mobile Projects page append the next page via a
-// "Load more" control rather than loading every session up front. Keep this at
-// 8 so both surfaces expose the same compact first page before lazy loading
-// longer histories. Both surfaces share a single per-project cache, so the page
-// size has to be one shared value (it can't differ per surface).
-const SESSIONS_PAGE_SIZE = 8;
+// "Load more" control rather than loading every session up front. Both surfaces
+// and the topic list share `WORKBENCH_LIST_PAGE_SIZE` so every group opens with
+// the same compact first page before lazy loading longer histories.
+const SESSIONS_PAGE_SIZE = WORKBENCH_LIST_PAGE_SIZE;
 const RECONNECT_SESSIONS_PAGE_SIZE = 200;
 // How long the first list waits for the projects the reader left open.
 const EXPANSION_READ_LIMIT_MS = 400;
@@ -1702,9 +1702,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         // Archived or hidden: the stored first page that lists it is out of date
         // for every reader, so it goes, rather than paint the Session again.
         if (sessionActivityInboxAction(data) === 'drop') forgetProjectSessionsListing(data.session_id, projectId);
-        if (data.event === 'archived') {
+        if (data.event === 'archived' || data.event === 'deleted') {
           sessionProjectRef.current.delete(data.session_id);
-          // Terminal archive (here or in another tab) — drop the row live.
+          // Terminal archive or empty-topic discard (here or in another tab) — drop the row live.
           setSessions((prev) => removeSessionRow(prev, data.session_id));
           return;
         }
@@ -2197,18 +2197,21 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   );
 
   const archiveSession = useCallback(
-    async (projectId: string | null, sessionId: string) => {
+    async (projectId: string | null, sessionId: string): Promise<WorkbenchSession | void> => {
       // Archive is terminal — the API reclaims bound tasks/watches/runs server-side.
       // Drop the row from the tree on success; throw so the caller's dialog can react.
-      await api.archiveSession(sessionId);
+      const archived = await api.archiveSession(sessionId);
       acceptSessionMutation(projectId, sessionId);
       sessionProjectRef.current.delete(sessionId);
       forgetProjectSessionsListing(sessionId, projectId);
-      if (isTopicListOn()) return topics.onActivity({ session_id: sessionId, scope_id: null, event: 'archived' });
+      if (isTopicListOn()) {
+        topics.onActivity({ session_id: sessionId, scope_id: null, event: 'archived' });
+        return archived;
+      }
       if (projectId == null) {
         unscoped.removeRow(sessionId);
         unscoped.scheduleRefresh();
-        return;
+        return archived;
       }
       setSessions((prev) => {
         const state = prev[projectId];
@@ -2218,6 +2221,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
           [projectId]: { ...state, sessions: state.sessions.filter((s) => s.id !== sessionId) },
         };
       });
+      return archived;
     },
     [acceptSessionMutation, api, topics, unscoped],
   );

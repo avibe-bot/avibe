@@ -19,7 +19,9 @@ The failure shape contains completed historical native searches, a later mixed s
 - Both a no-output rejection and a rejection after partial text/thinking/tool/search output are handled in the existing `_model` changed-request loop. Discard the failed, uncommitted attempt, audit its usage, and recompile from committed context on the same hop. No failed narration/search card is committed or republished. Vibey displays committed rows, not speculative deltas.
 - No client call from a failed attempt executes. Previously completed client tool results remain context and are not run again. This is neither generic same-request replay nor an outer `Agent.resume` continuation.
 - Allow one history-only trial per Source identity per run. An explicit current-ciphertext fallback is bounded by the existing one-per-(identity, payload kind) refusal handling. Already-portable requests and a repeated refusal cannot obtain another unchanged retry. RunScope still owns cancellation and normal tool/steer admission.
-- Keep history-only decisions in memory, not as a new persisted `replay_refusal.payloads` value. A later turn may probe native history again; a guarded prefill error is not a permanent capability verdict. Existing explicit opaque refusals still use the released `hosted` / `signature` format, readable on rollback and by forks. No projection/schema migration is needed.
+- Keep guarded prefill trials in memory. For explicit ciphertext/citation refusals, save a `replay_refusal` before retrying. Scope its `hosted` refusal to the historical web-search view of the Source identity (`search-history:` followed by the identity). Real Source identities are `sha256:` digests, so a rollback can read the v1 row without treating the entire account as unable to continue a live search. Preview and execution read the same Session rows; no migration or new payload kind.
+- At 60 seconds without a first body byte, log the Vibey gateway request's Source, attempt and wait phase once. Observe admission, engine connection and the wait after dispatch without changing deadlines, retry policy, request bytes or hop headers. After dispatch the engine and remote provider are not separately observable.
+- A pinned request can return the Model Hub's `pin_unavailable` handback naming `web_search/replay` instead of exposing the 400. Preserve the reason even on a speculative thread create; remember it before fresh resolution. The Hub stores separate capability evidence, whose wire stamp includes the Avibe and engine releases. The Session must not depend on that stamp matching. A generic handback or refusal to execute a tool is not replay evidence.
 - No Model Hub evidence rule is broadened. History-replay compatibility and the ability to execute native searches remain separate.
 
 ## Validation
@@ -37,10 +39,12 @@ The failure shape contains completed historical native searches, a later mixed s
 
 Run focused pytest and changed-file Ruff locally, independent read-only review, then exact-head Codex review and CI through the PR delivery loop. No live affected-session retry or deployment is part of validation.
 
+Restart a synthetic SQLite chat after either a named Hub handback or a provider 400 and check the first outgoing request, not just the row. The guarded prefill case must still probe again. Use a loopback engine and a controlled clock to check the one-shot warning and its phase; completion metrics alone cannot report where a pending request is waiting.
+
 ## Known-by-design
 
 - Portable history retains already-readable queries, sources, and citations, not decrypted page bodies.
 - A retried provider attempt can repeat provider-owned read-only searches. The client cannot guarantee exactly-once upstream work; recovery must not repeat previously executed client tools.
 - A successful compatibility trial does not establish the production root cause or prove that a hidden relay account changed.
-- History-only trials are run-local. This intentionally avoids a permanent capability assertion and a rollback-incompatible on-disk marker.
+- A Session with no stored refusal may need to encounter the error once before learning it.
 - Generic retry, transcript-continuation budgets, gateway evidence, routing policy, and other protocols are unchanged except that explicit invalid-request SSE codes are classified as permanent errors rather than unknown failures.

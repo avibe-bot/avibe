@@ -1,15 +1,17 @@
-import { useRef, useState } from 'react';
+import { lazy, Suspense, useRef, useState } from 'react';
 import { ArrowRight, Check } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
-import { ADMITTED_RETRY_STATES, isBackendFailureNotice, isModelAuthExpiredNotice, offersContinueOnVibey } from '../../lib/chatMessageTypes';
+import { ADMITTED_RETRY_STATES, isBackendFailureNotice, isContactNotice, isModelAuthExpiredNotice, offersContinueOnVibey } from '../../lib/chatMessageTypes';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { MODEL_HUB_SETTINGS_PATH, modelHubSourcePath } from '../settings/models/modelHubRoutes';
 import { Button } from '../ui/button';
 import type { FailureRetryOptions } from './FailureRetry';
+
+const ContactNoticeStep = lazy(() => import('./letters/ContactNoticeStep').catch(() => ({ default: () => null })));
 
 /** The step a failure notice names as data (`failure_next_step`), drawn from the Workbench's
  *  own copy: a notice is plain text, so any link in it comes from here, never from its body.
@@ -27,6 +29,13 @@ export function FailureNextStep({
   disabled?: boolean;
   onRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
 }) {
+  if (isContactNotice(message)) {
+    return (
+      <Suspense fallback={null}>
+        <ContactNoticeStep facts={message.metadata ?? {}} />
+      </Suspense>
+    );
+  }
   if (message.metadata?.failure_next_step === 'models' && (isBackendFailureNotice(message) || isModelAuthExpiredNotice(message))) {
     const sourceId = message.metadata?.failure_source_id;
     return <OpenModelsStep sourceId={typeof sourceId === 'string' && sourceId ? sourceId : null} />;

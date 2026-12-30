@@ -105,7 +105,7 @@ def test_failed_final_delivery_releases_session(isolated_state, tmp_path, monkey
     asyncio.run(recover())
 
 
-def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="final"):
+def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="final", *, final="the answer"):
     """Two identical prompts on one receiver; only the second UUID belongs to this Turn."""
     from uuid import uuid4
 
@@ -138,7 +138,7 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
                 uuid=uid or str(uuid4()),
                 sessionId=thread,
                 cwd=str(tmp_path),
-                parentUuid=events[-1]["uuid"] if events else None,
+                parentUuid=events[-1].get("uuid", anchor) if events else None,
                 message=dict(role=role, content=content, stop_reason=stop),
             )
         )
@@ -146,6 +146,13 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
     add("user", "same prompt")
     add("assistant", [dict(type="text", text="old answer")], "end_turn")
     add("user", "same prompt", uid=None if case == "wrong_turn" else anchor)
+    if case in {"attachment", "foreign_attachment", "missing_link"}:
+        add("attachment", None)
+        events[-1].pop("message")
+        if case == "foreign_attachment":
+            events[-1]["sessionId"] = str(uuid4())
+        if case == "missing_link":
+            events[-1].pop("uuid")
     if case in {"tool", "open", "wrong_call"}:
         add("assistant", [dict(type="tool_use", id="call")], "tool_use")
         if case != "open":
@@ -153,7 +160,7 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
     if case == "later":
         add("user", "a different request")
     stop = {"error": "stop_sequence", "partial": None, "abort": "max_tokens"}.get(case, "end_turn")
-    add("assistant", [dict(type="text", text="the answer")], stop)
+    add("assistant", [dict(type="text", text=final)], stop)
     events[-1].update(
         {
             "wrong_thread": dict(sessionId=str(uuid4())),
@@ -278,14 +285,60 @@ def test_recover_exact_completed_native_turn(isolated_state, tmp_path, monkeypat
         assert not results
 
 
+@pytest.mark.parametrize("told", [False, True])
+@pytest.mark.parametrize("prose", ["", "The answer.\n"])
+def test_recovered_claude_slip_uses_the_original_turn_marks(isolated_state, tmp_path, monkeypatch, told, prose):
+    """Unlike live delivery, the new controller must rebuild the context before ending this Turn."""
+    from core.controller import Controller
+    from storage import topic_list_setting, turn_speech
+    from storage.db import create_sqlite_engine
+
+    with create_sqlite_engine().begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        turn_speech.set_every_session(conn, True)
+        turn_speech.set_backend(conn, "claude", True)
+        turn_speech.set_slip(conn, True)
+    cut = _accepted_turn(tmp_path, backend="claude")
+    sid, tid, manager = cut.session_id, cut.turn_id, cut.manager
+    manager.controller._session_id_from_context = Controller._session_id_from_context
+    manager._active_identity = lambda *_: None
+    with cut.engine.begin() as conn:
+        assert turn_speech.facts(conn, tid)["slip"] is True
+        turn_speech.set_slip(conn, False)
+        if told:
+            conn.exec_driver_sql(
+                "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, "
+                "held_state, reply_wanted, created_at, sender_turn_id) VALUES ('msg_answer', ?, ?, 'room', 'room', "
+                "0, '9999-12-27T00:00:00Z', ?)", (sid, sid, tid),
+            )
+    claude_history(monkeypatch, tmp_path, cut.engine, sid, tid, final=prose + '{"doing":{"job":"ready"}}')
+
+    async def restart():
+        # Re-enter recovery for the same cut. A second full service loss would
+        # interrupt the new Turn that the reminder may legitimately have begun.
+        await asyncio.gather(*(manager.recover_durable_delivery_state(service_restart=True) for _ in range(2)))
+
+    asyncio.run(restart())
+    with cut.engine.connect() as conn:
+        assert message_deliveries.get_turn(conn, tid)["terminal_outcome"] == "completed"
+        assert conn.exec_driver_sql("SELECT line FROM session_matters WHERE session_id=? AND ended IS NULL", (sid,)).all() == [("ready",)]
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_deliveries WHERE dedupe_key=?", (f"closing_net:{tid}",)).scalar() == int(not told)
+        assert [r[0] for r in conn.exec_driver_sql(
+            "SELECT content_text FROM messages WHERE session_id=? AND type='assistant'", (sid,),
+        )] == ([prose.strip()] if prose else [])
+        rows = messages_service.list_session_messages(conn, session_id=sid)["messages"]
+        assert not any(r["type"] in {"result", "notify"} or '"doing"' in r["text"] for r in rows)
+
+
 @pytest.mark.parametrize(
-    "case", ["old", "wrong_folder", "tool", "open", "wrong_call", "later", "branch", "side", "synthetic"]
+    "case", ["old", "wrong_folder", "tool", "open", "wrong_call", "later", "branch", "side", "synthetic",
+             "attachment", "foreign_attachment", "missing_link"]
 )
 def test_claude_final_requires_a_single_closed_primary_chain(isolated_state, tmp_path, monkeypatch, case):
     cut = _accepted_turn(tmp_path, backend="claude")
     claude_history(monkeypatch, tmp_path, cut.engine, cut.session_id, cut.turn_id, case)
     answer = cut.manager._native_final(cut.turn_id)
-    if case == "tool":
+    if case in {"tool", "attachment"}:
         assert answer and answer[2] == "the answer"
     else:
         assert answer is None

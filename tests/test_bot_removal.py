@@ -73,14 +73,9 @@ def test_removal_counts_only_active_topics_of_this_agent_when_enabled(bots):
 
     alpha, beta = bots.get_bot("alpha"), bots.get_bot("beta")
     with bots.engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         ids = [sessions.create_partner_topic(conn, agent_id=bot.agent.id, title="Private", project_id=None,
                                              opened_from=None) for bot in (alpha, alpha, alpha, beta)]
         sessions.set_partner_topic_archived(conn, ids[2], True, authorization_context=instance_owner_context())
-        topic_list_setting.update_settings(conn, {"enabled": False})
-    assert bots.removal_preview("alpha")["topics"] == 0
-    with bots.engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
 
     # Explain the actual preview statement against the full migrated Session table.
     queries = []

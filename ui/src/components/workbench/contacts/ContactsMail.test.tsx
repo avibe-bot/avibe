@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 // 「邮件」: which list the page asks for, what a tap opens, and where Back leads. The views have tests of their own.
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, type InitialEntry } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiContext } from '@/context/apiContextInstance';
@@ -31,46 +31,66 @@ const RELEASE = {
   session_id: 'ses_release', builtin: false, hide_details: true, line: '', line_set_at: null,
 } as unknown as Bot;
 
-const row = (id: string, more: object = {}) => ({
-  id, at: '2026-12-26T01:00:00Z', mine: false, box: 'letters', who: { kind: 'friend', id: 'f1', name: '小王', address: 'wang@harbor' },
-  partner: { bot: 'release', name: '发布负责人' }, title: `title ${id}`, first: `first words of ${id}`, files: 0, read: false,
-  state: null, reason: null, uncertain: false, ...more,
-});
+const LETTER = { kind: 'friend', id: 'f1', name: '小王', address: 'wang@harbor', proven: true, known: null };
+/** A thread of one letter, as a row of the list. */
+const row = (id: string, more: { who?: object; mine?: boolean; state?: string; delivery?: object; [key: string]: unknown } = {}) => {
+  const { who, mine = false, state: sent, delivery, ...rest } = more;
+  return {
+    id, subject: `title ${id}`, partner: { bot: 'release', name: '发布负责人', address: 'release@studio' }, box: 'all', reason: null, deleteOn: null, unread: false,
+    people: [{ ...LETTER, ...who }], about: mine ? null : { ...LETTER, ...who }, ours: mine, count: 1, files: false, asks: null,
+    newest: { id, at: '2026-12-26T01:00:00Z', mine, text: `first words of ${id}`, ...(sent ? { state: sent } : {}), ...(delivery ? { delivery } : {}) }, ...rest,
+  };
+};
+const STRANGER = { kind: 'stranger', id: null, name: null, address: 'li@acme' };
+const BULK = { kind: 'address', id: null, name: null, address: 'x@bulk.example', proven: false };
 const friend = {
   id: 'f1', avibe: 'harbor', address: 'wang@harbor', name: '小王', named: true, remark: null, since: '2026-12-01T00:00:00Z', state: 'friend',
   added_by: { kind: 'owner', bot: null }, key_changed: null, same_owner: false, last: '2026-12-26T01:00:00Z',
   with: [{ bot: 'release', name: '发布负责人', letters: 2, last: '2026-12-26T01:00:00Z' }],
 };
 const drafts = { getSessionDraft: vi.fn(), getCachedSessionDraft: vi.fn(), setSessionDraft: vi.fn() };
-const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, more: 0, blocked: [] as object[] };
+const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, blocked: [] as object[], threads: {} as Record<string, object>, seen: [] as string[] };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-function serve(path: string): Response {
+function serve(path: string, init?: RequestInit): Response {
   const [route, query = ''] = path.split('?');
   const get = new URLSearchParams(query);
-  if (route === '/api/mail/letters') {
+  if (route === '/api/mail/threads') {
     state.asked.push(query);
-    return state.pages[query] ? answer(state.pages[query]) : answer({ letters: [], next: null });
+    return answer({ threads: [], more: false, tabs: { strangers: state.strangers }, ...state.pages[query] });
   }
-  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], requests: [], proposals: [], sent: [], blocked: state.blocked });
-  if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
-  if (route === '/api/mail/friends/read') {
-    const id = get.get('at') ?? 'newest';
-    return answer({
-      id, mine: false, partner: { bot: 'release', name: '发布负责人' }, friend: { address: 'wang@harbor', name: '小王' }, address: 'wang@harbor',
-      at: '2026-12-26T01:00:00Z', subject: '', text: `whole text of ${id}`, state: null, reason: null, uncertain: false, older: null, more: 0,
+  if (route === '/api/mail/threads/thread') {
+    const id = get.get('id')!;
+    const listed = Object.values(state.pages).flatMap((page) => (page as { threads?: ReturnType<typeof row>[] }).threads ?? []).find((item) => item.id === id) ?? row(id);
+    const { people: [who], newest } = listed;
+    return state.threads[id] ? answer(state.threads[id]) : answer({
+      ...listed, letters: [{ ...newest, who, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false }],
+      earlier: null, last: newest.mine ? null : id, blockable: listed.box === 'strangers',
     });
   }
+  if (route === '/api/mail/threads/seen') {
+    state.seen.push(JSON.parse(String(init?.body)).id);
+    return answer({ ok: true });
+  }
+  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], proposals: [], sent: [], blocked: state.blocked });
+  if (route === '/api/mail/friends/add') {
+    const body = JSON.parse(String(init?.body || '{}')) as { address?: string };
+    return answer({
+      ok: true,
+      friend: {
+        ...friend,
+        id: 'f_added',
+        address: body.address ?? STRANGER.address,
+        name: null,
+        named: false,
+      },
+    });
+  }
+  if (route === '/api/mail/friends/block') return answer({ ok: true });
+  if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
   if (route === '/api/mail/strangers') return state.strangers ? answer({ count: 1, senders: [] }) : answer({ available: false, reason: 'not_offered' });
   if (route === '/api/mail/quiet') return answer({ count: 0, senders: [] });
   if (route === '/api/mail/mailboxes') return answer({ available: true, avibe: 'studio', bots: [], registering: false });
-  if (route === '/api/mail/strangers/stranger' || route === '/api/mail/quiet/letter') {
-    const strange = route.endsWith('stranger');
-    return answer({
-      id: get.get('id'), address: 'li@acme', name: null, to: { bot: 'release', name: '发布负责人' }, at: '2026-12-26T01:00:00Z', reason: strange ? 'avibe' : 'scam',
-      friend: false, verified: true, first: true, subject: '', text: `whole text of ${get.get('id')}`, more: state.more, older: state.more ? 'older' : null, gone_at: null, gone_on: '2027-01-25',
-    });
-  }
   return answer({ error: 'changed' }, 409);
 }
 
@@ -87,9 +107,10 @@ const element = (selector: string) =>
     if (!found) throw new Error(`no ${selector}`);
     return found;
   });
-const letterRow = (id: string) => element(`[data-letter="${id}"]`);
+const threadRow = (id: string) => element(`[data-thread="${id}"]`);
 
-function open(entry: string) {
+function open(entry: InitialEntry | InitialEntry[]) {
+  const entries = Array.isArray(entry) ? entry : [entry];
   const api = {
     getHarnessWaitsCounts: vi.fn().mockResolvedValue({ ok: true, counts: { waiting: 0, problem: 0 } }),
     getBotCard: vi.fn().mockRejectedValue(new Error('off')), connectWorkbenchEvents: vi.fn(() => () => {}), ...drafts,
@@ -100,7 +121,7 @@ function open(entry: string) {
     displayName: (b: Bot) => b.display_name, holdOrder: () => () => {}, refresh: vi.fn().mockResolvedValue(undefined),
   } as unknown as BotsState;
   return render(
-    <MemoryRouter initialEntries={[entry]}>
+    <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
       <RouteSurfaceActiveContext.Provider value>
         <ApiContext.Provider value={api}>
           <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
@@ -116,55 +137,171 @@ function open(entry: string) {
 }
 
 beforeEach(async () => {
-  Object.assign(state, { pages: {}, asked: [], strangers: true, more: 0, blocked: [] });
+  Object.assign(state, { pages: {}, asked: [], strangers: true, blocked: [], threads: {}, seen: [] });
   desktop.is = false;
-  apiFetchMock.mockImplementation(async (path) => serve(path));
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  sight = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({ top: 10, bottom: 90, height: 80 } as DOMRect);
+  apiFetchMock.mockImplementation(async (path, init) => serve(path, init));
   await i18n.changeLanguage('zh');
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); vi.restoreAllMocks(); });
+let sight: ReturnType<typeof vi.spyOn<Element, 'getBoundingClientRect'>>;
 
 describe('「邮件」 in 通讯录', () => {
   it('is reached by one door, and every kind of letter opens where it belongs', async () => {
     state.pages['box=all'] = {
-      letters: [row('a'), row('s', { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } })], next: null,
+      threads: [row('a', { unread: true }), row('s', { box: 'strangers', reason: 'avibe', who: STRANGER })], more: false,
     };
-    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'scam', who: { kind: 'address', id: null, name: null, address: 'x@bulk.example' } })], next: null };
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: false };
     open('/contacts');
     fireEvent.click(await element('[data-contacts-door="mail"]'));
     expect(screen.queryByText('陌生人的来信')).toBeNull();
-    fireEvent.click(await letterRow('a'));
+    fireEvent.click(await threadRow('a'));
     expect(await screen.findByText('whole text of a')).toBeTruthy();
-    expect(where()).toBe('/contacts?view=mail&of=f1&by=release&read=a');
+    expect(where()).toBe('/contacts?view=mail&open=a');
+    // He has it before him: it is not new any more. And only what he has opened.
+    await waitFor(() => expect(state.seen).toEqual(['a']));
     systemBack();
-    fireEvent.click(await letterRow('s'));
+    fireEvent.click(await threadRow('s'));
     expect(await screen.findByText('whole text of s')).toBeTruthy();
-    expect(where()).toBe('/contacts?view=mail&stranger=s');
+    expect(where()).toBe('/contacts?view=mail&open=s');
     systemBack();
-    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-letter="s"]')));
-    fireEvent.click(document.querySelector('[data-letters-tab="junk"]')!);
-    fireEvent.click(await letterRow('j'));
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-thread="s"]')));
+    fireEvent.click(document.querySelector('[data-mail-tab="junk"]')!);
+    fireEvent.click(await threadRow('j'));
     expect(await screen.findByText('whole text of j')).toBeTruthy();
-    expect(where()).toBe('/contacts?view=mail&tab=junk&letter=j');
+    expect(where()).toBe('/contacts?view=mail&tab=junk&open=j');
     systemBack();
     expect(where()).toBe('/contacts?view=mail&tab=junk');
     systemBack();
     expect(where()).toBe('/contacts');
   });
 
+  it('does not take a letter for seen that comes while the thread lies open and nobody is there', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const letter = (id: string) => ({ ...row(id).newest, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false });
+    const thread = (last: string, ...ids: string[]) => ({ ...row('a', { unread: true }), letters: ids.map(letter), earlier: null, last, blockable: false });
+    state.pages['box=all'] = { threads: [row('a', { unread: true })], more: false };
+    state.threads.a = thread('a', 'a');
+    open('/contacts?view=mail&open=a');
+    await waitFor(() => expect(state.seen).toEqual(['a']));
+    state.threads.a = thread('b', 'a', 'b');
+    await vi.advanceTimersByTimeAsync(15_000);
+    await screen.findByText('whole text of b');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(state.seen).toEqual(['a']);
+    // Another window has the focus: a mouse that goes across this one says nothing.
+    focus.mockReturnValue(false);
+    fireEvent.pointerMove(window);
+    expect(state.seen).toEqual(['a']);
+    focus.mockReturnValue(true);
+    fireEvent.pointerMove(window);
+    await waitFor(() => expect(state.seen).toEqual(['a', 'b']));
+  });
+
+  it('does not take the first new letter for seen in a thread that had nothing new when he opened it', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const letter = (id: string) => ({ ...row(id).newest, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false });
+    const thread = (unread: boolean, last: string, ...ids: string[]) => ({ ...row('a', { unread }), letters: ids.map(letter), earlier: null, last, blockable: false });
+    state.pages['box=all'] = { threads: [row('a')], more: false };
+    state.threads.a = thread(false, 'a', 'a');
+    open('/contacts?view=mail&open=a');
+    await screen.findByText('whole text of a');
+    state.threads.a = thread(true, 'b', 'a', 'b');
+    await vi.advanceTimersByTimeAsync(15_000);
+    await screen.findByText('whole text of b');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(state.seen).toEqual([]);
+    // He is back, but the letter is folded away or above the screen: then he has not seen it either.
+    sight.mockReturnValue({ top: 0, bottom: 0, height: 0 } as DOMRect);
+    fireEvent.pointerMove(window);
+    expect(state.seen).toEqual([]);
+    sight.mockReturnValue({ top: 10, bottom: 90, height: 80 } as DOMRect);
+    fireEvent.pointerMove(window);
+    await waitFor(() => expect(state.seen).toEqual(['b']));
+  });
+
+  it('shows the letter a quote names, also in the folded middle and far up in a long thread', async () => {
+    const letter = (n: number) => ({ ...row(`l${n}`).newest, id: `l${n}`, who: LETTER, text: `whole text of l${n}`, files: [], later: [], missing: [], more_missing: 0, cut: false });
+    const part = (from: number, to: number, earlier: string | null) => ({ ...row('l0', { count: 30 }), letters: Array.from({ length: to - from }, (_, n) => letter(from + n)), earlier, last: 'l29', blockable: false });
+    apiFetchMock.mockImplementation(async (path, init) =>
+      path.startsWith('/api/mail/threads/thread') ? answer(path.includes('before=l10') ? part(0, 10, null) : path.includes('before=l20') ? part(10, 20, 'l10') : part(20, 30, 'l20')) : serve(path, init));
+    const view = open('/contacts?view=mail&open=l24');
+    await screen.findByText('whole text of l24');
+    view.unmount();
+    open('/contacts?view=mail&open=l12');
+    await screen.findByText('whole text of l12');
+    cleanup();
+    // The list names a thread by its oldest letter. For that nothing more is read than the newest ones.
+    open('/contacts?view=mail&open=l0');
+    await screen.findByText('whole text of l29');
+    expect(document.querySelector('[data-letter="l12"]')).toBeNull();
+    expect(document.querySelector('[data-thread-earlier]')).toBeTruthy();
+  });
+
+  it('says why there are no letters here, also where a thread was open', async () => {
+    apiFetchMock.mockImplementation(async (path, init) => (path.startsWith('/api/mail/threads') ? answer({ available: false, reason: 'not_paired' }) : serve(path, init)));
+    open('/contacts?view=mail&open=a');
+    const pane = await element('[data-mail-thread-pane]');
+    await waitFor(() => expect(pane.textContent).toContain(i18n.t('letters.mailbox.open.unpaired')));
+    expect(pane.querySelector('[aria-busy="true"]')).toBeNull();
+  });
+
+  it('goes on with what he reads when the list finds another row for it', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    desktop.is = true;
+    const letter = (id: string) => ({ ...row(id).newest, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false });
+    const thread = (unread: boolean, last: string, ...ids: string[]) => ({ ...row('a', { unread }), letters: ids.map(letter), earlier: null, last, blockable: false });
+    state.pages['box=all'] = { threads: [row('a', { newest: { ...row('b').newest } })], more: false };
+    state.threads.b = thread(false, 'b', 'a', 'b');
+    open('/contacts?view=mail&open=b');
+    await screen.findByText('whole text of b');
+    await threadRow('a');
+    const pane = document.querySelector('[data-mail-thread-pane]');
+    // Another one comes, and the list knows this thread by its oldest and its newest letter alone.
+    state.pages['box=all'] = { threads: [row('a', { unread: true, newest: { ...row('c').newest } })], more: false };
+    state.threads.b = thread(true, 'c', 'a', 'b', 'c');
+    await vi.advanceTimersByTimeAsync(15_000);
+    await screen.findByText('whole text of c');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(document.querySelector('[data-mail-thread-pane]')).toBe(pane);
+    expect(state.seen).toEqual([]);
+  });
+
+  it('hands over what stands in this thread, and a whole address only against a judgement that can be wrong', async () => {
+    const handed: object[] = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path !== '/api/mail/quiet/hand_over') return serve(path, init);
+      handed.push(JSON.parse(String(init?.body)));
+      return answer({ ok: true });
+    });
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK }), row('v', { box: 'junk', reason: 'virus', who: BULK })], more: false };
+    open('/contacts?view=mail&tab=junk&open=j');
+    fireEvent.click(await element('[data-thread-act="notjunk"]'));
+    await waitFor(() => expect(handed).toEqual([{ id: 'j', thread: true }]));
+    fireEvent.click(await element('[data-thread-act="notjunkall"]'));
+    await waitFor(() => expect(handed).toEqual([{ id: 'j', thread: true }, { id: 'j', all: true }]));
+    cleanup();
+    open('/contacts?view=mail&tab=junk&open=v');
+    await element('[data-thread-act="notjunk"]');
+    expect(document.querySelector('[data-thread-act="notjunkall"]')).toBeNull();
+  });
+
   it('beside the list, one letter takes the place of the other, and one step back closes it', async () => {
     desktop.is = true;
-    state.pages['box=all'] = { letters: [row('a'), row('b')], next: null };
+    state.pages['box=all'] = { threads: [row('a'), row('b')], more: false };
     open('/contacts');
     fireEvent.click(await element('[data-contacts-door="mail"]'));
-    fireEvent.click(await letterRow('a'));
+    fireEvent.click(await threadRow('a'));
     expect(await screen.findByText('whole text of a')).toBeTruthy();
-    fireEvent.click(await letterRow('b'));
+    fireEvent.click(await threadRow('b'));
     expect(await screen.findByText('whole text of b')).toBeTruthy();
     expect(screen.queryByText('whole text of a')).toBeNull();
     // Also after another tab: one step for whatever is open, one for the list.
-    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'scam' })], next: null };
-    fireEvent.click(document.querySelector('[data-letters-tab="junk"]')!);
-    fireEvent.click(await letterRow('j'));
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam' })], more: false };
+    fireEvent.click(document.querySelector('[data-mail-tab="junk"]')!);
+    fireEvent.click(await threadRow('j'));
     expect(await screen.findByText('whole text of j')).toBeTruthy();
     systemBack();
     expect(where()).toBe('/contacts?view=mail');
@@ -173,34 +310,58 @@ describe('「邮件」 in 通讯录', () => {
   });
 
   it('is narrowed from a card, and leads back to it', async () => {
-    state.pages['box=all&card=f1&bot=release'] = { letters: [row('a')], next: null };
+    state.pages['box=all&card=f1&bot=release'] = { threads: [row('a')], more: false };
     open('/contacts?friend=f1');
     fireEvent.click((await element('[data-contact-handle="dealing:release"]')).closest('button')!);
-    fireEvent.click(await letterRow('a'));
+    fireEvent.click(await threadRow('a'));
     expect(await screen.findByText('whole text of a')).toBeTruthy();
     systemBack();
     expect(where()).toBe('/contacts?view=mail&friend=f1&with=release');
-    fireEvent.click(document.querySelector('[data-letters-page] button')!); // The way back, named after the card.
+    fireEvent.click(document.querySelector('[data-mail-page] button')!); // The way back, named after the card.
     expect(where()).toBe('/contacts?friend=f1');
   });
 
   it('reads on from where a page ended, and all of what is shown again', async () => {
-    state.pages['box=all'] = { letters: [row('a')], next: '2026|a' };
-    state.pages[`box=all&before=${encodeURIComponent('2026|a')}`] = { letters: [row('b')], next: null };
+    state.pages['box=all'] = { threads: [row('a')], more: true };
+    state.pages['box=all&pages=2'] = { threads: [row('a'), row('b')], more: false };
     open('/contacts?view=mail');
-    await letterRow('a');
-    fireEvent.click(document.querySelector('[data-letters-more]')!);
-    await letterRow('b');
-    expect(document.querySelectorAll('[data-letter]')).toHaveLength(2);
-    expect(document.querySelector('[data-letters-more]')).toBeNull();
-    expect(state.asked).toEqual(['box=all', 'box=all', `box=all&before=${encodeURIComponent('2026|a')}`]);
+    await threadRow('a');
+    fireEvent.click(document.querySelector('[data-mail-more]')!);
+    await threadRow('b');
+    expect(document.querySelectorAll('[data-thread]')).toHaveLength(2);
+    expect(document.querySelector('[data-mail-more]')).toBeNull();
+    expect(state.asked).toEqual(['box=all', 'box=all&pages=2']);
+  });
+
+  it('searches the list, and still has the words when he comes back from a letter', async () => {
+    state.pages['box=all'] = { threads: [row('a'), row('b')], more: false };
+    state.pages['box=all&q=wang'] = { threads: [row('b')], more: false };
+    open('/contacts?view=mail');
+    await threadRow('a');
+    fireEvent.change(await element('[data-mail-page] input'), { target: { value: ' wang' } });
+    await waitFor(() => expect(document.querySelectorAll('[data-thread]')).toHaveLength(1));
+    fireEvent.click(await threadRow('b'));
+    expect(await screen.findByText('whole text of b')).toBeTruthy();
+    systemBack();
+    expect(document.querySelector<HTMLInputElement>('[data-mail-page] input')!.value).toBe(' wang');
+    expect(document.querySelectorAll('[data-thread]')).toHaveLength(1);
+  });
+
+  it('opens a letter to an Avibe that is no friend by the letter itself, for there is no card', async () => {
+    state.pages['box=all'] = { threads: [row('w', { mine: true, delivery: { state: 'left', reason: null, uncertain: false }, who: { ...STRANGER, address: 'qa@harbor' } })], more: false };
+    open('/contacts?view=mail');
+    const line = await threadRow('w');
+    expect(line.textContent).toContain('qa@harbor');
+    expect(line.querySelector('[data-thread-state]')).toBeNull();
+    fireEvent.click(line);
+    expect(where()).toBe('/contacts?view=mail&open=w');
   });
 
   it('never begins again while a page is on its way, and says that it is', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const second = `box=all&before=${encodeURIComponent('2026|a')}`;
-    state.pages['box=all'] = { letters: [row('a')], next: '2026|a' };
-    state.pages[second] = { letters: [row('b')], next: '2026|b' };
+    const second = 'box=all&pages=2';
+    state.pages['box=all'] = { threads: [row('a')], more: true };
+    state.pages[second] = { threads: [row('a'), row('b')], more: true };
     let release = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
     apiFetchMock.mockImplementation(async (path) => {
@@ -208,41 +369,41 @@ describe('「邮件」 in 通讯录', () => {
       return serve(path);
     });
     open('/contacts?view=mail');
-    await letterRow('a');
-    const button = () => document.querySelector<HTMLButtonElement>('[data-letters-more]')!;
+    await threadRow('a');
+    const button = () => document.querySelector<HTMLButtonElement>('[data-mail-more]')!;
     fireEvent.click(button());
     await vi.advanceTimersByTimeAsync(40_000);
     expect(button().disabled).toBe(true);
-    expect(state.asked).toEqual(['box=all', 'box=all']);
+    expect(state.asked).toEqual(['box=all']);
     release();
-    await letterRow('b');
+    await threadRow('b');
     expect(button().disabled).toBe(false);
   });
 
   it('offers the next page again when it could not be read', async () => {
-    const second = `box=all&before=${encodeURIComponent('2026|a')}`;
-    state.pages['box=all'] = { letters: [row('a')], next: '2026|a' };
-    state.pages[second] = { letters: [row('b')], next: null };
+    const second = 'box=all&pages=2';
+    state.pages['box=all'] = { threads: [row('a')], more: true };
+    state.pages[second] = { threads: [row('a'), row('b')], more: false };
     let broken = true;
     apiFetchMock.mockImplementation(async (path) => (path.endsWith(second) && broken ? new Response('', { status: 502 }) : serve(path)));
     open('/contacts?view=mail');
-    await letterRow('a');
-    fireEvent.click(document.querySelector('[data-letters-more]')!);
+    await threadRow('a');
+    fireEvent.click(document.querySelector('[data-mail-more]')!);
     await screen.findByText('暂时读不到列表，先显示上次读到的内容。');
-    expect(document.querySelector<HTMLButtonElement>('[data-letters-more]')!.disabled).toBe(false);
+    expect(document.querySelector<HTMLButtonElement>('[data-mail-more]')!.disabled).toBe(false);
     broken = false;
-    fireEvent.click(document.querySelector('[data-letters-more]')!);
-    await letterRow('b');
-    expect(document.querySelectorAll('[data-letter]')).toHaveLength(2);
+    fireEvent.click(document.querySelector('[data-mail-more]')!);
+    await threadRow('b');
+    expect(document.querySelectorAll('[data-thread]')).toHaveLength(2);
   });
 
   it('asks again by itself while it is open, because a letter of a friend has no event', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     open('/contacts?view=mail');
     await waitFor(() => expect(state.asked).toHaveLength(1));
-    state.pages['box=all'] = { letters: [row('new')], next: null };
+    state.pages['box=all'] = { threads: [row('new')], more: false };
     await vi.advanceTimersByTimeAsync(15_000);
-    await letterRow('new');
+    await threadRow('new');
   });
 
   it('never shows an empty list for a card that is gone, nor a box this Avibe does not have', async () => {
@@ -257,24 +418,24 @@ describe('「邮件」 in 通讯录', () => {
   });
 
   it('leads from a letter to all of the same address, and back step by step', async () => {
-    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
-    state.more = 1;
-    state.pages['box=all'] = { letters: [strange('s'), row('a'), strange('older')], next: null };
-    state.pages['box=strangers&like=s'] = { letters: [strange('s'), strange('older')], next: null, of: 'li@acme' };
+    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=all'] = { threads: [strange('s'), row('a'), strange('older')], more: false };
+    state.pages['box=strangers&like=s'] = { threads: [strange('s'), strange('older')], more: false, of: 'li@acme' };
     open('/contacts?view=mail');
-    fireEvent.click(await letterRow('s'));
+    fireEvent.click(await threadRow('s'));
     // Back names the list, whichever box the letter lies in.
     expect((await screen.findByRole('button', { name: '邮件' })).textContent).toBe('邮件');
     expect(screen.queryByText('陌生人的来信')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '同一个地址还有 1 封。' }));
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
     expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
-    await letterRow('older');
-    expect(document.querySelectorAll('[data-letter]')).toHaveLength(2);
+    await threadRow('older');
+    expect(document.querySelectorAll('[data-thread]')).toHaveLength(2);
     expect(screen.getByText('仅看：li@acme')).toBeTruthy();
-    expect(document.querySelector('[data-letters-tab]')).toBeNull();
-    fireEvent.click(await letterRow('older'));
+    expect(document.querySelector('[data-mail-tab]')).toBeNull();
+    fireEvent.click(await threadRow('older'));
     expect(await screen.findByText('whole text of older')).toBeTruthy();
-    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&stranger=older');
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&open=older');
     fireEvent.click(screen.getByRole('button', { name: '邮件' }));
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s'));
     systemBack();
@@ -284,49 +445,49 @@ describe('「邮件」 in 通讯录', () => {
   });
 
   it('shows the whole tab again when the letter it was narrowed by is gone, or when he clears it', async () => {
-    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
-    state.pages['box=strangers'] = { letters: [strange('s')], next: null };
-    state.pages['box=strangers&like=s'] = { letters: [strange('s')], next: null, of: 'li@acme' };
+    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers'] = { threads: [strange('s')], more: false };
+    state.pages['box=strangers&like=s'] = { threads: [strange('s')], more: false, of: 'li@acme' };
     apiFetchMock.mockImplementation(async (path) => (path.includes('like=gone') ? answer({ error: 'changed' }, 409) : serve(path)));
     open('/contacts?view=mail&tab=strangers&like=gone');
-    await letterRow('s');
+    await threadRow('s');
     expect(where()).toBe('/contacts?view=mail&tab=strangers');
     cleanup();
     open('/contacts?view=mail&tab=strangers&like=s');
     fireEvent.click(await screen.findByRole('button', { name: '清除筛选' }));
-    await element('[data-letters-tab="strangers"]');
+    await element('[data-mail-tab="strangers"]');
     expect(where()).toBe('/contacts?view=mail&tab=strangers');
   });
 
   it('in the window: another list is another step back, and other letters of it are not', async () => {
     desktop.is = true;
-    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
-    state.more = 1;
-    state.pages['box=strangers'] = { letters: [strange('s'), strange('older')], next: null };
+    const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers'] = { threads: [strange('s'), strange('older')], more: false };
     state.pages['box=strangers&like=s'] = { ...state.pages['box=strangers'], of: 'li@acme' };
     open('/contacts?view=mail&tab=strangers');
-    fireEvent.click(await letterRow('older'));
+    fireEvent.click(await threadRow('older'));
     await screen.findByText('whole text of older');
-    fireEvent.click(await letterRow('s'));
+    fireEvent.click(await threadRow('s'));
     await screen.findByText('whole text of s');
-    fireEvent.click(screen.getByRole('button', { name: '同一个地址还有 1 封。' }));
-    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s'));
-    fireEvent.click(await letterRow('older'));
-    fireEvent.click(await letterRow('s'));
-    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&stranger=s'));
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&open=s'));
+    fireEvent.click(await threadRow('older'));
+    fireEvent.click(await threadRow('s'));
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&open=s'));
     systemBack();
-    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&stranger=s'));
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s'));
     systemBack();
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers'));
   });
 
   it('keeps the letter he reads open when its list has nothing left, and the chip when nothing could be read', async () => {
-    state.pages['box=junk&like=j'] = { letters: [], next: null, of: 'x@bulk.example' };
-    open('/contacts?view=mail&tab=junk&like=j&letter=j');
+    state.pages['box=junk&like=j'] = { threads: [], more: false, of: 'x@bulk.example' };
+    open('/contacts?view=mail&tab=junk&like=j&open=j');
     expect(await screen.findByText('whole text of j')).toBeTruthy();
     await waitFor(() => expect(state.asked).toContain('box=junk&like=j'));
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
-    expect(where()).toBe('/contacts?view=mail&tab=junk&like=j&letter=j');
+    expect(where()).toBe('/contacts?view=mail&tab=junk&like=j&open=j');
     fireEvent.click(screen.getByRole('button', { name: '邮件' }));
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
     cleanup();
@@ -336,33 +497,76 @@ describe('「邮件」 in 通讯录', () => {
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
   });
 
-  it('leads from a junk letter to the card of its Avibe, whichever partner there wrote it', async () => {
+  it('stays with one address when a search there finds nothing, also while the words are taken away again', async () => {
+    const strange = row('s', { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers&like=s'] = { threads: [strange], more: false, of: 'li@acme' };
+    state.pages['box=strangers&like=s&q=nothere'] = { threads: [], more: false, of: 'li@acme' };
+    open('/contacts?view=mail&tab=strangers&like=s');
+    await threadRow('s');
+    fireEvent.change(await element('[data-mail-page] input'), { target: { value: 'nothere' } });
+    expect(await screen.findByText('没有匹配的信。')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
+    fireEvent.change(await element('[data-mail-page] input'), { target: { value: '' } });
+    expect(screen.queryByText('没有匹配的信。')).toBeNull();
+    await threadRow('s');
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
+  });
+
+  it('opens a blocked sender card from their face, and leads from a junk stranger popover to all of their junk letters', async () => {
     state.blocked = [{ ...friend, id: 'b1', address: 'wang@acme', name: '老李', state: 'blocked', blocked_at: '2026-12-20T00:00:00Z' }];
-    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'li@acme' } })], next: null };
+    const his = row('j', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'li@acme' } });
+    const bulkRow = row('jb', { box: 'junk', reason: 'scam', who: BULK });
+    state.pages['box=junk'] = { threads: [his, bulkRow], more: false };
+    state.pages['box=junk&like=jb'] = { threads: [bulkRow, row('older', { box: 'junk', reason: 'scam', who: BULK })], more: false, of: BULK.address };
     open('/contacts?view=mail&tab=junk');
-    fireEvent.click(await letterRow('j'));
+    fireEvent.click(await threadRow('j'));
     await screen.findByText('whole text of j');
-    fireEvent.click(screen.getByRole('button', { name: 'li@acme' }));
-    await waitFor(() => expect(where()).toContain('b1'));
+    fireEvent.click(document.querySelector('[data-letter-face="card"]')!);
+    await waitFor(() => expect(where()).toBe('/contacts?blocked=b1'));
+    systemBack();
+    await screen.findByText('whole text of j');
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    fireEvent.click(await threadRow('jb'));
+    await screen.findByText('whole text of jb');
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
+    await threadRow('older');
+    expect(where()).toBe('/contacts?view=mail&tab=junk&like=jb');
+    expect(screen.getByText(`仅看：${BULK.address}`)).toBeTruthy();
+  });
+
+  it('opens a contact card from their face and lets the newest letter fold and unfold', async () => {
+    state.pages['box=all'] = { threads: [row('a')], more: false };
+    open('/contacts?view=mail');
+    fireEvent.click(await threadRow('a'));
+    await screen.findByText('whole text of a');
+    const toggle = document.querySelector<HTMLButtonElement>('[data-letter-toggle="a"]')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(document.querySelector('[data-letter-face="card"]')!);
+    await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
   });
 
   it('moves between the tabs by the arrow keys, and never loses the focus when a letter is closed', async () => {
-    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'scam', who: { kind: 'address', id: null, name: null, address: 'li@acme' } })], next: null };
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: false };
     state.pages['box=junk&like=j'] = { ...state.pages['box=junk'], of: 'li@acme' };
     open('/contacts?view=mail');
     const all = await screen.findByRole('tab', { name: '全部' });
     all.focus();
     fireEvent.keyDown(all, { key: 'ArrowLeft' });
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
-    await waitFor(() => expect(document.activeElement?.getAttribute('data-letters-tab')).toBe('junk'));
+    await waitFor(() => expect(document.activeElement?.getAttribute('data-mail-tab')).toBe('junk'));
     expect(screen.getByRole('tab', { name: '全部' }).tabIndex).toBe(-1);
     cleanup();
     // Narrowed there are no tabs, and the row he came by is gone with its letter.
     open('/contacts?view=mail&tab=junk&like=j');
-    fireEvent.click(await letterRow('j'));
+    fireEvent.click(await threadRow('j'));
     await screen.findByText('whole text of j');
-    state.pages['box=junk&like=j'] = { letters: [row('older', { box: 'junk', reason: 'scam', who: { kind: 'address', id: null, name: null, address: 'li@acme' } })], next: null, of: 'li@acme' };
-    document.querySelector('[data-letter="j"]')?.removeAttribute('data-letter');
+    state.pages['box=junk&like=j'] = { threads: [row('older', { box: 'junk', reason: 'scam', who: BULK })], more: false, of: 'li@acme' };
+    document.querySelector('[data-thread="j"]')?.removeAttribute('data-thread');
     fireEvent.click(screen.getByRole('button', { name: '邮件' }));
     await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('清除筛选'));
   });
@@ -370,12 +574,12 @@ describe('「邮件」 in 通讯录', () => {
   it('hangs a letter above the box of its partner, keeps what stood there, sends nothing, and never one of junk', async () => {
     drafts.getSessionDraft.mockResolvedValue({ text: 'half a thought' });
     drafts.setSessionDraft.mockResolvedValue({ ok: true });
-    const strange = row('s', { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
-    state.pages['box=all'] = { letters: [row('a'), strange, row('w', { mine: true, state: 'taken' }), row('gone', { partner: { bot: 'former', name: '前任' } })], next: null };
-    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'scam', who: { kind: 'address', id: null, name: null, address: 'x@bulk.example' } })], next: null };
+    const strange = row('s', { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=all'] = { threads: [row('a'), strange, row('w', { mine: true, delivery: { state: 'taken', reason: null, uncertain: false } }), row('gone', { partner: { bot: 'former', name: '前任', address: 'former@studio' } })], more: false };
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: false };
     for (const id of ['a', 's', 'w']) {
       open('/contacts?view=mail');
-      fireEvent.click(await letterRow(id));
+      fireEvent.click(await threadRow(id));
       fireEvent.click(await screen.findByRole('button', { name: '和发布负责人聊这封' }));
       await waitFor(() => expect(where()).toBe('/chat/ses_release?view=chat'));
       expect(sessionDraftQuotes.get('ses_release')).toMatchObject({ message_id: `letter:${id}`, kind: 'letter', state: 'ok', letter: { id, title: `title ${id}` } });
@@ -386,13 +590,13 @@ describe('「邮件」 in 通讯录', () => {
     // Offline: with what this device holds.
     drafts.getSessionDraft.mockRejectedValue(new Error('offline'));
     drafts.getCachedSessionDraft.mockReturnValue('typed here');
-    open('/contacts?view=mail&stranger=s');
+    open('/contacts?view=mail&open=s');
     fireEvent.click(await screen.findByRole('button', { name: '和发布负责人聊这封' }));
     await waitFor(() => expect(drafts.setSessionDraft).toHaveBeenLastCalledWith('ses_release', 'typed here'));
     cleanup();
     for (const [entry, id] of [['/contacts?view=mail&tab=junk', 'j'], ['/contacts?view=mail', 'gone']]) {
       open(entry);
-      fireEvent.click(await letterRow(id));
+      fireEvent.click(await threadRow(id));
       await screen.findByText(id === 'j' ? 'whole text of j' : /whole text of/);
       if (id === 'j') expect(screen.queryByRole('button', { name: /聊这封/ })).toBeNull();
       cleanup();
@@ -401,13 +605,191 @@ describe('「邮件」 in 通讯录', () => {
 
   it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {
     state.pages['box=all'] = {
-      letters: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported', partner: { bot: 'release', name: 'release' } })], next: null,
+      threads: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported', partner: { bot: 'release', name: 'release', address: 'release@studio' } })], more: false,
     };
     open('/contacts?view=mail');
-    const mine = await letterRow('mine');
+    const mine = await threadRow('mine');
     expect(mine.textContent).toContain('发布负责人');
-    expect(document.querySelectorAll('[data-letter]')).toHaveLength(1);
-    expect(mine.querySelector('[data-letter-state]')).toBeTruthy();
+    expect(document.querySelectorAll('[data-thread]')).toHaveLength(1);
+    expect(mine.querySelector('[data-thread-state]')).toBeTruthy();
+  });
+
+  it('returns to the Inbox when opened from the Inbox (phone and desktop) or by a push, and back to 邮件 when opened from 邮件', async () => {
+    const strangerRow = row('s1', { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers'] = { threads: [strangerRow], more: false };
+    const prevState = window.history.state;
+
+    try {
+      // 1. Opened from Inbox row on phone -> top-left says 收件箱, Back pops one step to /inbox.
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', { pathname: '/contacts', search: '?view=mail&tab=strangers&open=s1&from=inbox', state: { fromInboxRow: true } }]);
+      const phoneBack = await element('[data-thread-back]');
+      expect(phoneBack.textContent).toContain('收件箱');
+      fireEvent.click(phoneBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 2. Opened from Inbox row on desktop -> top-left page back button says 收件箱, Back pops to /inbox.
+      desktop.is = true;
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', { pathname: '/contacts', search: '?view=mail&tab=strangers&open=s1&from=inbox', state: { fromInboxRow: true } }]);
+      await element('[data-thread-open="s1"]');
+      const desktopBack = screen.getByRole('button', { name: '收件箱' });
+      fireEvent.click(desktopBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 3. Opened by a push tapped in a running app (previous entry is a chat, no fromInboxRow state) -> goes to /inbox, not /chat/x.
+      desktop.is = false;
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/chat/x', '/contacts?view=mail&tab=strangers&open=s1&from=inbox']);
+      const warmPushBack = await element('[data-thread-back]');
+      expect(warmPushBack.textContent).toContain('收件箱');
+      fireEvent.click(warmPushBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 4. Opened by the push URL with no earlier in-app history -> top-left says 收件箱, Back goes to /inbox.
+      desktop.is = false;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&tab=strangers&open=s1');
+      const pushBack = await element('[data-thread-back]');
+      expect(pushBack.textContent).toContain('收件箱');
+      fireEvent.click(pushBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 5. Opened from 「邮件」 -> top-left says 邮件, Back returns to 「邮件」 (not /inbox).
+      window.history.replaceState({ idx: 1 }, '');
+      open('/contacts?view=mail&tab=strangers');
+      fireEvent.click(await threadRow('s1'));
+      const mailBack = await element('[data-thread-back]');
+      expect(mailBack.textContent).toContain('邮件');
+      fireEvent.click(mailBack);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers'));
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
+
+  it('stays on the letter without jumping after adding or blocking a stranger opened from the Inbox', async () => {
+    const strangerRow = row('s2', { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers'] = { threads: [strangerRow], more: false };
+    const prevState = window.history.state;
+
+    try {
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', '/contacts?view=mail&tab=strangers&open=s2&from=inbox']);
+      await element('[data-thread-open="s2"]');
+
+      // Adding to Contacts keeps the user on the letter.
+      fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
+      await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/mail/friends/add', expect.anything()));
+      expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s2&from=inbox');
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+
+      // Blocking also keeps the user on the letter (no jump away).
+      fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+      await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/mail/friends/block', expect.anything()));
+      expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s2&from=inbox');
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
+
+  it('keeps an explicitly folded newest letter folded when a newer letter arrives on refresh', async () => {
+    const base = row('l1');
+    const makeLetter = (id: string, at: string) => ({
+      id, at, mine: false, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false,
+    });
+    const l1 = makeLetter('l1', '2026-12-26T01:00:00Z');
+    const l2 = makeLetter('l2', '2026-12-26T02:00:00Z');
+    const l3 = makeLetter('l3', '2026-12-26T03:00:00Z');
+    state.threads['l1'] = { ...base, count: 2, letters: [l1, l2], earlier: null, last: 'l2', blockable: false };
+
+    open('/contacts?view=mail&open=l1');
+    await element('[data-letter="l2"][data-letter-open]');
+
+    // Fold the current newest letter (l2) explicitly.
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-letter-toggle="l2"]')!);
+    expect(document.querySelector('[data-letter="l2"][data-letter-open]')).toBeNull();
+
+    // A newer letter (l3) arrives on refresh; l2 must remain folded while l3 opens.
+    state.threads['l1'] = { ...base, count: 3, letters: [l1, l2, l3], earlier: null, last: 'l3', blockable: false };
+    document.dispatchEvent(new Event('visibilitychange'));
+    await element('[data-letter="l3"][data-letter-open]');
+    expect(document.querySelector('[data-letter="l2"][data-letter-open]')).toBeNull();
+    expect(document.querySelector('[data-letter="l1"][data-letter-open]')).not.toBeNull();
+  });
+
+  it('returns to the letter (with 邮件 on the back button) when opening a contact card from a letter face, on phone and desktop', async () => {
+    const prevState = window.history.state;
+    const friendRow = row('a1', { box: 'all', who: LETTER });
+    state.pages['box=all'] = { threads: [friendRow], more: false };
+
+    try {
+      // 1. Phone: open letter -> tap friend's face -> FriendCardView shows 邮件 -> tap 邮件 -> returns to letter.
+      desktop.is = false;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&open=a1');
+      const face = await element('[data-letter-face="card"]');
+      window.history.replaceState({ idx: 1 }, '');
+      fireEvent.click(face);
+      await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
+      const backBtn = await element('[data-card-back]');
+      expect(backBtn.textContent).toContain('邮件');
+      fireEvent.click(backBtn);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&open=a1'));
+      cleanup();
+
+      // 2. Desktop / App: same flow shows 邮件 on the card and goes back to the letter.
+      desktop.is = true;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&open=a1');
+      const deskFace = await element('[data-letter-face="card"]');
+      window.history.replaceState({ idx: 1 }, '');
+      fireEvent.click(deskFace);
+      await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
+      const deskBack = await element('[data-card-back]');
+      expect(deskBack.textContent).toContain('邮件');
+      fireEvent.click(deskBack);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&open=a1'));
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
+
+  it('opens a multi-letter thread from the list on its newest letter so only the newest stands open, and keeps the list row highlighted when a newer letter arrives', async () => {
+    desktop.is = true;
+    const l1 = { id: 'm1', at: '2026-12-26T01:00:00Z', mine: false, who: LETTER, text: 'older letter', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    const l2 = { id: 'm2', at: '2026-12-26T02:00:00Z', mine: false, who: LETTER, text: 'newest letter', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    const multi = {
+      ...row('m1'),
+      count: 2,
+      newest: { id: 'm2', at: '2026-12-26T02:00:00Z', mine: false, text: 'newest letter' },
+    };
+    state.pages['box=all'] = { threads: [multi], more: false };
+    state.threads['m2'] = { ...multi, letters: [l1, l2], earlier: null, last: 'm2', blockable: false };
+
+    open('/contacts?view=mail');
+    fireEvent.click(await threadRow('m1'));
+    await element('[data-letter="m2"][data-letter-open]');
+    expect(where()).toBe('/contacts?view=mail&open=m2');
+    expect(document.querySelector('[data-letter="m1"][data-letter-open]')).toBeNull();
+    expect((await threadRow('m1')).getAttribute('aria-current')).toBe('true');
+
+    // A newer letter arrives while reading: row.newest.id moves to m3, yet the row stays highlighted.
+    const l3 = { id: 'm3', at: '2026-12-26T03:00:00Z', mine: false, who: LETTER, text: 'arrived while reading', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    state.pages['box=all'] = {
+      threads: [{ ...multi, count: 3, newest: { id: 'm3', at: '2026-12-26T03:00:00Z', mine: false, text: 'arrived while reading' } }],
+      more: false,
+    };
+    state.threads['m2'] = { ...multi, letters: [l1, l2, l3], earlier: null, last: 'm3', blockable: false };
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(document.querySelector('[data-letter="m3"]')).not.toBeNull());
+    await waitFor(async () => expect((await threadRow('m1')).textContent).toContain('arrived while reading'));
+    expect((await threadRow('m1')).getAttribute('aria-current')).toBe('true');
   });
 });
 
@@ -420,23 +802,31 @@ describe('addresses of 「邮件」', () => {
     ['?view=quiet&sender=01MAWRYT', '/contacts?view=mail&tab=junk&like=01MAWRYT'],
     ['?view=strangers&sender=01MAWRYT', '/contacts?view=mail&tab=strangers&like=01MAWRYT'],
     ['?view=strangers', '/contacts?view=mail&tab=strangers'],
-    ['?letter=L&sender=b1', '/contacts?view=mail&tab=junk&letter=L'],
-    ['?stranger=L&sender=L&fromOlder=1', '/contacts?view=mail&tab=strangers&stranger=L'],
-    ['?friend=f1&with=main', '/contacts?view=mail&friend=f1&with=main&of=f1&by=main'],
-    ['?friend=f1&with=main&at=L', '/contacts?view=mail&friend=f1&with=main&of=f1&by=main&read=L'],
+    ['?letter=L&sender=b1', '/contacts?view=mail&tab=junk&open=L'],
+    ['?stranger=L&sender=L&fromOlder=1', '/contacts?view=mail&tab=strangers&open=L'],
+    ['?view=mail&tab=junk&letter=L', '/contacts?view=mail&tab=junk&open=L'],
+    ['?view=mail&friend=f1&with=main&of=f1&by=main&read=L', '/contacts?view=mail&friend=f1&with=main&open=L'],
+    ['?friend=f1&with=main', '/contacts?view=mail&friend=f1&with=main'],
+    ['?friend=f1&with=main&at=L', '/contacts?view=mail&friend=f1&with=main&open=L'],
   ])('%s from before opens the same thing', (old, now) => {
     const selection = read(old)!;
     expect(mailPath(selection)).toBe(now);
     expect(read(now.split('?')[1])).toEqual(selection);
   });
 
+  it('names one partner of another Avibe of his only with its card', () => {
+    const one = '/contacts?view=mail&friend=o1&name=ops&with=main';
+    expect(mailPath(read('?view=mail&friend=o1&name=ops&with=main')!)).toBe(one);
+    expect(mailPath(read('?view=mail&name=ops')!)).toBe('/contacts?view=mail');
+  });
+
   it('narrows by a letter only where there is no card', () => {
-    expect(mailPath(read('?view=mail&tab=junk&like=L&letter=M')!)).toBe('/contacts?view=mail&tab=junk&like=L&letter=M');
+    expect(mailPath(read('?view=mail&tab=junk&like=L&open=M')!)).toBe('/contacts?view=mail&tab=junk&like=L&open=M');
     expect(mailPath(read('?view=mail&like=L')!)).toBe('/contacts?view=mail');
     expect(mailPath(read('?view=mail&tab=junk&friend=f1&like=L')!)).toBe('/contacts?view=mail&tab=junk&friend=f1');
   });
 
-  it.each(['', '?view=requests', '?friend=f1', '?sent=s1', '?blocked=b1'])('%s is something else', (search) => {
+  it.each(['', '?ask=q1', '?friend=f1', '?blocked=b1'])('%s is something else', (search) => {
     expect(read(search)).toBeNull();
   });
 });

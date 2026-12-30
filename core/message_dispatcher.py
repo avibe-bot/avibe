@@ -29,11 +29,12 @@ from modules.agents.catalog import AGENT_BACKENDS
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
-from modules.im.one_try import ONE_TRY, Once
+from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, Once, OneTry, refusal
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
-from core.citations import CitationBundle, materialize_citations
+from core.citations import CitationBundle, materialize_citations, without_citation_markers
+from core import closing_slip
 from core.closing_slip import LAST_WORDS
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
@@ -386,6 +387,8 @@ _ACTION_TIME_HINT_S = 10.0
 # Name the result attachment gets when a platform has no native Markdown upload
 # and the full text has to ride its ordinary file path instead.
 _RESULT_DOCUMENT_NAME = "result.md"
+#: Why a file was not sent, for who sent it.
+_LIVE_DATABASE = "a live database of Avibe is not sent"
 
 
 @dataclass
@@ -436,10 +439,10 @@ _MAX_THREAD_CURRENT_MESSAGE_IDS = 2048
 _MAX_SESSION_TOKEN_TOTALS = 2048
 
 
-def _unseen(context: MessageContext) -> MessageContext:
-    """The same for what is only written down, and goes out to nobody."""
+def _unseen(context: MessageContext, *, slip: bool = True) -> MessageContext:
+    """The same for what is only written down, and goes out to nobody. Without ``slip`` it is not read for one (again)."""
     alone = copy.copy(context)
-    alone.platform_specific = {**(context.platform_specific or {}), 'suppress_delivery': True}
+    alone.platform_specific = {**(context.platform_specific or {}), 'suppress_delivery': True, **({} if slip else {'slip': False})}
     return alone
 
 
@@ -1494,6 +1497,38 @@ class ConsolidatedMessageDispatcher:
                 logger.debug("Failed to delete status bubble %s; collapsing instead: %s", bubble_id, err)
         await self._collapse_status_bubble(context, im_client, reason=reason)
 
+    def _whose_slip(self, context: MessageContext) -> tuple[Any, str, str, Any]:
+        """For ``core.closing_slip``: the store, the Session, its Turn, and the rights its commands have. These are for what it writes
+        to be read later, None is the owner's, and they are read from the record alone: a look at the disk can stall."""
+        from core.caller_context import caller_context_from_platform_payload, caller_resource_user_context
+        from storage.db import get_cached_sqlite_engine
+
+        spec = context.platform_specific or {}
+        caller = caller_context_from_platform_payload(spec, message=context, fallback_platform=getattr(self.controller.config, "platform", None))
+        return get_cached_sqlite_engine(), str(spec.get("agent_session_id") or ""), str(spec.get("turn_token") or ""), caller_resource_user_context(caller)
+
+    async def _end_with_slip(self, context: MessageContext, said: str, *, goes_on: bool) -> closing_slip.Ended:
+        """The one place where the slip of a Turn is taken, whatever program wrote it."""
+        def take() -> closing_slip.Ended:
+            engine, session_id, turn_id, whose = self._whose_slip(context)
+            return closing_slip.end_of_turn(engine, session_id, turn_id, said, authority=whose, goes_on=goes_on)
+
+        ended = await asyncio.to_thread(take)
+        # Whoever waited is woken at once, and not at the next round of the supervisor.
+        if callable(notify := getattr(getattr(self.controller, "runtime_work_supervisor", None), "notify", None)):
+            from core.runtime_work import RuntimeWorkLane
+
+            notify(RuntimeWorkLane.MATTER_NEWS)
+        return ended
+
+    async def _without_slip(self, context: MessageContext, said: str) -> str:
+        """The words of a text that stands beside the work of another program than Vibey, which strips its own."""
+        def part() -> str:
+            engine, session_id, turn_id, whose = self._whose_slip(context)
+            return closing_slip.beside_a_step(engine, session_id, turn_id, said, authority=whose)
+
+        return await asyncio.to_thread(part)
+
     def _who_waits_for_the_end(self, context: MessageContext, runs: list[str] | None = None) -> tuple[bool, bool]:
         """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs it has taken
         in: a context can be older than its Turn and still name those of another, and one Turn can hold several."""
@@ -2473,7 +2508,7 @@ class ConsolidatedMessageDispatcher:
         platform = self._get_platform(context)
         if platform == "avibe":
             return text
-        if "#" not in text and "@<bot:" not in text and "@<agent:" not in text:
+        if "#" not in text and "@<bot:" not in text and "@<agent:" not in text and "@<mail:" not in text:
             return text
         return await asyncio.to_thread(
             render_im_mentions,
@@ -3240,8 +3275,9 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        another_program = posted = a_script_reads_it = last_words = False
-        if marked and not is_error and canonical_type in {'result', 'output'}:
+        another_program = posted = a_script_reads_it = last_words = in_vain = False
+        slips = marked and not is_error and (context.platform_specific or {}).get('slip') is True
+        if marked and not is_error and (canonical_type in {'result', 'output'} or slips and canonical_type == 'assistant' and '{' in (text or '')):
             from core.caller_context import caller_context_from_platform_payload
 
             caller = caller_context_from_platform_payload(context.platform_specific, message=context)
@@ -3252,24 +3288,44 @@ class ConsolidatedMessageDispatcher:
                 await join(str((context.platform_specific or {}).get('turn_token') or ''))
             of_its_own = output_semantics.metadata.get(LAST_WORDS)  # Words about something in the background, given before this end.
             posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context, of_its_own)
-            last_words = not a_script_reads_it and (len(strip_silent_blocks(text or "").strip()) or of_its_own is not None)
+            last_words = not a_script_reads_it and of_its_own is not None
         if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
-            marked = speech_end = last_words = False
+            marked = speech_end = last_words = slips = False
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
         # none about something it had in the background (``detached``).
         unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
                                  and (current_runtime_turn or output_semantics.detached))
         kept = for_a_script = None
+        said_something = bool(text and text.strip())
+        last_text = text if another_program else output_semantics.metadata.get(closing_slip.SAID)
+        if last_text is not None and closing_slip.SAID in output_semantics.metadata:  # For here alone: it is no fact about the Turn.
+            output_semantics = replace(output_semantics, metadata={k: v for k, v in output_semantics.metadata.items() if k != closing_slip.SAID})
+        if speech_end and not is_error and not a_script_reads_it and last_text is not None and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
+            ended = await self._end_with_slip(context, last_text, goes_on=not another_program)
+            if another_program:
+                text, in_vain = ended.words, ended.in_vain
+                last_words = len(text) or last_words or (0 if slips else False)  # An end on a bare slip may have told nobody anything.
+        elif speech_end and slips and another_program and not a_script_reads_it:
+            text = closing_slip.read(text or '').prose  # He pressed Stop: nothing of it counts, and nobody is shown half of it.
+        elif slips and another_program and not speech_end and '{' in (text or ''):
+            # An output that comes too late, of a Turn that another has taken the place of, changes nothing.
+            text = await self._without_slip(context, text) if current_runtime_turn or output_semantics.detached else closing_slip.read(text).prose
+            if canonical_type == 'assistant' and not text.strip():
+                return None
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
         if marked and context.platform != 'avibe' and (canonical_type == 'assistant' or canonical_type == 'toolcall' and 'vibe send' in text):
             context = _unseen(context)  # In a chat app the one would look like an answer, and the other says one twice.
+        elif not marked and not is_error and canonical_type in {'assistant', 'result', 'output'} and closing_slip.by_habit(text or ''):
+            # Written by habit where somebody reads the text. Vibey's own has been through this.
+            engine, session_id, _, _ = self._whose_slip(context)
+            text = await asyncio.to_thread(closing_slip.for_people, engine, session_id, text, final=canonical_type == 'result', silent='<silent' in text.lower())
         if unheard:
-            if text and text.strip() and another_program:
-                # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody.
+            if said_something and another_program:
+                # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody. A slip is none.
                 key = output_semantics.idempotency_key
-                kept = await self.emit_agent_message(_unseen(context), 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
+                kept = text and text.strip() and await self.emit_agent_message(_unseen(context, slip=False), 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
                 if speech_end and a_script_reads_it:
                     for_a_script = materialize_citations(text, citations)
@@ -3430,7 +3486,8 @@ class ConsolidatedMessageDispatcher:
                         ),
                         "terminal_error": terminal_error,
                         "settles_run": output_semantics.settles_run,
-                        **({LAST_WORDS: last_words} if last_words else {}),
+                        **({LAST_WORDS: last_words} if last_words is not False else {}),
+                        **({closing_slip.IN_VAIN: in_vain} if in_vain else {}),
                         **quota_evidence,
                         "output_provenance": output_semantics.provenance(context),
                     },
@@ -3983,6 +4040,7 @@ class ConsolidatedMessageDispatcher:
             ) as commit:
                 primary_message_id: Optional[str] = None
                 scheduled_anchor_message_id: Optional[str] = None
+                buttons_on: list[str] = []
                 delivered_as_attachment = False
                 # Set once the result has been split-sent, whether or not it fully
                 # arrived: the fallback must not split-send the same content again.
@@ -4068,6 +4126,7 @@ class ConsolidatedMessageDispatcher:
                             delivery_buttons,
                             parse_mode,
                             subtext=done_footer,
+                            buttons_on=buttons_on,
                         )
                         scheduled_anchor_message_id = primary_message_id
                     except Exception as err:
@@ -4092,6 +4151,7 @@ class ConsolidatedMessageDispatcher:
                             delivery_buttons,
                             parse_mode,
                             subtext=done_footer,
+                            buttons_on=buttons_on,
                         )
                         scheduled_anchor_message_id = primary_message_id
                     except Exception as err:
@@ -4128,7 +4188,7 @@ class ConsolidatedMessageDispatcher:
                         except Exception as err:
                             logger.warning(f"Failed to upload result attachment: {err}")
                             if one_try:  # Who said it hears it, not the room.
-                                one_try.lost_files.append("result.md (the full text)")
+                                one_try.lost_files.append(LostFile("result.md with the full text", refusal(err) or NOT_CONFIRMED))
                             else:
                                 await im_client.send_message(
                                     target_context,
@@ -4165,6 +4225,7 @@ class ConsolidatedMessageDispatcher:
                                 delivery_buttons,
                                 parse_mode,
                                 subtext=done_footer,
+                                buttons_on=buttons_on,
                             )
                             scheduled_anchor_message_id = primary_message_id
                             if primary_message_id is not None:
@@ -4288,7 +4349,8 @@ class ConsolidatedMessageDispatcher:
                             communication_type,
                             persisted_result_text,
                             result_footer=folded_footer,
-                            metadata=output_metadata,
+                            # A button pressed there names that message, and quotes this one (``message_quotes.pressed_in_app``).
+                            metadata={**(output_metadata or {}), "carried_ids": buttons_on} if buttons_on else output_metadata,
                             native_message_id=native_output_id,
                             citations=citations,
                             existing_row_id=existing_row_id,
@@ -4740,7 +4802,9 @@ class ConsolidatedMessageDispatcher:
         buttons,
         parse_mode,
         subtext: Optional[str] = None,
+        buttons_on: Optional[list[str]] = None,
     ) -> str:
+        """``buttons_on`` is told the app's own id of the message that has the buttons."""
         keyboard = None
         if buttons and self._supports_quick_replies(context):
             keyboard = self._build_quick_reply_keyboard(context, buttons)
@@ -4752,18 +4816,20 @@ class ConsolidatedMessageDispatcher:
 
         native_markdown_sender = getattr(im_client, "send_markdown_message", None)
         if parse_mode == "markdown" and callable(native_markdown_sender):
-            return await native_markdown_sender(context, text, keyboard=keyboard, **footer)
-
-        if keyboard is not None:
-            return await im_client.send_message_with_buttons(
+            sent = await native_markdown_sender(context, text, keyboard=keyboard, **footer)
+        elif keyboard is not None:
+            sent = await im_client.send_message_with_buttons(
                 context,
                 text,
                 keyboard,
                 parse_mode=parse_mode,
                 **footer,
             )
-
-        return await im_client.send_message(context, text, parse_mode=parse_mode, **footer)
+        else:
+            sent = await im_client.send_message(context, text, parse_mode=parse_mode, **footer)
+        if keyboard is not None and sent and buttons_on is not None:
+            buttons_on.append(str(sent))
+        return sent
 
     async def _send_split_result_messages(
         self,
@@ -4773,6 +4839,7 @@ class ConsolidatedMessageDispatcher:
         buttons,
         parse_mode,
         subtext: Optional[str] = None,
+        buttons_on: Optional[list[str]] = None,
     ) -> Optional[str]:
         """Deliver a long result as multiple fresh messages.
 
@@ -4805,7 +4872,7 @@ class ConsolidatedMessageDispatcher:
             if want_buttons:
                 try:
                     message_id = await self._send_result_inline(
-                        im_client, context, chunk, buttons, parse_mode, subtext=chunk_subtext
+                        im_client, context, chunk, buttons, parse_mode, subtext=chunk_subtext, buttons_on=buttons_on
                     )
                 except Exception as err:
                     logger.warning("Failed to send split result chunk with quick replies, falling back: %s", err)
@@ -4919,25 +4986,28 @@ class ConsolidatedMessageDispatcher:
             require_non_database_file(resolved)
             return resolved
 
-        lost = []  # By name, where somebody asks what became of them; each is taken off once it is there.
-        if one_try := ONE_TRY.get():
-            lost = one_try.lost_files
-            lost.extend((fl.label or "").strip() or os.path.basename(fl.path) for fl in files)
+        one_try = ONE_TRY.get() or OneTry()  # Who said such a word hears what became of each file, and the room does not.
+        files = [(fl, LostFile((fl.label or "").strip() or os.path.basename(fl.path))) for fl in files]
+        one_try.lost_files.extend(item for _, item in files)
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
             return
 
-        notify_wechat_failure = self._is_wechat_context(context)
+        notify_wechat_failure = self._is_wechat_context(context) and not ONE_TRY.get()
 
-        for fl in files:
-            upload_title = name = (fl.label or "").strip() or os.path.basename(fl.path)
+        for fl, item in files:
+            if one_try.over:
+                return
+            upload_title = item.name
             try:
                 resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
-            except FolderTimeout:
+            except FolderTimeout as err:
+                item.why = refusal(err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
                 continue
-            except (OSError, ValueError):
+            except (OSError, ValueError) as err:
+                item.why = _LIVE_DATABASE if isinstance(err, DatabaseReadDenied) else "there is no such file"
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
 
@@ -4969,6 +5039,8 @@ class ConsolidatedMessageDispatcher:
                     except NotImplementedError:
                         raise
                     except Exception as image_err:
+                        if refusal(image_err) is None or one_try.over:
+                            raise  # The app may have it already, and would show it a second time.
                         logger.warning(
                             "Image upload failed for %s, fallback to file upload: %r",
                             fl.path,
@@ -4985,8 +5057,8 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         title=upload_title,
                     )
-                if upload_result and name in lost:
-                    lost.remove(name)
+                if upload_result:
+                    one_try.lost_files.remove(item)
                 if notify_wechat_failure and not upload_result:
                     await self._send_file_upload_failure_notice(
                         im_client,
@@ -4995,14 +5067,20 @@ class ConsolidatedMessageDispatcher:
                         file_name=upload_title,
                     )
             except DatabaseReadDenied:
+                item.why = _LIVE_DATABASE
                 continue  # Registration/notification is not an alternative to admission.
-            except FolderTimeout:
+            except FolderTimeout as err:
+                item.why = refusal(err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
+                for _, rest in files:
+                    rest.why = "it takes no files"
                 return
             except Exception as err:
+                if one_try.stopped is None:
+                    item.why = refusal(err) or NOT_CONFIRMED
                 logger.warning("Failed to upload file %s: %r", fl.path, err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(
@@ -5011,6 +5089,29 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
+
+    async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None) -> tuple[int, int]:
+        """Words of a partner into a room of a chat app: the text, in as many parts as the app needs, then its files. How many
+        parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them."""
+        word = ONE_TRY.get()
+        said = process_reply(without_citation_markers(words), include_quick_replies=False)
+        text = said.text.strip()
+        if target.platform == "wechat":
+            text = await asyncio.to_thread(im_client.format_markdown, text)
+        parts = await asyncio.to_thread(self.split_room_reply, target, text) if text else []  # A file without a name of its own.
+        if reply_to and not parts:  # Nothing but files answers it (Telegram).
+            target.platform_specific["answers_app_message"] = reply_to
+        client, there = Once(im_client, word), 0
+        try:
+            for part in parts:
+                await client.send_message(target, part, parse_mode="markdown", reply_to=reply_to)
+                there += 1
+            await self._upload_file_links(client, target, said.files)
+        except Exception:  # What became of it stands in ``ONE_TRY``. Where nobody said so, it is not certain.
+            word.silent = word.silent or not (word.refused or word.stopped)
+            word.lost_files.extend(LostFile((fl.label or "").strip() or Path(fl.path).name) for fl in said.files)
+            logger.warning("A word could not be said in a room of %s", target.platform, exc_info=True)
+        return there, len(parts)
 
     def _register_public_file_download_url(
         self,

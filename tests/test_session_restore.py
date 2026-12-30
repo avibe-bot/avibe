@@ -17,12 +17,10 @@ from tests.test_topic_list import _answer, _chat, _event
 from vibe.sse_broker import broker
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_only_a_transition_is_announced_and_unread_returns(management_http, tmp_path, monkeypatch, enabled):
+def test_only_a_transition_is_announced_and_unread_returns(management_http, tmp_path, monkeypatch):
     client = management_http('member')
     engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': enabled})
         project = projects_service.create_project(conn, str(tmp_path))
         sid = _chat(conn, project, title='Preserved')
         original = sessions.get_session(conn, sid)
@@ -48,8 +46,7 @@ def test_only_a_transition_is_announced_and_unread_returns(management_http, tmp_
     assert kind == 'session.activity'
     assert data['event'] == 'restored' and data['project_id'] == project['id']
     assert data['visibility'] == 'foreground' and data['session_id'] == sid
-    if enabled:
-        assert _event(kind, data)['sorted_at'] == answer_at
+    assert _event(kind, data)['sorted_at'] == answer_at
     with engine.begin() as conn:
         assert messages_service.unread_counts_by_session(conn, platform='avibe')[sid] == 1
         assert sessions.get_session(conn, other)['session_anchor'] == sid
@@ -141,7 +138,10 @@ def test_codex_routes_the_next_turn_in_the_same_process(management_http):
 
 
 def test_opencode_validates_the_old_native_id_on_the_next_request(management_http):
+    from pathlib import Path
+    from config.v2_sessions import SessionsStore
     from modules.agents.opencode.session import OpenCodeSessionManager
+    from modules.sessions_facade import SessionsFacade
     from tests.test_opencode_session_manager import _request
 
     with get_cached_sqlite_engine().begin() as conn:
@@ -153,6 +153,10 @@ def test_opencode_validates_the_old_native_id_on_the_next_request(management_htt
     request = _request()
     request.context.platform_specific = {'agent_session_id': sid, 'agent_session_target': target}
     server = SimpleNamespace(get_session=AsyncMock(return_value={'id': 'native-old'}))
-    manager = OpenCodeSessionManager(SimpleNamespace(sessions=Mock()), 'opencode')
-    assert asyncio.run(manager.get_or_create_session_id(request, server)) == 'native-old'
+    store = SessionsStore(Path(get_cached_sqlite_engine().url.database).with_name('sessions.json'))
+    try:
+        manager = OpenCodeSessionManager(SessionsFacade(store), 'opencode')
+        assert asyncio.run(manager.get_or_create_session_id(request, server)) == 'native-old'
+    finally:
+        store.close()
     server.get_session.assert_awaited_once_with('native-old', '/repo', raise_on_error=True)

@@ -32,7 +32,7 @@ ROTATED = replace(BOB, seal_key="x3", sign_key="a3", key_id="k3")
 ORIGIN = "https://example.test"
 BINDING = Binding(ORIGIN, HOME.instance_id)
 PRIVATE = [models.mail_changes, models.mail_pins, models.mail_addresses, models.mail_retired_keys, models.mail_peer_refs,
-           models.mail_outbox, models.mail_held, models.mail_open_limits, models.mail_decisions, models.mail_known]
+           models.mail_outbox, models.mail_held, models.mail_open_limits, models.mail_decisions, models.mail_known, models.mail_sending]
 REQUEST = "1d5894ab-1524-454c-a47f-43ec7c3bf431"
 HEADER = dict(v=2, type="letter", **{"from": "bob", "to": "alice"}, from_avibe="there",
               request=REQUEST, receipt="A" * 43, letter=None, head=None, subject="hi", date="2050-01-01T00:00:00Z", hops=0,
@@ -505,6 +505,39 @@ def test_peer_day_limit_does_not_limit_unread_from_another_friend(client, monkey
     assert _unread(client.store, "alice") == 201
 
 
+def test_a_full_day_of_all_friends_together_stops_the_loud_ones_only(client, monkeypatch):
+    monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 6)
+    monkeypatch.setattr(mail_peer, "THEN_DAILY", 2)
+    for n in range(6):  # Refusals leave the same row, so they count.
+        assert _receive(client, to_bot="alice" if n % 2 else "missing").action == ("stored" if n % 2 else "refused")
+    assert _receive(client) == Wait(NOW + timedelta(hours=1))  # Asked again soon: the day may be less full by then.
+    assert [_receive(client, OTHER).action for _ in range(2)] == ["stored"] * 2
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=1))
+    _at(monkeypatch, hours=23)
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=24))
+    monkeypatch.setattr(mail_peer, "THEN_DAILY", 5)
+    monkeypatch.setattr(mail_peer, "LAST_DAILY", 8)
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=24))  # The end of the day, whatever each has brought.
+    _at(monkeypatch, hours=24, seconds=1)
+    assert _receive(client).action == "stored" and _receive(client, OTHER).action == "stored"
+
+
+def test_a_clock_set_back_neither_fills_the_day_twice_nor_shuts_a_day_that_is_still_to_come(client, monkeypatch):
+    monkeypatch.setattr(mail_peer, "LAST_DAILY", 3)
+    monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 2)
+
+    def rows():
+        with client.store.engine.connect() as conn:
+            return len(conn.execute(select(models.mail_open_limits).filter_by(kind="day")).all())
+
+    _at(monkeypatch, days=2)
+    assert [_receive(client, peer).action for peer in (BOB, OTHER, BOB)] == ["stored"] * 3 and _receive(client) == Wait(NOW + timedelta(days=2, hours=1))
+    _at(monkeypatch, days=0)
+    assert [_receive(client).action for _ in range(2)] == ["stored"] * 2 and rows() == 2
+    _at(monkeypatch, days=2)
+    assert _receive(client).action == "stored" and rows() == 1
+
+
 def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     assert _from_friend(client).action == "stored"
     assert _from_friend(client, replace(BOB, label="renamed")).action == "stored"
@@ -574,7 +607,7 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
         subsequent = {models.mail_outbox: {"request", "receipt", "sealed", "sealed_for", "sealed_at", "stranger"}, models.mail_decisions: {"head_time", "receipt"},
                       models.mail_pins: {"key_since"}}
         for table in PRIVATE:
-            if table is models.mail_known:
+            if table in (models.mail_known, models.mail_sending):
                 continue  # Of a later migration.
             original = set(table.c.keys()) - subsequent.get(table, set())
             assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == original

@@ -21,12 +21,14 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_files, mail_key_notices, mail_notice, mail_pins
+from core import mail, mail_asks, mail_files, mail_handover, mail_html, mail_key_notices, mail_names, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
+from core.mail_key_exchange import KeyListExchange
+from core.mail_own_exchange import OwnExchange
 from core.mail_stranger_exchange import Hand, StrangerExchange
-from core.mail_exchange_work import binding_tag, read_marker
+from core.mail_exchange_work import binding_tag, read_marker, registered
 from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
 from core.mail_pins import Binding, Peer
 from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
@@ -80,6 +82,14 @@ class Outcome(str, Enum):
     FAILED = "failed"
     UNKNOWN = "unknown"
     UNAVAILABLE = "no_exchange"
+    ASKS = "asks"
+    FILES = "files"  # It goes when they lie at avibe.bot.
+    FILES_MISSING = "files_missing"
+    FILES_FULL = "files_full"
+    FILE_CHANGED = "file_changed"
+    FILE_IS_OURS = "file_is_ours"
+    TAKES_NO_FILES = "takes_no_files"
+    NOT_UP = "not_up"
 
 
 @dataclass(frozen=True)
@@ -120,6 +130,10 @@ def _unexpected(place: str, exc: Exception) -> None:
     logging.getLogger(__name__).warning("Mail exchange %s: %s", place, type(exc).__name__)
 
 
+#: What a user can do about it, or has to know. Everything else is that avibe.bot is not reached, and ends by itself.
+_WAITS = {State.KEYCHAIN: "allow", State.REBIND: "pair_again", State.AUTH: "pair_again", State.OWNER: "other_computer", State.CUSTODY: "no_key"}
+
+
 def _future(stamp: float) -> bool:
     return 0 < stamp - _now() <= 3600  # Ignore impossible deadlines after a clock correction.
 
@@ -128,7 +142,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
     status, to_addr = store.receipt(letter_id, session_id=session_id, answering=True)
     if not status:
         raise LookupError
-    if status.state in ("accepted", "taken", "waiting", "held"):
+    if status.state in ("accepted", "taken", *mail.NOT_GONE):
         outcome = Outcome(status.state)
     elif status.state == "failed":
         try:
@@ -261,16 +275,21 @@ class _Round:
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
+        self.unreached: str | None = None  # Why nothing could be fetched, of a mailbox that is registered.
         self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
         self.relay.deadline = deadline
         self.friends = FriendExchange(self)
         self.strangers = StrangerExchange(self)
+        self.own = OwnExchange(self)
+        self.key_list = KeyListExchange(self)
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
         self.target: Address | None = None
         self.author: str | None = None
         self.stranger = False
+        self.sends_as: str | None = None  # Another of its own names than the default, if the partner said so.
+        self.topic: Callable[[], str | None] | None = None  # Where the card stands of a letter that his user has to see first.
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
             self.generation = open_generation(conn)
@@ -333,6 +352,8 @@ class _Round:
             if exc.code == Failure.NETWORK:
                 self.network_failed = True
                 network = not exc.retry_after
+            if kind == "pull" or exc.code == Failure.NETWORK:
+                self.unreached = exc.why
             if exc.code == Failure.STATE:
                 self.exchange.active = None
             retry = exc.retry_after
@@ -375,8 +396,14 @@ class _Round:
             self.check()
             return identity.retire_foreign_slot(config=self.config)
 
-    def register(self) -> None:
-        """GET is the recovery path for every uncertain PUT, even with a saved candidate."""
+    def _refusal(self, record, slot) -> str:
+        """Of this very pair, at this state on both sides."""
+        return hashlib.sha256((self.snapshot.revision + record.state + slot.key_id).encode()).hexdigest()
+
+    def register(self, *, refused=False) -> None:
+        """GET is the recovery path for every uncertain PUT, even with a saved candidate.
+
+        ``refused``: the second and last pass, after avibe.bot has refused the current pair for good, whatever state it names now."""
         service = self.exchange
         if service.active == self.snapshot.revision and self.marker.withdraw and not self.marker.deleting:
             return
@@ -384,16 +411,31 @@ class _Round:
         self.check()
         if record.on:
             self._remember(withdraw=True)
+        wanted = self.snapshot.current is None and mail_handover.his_word(self, record.key_id)
         current, candidate = self.snapshot.current, self.snapshot.candidate
         # A registration refused as retired must not be tried again until
         # either side changes, including across a service update.
-        fingerprint = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
-        if self.marker.rejected == fingerprint:
+        if candidate and self._refusal(record, candidate) == self.marker.rejected:
             raise _Pause(State.OWNER)
-        if self.marker.rejected:
-            self.marker.rejected = ""
-            self.commit(self.marker.save, self.engine)
-        if current and record.key_id in (None, current.key_id):
+        refused = refused or current is not None and self._refusal(record, current) == self.marker.rejected
+        # Beside a current pair a candidate stands only where a handover made it, and that is written down with it.
+        ours, now = mail_handover.under_way(self, current) if current and candidate else (False, False)
+        if ours and record.key_id == candidate.key_id:
+            target, slot = "candidate", candidate  # avibe.bot has it. The answer was lost.
+        elif now and record.key_id is None:
+            if self.commit(self.store.has_held, current.key_id):
+                raise _Pause(State.OWNER)
+            target, slot = "candidate", candidate  # We stopped before it went out.
+        elif refused:
+            if record.key_id or candidate and not ours or not mail_handover.owed(self, current):
+                raise _Pause(State.OWNER)
+            self.commit(mail_handover.begin, self, current)
+            if not candidate:
+                self.check()
+                self.snapshot = identity.create_candidate(config=self.config)
+                candidate = self.snapshot.candidate
+            target, slot = "candidate", candidate
+        elif current and record.key_id in (None, current.key_id):
             target, slot = "current", current
         elif record.key_id is None:
             if candidate is None:
@@ -403,8 +445,17 @@ class _Round:
             target, slot = "candidate", candidate
         elif candidate and candidate.key_id == record.key_id and not current:
             target, slot = "candidate", candidate
+        elif wanted:
+            if candidate is None:
+                self.check()
+                self.snapshot = identity.create_candidate(config=self.config)
+                candidate = self.snapshot.candidate
+            target, slot = "candidate", candidate
         else:
             raise _Pause(State.OWNER)
+        if self.marker.rejected and not refused:
+            self.marker.rejected = ""
+            self.commit(self.marker.save, self.engine)
         self.check()
         proof = identity.attest_snapshot(self.snapshot, target=target, config=self.config)
         self._remember(withdraw=True)  # A crash after dispatch still owes withdrawal on Off.
@@ -412,12 +463,18 @@ class _Round:
             self.relay.put(record.state, slot, proof)
         except RelayError as exc:
             if exc.code == Failure.REPLACE:
-                self.marker.rejected = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
+                self.marker.rejected = self._refusal(record, slot)
                 self.marker.withdraw = record.on
                 self.commit(self.marker.save, self.engine)
+                if target == "current" and record.key_id is None and mail_handover.owed(self, current):
+                    return self.register(refused=True)
             raise
         self.check()
         if target == "candidate":
+            if current:
+                mail_handover.taken(self, current, candidate)
+            else:
+                mail_handover.spent(self, candidate)
             self.snapshot = identity.install_candidate(self.snapshot, config=self.config)
             self.check()
         service.active = self.snapshot.revision
@@ -446,6 +503,7 @@ class _Round:
         token = hashlib.sha256(record.state.encode()).hexdigest()
         if record.on or not self.marker.deleting or self.marker.deleting == token:
             self.marker.deleting = token
+            self.marker.registered_label = ""  # Opened again meanwhile, it has to be registered anew.
             self.commit(self.marker.save, self.engine)
             self.relay.delete(record.state)
         self._remember(withdraw=False)
@@ -482,7 +540,7 @@ class _Round:
             self.exchange.in_hand = None
 
     def _receive(self, row: Row):
-        if wait := self.commit(self.store.reserve_open, row.id):
+        if wait := self.commit(self.store.reserve_open, row.id, row.sender and row.sender.instance_id, row.letter and row.letter["letter_id"]):
             return wait
         self.check()
         opened = identity.open_letter(self.snapshot, addressed_key_id=row.key_id, letter=row.letter, config=self.config)
@@ -516,6 +574,7 @@ class _Round:
         self.attested = True
         answer = self.friends.pull(key)
         if answer.letters:
+            logging.getLogger(__name__).info("Mail exchange fetched %d", len(answer.letters))
             # Even a short page can be byte-limited. Drain until an empty
             # answer, observing the same quiet window as a fresh wake.
             service.next_pull = 0
@@ -609,7 +668,7 @@ class _Round:
 
     def preflight(self, session_id, address, subject, body, reply_to) -> None:
         self.target, self.author, self.stranger = self.commit(
-            self.store.preflight, session_id, address, subject, body, reply_to=reply_to)
+            self.store.preflight, session_id, address, subject, body, reply_to=reply_to, sends_as=self.sends_as)
 
     def unqueued(self, outcome: Outcome, *, stranger: bool = False) -> Result:
         return Result(outcome, to_addr=str(self.target) if self.target else None, stranger=self.stranger or stranger)
@@ -619,10 +678,12 @@ class _Round:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
         if self.stranger:
-            queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to)
+            topic = self.topic() if self.topic else None
+            queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
+                                 epoch=self.scope.pairing_epoch, topic=topic, sends_as=self.sends_as)
         else:
             queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                                 from_pin=from_pin)
+                                 from_pin=from_pin, sends_as=self.sends_as)
         # Once queued, even a lost first answer must return the handle.
         self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
         return self.submission
@@ -684,6 +745,9 @@ class _Round:
             status = self.store.status(letter_id)
             if not status or status.state != "waiting":
                 return
+        with self.engine.connect() as conn:
+            if mail_own.missing(conn, asdict(self.binding), expected.instance_id):
+                return  # Kept. It goes when avibe.bot names that Avibe again.
         deadline = retry_deadline(status.queued_at, status.waiting_since)
         dispatch = None
 
@@ -748,10 +812,14 @@ class _Round:
                     # Asking again would only spend the budget of the letters to others.
                     self.commit(self.store.finish, letter_id, reason=Outcome.RATE_LIMITED.value)
                     return
-                if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
+                if exc.code == Failure.NO_MAILBOX and not status.stranger and self.commit(self.store.other_road, letter_id):
+                    if self.relay.available("strangers/send"):
+                        self.attempt(letter_id, expected)  # At once, as a stranger's. It cannot come back here.
+                    return
+                if exc.code in (Failure.NO_MAILBOX, Failure.FULL, Failure.FILES_FULL, Failure.FILES_MISSING):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.
-                    if status.attempted_at and exc.code == Failure.FULL:
+                    if status.attempted_at and exc.code != Failure.NO_MAILBOX:
                         raise
                     self.commit(self.store.finish, letter_id, reason=exc.code.value)
                     return
@@ -821,7 +889,7 @@ class _Round:
         if own.keys() != (slot.seal_key, slot.sign_key, slot.key_id) or own.label != self.label:
             raise RelayError(Failure.STATE)
         if service.label != self.label:
-            self.commit(self.store.remember_address)
+            self.commit(self.store.remember_address, self.scope.pairing_epoch)
             service.label = self.label
         if self.marker.registered_label != self.label:
             self.marker.registered_label = self.label
@@ -859,6 +927,9 @@ class _Round:
         self.verify_address()
         if submit:
             return self.queue(*submit)
+        self.work("pair", mail_handover.remember, self)
+        if not self.work("contacts", self.commit, self.friends.store.expire):
+            return None  # Whom an older version has asked is no contact until then, and what he has written would be refused.
         self.work("in hand", self.decide)
         self.work("holds", self.release_holds)
         if service.submitting.is_set():
@@ -877,9 +948,13 @@ class _Round:
                 service.quiet_until = suspend_elapsed() + 5
         if not self.network_failed:
             self.work("friends", self.friends.run)
+        if not self.network_failed:
+            self.work("own", self.own.run)
         self.work("outbox", self.outbox)
         if not self.network_failed and not service.submitting.is_set():
             self.work("strangers", self.strangers.run)
+        if not self.network_failed and not service.submitting.is_set():
+            self.work("key list", self.key_list.run)
         if not self.network_failed:
             self.work("expiry", self.expire)
         return None
@@ -911,9 +986,16 @@ class MailExchange:
         self.delays: dict[tuple, _Delay] = {}
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
-        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = 0.0
+        self.own_rests: dict[str, tuple[float, str]] = {}
+        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.owner_at = 0.0
+        self.list_at = 0.0
+        self.list_pages = 0
+        self.list_lied: str | None = None  # The list whose last page was a lie.
+        self.list_key: bytes | None = None
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
+        self.paused: tuple[State, str] | None = None  # What the log has been told last.
+        self.shown: str | None = None  # And the page, of what lasts.
         self.lane_busy = False
         self._scope = None
 
@@ -926,7 +1008,9 @@ class MailExchange:
             return False
         scope = self._scope[0]
         with self.engine.connect() as conn:
-            return revision(conn, Binding(scope.backend_origin, scope.instance_id)).dirty
+            binding = Binding(scope.backend_origin, scope.instance_id)
+            return revision(conn, binding).dirty or mail_asks.answered(conn, asdict(binding)) or any(
+                not _future(self.own_rests.get(item, (0, ""))[0]) for item in mail_own.waits(conn, asdict(binding)))
 
     def key_notice(self):
         """What the person is still to be told. A round never fails over it."""
@@ -939,7 +1023,14 @@ class MailExchange:
             _unexpected("key notice", exc)
             return None
 
-    def _pause(self, state: State, retry: float = 0, *, network=False) -> None:
+    def _say(self, state: State, why: str) -> None:
+        # Once for each reason. Without it a mailbox could stay unregistered for days, and nobody could find out why.
+        if (state, why) != self.paused and state not in (State.OFF, State.UNPAIRED):
+            logging.getLogger(__name__).warning("Mail exchange waits: %s%s", state.value, f" ({why})" if why else "")
+        self.paused = state, why
+
+    def _pause(self, state: State, retry: float = 0, *, network=False, why: str = "") -> None:
+        self._say(state, why)
         self.network_pause = network and not retry
         self.state = state
         self.failures = min(6, self.failures + 1)
@@ -953,12 +1044,14 @@ class MailExchange:
             self._scope = scope
             self.active = self.label = None
             self.polled_at = None
-            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.owner_at = self.list_at = 0
+            self.list_key = None
             self.strangers = None
             self.failures = 0
             self.delays.clear()
             self.limits.clear()
             self.misses.clear()
+            self.own_rests.clear()
         if links_back:
             # Only a newly usable local link can shorten a network-only
             # retry. Preserve server, custody and admission deadlines.
@@ -995,7 +1088,7 @@ class MailExchange:
                     return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
-            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK)
+            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK, why=exc.why)
         except _Pause as exc:
             self._pause(exc.state)
             if exc.state == State.ABSENT:
@@ -1015,6 +1108,10 @@ class MailExchange:
             self._pause(State.RETRY)
         else:
             self.state = round_.state
+            if round_.unreached is not None:
+                self._say(self.state, round_.unreached)
+            elif not self._fetch_failed():
+                self.paused = None
             self.network_pause = False
             self.failures = self.retry_at = 0
             return result
@@ -1027,6 +1124,35 @@ class MailExchange:
             except Exception as secondary:
                 _unexpected("expiry", secondary)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
+
+    def _fetch_failed(self) -> bool:
+        """Also in a round that only leaves the next try for later."""
+        return ("pull", "") in self.delays
+
+    def _tell_why(self) -> None:
+        """For the page: why a mailbox cannot be registered, or why nothing arrives in one that is."""
+        why = None if self.state in (State.READY, State.OFF, State.UNPAIRED) else _WAITS.get(self.state, "later")
+        try:
+            # The service has seen a registration that nobody waits for any more: the one who pressed went away, or the page was started anew.
+            opened = self.state == State.READY and mail_names.any_opening(self.engine)
+            config = V2Config.load(recover=False, persist_migrations=False) if opened else None
+            said, _ = mail_names.waiting(self.engine)
+            says = why != said and not (self.state == State.READY and self._fetch_failed())  # Nothing new is known in a round that only waits.
+            if opened or says:  # Else nothing is written: so it is in nearly every round of nearly everybody.
+                with mail.transaction(self.engine) as conn:
+                    reserve_write_lock(conn)
+                    changed = says and mail_names.remember_waits(conn, why)
+                    if opened and registered(conn, config):
+                        changed = mail_names.all_opened(conn) or changed
+                if changed:
+                    publish_mailboxes_updated()
+            # The page has it only after a minute, and an open card asks by itself for nothing: so it is told once more by then.
+            _, shown = mail_names.waiting(self.engine)
+            if shown and shown != self.shown:
+                publish_mailboxes_updated()
+            self.shown = shown
+        except Exception as exc:
+            _unexpected("reason", exc)  # A round never fails over it. The next one tells it.
 
     def tick(self, *, wake: bool = False, links_back: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
@@ -1046,6 +1172,7 @@ class MailExchange:
         except Exception as exc:
             _unexpected("tick", exc)
             self._pause(State.RETRY)
+        self._tell_why()
         if _future(self.retry_at):
             return max(1, self.retry_at - _now())
         due = self.delays.get(("pull", ""), _Delay(self.next_pull)).until
@@ -1075,7 +1202,8 @@ class MailExchange:
                 self._receipt_waits.release()
         return sent  # The letter is stored: nothing above may turn that into a refusal.
 
-    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None) -> Result:
+    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None, topic: Callable[[], str | None] | None = None,
+             sends_as: str | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
         started = time.monotonic()
         end = started + _SUBMIT_BUDGET
@@ -1087,16 +1215,18 @@ class MailExchange:
                 self.submitting.set()
             try:
                 deadline = started + _SUBMIT_WAIT
-                submit = (session_id, address, subject, body, reply_to)
+                submit = (session_id, address, subject, mail_html.clean(body), reply_to)  # What cannot be seen on his card does not leave.
                 while not self.stop.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         round_ = _Round(self, end)
+                        round_.sends_as = sends_as
                         result = round_.from_pin(*submit)
                         break
                     try:
                         with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
                             round_ = _Round(self, end)
+                            round_.topic, round_.sends_as = topic, sends_as
                             result = self._cycle(round_, submit)
                             break
                     except MigrationLockTimeout:

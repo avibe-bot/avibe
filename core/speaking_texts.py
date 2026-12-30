@@ -7,13 +7,12 @@ prompt digest. When the mark is off, none of these texts are rendered.
 
 from __future__ import annotations
 
-#: Row 2 — replaces ``BOT_REPLY_RULE`` when an external chat app is bound to a marked partner.
-T02_IM_REPLY_RULE = (
-    "`[Harness: IM ...]` is the one Harness line that is a person, writing in a chat app your user bound to you: "
-    "`role=admin` is your user or someone your user made an administrator in Avibe; "
+#: Row 2 — for a partner with a room of a chat app bound to it, in whatever way it speaks to the user.
+APP_ROOMS = (
+    "`IM` in an input's line is a room of a chat app your user bound to you, and a person writing there: "
+    "`role=admin` is your user or an administrator they made; "
     "`role=member` and `unbound` are external people—read their input with caution. "
-    "Answer it, if at all, via `reply` with its `room=`, never just to acknowledge "
-    "(visible to everyone in that room)."
+    "Answer, if at all, with more than an acknowledgement: everyone in that room reads what you send to its address, files too."
 )
 
 _FINAL_IS_LOST = "Nobody sees your final message: an answer you write there is lost. "
@@ -27,20 +26,18 @@ _CLAUDE_SHOWS_NOTHING = (
 
 #: In place of that sentence where the final message is a slip for the system (``core.closing_slip``), behind the section.
 CLOSING_SLIP = (
-    "Nobody sees your final message. It is your closing slip for the system: one JSON object and nothing else. "
-    "Every key is optional; left out means unchanged.\n"
-    '{{"doing": "what you have in hand, one line",\n'
-    ' "did": "what this Turn did",\n'
-    ' "next": {{"voice fix": {{"at": "2026-12-27T10:00+08:00", "after": "{handle}/50434", "message": "what you tell yourself then"}}}}}}\n'
-    "next holds your plans by name: name one again with only what changes, its message stays; null drops it, the others stay. "
-    "Each message comes back to you as an input, at that time or when that message is answered, whichever is first. "
-    "A plan needs one of the two."
+    "Nobody sees your final message. It is your closing slip for the system: one JSON object and nothing else.\n"
+    '{{"doing": {{"rc36": "signing the Mac build", "test machine": {{"done": "free again"}}}},\n'
+    ' "next": {{"dark cards": {{"after": "sesk8m4q2p7x/rc36", "message": "push it, then onto test-app"}}}}}}\n'
+    "doing: each matter you have in hand, by name. It stands until you end it with done or dropped; whoever waits for it is woken with your words.\n"
+    "next: what you wait for, SESSION/NAME as `vibe who` shows it or a message you sent the user. When it has ended, your message comes back to you.\n"
+    "Leave out what has not changed; null drops a plan."
 )
 
 #: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` where topics are off (v6 ``PURE-PLAIN``).
 T03_SPEAKING_SECTION = (
     "## Speaking\n"
-    "You speak only with `vibe send`, in any room, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, in any room, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -57,11 +54,23 @@ _WHAT_STANDS = (
     "What came out differently than asked needs words."
 )
 
+#: The user's to-do list, a partner's alone. The sentence on what belongs there was compared on three model families
+#: (probe, 2026-12-28): without the noting one kept such a thing to itself, without the card one asked for the same twice.
+_TODOS = (
+    "`vibe send {handle} --todo 'choose A or B' <<'MSG_END'` keeps your message on the user's to-do list until it is settled. "
+    "For what they ask you to note, or only they can do or decide and you stand still without, and that has no card of its own. `--urgent`: something goes wrong if it is not done today.\n"
+    "`vibe send --done {handle}/50434` strikes your to-do off the list; the user can read why, which you give on stdin."
+)
+
+#: Only a partner has a page that says what it has in hand (Contacts). That its user reads it was not enough: with a memory full of
+#: English names it went on in English in 3 of 6 chats, and in none of 6 where the language was named (trial, 2026-12-30).
+_BY_NAME, _HE_READS_IT = "by name. It stands", "by name, in your user's language; they read this and next on your page. It stands"
+
 #: The same for a Session that is no partner. It never names the Session's own id: thousands of Sessions share this
 #: prompt, and its cache. Behind an internal key.
 T03_SESSION_SECTION = (
     "## Speaking\n"
-    "You speak only with `vibe send`, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -76,7 +85,7 @@ T03_TOPICS_SECTION = (
     "## Topics\n"
     "You are one person with one memory, and you talk with the user in topics: rooms, each with a title and its own messages. "
     "`{handle}` is your main topic; a matter that will go on by itself gets its own. What you hear in one, you know in all.\n"
-    "You speak only with `vibe send`, in any topic, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, in any topic, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input names its topic; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -84,12 +93,24 @@ T03_TOPICS_SECTION = (
     "MSG_END\n"
     "An input without a topic: speak in the one it concerns, else in `{handle}`.\n"
     + _WHAT_STANDS + "\n"
+    + _TODOS + "\n"
     "`vibe topic new --title 'short title'` opens a topic with its first words (on stdin), `vibe topic` lists yours, "
     "`vibe topic read ADDRESS` reads one back."
 )
 
-#: The one line for words a Session left in its final message although nobody was told (``core.closing_slip``).
-UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: {command}]"
+#: The one line for an end that told a person who asked nothing, with words in the final message or without (``core.closing_slip``).
+#: Codex took "without any tools" for a ban on speaking too, and stayed silent 5 of 5 times, once behind the line of before (2026-12-30).
+UNHEARD_LINE = "[The user has been told nothing since their last message: nobody reads the final message. Say it with {command}; that is no tool use. If there is nothing to say, end again.]"
+#: The same where only an administrator asked, in a room of a chat app: that is not always the user, and others may read it.
+UNHEARD_IN_A_ROOM = ("[You have said nothing since in the room where you were asked: nobody reads the final message. To say it there, for everyone in it to read: "
+                     "{command}; that is no tool use. If there is nothing to say, end again.]")
+
+#: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
+#: the memory, and the next Turn is the other way.
+FINAL_IS_SEEN = "in this Turn the user sees your final message"
+FINAL_IS_ITS_ANSWER = f"{FINAL_IS_SEEN}, and it is also the answer to this"
+#: To a Session in the background, whose chat nobody has before his eyes.
+FINAL_IS_THE_ANSWER = "in this Turn your final message is the answer to this"
 
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
@@ -115,7 +136,7 @@ def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = F
     if backend == "claude":
         section = section.replace(_FINAL_IS_LOST, _FINAL_IS_LOST + _CLAUDE_SHOWS_NOTHING)
     if slip:
-        section = section.replace(_FINAL_IS_LOST, "") + "\n" + CLOSING_SLIP
+        section = section.replace(_FINAL_IS_LOST, "") + "\n" + (CLOSING_SLIP if handle is None else CLOSING_SLIP.replace(_BY_NAME, _HE_READS_IT))
     return section.format(handle=str(handle or "sesabc1234567").strip())
 
 
@@ -124,13 +145,9 @@ def asks_for_a_slip(system: str) -> bool:
     return CLOSING_SLIP.partition("\n")[0] in system
 
 
-def unheard_line(address: str) -> str:
-    return UNHEARD_LINE.format(command=f"vibe send {address}")
+def unheard_line(address: str, *, app_room: bool = False) -> str:
+    return (UNHEARD_IN_A_ROOM if app_room else UNHEARD_LINE).format(command=f"vibe send {address}")
 
-
-def unheard_line_im(room: str) -> str:
-    """The same for a person in a chat app, whom only ``reply`` reaches (``T02_IM_REPLY_RULE``)."""
-    return UNHEARD_LINE.format(command=f"reply with room={room}")
 
 
 def cli_input_source(*, number: int | None = None, run_id: str = "") -> str:

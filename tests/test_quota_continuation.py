@@ -267,7 +267,8 @@ def _im_stop(gate, interrupt):
     controller = handler.controller = gate.controller
     controller.command_handler = handler
     controller.session_turns = gate
-    controller.session_handler = SimpleNamespace(get_session_info=lambda _: (SID, "/", SID))
+    controller.session_handler = SimpleNamespace(get_base_session_id=lambda _: SID)
+    controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/")
     controller.agent_service.handle_stop = interrupt
     handler._skip_bot_room = AsyncMock(return_value=False)
     handler._get_session_key = Mock(return_value="telegram::room")

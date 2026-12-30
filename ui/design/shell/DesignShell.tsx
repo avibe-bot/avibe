@@ -18,7 +18,10 @@ import { NotificationPreferencesContext } from '@/context/NotificationPreference
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
+import { TodosContext, type TodosContextValue } from '@/components/workbench/todo/TodosContext';
+import { TodoStore } from '@/components/workbench/todo/todoStore';
 import {
+  projectDisplayedFirstLetters,
   projectDisplayedUnread,
   startOrJoinMarkAllHold,
   type HeldMarkAll,
@@ -89,6 +92,8 @@ function inboxValue(
   const baseUnread = fixtures.unreadBySession ?? {};
   const unreadBySession = held ? projectDisplayedUnread(baseUnread, held) : baseUnread;
   const baseSessions = fixtures.inboxSessions ?? [];
+  const baseFirstLetters = fixtures.firstLetters ?? [];
+  const firstLetters = held ? projectDisplayedFirstLetters(baseFirstLetters, held) : baseFirstLetters;
   const inboxSessions = held
     ? baseSessions.map((session) => {
         const count = unreadBySession[session.session_id] ?? 0;
@@ -96,18 +101,19 @@ function inboxValue(
       })
     : baseSessions;
   const counts = Object.values(unreadBySession);
-  const totalUnread = counts.reduce((sum, n) => sum + n, 0);
+  const totalUnread = counts.reduce((sum, n) => sum + n, 0) + firstLetters.length;
   const botSessionIds = new Set((fixtures.bots ?? []).map((b) => b.session_id));
-  const badgeTotal = loudUnread(unreadByCategory(unreadBySession, botSessionIds), preferences);
+  const badgeTotal = loudUnread(unreadByCategory(unreadBySession, botSessionIds), preferences) + firstLetters.length;
   return inert<InboxState>({
     inboxSessions,
+    firstLetters,
     unreadBySession,
     categoryBySession: {},
     markedUnread: new Set(),
     unreadLoaded: !fixtures.inboxLoading,
     totalUnread,
     badgeTotal,
-    unreadSessions: counts.filter((n) => n > 0).length,
+    unreadSessions: counts.filter((n) => n > 0).length + firstLetters.length,
     nextCursor: null,
     feedStatus: fixtures.inboxLoading ? 'pending' : fixtures.inboxFailed ? 'failed' : 'loaded',
     loading: fixtures.inboxLoading ?? false,
@@ -142,8 +148,17 @@ function DesignInboxShell({
   const markAllRead = useCallback(() => {
     const baseSessions = fixtures.inboxSessions ?? [];
     const baseUnread = fixtures.unreadBySession ?? {};
+    const baseFirstLetters = fixtures.firstLetters ?? [];
     const previewIds = new Map(baseSessions.map((s) => [s.session_id, s.preview_message_id || undefined]));
-    const next = startOrJoinMarkAllHold(held, (held?.token ?? 0) + 1, baseUnread, previewIds);
+    const next = startOrJoinMarkAllHold(
+      held,
+      (held?.token ?? 0) + 1,
+      baseUnread,
+      previewIds,
+      undefined,
+      undefined,
+      baseFirstLetters.map((item) => item.letter),
+    );
     if (!next) return;
     setHeld(next);
     showToast(
@@ -155,7 +170,7 @@ function DesignInboxShell({
       },
       { durationMs: 6000 },
     );
-  }, [fixtures.inboxSessions, fixtures.unreadBySession, held, showToast, t]);
+  }, [fixtures.firstLetters, fixtures.inboxSessions, fixtures.unreadBySession, held, showToast, t]);
 
   const inbox = useMemo(
     () => inboxValue(fixtures, prefs, held, markAllRead),
@@ -451,6 +466,54 @@ export function DesignShell({
     }),
     [fixtures],
   );
+  const todosValue = useMemo<TodosContextValue>(() => {
+    const store = new TodoStore();
+    const spec = fixtures.todos;
+    const canManage = Boolean(authorization.capabilities.can_manage_instance);
+    if (spec) {
+      store.seed({
+        todos: spec.todos ?? [],
+        struckToday: spec.struckToday ?? [],
+        todosStatus: spec.todosStatus ?? (canManage ? 'loaded' : 'forbidden'),
+        todosLoadedOnce: spec.todosLoadedOnce ?? ((spec.todosStatus ?? 'loaded') === 'loaded'),
+        todosRefreshFailed: spec.todosRefreshFailed ?? false,
+        keeps: spec.keeps ?? [],
+        keepsStatus: spec.keepsStatus ?? 'loaded',
+        keepsLoadedOnce: spec.keepsLoadedOnce ?? ((spec.keepsStatus ?? 'loaded') === 'loaded'),
+        keepsRefreshFailed: spec.keepsRefreshFailed ?? false,
+      });
+    } else {
+      store.seed({
+        todos: [],
+        struckToday: [],
+        todosStatus: canManage ? 'loaded' : 'forbidden',
+        todosLoadedOnce: canManage,
+        keeps: [],
+        keepsStatus: 'loaded',
+        keepsLoadedOnce: true,
+      });
+    }
+    return {
+      store,
+      canManageTodos: canManage,
+      addTodo: (input) => store.addTodo(input),
+      strikeTodo: (todo) => store.strikeTodo(todo),
+      putBackTodo: (crossed) => store.putBackTodo(crossed),
+      setTodoHurry: (todo, hurry) => store.setTodoHurry(todo, hurry),
+      answerEnding: (input) => store.answerEnding(input),
+      setKeep: (input) => store.setKeep(input),
+      unkeepWithUndo: (keep) => {
+        store.setKeep({
+          sessionId: keep.session_id,
+          messageId: keep.message_id,
+          words: keep.words ? { text: keep.words.text, nth: keep.words.nth } : null,
+          kept: false,
+        });
+      },
+      refreshTodos: () => {},
+      refreshKeeps: () => {},
+    };
+  }, [authorization.capabilities.can_manage_instance, fixtures.todos]);
   return (
     <MemoryRouter initialEntries={[route]}>
       <FixturesContext.Provider value={fixtures}>
@@ -473,11 +536,13 @@ export function DesignShell({
                       <ShowPageDragContext.Provider value={showPageDrag}>
                         <BotRosterProvider>
                           <BotsProvider>
-                            <StatusContext.Provider value={status}>
-                              <ServiceReadinessContext.Provider value={status.readiness}>
-                                <ThemeContext.Provider value={themeValue}>{children}</ThemeContext.Provider>
-                              </ServiceReadinessContext.Provider>
-                            </StatusContext.Provider>
+                            <TodosContext.Provider value={todosValue}>
+                              <StatusContext.Provider value={status}>
+                                <ServiceReadinessContext.Provider value={status.readiness}>
+                                  <ThemeContext.Provider value={themeValue}>{children}</ThemeContext.Provider>
+                                </ServiceReadinessContext.Provider>
+                              </StatusContext.Provider>
+                            </TodosContext.Provider>
                           </BotsProvider>
                         </BotRosterProvider>
                       </ShowPageDragContext.Provider>

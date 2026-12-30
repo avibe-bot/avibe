@@ -881,7 +881,7 @@ class ScheduledTaskService:
         if not stamped:
             raise RuntimeError(self._t("harness.command.workerNotRecorded"))
 
-    def _clear_command_worker(self, execution_id: str) -> None:
+    def _clear_command_worker(self, execution_id: str, *, foreign: bool = False) -> None:
         """Drop a fire's worker record, never failing the fire.
 
         Best-effort on purpose, and the opposite trade from the stamp: this runs when
@@ -892,7 +892,10 @@ class ScheduledTaskService:
         """
 
         try:
-            self.request_store.record_command_worker(execution_id, None)
+            if foreign:
+                self.request_store.forget_copied_command_worker(execution_id)
+            else:
+                self.request_store.record_command_worker(execution_id, None)
         except Exception:
             logger.debug(
                 "failed to clear command worker for %s", execution_id, exc_info=True
@@ -916,7 +919,7 @@ class ScheduledTaskService:
         it the same way.
 
         THE PASS COMMUNICATES BY WRITING, and that is why it returns nothing. Only a
-        proven death retires the record; every maybe keeps it, and ``recover_processing``
+        proven death or a live worker in another home retires the record; every maybe keeps it, and ``recover_processing``
         -- which runs next -- leaves any fire still carrying one ``running``. Clearing
         on a maybe throws away the ONLY durable handle on a backup or deployment that is
         still writing, and it is unrecoverable: that row is where the identity lives, so
@@ -978,7 +981,7 @@ class ScheduledTaskService:
             if outcome == "unconfirmed" and run_id and self._retain_unreaped_command_worker(run_id, payload):
                 continue
             if run_id:
-                self._clear_command_worker(run_id)
+                self._clear_command_worker(run_id, foreign=outcome == "foreign")
 
     def _retain_unreaped_command_worker(
         self,
@@ -1755,6 +1758,7 @@ class ScheduledTaskService:
                 "scheduled task service runtime work generation is already registered"
             )
         from core.handlers.delegation_safety_net import DelegationSafetyNet
+        from core.handlers.matter_news import MatterNews
 
         supervisor = self.controller.runtime_work_supervisor
         registered: list[RuntimeWorkRegistrationToken] = []
@@ -1767,9 +1771,11 @@ class ScheduledTaskService:
                 RuntimeWorkLane.FAILURE_NOTICES,
                 RuntimeWorkLane.STALE_RUNS,
                 RuntimeWorkLane.DELEGATION_SAFETY_NET,
+                RuntimeWorkLane.MATTER_NEWS,
             ):
                 handler = (
                     DelegationSafetyNet(self) if lane is RuntimeWorkLane.DELEGATION_SAFETY_NET
+                    else MatterNews(self) if lane is RuntimeWorkLane.MATTER_NEWS
                     else _ScheduledRuntimeWorkHandler(self, lane)
                 )
                 token = supervisor.register(
@@ -2613,8 +2619,7 @@ class ScheduledTaskService:
                     replace_existing=True,
                     coalesce=True,
                     max_instances=1,
-                    # A Session's own plan remains runnable after any delay.
-                    misfire_grace_time=None if self._recovery.is_plan(task) else ONE_SHOT_MISFIRE_GRACE_SECONDS,
+                    misfire_grace_time=ONE_SHOT_MISFIRE_GRACE_SECONDS,
                     args=[
                         task.id,
                         task.run_at if task.schedule_type == "at" else None,
@@ -9020,8 +9025,6 @@ class ScheduledTaskService:
                 # Human label for the same definition, so an outward echo of the
                 # injected prompt can name what fired instead of an opaque id.
                 "task_definition_name": definition_name,
-                # A plan of the Session's own closing slip comes back under its own header (``core.session_plans``).
-                **({"task_plan": plan} if isinstance(plan := (metadata or {}).get("plan"), dict) else {}),
                 # The definition's STORED instruction, i.e. the part of this run's
                 # prompt a person actually wrote. A watch / hook / webhook prompt is
                 # composed for the agent to read and appends machine-generated
@@ -9043,7 +9046,7 @@ class ScheduledTaskService:
                 "source_kind": source_kind,
                 "source_actor": source_actor,
                 **{key: metadata[key] for key in ("message_number", "message_sender", "answers", "answers_words",
-                                                 "failed_message_number", "failed_message_target", "failed_message_words", "old_command")
+                                                 "failed_message_number", "failed_message_target", "failed_message_words", "old_command", "matter")
                    if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),

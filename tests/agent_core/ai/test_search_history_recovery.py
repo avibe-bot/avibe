@@ -95,7 +95,7 @@ async def test_search_recovery_is_identified_on_the_actual_wire_even_after_outpu
     error = events[-1]
     assert isinstance(error, ProviderError)
     assert error.refusal == Refusal(
-        "search_history", replay.SOURCE, replay.IDENTITY, "web_search", "replay",
+        "search_history", replay.SOURCE, replay.IDENTITY, "web_search", "replay", () if detail == PREFILL else ("hosted",),
     )
     assert not error.retryable and not error.continuable
     assert (error.partial is not None) == transport.startswith("stream-")
@@ -217,8 +217,8 @@ async def test_only_completed_history_is_demoted_and_the_client_tool_is_not_reru
     assert "avibe release" in json.dumps(after) and "https://avibe.bot/r" in json.dumps(after)
     if not again:
         assert len(sent[2]) == 1 and ended[2].reason == "completed"
-        # A guarded trial does not teach permanent capability evidence or extend the persisted payload vocabulary.
-        assert '"opaque"' in sent[2][0].content.decode()
+        # Only explicit ciphertext rejection persists; the guarded prefill trial remains run-local.
+        assert ('"opaque"' in sent[2][0].content.decode()) is (detail == PREFILL)
 
 
 @pytest.mark.parametrize("partial", [False, True])

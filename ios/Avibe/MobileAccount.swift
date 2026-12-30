@@ -16,6 +16,63 @@ struct MobileInstance: Codable, Equatable {
     let relationship: String
     let ownerEmail: String?
     let available: Bool
+    let version: String?
+
+    init(id: String, name: String, host: String, url: URL, relationship: String, ownerEmail: String?, available: Bool, version: String? = nil) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.url = url
+        self.relationship = relationship
+        self.ownerEmail = ownerEmail
+        self.available = available
+        self.version = Self.displayVersion(version)
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try values.decode(String.self, forKey: .id),
+            name: try values.decode(String.self, forKey: .name),
+            host: try values.decode(String.self, forKey: .host),
+            url: try values.decode(URL.self, forKey: .url),
+            relationship: try values.decode(String.self, forKey: .relationship),
+            ownerEmail: try values.decodeIfPresent(String.self, forKey: .ownerEmail),
+            available: try values.decode(Bool.self, forKey: .available),
+            version: try? values.decode(String.self, forKey: .version)
+        )
+    }
+
+    private static func displayVersion(_ value: String?) -> String? {
+        // ECMAScript trim, as used by the catalog API.
+        let whitespace = CharacterSet(charactersIn: "\t\n\u{000B}\u{000C}\r \u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}")
+        guard let trimmed = value?.trimmingCharacters(in: whitespace), !trimmed.isEmpty, trimmed.utf16.count <= 80,
+              trimmed.range(of: #"[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]"#, options: .regularExpression) == nil else {
+            return nil
+        }
+        return trimmed
+    }
+
+    // Native selection and direct-path fences compare these values. A new heartbeat's
+    // display version does not change any of the facts those fences compare.
+    static func == (lhs: MobileInstance, rhs: MobileInstance) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.host == rhs.host && lhs.url == rhs.url
+            && lhs.relationship == rhs.relationship && lhs.ownerEmail == rhs.ownerEmail
+            && lhs.available == rhs.available
+    }
+
+    var jsonObject: [String: Any] {
+        [
+            "id": id,
+            "name": name,
+            "host": host,
+            "url": url.absoluteString,
+            "relationship": relationship,
+            "owner_email": ownerEmail ?? NSNull(),
+            "available": available,
+            "version": version ?? NSNull(),
+        ]
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -25,6 +82,7 @@ struct MobileInstance: Codable, Equatable {
         case relationship
         case ownerEmail = "owner_email"
         case available
+        case version
     }
 }
 
@@ -164,17 +222,7 @@ enum MobileSessionState: Equatable {
                 "id": snapshot.account.id,
                 "email": snapshot.account.email,
             ]
-            let instances = snapshot.instances.map { instance in
-                [
-                    "id": instance.id,
-                    "name": instance.name,
-                    "host": instance.host,
-                    "url": instance.url.absoluteString,
-                    "relationship": instance.relationship,
-                    "owner_email": instance.ownerEmail ?? NSNull(),
-                    "available": instance.available,
-                ] as [String: Any]
-            }
+            let instances = snapshot.instances.map(\.jsonObject)
             return [
                 "status": "signedIn",
                 "account": account,
@@ -2507,7 +2555,7 @@ final class MobileSessionCoordinator {
                     MobileInstance(
                         id: $0.id, name: $0.name, host: $0.host, url: $0.url,
                         relationship: $0.relationship, ownerEmail: nil,
-                        available: $0.available
+                        available: $0.available, version: $0.version
                     )
                 }
             ))

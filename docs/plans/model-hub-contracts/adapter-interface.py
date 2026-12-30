@@ -284,6 +284,7 @@ class UpstreamRejection:
     invalid_value: str | None = None  # "Invalid value: '<value>'"
     unsupported_tool_type: str | None = None  # "Unsupported tool type: <type>"
     invalid_encrypted_content_block: str | None = None  # "Invalid encrypted_content in <kind> block"
+    foreign_encrypted_content: bool = False  # another account's history, by the provider's own code
 
 
 @dataclass(frozen=True, repr=False)
@@ -364,6 +365,8 @@ class RawCallOutcome:
     upstream_policy_code: str | None = None
     # Only the exact, typed Responses SSE failure can supply this per-attempt fact.
     responses_transport_failure: bool = False
+    # The engine's own report that an accepted stream lost its connection. Shortens the Source's rest, nothing else.
+    dropped_stream: bool = False
     probe_text: ProbeText | None = field(default=None, repr=False)
     engine_auth_unavailable: bool = False  # Local admission hint only, never evidence of expiry.
     # The managed engine's exact pre-egress refusal of the routed model. No upstream code is inferred.

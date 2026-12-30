@@ -992,6 +992,7 @@ async def test_concurrent_stop_callers_join_the_same_blocked_scan() -> None:
                 RuntimeWorkLane.FAILURE_NOTICES,
                 RuntimeWorkLane.STALE_RUNS,
                 RuntimeWorkLane.DELEGATION_SAFETY_NET,
+                RuntimeWorkLane.MATTER_NEWS,
             },
         ),
         (VAULTS_UPDATED_EVENT, {RuntimeWorkLane.VAULT_CALLBACKS}),

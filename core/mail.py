@@ -22,7 +22,7 @@ from core import mail_failures, mail_names
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import _is_sqlite_busy
-from storage.models import mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records, session_turns
+from storage.models import mail_friend_work, mail_letters as letters, mail_numbers, mail_open_limits, mail_outbox, mail_peer_refs, mail_sending, runtime_records, session_turns
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -30,6 +30,7 @@ MAX_HOPS = 6
 SENDER_HOURLY = 30
 SENDER_DAILY = 200
 PAIR_HOURLY = 10
+PAIR_DAILY = 60  # Between his own Avibes the day of the sender alone holds: two that work together write more than that.
 
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _SUFFIX = ".avibe.email"
@@ -119,9 +120,21 @@ class Letter(Envelope):
 
 
 RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
+#: What Amazon said of an ordinary mail, or did not take. A fact, however often it was tried before.
+SENDING_NOTES = frozenset({"not_accepted", "no_such_address", "rejected", "not_taken", "virus", "known_dead", "complained"})
+
+
+def came_back(reason: str | None, why: str | None) -> str | None:
+    """Of what was not taken Amazon names two itself, and with these somebody can do something. Looked at where it is told: an older version on the same data knows only `not_taken`."""
+    return {"MessageTooLarge": "too_large_there", "AttachmentRejected": "file_refused_there"}.get(why or "", reason) if reason == "not_taken" else reason
 
 
 UNCERTAIN = frozenset({"not_confirmed", "expired", "unknown", "missing_receipt"})
+
+
+#: What has not left: it waits for its turn, for a friend's new key, for its user, or for its files. Whatever ends one of these ends all of them.
+NOT_GONE = ("waiting", "held", "asks", "files")
+PAGE = "html"  # Beside an ordinary mail of ours, in the work table under the pairing: what it looks like to his user and to whoever gets it.
 
 
 def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, ends=None, **values) -> None:
@@ -142,7 +155,7 @@ def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = Fal
     changed = crossing
     if reason is not None:
         uncertain = reason in UNCERTAIN
-        if reason not in RELAY_NOTES:
+        if reason not in RELAY_NOTES | SENDING_NOTES:
             reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
             uncertain = reason.in_(UNCERTAIN)
         changed |= c.reason.in_(UNCERTAIN) != uncertain
@@ -300,19 +313,24 @@ def _arm_notice(conn: Connection, bot: str, date: str, *, empty_before: bool) ->
     conn.execute(stmt)
 
 
-def _check_rates(conn: Connection, sender: str, recipient: str, now: datetime, *, peer_match) -> None:
+def _check_rates(conn: Connection, sender: str, recipient: str, now: datetime, *, peer_match, own: bool = False) -> None:
     # At capacity the Nth newest letter determines when that slot opens. Wait
     # for the last binding window, not merely the first failed check.
     hour, day = timedelta(hours=1), timedelta(days=1)
     sent = select(letters.c.date).where(_sent(sender)).order_by(letters.c.date.desc())
     pair = sent.where(letters.c.route == "outgoing", peer_match, letters.c.to_bot == recipient)
-    retry = 0
-    for query, window, cap in ((sent, hour, SENDER_HOURLY), (sent, day, SENDER_DAILY), (pair, hour, PAIR_HOURLY)):
-        date = conn.scalar(query.where(letters.c.date > (now - window).isoformat()).limit(1).offset(cap - 1))
-        if date:
-            retry = max(retry, math.ceil((datetime.fromisoformat(date) + window - now).total_seconds()))
+    retry, whole = 0, None
+    windows = [(sent, hour, SENDER_HOURLY, None), (sent, day, SENDER_DAILY, None)]
+    if recipient:  # Else the directory has still to say who that is, and it is asked again then.
+        full = SENDER_DAILY if own else PAIR_DAILY
+        windows += [(pair, hour, PAIR_HOURLY, None), (pair, day, full, full)]
+    for query, window, cap, told in windows:
+        date = conn.scalar(query.where(letters.c.date > (now - window).isoformat(), letters.c.date <= now.isoformat()).limit(1).offset(cap - 1))
+        if date and (wait := math.ceil((datetime.fromisoformat(date) + window - now).total_seconds())) >= retry:
+            retry, whole = wait, told
     if retry:
-        raise MailError("rate_limited", retry_after=retry)
+        # ``day``: so many to this one alone within a day. The two have been at it, and their people may want to know.
+        raise MailError("rate_limited", retry_after=retry, **(dict(day=whole) if whole else {}))
 
 
 def _sender(conn: Connection, session_id: str) -> str:
@@ -437,7 +455,7 @@ class MailStore:
                     deadlines.kind == "note", deadlines.entry_id == c.letter_id, deadlines.expires_at > now.isoformat(),
                 ).exists()
                 pending = select(c.row_id).where(c.row_id == letters.c.id,
-                                                 c.state.in_(("waiting", "held")) | recent | uncertain).exists()
+                                                 c.state.in_(NOT_GONE) | recent | uncertain).exists()
                 expired &= ~pending
                 deletable = peers.where(~pending)
                 mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id, letters.c.date).where(
@@ -446,5 +464,8 @@ class MailStore:
                 mail_quiet.forget(conn, deletable.where(letters.c.quiet.is_not(None) | letters.c.stranger.is_not(None)))
                 conn.execute(mail_numbers.delete().where(mail_numbers.c.row_id.in_(deletable)))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
+                conn.execute(mail_sending.delete().where(mail_sending.c.row_id.in_(deletable)))
+                left = select(mail_sending.c.row_id).where(mail_sending.c.row_id == mail_friend_work.c.slot).exists()  # Also what an older version has left behind.
+                conn.execute(mail_friend_work.delete().where(mail_friend_work.c.kind == PAGE, ~left))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
             return conn.execute(letters.delete().where(expired)).rowcount

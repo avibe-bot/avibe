@@ -1,7 +1,9 @@
 """Value-free diagnostics for device channel failures."""
 
+import logging
 import re
 import secrets
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -97,10 +99,10 @@ def isolated_cause_times(monkeypatch):
     monkeypatch.setattr(health_refusal_log, '_cause_times', {})
 
 
-def _causes(caplog, site, *expected):
+def _causes(caplog, site, *expected, error=''):
     records = [r for r in caplog.records if r.getMessage().startswith('device_cause ')]
     assert all((r.name, r.levelname) == ('vibe.health_refusal_log', 'WARNING') for r in records)
-    assert [r.getMessage() for r in records] == [f'device_cause site={site} cause={key} suppressed=0' for key in expected]
+    assert [r.getMessage() for r in records] == [f'device_cause site={site} cause={key} suppressed=0{error}' for key in expected]
 
 
 def _refusal(monkeypatch, caplog, operation, details, token=None):
@@ -260,7 +262,76 @@ def test_schedule_cause(channel, monkeypatch, caplog, cause):  # noqa: F811
     def claim():
         device_schedule.claim_once(token, {'wait_seconds': 0, 'allow_create': True, 'exclude': []})
     _refusal(monkeypatch, caplog, claim, {'stage': 'precheck_no_witness' if missing else 'precheck_refresh_failed'}, token)
-    _causes(caplog, 'schedule_proof', cause)
+    _causes(caplog, 'schedule_proof', cause, error=' error=OSError' if cause.endswith('_failed') else '')
+
+
+@pytest.mark.parametrize('step', ['witness_read', 'reservation', 'stage', 'publish'])
+def test_optional_proof_contention_and_fault(channel, monkeypatch, caplog, step):  # noqa: F811
+    from config.v2_config import config_file_lock
+
+    cfg, _, _ = channel
+    enroll(channel)
+    reservation = links.reserve(cfg)
+    assert reservation.slot
+    subject = reservation.slot['subject']
+    operation = {
+        'witness_read': links.has_witness,
+        'reservation': lambda: links.reserve(cfg),
+        'stage': lambda: links._stage(reservation, subject, None, None, health=False),
+        'publish': lambda: links.publish_base(reservation, {'id': reservation.scope[0], 'owner_subject': subject}),
+    }[step]
+    caplog.set_level(logging.INFO, logger='vibe.health_refusal_log')
+    caplog.clear()
+    if step == 'witness_read':
+        # Config is reentrant on its own thread. SQLite uses a different physical connection.
+        with ThreadPoolExecutor(max_workers=1) as pool, config_file_lock():
+            assert pool.submit(operation).result(timeout=5) is None
+    else:
+        with proof._registry(timeout=0):
+            assert operation() is None
+    target, attr = (proof, '_registry') if step == 'stage' else (links, 'try_config_file_lock')
+    monkeypatch.setattr(target, attr, Mock(side_effect=RuntimeError(_PRIVATE)))
+    assert operation() is None
+    assert [(r.levelname, r.getMessage()) for r in caplog.records if r.name == 'vibe.health_refusal_log'] == [
+        ('INFO', f'device_cause site=schedule_proof cause={step}_busy suppressed=0'),
+        ('WARNING', f'device_cause site=schedule_proof cause={step}_failed suppressed=0 error=RuntimeError'),
+    ]
+
+
+def test_witness_distinguishes_wrapped_contention_from_storage_fault(monkeypatch, caplog):
+    from core.mobile_health_contract import ChannelRegistryUnavailable
+
+    caplog.set_level(logging.INFO, logger='vibe.health_refusal_log')
+    errors = iter((sqlite3.OperationalError('database is locked'), sqlite3.OperationalError(_PRIVATE)))
+
+    def unavailable():
+        try:
+            raise next(errors)
+        except sqlite3.Error:
+            raise ChannelRegistryUnavailable() from None  # read_links hides the underlying error.
+
+    monkeypatch.setattr(links, 'try_config_file_lock', unavailable)
+    assert links.has_witness() is None
+    assert links.has_witness() is None
+    assert caplog.messages == [
+        'device_cause site=schedule_proof cause=witness_read_busy suppressed=0',
+        'device_cause site=schedule_proof cause=witness_read_failed suppressed=0 error=ChannelRegistryUnavailable',
+    ]
+
+
+def test_busy_suppression_and_non_lock_timeout(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger='vibe.health_refusal_log')
+    clock = Mock(side_effect=[0, 1, 30, 31])
+    monkeypatch.setattr(health_refusal_log, 'time', SimpleNamespace(monotonic=clock))
+    locked = sqlite3.OperationalError('database table is locked')
+    monkeypatch.setattr(links, 'try_config_file_lock', Mock(side_effect=[locked] * 3 + [TimeoutError(_PRIVATE)]))
+    for _ in range(4):
+        assert links.has_witness() is None
+    assert caplog.messages == [
+        'device_cause site=schedule_proof cause=witness_read_busy suppressed=0',
+        'device_cause site=schedule_proof cause=witness_read_busy suppressed=1',
+        'device_cause site=schedule_proof cause=witness_read_failed suppressed=0 error=TimeoutError',
+    ]
 
 
 def test_claim_joins_repair_without_another_cause(channel, monkeypatch, caplog, flight_registered):  # noqa: F811

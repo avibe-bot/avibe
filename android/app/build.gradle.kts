@@ -15,6 +15,8 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         buildConfigField("boolean", "LOCAL_FIXTURE", "false")
+        // Iroh supports the four Android ABIs below; JNA's legacy ABIs are not usable by it.
+        ndk.abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))
     }
 
     buildTypes {
@@ -25,6 +27,10 @@ android {
             initWith(getByName("debug"))
             applicationIdSuffix = ".fixture"
             buildConfigField("boolean", "LOCAL_FIXTURE", "true")
+        }
+        create("irohProbe") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".irohprobe"
         }
     }
 
@@ -39,18 +45,44 @@ kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.J
 
 dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
+    implementation("computer.iroh:iroh-android:1.2.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
     testImplementation("junit:junit:4.13.2")
+}
+
+androidComponents.onVariants { variant ->
+    // The transitive JVM jar also carries desktop builds of libiroh_ffi.
+    variant.packaging.resources.excludes.addAll("darwin-*/**", "linux-*/**", "win32-*/**")
+}
+
+// Filter only the direct-download APK. The bundle shares the release variant.
+val stageArmLibraries = tasks.register<Sync>("stageReleaseApkArmLibraries") {
+    from(tasks.named("stripReleaseDebugSymbols"))
+    include("lib/arm64-v8a/**", "lib/armeabi-v7a/**")
+    into(layout.buildDirectory.dir("releaseApkArmLibraries"))
+}
+android.applicationVariants.all {
+    if (name == "release") {
+        packageApplicationProvider.configure {
+            jniFolders.setFrom(stageArmLibraries)
+        }
+    }
 }
 
 val mobileUiDir = rootProject.file("../ui")
 val mobileAssets = layout.buildDirectory.dir("generated/mobileOnboarding/assets")
 val appLicensesScript = rootProject.file("scripts/generate_app_licenses.py")
 val appLicensesHelpers = rootProject.file("../ios/scripts/app_licenses.py")
+val appLicenseSources = rootProject.files(
+    fileTree(rootProject.file("licenses")),
+    rootProject.file("../packaging/iroh-apple/license-sources.json"),
+    rootProject.file("../scripts/cargo_notices.py"),
+)
 val buildMobileOnboarding by tasks.registering(Exec::class) {
     workingDir(mobileUiDir)
     commandLine("npm", "run", "build:mobile", "--", "--mode", "android")
     inputs.files(fileTree(mobileUiDir) { exclude("node_modules/**", "dist/**", "*.tsbuildinfo") })
-    inputs.files(appLicensesScript, appLicensesHelpers)
+    inputs.files(appLicensesScript, appLicensesHelpers, appLicenseSources)
     outputs.dir(mobileAssets)
     doLast {
         providers.exec {

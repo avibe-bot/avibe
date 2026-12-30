@@ -14,6 +14,15 @@ from storage.background_turn_runs import run_update_event_transaction
 
 
 def execute_box(operation: str, args: Namespace, invocation) -> dict:
+    result = _execute_box(operation, args, invocation)
+    if operation == 'outbox.withdraw' and result.get('letter') and result['ok'] and not result['already']:
+        from core.inbox_events import publish_mail_friends_updated
+
+        publish_mail_friends_updated()  # A card that asks its user for this very letter may stand open.
+    return result
+
+
+def _execute_box(operation: str, args: Namespace, invocation) -> dict:
     listing = operation in ('inbox.list', 'outbox.list')
     if listing:
         valid = (vars(args).keys() == {'address', 'q', 'all'} and type(args.all) is bool

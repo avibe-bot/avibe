@@ -2506,9 +2506,8 @@ def _trace_ui_entry_graph(repo_root: Path, entry_rels: tuple[str, ...]) -> set[s
                 assert patterns, f"Unparseable import.meta.glob in {rel}"
                 for pat in patterns:
                     clean_pat = pat.lstrip("!")
-                    if rel in ("ui/src/lib/drawings.ts", "ui/src/lib/drawingFiles.ts") and re.fullmatch(
-                            r"\.\./assets/noto/\*\.(webp|json)", clean_pat):
-                        continue  # Pictures and data by their address (`?url`), never code.
+                    if rel == "ui/src/lib/emojiStills.ts" and clean_pat == "../assets/noto/*.webp":
+                        continue  # Pictures by their address (`?url`), never code.
                     assert clean_pat.startswith("/node_modules/"), (
                         f"Non-node_modules import.meta.glob in {rel}: {pat!r} "
                         "(review desktop-shell scope before adding dynamic UI globs)"
@@ -3287,6 +3286,13 @@ def test_macos_native_checks_consolidation_routing_isolation_and_fail_closed_val
         assert token in step_runs or token in step_envs, f"missing isolated path token: {token}"
 
     # Selective routing across modes and domains.
+    from scripts.ci_fast_pr import selected
+
+    for wake_path in ("core/macos_desktop_wake.py", "tests/test_macos_desktop_wake.py"):
+        wake_groups, wake_jobs = selected(scope(wake_path))
+        assert "macos-desktop-wake" in wake_groups
+        assert {"macos-native-checks", "model-hub-lifecycle-native"} <= wake_jobs
+
     master_plan = make_plan("MASTER_FULL")
     assert macos_native_plan("MASTER_FULL", None, dispatch=master_plan["jobs"]) == (
         {"lifecycle": "run", "web_fetch": "run", "installer": "run"},
@@ -3303,6 +3309,8 @@ def test_macos_native_checks_consolidation_routing_isolation_and_fail_closed_val
         ("vibe/ui_network_access.py", {"lifecycle": "skip", "web_fetch": "skip", "installer": "run"}, ["macos-15"]),
         ("vibe/upgrade.py", {"lifecycle": "skip", "web_fetch": "skip", "installer": "run"}, ["macos-15"]),
         ("core/controller.py", {"lifecycle": "run", "web_fetch": "skip", "installer": "skip"}, ["macos-15", "macos-15-intel"]),
+        ("core/macos_desktop_wake.py", {"lifecycle": "run", "web_fetch": "skip", "installer": "skip"}, ["macos-15", "macos-15-intel"]),
+        ("tests/test_macos_desktop_wake.py", {"lifecycle": "run", "web_fetch": "skip", "installer": "skip"}, ["macos-15", "macos-15-intel"]),
         ("core/web_fetch.py", {"lifecycle": "skip", "web_fetch": "run", "installer": "skip"}, ["macos-15", "macos-15-intel"]),
     ):
         sc = scope(rel_path)

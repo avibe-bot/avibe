@@ -53,6 +53,16 @@ def short_device_dir():
 
 
 @pytest.fixture
+def legacy_host(monkeypatch):
+    """Model the released host for new-plugin compatibility, never new Session authority."""
+    from core.handlers import device_voice
+
+    async def legacy(controller, request, *, run_sync=asyncio.to_thread, emit=None, peer=None):
+        return await device_voice._handle_legacy_device_voice(controller, request, run_sync=run_sync, emit=emit)
+    monkeypatch.setattr(device_voice, "handle_device_voice", legacy)
+
+
+@pytest.fixture
 def controller():
     ensure_sqlite_state()
     agents = VibeAgentStore()
@@ -163,7 +173,7 @@ def audio(rate=24000, seconds=0.12, *, silent=False):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["status", "chat_stream", "voice_turn", "playback"])
+@pytest.mark.parametrize("action", ["status", "chat_stream", "voice_turn", "playback", "device_control"])
 async def test_remote_caller_cannot_use_device_proxy(monkeypatch, action):
     from vibe.authorization import AuthorizationContext
     monkeypatch.setattr("vibe.cli._cli_invocation_authority", lambda _: AuthorizationContext(is_remote=True))
@@ -180,8 +190,8 @@ async def test_remote_caller_cannot_use_device_proxy(monkeypatch, action):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="The optional v1 host transport is Unix-only")
-@pytest.mark.parametrize("target", ["main", "writer-1"])
-async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeypatch, tmp_path, caplog, target):
+@pytest.mark.parametrize("target,capability", [("main", None), ("writer-1", None), ("main", "local"), ("main", "legacy"), ("main", "old_host")])
+async def test_real_two_turn_socket_codec_host_cloud(legacy_host, plugin, controller, monkeypatch, tmp_path, caplog, target, capability):
     """Only cloud providers and native model work are synthetic; wire/host/DB real."""
     from avibe_device.codec import Codec
     from avibe_device.host import Host
@@ -199,7 +209,33 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
             converted = bots.set_bot("writer_1", display_name="Other companion")
             assert converted.handle == target
         display_name = "Other companion"
-    transcripts = iter(["苹果是什么颜色？", "那它可以吃吗？", "先不聊了"])
+    controls = []
+    features = {"avibe_voice": 1}
+    if capability is not None:
+        features["mcp"] = True
+    if capability in {"local", "old_host"}:
+        features["avibe_voice_mcp"] = 1
+    if capability == "old_host":
+        original_call = Host.call
+
+        async def legacy_call(self, action, **kwargs):
+            response = await original_call(self, action, **kwargs)
+            if action == "open":
+                response.pop("device_control")
+            return response
+
+        monkeypatch.setattr(Host, "call", legacy_call)
+    if capability == "local":
+        controls = [("还有多少电？", "电量还剩72%。", [("self.get_device_status", {})]),
+                    ("声音大一点", "音量调到55了。", [("self.get_device_status", {}),
+                                              ("self.audio_speaker.set_volume", {"volume": 55})]),
+                    ("屏幕暗一点", "亮度调到35%了。", [("self.get_device_status", {}),
+                                              ("self.screen.set_brightness", {"brightness": 35})]),
+                    ("这台设备切换到深色模式", "这台设备不支持切换深浅色模式。", []),
+                    ("静音", "已静音。", [("self.get_device_status", {}),
+                                     ("self.audio_speaker.set_volume", {"volume": 0})]),
+                    ("亮度调到9", "亮度最低只能调到10%。", [])]
+    transcripts = iter([item[0] for item in controls] + ["苹果是什么颜色？", "那它可以吃吗？", "先不聊了"])
     provider_calls = []
     full_answers = [
         "**苹果**是红色的。\n\n~~~sh\nDO_NOT_SPEAK.\n~~~\n\n<pre>MORE_CODE.</pre>\n\n---\n\n快捷回复不朗读。",
@@ -227,7 +263,7 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
         payload = await request.json()
         assert set(payload) == {"text"}
         assert "synthetic-cloud-secret" not in json.dumps(payload)
-        assert payload["text"] in {"苹果是红色的。", "可以，刚才说的苹果可以吃。"}
+        assert payload["text"] in {"苹果是红色的。", "可以，刚才说的苹果可以吃。", *(item[1] for item in controls)}
         provider_calls.append(payload["text"])
         return web.Response(body=audio(), content_type="audio/wav")
 
@@ -314,7 +350,7 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
             with pytest.raises(aiohttp.WSServerHandshakeError):
                 await client.ws_connect(f"http://127.0.0.1:{port}/device/ws")
             async with client.ws_connect(config["url"], headers=headers) as ws:
-                await ws.send_json({"type": "hello", "version": 2, "features": {"avibe_voice": 1}, "audio_params": AUDIO})
+                await ws.send_json({"type": "hello", "version": 2, "features": features, "audio_params": AUDIO})
                 hello = await ws.receive_json(timeout=5)
                 assert hello["avibe_voice"] == {"version": 1, "route_revision": 4}
                 assert token not in json.dumps(hello) and "secret" not in json.dumps(hello)
@@ -326,7 +362,7 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
                     "bot": "main", "queue": True, "no_reply": True, "message": "Unrelated Web privileged context",
                 }).to_payload())
                 assert ordinary["payload"]["ok"]
-                for turn in range(3):
+                for turn in range(3 + len(controls)):
                     start = await ws.receive_json(timeout=10)
                     assert start["type"] == "listen" and start["state"] == "start"
                     request_ids.append(start["request_id"])
@@ -341,7 +377,21 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
                     stop = await ws.receive_json(timeout=5)
                     assert stop == {**start, "state": "stop"}
                     await ws.send_json(stop)
-                    if turn == 2:
+                    if turn < len(controls):
+                        started = time.monotonic()
+                        for name, arguments in controls[turn][2]:
+                            frame = await ws.receive_json(timeout=1.5)
+                            rpc = frame["payload"]
+                            assert frame["session_id"] == hello["session_id"] and frame["type"] == "mcp"
+                            assert rpc["method"] == "tools/call" and rpc["jsonrpc"] == "2.0"
+                            assert rpc["params"] == {"name": name, "arguments": arguments}
+                            status = {"battery": {"level": 72}, "audio_speaker": {"volume": 40},
+                                      "screen": {"brightness": 50}, "network": {"ssid": "PRIVATE_SSID"}}
+                            result = json.dumps(status) if name == "self.get_device_status" else "true"
+                            await ws.send_json({**frame, "payload": {"jsonrpc": "2.0", "id": rpc["id"], "result": {
+                                "content": [{"type": "text", "text": result}], "isError": False}}})
+                        assert time.monotonic() - started < 1.5
+                    if turn == 2 + len(controls):
                         assert (await ws.receive(timeout=10)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
                         break
                     tts = await ws.receive_json(timeout=10)
@@ -365,15 +415,25 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
                         await ws.receive(timeout=0.03)
                     await ws.send_json({**tts, "type": "playback", "state": "drained",
                                         "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
-                assert len(set(request_ids)) == 3
+                assert len(set(request_ids)) == 3 + len(controls)
         assert len(prompts) == 2
+        assert all(command not in str(prompts) for command, _, _ in controls)
         history = controller.device_chat.history(conversation_ids[0])
         assert history["bot"] == target
-        assert [row["output"] for row in history["turns"] if row["status"] == "completed"] == full_answers
-        assert history["turns"][-1]["status"] == "farewell"
-        assert history["turns"][-1]["input"] == "先不聊了"
+        assert history["source"] == "device_voice"
+        assert "PRIVATE_SSID" not in json.dumps(history) + caplog.text + json.dumps(prompts)
+        for row, (command, reply, _) in zip(history["turns"], controls):
+            assert (row["route"], row["input"], row["confirmed_spoken_text"]) == ("device_control", command, reply)
+        assert [row["output"] for row in history["turns"] if row["status"] == "completed"] == [
+            *(item[1] for item in controls), *full_answers]
+        if controls:
+            assert len(history["turns"]) == len(controls) + 2
+        else:
+            assert history["turns"][-1]["status"] == "farewell"
+            assert history["turns"][-1]["input"] == "先不聊了"
         assert len(store.list_runs()) == 1  # Only the ordinary Web Run, never device input.
-        assert provider_calls == ["asr", "苹果是红色的。", "asr", "可以，刚才说的苹果可以吃。", "asr"]
+        assert provider_calls == [value for _, reply, _ in controls for value in ("asr", reply)] + [
+            "asr", "苹果是红色的。", "asr", "可以，刚才说的苹果可以吃。", "asr"]
         assert "synthetic-cloud-secret" not in caplog.text
         assert "苹果是什么颜色" not in caplog.text
     finally:
@@ -889,6 +949,37 @@ async def test_abort_cancels_pending_voice_capability(plugin, tmp_path, pending)
         await runner.cleanup()
 
 
+def test_each_box_speaks_in_the_voice_of_the_partner_it_is_open_with(monkeypatch, tmp_path):
+    from core.bots import BotService
+    from core.handlers.device_session import DeviceSessions
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.create_bot(display_name="Research", handle="research")
+        bots.update_bot("research", voice="xunanchuan_v3.1")
+        sessions = DeviceSessions(None, None, None)
+
+        def opened(box, bot, closed=False):
+            sessions.conversations[box] = SimpleNamespace(closed=closed, binding=SimpleNamespace(launch=box, bot=bot))
+
+        opened("kitchen", "main")
+        opened("desk", "research")
+        assert (sessions.voice("kitchen"), sessions.voice("desk")) == ("longanlingxin_v3.1", "xunanchuan_v3.1")
+        # A choice is heard with the next sentence, in the conversation that is open.
+        bots.update_bot("main", voice="longanhuan_v3.1")
+        assert sessions.voice("kitchen") == "longanhuan_v3.1"
+        # The box is given to another partner; then its conversation is over; then its partner is gone.
+        opened("kitchen", "research")
+        assert sessions.voice("kitchen") == "xunanchuan_v3.1"
+        opened("kitchen", "main", closed=True)
+        assert (sessions.voice("kitchen"), sessions.voice("unknown")) == (None, None)
+        bots.remove_bot("research")
+        assert sessions.voice("desk") is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["transcribe", "speech"])
 async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
@@ -896,7 +987,7 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
 
     started, cancelled, disconnected = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def pending_cloud(_config, actual_action, _value):
+    async def pending_cloud(_config, actual_action, _value, **_):
         assert actual_action == action
         started.set()
         try:
@@ -905,9 +996,21 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
             cancelled.set()
 
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", pending_cloud)
-    app = create_app(SimpleNamespace(config=SimpleNamespace()))
+    from core.handlers.device_session import DeviceSessions
+    controller = SimpleNamespace(config=SimpleNamespace())
+    sessions = DeviceSessions(controller, SimpleNamespace(verify_peer=lambda _peer: None), None)
+    controller.device_sessions = sessions
+    # This test owns HTTP-disconnect cleanup, not peer authority (real UDS is
+    # covered by test_device_session_e2e). Keep the consuming cloud call real.
+    conversation = SimpleNamespace(closed=False)
+    monkeypatch.setattr(sessions, "_conversation", lambda _cid: conversation)
+    async def checked(*_):
+        return None
+    monkeypatch.setattr(sessions, "check", checked)
+    app = create_app(controller)
     payload = new_request("device.voice", {
         "action": action, "audio" if action == "transcribe" else "text": "synthetic",
+        **({"conversation_id": "test", "request_id": str(uuid4())} if action == "transcribe" else {}),
     }).to_payload()
     first = True
 
@@ -977,3 +1080,152 @@ async def test_an_empty_transcript_crosses_the_host_as_nothing_heard(monkeypatch
                 await cloud_audio(config, "transcribe", wav)
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("with_voice", "without", "bodies"), [
+    (200, 200, 1),
+    (422, 200, 2),  # A cloud from before the voices: heard all the same, in the cloud's own voice.
+    (422, 422, 2),  # It was not the voice: asked once more, and no more than once.
+    (502, 200, 1),  # Any other failure is told as it was before.
+])
+async def test_a_cloud_that_refuses_the_voice_still_speaks(monkeypatch, with_voice, without, bodies):
+    from config.v2_config import V2Config
+    from core.handlers.device_voice import VoiceUpstreamFailure, cloud_audio
+
+    asked, clock = [], [0.0]
+    # The first answer takes 55 of the 60 seconds: both questions share them.
+    monkeypatch.setattr("core.handlers.device_voice.time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=time.monotonic_ns))
+    limits = []
+    real_post = aiohttp.ClientSession.post
+
+    def post(self, *args, **kwargs):
+        limits.append(kwargs["timeout"].total)
+        return real_post(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+
+    async def speech(request):
+        asked.append(await request.json())
+        clock[0] = 55.0
+        status = with_voice if "voice" in asked[-1] else without
+        return web.Response(body=audio(), content_type="audio/wav") if status == 200 else web.Response(status=status)
+
+    cloud = web.Application()
+    cloud.router.add_post("/v1/audio/speech", speech)
+    runner, port = await site(cloud)
+    try:
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config",
+                            lambda _: SimpleNamespace(base_url=f"http://127.0.0.1:{port}",
+                                                      instance_id="synthetic-instance", device_secret="synthetic"))
+        speak = cloud_audio(V2Config.default(), "speech", "你好。", voice="xunanchuan_v3.1")
+        if (without if bodies == 2 else with_voice) == 200:
+            assert (await speak)["audio"] == base64.b64encode(audio()).decode()
+        else:
+            with pytest.raises(VoiceUpstreamFailure):
+                await speak
+    finally:
+        await runner.cleanup()
+    assert asked == [{"text": "你好。", "voice": "xunanchuan_v3.1"}, {"text": "你好。"}][:bodies]
+    assert limits == [60, 5][:bodies]
+
+
+@pytest.mark.parametrize("phrase, expected", [
+    ("声音大一点。", ("volume", "+")), ("音量调小点", ("volume", "-")),
+    ("音量调到 60", ("volume", 60)), ("音量调到六十", ("volume", 60)), ("静音", ("volume", 0)),
+    ("屏幕暗一点", ("brightness", "-")), ("亮度调高一点", ("brightness", "+")),
+    ("亮度调到百分之三十", ("brightness", 30)), ("亮度调到100%", ("brightness", 100)),
+    ("这台设备切换到深色模式", ("theme", "dark")), ("把这台设备切到浅色模式", ("theme", "light")),
+    ("深色模式", None), ("打开深色模式", None), ("浅色模式。", None), ("剩余电量", None), ("设备状态", None),
+    ("屏幕高一点", None), ("屏幕低一点", None), ("调大音量", ("volume", "+")), ("声音调大", ("volume", "+")),
+    ("音量调到最大", ("volume", 100)), ("音量调到150", ("volume", 150)), ("取消静音", None),
+    ("查看设备状态", ("status", None)), ("还有多少电？", ("battery", None)),
+    ("音量调到101", ("volume", 101)), ("亮度调到-1", None), ("如果声音大一点会怎样", None),
+    ("请解释静音", None), ("音量调到60然后重启", None), ("self.reboot", None),
+    ("self.assets.set_download_url", None), ("self.screen.snapshot", None), ("升级固件", None),
+])
+def test_control_matches_only_complete_commands(plugin, phrase, expected):
+    from avibe_device.controls import intent
+
+    assert intent(phrase) == expected
+
+
+@pytest.mark.asyncio
+async def test_control_correlation_limits_and_failures(plugin):
+    from avibe_device.controls import DeviceControls
+
+    frames = []
+    responses = iter([{"audio_speaker": {"volume": 99}}, True, {"screen": {"brightness": 5}}, True,
+                      "unsupported", "error", "drop", True, {"audio_speaker": {"volume": 9}}, True])
+
+    async def send(request, *, deadline):
+        frames.append(request["payload"]["params"])
+        value = next(responses)
+        identity = request["payload"]["id"]
+        payload = {"jsonrpc": "2.0", "id": identity, "result": {"isError": False, "content": [
+            {"type": "text", "text": json.dumps(value)}]}}
+        device.receive({**request, "session_id": "another", "payload": {**payload, "error": {}}})
+        device.receive({**request, "payload": {**payload, "id": identity - 1, "error": {}}})
+        if value == "unsupported":
+            payload = {"jsonrpc": "2.0", "id": identity, "error": {"message": "tool_not_available"}}
+        if value == "error":
+            payload = {"jsonrpc": "2.0", "id": identity, "error": {"message": "private"}}
+        if value != "drop":
+            device.receive({**request, "payload": payload})
+
+    device = DeviceControls("session", send)
+    for features in ({"mcp": True}, {"avibe_voice_mcp": 1}, {"mcp": True, "avibe_voice_mcp": True},
+                     {"mcp": 1, "avibe_voice_mcp": 1}, {"mcp": True, "avibe_voice_mcp": 2}):
+        device.negotiate(features)
+        assert await device.run("静音") is None
+        assert not frames
+    device.negotiate({"mcp": True, "avibe_voice_mcp": 1})
+    assert await device.run("声音大一点") == "音量调到100了。"
+    assert frames[-1]["arguments"] == {"volume": 100}
+    assert await device.run("屏幕暗一点") == "亮度调到10%了。"
+    assert frames[-1]["arguments"] == {"brightness": 10}
+    assert "不支持" in await device.run("这台设备切换到浅色模式")
+    assert "不支持" in await device.run("亮度调到40")
+    assert await device.run("亮度调到50") == "没有收到设备的有效确认，请检查设备状态。"
+    assert "超时" in await device.run("查看设备状态")
+    assert await device.run("亮度调到60") == "亮度调到60%了。"
+    with pytest.raises(ValueError, match="unsupported_tool"):
+        await device._call("self.reboot")
+    with pytest.raises(ValueError, match="unsupported_tool"):
+        await device._call("self.screen.set_theme", theme="dark")
+    for invalid in (0, 9, 101, 30.9, True):
+        with pytest.raises(ValueError):
+            await device._call("self.screen.set_brightness", brightness=invalid)
+    for invalid in (-1, 101, 30.9, True):
+        with pytest.raises(ValueError):
+            await device._call("self.audio_speaker.set_volume", volume=invalid)
+    assert await device.run("音量小一点") == "已静音。"
+    assert frames[-1]["arguments"] == {"volume": 0}
+    assert len(frames) == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, expected", [("音量调到六十", 60), ("音量调到十", 10), ("静音", 0), ("音量调到9", 9)])
+async def test_absolute_volume_reads_once_and_requires_positive_ack(plugin, command, expected):
+    from avibe_device.controls import DeviceControls
+
+    calls = []
+
+    async def send(request, *, deadline):
+        rpc = request["payload"]
+        calls.append(rpc["params"])
+        text = json.dumps({"audio_speaker": {"volume": 25}}) if len(calls) == 1 else "false"
+        device.receive({**request, "payload": {"jsonrpc": "2.0", "id": rpc["id"], "result": {
+            "content": [{"type": "text", "text": text}], "isError": False}}})
+
+    device = DeviceControls("session", send)
+    device.negotiate({"mcp": True, "avibe_voice_mcp": 1})
+    assert "最高" in await device.run("音量调到150")
+    assert "最低" in await device.run("亮度调到九")
+    assert not calls
+    assert await device.run(command) == "设备未能调整音量。"
+    assert calls == [{"name": "self.get_device_status", "arguments": {}},
+                     {"name": "self.audio_speaker.set_volume", "arguments": {"volume": expected}}]
+    assert await device.run("查看设备状态") == "没有收到设备的有效确认，请检查设备状态。"
+    assert len(calls) == 3

@@ -6,7 +6,7 @@ use windows::{
     core::{w, GUID},
     Win32::{Foundation::HWND, Networking::WindowsWebServices::*},
 };
-static PENDING: Mutex<Option<GUID>> = Mutex::new(None);
+static PENDING: Mutex<Option<(u64, GUID)>> = Mutex::new(None);
 
 /// Whether webauthn.dll answers the calls `perform` makes. Its assertion
 /// options are VERSION_3 (with `pCancellationId`), and webauthn.h lists
@@ -16,8 +16,9 @@ pub fn supported() -> bool {
     unsafe { WebAuthNGetApiVersionNumber() >= 1 }
 }
 
-pub fn cancel(_: &AppHandle) {
-    if let Some(id) = *PENDING.lock().expect("passkey operation") {
+pub fn cancel_before(generation: u64) {
+    let pending = *PENDING.lock().expect("passkey operation");
+    if let Some((_, id)) = pending.filter(|(epoch, _)| *epoch < generation) {
         // This API cancels only the exact native operation ID we allocated.
         let _ = unsafe { WebAuthNCancelCurrentOperation(&id) };
     }
@@ -36,7 +37,8 @@ pub async fn perform(app: &AppHandle, input: Challenge, epoch: Epoch) -> Result<
             {
                 let mut pending = PENDING.lock().expect("passkey operation");
                 if pending.is_some() { return Err(ClientError::new("busy")); }
-                *pending = Some(id);
+                epoch.check()?;
+                *pending = Some((epoch.value, id));
             }
             struct Cleanup;
             impl Drop for Cleanup { fn drop(&mut self) { *PENDING.lock().expect("passkey operation") = None; } }

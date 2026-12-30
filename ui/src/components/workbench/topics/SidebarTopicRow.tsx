@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
+import { memo, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
@@ -6,7 +6,6 @@ import { Input } from '@/components/ui/input';
 import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
-import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
 import { useSeenChat } from '@/lib/seenChats';
 import type { TopicRowData } from '@/lib/topicList/types';
@@ -16,25 +15,18 @@ import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionActionsTrigger } from '../sessionActions';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { SESSION_ROW_INDENT_CLASS } from '../sessionRowLayout';
-import { closeActiveSwipe, useCardSwipe, wasSwipeDismissedPointer } from '../useCardSwipe';
+import { closeActiveSwipe } from '../useCardSwipe';
 import { topicRowLeaveAction } from '../useEndTopic';
 import { RowSign } from './RowSign';
 import { TopicFace } from './TopicFace';
 import { SIDEBAR_TOPIC_ROW_SWIPE_WIDTH, TopicSwipeAction } from './TopicSwipeAction';
-import { swallowClickAfterLongPress } from './longPressGuard';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
-import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
+import type { TopicMenuHandler } from './topicMenuTypes';
+import type { TopicMark } from './useMarkTopic';
+import { isCoarseTouchDevice, useRowLongPress } from './useRowLongPress';
+import { useTopicRowSwipe } from './useTopicRowSwipe';
 
-const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 const TITLE_WIDTHS = ['w-[72%]', 'w-[52%]', 'w-[64%]', 'w-[44%]', 'w-[58%]'];
-
-function isCoarseTouchDevice(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  return Boolean(
-    window.matchMedia('(pointer: coarse)')?.matches ||
-    window.matchMedia('(hover: none)')?.matches,
-  );
-}
 
 function SidebarTopicRenameEditor({
   topic,
@@ -85,7 +77,7 @@ function SidebarTopicRenameEditor({
         inGroup ? SESSION_ROW_INDENT_CLASS : 'pl-2.5',
       )}
     >
-      <TopicFace topic={topic} size={18} dotWell="bg-sidebar" />
+      <TopicFace topic={topic} size={18} dotWell="bg-[var(--sidebar-background)]" />
       <Input
         ref={inputRef}
         value={draft}
@@ -121,6 +113,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   onNavigate,
   onMenu,
   onLeave,
+  onMark,
   renaming = false,
   onRenameDone,
 }: {
@@ -133,58 +126,34 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   onNavigate: (path: string) => void;
   onMenu?: TopicMenuHandler;
   onLeave?: (topic: TopicRowData) => void;
+  onMark?: (topic: TopicRowData, mark: TopicMark) => void;
   renaming?: boolean;
   onRenameDone?: () => void;
 }) {
   const { t } = useTranslation();
   const seen = useSeenChat(topic.id);
 
+  const openRef = useRef<HTMLButtonElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const startRef = useRef<{ x: number; y: number } | null>(null);
-  const longPressFiredRef = useRef(false);
-  const scrollCleanupRef = useRef<(() => void) | null>(null);
-  const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic, { canManageMetadata }) : null;
-  const {
-    sliderRef,
-    actionRef,
-    open: swipeOpen,
-    dragging: swipeDragging,
-    close: closeSwipe,
-    cancel: cancelSwipe,
-    isOpenNow: isSwipeOpenNow,
-    row: swipeRow,
-  } = useCardSwipe({
-    end: leaveAction ? { mode: 'open', width: SIDEBAR_TOPIC_ROW_SWIPE_WIDTH } : null,
+  const { swipe, start, end, trigger: handleSwipeAction, focusRow } = useTopicRowSwipe({
+    topic,
+    unread,
+    width: SIDEBAR_TOPIC_ROW_SWIPE_WIDTH,
+    leaveAction,
+    onLeave,
+    onMark: renaming ? undefined : onMark,
+    rowRef: openRef,
   });
-  useHoldTopicList(swipeOpen || swipeDragging);
+  const { sliderRef, actionRef, openSide: swipeSide, row: swipeRow } = swipe;
 
-  const cancelLongPress = useCallback(() => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    startRef.current = null;
-    scrollCleanupRef.current?.();
-    scrollCleanupRef.current = null;
-  }, []);
-
-  useEffect(() => {
-    if (swipeDragging || swipeOpen) {
-      cancelLongPress();
-    }
-  }, [cancelLongPress, swipeDragging, swipeOpen]);
-
-  useEffect(
-    () => () => {
-      cancelLongPress();
-      clickSwallowCleanupRef.current?.();
-      clickSwallowCleanupRef.current = null;
-    },
-    [cancelLongPress],
-  );
+  const longPress = useRowLongPress({
+    onLongPress: () => onMenu?.(topic, sliderRef.current, 'sheet'),
+    enabled: !renaming && canManageMetadata && Boolean(onMenu),
+    pointer: 'touch',
+    swipe,
+  });
 
   if (renaming) {
     return <SidebarTopicRenameEditor topic={topic} inGroup={inGroup} onDone={onRenameDone} />;
@@ -199,59 +168,8 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
       ? t(`workbench.sessionStatus.${topic.agent_status}`)
       : null;
 
-  const handlePointerDown = (event: PointerEvent<HTMLButtonElement>) => {
-    // Always clear a prior touch long-press mark on any new pointer press (including mouse),
-    // so a subsequent mouse click or right click never gets blocked by an earlier touch hold.
-    longPressFiredRef.current = false;
-    if (!onMenu || !canManageMetadata) return;
-    if (isSwipeOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
-    const isTouch =
-      event.pointerType === 'touch' ||
-      (event.pointerType !== 'mouse' && coarseDevice);
-    if (!isTouch) return;
-    cancelLongPress();
-    startRef.current = { x: event.clientX, y: event.clientY };
-    selectNothingWhileHeld(event);
-
-    const onAnyScroll = () => cancelLongPress();
-    window.addEventListener('scroll', onAnyScroll, { capture: true, passive: true });
-    scrollCleanupRef.current = () => {
-      window.removeEventListener('scroll', onAnyScroll, { capture: true });
-    };
-
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      startRef.current = null;
-      scrollCleanupRef.current?.();
-      scrollCleanupRef.current = null;
-      longPressFiredRef.current = true;
-      cancelSwipe();
-      clickSwallowCleanupRef.current?.();
-      clickSwallowCleanupRef.current = swallowClickAfterLongPress();
-      try {
-        window.getSelection?.()?.removeAllRanges?.();
-      } catch {
-        // Ignore selection clearing errors.
-      }
-      onMenu(topic, sliderRef.current, 'sheet');
-    }, TOPIC_LONG_PRESS_MS);
-  };
-
-  const handlePointerMove = (event: PointerEvent<HTMLButtonElement>) => {
-    const start = startRef.current;
-    if (!start) return;
-    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > LONG_PRESS_MOVE_TOLERANCE_PX) {
-      cancelLongPress();
-    }
-  };
-
   const handleOpenClick = (event: MouseEvent<HTMLButtonElement>) => {
-    if (longPressFiredRef.current) {
-      longPressFiredRef.current = false;
-      event.preventDefault();
-      event.stopPropagation();
-      return;
-    }
+    if (longPress.consumeClick(event)) return;
     onNavigate(`/chat/${encodeURIComponent(topic.id)}`);
   };
 
@@ -269,25 +187,21 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     </span>
   ) : null;
 
-  const handleLeaveClick = () => {
-    if (!isSwipeOpenNow()) return;
-    closeSwipe();
-    onLeave?.(topic);
-  };
-
   return (
     <div
       data-flip-id={topic.id}
       {...swipeRow}
-      className={clsx('relative', leaveAction && 'touch-pan-y touch-pinch-zoom')}
+      className={clsx('relative', (start || end) && 'touch-pan-y touch-pinch-zoom')}
     >
-      {leaveAction && (
+      {(start || end) && (
         <TopicSwipeAction
           ref={actionRef}
           variant="sidebar"
-          action={leaveAction}
-          open={swipeOpen}
-          onTrigger={handleLeaveClick}
+          start={start}
+          end={end}
+          openSide={swipeSide}
+          onTrigger={handleSwipeAction}
+          onCoveredFocus={focusRow}
         />
       )}
       <div
@@ -300,7 +214,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
           event.preventDefault();
           // A touch long press that also synthesizes `contextmenu` already opens the sheet;
           // do not open a second popover on top of it.
-          if (longPressFiredRef.current || timerRef.current !== null) return;
+          if (longPress.shouldIgnoreContextMenu()) return;
           closeActiveSwipe();
           onMenu(topic, triggerRef.current ?? sliderRef.current, 'popover');
         }}
@@ -311,16 +225,14 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
         )}
       >
         <button
+          ref={openRef}
           type="button"
           data-settings-interaction-owner="true"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={cancelLongPress}
-          onPointerCancel={cancelLongPress}
+          {...longPress.handlers}
           onClick={handleOpenClick}
           className="flex min-w-0 flex-1 select-none items-center gap-2 text-left [-webkit-touch-callout:none] focus-visible:outline-none"
         >
-          <TopicFace topic={topic} size={18} dotWell="bg-sidebar" className="pointer-events-none" />
+          <TopicFace topic={topic} size={18} dotWell="bg-[var(--sidebar-background)]" className="pointer-events-none" />
           <span
             data-menu-open={fadeTitleUnderEllipsis && menuOpen ? 'true' : undefined}
             className={clsx(

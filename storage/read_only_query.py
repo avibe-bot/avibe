@@ -20,7 +20,7 @@ from storage.message_search_words import READY_SQL
 from storage.models import MESSAGE_TURN_ID_SQL, messages
 from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
-from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view
+from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view, tool_results_view
 from storage.query_policy import SCHEMA_PRAGMAS
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
 
@@ -39,11 +39,13 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # state_meta carries Protected Vault root metadata and daemon binding key material;
 # SQLite's authorizer operates per table/column, so closing the table closes all reads.
 _DENIED_TABLES = frozenset({"agent_messages", "message_search_words", "message_search_words_state", "agent_message_bodies", "session_message_when", "session_envelopes",
+                            # Keep marks private even when a newer binary has created the tables.
+                            "message_todos", "message_keeps",
                             "topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
                             "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
-                            "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known",
+                            "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known", "mail_sending",
                             "message_revision_heads", "message_revisions", "message_revision_splits",
-                            "state_meta", "vault_secrets", "vault_standard_upgrade_staged",
+                            "state_meta", "vault_secrets", "vault_auth_factors", "vault_standard_upgrade_staged",
                             "vault_audit_access_snapshots", "remote_account_refs", "remote_device_proofs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",
@@ -279,6 +281,9 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> tuple[str | 
     The second line is for a query without rows: it compared a ``session_id`` with a topic's, and not in a way that
     ``transcript`` answers for certain."""
     tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
+    if "agent_events" in tables and "tool_result" in statement and "tool_results" not in tables:
+        return ("agent_events keeps only a few fields of an older tool result. tool_results has the same columns, and each "
+                "result in full."), None
     by_id, asked = set(_TOPIC_ID.findall(statement)), set(_asked_ids(statement))
     # Asked beside its partner, a topic's words come under the partner's id alone. Turns are always the partner's.
     found = "turns" not in tables and by_id & asked and not any(sid.startswith(BOT_SESSION_ID_PREFIX) for sid in asked)
@@ -344,6 +349,7 @@ RECALL_VIEWS = {
 }
 RECALL_VIEWS.update(CACHE_VIEWS)
 RECALL_VIEWS["tool_calls"] = TOOL_CALLS_VIEW
+RECALL_VIEWS["tool_results"] = tool_results_view()
 RECALL_VIEWS["skill_events"] = SKILL_EVENTS_VIEW
 
 EXCERPT_DEFAULT_WIDTH = 300
@@ -398,7 +404,7 @@ _FUNCTION_HINTS = {
     "excerpt": "Call excerpt(text, 'term') or excerpt(text, 'term', width).",
     "regexp": "REGEXP takes a Python regular expression; add (?i) to ignore case.",
     "skill_catalog_content": "Query skill_events for hydrated Skill observations; a missing or damaged snapshot requires forward repair.",
-    "tool_result_payload": "Query tool_calls for hydrated tool results; a missing or damaged payload blob requires forward repair.",
+    "tool_result_payload": "A stored tool result is missing or damaged. Narrow the tool_results query, for example by session_id or id, to read the others.",
     "cache_observation": "The cache diagnostic views own this function; query cache_requests rather than calling it directly.",
     "cache_valuation": "The cache diagnostic views own this function; query cache_requests rather than calling it directly.",
 }
@@ -494,6 +500,9 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         if recall.mask is None and _messages_by_time(statement):
             conn.execute("CREATE TEMP VIEW messages AS SELECT m.* FROM "
                          f"({_each_session(recall.private('sessions_there_are'))}) s CROSS JOIN main.messages m ON m.session_id IS s.id")
+        blobs_available = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payload_blobs'"
+        ).fetchone()
         for name, select in RECALL_VIEWS.items():
             if name == "transcript":
                 select = transcript_view(
@@ -508,10 +517,10 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
             ).fetchone():
                 select = events_view(catalogs_available=False)
-            elif name == "tool_calls" and not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payload_blobs'"
-            ).fetchone():
+            elif not blobs_available and name == "tool_calls":
                 select = tool_calls_view(blobs_available=False)
+            elif not blobs_available and name == "tool_results":
+                select = tool_results_view(blobs_available=False)
             recall.view(name, select)
         conn.execute("PRAGMA query_only = ON")
         note, if_none = _where_words_stand(conn, statement)

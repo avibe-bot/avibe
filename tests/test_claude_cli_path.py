@@ -2668,8 +2668,26 @@ def test_session_handler_expands_tilde_in_claude_cli_path(monkeypatch, tmp_path:
     "stale_session_id",
     ["11111111-2222-4016-8444-555555555555", "11111111-2222-5016-8444-555555555555"],
 )
-def test_session_handler_surfaces_claude_missing_resume_session(monkeypatch, tmp_path: Path, stale_session_id) -> None:
+@pytest.mark.parametrize("transcript, gone", [("nowhere", True), ("elsewhere", False), ("refused", False), ("silent", False)])
+def test_session_handler_surfaces_claude_missing_resume_session(
+    monkeypatch, tmp_path: Path, stale_session_id, transcript, gone,
+) -> None:
     captured: dict[str, Any] = {}
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))
+    project = tmp_path / "claude-home" / "projects" / "-another-folder"
+    project.mkdir(parents=True)
+    file, real, answers = project / f"{stale_session_id}.jsonl", os.stat, threading.Event()
+    if transcript == "elsewhere":
+        file.write_text("{}")
+
+    def stat(path, *args, **kwargs):
+        if str(path) == str(file) and transcript in ("refused", "silent"):
+            if transcript == "silent":
+                answers.wait(30)
+            raise PermissionError(1, "Operation not permitted", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
 
     class _StaleSessions:
         @staticmethod
@@ -2702,9 +2720,13 @@ def test_session_handler_surfaces_claude_missing_resume_session(monkeypatch, tmp
     handler = SessionHandler(controller)
     context = MessageContext(user_id="U123", channel_id="C123")
 
-    with pytest.raises(session_handler_module.ClaudeSessionNotFoundError) as exc_info:
-        _run_session(handler, context)
+    try:
+        with pytest.raises(session_handler_module.ClaudeSessionNotFoundError) as exc_info:
+            _run_session(handler, context)
+    finally:
+        answers.set()
 
+    assert exc_info.value.history_gone is gone
     assert exc_info.value.session_id == stale_session_id
     assert exc_info.value.working_path == str(tmp_path)
     assert stale_session_id in exc_info.value.stderr

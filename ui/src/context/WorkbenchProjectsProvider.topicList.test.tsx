@@ -4,6 +4,8 @@ import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { at, sessionOf, topicServer } from '../lib/__fixtures__/topicServer';
+import { createTopicListApi } from '../lib/apiClient/domains/topicListApi';
+import { createApiTransport } from '../lib/apiClient/transport';
 import type { TopicList, TopicPlace, TopicUnread } from '../lib/topicList/types';
 import { useTopicList, useTopicListSearch, type TopicSearchFn } from '../lib/topicList/useTopicList';
 import { useTopicUnread } from '../lib/topicList/useTopicUnread';
@@ -89,6 +91,7 @@ beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Da
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 /** Two Projects with ``a`` open and read, and whatever the test puts there first. */
@@ -129,7 +132,7 @@ describe('what the list shows', () => {
     await pass(SETTLED);
     expect(ids(page, 'a')).toHaveLength(12);
     expect(page.list.group('a').hasMore).toBe(false);
-    expect(server.asked()).toEqual(['list root:5', 'page a:8', 'page a:30 on']);
+    expect(server.asked()).toEqual(['list root:8', 'page a:8', 'page a:30 on']);
   });
 
   it('offers the read again when it failed, and keeps what it had', async () => {
@@ -200,7 +203,7 @@ describe('what the stream says', () => {
     server.server.holding = false;
     act(() => server.requests[0].release());
     await pass(SETTLED);
-    expect(server.asked()).toEqual(['list root:5 a:8', 'list root:5 a:8']);
+    expect(server.asked()).toEqual(['list root:8 a:8', 'list root:8 a:8']);
     expect(words(page, 'a', 'a001')).toBe('words 599');
   });
 
@@ -235,7 +238,7 @@ describe('what the stream says', () => {
       await pass(10);
     }
     await pass(SETTLED);
-    expect(server.asked()).toEqual(['list root:5 a:8']);
+    expect(server.asked()).toEqual(['list root:8 a:8']);
     expect(words(page, 'a', 'a020')).toBe('words 99');
   });
 
@@ -382,7 +385,7 @@ describe('what the reader does to a topic', () => {
     expect(page.list.group('a').total).toBe(11);
     await pass(SETTLED);
     // Seven rows of a longer Project are filled up again, in one read.
-    expect(server.asked()).toEqual(['list root:5 a:8']);
+    expect(server.asked()).toEqual(['list root:8 a:8']);
     expect(ids(page, 'a')).toHaveLength(8);
 
     // With more rows than that held there is nothing left to ask.
@@ -497,7 +500,7 @@ describe('the list comes back', () => {
     act(() => server.requests[0].release());
     server.server.holding = false;
     await pass(SETTLED);
-    expect(server.asked()).toEqual(['page b:8', 'list root:5 a:8']);
+    expect(server.asked()).toEqual(['page b:8', 'list root:8 a:8']);
     expect(page.list.group('b').total).toBe(3);
     act(() => page.list.toggle('b'));
     await pass(SETTLED);
@@ -573,7 +576,7 @@ describe('the list comes back', () => {
     await pass(SETTLED);
     expect(page.list.group('b')).toMatchObject({ total: 11, loading: false });
     expect(ids(page, 'b')![0]).toBe('new');
-    expect(server.asked()).toEqual(['list root:5 a:8', 'page b:8', 'list root:5 a:8 b:8']);
+    expect(server.asked()).toEqual(['list root:8 a:8', 'page b:8', 'list root:8 a:8 b:8']);
   });
 
   it('ends right when the pages of two Projects cross over a chat that went from one to the other', async () => {
@@ -681,14 +684,14 @@ describe('the page of all topics of one Project', () => {
     act(() => server.tell((to) => to.onConnected?.()));
     await pass(SETTLED);
     expect(ids(page, 'b')![0]).toBe('b003');
-    expect(server.asked()).toEqual(['page b:8', 'row b001', 'list root:5 a:8 b:9']);
+    expect(server.asked()).toEqual(['page b:8', 'row b001', 'list root:8 a:8 b:9']);
 
     act(() => page.show(null));
     server.requests.length = 0;
     act(server.answer('b002', 99, 'nobody looks'));
     act(() => server.tell((to) => to.onConnected?.()));
     await pass(SETTLED);
-    expect(server.asked()).toEqual(['list root:5 a:8']);
+    expect(server.asked()).toEqual(['list root:8 a:8']);
   });
 
   it('opened on its own address, comes with the first read of the list', async () => {
@@ -697,7 +700,7 @@ describe('the page of all topics of one Project', () => {
     const page = open(server, { place: 'b' });
     await pass(SETTLED);
     expect(ids(page, 'b')).toHaveLength(8);
-    expect(server.asked()).toEqual(['list root:5 b:8']);
+    expect(server.asked()).toEqual(['list root:8 b:8']);
   });
 });
 
@@ -730,13 +733,13 @@ describe('moving a topic', () => {
 
   it('fills the place it left up again, when there is more of it', async () => {
     const { server, page } = await openedPage((put) => { many(put, 9, null); });
-    expect(ids(page, null)).toHaveLength(5);
+    expect(ids(page, null)).toHaveLength(8);
     act(() => { void page.list.move('null009', 'b'); });
     await pass(SETTLED);
     act(server.movedElsewhere('null009', 'b'));
     await pass(SETTLED);
-    expect(ids(page, null)).toEqual(['null008', 'null007', 'null006', 'null005', 'null004']);
-    expect(server.asked()).toEqual(['move null009 b', 'list root:5 a:8']);
+    expect(ids(page, null)).toEqual(['null008', 'null007', 'null006', 'null005', 'null004', 'null003', 'null002', 'null001']);
+    expect(server.asked()).toEqual(['move null009 b', 'list root:8 a:8']);
   });
 
   it('takes it back when it failed, to where it stands by then', async () => {
@@ -966,7 +969,7 @@ describe('moving a topic', () => {
       server.server.failing = new Error('no network');
       act(() => server.requests[2].release());
       await pass();
-      expect(server.asked().slice(1)).toEqual(['list root:5 a:8 b:8', 'list root:5 a:8 b:8', 'list root:5 a:8 b:8']);
+      expect(server.asked().slice(1)).toEqual(['list root:8 a:8 b:8', 'list root:8 a:8 b:8', 'list root:8 a:8 b:8']);
       await letGo(server);
       expect(where(page, 'a002')).toEqual(['b']);
       expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
@@ -997,7 +1000,7 @@ describe('moving a topic', () => {
     expect(vi.getTimerCount()).toBe(timers + 1);
     await pass(15_000);
     expect(where(page, 'a002')).toEqual([null]);
-    expect(server.asked()).toEqual(['move a002 b', 'list root:5 a:8 b:8']);
+    expect(server.asked()).toEqual(['move a002 b', 'list root:8 a:8 b:8']);
   });
 
   it('waits for the word of its own move only so long', async () => {
@@ -1063,7 +1066,7 @@ describe('unread messages are counted once', () => {
     await pass(SETTLED);
     expect(ids(page, 'a')).toContain('b1');
     expect([page.unread.of('b1'), ...placesOf(page), page.unread.all()]).toEqual([5, 0, 5, 0, 5]);
-    expect(server.asked()).toEqual(['list root:5 a:8']);
+    expect(server.asked()).toEqual(['list root:8 a:8']);
   });
 
   it('are not taken off the rest for a row that is still drawn where its chat stood', async () => {
@@ -1160,7 +1163,7 @@ describe('the switch', () => {
     expect(ids(page, 'a')).toBeNull();
     await pass(SETTLED);
     expect(ids(page, 'a')).toEqual(['a002', 'a001']);
-    expect(server.asked()).toEqual(['list root:5 a:8']);
+    expect(server.asked()).toEqual(['list root:8 a:8']);
   });
 
   it('searches through the one list, keeps search identity across list publishes, drops stale answers after a turnover, and announces switch-off', async () => {
@@ -1200,5 +1203,47 @@ describe('the switch', () => {
     await expect(page.list.search!({ q: 'a', limit: 12 })).rejects.toMatchObject({ code: 'topic_list_disabled' });
     window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
     expect(heard).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces a 500 on readTopicList in place without raising a corner toast', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const showToast = vi.fn();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(JSON.stringify({ error: 'internal' }), { status: 500 }));
+    const topicApi = createTopicListApi(
+      createApiTransport({ showToast, tRef: { current: ((key: string) => key) as never } }),
+    );
+    const server = topicServer({ projects: ['a'] });
+    const page = open(server, { more: { readTopicList: topicApi.readTopicList } });
+    await pass(SETTLED);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/topic-list?');
+    expect(showToast).not.toHaveBeenCalled();
+    expect(page.list.projectsError).toBeTruthy();
+    expect(page.list.group(null).error).toBe(true);
+  });
+
+  it('surfaces a 500 on initial readTopicPage in place without a toast, while cursor pagination still toasts', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const showToast = vi.fn();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(JSON.stringify({ error: 'internal' }), { status: 500 }));
+    const topicApi = createTopicListApi(
+      createApiTransport({ showToast, tRef: { current: ((key: string) => key) as never } }),
+    );
+    const server = topicServer({ projects: ['a'] });
+    const page = open(server, { more: { readTopicPage: topicApi.readTopicPage } });
+    await pass(SETTLED);
+
+    // Expanding a closed project triggers an initial readTopicPage (!cursor) -> inline error, 0 toasts.
+    act(() => page.list.toggle('a'));
+    await pass(SETTLED);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/topic-list/page?place=a');
+    expect(page.list.group('a').error).toBe(true);
+    expect(showToast).not.toHaveBeenCalled();
   });
 });

@@ -134,7 +134,7 @@ const inbox = workbenchFixtures(anyLanguage, {
   seenChats: [SEEN_CHAT],
   inboxSessions: conversations,
   unreadBySession: Object.fromEntries(conversations.filter((each) => each.unread_count > 0).map((each) => [each.session_id, each.unread_count])),
-  storage: { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all', leftAt: 0 }) },
+  inboxTab: 'all',
   notificationPreferences: { sessions: false },
 });
 

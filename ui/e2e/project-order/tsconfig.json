@@ -3,7 +3,7 @@
   "compilerOptions": { "types": ["vite/client", "node"] },
   "include": [
     "*.ts", "*.tsx", "../../playwright.project-order.config.ts",
-    "../../src/context/WorkbenchProjectOrder.test.tsx", "../../agentation.d.ts"
+    "../../src/context/WorkbenchProjectOrder.test.tsx", "../../agentation.d.ts", "../../src/lib/emojiCatalog.d.ts"
   ],
   "exclude": []
 }

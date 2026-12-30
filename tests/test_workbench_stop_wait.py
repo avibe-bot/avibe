@@ -2,10 +2,10 @@
 
 import asyncio
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from sqlalchemy import event
@@ -214,6 +214,14 @@ def _state(engine, wait):
         return store.get_delivery(conn, wait['id'])['state']
 
 
+async def _assert_wait_retired(gate, engine, wait):
+    # A busy writer can leave the accepted Stop fenced in memory before SQLite records it.
+    if turn := gate._early_stop_waits.get(wait['id']):
+        assert gate._stop_fences_wait(wait)
+        await asyncio.wait_for(asyncio.shield(gate._early_stops[turn].task), 3)
+    assert _state(engine, wait) == 'retired'
+
+
 @pytest.mark.parametrize('backend', NAMESPACED)
 @pytest.mark.parametrize('omit_session', [False, True])
 async def test_subagent_row_recovers_session_and_stops_its_turn(managers, monkeypatch, backend, omit_session):
@@ -222,7 +230,8 @@ async def test_subagent_row_recovers_session_and_stops_its_turn(managers, monkey
     await _active(gate, backend, route={'base_session_id': SUB})
     row = _row(gate, backend, SUB, monkeypatch)
     result = await _press(gate, row, omit_session=omit_session)
-    assert result['ok'] and result['turn_settled'] and _state(engine, wait) == 'retired'
+    assert result['ok'] and result['turn_settled']
+    await _assert_wait_retired(gate, engine, wait)
     assert row['session_id'] == SID and row['title'] == 'Original Session'
 
 
@@ -253,7 +262,8 @@ async def test_first_antigravity_subagent_stop_uses_request_not_native_binding(m
     assert request.context.platform_specific['agent_session_id'] == SID
     row = _row(gate, 'antigravity', SUB, monkeypatch, native_owner=hidden, request=request)
     result = await _press(gate, row, omit_session=omit_session)
-    assert result['ok'] and _state(engine, wait) == 'retired'
+    assert result['ok']
+    await _assert_wait_retired(gate, engine, wait)
     assert row['session_id'] == SID and row['title'] == 'Original Session'
     runtime = gate.controller.agent_service.agents['antigravity']._sessions[row['composite_key']]
     assert runtime.agent_session_id == hidden
@@ -1185,6 +1195,41 @@ async def test_failed_end_waits_for_terminal_writer_that_saw_the_closed_queue(ma
     assert [text for _, text in starts] == ['Daily report']
 
 
+@contextmanager
+def _live_successor(gate):
+    """The original poll is external. Only the queued successor has a local runner."""
+    capture = gate._run
+    task = asyncio.get_running_loop().create_future()
+
+    async def run(session_id, context, text, **kwargs):
+        await capture(session_id, context, text, **kwargs)
+        gate.in_flight[session_id] = Turn(task, context, logical_turn_id=kwargs['logical_turn_id'],
+                                          delivery_id=kwargs['delivery_id'])
+
+    try:
+        with patch.object(gate, '_run', run):
+            yield
+    finally:
+        task.cancel()
+        if (turn := gate.in_flight.get(SID)) and turn.task is task:
+            gate.in_flight.pop(SID)
+
+
+async def test_rechecking_a_stopped_queue_does_not_launch_the_same_turn_twice(managers):
+    """Both the terminal receipt and Stop can resume the queue before the successor replies."""
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'opencode')
+    starts.clear()
+    _queue_task(engine)
+    with _live_successor(gate):
+        await _settle(gate)
+        first, = starts
+        await gate._resume_post_terminal(SID)
+        assert starts == [first] and first[1] == 'Daily report'
+        assert gate.in_flight[SID].logical_turn_id == first[0]
+    assert SID not in gate.in_flight
+
+
 @pytest.mark.parametrize('outcome', ['refused', 'timeout', 'accepted'])
 async def test_opencode_local_poll_cancellation_does_not_prove_remote_abort(managers, monkeypatch, outcome):
     gate, _, engine, _, starts = managers
@@ -1210,7 +1255,8 @@ async def test_opencode_local_poll_cancellation_does_not_prove_remote_abort(mana
     adapter = _teardown(gate, 'opencode', monkeypatch, abort)
     task = adapter._active_requests[SID] = asyncio.create_task(poll())
     try:
-        result = await _press(gate, row)
+        with _live_successor(gate):
+            result = await _press(gate, row)
         abort.assert_awaited_once_with('shared', 'cwd')
         assert task.cancelled() and [text for _, text in starts] == ['Daily report']
         assert result['ok'] is (outcome == 'accepted'), result

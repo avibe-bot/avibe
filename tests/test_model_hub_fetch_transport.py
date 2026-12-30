@@ -197,19 +197,25 @@ def _use_stub_worker(monkeypatch, native):
         pytest.importorskip("curl_cffi")
     script = '''import sys
 sys.path.insert(0, sys.argv.pop(1))
-from core.web_fetch_worker import worker, transport
+from core.web_fetch_worker import worker
 from core.web_fetch_worker.policy import CheckedTarget, parse_url
 worker.resolve_target = lambda url: CheckedTarget(parse_url(url), ("127.0.0.1",))
-transport.native_available = lambda: (NATIVE, None if NATIVE else "native_library_unavailable")
-original_hop = transport.curl_hop if NATIVE else transport.httpx_hop
-def bounded_hop(target, headers, budget, timeout, on_sent):
-    if target.address.url.endswith("/slow-body"):
-        timeout = 1  # Transport timeout starts after worker startup, not before it.
-    return original_hop(target, headers, budget, timeout, on_sent)
-if NATIVE:
-    transport.curl_hop = bounded_hop
-else:
-    transport.httpx_hop = bounded_hop
+# Match production: the five-second URL gate never imports the HTTP stack.
+original_fetch = worker.fetch_document
+def fetch(*args, **kwargs):
+    from core.web_fetch_worker import transport
+    transport.native_available = lambda: (NATIVE, None if NATIVE else "native_library_unavailable")
+    original_hop = transport.curl_hop if NATIVE else transport.httpx_hop
+    def bounded_hop(target, headers, budget, timeout, on_sent):
+        if target.address.url.endswith("/slow-body"):
+            timeout = 1  # Transport timeout starts after worker startup, not before it.
+        return original_hop(target, headers, budget, timeout, on_sent)
+    if NATIVE:
+        transport.curl_hop = bounded_hop
+    else:
+        transport.httpx_hop = bounded_hop
+    return original_fetch(*args, **kwargs)
+worker.fetch_document = fetch
 worker.main()
 '''.replace("NATIVE", repr(native))
     monkeypatch.setattr(local_fetch, "_WORKER", script)
@@ -290,6 +296,7 @@ async def test_target_status_through_fetch_chain_and_hooks(stub, monkeypatch, tm
     turn = replace(service.freeze_turn_hosted_tools(config), source_filter=True)
     answer = await service.run_hosted_tool("web_fetch", {"arguments": {"url": url}}, turn=turn, language=language)
     record = answer["record"]
+    assert requests, (record["status"], record.get("error_code"), calls)
     assert requests[-1][0] == ("/empty" if status == 200 else f"/status/{status}")
     assert [item["hook"] for item in hooks] == ["before_fetch", "after_fetch"]
     assert calls == ([] if status in (404, 410) else [JINA])

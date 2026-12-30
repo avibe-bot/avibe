@@ -525,6 +525,7 @@ Interrupt the active backend execution for the current scope.
 
 - In threaded platforms, a plain `stop` or `/stop` in-thread may also be recognized by the message path.
 - This command does not change routing or clear historical state by itself.
+- In a chat bound to a partner, `/stop` stops the partner itself, as Stop on the page does, whichever room its work came from. What waits then goes on. Only people marked as Admin in this Avibe (the owner sets this in Settings, under Direct Messages) can do this, in a direct chat and in a group; everyone else gets a short answer that says so.
 
 ### `/bind <code>`
 
@@ -1096,7 +1097,10 @@ which inputs the Turn has accepted at the time of the read. If it already took
 a person's input, the CLI omits reply text; for a terminal Run it gives a short
 outcome instead. If a native steer is still unresolved and no person input
 is known, the CLI sets `run.result_withheld: true` without quoting the reply.
-Harness-only replies and the reason for a Run that never reached a Turn remain
+Every `vibe runs show` row also includes `result_withheld_reason`:
+`person_input` when accepted person input makes the reply private, `unknown`
+when safety is unresolved, and `null` when no result is withheld. Harness-only
+replies and the reason for a Run that never reached a Turn remain
 available. A read doesn't retract text shown before a later message arrives.
 The Web transcript and Runs view retain the full record.
 

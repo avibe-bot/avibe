@@ -11,6 +11,8 @@ export type MobileInstance = {
   relationship: 'owner' | 'shared';
   owner_email: string | null;
   available: boolean;
+  /** Last version reported by the instance, including while offline. */
+  version?: string | null;
 };
 
 export type MobileSecondFactorMethod = 'passkey' | 'totp';

@@ -202,9 +202,12 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   `.bot-avatar-selected`, which the phone's Bot switch sheet uses too; the halo
   is `--shadow-glow-selected-mint`, wider and stronger in Light so it reads
   over white); unread shows as a cyan count; a running Turn shows as a pulsing
-  mint dot. With few Bots an "Add" slot (dashed circle)
-  follows the avatars; with more, the avatars scroll horizontally with a fading
-  right edge and "Add" stays pinned at the right.
+  mint dot. In the desktop sidebar the avatars wrap, as many to a row as fit and
+  two rows at most, with an "Add" slot (dashed circle) last among them; more
+  scroll up and down with a soft lower edge (owner decision, 2026-12-29). The
+  hover card opens there once the pointer has rested five seconds on one avatar.
+  On a phone's page the avatars are one row that scrolls sideways, with "Add"
+  pinned at the right once they overflow.
 - **Theme.** Emoji avatars keep one hue with a light and a dark well.
 - **The main Bot's mascot has no well (owner decision, 2026-11-04, superseding
   2026-11-03).** Alone or among other Bots (the strip, its hover card, the
@@ -712,7 +715,7 @@ You are `@<bot:memory>`, the background memory of the user's Bots, above all of 
 
 The roster and avatar reads require instance read access. Bot writes and
 initialization are for who manages the instance, and only their roster adds role, Agent name,
-`hide_details`, `created_at`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
+`hide_details`, `voice`, `created_at`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
 
 All Bot mutations publish one `bots.changed` invalidation after commit,
 from the shared service rather than the Web routes. CLI writers use the existing
@@ -732,7 +735,7 @@ API invalidates immediately.
 | `GET /api/bots` | Visible, active Bots in display order (D13): `handle`, `display_name` (empty means the localized main Bot default), `avatar` (`emoji` with hue, `image` with URL, or mascot), `session_id`, main Bot flag `builtin`; non-owner rows include `agent_status` and never initialize or repair a Bot. |
 | `POST /api/bots` | Create: display name, handle (optional), role, avatar (optional), model (optional). Makes the Vibey Agent, the Bot, its directory, and its Session. Refused with `bot_limit_reached` once eight custom Bots count (D12) |
 | `POST /api/bots/set` | Make an existing Vibey Agent a Bot: Agent name, display name, avatar. Refused the same way (D12) |
-| `PATCH /api/bots/{handle}` | Display name, emoji avatar (custom Bots only), `hide_details` |
+| `PATCH /api/bots/{handle}` | Display name, emoji avatar (custom Bots only), `hide_details`, `voice` (one of `core/bot_voices.py`; `null` goes back to the default) |
 | `DELETE /api/bots/{handle}` | Remove the Bot role (the main Bot refuses) |
 | `PUT /api/bots/{handle}/avatar` | Upload an image (custom Bots only); stored as `avatar.png` in the Bot's directory |
 | `GET /api/bots/{handle}/avatar` | Serve that image |

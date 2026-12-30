@@ -388,10 +388,26 @@ class VibeArgumentParser(argparse.ArgumentParser):
         # than this leaf; generation promises a stable, actionable help hint.
         previous_help = self.error_help_command
         previous_plain = self.plain_error
+        send_parser = None
+        previous_send_help = None
+        previous_send_plain = None
+        send_json = self.prog == "vibe" and parsed_args[:1] == ["send"] and "--json" in parsed_args
+        if send_json:
+            for action in self._actions:
+                if isinstance(action, argparse._SubParsersAction) and "send" in action.choices:
+                    send_parser = action.choices["send"]
+                    previous_send_help = send_parser.error_help_command
+                    previous_send_plain = send_parser.plain_error
+                    send_parser.error_help_command = "vibe send --help"
+                    send_parser.plain_error = None
+                    break
         if self.prog == "vibe" and parsed_args[:2] == ["vault", "generate"]:
             self.error_help_command = "vibe vault generate --help"
-        if self.prog == "vibe" and parsed_args[:1] == ["send"]:
+        if self.prog == "vibe" and parsed_args[:1] == ["send"] and not send_json:
             self.plain_error = "Not sent: {message}. See `vibe send --help`."
+        elif send_json:
+            self.error_help_command = "vibe send --help"
+            self.plain_error = None
         elif self.prog == "vibe" and parsed_args[:2] == ["inbox", "read"]:
             self.plain_error = "{message}. See `vibe inbox read --help`."
         elif self.prog == "vibe" and parsed_args[:1] == ["inbox"]:
@@ -405,6 +421,9 @@ class VibeArgumentParser(argparse.ArgumentParser):
         finally:
             self.error_help_command = previous_help
             self.plain_error = previous_plain
+            if send_parser is not None:
+                send_parser.error_help_command = previous_send_help
+                send_parser.plain_error = previous_send_plain
         if lifted_attribute is not None:
             setattr(parsed, lifted_attribute, lifted_command)
         return parsed
@@ -1703,6 +1722,8 @@ def _architecture_token(text: str | None) -> str | None:
 
 
 def _runtime_architecture_items(*, language: str = "en") -> list[dict[str, str]]:
+    from vibe.upgrade import find_uv_binary, is_desktop_managed_runtime, is_uv_tool_install
+
     items: list[dict[str, str]] = []
     unknown_value = i18n_t("doctor.value.unknown", language)
     is_apple_silicon = _is_apple_silicon_host()
@@ -1718,7 +1739,10 @@ def _runtime_architecture_items(*, language: str = "en") -> list[dict[str, str]]
     if python_status == "warn":
         items[-1]["action"] = i18n_t("doctor.action.nativeArmPython", language)
 
-    uv_path = shutil.which("uv")
+    # uv services the CLI tool install. Desktop updates its own Runtime, and
+    # native backend availability is checked separately against the V2 switches.
+    uv_required = not is_desktop_managed_runtime() and is_uv_tool_install()
+    uv_path = find_uv_binary() if uv_required else None
     if uv_path:
         uv_arch_output = _binary_architecture(uv_path)
         uv_arch = _architecture_token(uv_arch_output) or "unknown"
@@ -1733,7 +1757,7 @@ def _runtime_architecture_items(*, language: str = "en") -> list[dict[str, str]]
             items[-1]["action"] = i18n_t("doctor.action.nativeArmUv", language)
         elif is_apple_silicon and uv_arch == "unknown":
             items[-1]["action"] = i18n_t("doctor.action.nativeUvWrapper", language)
-    else:
+    elif uv_required:
         _add_doctor_item(
             items,
             "warn",
@@ -4658,20 +4682,36 @@ def _run_payload(run: dict, *, brief: bool = False) -> dict:
 
 
 def _cli_run_result_payload(
-    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, brief: bool = False,
+    store: TaskExecutionStore | SQLiteBackgroundTaskStore,
+    run: dict,
+    *,
+    brief: bool = False,
+    include_withheld_reason: bool = False,
 ) -> dict:
     """Project a Run for the CLI, which does not authenticate a human at the terminal."""
     from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result, private_turn_result_message
     from storage.background import TERMINAL_RUN_STATUSES, normalize_run_status
 
-    if brief and not run.get("error"):
+    if brief and not run.get("error") and not include_withheld_reason:
         return _run_payload(run, brief=True)
     status = normalize_run_status(run.get("status"))
     privacy = classify_turn_result(store, run, require_settled=False)
+    withheld_reason = {
+        TurnResultPrivacy.PERSON_INPUT: "person_input",
+        TurnResultPrivacy.UNKNOWN: "unknown",
+    }.get(privacy)
+    if brief and not run.get("error"):
+        payload = _run_payload(run, brief=True)
+        if include_withheld_reason:
+            payload["result_withheld_reason"] = withheld_reason
+        return payload
     if privacy is TurnResultPrivacy.SHAREABLE:
         if not brief:
             run = _filter_cli_run_output_ledger(store, run)
-        return _run_payload(run, brief=brief)
+        payload = _run_payload(run, brief=brief)
+        if include_withheld_reason:
+            payload["result_withheld_reason"] = None
+        return payload
     # A reply can appear in the output ledger, provider diagnostics or other
     # free-form fields. Build the private view from status and identity only.
     safe_run = {key: run[key] for key in (
@@ -4687,6 +4727,8 @@ def _cli_run_result_payload(
     if number := _run_message_number(run):
         safe_run["number"] = number
     payload = _run_payload(safe_run, brief=brief)
+    if include_withheld_reason:
+        payload["result_withheld_reason"] = withheld_reason
     if privacy is TurnResultPrivacy.UNKNOWN:
         payload["result_withheld"] = True
     if privacy is TurnResultPrivacy.QUIET and not brief:
@@ -8725,6 +8767,7 @@ class _VaultRunSignalGuard:
         self._saved: list[tuple[int, Any]] = []
         self._critical_depth = 0
         self.interrupted_code: int | None = None
+        self.termination_requested = False
 
     def __enter__(self) -> "_VaultRunSignalGuard":
         if threading.current_thread() is not threading.main_thread():
@@ -8736,6 +8779,10 @@ class _VaultRunSignalGuard:
             code = 130 if sigint is not None and signum == sigint else 143
             if self.interrupted_code is None:
                 self.interrupted_code = code
+            if signum == sigterm:
+                # Escalate a foreground wait without unwinding settlement or
+                # replacing the status of the first interrupt.
+                self.termination_requested = True
             if self._critical_depth > 0:
                 return
             # Latch and suppress any subsequent interrupts immediately from the
@@ -8782,6 +8829,44 @@ def cmd_vault_run(args):
     one_shot_grants: list[dict] = []
     handoff_started = False
     requested_grant_id: str | None = None
+    standalone: subprocess.Popen | None = None
+
+    def _spawn_standalone(*args, **kwargs) -> subprocess.Popen:
+        # Latch signals until we own the handle, not through the blocking
+        # envelope write or wait. A second signal cannot interrupt cleanup.
+        nonlocal standalone
+        with signal_guard.critical():
+            standalone = subprocess.Popen(*args, **kwargs)
+        return standalone
+
+    def _stop_standalone(sig: int = signal.SIGTERM) -> bool:
+        """Retire the handle before reporting errors or settling a handoff."""
+        nonlocal standalone
+        proc, standalone = standalone, None
+        if proc is None:
+            return False
+        from core.process_isolation import interrupt_foreground_process
+
+        # Don't let a cleanup failure derail settlement or expose argv.
+        with contextlib.suppress(Exception):
+            interrupt_foreground_process(proc, sig, terminate_requested=lambda: signal_guard.termination_requested)
+        if proc.returncode is not None and proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        return True
+
+    def _record_delivery(code: int) -> None:
+        # A nonzero standalone status can also be avault's own pre-spawn
+        # error. Don't count an ambiguous use in temporary history.
+        confirmed = [identity for identity in audit_identities
+                     if identity.expires_at is None or grant is not None or code == 0]
+        try:
+            with engine.begin() as conn:
+                vault_service.record_deliveries(
+                    conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
+                )
+        except Exception:
+            pass
 
     def _take_one_shot_grants() -> list[dict]:
         """Retire local reservation ownership exactly once inside a critical section."""
@@ -8922,7 +9007,9 @@ def cmd_vault_run(args):
                 else:
                     _check_vault_temporary_handoff(engine, audit_identities, mode="run")
                     handoff_started = True
-                    exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
+                    exit_code, delivered = _run_delivery_result(
+                        api.avault_deliver_run(secrets, command_argv, spawn=_spawn_standalone)
+                    )
             except vault_service.SecretExpiredError as exc:
                 with signal_guard.critical(raise_on_exit=False):
                     _release_one_shot_reservations(engine, _take_one_shot_grants())
@@ -8935,6 +9022,7 @@ def cmd_vault_run(args):
                 return 1
             except TaskCliError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
@@ -8944,6 +9032,7 @@ def cmd_vault_run(args):
                 return 1
             except api.AvaultError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if (
                         grant is not None
@@ -9007,6 +9096,7 @@ def cmd_vault_run(args):
                 return 1
             except Exception as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
@@ -9018,30 +9108,24 @@ def cmd_vault_run(args):
                 grants_to_finalize = _take_one_shot_grants()
                 if delivered:
                     _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
-                    # Standalone avault returns the same status channel for a child failure
-                    # and its own pre-spawn errors. Nonzero is not proof of a completed use
-                    # for temporary history; leave ordinary audit and reservation behavior intact.
-                    confirmed = [identity for identity in audit_identities
-                                 if identity.expires_at is None or grant is not None or exit_code == 0]
-                    try:
-                        with engine.begin() as conn:
-                            vault_service.record_deliveries(
-                                conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
-                            )
-                    except Exception:
-                        pass
+                    _record_delivery(exit_code)
                 else:
                     _release_one_shot_reservations(engine, grants_to_finalize)
+                standalone = None
             return exit_code
         except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
+            exit_code = exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
             with signal_guard.critical(raise_on_exit=False):
+                interrupted_handoff = _stop_standalone(signal.SIGINT if exit_code == 130 else signal.SIGTERM)
                 grants_to_finalize = _take_one_shot_grants()
                 if engine is not None and grants_to_finalize:
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     else:
                         _release_one_shot_reservations(engine, grants_to_finalize)
-            return exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
+                if interrupted_handoff:
+                    _record_delivery(exit_code)
+            return exit_code
 
 
 def _wait_for_provision(request_id: str, *, timeout: float, poll_interval: float = 2.0) -> dict | None:
@@ -12408,11 +12492,29 @@ def _stable_launcher_items(*, language: str = "en") -> list[dict]:
 
 def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
     from core.install_integrity import verify_site_packages
+    from vibe.desktop_runtime import is_desktop_trampoline, is_private_desktop_runtime_path, private_desktop_runtime_root
 
     items: list[dict] = []
 
     vibe_paths = _path_entries_for_executable("vibe")
     preferred_vibe = (Path.home() / ".local" / "bin" / "vibe").expanduser()
+    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+        # Both the service and the terminal trampoline prepend the private bin.
+        # Only the remaining entries describe what a terminal can resolve.
+        vibe_paths = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        if not vibe_paths and is_desktop_trampoline(preferred_vibe):
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.desktopTerminalPath", language),
+                i18n_t("doctor.action.desktopTerminalPath", language),
+                copy_action=True,
+            )
+            return items
+        if vibe_paths and is_desktop_trampoline(vibe_paths[0]):
+            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=vibe_paths[0]))
+            return items
+
     active_vibe_path: Path | None = None
     if not vibe_paths:
         _add_doctor_item(
@@ -13120,9 +13222,19 @@ def _repair_tmux(*, dry_run: bool = False) -> dict:
 
 
 def _repair_git_runtime(*, dry_run: bool = False) -> dict:
+    from core.control_requests import new_request
     from core.git_runtime import GitRuntimeManager
+    from vibe import internal_client, runtime
 
-    return _repair_managed_dependency("git-runtime", GitRuntimeManager().ensure, dry_run=dry_run)
+    result = _repair_managed_dependency("git-runtime", GitRuntimeManager().ensure, dry_run=dry_run)
+    if result["status"] in {"repaired", "skipped"} and runtime.resolve_service_owner_pid(include_starting=False):
+        try:
+            request = new_request("show-git.refresh", {})
+            response = internal_client.control_request_sync(request.to_payload(), timeout=10.0)
+            result["checkpointing_active"] = response["payload"]["ok"]
+        except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+            logger.debug("Could not refresh Show Git in the running service", exc_info=True)
+    return result
 
 
 def _repair_show_runtime(*, dry_run: bool = False) -> dict:
@@ -13339,7 +13451,7 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     That is another desktop Runtime, or this caller's own left in a login
     session other than the user's desktop session. Returns 0 to go on starting,
     3 when this start does not take the home over, and 2 when the superseded
-    Runtime may be left partly running.
+    Runtime has not released the service or UI.
     """
     from vibe import runtime
 
@@ -13378,11 +13490,28 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     if result.refusal is not None:
         print(f"Refused to stop the {superseded}: {result.refusal}", file=sys.stderr)
         return 3
-    if result.failure is not None:
-        print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
-        return 2
-    # Anything still running is not the superseded Runtime's; the start claims
-    # only what carries this Runtime's id.
+    if result.remaining:
+        # A scoped stop still reports every survivor. Only handover can
+        # proceed beside one: installers have a per-root lock and OpenCode
+        # adoption is scoped to a Runtime. For an unreadable child, rely
+        # on the service lock and UI record rather than guessing its role.
+        for item in result.remaining:
+            print(f"Desktop handover survivor: pid={item.pid} role={item.role} name={item.name!r}", file=sys.stderr)
+        blocked = (
+            any(item.role not in ("installer", "opencode", "unknown") for item in result.remaining)
+            or runtime.desktop_service_lock_presence() is not runtime.DesktopRuntimePresence.ABSENT
+            or not runtime.recorded_ui_is_gone(require_readable=True)
+        )
+        # The desktop host starts this with stderr on the null device. The last handover beside a survivor stays here.
+        with contextlib.suppress(OSError):
+            runtime.write_json(paths.get_runtime_dir() / "desktop-handover.json", {
+                "at": time.time(), "went_on": not blocked,
+                "survivors": [{"pid": item.pid, "role": item.role, "name": item.name} for item in result.remaining[:20]],
+            })
+        if blocked:
+            print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
+            return 2
+    # Normal startup still claims the service and UI before reusing either.
     return 0
 
 
@@ -13396,8 +13525,11 @@ _CLI_MAINTENANCE_LOCK_HELD_MESSAGE = (
 )
 
 
-class _ServiceExitedDuringStart(RuntimeError):
-    """The service exited during the readiness wait, after launch."""
+_SERVICE_READY_TIMEOUT_MESSAGE = "Vibe service and UI did not become ready before startup deadline"
+
+
+class _ServiceStartFailed(RuntimeError):
+    """The readiness wait ended without a service for this home."""
 
 
 def cmd_start(
@@ -13606,13 +13738,17 @@ def cmd_start(
                 service_pid,
                 ui_pid,
             )
-            raise RuntimeError("Vibe service and UI did not become ready before startup deadline")
+            raise RuntimeError(_SERVICE_READY_TIMEOUT_MESSAGE)
         elif runtime.pid_alive(service_pid):
+            # A reservation of uncertain origin blocks a duplicate launch, but
+            # liveness alone cannot turn it into this home's successful start.
+            if service_reused and runtime.resolve_service_owner_pid() != service_pid:
+                raise _ServiceStartFailed(_SERVICE_READY_TIMEOUT_MESSAGE)
             runtime.write_status("starting", "service process is still starting", service_pid, ui_pid)
         else:
             detail = runtime.service_exited_detail(service_pid)
             runtime.write_status("error", detail, service_pid, ui_pid)
-            raise _ServiceExitedDuringStart(detail)
+            raise _ServiceStartFailed(detail)
 
         ui_url = _local_ui_url(config)
 
@@ -13935,7 +14071,7 @@ def cmd_desktop_notifications(limit: int) -> int:
 def _start_from_cli(**kwargs) -> int:
     try:
         return cmd_start(**kwargs)
-    except _ServiceExitedDuringStart as exc:
+    except _ServiceStartFailed as exc:
         # cmd_start has already rolled back both children it owned.
         print(exc, file=sys.stderr)
         return 1
@@ -14410,7 +14546,16 @@ def _print_remote_status(result: dict) -> None:
     if result.get("enabled") is not None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
     if result.get("running") is not None:
-        print(f"  Tunnel: {'running' if result.get('running') else 'stopped'}")
+        if result.get("running"):
+            print("  Tunnel: running")
+        elif download := result.get("cloudflared_download"):
+            total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
+            print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
+        elif result.get("connector_requested") and result.get("enabled") and result.get("paired"):
+            stage = "waiting to start" if result.get("binary_found") else "waiting for cloudflared"
+            print(f"  Tunnel: {stage}")
+        else:
+            print("  Tunnel: stopped")
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
     direct = result.get("direct")
@@ -14647,10 +14792,17 @@ def _print_remote_start_failure(start_result: dict) -> None:
     print("  vibe remote start", file=sys.stderr)
 
 
-def _print_remote_pair_success(result: dict, start_result: dict) -> None:
+def _print_remote_pair_success(result: dict, start_result: dict, *, binding_reported: bool) -> None:
     print("")
+    if start_result.get("pending"):
+        if public_url := result.get("public_url"):
+            print(f"Remote URL: {public_url}")
+        print("Avibe will prepare and start the tunnel in the background.")
+        print("  vibe remote status   Check preparation and tunnel status")
+        return
     if not start_result.get("ok"):
-        print("Step 3: Binding saved")
+        if not binding_reported:
+            print("Step 3: Binding saved")
         _print_remote_start_failure(start_result)
         return
     print("Step 3: Remote access is ready")
@@ -14741,12 +14893,22 @@ def _run_remote_pair(args, *, guided: bool) -> int:
             print("Run 'vibe remote' to restart setup.", file=sys.stderr)
         return 1
 
-    if not getattr(args, "json", False):
+    json_output = getattr(args, "json", False)
+    if not json_output:
         print("Pairing this device with Avibe Cloud remote access...", flush=True)
-    result = remote_access.pair(
+    binding_reported = False
+
+    def report_binding():
+        nonlocal binding_reported
+        binding_reported = True
+        print("Binding saved. Preparing the remote access tunnel...",
+              file=sys.stderr if json_output else sys.stdout, flush=True)
+
+    result = remote_access.pair_for_cli(
         pairing_key,
         getattr(args, "backend_url", "https://avibe.bot"),
         getattr(args, "device_name", "avibe"),
+        on_bound=report_binding,
     )
     start_result = result.get("start") if isinstance(result.get("start"), dict) else {}
     # Pairing over a computer whose remote access was off keeps it off and starts
@@ -14756,8 +14918,10 @@ def _run_remote_pair(args, *, guided: bool) -> int:
     # at all, or with a start that the setting refused.
     settings_disabled = bool(result.get("ok")) and result.get("enabled") is False and (
         kept_off or start_result.get("error") == "remote_access_disabled")
-    command_ok = bool(result.get("ok") and (kept_off or settings_disabled or start_result.get("ok")))
-    if getattr(args, "json", False):
+    command_ok = bool(result.get("ok") and (
+        kept_off or settings_disabled or start_result.get("ok") or start_result.get("pending")
+    ))
+    if json_output:
         payload = {**result, "ok": command_ok}
         if result.get("ok") and not command_ok:
             payload.setdefault("pairing", {"ok": True})
@@ -14782,7 +14946,7 @@ def _run_remote_pair(args, *, guided: bool) -> int:
         print("Turn it on with:")
         print("  vibe remote start")
         return 0
-    _print_remote_pair_success(result, start_result)
+    _print_remote_pair_success(result, start_result, binding_reported=binding_reported)
     return 0 if command_ok else 1
 
 
@@ -14816,6 +14980,12 @@ def cmd_remote_status(args):
     except Exception:
         config = None  # status() reports its defaults for a config that does not load.
     result = remote_access.status(config)
+    result["connector_requested"] = remote_access.connector_requested()
+    if result.get("paired") and result.get("enabled") and not result.get("running"):
+        from core.cloudflared_runtime import CloudflaredRuntimeManager
+
+        if download := CloudflaredRuntimeManager().download_progress():
+            result["cloudflared_download"] = download
     if config is not None:
         # The direct lifecycle lives in the UI process. This one only knows
         # the setting, so ask the owner as `remote direct status` does: one
@@ -16472,6 +16642,7 @@ def build_parser(*, account_browser: bool = False):
     from vibe.cli_box import add_box_parsers
     from vibe.cli_device_channel import add_device_parser
     from vibe.cli_send import add_retired_room_parser, add_send_parser
+    from vibe.cli_surface import add_surface_parser
     from vibe.mail_cli import add_mail_parser
     from vibe.topic_cli import add_topic_parser
 
@@ -16479,6 +16650,7 @@ def build_parser(*, account_browser: bool = False):
     add_box_parsers(subparsers)
     add_topic_parser(subparsers)
     add_device_parser(subparsers, account_browser=account_browser)
+    add_surface_parser(subparsers)
     add_mail_parser(subparsers)
     add_retired_room_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
@@ -17339,9 +17511,9 @@ def build_parser(*, account_browser: bool = False):
 
     bot_update_parser = bot_subparsers.add_parser(
         "update",
-        help="Change a Bot's display name or avatar",
+        help="Change a Bot's display name, avatar, or voice",
         description=(
-            "Change a Bot's display name or emoji avatar. Change its role, model, or instructions with "
+            "Change a Bot's display name, emoji avatar, or the voice that reads its answers aloud. Change its role, model, or instructions with "
             "`vibe agent update`. Bots are listed by recent use, so there is no position to set."
         ),
         error_help_command="vibe bot update --help",
@@ -17349,6 +17521,13 @@ def build_parser(*, account_browser: bool = False):
     bot_update_parser.add_argument("handle", help="Bot handle")
     bot_update_parser.add_argument("--name", help="New display name")
     add_avatar_args(bot_update_parser, clear=True)
+    from core.bot_voices import BOT_VOICES
+
+    bot_update_parser.add_argument(
+        "--voice", choices=(*BOT_VOICES, "default"), metavar="VOICE",
+        help="Voice on voice hardware: " + "; ".join(f"{voice} ({words})" for voice, words in BOT_VOICES.items())
+        + "; or 'default'",
+    )
     _add_json_noop(bot_update_parser)
 
     bot_remove_parser = bot_subparsers.add_parser(
@@ -17591,7 +17770,7 @@ def build_parser(*, account_browser: bool = False):
     who_add.add_argument('--say', required=True, metavar='TEXT', help='One sentence for your user and the other side, at most 100 characters.')
     who_remove = who_commands.add_parser(
         'remove',
-        help='Take back a friend request you proposed.',
+        help='Take back somebody you proposed for the contacts.',
         error_help_command='vibe who remove --help',
     )
     who_remove.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
@@ -18410,6 +18589,7 @@ def build_parser(*, account_browser: bool = False):
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache facts + valuation (Member).\n"
             "  tool_calls: Vibey + legacy traces (Member); pending = queued/running, started_at falls back to created_at.\n"
+            "  tool_results: full results in content_json (Member); search here, not agent_events.\n"
             "excerpt(text, 'term'[, width]): snippet around match; REGEXP: Python regex.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
@@ -19329,6 +19509,9 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("desktop", "remove-backends"): "member",
     ("desktop", "notifications"): "member",
     ("desktop", "stop-home"): "owner",
+    ("surface", "invite"): "owner",
+    ("surface", "rotate"): "owner",
+    ("surface", "revoke"): "owner",
     # Computer Use is admitted as a local member operation, then narrowed by
     # the Controller to the caller's active Session and Turn.
     ("computer", "observe", "apps"): "member",
@@ -19422,10 +19605,12 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # Bots are the instance Owner's (docs/plans/bots.md D1); ``vibe send`` asks the same of its address.
     # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
     ("topic",): None,
-    **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "archive", "restore")},
+    **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "end", "archive", "restore")},
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
     ("room",): None,
+    # What was said is changed and taken back, a to-do struck and worded anew, an emoji put, by whoever can send (``send``).
+    **{("room", verb): "member" for verb in ("rewrite", "withdraw", "react", "strike", "line")},
     ("bot", "list"): "member",
     ("bot", "show"): "member",
     ("bot", "create"): "member",
@@ -19611,7 +19796,7 @@ def _require_command_admission(parser: argparse.ArgumentParser, args) -> None:
 
 def _require_command_path_admission(path: tuple[str, ...]) -> None:
     """One admission decision for direct commands and service-owned requests."""
-    from vibe.authorization import InstanceAuthorizationError, require_instance_role
+    from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, require_instance_role
 
     floor = _CLI_COMMAND_FLOORS.get(path, "owner")
     if floor is None:
@@ -19626,6 +19811,8 @@ def _require_command_path_admission(path: tuple[str, ...]) -> None:
             str(exc), code=exc.code,
             details={"command": command, "minimum_role": exc.minimum_role},
         ) from exc
+    if path[:1] == ("surface",) and current_invocation_authority() is not None:
+        raise TaskCliError("Use the local Owner terminal to manage Surfaces.", code="forbidden")
 
 
 def _require_internal_activation_admission(command: str) -> None:
@@ -19646,6 +19833,7 @@ def _mail_operation(args, invocation: _ServiceInvocation):
         invocation.stores.session_engine,
         _default_session_id_from_caller(caller) or "",
         args,
+        begun=caller.message_id if caller else None,
         exchange=invocation.stores.mail_exchange,
         defer_remote=True,
         send_executor=invocation.stores.acquire_mail_send_executor,
@@ -19657,6 +19845,10 @@ def _room_operation(args, invocation: _ServiceInvocation):
         from core.handlers.room_reactions import room_reaction
 
         return room_reaction(args, invocation)
+    if args.room_command in ("strike", "line"):
+        from core.todos import operation
+
+        return operation(args, invocation)
     from core.handlers.room_revisions import room_operation
 
     return room_operation(args, invocation)
@@ -19704,6 +19896,8 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "room.rewrite": _room_operation,
     "room.withdraw": _room_operation,
     "room.react": _room_operation,
+    "room.strike": _room_operation,
+    "room.line": _room_operation,
     "task.add": lambda args, invocation: _task_add(args, invocation),
     "task.update": lambda args, invocation: _task_update(args, invocation),
     "task.pause": lambda args, invocation: _task_set_enabled(args.task_id, False, invocation),
@@ -19892,6 +20086,10 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         from vibe.cli_device_channel import cmd_device
 
         sys.exit(cmd_device(args))
+    if args.command == "surface":
+        from vibe.cli_surface import cmd_surface
+
+        sys.exit(cmd_surface(args))
     if args.command == "send":
         from vibe.cli_send import cmd_send
 

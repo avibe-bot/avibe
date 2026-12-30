@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import io
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -285,6 +286,29 @@ def _marked_service(tmp_path: Path, monkeypatch) -> runtime.ServiceLauncher:
     return runtime.ServiceLauncher(python=sys.executable, main=str(script))
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX restart barrier')
+def test_aborting_parked_service_reaps_the_child_and_releases_both_sinks(spawned, tmp_path, monkeypatch):
+    # Ordinary spawn rollback does not exercise the longer lifetime between
+    # spawning a parked child and abandoning it after a failed stop.
+    launcher = _marked_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(runtime, 'current_service_launcher', lambda: launcher)
+    monkeypatch.setattr(runtime, 'systemd_scope_possible', lambda: False)
+    parked = runtime.ServicePrewarm()
+    try:
+        parked.start()
+        assert parked.pid == spawned[0].pid
+        parent_fds = parked.go, parked.ack
+        assert not any(os.get_inheritable(fd) for fd in parent_fds)
+    finally:
+        parked.abort()
+    for fd in parent_fds:
+        with pytest.raises(OSError) as closed:
+            os.fstat(fd)
+        assert closed.value.errno == errno.EBADF
+    _assert_killed_and_reaped(spawned)
+    _assert_log_sinks_released(spawned)
+
+
 def test_a_service_interrupted_between_its_reservation_and_its_capture_does_not_survive(
     spawned, monkeypatch, tmp_path: Path
 ) -> None:
@@ -423,6 +447,9 @@ def test_a_process_avibe_owns_is_not_told_it_is_the_watch_that_started_it():
     The service inherited it and handed it on, so a waiter script run by hand
     refused to seed its state: it took itself for a managed Watch.
     """
-    waiter_environment = {WATCH_ID_ENV: "wat_1", LAST_DELIVERY_ENV: "3", "AVIBE_HOME": "/home/avibe"}
+    waiter_environment = {
+        WATCH_ID_ENV: "wat_1", LAST_DELIVERY_ENV: "3", "AVIBE_HOME": "/home/avibe",
+        process_isolation.PROCESS_HOME_ENV: "/caller", process_isolation.PROCESS_IDENTITY_ENV: "parent",
+    }
 
     assert runtime.independent_process_env(waiter_environment) == {"AVIBE_HOME": "/home/avibe"}

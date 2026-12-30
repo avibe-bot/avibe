@@ -17,8 +17,9 @@ from pathlib import Path
 from sqlalchemy import select
 
 from config import paths
+from core.mail_html import clean
 from core.private_fs import ensure_private_directory
-from storage.models import mail_letters as letters
+from storage.models import mail_letters as letters, mail_outbox as outbox
 
 SHOWN = 16 * 1024  # Bytes of a letter's text that a partner is shown at once. The rest is one of its files.
 PIXELS = 50_000_000  # The largest a phone takes itself. A page can die of a larger one, so that is a file like any other.
@@ -47,6 +48,20 @@ def _name(wanted: str, used: set[str]) -> str:
         name = f"{stem}-{n}{end}"
     used.add(name.casefold())
     return name
+
+
+def outgoing_name(wanted: str) -> str:
+    """As avibe.bot takes it and somebody else will read it: one plain name of at most a hundred bytes, with its ending. The rules are
+    those of its lib/mail/outgoing/letter.ts, and `tests/fixtures/mail_sending_names.json` is what both sides are held to. Asked about its own
+    answer it gives the same one."""
+    seen = "".join("_" if unicodedata.category(ch) == "Cc" and not ch.isspace() else ch for ch in unicodedata.normalize("NFC", wanted))
+    seen = "".join(ch for ch in clean(seen) if unicodedata.category(ch) not in ("Cf", "Cs")).replace("=?", "=_")
+    kept = " ".join(seen.split())
+    stem, dot, end = kept.rpartition(".")
+    if len(kept.encode()) > 100 and stem and len(end.encode()) < 20:
+        kept = stem.encode()[:99 - len(end.encode())].decode(errors="ignore").rstrip() + dot + end
+    name = _name(kept, set())
+    return name if name == wanted else outgoing_name(name)
 
 
 def save(uid: str, files, text: str) -> tuple[list[dict], str | None]:
@@ -212,7 +227,8 @@ def sweep(engine) -> None:
     for start in range(0, len(names), 500):
         some = names[start:start + 500]
         with engine.connect() as conn:
-            there = set(conn.scalars(select(letters.c.id).where(letters.c.id.in_(some))))
+            there = set(conn.scalars(select(letters.c.id).where(letters.c.id.in_(some)))) - set(conn.scalars(
+                select(outbox.c.row_id).where(outbox.c.row_id.in_(some), outbox.c.reason == "taken_back")))  # Its words are gone too.
         for name in set(some) - there:
             shutil.rmtree(root() / name, ignore_errors=True)
             if (root() / name).exists():

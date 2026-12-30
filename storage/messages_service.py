@@ -57,7 +57,7 @@ from storage.models import (
     vault_requests,
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
-from storage.sender_identity import attach_sender_labels
+from storage.sender_identity import attach_sender_labels, attach_topic_actors
 from storage.sessions_service import session_agent_display_label
 from vibe.authorization import AuthorizationContext, require_instance_role
 from vibe.message_identity import HARNESS_TYPE, NOTIFY_TYPE, VAULT_TYPE
@@ -91,11 +91,22 @@ def canonical_message_timestamp(value: Any) -> str | None:
 
 BOT_PROFILE_EVENT = "bot_profile_changed"
 TOPIC_OPENED_EVENT = "topic_opened"
-# Like stop: IDs, these transcript-only rows can be excluded using the
+TOPIC_ENDED_EVENT = "topic_ended"
+TOPIC_LIFECYCLE_EVENTS = frozenset({TOPIC_OPENED_EVENT, TOPIC_ENDED_EVENT})
+# Like transcript-only facts, these rows can be excluded using the
 # covering inbox indexes, without parsing message bodies for every Session.
 BOT_PROFILE_ID_PREFIX = "bot-profile:"
 # The lines a partner's reset or return draws in its topics say something about the partner, never a word of it.
 ROOM_LINE_EVENTS = frozenset({"conversation_reset", "context_returned"})
+
+
+# Stop and resume instructions belong to model context, never to a new Turn.
+_CONTEXT_FACT_PATTERNS = ("stop:%", "continue:%")
+EXCLUDE_CONTEXT_FACTS_SQL = " AND ".join(f"id NOT LIKE '{pattern}'" for pattern in _CONTEXT_FACT_PATTERNS)
+
+
+def exclude_context_facts(message_id):
+    return and_(*(message_id.not_like(pattern) for pattern in _CONTEXT_FACT_PATTERNS))
 
 
 def _new_message_id() -> str:
@@ -504,6 +515,7 @@ def _attach_transcript_identity(
     enrich_message_rows_in_conn(
         conn, enriched, authorization_context=authorization_context
     )
+    attach_topic_actors(conn, enriched, authorization_context=authorization_context)
     message_quotes.project(conn, enriched, authorization_context)
     seen_messages.attach(conn, enriched)
     message_reactions.attach(conn, enriched, authorization_context)
@@ -811,7 +823,7 @@ def search_messages(
     # session archive; legacy scopes without settings remain enabled.
     from storage import project_access_service, topic_list_setting
     context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
-    visibility = project_access_service.history_visibility(context)
+    visibility = project_access_service.chat_visibility_sql(context)
     if context and not project_access_service.manages(context) and scope_ids is None:
         visibility &= agent_sessions.c.visibility != 'topic'
     access = [
@@ -1043,6 +1055,7 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
         return text
     bot_names: dict[str, str] = {}
     agent_names: dict[str, str] = {}
+    mail_names_map: dict[str, str] = {}
     session_titles: dict[str, str] = {}
     for ref in references:
         kind = ref.get("kind")
@@ -1057,6 +1070,10 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
             name = ref["name"]
             agent_names[name] = name
             agent_names[name.lower()] = name
+        elif kind == "mail" and isinstance(ref.get("address"), str) and ref["address"]:
+            addr = ref["address"]
+            shown = ref.get("display_name")
+            mail_names_map[addr] = shown if isinstance(shown, str) and shown else addr
         elif (
             kind == "session"
             and isinstance(ref.get("session_id"), str)
@@ -1074,6 +1091,10 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
             handle = raw_inner[4:].strip()
             name = bot_names.get(handle)
             return f"@{name}" if name else match.group(0)
+        if raw_inner.startswith("mail:"):
+            addr = raw_inner[5:].strip()
+            shown = mail_names_map.get(addr)
+            return f"@{shown}" if shown else match.group(0)
         if raw_inner.startswith("agent:"):
             raw_agent = raw_inner[6:].strip()
             name = agent_names.get(raw_agent) or agent_names.get(raw_agent.lower())
@@ -1163,8 +1184,8 @@ def _is_searchable_transcript_row(
         and isinstance(metadata.get("mobile_request"), Mapping)
     ):
         return False
-    # The page draws this line in its own words and leaves it out of find (``ui/src/lib/chatFind.ts``).
-    return metadata.get("event") != TOPIC_OPENED_EVENT
+    # The page draws these lifecycle lines in its own words and leaves them out of find (``ui/src/lib/chatFind.ts``).
+    return metadata.get("event") not in TOPIC_LIFECYCLE_EVENTS
 
 
 @context_visibility.masked
@@ -1401,7 +1422,7 @@ def append(
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
     if author == "system" and resolved_type == NOTIFY_TYPE and (
-        row_metadata.get("event") in (BOT_PROFILE_EVENT, TOPIC_OPENED_EVENT)
+        row_metadata.get("event") in (BOT_PROFILE_EVENT, TOPIC_OPENED_EVENT, TOPIC_ENDED_EVENT)
         or (row_metadata.get("event") in ROOM_LINE_EVENTS and is_partner_topic(session_id))
     ):
         payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
@@ -1451,6 +1472,7 @@ def get_message(
     message_quotes.project(conn, [row], authorization_context)
     seen_messages.attach(conn, [row])
     message_reactions.attach(conn, [row], authorization_context)
+    attach_topic_actors(conn, [row], authorization_context=authorization_context)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -1650,6 +1672,7 @@ def set_quick_reply_chosen(conn: Connection, session_id: str, message_id: str, c
     if content.get("quick_reply_chosen"):
         return False  # set-once: already answered
     content["quick_reply_chosen"] = choice
+    content["quick_reply_chosen_at"] = datetime.now(timezone.utc).isoformat()
     conn.execute(
         messages.update()
         .where(messages.c.id == message_id, messages.c.session_id == session_id)
@@ -1683,13 +1706,17 @@ def _history_streams(conn, session_id, allowed):
     return None
 
 
-def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False):
+def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False, *, exclude_bot_profile=False):
     # Split coalesce into disjoint ordered runs. SQLite can merge to LIMIT
     # instead of sorting the Session. Only equal non-null delivery timestamps
     # need a local id sort (created_at precedes id in the covering index).
     order, op = ("DESC", "<") if older else ("ASC", ">")
     from storage.message_deliveries import TOPIC_INPUT
     params = {"sid": session_id, "limit": limit, "topic": "" if topics else TOPIC_INPUT + "%"}
+    extra_id_filter = ""
+    if exclude_bot_profile:
+        params["bot_profile"] = BOT_PROFILE_ID_PREFIX + "%"
+        extra_id_filter = f" AND id NOT LIKE :bot_profile AND {EXCLUDE_CONTEXT_FACTS_SQL}"
     parts = []
     for i, (author, kind) in enumerate(streams):
         params[f"a{i}"] = author
@@ -1697,7 +1724,7 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, to
         for stamp, null_test in (("created_at", "IS NULL"), ("delivered_at", "IS NOT NULL")):
             part = f"""SELECT {stamp} AS stamp, id FROM messages INDEXED BY {_HISTORY_INDEX}
                        WHERE author = :a{i} AND session_id = :sid AND type = :t{i}
-                         AND delivered_at {null_test} AND id NOT LIKE :topic"""
+                         AND delivered_at {null_test} AND id NOT LIKE :topic{extra_id_filter}"""
             if anchor is not None:
                 part += f" AND ({stamp}, id) {op} (:anchor, :mid)"
             parts.append(part)
@@ -1707,13 +1734,16 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, to
     return conn.exec_driver_sql(sql, params).all()
 
 
-def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False):
+def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False, *, exclude_bot_profile=False):
     # Normally one batch. Imported prefixes may need more; only each batch's
     # best limit keys can enter the final page.
     best = []
     for start in range(0, len(streams), _HISTORY_STREAM_BATCH):
         batch = streams[start:start + _HISTORY_STREAM_BATCH]
-        keys = _history_keys(conn, session_id, batch, limit, older, anchor, anchor_id, topics)
+        keys = _history_keys(
+            conn, session_id, batch, limit, older, anchor, anchor_id, topics,
+            exclude_bot_profile=exclude_bot_profile,
+        )
         best = sorted(best + keys, reverse=older)[:limit] if best else keys
     return best
 
@@ -1781,7 +1811,7 @@ def activity_message_filter(types, table=messages, topics=False):
     """
     c = table.c
     stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
-    return and_(topics or _in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
+    return and_(topics or _in_chat(table), c.type.in_(types), exclude_context_facts(c.id),
                 c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
                 or_(c.type != 'assistant', stamp.is_distinct_from('true')))
 
@@ -1803,7 +1833,10 @@ def activity_rows(conn, session_id, types, limit, mask, projection=select, topic
     while len(rows) < limit:
         # Advance by the last candidate, even if the entire batch was private.
         size = min(limit, max(32, limit - len(rows)))
-        keys = _history_page_keys(conn, session_id, streams, size, True, anchor, anchor_id, topics)
+        keys = _history_page_keys(
+            conn, session_id, streams, size, True, anchor, anchor_id, topics,
+            exclude_bot_profile=True,
+        )
         rows.extend(_hydrate_history(conn, [key.id for key in keys], project))
         if len(keys) < size:
             break
@@ -2621,7 +2654,7 @@ def _inbox_message(msg, session_id, platform):
     # Every caller restricts type to catalog sets excluding topic_removed.
     # Repeating that test here would fault in each message's table page.
     where = and_(msg.c.session_id == session_id, msg.c.id.not_like(TOPIC_INPUT + '%'),
-                 msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + '%'), msg.c.id.not_like('stop:%'))
+                 msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + '%'), exclude_context_facts(msg.c.id))
     return where if platform is None else and_(where, msg.c.platform == platform)
 
 

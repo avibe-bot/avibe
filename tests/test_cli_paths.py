@@ -95,3 +95,21 @@ def test_non_executable_file_after_closed_folder_is_not_runnable_but_detected(
         is None
     )
     assert api._cli_detection_target("codex", "codex") == ("codex", str(non_exec.absolute()))
+
+
+def test_candidate_cli_paths_includes_windows_opencode_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract: Windows CLI discovery expands ~/.opencode/bin/opencode to .exe and recognizes opencode.exe."""
+    class _FakePath(type(tmp_path)):
+        @classmethod
+        def home(cls) -> Path:
+            return tmp_path
+
+    monkeypatch.setattr(cli_paths, "Path", _FakePath)
+    monkeypatch.setattr(cli_paths.os, "name", "nt")
+    monkeypatch.setattr(cli_paths, "_nvm_binary_candidates", lambda _b: [])
+
+    expected = tmp_path / ".opencode" / "bin" / "opencode.exe"
+    assert expected in cli_paths._candidate_cli_paths("opencode", include_npm_global=False)
+    assert expected in cli_paths._candidate_cli_paths("opencode.exe", include_npm_global=False)

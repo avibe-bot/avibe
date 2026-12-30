@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Final, Mapping
 
@@ -48,6 +50,31 @@ class VibeyStream:
     # Only a previously cut (Source, model) gets full patience on re-entry.
     cut_hops: set[tuple[str, str]] = field(default_factory=set)
     hops: list[dict[str, Any]] = field(default_factory=list)
+    waiting_for: str = "free_slot"
+    _source: str | None = None
+    _attempt: int = 1
+    _timer: asyncio.TimerHandle | None = field(default=None, repr=False, compare=False)
+
+    def watch_first_byte(self, source_id: str | None) -> None:
+        """One clock for the whole gateway POST, including engine startup and recovery waits."""
+        self._source = source_id
+        self._timer = asyncio.get_running_loop().call_later(60, self._warn)
+
+    def select_hop(self, source_id: str) -> None:
+        self._source = source_id
+        self._attempt = len(self.hops) + 1
+        self.waiting_for = "free_slot"
+
+    def _warn(self) -> None:
+        logging.getLogger(__name__).warning(
+            "Vibey waiting 60s for first byte: source=%s attempt=%d waiting_for=%s",
+            self._source or "unselected", self._attempt, self.waiting_for,
+        )
+
+    def stop_watching(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
 
     def headers(self) -> dict[str, str]:
         # Local gateway only. Never let diagnostics overflow a header or
@@ -77,6 +104,7 @@ class ModelHubRequest(dict[str, Any]):
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
         plain_thread_recovery: bool = False,
         vibey_stream: VibeyStream | None = None,
+        short_first_byte: bool = False,
     ) -> None:
         super().__init__(payload)
         self.vibey_stream = vibey_stream
@@ -102,8 +130,16 @@ class ModelHubRequest(dict[str, Any]):
         self.routing_effort = routing_effort
         self.thread_calls = thread_calls
         self.plain_thread_recovery = plain_thread_recovery
+        # Set by the resolver for one Google subscription hop that still has
+        # another runnable Source of the same model behind it.
+        self.short_first_byte = short_first_byte
 
-    def with_payload(self, payload: Mapping[str, Any]) -> "ModelHubRequest":
+    def with_payload(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        short_first_byte: bool | None = None,
+    ) -> "ModelHubRequest":
         """The same request metadata over another body."""
 
         return ModelHubRequest(
@@ -113,6 +149,7 @@ class ModelHubRequest(dict[str, Any]):
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
             buffer_responses=self.buffer_responses, source_probe=self.source_probe,
             plain_thread_recovery=self.plain_thread_recovery, vibey_stream=self.vibey_stream,
+            short_first_byte=self.short_first_byte if short_first_byte is None else short_first_byte,
         )
 
 

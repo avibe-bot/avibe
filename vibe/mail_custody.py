@@ -211,7 +211,7 @@ class MailOpenUnavailable:
 MailOpenResult = MailOpenOpened | MailOpenRejected | MailOpenUnavailable
 
 
-def _pipe(command: list[str], directory: str, payload: bytes, cap: int) -> bytes:
+def _pipe(command: list[str], directory: str, payload: bytes, cap: int, timeout: float | None = None) -> bytes:
     """Bound both pipes independently. A broken input pipe is not the child's exit status."""
     if len(payload) > cap:
         raise MailCustodyError()
@@ -222,7 +222,7 @@ def _pipe(command: list[str], directory: str, payload: bytes, cap: int) -> bytes
         command, cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, **isolated_subprocess_kwargs(console=False),
     ) as process:
-        deadline = time.monotonic() + _HELPER_TIMEOUT
+        deadline = time.monotonic() + (timeout or _HELPER_TIMEOUT)
         sent = False
         output = None
 
@@ -267,29 +267,34 @@ def _pipe(command: list[str], directory: str, payload: bytes, cap: int) -> bytes
         return output
 
 
-def _call(configured_path: str, operation: str, request: dict) -> dict:
+def run_helper(configured_path: str, operation: str, payload: bytes, cap: int, *, minimum: str, timeout: float | None = None) -> bytes:
+    """One verified avault, one question, one answer. The caller bounds how many run at once."""
     from vibe.api import _avault_store_args
 
-    if not _HELPERS.acquire(blocking=False):
-        raise MailCustodyError()
     try:
         args = _avault_store_args()
         if args != [] and not (isinstance(args, list) and len(args) == 2 and args[0] == "--store" and args[1] in _STORES):
             raise MailCustodyError()
-        launch = prepare_verified_avault_launch(configured_path=configured_path, min_version=_MIN_AVAULT_VERSION)
+        launch = prepare_verified_avault_launch(configured_path=configured_path, min_version=minimum)
+        return _pipe([launch.exec_path, *args, "mail", operation], launch.exec_dir, payload, cap, **({"timeout": timeout} if timeout else {}))
+    except MailCustodyError:
+        raise
+    except (AvaultVerificationError, OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
+        raise MailCustodyError() from None
+
+
+def _call(configured_path: str, operation: str, request: dict) -> dict:
+    if not _HELPERS.acquire(blocking=False):
+        raise MailCustodyError()
+    try:
         encoded = json.dumps(request, separators=(",", ":"), allow_nan=False).encode("ascii")
-        command = [launch.exec_path, *args, "mail", operation]
-        output = _pipe(command, launch.exec_dir, encoded, _CAPS[operation])
+        output = run_helper(configured_path, operation, encoded, _CAPS[operation], minimum=_MIN_AVAULT_VERSION)
         if not output.startswith(b"{") or not output.endswith(b"}"):
             raise MailCustodyError()
         reply = parse_document(output)
         if not isinstance(reply, dict):
             raise MailCustodyError()
         return reply
-    except MailCustodyError:
-        raise
-    except (AvaultVerificationError, OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
-        raise MailCustodyError() from None
     finally:
         _HELPERS.release()
 

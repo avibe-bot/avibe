@@ -16,8 +16,10 @@ from aiohttp import web
 import pytest
 
 from tests.fixtures.voice_codec import voice_codec  # noqa: F401
-from tests.test_device_voice import audio, controller, plugin, site  # noqa: F401
+from tests.test_device_voice import audio, controller, legacy_host, plugin, site  # noqa: F401
 from tests.test_device_sentence_pipeline import FIRST, SECOND, Upstream, serving, start_turn
+
+pytestmark = pytest.mark.usefixtures("legacy_host")
 
 
 async def ignore_audio(*_):
@@ -276,6 +278,7 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
 
     async def transcribe(_):
         if recognition == "refusal":
+            await asyncio.sleep(0.06)
             return web.Response(status=503)
         return web.json_response({"text": "先不聊了" if recognition == "farewell" else ""})
 
@@ -306,6 +309,10 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
                 else:
                     assert next_event.type == aiohttp.WSMsgType.TEXT
                     assert json.loads(next_event.data)["type"] == "listen"
+                if recognition == "refusal":
+                    # Playback owns the wire phase; STT still needs its own elapsed time.
+                    timing = next(fields for action, fields in runtime.records if action == "turn")
+                    assert timing.get("stt_ms", 0) >= 50 and timing["stt_failure"] == 503
                 record = controller.device_chat.history(conversation_id)["turns"][0]
                 assert record["playback_status"] == "drained"
                 assert record["route"] == "fallback" and record["fallback"]
@@ -315,6 +322,133 @@ async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
                 replay.release_response.set()
                 replay.release_input.set()
                 await ws.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fault", "expected"), [
+    (404, 404), ("model_service_not_configured", "not_configured"),
+    (401, 401), (429, 429), (503, 503), ("upstream_unavailable", "upstream"),
+    ("closed", "network"), ("bad_json", "protocol"), ("unknown", "protocol"),
+    ("wrong_turn", "protocol"), ("after_ready", "upstream"),
+])
+async def test_only_definitive_start_failures_skip_the_next_connection(
+        plugin, controller, monkeypatch, tmp_path, fault, expected):  # noqa: F811
+    from avibe_device.host import HostFailure
+
+    attempts = []
+    now = 100.0
+    monkeypatch.setattr("core.handlers.device_realtime.monotonic", lambda: now, raising=False)
+    upstream = Replay()
+    upstream.release_input.set()
+
+    async def voice(request):
+        attempts.append(request.path)
+        if len(attempts) > 1:
+            return await Replay.voice(upstream, request)
+        if isinstance(fault, int):
+            return web.Response(status=fault, text="private error")
+        if fault == "after_ready":
+            ws, rid = await accepted(request)
+            await ws.send_json({"type": "error", "code": "model_service_not_configured", "turn_id": rid})
+            await ws.close()
+            return ws
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive_json()
+        frame = {"type": "error", "code": fault}
+        if fault == "wrong_turn":
+            frame.update(code="model_service_not_configured", turn_id="stale")
+        if fault == "bad_json":
+            await ws.send_str("private error")
+        elif fault != "closed":
+            await ws.send_json(frame)
+        await ws.close()
+        return ws
+
+    upstream.voice = voice
+    async with serving(controller, monkeypatch, tmp_path, upstream) as runtime:
+        host = runtime.host
+        wav = base64.b64encode(audio(rate=16000)).decode()
+
+        async def attempt(fallback):
+            cid = (await host.call("open", device_id="board"))["conversation_id"]
+            rid = str(uuid4())
+            try:
+                result = host.voice_turn(cid, rid, wav, emit=ignore_audio)
+                if not fallback:
+                    assert (await result)["outcome"] == "played"
+                    return
+                with pytest.raises(HostFailure) as failure:
+                    await result
+                assert failure.value.reason == "voice_upstream_unavailable"
+                response = await host.call("transcribe", conversation_id=cid, request_id=rid, audio=wav)
+                assert response["text"] == "Synthetic question"
+                return getattr(failure.value, "detail", None)
+            finally:
+                await host.call("close", conversation_id=cid)
+
+        first = await attempt(True)
+        if fault in (404, "model_service_not_configured"):
+            now += 29
+            second = await attempt(True)
+            assert len(attempts) == 1 and second == "cooldown"
+            now += 1
+        await attempt(False)
+        assert len(attempts) == 2 and upstream.commits == 1
+        assert first == expected
+
+
+@pytest.mark.asyncio
+async def test_cooldown_never_suppresses_a_different_instance_or_endpoint(monkeypatch):
+    attempts = []
+
+    async def missing(request):
+        attempts.append((request.headers["X-Vibe-Instance-Id"], request.path))
+        return web.Response(status=404)
+
+    async with transport(monkeypatch, missing) as session:
+        from core.audio_asr import AudioAsrService
+
+        runtime = AudioAsrService(None)._runtime_config()
+        monkeypatch.setattr(AudioAsrService, "_runtime_config", lambda _: runtime)
+        base = runtime.base_url
+        for instance, suffix in [("one", ""), ("two", ""), ("two", "/other")]:
+            runtime.instance_id = instance
+            runtime.base_url = base + suffix
+            with pytest.raises(ValueError, match="voice_upstream_unavailable") as failure:
+                await session.turn(str(uuid4()), audio(16000), ignore_audio, ignore_audio)
+            assert failure.value.detail == 404
+            assert session.client is None and session.socket is None
+        # The new endpoint returns the router's own 404, not the cached decision.
+        assert [key for key, _ in attempts] == ["one", "two"]
+
+
+@pytest.mark.asyncio
+async def test_failed_stt_keeps_elapsed_time_and_separate_safe_causes(
+        plugin, controller, monkeypatch, tmp_path):  # noqa: F811
+    from avibe_device import server
+
+    monkeypatch.setattr(server, "SHORT_CLIP_FRAMES", 0)
+    upstream = Upstream()  # Missing realtime route, then a distinct delayed STT failure.
+
+    async def transcribe(request):
+        await request.read()
+        await asyncio.sleep(0.06)
+        return web.Response(status=502, text="private provider message")
+
+    upstream.transcribe = transcribe
+    async with serving(controller, monkeypatch, tmp_path, upstream) as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, _ = await start_turn(client, runtime)
+            try:
+                assert (await ws.receive(timeout=5)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+            finally:
+                await ws.close()
+        turn, = [fields for action, fields in runtime.records if action == "turn"]
+        assert (turn["phase"], turn["host_reason"]) == ("stt", "voice_upstream_unavailable")
+        assert turn["stt_ms"] >= 50
+        assert (turn["realtime_failure"], turn["stt_failure"]) == (404, 502)
+        assert "private provider message" not in json.dumps(runtime.records)
 
 
 @asynccontextmanager
@@ -594,6 +728,89 @@ async def test_consultation_uses_remaining_processing_budget_without_restarting_
                     turn = next(fields for action, fields in runtime.records if action == "turn")
                     assert turn["outcome"] == "deadline" and not turn.get("realtime_fallback")
             finally:
+                await ws.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "terminal", "language", "prefix", "notice"), [
+    ("early_error", {"type": "error", "code": "upstream_http2_stream_error", "message": "PRIVATE"},
+     "en", [FIRST], "The reply was interrupted."),
+    ("function_only", {"type": "error", "code": "upstream_stream_read_error", "message": "PRIVATE"},
+     "zh", ["我问问 Vibey。", FIRST], "回复中断了。"),
+    ("early_error", {"type": "response.failed", "response": {"status": "failed", "error": {
+        "code": "server_error", "message": "Our servers are currently overloaded. Please try again later.",
+    }}}, "en", [FIRST], "The reply was interrupted."),
+    ("early_error", None, "en", [], "The reply was interrupted."),
+])
+async def test_responses_disconnect_drains_playable_prefix_and_speaks_a_short_notice(
+        plugin, controller, monkeypatch, tmp_path, route, terminal, language, prefix, notice):  # noqa: F811
+    replay = Replay(route)
+    replay.release_input.set()
+    release_error = asyncio.Event()
+    model_inputs, transcriptions = [], []
+
+    async def model(request):
+        model_inputs.append(await request.json())
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        start = {"type": "response.output_item.added", "output_index": 0,
+                 "item": {"type": "message", "id": "item-1", "role": "assistant", "content": []}}
+        await response.write(f"data: {json.dumps(start)}\n\n".encode())
+        deltas = [FIRST, "unfinished fragment"] if prefix else ["unfinished fragment"]
+        for delta in deltas:
+            event = {"type": "response.output_text.delta", "item_id": "item-1", "output_index": 0,
+                     "content_index": 0, "delta": delta}
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+        await release_error.wait()
+        if terminal:
+            await response.write(f"data: {json.dumps(terminal)}\n\n".encode())
+        return response
+
+    async def transcribe(_):
+        transcriptions.append(True)
+        return web.json_response({"text": "A synthetic question"})
+
+    replay.model, replay.transcribe = model, transcribe
+    controller.config.language = language
+    if not prefix:
+        release_error.set()
+    async with serving(controller, monkeypatch, tmp_path, replay, protocol="openai_responses") as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, _ = await start_turn(client, runtime)
+            try:
+                start = await ws.receive_json(timeout=5)
+                assert (start["type"], start["state"]) == ("tts", "start")
+                await ws.send_json({**start, "type": "playback", "state": "started"})
+                # Release the failure only once the first model sentence has
+                # reached the device, past any spoken handoff.
+                packets = 0
+                if prefix:
+                    packets = 2 * len(prefix) - 1
+                    for _ in range(packets):
+                        assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.BINARY
+                    release_error.set()
+                while True:
+                    frame = await ws.receive(timeout=5)
+                    if frame.type != aiohttp.WSMsgType.BINARY:
+                        assert frame.type == aiohttp.WSMsgType.TEXT, "Speech closed before the interruption notice"
+                        assert json.loads(frame.data) == {**start, "state": "stop"}
+                        break
+                    packets += 1
+                assert packets == 2 * (len(prefix) + 1)
+                await ws.send_json({**start, "type": "playback", "state": "drained",
+                                    "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+                assert (await ws.receive_json(timeout=5))["type"] == "listen"
+                assert replay.synthesis == [*prefix, notice]
+                assert len(model_inputs) == replay.commits == 1
+                assert len(transcriptions) == (1 if route == "early_error" else 0)
+                turn = next(fields for action, fields in runtime.records if action == "turn")
+                assert turn["outcome"] == "interrupted" and turn["host_reason"] == "chat_interrupted"
+                record, = controller.device_chat.active.records
+                assert record["status"] == "refused" and record["vibey_output"] is None
+                if prefix:
+                    assert record["playback_status"] == "drained"
+            finally:
+                release_error.set()
                 await ws.close()
 
 

@@ -33,10 +33,10 @@ async def _consume(talk, *, marked=True, main=False):
         sid = create(owner, 'main')
         send(owner, sid)
         delivery = wakes[0]
-    if not marked:  # Only where topics are off does a partner still answer with its final message.
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
     tid = start(engine, [delivery])
+    if not marked:  # Unmarked Turn (e.g., pre-upgrade or non-speaking backend).
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json='{}' WHERE id=?", (tid,))
     with engine.begin() as conn:
         assert accept(conn, tid) and turn_speech.marked(conn, tid) is marked
         if not main:

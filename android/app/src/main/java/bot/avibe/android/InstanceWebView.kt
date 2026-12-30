@@ -31,12 +31,17 @@ internal class InstanceWebView(
     private val setUnreadCount: (Int) -> Unit,
     private val setUnreadSessions: (Map<String, Int>) -> Unit,
     private val resetUnreadCount: () -> Unit,
+    localNotificationStatus: () -> LocalNotificationStatus,
+    enableLocalNotifications: ((LocalNotificationStatus) -> Unit) -> Unit,
+    testLocalNotifications: () -> LocalNotificationTestResult,
+    disableLocalNotifications: () -> LocalNotificationStatus,
     profileName: String? = null,
     showAccount: ((String) -> Boolean)? = null,
     private val setAccountActionAvailable: (Boolean) -> Unit = {},
     instanceName: String? = null,
     private val loading: WorkbenchLoading? = null,
     private val onBrandHeader: (Boolean) -> Unit = {},
+    private val onDirectNavigation: (Boolean) -> Unit = {},
     private val compatibility: Boolean = false,
     onStatusBarColor: (Int) -> Unit = {},
 ) {
@@ -48,6 +53,8 @@ internal class InstanceWebView(
     private var visitedAuthentication = false
     private var destroyed = false
     private var rendererGone = false
+    private val directNavigation = DirectNavigation(policy, onDirectNavigation)
+    val directNavigationEligible get() = directNavigation.eligible
     private var pendingBack: Any? = null
     private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor)
     val statusBarColor get() = statusBar.color
@@ -55,6 +62,7 @@ internal class InstanceWebView(
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
         openExternal, ::isForegroundInstance, voice, { method, params -> documents.generated(this, method, params) },
         ::receiveUnreadCount, ::receiveUnreadSessions,
+        localNotificationStatus, enableLocalNotifications, testLocalNotifications, disableLocalNotifications,
         showAccount, setAccountActionAvailable, instanceName, compatibility)
     val bridgeInstalled: Boolean
 
@@ -108,6 +116,8 @@ internal class InstanceWebView(
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
                 if (!request.isForMainFrame) return !isFrameUrl(request.url)
+                // Includes request.isRedirect: intermediate auth URLs may never start a document.
+                if (!destroyed && !rendererGone) directNavigation.requested(url)
                 return when (policy.destination(url)) {
                     Destination.INSTANCE -> false
                     Destination.AUTHENTICATION -> {
@@ -143,6 +153,7 @@ internal class InstanceWebView(
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 committedOrigin = null
+                updateDirectNavigation(url)
                 statusBar.pageStarted()
                 loadingDocument++
                 updateBrandHeader(url)
@@ -183,6 +194,7 @@ internal class InstanceWebView(
 
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 documents.cancelGenerated(this@InstanceWebView)
+                updateDirectNavigation(url)
                 updateBrandHeader(url)
             }
 
@@ -202,6 +214,11 @@ internal class InstanceWebView(
                 return true
             }
         }
+    }
+
+    private fun updateDirectNavigation(url: String) {
+        if (destroyed || rendererGone) return
+        directNavigation.arrived(url)
     }
 
     private fun updateBrandHeader(url: String) {

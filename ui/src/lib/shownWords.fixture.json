@@ -4,8 +4,8 @@
     "words": "Plain words, 5 * 3 = 15 and snake_case_name stay."
   },
   {
-    "markdown": "**Bold**, *slanted*, __strong__, _soft_, ~~gone~~ and ~gone too~.",
-    "words": "Bold, slanted, strong, soft, gone and gone too."
+    "markdown": "**Bold**, *slanted*, __strong__, _soft_, ~~gone~~ and ~not gone~.",
+    "words": "Bold, slanted, strong, soft, gone and ~not gone~."
   },
   {
     "markdown": "**重点：**后面还有字，*强调。*继续",
@@ -13,7 +13,7 @@
   },
   {
     "markdown": "大约~5分钟到~10分钟",
-    "words": "大约5分钟到10分钟"
+    "words": "大约~5分钟到~10分钟"
   },
   {
     "markdown": "# A heading\n\nand `__init__`, `*args`, `` a`b `` in a line.",
@@ -145,7 +145,7 @@
   },
   {
     "markdown": "See https://a.b/~anna/x_y~z*1*2 and **https://a.b/c_d_e**, [with ~tilde~](https://a.b/~x~), 见https://a.b/~q~（旧）",
-    "words": "See https://a.b/~anna/x_y~z*1*2 and https://a.b/c_d_e, with tilde, 见https://a.b/~q~（旧）",
+    "words": "See https://a.b/~anna/x_y~z*1*2 and https://a.b/c_d_e, with ~tilde~, 见https://a.b/~q~（旧）",
     "picked": [
       "https://a.b/~anna/x_y~z*1*2 and"
     ]

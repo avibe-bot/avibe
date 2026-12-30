@@ -111,6 +111,11 @@ class _TelegramUpdateScopeGate:
     waiters: int = 0
 
 
+def _native_id(result: dict) -> str:
+    """Empty where Telegram names no message: ``null``, and 0 for one it has only scheduled."""
+    return str(result["result"].get("message_id") or "")
+
+
 class TelegramBot(BaseIMClient):
     """Telegram adapter using Bot API long polling."""
 
@@ -493,7 +498,8 @@ class TelegramBot(BaseIMClient):
             if not explicitly_addressed:
                 return
 
-        denial = self.check_authorization(
+        denial = await self.authorize_message(
+            message_id=context.message_id, reply_thread=context.thread_id,
             user_id=context.user_id,
             channel_id=context.channel_id,
             thread_id=resolve_context_thread_id(context),
@@ -530,7 +536,8 @@ class TelegramBot(BaseIMClient):
                 and not explicitly_addressed
             ):
                 return
-            denial = self.check_authorization(
+            denial = await self.authorize_message(
+                message_id=context.message_id, reply_thread=context.thread_id,
                 user_id=context.user_id,
                 channel_id=context.channel_id,
                 thread_id=resolve_context_thread_id(context),
@@ -1293,7 +1300,7 @@ class TelegramBot(BaseIMClient):
             payload,
             proxy_url=self._proxy_url,
         )
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def _send_message_with_buttons_payload(
         self,
@@ -1312,7 +1319,7 @@ class TelegramBot(BaseIMClient):
             parse_mode=parse_mode,
         )
         result = await telegram_api.call_api(self.config.bot_token, "sendMessage", payload, proxy_url=self._proxy_url)
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def send_markdown_message(
         self,
@@ -1398,7 +1405,7 @@ class TelegramBot(BaseIMClient):
             parse_mode=parse_mode,
         )
         result = await telegram_api.call_api(self.config.bot_token, "sendMessage", payload, proxy_url=self._proxy_url)
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def send_message_with_buttons(
         self, context: MessageContext, text: str, keyboard: InlineKeyboard, parse_mode: Optional[str] = None
@@ -1410,7 +1417,7 @@ class TelegramBot(BaseIMClient):
             parse_mode=parse_mode,
         )
         result = await telegram_api.call_api(self.config.bot_token, "sendMessage", payload, proxy_url=self._proxy_url)
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def upload_markdown(
         self,
@@ -1593,7 +1600,7 @@ class TelegramBot(BaseIMClient):
         file_path: str,
         title: Optional[str] = None,
     ) -> str:
-        payload = self._build_payload(context)
+        payload = self._build_payload(context, reply_to=(context.platform_specific or {}).get("answers_app_message"))
         if title:
             payload["caption"] = title
         result = await telegram_api.send_multipart_file(
@@ -1604,7 +1611,7 @@ class TelegramBot(BaseIMClient):
             "document",
             proxy_url=self._proxy_url,
         )
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def upload_image_from_path(
         self,
@@ -1612,7 +1619,7 @@ class TelegramBot(BaseIMClient):
         file_path: str,
         title: Optional[str] = None,
     ) -> str:
-        payload = self._build_payload(context)
+        payload = self._build_payload(context, reply_to=(context.platform_specific or {}).get("answers_app_message"))
         if title:
             payload["caption"] = title
         result = await telegram_api.send_multipart_file(
@@ -1623,7 +1630,7 @@ class TelegramBot(BaseIMClient):
             "photo",
             proxy_url=self._proxy_url,
         )
-        return str(result["result"]["message_id"])
+        return _native_id(result)
 
     async def download_file(
         self,

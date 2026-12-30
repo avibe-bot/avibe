@@ -17,8 +17,12 @@ from core import command_runner, watch_worker
 from core.process_isolation import (
     PROCESS_IDENTITY_ENV,
     PersistedProcessIdentity,
+    capture_spawned_process_identity,
     fingerprint_process_marker,
+    new_process_identity_marker,
+    orphaned_process_tree_presence,
     process_group_identity_status,
+    process_identity_subprocess_env,
 )
 
 
@@ -54,16 +58,73 @@ def _wait_for_pid_file(path: Path, *, timeout: float = 5.0) -> int:
     raise AssertionError(f"timed out waiting for valid pid in {path}")
 
 
+@pytest.mark.skipif(os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true", reason="hosted Windows only")
+def test_windows_system_birth_is_available_when_its_environment_is_denied(capsys):
+    """SCT-040: exercise real Windows protection, not just a simulated AccessDenied."""
+    # Prefer an ordinary PID over the reserved System PID. Only observe;
+    # never give a live system process to the reaper.
+    system = next(
+        (p for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "csrss.exe"),
+        psutil.Process(4),
+    )
+    with pytest.raises(psutil.AccessDenied):
+        system.environ()
+    birth = system.create_time()
+    assert birth > 0
+    for offset, verdict in [(0, "unknown"), (60, "gone")]:
+        expected = PersistedProcessIdentity(
+            pid=system.pid, create_time=birth + offset, worker_fingerprint=fingerprint_process_marker("old-worker"),
+        )
+        assert orphaned_process_tree_presence(
+            logging.getLogger(__name__), "reused worker", expected_identity=expected,
+        ) == verdict
+    with capsys.disabled():
+        print(f"SCT-040 Windows {system.name()}: environment denied, creation time readable; same=unknown, reused=gone")
+
+
+def test_live_supervisor_with_unreadable_marker_is_not_gone(monkeypatch):
+    """SCT-040: Windows has no surviving POSIX group to correct a false exit."""
+    marker = new_process_identity_marker()
+    # Keep the real supervisor waiting for its spec, before any command starts.
+    with subprocess.Popen(
+        _supervisor_command(), stdin=subprocess.PIPE, env=process_identity_subprocess_env(marker),
+        **_supervisor_isolation_kwargs(),
+    ) as worker:
+        try:
+            expected = capture_spawned_process_identity(worker.pid, marker)
+            assert expected is not None
+            denied = []
+            environ = psutil.Process.environ
+
+            def deny(process):
+                if process.pid == worker.pid:
+                    denied.append(process.pid)
+                    raise psutil.AccessDenied(process.pid)
+                return environ(process)
+
+            with monkeypatch.context() as m:
+                m.setattr(psutil.Process, "environ", deny)
+                presence = orphaned_process_tree_presence(
+                    logging.getLogger(__name__), "command worker", expected_identity=expected,
+                )
+            assert denied and worker.poll() is None
+            assert presence == "unknown"
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait(timeout=10)
+
+
 def test_watch_worker_hides_supervisor_identity_and_preserves_empty_arguments() -> None:
     marker = "supervisor-only-marker"
-    env = dict(os.environ)
-    env[PROCESS_IDENTITY_ENV] = marker
+    env = process_identity_subprocess_env(marker)
     spec = watch_worker.encode_watch_worker_spec(
         command=[
             sys.executable,
             "-c",
             (
                 "import os,sys; "
+                "assert 'AVIBE_PROCESS_HOME' not in os.environ; "
                 "print(os.environ.get('AVIBE_PROCESS_IDENTITY', 'missing')); "
                 "print(repr(sys.argv[1])); "
                 "print('worker-stderr', file=sys.stderr)"
@@ -249,11 +310,13 @@ def test_posix_watch_worker_waits_for_descendant_after_command_root_exits() -> N
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process group identity contract")
 def test_posix_watch_worker_leaves_identity_anchor_if_supervisor_is_killed(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     marker = "surviving-anchor-marker"
-    env = dict(os.environ)
-    env[watch_worker.PROCESS_IDENTITY_ENV] = marker
+    home = tmp_path / "home-a"
+    home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    env = process_identity_subprocess_env(marker)
     waiter_pid_path = tmp_path / "waiter.pid"
     process = subprocess.Popen(
         _supervisor_command(),
@@ -293,6 +356,9 @@ def test_posix_watch_worker_leaves_identity_anchor_if_supervisor_is_killed(
         process.wait(timeout=10)
 
         assert psutil.pid_exists(waiter_pid)
+        with monkeypatch.context() as m:
+            m.setenv("AVIBE_HOME", str(shutil.copytree(home, tmp_path / "home-b")))
+            assert process_group_identity_status(process.pid, expected, logging.getLogger(__name__), "copy") == "foreign"
         assert (
             process_group_identity_status(
                 process.pid,

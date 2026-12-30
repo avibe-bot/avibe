@@ -1,6 +1,6 @@
 import { createContext, use, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
-import type { InboxSession } from './ApiContext';
+import type { InboxFirstLetter, InboxSession } from './ApiContext';
 import type { ShownRevisionEntry } from '../lib/messageRevision';
 import type { InboxCategory } from '../lib/notificationPreferences';
 
@@ -18,6 +18,8 @@ export interface InboxState {
   /** Per-session ("Slack-like") feed: one card per conversation, newest
    *  activity first. Driven by realtime ``inbox.session.updated`` upserts. */
   inboxSessions: InboxSession[];
+  /** Stranger first letters that rang and have not been seen yet (owner only). */
+  firstLetters?: InboxFirstLetter[];
   /** Pagination-independent per-session unread counts — the sidebar badges
    *  each session row from this (a session with unread may sit past the first
    *  inbox page, so the feed array alone isn't a complete source). */
@@ -106,9 +108,11 @@ export interface WorkbenchInboxTrackedStore {
 }
 
 const EMPTY_MARKED_UNREAD: ReadonlySet<string> = new Set();
+const EMPTY_FIRST_LETTERS: InboxFirstLetter[] = [];
 
 const INITIAL_INBOX_STATE: InboxState = {
   inboxSessions: [],
+  firstLetters: EMPTY_FIRST_LETTERS,
   unreadBySession: {},
   markedUnread: EMPTY_MARKED_UNREAD,
   unreadLoaded: false,

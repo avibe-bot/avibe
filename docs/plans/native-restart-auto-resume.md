@@ -43,6 +43,13 @@ repeated prompts, a held final and a real error tail. Synthetic fixtures cannot
 prove that an installed CLI preserves the supplied UUID: verify that on the
 changed build before shipping. Older builds ignore this extra route field.
 
+A recovered final uses the Turn's original speech snapshot, not today's
+switches. A private closing slip must not become a chat answer. A person
+who received nothing is asked about once, not once per startup. Exercise
+that boundary through restart recovery as well as the live dispatcher:
+the latter alone cannot catch a lost mark when rebuilding the context.
+Keep the normal script-readable result and the existing Stop boundary.
+
 Do not infer an Antigravity final from ACP session metadata or an OpenCode
 final from an idle server. OpenCode's existing live poll owner remains responsible.
 

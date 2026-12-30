@@ -15,6 +15,7 @@ import secrets
 import stat
 import sys
 import time
+from contextlib import suppress
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -304,7 +305,7 @@ def _advance(record, *, open_source=None):
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
                                 mail_addresses, mail_changes, mail_decisions, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
                                 mail_outbox,
-                                mail_peer_refs, mail_pins, mail_retired_keys,
+                                mail_peer_refs, mail_pins, mail_retired_keys, mail_sending,
                                 remote_access_authorizations, remote_device_sessions, state_meta)
     from sqlalchemy import select
     from storage.db import get_cached_sqlite_engine
@@ -334,19 +335,21 @@ def _advance(record, *, open_source=None):
             # After the first write: an optional step needs the transaction it must not lose.
             from storage import device_proofs
             device_proofs.end(conn, int(time.time()))
-            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD))))
+            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD, mail_names.SENDING_WORD, mail_names.WAITS))
+                                                   | state_meta.c.key.startswith(mail_names.SEEN, autoescape=True)
+                                                   | state_meta.c.key.startswith(mail_names.OPENING, autoescape=True)))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,
             # key, binding or retry payload. A replay of reset is idempotent.
             if mail_names.close_mailbox(conn, None, mail._now()):
                 conn.execution_options(mailboxes_changed=True)
-            mail.outbox_end(conn, mail_outbox.c.state.in_(("waiting", "held")), "pairing_reset")
+            mail.outbox_end(conn, mail_outbox.c.state.in_(mail.NOT_GONE), "pairing_reset")
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None, request=None, receipt=None))
             for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
-                          mail_peer_refs, mail_pins, mail_retired_keys):
+                          mail_peer_refs, mail_pins, mail_retired_keys, mail_sending):
                 deletion = table.delete()
                 if table is mail_friend_work:
                     # Preserve only anonymous local letter expiry. References
@@ -391,6 +394,9 @@ def _advance(record, *, open_source=None):
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
                          binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path()):
                 path.unlink(missing_ok=True)
+            for path in mail_key_path().parent.glob("mail-key-list-*"):  # Public, only large: no reset waits for it.
+                with suppress(OSError):
+                    path.unlink()
             # Never forget admissions while their receive key still exists.
             # Both steps replay under the same sealed reset: even a crash after
             # unlink cannot admit a new pairing before this commit succeeds.

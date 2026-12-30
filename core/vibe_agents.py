@@ -2229,7 +2229,7 @@ class _MainBotExists(Exception):
 
 
 #: Restoring the main Bot's store-owned record keeps its user-editable profile and conversation settings.
-MAIN_BOT_USER_FIELDS = ("display_name", "avatar", "hide_details")
+MAIN_BOT_USER_FIELDS = ("display_name", "avatar", "hide_details", "voice")
 
 
 def _main_bot_record() -> dict[str, Any]:

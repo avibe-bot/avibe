@@ -7,6 +7,8 @@ import { Check, Copy, Share2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
+import { AddressText } from '@/components/workbench/letters/AddressText';
+import { ShortAddressLine } from '@/components/workbench/letters/ShortAddressLine';
 import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
 import type { BotCardAddress } from '@/lib/apiClient/types';
 import { useIsMobile } from '@/lib/useIsMobile';
@@ -59,43 +61,46 @@ export function PartnerAddressesReadOnly({ addresses }: PartnerAddressesReadOnly
         {addresses.map((item) => {
           const isCopied = copyFeedback.copiedKey === item.address;
           return (
-            <div key={item.address} className="flex items-center gap-2 px-3.5 py-2.5 pr-2">
-              <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                <span
-                  ref={(node) => {
-                    if (node) addressNodeRefs.current.set(item.address, node);
-                    else addressNodeRefs.current.delete(item.address);
-                  }}
-                  className="min-w-0 break-all font-mono text-sm font-semibold text-foreground"
-                >
-                  {item.address}
-                </span>
-                {item.writes_from ? (
-                  <span className="shrink-0 text-xs text-muted">
-                    {t('letters.mailbox.card.writesFrom')}
+            <div key={item.address}>
+              <div className="flex items-center gap-2 px-3.5 py-2.5 pr-2">
+                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span
+                    ref={(node) => {
+                      if (node) addressNodeRefs.current.set(item.address, node);
+                      else addressNodeRefs.current.delete(item.address);
+                    }}
+                    className="min-w-0 font-mono text-sm font-semibold text-foreground [overflow-wrap:anywhere]"
+                  >
+                    <AddressText value={item.address} />
                   </span>
-                ) : null}
-              </span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className={cn('size-8 shrink-0 text-muted hover:text-foreground', isCopied && 'text-mint-ink')}
-                aria-label={
-                  isCopied
-                    ? t('letters.mailbox.card.copiedAddressAria', { address: item.address })
-                    : t('letters.mailbox.card.copyAddressAria', { address: item.address })
-                }
-                onClick={() =>
-                  void copyFeedback.copy(
-                    item.address,
-                    item.address,
-                    addressNodeRefs.current.get(item.address) ?? null,
-                  )
-                }
-              >
-                {isCopied ? <Check aria-hidden="true" className="size-4" /> : <Copy aria-hidden="true" className="size-4" />}
-              </Button>
+                  {item.writes_from && addresses.length > 1 ? (
+                    <span className="shrink-0 text-xs text-muted">
+                      {t('letters.mailbox.card.writesFrom')}
+                    </span>
+                  ) : null}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className={cn('size-8 shrink-0 text-muted hover:text-foreground', isCopied && 'text-mint-ink')}
+                  aria-label={
+                    isCopied
+                      ? t('letters.mailbox.card.copiedAddressAria', { address: item.address })
+                      : t('letters.mailbox.card.copyAddressAria', { address: item.address })
+                  }
+                  onClick={() =>
+                    void copyFeedback.copy(
+                      item.address,
+                      item.address,
+                      addressNodeRefs.current.get(item.address) ?? null,
+                    )
+                  }
+                >
+                  {isCopied ? <Check aria-hidden="true" className="size-4" /> : <Copy aria-hidden="true" className="size-4" />}
+                </Button>
+              </div>
+              <ShortAddressLine address={item.address} feedback={copyFeedback} className="-mt-1 pb-1.5 pl-3.5 pr-2" />
             </div>
           );
         })}

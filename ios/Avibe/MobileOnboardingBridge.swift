@@ -927,17 +927,3 @@ final class MobileOnboardingViewController: UIViewController, WKNavigationDelega
         }
     }
 }
-
-private extension MobileInstance {
-    var jsonObject: [String: Any] {
-        [
-            "id": id,
-            "name": name,
-            "host": host,
-            "url": url.absoluteString,
-            "relationship": relationship,
-            "owner_email": ownerEmail ?? NSNull(),
-            "available": available,
-        ]
-    }
-}

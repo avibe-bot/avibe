@@ -29,9 +29,9 @@ let fallbackReason: 'prf' | 'other' | null = null;
 // Some failures in the app look exactly like a user's cancel. A system refusal before any passkey
 // sheet reaches the sandbox as the same `NotAllowedError` a cancel does, so it reports
 // `passkey_cancelled` (the protected seed-phrase window reports both as `authorization_cancelled`).
-// A reserved window the sandbox never loads into ends at the frame's pairing timeout as
-// `authorization_window_closed`, as a window the user closed does. One such cancel is respected; a
-// second in a row with no passkey step succeeding in between offers the browser rather than loop.
+// One such cancel is respected; a second in a row with no passkey step succeeding in between offers
+// the browser rather than loop. A reserved window that is still open when pairing fails is never a
+// user cancel and switches to the browser on the first occurrence (see `immediateFallback`).
 let cancelsInARow = 0;
 const CANCELS_BEFORE_BROWSER = 2;
 // The failure that moved the page, so only the attempt it ended says so (see `isVaultPasskeyFallback`).
@@ -95,20 +95,29 @@ const notWhereItRuns = (code: string): boolean =>
  * page to the browser hand-off: the window could not be opened, the passkey was not offered, or
  * the ceremony errored. Elsewhere it does nothing. `cancelMayBeFailure`: the client knows this
  * step reports an in-app failure as the cancel it ended with, so that cancel counts like
- * `passkey_cancelled` (see `cancelsInARow`). Returns true when this step caused the handoff.
+ * `passkey_cancelled` (see `cancelsInARow`). `immediateFallback`: the client proved the failure
+ * cannot be a user cancel (for example, a reserved window still sitting open on `authorization_window_closed`),
+ * so it switches to the browser on the first occurrence. Returns true when this step caused the handoff.
  */
-export function recordVaultPasskeyOutcome(error: unknown, cancelMayBeFailure = false): boolean {
+export function recordVaultPasskeyOutcome(
+  error: unknown,
+  cancelMayBeFailure = false,
+  immediateFallback = false,
+): boolean {
   if (!canRunDesktopVaultPasskey() || fallbackReason) return false;
   if (error == null) {
     cancelsInARow = 0;
     return false;
   }
   const code = typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'sandbox_error';
-  if (code === 'passkey_cancelled' || cancelMayBeFailure) {
-    cancelsInARow += 1;
-    if (cancelsInARow < CANCELS_BEFORE_BROWSER) return false;
-  } else if (CANCELLED.has(code) || notWhereItRuns(code)) {
-    return false;
+  if (notWhereItRuns(code)) return false;
+  if (!immediateFallback) {
+    if (code === 'passkey_cancelled' || cancelMayBeFailure) {
+      cancelsInARow += 1;
+      if (cancelsInARow < CANCELS_BEFORE_BROWSER) return false;
+    } else if (CANCELLED.has(code)) {
+      return false;
+    }
   }
   fallbackReason = code === 'passkey_prf_unavailable' ? 'prf' : 'other';
   if (typeof error === 'object') movedBy.add(error);
@@ -147,11 +156,13 @@ export type VaultBrowserStep =
   /** Open the one-way Standard -> Protected confirmation dialog (waits for explicit click). */
   | { kind: 'upgrade'; secretName: string }
   /** Open Protected Vault Settings to change the Vault passkey in the browser. */
-  | { kind: 'passkey-change' };
+  | { kind: 'passkey-change' }
+  /** Open Protected Vault Settings to add a second Vault passkey in the browser. */
+  | { kind: 'passkey-add' };
 
 // `request_id` is also the deep link Avibe sends to IM (`vault_request_url`). `from` and `session`
 // mark a step the desktop app handed off, and the conversation it was handed off from.
-const STEP_PARAMS = ['request_id', 'protection', 'add', 'import', 'name', 'edit', 'reveal', 'upgrade', 'passkey_change', 'field', 'from', 'session'];
+const STEP_PARAMS = ['request_id', 'protection', 'add', 'import', 'name', 'edit', 'reveal', 'upgrade', 'passkey_change', 'passkey_add', 'field', 'from', 'session'];
 
 // What the desktop shell's `avibe://session/<id>` link accepts (`runtime-host/src/deep_link.rs`).
 const DEEP_LINK_ID = /^[A-Za-z0-9._-]{1,128}$/;
@@ -181,7 +192,9 @@ export function openVaultsInBrowser(step: VaultBrowserStep): void {
             ? { upgrade: step.secretName }
             : step.kind === 'passkey-change'
               ? { passkey_change: '1' }
-              : { reveal: step.secretName, ...(step.field ? { field: step.field } : {}) };
+              : step.kind === 'passkey-add'
+                ? { passkey_add: '1' }
+                : { reveal: step.secretName, ...(step.field ? { field: step.field } : {}) };
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   url.searchParams.set('from', 'desktop');
   const session = currentChatSession();
@@ -213,6 +226,7 @@ export function readVaultBrowserStep(params: URLSearchParams): VaultBrowserStep 
   const upgradeName = params.get('upgrade')?.trim();
   if (upgradeName) return { kind: 'upgrade', secretName: upgradeName };
   if (params.get('passkey_change') === '1') return { kind: 'passkey-change' };
+  if (params.get('passkey_add') === '1') return { kind: 'passkey-add' };
   const secretName = params.get('reveal')?.trim();
   const field = params.get('field')?.trim();
   return secretName ? { kind: 'reveal', secretName, ...(field ? { field } : {}) } : null;

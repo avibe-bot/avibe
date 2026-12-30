@@ -225,10 +225,9 @@ const rows = seeds.map((each) => each.row);
 const unread = Object.fromEntries(seeds.filter((each) => each.unread > 0).map((each) => [each.row.session_id, each.unread]));
 const config = { '/api/config': { ...settingsConfig, language: undefined } };
 const shell: WorkbenchFixtures = { projects: demoProjects, bots: demoBots, botStatus: {}, topicList: true, inboxSessions: rows, unreadBySession: unread };
-const allTab = { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all' }) };
 
 const plain = workbenchFixtures(config, shell);
-const everything = workbenchFixtures(config, { ...shell, storage: allTab });
+const everything = workbenchFixtures(config, { ...shell, inboxTab: 'all' });
 const many = workbenchFixtures(config, {
   ...shell,
   unreadBySession: {

@@ -1,9 +1,10 @@
 // A partner's card (props only): who it is, what it is doing, what may interrupt it (when supported),
 // what it waits on, and running Sessions it started.
 // ui/design: abilities/contacts/partner-card
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { clsx } from 'clsx';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, Ellipsis, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
+import { ChevronLeft, Ellipsis, Hourglass, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -18,7 +19,8 @@ import { useSeenChat } from '@/lib/seenChats';
 import type { TopicRowData } from '@/lib/topicList/types';
 import type { PartnerTopicsState } from '@/lib/topicList/usePartnerTopics';
 
-import type { PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
+import { ContactAvatar } from './ContactAvatar';
+import type { PartnerCardMatter, PartnerCardMattersModel, PartnerCardModel, PartnerCardNextRow, PartnerCardOwnLine } from './contactsModel';
 import {
   CARD_BUTTON,
   CARD_MENU_ITEM,
@@ -29,7 +31,7 @@ import {
   ContactsValueRow,
   PartnerCardBodySkeleton,
 } from './contactsPrimitives';
-import { monogramInitial, type PartnerDealingRowModel } from './friendsModel';
+import type { PartnerDealingRowModel } from './friendsModel';
 
 export interface PartnerCardViewProps {
   /** Resolved partner card model; `null` while the partner itself is still loading or not found. */
@@ -42,6 +44,7 @@ export interface PartnerCardViewProps {
   notFound?: boolean;
   /** Phone back control ("< 通讯录"). Omitted on desktop split view. */
   onBack?: () => void;
+  backLabel?: string;
   /** SPA navigator for links (打开对话, 它的设置, 全部 N 件, 正在跑的会话). */
   onNavigate?: (href: string) => void;
   /** Renders one wait row from P3 (`workbench/waits/`). Omitted until P3's row is wired in. */
@@ -92,6 +95,118 @@ function PartnerTopicRow({ topic, unread, onNavigate }: { topic: TopicRowData; u
   );
 }
 
+/** One thing it has in hand, as a topic's row on this card. It has no page of its own: the row opens in place, for a line is
+ *  often longer than a phone is wide. */
+function MatterRow({ matter }: { matter: PartnerCardMatter }) {
+  const [open, setOpen] = useState(false);
+  const when = matter.when ? (
+    <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">{matter.when}</span>
+  ) : null;
+  const closed = Boolean(matter.line) && !open;
+  const body = (
+    <ConversationRowBody
+      face={null}
+      title={
+        <span className={clsx('min-w-0 flex-1 text-scope-row font-medium leading-5 text-foreground', open ? 'break-words' : 'truncate')}>
+          {matter.name}
+        </span>
+      }
+      line1End={closed ? null : when}
+      summary={closed ? matter.line : null}
+      time={closed ? when : null}
+    />
+  );
+  if (!matter.line) return <div className="flex min-w-0 px-3 py-2">{body}</div>;
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      onClick={() => setOpen(!open)}
+      className="press press-surface flex w-full min-w-0 flex-col rounded-lg px-3 py-2 text-left transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <span className="flex w-full min-w-0">{body}</span>
+      {open ? <span className="break-words text-scope-body leading-5 text-muted">{matter.line}</span> : null}
+    </button>
+  );
+}
+
+/** One thing it waits for by name, as a row of its Tasks and Watches. It opens in place to what the partner wrote to itself for
+ *  then; where it waits for the user, that leads to the message he has to answer. */
+function NextRow({ row, onNavigate }: { row: PartnerCardNextRow; onNavigate?: (href: string) => void }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const Icon = row.answerHref ? MessageSquare : Hourglass;
+  return (
+    <div data-partner-next="" className="transition-colors hover:bg-foreground/[0.03]">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex w-full min-w-0 items-center gap-3 px-3.5 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <Icon aria-hidden="true" className="size-5 shrink-0 text-muted" />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className={clsx('min-w-0 text-sm text-foreground', open ? 'break-words' : 'truncate')}>{row.name}</span>
+          <span className={clsx('min-w-0 text-xs text-muted', open ? 'break-words' : 'truncate')}>{row.line}</span>
+        </span>
+      </button>
+      {open ? (
+        <div className="flex flex-col items-start gap-2 pb-3 pl-[2.875rem] pr-3.5">
+          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">{row.message}</p>
+          {row.answerHref ? (
+            <Button variant="secondary" size="xs" asChild>
+              <ContactsActionLink href={row.answerHref} onNavigate={onNavigate}>{t('contacts.card.nextGo')}</ContactsActionLink>
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** What it has in hand, five at once. Keyed by the partner, so another one's card begins closed. */
+function MattersList({ matters }: { matters: PartnerCardMattersModel }) {
+  const { t } = useTranslation();
+  const [all, setAll] = useState(false);
+  const firstNew = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    // The button that had the focus is gone.
+    if (all) firstNew.current?.focus();
+  }, [all]);
+  // By its name: with new words a matter moves to the top, and a row that is open stays open while others pass it.
+  const seen = new Map<string, number>();
+  const keyOf = (name: string) => {
+    const nth = seen.get(name) ?? 0;
+    seen.set(name, nth + 1);
+    return nth ? `${name}\n${nth}` : name;
+  };
+  return (
+    <div className="rounded-xl border border-edge bg-surface px-2 py-2 shadow-elevation-0">
+      <ul className="flex flex-col gap-0.5">
+        {matters.items.slice(0, all ? undefined : matters.shown).map((matter, index) => (
+          <li
+            key={keyOf(matter.name)}
+            data-partner-matter=""
+            {...(index === matters.shown ? { ref: firstNew, tabIndex: -1, className: 'outline-none' } : {})}
+          >
+            <MatterRow matter={matter} />
+          </li>
+        ))}
+      </ul>
+      {!all && matters.items.length > matters.shown ? (
+        <button
+          type="button"
+          data-partner-matters-all=""
+          onClick={() => setAll(true)}
+          className="press press-surface mt-0.5 w-full rounded-lg px-3 py-2 text-left text-xs font-medium text-muted transition-colors hover:bg-wash hover:text-foreground"
+        >
+          {t('contacts.card.allWaits', { count: matters.items.length })}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 /** A partner's own words, plain text only (no Markdown, no links), with optional relative timestamp. */
 function OwnBlock({ own }: { own: PartnerCardOwnLine }) {
   const { t } = useTranslation();
@@ -115,6 +230,7 @@ export function PartnerCardView({
   error = null,
   notFound = false,
   onBack,
+  backLabel,
   onNavigate,
   renderWaitRow,
   emailSlot,
@@ -131,7 +247,7 @@ export function PartnerCardView({
   if (notFound || !model) {
     return (
       <div className="flex w-full flex-col gap-5">
-        {onBack ? <PhoneCardBackButton onBack={onBack} /> : null}
+        {onBack ? <PhoneCardBackButton onBack={onBack} label={backLabel} /> : null}
         {!notFound && loading ? (
           <PartnerCardBodySkeleton label={t('common.loading')} />
         ) : (
@@ -147,7 +263,7 @@ export function PartnerCardView({
 
   return (
     <div className="flex w-full flex-col gap-5">
-      {onBack ? <PhoneCardBackButton onBack={onBack} /> : null}
+      {onBack ? <PhoneCardBackButton onBack={onBack} label={backLabel} /> : null}
 
       {model.failedTurn ? (
         <div className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-surface px-4 py-3.5 shadow-elevation-0">
@@ -257,6 +373,13 @@ export function PartnerCardView({
         </section>
       ) : null}
 
+      {model.matters ? (
+        <section data-partner-matters="" className="flex flex-col gap-1.5">
+          <PageSectionTitle title={t('contacts.card.doing')} />
+          <MattersList key={model.handle} matters={model.matters} />
+        </section>
+      ) : null}
+
       {/* What one comes for beside the letters: the topics with it, in the list's own rows. */}
       {topics && topics.rows.length > 0 ? (
         <section data-partner-topics="" className="flex flex-col gap-1.5">
@@ -322,14 +445,20 @@ export function PartnerCardView({
 
       {emailSlot ?? null}
 
-      {showWaits && model.waits ? (
+      {showWaits || model.next.length > 0 ? (
         <section className="flex flex-col gap-1.5">
           <PageSectionTitle title={t('contacts.card.waits')} />
           <ContactsGroup>
-            {model.waits.items.map((wait) => (
-              <Fragment key={`${wait.kind}:${wait.id}`}>{renderWaitRow!(wait)}</Fragment>
+            {model.next.map((row) => (
+              <NextRow key={`${model.handle}:${row.name}`} row={row} onNavigate={onNavigate} />
             ))}
-            {model.waits.total > model.waits.items.length ? (
+            {showWaits
+              ? model.waits!.items.map((wait) => (
+                  <Fragment key={`${wait.kind}:${wait.id}`}>{renderWaitRow!(wait)}</Fragment>
+                ))
+              : null}
+            {/* How many stand behind it: the page has the Tasks and Watches, and the rows above are all here. */}
+            {showWaits && model.waits && model.waits.total > model.waits.items.length ? (
               <ContactsMoreRow href={model.waits.allHref} onNavigate={onNavigate}>
                 {t('contacts.card.allWaits', { count: model.waits.total })}
               </ContactsMoreRow>
@@ -346,14 +475,7 @@ export function PartnerCardView({
               <ContactsRow
                 key={item.friendId}
                 dataHandle={`partner-dealing:${item.friendId}`}
-                lead={
-                  <span
-                    aria-hidden="true"
-                    className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
-                  >
-                    {monogramInitial(item.name)}
-                  </span>
-                }
+                lead={<ContactAvatar name={item.name} address={item.address} size={40} />}
                 title={item.name}
                 mono={item.mono}
                 line={item.line}
@@ -392,16 +514,17 @@ export function PartnerCardView({
   );
 }
 
-function PhoneCardBackButton({ onBack }: { onBack: () => void }) {
+function PhoneCardBackButton({ onBack, label }: { onBack: () => void; label?: string }) {
   const { t } = useTranslation();
   return (
     <button
       type="button"
+      data-card-back=""
       onClick={onBack}
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('contacts.title')}</span>
+      <span>{label ?? t('contacts.title')}</span>
     </button>
   );
 }

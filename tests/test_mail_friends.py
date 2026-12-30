@@ -7,14 +7,14 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import event, select
 
-from core import mail, mail_names
+from core import mail, mail_friends, mail_names
 from core.mail import Address, MailError
-from core.mail_content import parse_content
+from core.mail_content import Content, build_content, parse_content
 from core.mail_exchange import Outcome, State
 from core.mail_friends import Friends
 from core.mail_relay import Failure, Mark, Relay, RelayError
 from storage.models import (
-    mail_addresses, mail_decisions, mail_friend_work as work, mail_friends as friends, mail_letters, mail_numbers, mail_pins,
+    mail_addresses, mail_decisions, mail_friend_work as work, mail_friends as friends, mail_letters, mail_numbers, mail_pins, state_meta,
 )
 from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
@@ -38,29 +38,68 @@ def _only(book):
         return conn.execute(select(friends).filter_by(**book.scope)).one()
 
 
+def _came(book):
+    with book.store.engine.connect() as conn:
+        return conn.execute(select(mail_letters).filter_by(route="incoming")).all()
+
+
 def _next(homes, name, *, restart=True):
     homes.relay.advance(135)
     return homes.tick(name, restart=restart)
 
 
+def _request(book, instance="Two"):
+    with book.store.engine.connect() as conn:
+        return conn.scalar(select(friends.c.request).filter_by(**book.scope, instance_id=instance))
+
+
+def _older_request(book, data, at):
+    return build_content(Content(data["sender"], data["to"], data["subject"], at, 0, data["letter_id"], None, None, data["body"], book.label, data["request"], None, type="request"))
+
+
+def older_asks(homes, name="One", *, sender="alice", to="bob", note="hello", subject=""):
+    """What a version before contacts were one way sends when somebody is added there: its request, which waits for a yes. This version writes none, so
+    the row is written as that one wrote it, and leaves by the sending that a yes still takes."""
+    for service in homes.services.values():  # Both take strangers' letters, as they do by themselves.
+        with service.engine.begin() as conn:
+            conn.execute(state_meta.update().filter_by(key="letters.strangers").values(value_json="true"))
+    there = "Two" if name == "One" else "One"
+    book = Friends(homes.store(name))
+    if not _request(book, there):
+        book.add(homes.relay.keys[there], to)
+        assert _next(homes, name) == State.READY
+    request = str(uuid4())
+    with book.store.engine.begin() as conn:
+        conn.execute(friends.update().filter_by(**book.scope, instance_id=there).values(request=request))
+        mail_friends._put(conn, book.scope, "request", there, dict(bot=sender, sender=sender, request=request, to=to, subject=subject, body=note, letter_id=request, receipt=None),
+                          mail._now(), due=mail._now())
+    with pytest.MonkeyPatch.context() as older:
+        older.setattr(Friends, "expire", lambda self: None)
+        older.setattr(Friends, "due", lambda self: _rows(self, "request"))
+        older.setattr(Friends, "seal_input", lambda self, row: _older_request(self, json.loads(row.payload_json), row.created_at))
+        assert _next(homes, name) == State.READY
+    assert not _rows(book, "request")
+    return request
+
+
 def _ask(homes):
+    """One, of an older version, asks Two. Nobody there knows it, so what it sent along is a stranger's letter."""
     one, two = _two(homes)
-    one.add(homes.relay.keys["Two"], "bob", note="hello", proposer="alice")
-    assert not homes.relay.rows and _only(one).state == "asked"
-    assert _next(homes, "One") == State.READY
-    assert homes.relay.marks["One"] == {("Two", homes.relay.keys["Two"].key_id)}
+    older_asks(homes)
     assert _next(homes, "Two") == State.READY
     incoming, = _rows(two, "incoming")
     data = json.loads(incoming.payload_json)
     assert (data["from"], data["to"], data["note"]) == ("alice", "bob", "hello")
-    assert not homes.relay.rows and not homes.relay.notes and not homes.received()
-    return one, two, incoming.id
+    assert not homes.relay.rows and not homes.relay.notes
+    letter, = _came(two)
+    assert (letter.body, letter.stranger, letter.read_at) == ("hello", "avibe", None)
+    return one, two
 
 
 def _both_ways(homes):
     assert homes.send().outcome == Outcome.ACCEPTED
     assert _next(homes, "Two") == State.READY
-    first, = _read_letters(homes.store("Two").store, "bob")
+    first = _read_letters(homes.store("Two").store, "bob")[-1]  # After what came along with an older request.
     answer = homes.use("Two").send("ses_bob", None, "Re", "answer", reply_to=first.id)
     assert answer.outcome == Outcome.ACCEPTED
     assert _next(homes, "One") == State.READY
@@ -69,11 +108,10 @@ def _both_ways(homes):
 
 
 def test_lost_list_ack_and_lost_yes_preserve_the_delivery_and_never_create_an_inbox_entry(homes):
-    one, two, entry = _ask(homes)
-    two.answer(entry, "agree")
+    one, two = _ask(homes)
+    two.add(homes.relay.keys["One"], "alice")
     with two.store.engine.connect() as conn:
         assert conn.scalar(select(mail_pins.c.key_id)) == homes.relay.keys["One"].key_id
-        assert not conn.execute(select(mail_letters)).first()
     homes.relay.losses["friends"] = "after"
     _next(homes, "Two")
     assert _rows(two, "yes") and not homes.relay.rows
@@ -86,74 +124,41 @@ def test_lost_list_ack_and_lost_yes_preserve_the_delivery_and_never_create_an_in
     assert {r.row["sealed"] for r in homes.relay.rows.values()} == {first.row["sealed"]}
     assert _next(homes, "One") == State.READY
     assert _only(one).state == _only(two).state == "friend" and _only(one).request == _only(two).request
-    assert not one.store.log() and not two.store.log() and not homes.relay.notes
-    for book in (one, two):
-        with book.store.engine.connect() as conn:
-            assert not conn.execute(select(mail_numbers)).first()
+    assert not one.store.log() and not homes.relay.notes
     with one.store.engine.connect() as conn:
+        assert not conn.execute(select(mail_numbers)).first()
         assert conn.execute(select(mail_decisions.c.receipt)).scalar_one()
     _both_ways(homes)
 
 
-@pytest.mark.parametrize("first", ["One", "Two"])
-def test_crossed_requests_work_in_either_order_with_both_yes_answers_lost(homes, first):
+def test_each_adds_the_other_and_nothing_is_sent_for_it(homes):
     one, two = _two(homes)
-    server = homes.relay
-    left = one.add(server.keys["Two"], "bob", proposer="alice")
-    right = two.add(server.keys["One"], "alice", proposer="bob")
-    # Drain only outgoing work so that the two requests cross on the wire.
-    for name in ("One", "Two"):
-        service = homes.use(name)
-        service.next_pull = server.now.timestamp() + 30
-        service.tick()
-    assert len(server.rows) == 2 and all(row.row["request"] for row in server.rows.values())
-    second = "Two" if first == "One" else "One"
-    for name in (first, second):
-        server.losses["send"] = "before"
+    one.add(homes.relay.keys["Two"], "bob")
+    two.add(homes.relay.keys["One"], "alice")
+    for name in ("One", "Two", "One", "Two"):
         _next(homes, name)
-    assert (_only(one).request, _only(two).request) == (right, left)
     assert _only(one).state == _only(two).state == "friend"
-    assert _rows(one, "yes") and _rows(two, "yes") and not server.rows
-    for name in (first, second, first):
-        _next(homes, name)
-    assert not _rows(one, "yes") and not _rows(two, "yes")
-    assert not one.store.log() and not two.store.log()
-    for book in (one, two):
-        with book.store.engine.connect() as conn:
-            yes = conn.execute(select(mail_decisions).where(mail_decisions.c.receipt.is_not(None))).one()
-            assert yes.action == "discarded" and yes.row_id is None
+    assert not homes.relay.calls["send"] and not one.store.log() and not two.store.log()
     _both_ways(homes)
 
 
 @pytest.mark.parametrize("loss", ["before", "after"])
-def test_interrupted_grant_uses_the_same_request_after_restart(homes, loss):
-    one, two = _two(homes)
-    server = homes.relay
-    request = one.add(server.keys["Two"], "bob")
-    server.losses["friends"] = loss
+def test_the_mark_gets_there_after_a_lost_answer(homes, loss):
+    one, _ = _two(homes)
+    one.add(homes.relay.keys["Two"], "bob")
+    homes.relay.losses["friends"] = loss
     _next(homes, "One")
-    assert not server.calls["send"]
-    server.losses["send"] = loss
+    assert one.current().dirty
     _next(homes, "One")
-    delivery, = _rows(one, "request")
-    data = json.loads(delivery.payload_json)
-    sealed = data["sealed"]
-    assert data["sender"] == "main"
-    assert _next(homes, "One") == State.READY
-    assert not _rows(one, "request")
-    waiting, = server.rows.values()
-    assert waiting.row["letter_id"] == request and waiting.row["sealed"] == sealed
-    _next(homes, "Two")
-    entry, = _rows(two, "incoming")
-    assert json.loads(entry.payload_json)["request"] == request
+    assert homes.relay.marks["One"] == {("Two", homes.relay.keys["Two"].key_id)} and not one.current().dirty
 
 
-def test_no_mailbox_does_not_turn_a_yes_into_a_request(homes):
-    one, two, entry = _ask(homes)
-    two.answer(entry, "agree")
+def test_a_yes_waits_an_hour_where_that_avibe_has_no_mailbox_now(homes):
+    one, two = _ask(homes)
+    two.add(homes.relay.keys["One"], "alice")
     registration = homes.relay.registered.pop("One")
     _next(homes, "Two")
-    assert _only(two).state == "friend" and _rows(two, "yes") and not _rows(two, "request")
+    assert _only(two).state == "friend"
     pending, = _rows(two, "yes")
     assert datetime.fromisoformat(pending.due_at) == homes.relay.now + timedelta(hours=1)
     homes.relay.registered["One"] = registration
@@ -162,30 +167,31 @@ def test_no_mailbox_does_not_turn_a_yes_into_a_request(homes):
     row, = homes.relay.rows.values()
     assert not row.row["request"] and not _rows(two, "yes")
     _next(homes, "One")
-    assert _only(one).state == "friend" and not one.store.log()
+    assert not one.store.log()
 
 
-def test_a_real_first_letter_can_arrive_before_confirmation(homes):
-    from storage.models import agents
-
-    one, two, entry = _ask(homes)
+@pytest.mark.parametrize("since", ["removed", "blocked", "this one taken out", "this one blocked"])
+def test_a_yes_does_not_leave_for_one_he_has_put_out_since(homes, since):
+    """The gate deputy, 12-29: between the writing down and the sending he may have changed his mind."""
+    _, two = _ask(homes)
+    two.add(homes.relay.keys["One"], "alice")
+    row, = _rows(two, "yes")
     with two.store.engine.begin() as conn:
-        conn.execute(agents.update().where(agents.c.metadata_json.contains('"handle": "bob"')).values(
-            metadata_json=json.dumps({"bot": {"handle": "bob", "display_name": "Desk"}})))
-    two.answer(entry, "agree")
-    homes.relay.losses["send"] = "before"
-    _next(homes, "Two")
-    assert _rows(two, "yes")
-    result = homes.use("Two").send("ses_bob", Address("alice", "one"), "first", "letter")
-    assert result.outcome == Outcome.ACCEPTED
-    _next(homes, "One")
-    assert _only(one).state == "friend"
-    letter, = _read_letters(one.store, "alice")
-    assert letter.body == "letter" and _only(one).display_name is None
-    _next(homes, "Two")
-    _next(homes, "One")
-    assert not _rows(two, "yes") and _only(one).display_name == "Desk"
-    assert not _read_letters(one.store, "alice")
+        friend = mail_friends._friend(conn, two.scope, "One")
+        if since == "removed":
+            two.remove_in(conn, friend)
+        elif since == "blocked":
+            conn.execute(friends.update().filter_by(**two.scope, instance_id="One").values(blocked_at="now"))
+        else:
+            mail_friends.also(conn, two.scope, friend, "carol", mail._now())
+            if since == "this one taken out":
+                mail_friends.take_out(conn, two.scope, mail_friends.contacts(conn, two.scope)["alice@One"])
+            else:
+                mail_friends._put(conn, two.scope, "blocked", "alice@One", dict(label="one", address="alice", name=None), mail._now())
+    sends = homes.relay.calls["send"]
+    for _ in range(3):
+        _next(homes, "Two")
+    assert not homes.relay.rows and homes.relay.calls["send"] == sends
 
 
 def test_late_confirmation_must_match_and_cannot_change_an_existing_name(client):
@@ -201,31 +207,30 @@ def test_late_confirmation_must_match_and_cannot_change_an_existing_name(client)
             assert conn.scalar(select(friends.c.display_name)) == expected
 
 
-def test_rename_between_request_and_yes_uses_the_same_number(homes):
-    from config.v2_config import V2Config
-
-    one, two, entry = _ask(homes)
+def test_a_yes_goes_to_the_number_that_asked_whatever_it_is_called_now(homes):
+    _, two = _ask(homes)
     server = homes.relay
-    homes.use("One")
-    config = V2Config.load()
-    config.remote_access.vibe_cloud.public_url = "https://renamed-app.example.test"
-    config.save()
     server.keys["One"] = replace(server.keys["One"], label="renamed")
-    two.answer(entry, "agree")
+    two.add(server.keys["One"], "alice")
     _next(homes, "Two")
     reply, = server.rows.values()
     assert reply.to == "One" and not reply.row["request"]
-    _next(homes, "One")
-    assert _only(one).state == "friend"
-    renamed = homes.use("Two").send("ses_bob", Address("alice", "one"), "", "letter")
-    assert renamed.outcome == Outcome.ACCEPTED and renamed.to_addr == "alice@renamed.avibe.email"
-    assert _only(two).label == "renamed"
-    _next(homes, "One")
-    assert _read_letters(one.store, "alice")[0].body == "letter"
 
 
-def test_add_and_agree_roll_back_a_partial_grant(homes):
-    one, two = _two(homes)
+def test_another_pair_than_the_one_that_asked_hears_no_yes(homes):
+    from vibe import mail_identity as identity
+
+    _, two = _ask(homes)
+    homes.use("One")
+    slot = identity.install_candidate(identity.create_candidate()).current
+    new = replace(homes.relay.keys["One"], seal_key=slot.seal_key, sign_key=slot.sign_key, key_id=slot.key_id)
+    two.add(new, "alice", confirmed=True)
+    assert not _rows(two, "yes") and _rows(two, "incoming")
+
+
+def test_add_rolls_back_a_partial_grant(homes):
+    one, two = _ask(homes)
+    _next(homes, "One")
 
     def cut(conn, cursor, sql, *args):
         if sql.startswith("INSERT INTO mail_friend_work"):
@@ -242,61 +247,56 @@ def test_add_and_agree_roll_back_a_partial_grant(homes):
             assert not conn.execute(select(friends)).first() and not conn.execute(select(mail_pins)).first()
         assert not book.current().dirty
 
-    def add():
-        one.add(homes.relay.keys["Two"], "bob")
-
-    interrupted(one, add)
-    add()
-    _next(homes, "One")
-    _next(homes, "Two")
     entry, = _rows(two, "incoming")
-    interrupted(two, lambda: two.answer(entry.id, "agree"))
-    assert _rows(two, "incoming") == [entry]
-    two.answer(entry.id, "agree")
+    interrupted(two, lambda: two.add(homes.relay.keys["One"], "alice"))
+    assert _rows(two, "incoming") == [entry] and not _rows(two, "yes")
+    two.add(homes.relay.keys["One"], "alice")
     assert _only(two).state == "friend" and _rows(two, "yes")
 
 
-def test_remove_while_the_request_is_in_flight_revokes_local_admission_and_retires_the_mark(homes):
-    one, two = _two(homes)
-    server = homes.relay
-    request = one.add(server.keys["Two"], "bob")
-    server.after["send"] = lambda: one.remove("Two", request)
-    _next(homes, "One")
-    assert not _rows(one, "request") and one.current().dirty
-    with one.store.engine.connect() as conn:
-        assert not conn.execute(select(friends)).first()
-        assert conn.scalar(select(mail_pins.c.instance_id)) == "Two"
-    _next(homes, "One")
-    assert not server.marks["One"] and not server.rows and not _rows(two, "incoming")
-
-
-def test_block_precedes_the_cap_is_private_and_explicit_add_reverses_it(homes):
-    one, two, entry = _ask(homes)
-    two.answer(entry, "block")
-    block, = _rows(two, "blocked")
-    assert not _rows(two, "incoming") and not two.current().dirty
-    before = homes.relay.calls.copy()
-    request = two.add(homes.relay.keys["One"], "alice")
-    assert not _rows(two, "blocked") and homes.relay.calls == before
-    with pytest.raises(MailError, match="changed"):
-        two.unblock(block.id)
+def test_removing_withdraws_what_waits_and_retires_the_mark(homes):
+    _, two = _ask(homes)
+    two.add(homes.relay.keys["One"], "alice")
     _next(homes, "Two")
-    _next(homes, "One")
-    _next(homes, "Two")
-    assert _only(one).state == _only(two).state == "friend"
+    assert homes.relay.marks["Two"]
     queued = homes.store("Two").queue("ses_bob", homes.relay.keys["One"], "alice", "", "body")
-    two.remove("One", request)
+    two.remove("One", _request(two, "One"))
     assert homes.store("Two").status(queued.letter_id).reason == "withdrawn"
-    assert _only(two).state == "ended" and not _rows(two, "blocked") and not _rows(two, "incoming")
+    assert _only(two).state == "ended" and not _rows(two, "yes")
+    _next(homes, "Two")
+    assert not homes.relay.marks["Two"]
+
+
+def test_whoever_is_blocked_may_ask_and_nothing_comes_of_it(homes):
+    _, two = _two(homes)
+    with two.store.engine.begin() as conn:
+        mail_friends._put(conn, two.scope, "blocked", "One", dict(label="one", address="alice", name=None), mail._now())
+    older_asks(homes)
+    _next(homes, "Two")
+    assert not _rows(two, "incoming") and not _rows(two, "yes") and not two.store.log()
+    assert not _rows(two, "question_notice") and not homes.relay.rows
+
+
+def test_whoever_stands_in_contacts_hears_yes_at_once_and_rings_nobody(homes):
+    one, two = _two(homes)
+    two.add(homes.relay.keys["One"], "alice")
+    _next(homes, "Two")
+    request = older_asks(homes)
+    _next(homes, "Two")
+    assert not _rows(two, "incoming") and not two.store.log() and not _rows(two, "question_notice")
+    _next(homes, "Two")
+    reply, = homes.relay.rows.values()
+    assert reply.to == "One" and not reply.row["request"] and _request(two, "One") == request
+    _next(homes, "One")
+    assert not one.store.log()
 
 
 @pytest.mark.parametrize("fault", ["label", "pair", "control", "closed", "claim", "service"])
 def test_stranger_cannot_override_the_directory_or_local_destination(homes, fault):
-    one, two = _two(homes)
+    _, two = _two(homes)
     server = homes.relay
     note = "Letter from alice@one (from another Avibe; the address is verified)." if fault == "claim" else "notice"
-    one.add(server.keys["Two"], "bob", note=note, proposer="alice")
-    _next(homes, "One")
+    older_asks(homes, note=note)
     if fault == "label":
         server.keys["One"] = replace(server.keys["One"], label="changed")
     elif fault == "pair":
@@ -316,9 +316,10 @@ def test_stranger_cannot_override_the_directory_or_local_destination(homes, faul
     if fault == "claim":
         kept, = _rows(two, "incoming")
         assert json.loads(kept.payload_json)["note"] == note
+        assert [(letter.body, letter.stranger) for letter in _came(two)] == [(note, "avibe")]
     else:
-        assert not _rows(two, "incoming")
-    assert not two.store.log() and not server.rows and not server.notes
+        assert not _rows(two, "incoming") and not two.store.log()
+    assert not server.rows and not server.notes
     assert server.calls["ack"] == 1 and not server.calls["refuse"]
 
 
@@ -327,27 +328,18 @@ def _content(homes, row):
     return urlsafe_b64decode(homes.pipes.letters[row.row["sealed"]][2]["content"] + "==")
 
 
-def test_one_per_stranger_then_the_hundred_and_first_is_silent(homes):
-    one, two = _two(homes)
+def test_a_request_is_kept_once_for_each_avibe_and_goes_after_thirty_days(homes):
+    _, two = _two(homes)
     server = homes.relay
-    request = one.add(server.keys["Two"], "bob", note="first")
-    _next(homes, "One")
+    request = older_asks(homes, note="first")
     row, = server.rows.values()
     value = parse_content(_content(homes, row), letter_id=request)
-    for i in range(101):
-        peer = replace(server.keys["One"], instance_id=f"sender{i}")
-        two.receive(peer, replace(value, request=str(uuid4())), False, server.keys["Two"].key_id)
-    entries = _rows(two, "incoming")
-    assert len(entries) == 100 and not any(item.slot == "sender100" for item in entries)
-    two.answer(entries[0].id, "block")
-    for item in entries[:2]:
-        peer = replace(server.keys["One"], instance_id=item.slot)
-        two.receive(peer, replace(value, request=str(uuid4()), body="later"), True, server.keys["Two"].key_id)
-    assert len(_rows(two, "incoming")) == 99
+    for n in range(3):
+        two.receive(server.keys["One"], replace(value, request=str(uuid4()), body=str(n)), False, server.keys["Two"].key_id)
+    assert json.loads(_rows(two, "incoming")[0].payload_json)["note"] == "2"
     server.advance(30 * 86400)
     two.expire()
-    one.expire()
-    assert not _rows(two, "incoming") and _only(one).state == "no_answer" and one.current().dirty
+    assert not _rows(two, "incoming")
 
 
 def test_changed_pair_survives_a_rejected_queue_and_only_a_fresh_lookup_reopens(client):
@@ -370,7 +362,8 @@ def test_compare_and_change_do_not_overwrite_a_newer_local_grant(homes, monkeypa
     server = homes.relay
     old = server.keys["Two"]
     third = replace(old, label="third", instance_id="Third")
-    first = one.add(old, "bob")
+    one.add(old, "bob")
+    first = _request(one)
     _next(homes, "One")
     assert not one.current().dirty
     one.remove(old.instance_id, first)
@@ -400,7 +393,7 @@ def test_compare_and_change_do_not_overwrite_a_newer_local_grant(homes, monkeypa
     def late(name, action, body):
         result = observe(name, action, body)
         if action == "friends" and "add" in body and not added:
-            added.append(one.add(fourth, "bob"))
+            added.append(one.add(fourth, "bob") or True)
         return result
 
     monkeypatch.setattr(server, "dispatch", late)
@@ -415,7 +408,8 @@ def test_replaced_pair_is_one_list_change_and_reset_state_is_rebuilt(homes, monk
     one, _ = _two(homes)
     server = homes.relay
     old = server.keys["Two"]
-    previous = one.add(old, "bob")
+    one.add(old, "bob")
+    previous = _request(one)
     _next(homes, "One")
     one.remove(old.instance_id, previous)
     from vibe import mail_identity as identity
@@ -458,11 +452,12 @@ def test_no_idle_writer_or_history_scan_for_due_work(homes):
 
     event.listen(engine, "before_cursor_execute", explain)
     try:
-        one.expire()
+        one.expire()  # In every round, for everybody: looks by an index, each for the kind it wants, and no write.
         assert not one.due() and not one.current().dirty
     finally:
         event.remove(engine, "before_cursor_execute", explain)
     assert any("ix_mail_friend_work_due" in step for step in plans), plans
+    assert all("kind=?" in step for step in plans if "mail_friend_work" in step), plans
     assert any("ix_mail_friends_state" in step for step in plans), plans
     assert not any("SCAN mail_" in step or "TEMP B-TREE" in step for step in plans), plans
 
@@ -492,49 +487,39 @@ def test_comparison_rejects_unknown_marks_and_ambiguous_revisions(homes):
     assert invalid.value.code == Failure.PROTOCOL
 
 
-def test_stale_list_does_not_write_or_postpone_request_but_closed_name_waits_an_hour(homes):
+def test_stale_list_does_not_write_or_postpone_a_yes_but_a_closed_name_waits_an_hour(homes):
     from core.mail_exchange import _Round
 
-    one, _ = _two(homes)
-    turn = _Round(homes.use("One"))
-    previous = one.current()
-    one.add(homes.relay.keys["Two"], "bob", proposer="alice")
-    row, = one.due()
+    _, two = _ask(homes)
+    turn = _Round(homes.use("Two"))
+    previous = two.current()
+    two.add(homes.relay.keys["One"], "alice")
+    row, = two.due()
     statements = []
 
     def record(conn, cursor, sql, *args):
         statements.append(sql)
 
-    event.listen(one.store.engine, "before_cursor_execute", record)
+    event.listen(two.store.engine, "before_cursor_execute", record)
     try:
         turn.friends._send(row, previous)
     finally:
-        event.remove(one.store.engine, "before_cursor_execute", record)
+        event.remove(two.store.engine, "before_cursor_execute", record)
     assert all(statement.startswith("SELECT") for statement in statements)
-    assert one.due() == [row]
-    with one.store.engine.begin() as conn:
-        mail_names.close_mailbox(conn, "alice", homes.relay.now)
-    _next(homes, "One")
-    pending, = _rows(one, "request")
+    assert two.due() == [row]
+    with two.store.engine.begin() as conn:
+        mail_names.close_mailbox(conn, "bob", homes.relay.now)
+    sent = homes.relay.calls["send"]
+    _next(homes, "Two")
+    pending, = _rows(two, "yes")
     assert datetime.fromisoformat(pending.due_at) == homes.relay.now + timedelta(hours=1)
-    assert not homes.relay.calls["send"]
-
-
-def test_request_throttling_leaves_letters_available(homes):
-    one, _ = _two(homes)
-    server = homes.relay
-    server.override["send"] = 429, {"error": "rate_limited"}
-    server.retry = 86400
-    one.add(server.keys["Two"], "bob")
-    _next(homes, "One")
-    limits = homes.use("One").limits
-    assert limits.get("request", 0) > server.now.timestamp() and "send" not in limits
+    assert homes.relay.calls["send"] == sent
 
 
 @pytest.mark.parametrize("reason", ["key_changed", "mailbox_full", "notes_waiting"])
 def test_yes_backoff_and_collection_without_recent_mail(homes, reason):
-    _, two, entry = _ask(homes)
-    two.answer(entry, "agree")
+    _, two = _ask(homes)
+    two.add(homes.relay.keys["One"], "alice")
     server = homes.relay
     server.override["send"] = 409, {"error": reason}
     _next(homes, "Two")
@@ -545,21 +530,25 @@ def test_yes_backoff_and_collection_without_recent_mail(homes, reason):
         assert datetime.fromisoformat(row.due_at) == server.now + timedelta(hours=1)
 
 
-def test_declined_by_local_state_before_lookup(homes):
-    one, two = _two(homes)
-    one.add(homes.relay.keys["Two"], "missing")
-    _next(homes, "One")
+@pytest.mark.parametrize("blocked", [True, False])
+def test_declined_by_local_state_before_lookup(homes, blocked):
+    """A name that nobody has here: nothing comes of it but its number, and for that the directory is asked once whose the pair is."""
+    _, two = _two(homes)
+    if blocked:
+        with two.store.engine.begin() as conn:
+            mail_friends._put(conn, two.scope, "blocked", "One", dict(label="one", address="alice", name=None), mail._now())
+    older_asks(homes, to="missing")
     lookups = homes.relay.calls["lookup"]
-    _next(homes, "Two")
-    assert not _rows(two, "incoming") and not homes.relay.rows
-    assert homes.relay.calls["lookup"] == lookups
+    for _ in range(2):
+        _next(homes, "Two")
+    assert not _rows(two, "incoming") and not two.store.log() and not homes.relay.rows
+    assert homes.relay.calls["lookup"] == lookups + (not blocked)
 
 
 def test_new_request_replaces_expired_request_before_sweep_and_our_labels_never_become_friends(homes):
-    one, two = _two(homes)
+    _, two = _two(homes)
     server = homes.relay
-    request = one.add(server.keys["Two"], "bob")
-    _next(homes, "One")
+    request = older_asks(homes)
     row, = server.rows.values()
     value = parse_content(_content(homes, row), letter_id=request)
     peer = server.keys["One"]
@@ -576,19 +565,17 @@ def test_new_request_replaces_expired_request_before_sweep_and_our_labels_never_
         assert len(_rows(two, "incoming")) == 1
 
 
-def test_approved_new_friend_cannot_take_an_existing_alias(homes):
-    one, two = _two(homes)
+def test_a_new_contact_cannot_take_an_existing_alias(homes):
+    _, two = _two(homes)
     source = homes.relay.keys["One"]
     original = replace(source, instance_id="First")
     two.add(original, "first")
     with two.store.engine.begin() as conn:
-        conn.execute(friends.update().filter_by(instance_id="First").values(state="friend", label="renamed"))
-    request = one.add(homes.relay.keys["Two"], "bob")
-    _next(homes, "One")
-    row, = homes.relay.rows.values()
-    two.receive(source, parse_content(_content(homes, row), letter_id=request), False, homes.relay.keys["Two"].key_id)
-    two.answer(_rows(two, "incoming")[0].id, "agree")
-    assert homes.store("Two").preflight("ses_bob", Address("alice", source.label), "", "message")[1] == "First"
+        conn.execute(friends.update().filter_by(instance_id="First").values(label="renamed"))
+        assert not mail_friends.beside(conn, two.binding, source.label, "alice")  # Its name of before is no way to one more there.
+    with pytest.raises(MailError, match="already_friend"):
+        two.add(source, "alice", confirmed=True)
+    assert homes.store("Two").preflight("ses_bob", Address("first", source.label), "", "message")[1] == "First"
     with two.store.engine.connect() as conn:
         assert conn.scalar(select(mail_addresses.c.instance_id).filter_by(label=source.label)) == "First"
 

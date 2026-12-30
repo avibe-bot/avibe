@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react';
+import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { Ellipsis } from 'lucide-react';
@@ -9,7 +9,6 @@ import { useBots } from '@/context/BotsContext';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { agentDisplayLabel, backendDisplayLabel } from '@/lib/agentBackends';
 import { formatRelativeTime } from '@/lib/relativeTime';
-import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
 import { useSeenChat } from '@/lib/seenChats';
 import type { TopicRowData } from '@/lib/topicList/types';
@@ -17,18 +16,18 @@ import type { TopicRowData } from '@/lib/topicList/types';
 import { CONVERSATION_ROW_SURFACE_CLASS, formatRowSummary } from '../../../lib/conversationRowSummary';
 import { ConversationRowBody } from '../ConversationRowContent';
 import { SessionPinIndicator } from '../SessionPinIndicator';
-import { closeActiveSwipe, useCardSwipe, wasSwipeDismissedPointer } from '../useCardSwipe';
+import { closeActiveSwipe } from '../useCardSwipe';
 import { topicRowLeaveAction } from '../useEndTopic';
 import { RowSign } from './RowSign';
 import { TopicFace } from './TopicFace';
 import { TOPIC_ROW_SWIPE_WIDTH, TopicSwipeAction } from './TopicSwipeAction';
-import { swallowClickAfterLongPress } from './longPressGuard';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
+import type { TopicMark } from './useMarkTopic';
+import { useRowLongPress } from './useRowLongPress';
+import { useTopicRowSwipe } from './useTopicRowSwipe';
 
 export { TOPIC_LONG_PRESS_MS };
-/** Pointer travel threshold (px) that cancels a pending long press (scroll/drag). */
-const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 
 function useResponderName(topic: TopicRowData): string {
   const { botForHandle, displayName } = useBots();
@@ -115,6 +114,7 @@ export const TopicRow = memo(function TopicRow({
   unread,
   onMenu,
   onLeave,
+  onMark,
   onOpen,
   renaming = false,
   onRenameDone,
@@ -123,6 +123,7 @@ export const TopicRow = memo(function TopicRow({
   unread: number;
   onMenu?: TopicMenuHandler;
   onLeave?: (topic: TopicRowData) => void;
+  onMark?: (topic: TopicRowData, mark: TopicMark) => void;
   onOpen?: (topic: TopicRowData) => void;
   renaming?: boolean;
   onRenameDone?: () => void;
@@ -131,51 +132,25 @@ export const TopicRow = memo(function TopicRow({
   const responder = useResponderName(topic);
   const seen = useSeenChat(topic.id);
   const linkRef = useRef<HTMLAnchorElement | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const startRef = useRef<{ x: number; y: number } | null>(null);
-  const longPressFiredRef = useRef(false);
-  const scrollCleanupRef = useRef<(() => void) | null>(null);
-  const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic) : null;
-  const {
-    sliderRef,
-    actionRef,
-    open: swipeOpen,
-    dragging: swipeDragging,
-    close: closeSwipe,
-    cancel: cancelSwipe,
-    isOpenNow: isSwipeOpenNow,
-    row: swipeRow,
-  } = useCardSwipe({
-    end: leaveAction ? { mode: 'open', width: TOPIC_ROW_SWIPE_WIDTH } : null,
+  const { swipe, start, end, trigger: handleSwipeAction, focusRow } = useTopicRowSwipe({
+    topic,
+    unread,
+    width: TOPIC_ROW_SWIPE_WIDTH,
+    leaveAction,
+    onLeave,
+    onMark: renaming ? undefined : onMark,
+    rowRef: linkRef,
   });
-  useHoldTopicList(swipeOpen || swipeDragging);
+  const { sliderRef, actionRef, openSide: swipeSide, row: swipeRow } = swipe;
 
-  const cancelLongPress = useCallback(() => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    startRef.current = null;
-    scrollCleanupRef.current?.();
-    scrollCleanupRef.current = null;
-  }, []);
-
-  useEffect(() => {
-    if (swipeDragging || swipeOpen) {
-      cancelLongPress();
-    }
-  }, [cancelLongPress, swipeDragging, swipeOpen]);
-
-  useEffect(
-    () => () => {
-      cancelLongPress();
-      clickSwallowCleanupRef.current?.();
-      clickSwallowCleanupRef.current = null;
-    },
-    [cancelLongPress],
-  );
+  const longPress = useRowLongPress({
+    onLongPress: () => onMenu?.(topic, linkRef.current, 'sheet'),
+    enabled: !renaming && Boolean(onMenu),
+    pointer: 'any',
+    swipe,
+  });
 
   if (renaming) {
     return <TopicRowRenameEditor topic={topic} onDone={onRenameDone} />;
@@ -201,54 +176,8 @@ export const TopicRow = memo(function TopicRow({
     type: 'unit',
   }).format(ariaParts);
 
-  const handlePointerDown = (event: PointerEvent<HTMLAnchorElement>) => {
-    if (!onMenu) return;
-    if (event.button !== 0 && event.button !== undefined) return;
-    if (isSwipeOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
-    cancelLongPress();
-    longPressFiredRef.current = false;
-    startRef.current = { x: event.clientX, y: event.clientY };
-    selectNothingWhileHeld(event);
-
-    const onAnyScroll = () => cancelLongPress();
-    window.addEventListener('scroll', onAnyScroll, { capture: true, passive: true });
-    scrollCleanupRef.current = () => {
-      window.removeEventListener('scroll', onAnyScroll, { capture: true });
-    };
-
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      startRef.current = null;
-      scrollCleanupRef.current?.();
-      scrollCleanupRef.current = null;
-      longPressFiredRef.current = true;
-      cancelSwipe();
-      clickSwallowCleanupRef.current?.();
-      clickSwallowCleanupRef.current = swallowClickAfterLongPress();
-      try {
-        window.getSelection?.()?.removeAllRanges?.();
-      } catch {
-        // Ignore selection clearing errors in restricted environments.
-      }
-      onMenu(topic, linkRef.current, 'sheet');
-    }, TOPIC_LONG_PRESS_MS);
-  };
-
-  const handlePointerMove = (event: PointerEvent<HTMLAnchorElement>) => {
-    const start = startRef.current;
-    if (!start) return;
-    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > LONG_PRESS_MOVE_TOLERANCE_PX) {
-      cancelLongPress();
-    }
-  };
-
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (longPressFiredRef.current) {
-      longPressFiredRef.current = false;
-      event.preventDefault();
-      event.stopPropagation();
-      return;
-    }
+    if (longPress.consumeClick(event)) return;
     onOpen?.(topic);
   };
 
@@ -257,7 +186,7 @@ export const TopicRow = memo(function TopicRow({
     event.preventDefault();
     // Touch long press already opened the sheet via our timer; allow mouse/keyboard context menu
     // without double-firing when the long press just fired.
-    if (longPressFiredRef.current || timerRef.current !== null) return;
+    if (longPress.shouldIgnoreContextMenu()) return;
     closeActiveSwipe();
     onMenu(topic, linkRef.current, 'sheet');
   };
@@ -271,25 +200,21 @@ export const TopicRow = memo(function TopicRow({
     }
   };
 
-  const handleLeaveClick = () => {
-    if (!isSwipeOpenNow()) return;
-    closeSwipe();
-    onLeave?.(topic);
-  };
-
   return (
     <div
       data-flip-id={topic.id}
       {...swipeRow}
-      className={clsx('relative', leaveAction && 'touch-pan-y touch-pinch-zoom')}
+      className={clsx('relative', (start || end) && 'touch-pan-y touch-pinch-zoom')}
     >
-      {leaveAction && (
+      {(start || end) && (
         <TopicSwipeAction
           ref={actionRef}
           variant="phone"
-          action={leaveAction}
-          open={swipeOpen}
-          onTrigger={handleLeaveClick}
+          start={start}
+          end={end}
+          openSide={swipeSide}
+          onTrigger={handleSwipeAction}
+          onCoveredFocus={focusRow}
         />
       )}
       <div ref={sliderRef} data-swipe-slider="" className="relative flex items-center">
@@ -299,16 +224,13 @@ export const TopicRow = memo(function TopicRow({
           data-topic={topic.id}
           aria-label={ariaLabel}
           draggable={false}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={cancelLongPress}
-          onPointerCancel={cancelLongPress}
+          {...longPress.handlers}
           onClick={handleClick}
           onContextMenu={handleContextMenu}
           onKeyDown={handleKeyDown}
           className={clsx(
             CONVERSATION_ROW_SURFACE_CLASS,
-            'select-none [-webkit-touch-callout:none]',
+            'select-none [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
           )}
         >
           <ConversationRowBody

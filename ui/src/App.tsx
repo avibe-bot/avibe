@@ -25,7 +25,7 @@ import {
   ContactsPage,
   InboxPage,
   LazyAccessBlocked,
-  NewTopicPage,
+  RedirectNewTopic,
   PermissionsPage,
   preloadInitialRoute,
   ProjectsPage,
@@ -45,7 +45,6 @@ import {
   ContextRewriteSessionPickerPage,
   ContextRewritePage,
   SettingsVoiceboxPage,
-  SettingsTopicListPage,
   SettingsDiagnosticsPage,
   SettingsGeneralPage,
   SettingsLayout,
@@ -73,6 +72,7 @@ import { useInstanceAuthorization } from './context/InstanceAuthorizationContext
 import { BootSkeleton } from './components/BootSkeleton';
 import { BotsProvider } from './context/BotsProvider';
 import { BotHoldProvider } from './components/workbench/bots/BotHold';
+import { TodosProvider } from './components/workbench/todo/TodosProvider';
 import { ToastProvider } from './context/ToastProvider';
 import { ThemeProvider } from './context/ThemeProvider';
 import { VaultSandboxAppearanceBridge } from './components/VaultSandboxAppearanceBridge';
@@ -106,41 +106,42 @@ import { onPageReactivated } from './lib/pageActivity';
 // Apps layer pages are lazy: they share their chunk with the windowed app bodies
 // (registry.tsx) instead of being pulled into the main entry by these routes, so
 // the file browser / xterm code loads only when an app actually opens.
-const HealthLandingPage = lazy(() => import('./components/health/HealthRequest'));
-const AppsFileBrowserPage = lazy(() =>
-  withCopy('apps', () => import('./components/workbench/AppsFileBrowserPage')).then((m) => ({ default: m.AppsFileBrowserPage })),
+const HealthLandingPage = lazyPage(() => import('./components/health/HealthRequest').then((m) => m.default));
+const AppsFileBrowserPage = lazyPage(() =>
+  withCopy('apps', () => import('./components/workbench/AppsFileBrowserPage')).then((m) => m.AppsFileBrowserPage),
 );
-const AppsTerminalPage = lazy(() =>
-  withCopy('apps', () => import('./components/workbench/AppsTerminalPage')).then((m) => ({ default: m.AppsTerminalPage })),
+const AppsTerminalPage = lazyPage(() =>
+  withCopy('apps', () => import('./components/workbench/AppsTerminalPage')).then((m) => m.AppsTerminalPage),
 );
-const AppsEditorPage = lazy(() =>
-  withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => ({ default: m.AppsEditorPage })),
+const AppsEditorPage = lazyPage(() =>
+  withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => m.AppsEditorPage),
 );
 // The desktop pet window's page: its own small surface, outside the Workbench
 // shell. It sits behind AuthGuard's login and authorization gates, and is
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
 const PetPage = lazy(() => withCopy('pet', () => import('./pet/PetPage')).then((m) => ({ default: m.PetPage })));
-const PhoneAppPage = lazy(() => import('./components/apps/PhoneAppPage').then((m) => ({ default: m.PhoneAppPage })));
-const LibraryAppBody = lazy(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => ({ default: m.LibraryApp })));
-const ModelHubAppBody = lazy(() => import('./apps/ModelHubApp').then((m) => ({ default: m.ModelHubApp })));
+const PhoneAppPage = lazyPage(() => import('./components/apps/PhoneAppPage').then((m) => m.PhoneAppPage));
+const LibraryAppBody = lazyPage(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => m.LibraryApp));
+const ModelHubAppBody = lazyPage(() => import('./apps/ModelHubApp').then((m) => m.ModelHubApp));
 // The mobile full-screen Show Page route body. Lazy so the iframe frame + session
 // lookup load only when a pinned page is opened, not into the main entry.
-const ShowPageRoute = lazy(() =>
-  import('./components/apps/ShowPageRoute').then((m) => ({ default: m.ShowPageRoute })),
+const ShowPageRoute = lazyPage(() =>
+  import('./components/apps/ShowPageRoute').then((m) => m.ShowPageRoute),
 );
 // Settings → Models (Model Hub, L4). Lazy so its code + framer-motion Reorder
 // stay out of the main entry. The backend capability gate below must accept the
 // route before React renders this lazy component and requests its chunk.
 // Its copy is the Settings surface's (src/i18n/surfaceCopy.ts), which loads with it.
-const SettingsModelsPage = lazy(() =>
+const SettingsModelsPage = lazyPage(() =>
   withCopy('settings', () => import('./components/settings/models/SettingsModelsPage'))
-    .then((m) => ({ default: m.SettingsModelsPage })),
+    .then((m) => m.SettingsModelsPage),
 );
 import { ModelHubCapabilityGate } from './components/settings/models/ModelHubCapabilityGate';
 import { MODEL_HUB_SETTINGS_PATH } from './components/settings/models/modelHubRoutes';
 import { SETTINGS_LANDING_PATH } from './lib/adminNavigation';
 import { settingsOverlayOriginFromState, SETUP_VISIT_SETTINGS_PATHS } from './lib/settingsOverlay';
 import { isSetupComplete } from './lib/setupState';
+import { lazyPage } from './lib/lazyPage';
 import { isNativeShell, onNativePushOpened } from './lib/native';
 import { isIosDevice, isStandalonePwa } from './lib/platform';
 import { bootSessionGeneration, forgetBootSession, readBootSession, recordBootSession } from './lib/bootSession';
@@ -1266,7 +1267,7 @@ const settingsRoute = () => (
     />
     <Route
       path="experimental/topics"
-      element={<InstanceManageGate><SettingsTopicListPage /></InstanceManageGate>}
+      element={<Navigate to="/settings/experimental" replace />}
     />
   </Route>
 );
@@ -1304,7 +1305,7 @@ const WorkbenchRouteSurface = () => {
     <Route path="/vaults" element={<VaultsPage />} />
     <Route path="/projects" element={<ProjectsPage />} />
     <Route path="/archived" element={<ArchivedChatsPage />} />
-    <Route path="/topics/new" element={<NewTopicPage />} />
+    <Route path="/topics/new" element={<RedirectNewTopic />} />
     <Route path="/topics/:place" element={<TopicsPlacePage />} />
     <Route path="/more" element={<Navigate to="/" replace />} />
 
@@ -1411,7 +1412,9 @@ const router = createBrowserRouter(
           <AuthGuard>
             <BotsProvider>
               <BotHoldProvider>
-                <AppShell />
+                <TodosProvider>
+                  <AppShell />
+                </TodosProvider>
               </BotHoldProvider>
             </BotsProvider>
           </AuthGuard>

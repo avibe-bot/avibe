@@ -820,6 +820,90 @@ describe('ChatPage optimistic send', () => {
     expect(document.querySelector('[data-undelivered]')).toBeNull();
   }, 12_000);
 
+  // Owner, 2026-12-30: it queues, and he is not to notice.
+  it('keeps a message that met a Turn just ending in the chat, and never in the queue', async () => {
+    await openChat();
+    const { post, result } = send('one more thing');
+    const queued = serverRow(post, 'd1', { type: null as never, state: 'queued', next_turn: true });
+    const read = deferred<{ queued: WorkbenchMessage[] }>();
+    mocks.api.listSessionQueue.mockReturnValue(read.promise);
+    const strip = () => document.querySelector('[data-queue-batch]');
+    const inChat = () => rowsOf('one more thing').filter((row) => row !== null);
+    // Neither from the answer to the send, nor from the queue read after it.
+    await act(async () => post.reply.resolve(Response.json({ ...queued, queued: true }, { status: 202 })));
+    await act(async () => result);
+    expect([strip(), inChat().length]).toEqual([null, 1]);
+    await act(async () => read.resolve({ queued: [queued] }));
+    expect([strip(), inChat().length]).toEqual([null, 1]);
+    expect(document.querySelector('[data-undelivered]')).toBeNull();
+
+    // The next Turn has begun without it: now it waits, and the queue says so.
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [{ ...queued, next_turn: undefined }] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(strip()?.textContent).toContain('one more thing');
+    expect(inChat()).toHaveLength(0);
+  });
+
+  // The queue no longer lists it once the Turn has it, and its Message comes only when the Agent has begun.
+  it.each(['message', 'read'])('keeps such a message in its place until the chat shows it (%s), also on a page that did not send it', async (by) => {
+    await openChat();
+    const queued = message('d1', 'one more thing', { type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [queued] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    const inChat = () => rowsOf('one more thing').filter((row) => row !== null);
+    expect(inChat()).toHaveLength(1);
+    const place = inChat()[0];
+
+    const tail = deferred<unknown>();
+    mocks.api.listSessionMessages.mockReturnValue(tail.promise);
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(inChat()).toEqual([place]);
+
+    const taken = message('d1', 'one more thing', { type: 'user', author: 'user', source: 'user' });
+    if (by === 'message') act(() => mocks.events!.onMessageNew(taken));
+    else await act(async () => tail.resolve({ messages: [message('m1', 'earlier answer'), taken], next_before_id: null }));
+    expect(inChat()).toHaveLength(1);
+  });
+
+  it('shows two of them once when the Turn took them as one message, and the read of the chat failed', async () => {
+    await openChat();
+    const two = ['d1', 'd2'].map((id, index) => message(id, ['first of two', 'second of two'][index], {
+      type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true, metadata: { client_message_id: `c${id}` },
+    }));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: two });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    mocks.api.listSessionMessages.mockRejectedValue(new Error('Failed to fetch'));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    // Two reads of the queue land before the page has drawn once.
+    await act(async () => {
+      mocks.events!.onQueueUpdated({ session_id: SESSION });
+      mocks.events!.onQueueUpdated({ session_id: SESSION });
+    });
+    expect(screen.getAllByText('first of two')).toHaveLength(1);
+    expect(screen.getAllByText('second of two')).toHaveLength(1);
+    expect(document.querySelector('[data-message-id="d1"]')!.getAttribute('aria-busy')).toBe('true');
+
+    act(() => mocks.events!.onMessageNew(message('d1', 'first and second', {
+      type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'cd1', merged_delivery_ids: ['topic:d1', 'topic:d2'] },
+    })));
+    expect(screen.getByText('first and second')).toBeTruthy();
+    expect(document.querySelector('[data-message-id="d1"]')!.getAttribute('aria-busy')).toBeNull();
+    expect(screen.queryByText('first of two')).toBeNull();
+    expect(screen.queryByText('second of two')).toBeNull();
+  });
+
+  it('lets such a message go when the chat turns out not to have it', async () => {
+    await openChat();
+    const queued = message('d1', 'one more thing', { type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [queued] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    mocks.api.listSessionMessages.mockResolvedValue({ messages: [message('m1', 'earlier answer')], next_before_id: null });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    await waitFor(() => expect(screen.queryByText('one more thing')).toBeNull());
+  });
+
   it('leaves a Turn alone that started before the answer said that the message waits', async () => {
     await openChat();
     const { post, result } = send('while nobody is there');
@@ -959,6 +1043,9 @@ describe('ChatPage optimistic send', () => {
     expect((screen.getByRole('button', { name: 'No' }) as HTMLButtonElement).disabled).toBe(true);
     const [post] = posts;
     expect(post.body.metadata).toEqual({ quick_reply_for: 'm1', client_message_id: expect.any(String) });
+    // It quotes the message it stands on from the start. The instance makes that quote itself, so none is sent.
+    expect(answerRows('Yes')[0].querySelector('[data-message-quote]')?.textContent).toBe('Pick one');
+    expect(post.body).not.toHaveProperty('quote');
 
     await act(async () => post.reply.resolve(Response.json({ already_answered: true })));
 

@@ -495,6 +495,22 @@ class DiscordBot(BaseIMClient):
 
         return await self._fetch_channel(context.channel_id)
 
+    async def _outward_target(self, context: MessageContext):
+        """Where words and files go. A room that is addressed exactly is that one or none, never the channel above its thread."""
+        exact = (context.platform_specific or {}).get("exact_room")
+        target = await self._resolve_target(context, thread_strict=True) if exact else await self._resolve_target(context)
+        if target is None:
+            raise RoomNotBound("Discord channel not found") if exact else RuntimeError("Discord channel not found")
+        if exact:
+            if context.thread_id and str(target.parent_id) != context.channel_id:
+                raise RoomNotBound("Discord thread does not belong to the addressed channel")
+            if context.platform_specific.get("is_dm"):
+                if not isinstance(target, discord.DMChannel) or str(getattr(target.recipient, "id", "")) != context.user_id:
+                    raise RoomNotBound("Discord DM recipient mismatch")
+            elif not getattr(target, "guild", None) or not self._is_allowed_guild(str(target.guild.id)):
+                raise RoomNotBound("Discord guild unavailable")
+        return target
+
     def _extract_context_ids(self, channel: discord.abc.GuildChannel | discord.Thread) -> tuple[str, Optional[str]]:
         if isinstance(channel, discord.Thread):
             parent_id = str(channel.parent_id) if channel.parent_id else str(channel.id)
@@ -593,18 +609,7 @@ class DiscordBot(BaseIMClient):
         async def _impl() -> str:
             if not content:
                 raise ValueError("Discord send_message requires non-empty text")
-            exact = (context.platform_specific or {}).get("exact_room")
-            target = await self._resolve_target(context, thread_strict=True) if exact else await self._resolve_target(context)
-            if target is None:
-                raise RuntimeError("Discord channel not found")
-            if exact:
-                if context.thread_id and str(target.parent_id) != context.channel_id:
-                    raise RoomNotBound("Discord thread does not belong to the addressed channel")
-                if context.platform_specific.get("is_dm"):
-                    if not isinstance(target, discord.DMChannel) or str(getattr(target.recipient, "id", "")) != context.user_id:
-                        raise RoomNotBound("Discord DM recipient mismatch")
-                elif not getattr(target, "guild", None) or not self._is_allowed_guild(str(target.guild.id)):
-                    raise RoomNotBound("Discord guild unavailable")
+            target = await self._outward_target(context)
             # suppress_embeds at creation sets the persistent SUPPRESS_EMBEDS
             # flag, so later edit_message() content edits stay embed-free
             # without needing edit(suppress=True) (which requires Manage Messages).
@@ -845,9 +850,7 @@ class DiscordBot(BaseIMClient):
             with await attachment_stream(file_path, max_bytes=_MAX_UPLOAD_BYTES) as stream:
                 file_obj = discord.File(stream, filename=os.path.basename(file_path))
                 try:
-                    target = await self._resolve_target(context)
-                    if target is None:
-                        raise RuntimeError("Discord channel not found")
+                    target = await self._outward_target(context)
                     message = await target.send(file=file_obj)
                     return str(message.id)
                 finally:
@@ -1131,7 +1134,15 @@ class DiscordBot(BaseIMClient):
 
         mentioned_bot = bool(self.client.user and message.mentions and self.client.user in message.mentions)
 
-        auth_result = self.check_authorization(
+        normalized = content
+        if self.client.user:
+            bot_id = str(self.client.user.id)
+            normalized = content.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "").strip()
+        addressed = not bot_room or mentioned_bot or not self.settings_manager.get_require_mention(
+            channel_id, global_default=self.config.require_mention
+        )
+        auth_result = await self.authorize_message(
+            message_id=str(message.id), reply_thread=thread_id, stop_text=normalized if addressed else "",
             user_id=str(message.author.id),
             channel_id=channel_id,
             is_dm=is_dm,
@@ -1167,10 +1178,7 @@ class DiscordBot(BaseIMClient):
                 elif not message.mentions or (self.client.user and self.client.user not in message.mentions):
                     return
 
-        # Strip bot mention from content
-        if self.client.user:
-            bot_id = str(self.client.user.id)
-            content = content.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "").strip()
+        content = normalized
 
         allow_plain_bind = self.should_allow_plain_bind(
             user_id=str(message.author.id),

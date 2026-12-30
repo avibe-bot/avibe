@@ -5,11 +5,7 @@ export { FriendCardView, type FriendCardViewProps } from './FriendCardView';
 export { EditFriendDialog, type EditFriendDialogProps } from './EditFriendDialog';
 export { BlockedCardView, type BlockedCardViewProps } from './BlockedCardView';
 export { PartnerAddressesReadOnly, type PartnerAddressesReadOnlyProps } from './PartnerAddressesReadOnly';
-export { LettersListView, type LetterRow, type LettersListViewProps, type LettersTab } from './LettersListView';
-export { ExchangedLetterView, type ExchangedLetterViewProps } from './ExchangedLetterView';
-export { QuietLetterView, type QuietLetterViewProps } from './QuietLetterView';
-export { SentRequestCardView, type SentRequestCardViewProps } from './SentRequestCardView';
-export { FriendRequestsView, type FriendRequestsViewProps } from './FriendRequestsView';
+export { KeptInContacts, OwnQuestion, ProposedContact } from './ContactQuestions';
 export { AddFriendDialog, type AddFriendDialogProps } from './AddFriendDialog';
 export {
   buildPartnerListRows,
@@ -22,10 +18,9 @@ export {
 } from './contactsModel';
 export {
   buildBlockedRows,
-  buildFriendAndSentRows,
+  buildFriendRows,
   buildOutsideFriendRow,
   buildPartnerDealings,
-  buildSentRequestRow,
   daysUntilExpiry,
   daysUntilLocalDate,
   extractAvibeFromAddress,
@@ -37,7 +32,6 @@ export {
   resolvePartnerDisplayName,
   sanitizeDisplayText,
   sanitizeFriendNameInput,
-  sanitizeFriendNoteInput,
   sanitizeFriendRemarkInput,
   sanitizeSingleLineInput,
   sanitizeStrangerName,

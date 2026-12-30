@@ -471,10 +471,13 @@ _LINK_SUFFIX = (
     r"(?:\((?:<https?://[^>\n]+>|" + _PLAIN_URL + r"|" + _PLACEHOLDER_TARGET + r")\))?"
 )
 
+# Each blank between two tokens has ONE place in the expression. With two, a text that ends in anything else than a
+# button is tried in every combination: "---" and a line with 22 footnotes took 0.7 s, two more four times as long,
+# and every reply of every backend goes through here on the event loop.
 _BUTTON_BLOCK_RE = re.compile(
-    r"\n-{3,}\s*\n"  # --- separator line
-    r"((?:\s*(?:\[[^\]]+\]" + _LINK_SUFFIX + r"|<https?://[^|>\n]+\|[^>\n]+>)\s*(?:[|｜]\s*)?)+)"  # button tokens
-    r"\s*$",  # trailing whitespace / end of string
+    r"\n-{3,}[^\S\n]*\n"  # --- separator line
+    r"(\s*(?:(?:\[[^\]]+\]" + _LINK_SUFFIX + r"|<https?://[^|>\n]+\|[^>\n]+>)\s*(?:[|｜]\s*)?)+)"  # button tokens
+    r"$",  # end of string
 )
 
 # Compatibility form for replies that omit the ``---`` line. Keep this more
@@ -508,7 +511,7 @@ _BUTTON_TOKEN_RE = re.compile(
 # buttons only when an explicit separator or another unambiguous token is present.
 # (Detection matches the whole block instead of scanning for ``|``, which a URL
 # may itself contain.)
-_PLAIN_LINKS_ONLY_RE = re.compile(r"(?:\s*\[[^\]]+\]\(" + _PLAIN_URL + r"\)\s*)+")
+_PLAIN_LINKS_ONLY_RE = re.compile(r"\s*(?:\[[^\]]+\]\(" + _PLAIN_URL + r"\)\s*)+")
 _LINK_ONLY_BUTTON_ROW_RE = re.compile(
     r"\s*(?:\[[^\]\r\n]+\]\((?:<https?://[^>\r\n]+>|"
     + _PLAIN_URL
@@ -821,20 +824,118 @@ def strip_cut_controls(text: str) -> str:
     harmless words lost than a private one shown.
     """
     visible, markdown_mask = _strip_silent_blocks_with_mask(text)
-    cut = next((control for control in _CONTROL_RE.finditer(markdown_mask) if not control["whole"]), None)
-    cut = cut or _CUT_CONTROL_NAME_RE.search(markdown_mask)
+    cut = _cut_reply_control(markdown_mask)
     return visible[:cut.start()].rstrip() if cut else visible
+
+
+def _cut_reply_control(markdown_mask: str) -> re.Match[str] | None:
+    cut = next((control for control in _CONTROL_RE.finditer(markdown_mask) if not control["whole"]), None)
+    if cut:
+        return cut
+    # Only an interrupted name directly against a backtick can be an open
+    # inline example. A stray backtick never exempts attributes or private prose.
+    cut = _CUT_CONTROL_NAME_RE.search(markdown_mask)
+    if cut and cut.start() and markdown_mask[cut.start() - 1] == "`":
+        return None
+    return cut
+
+
+def resumed_control_cut(previous: str, resumed: str, *, interrupted: bool) -> tuple[int, str]:
+    """Return the private span length and a content-free parser checkpoint for another cut."""
+    if not any(name in previous.lower() for name in ("<si", "<en")):
+        return 0, ""
+    visible, mask, open_silent = _control_boundary(previous)
+    if open_silent:
+        end = _SILENT_CLOSE_RE.search(resumed)
+        # The request contains only visible prose. A fresh answer need not finish the
+        # hidden block. A new opener owns its own closer, never the previous cut's.
+        if _SILENT_OPEN_PREFIX_RE.search(resumed, 0, end.start() if end else len(resumed)):
+            return 0, ""
+        if not end:
+            # Only a completed answer can safely restart with unmarked prose.
+            return (len(resumed), "<silent>") if interrupted else (0, "")
+        return end.end(), ""
+    cut = _cut_reply_control(mask)
+    if cut and cut.group().lower().startswith(("<si", "<en")):
+        fragment = visible[cut.start():]
+        joined = fragment + resumed
+        name = "<silent" if fragment.lower().startswith("<si") else "<envelope"
+        if name.startswith(joined.lower()):
+            return (len(resumed), joined.lower()) if interrupted else (0, "")
+        if name == "<envelope":
+            if end := resumed_envelope_length(fragment, resumed):
+                return end, ""
+            if interrupted and (state := _unfinished_envelope(joined)):
+                return len(resumed), state
+            return 0, ""
+        # Complete openers belong to the block parser above. Only a cut
+        # before the opening angle closes can consume text from this response.
+        if ">" in fragment or not _SILENT_OPEN_PREFIX_RE.match(joined):
+            return 0, ""
+        angle = joined.find(">")
+        if angle < 0:
+            return (len(resumed), "<silent ") if interrupted else (0, "")
+        if close := _SILENT_CLOSE_RE.search(joined, angle + 1):
+            return close.end() - len(fragment), ""
+        return len(resumed), "<silent>"
+    return 0, ""
+
+
+def _unfinished_envelope(joined: str) -> str:
+    """Represent an unfinished opener by an equivalent prefix without any user data."""
+    if not re.match(r"<envelope(?=[ \t/])", joined, re.I):
+        return ""
+    # Skip completed attributes, including quoted angles. Keep only the grammar
+    # position of the last token, never the original attribute name or value.
+    rest = joined[len("<envelope"):]
+    attrs = re.match(r'(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"\r\n]*")*[ \t]*', rest)
+    tail = rest[attrs.end():]
+    if tail in ("", "/"):
+        return "<envelope " + tail
+    if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*(?:=(?:"[^"\r\n]*)?)?', tail):
+        if '"' in tail:
+            return '<envelope x="'
+        return "<envelope x=" if tail.endswith("=") else "<envelope x"
+    return ""
+
+
+def split_cut_envelope(text: str) -> tuple[str, str] | None:
+    """Separate a trailing, interrupted envelope from the prose that preceded it."""
+    visible, markdown_mask = _strip_silent_blocks_with_mask(text)
+    cut = _cut_reply_control(markdown_mask)
+    if cut and cut.group().lower().startswith("<en"):
+        return visible[:cut.start()], visible[cut.start():]
+    return None
+
+
+def resumed_envelope_length(fragment: str, resumed: str) -> int:
+    """How much of a resumed reply belongs to the proven, previously cut envelope."""
+    match = _CONTROL_RE.match(fragment + resumed)
+    if match is None or not match["whole"] or match.end() <= len(fragment):
+        return 0
+    end = match.end() - len(fragment)
+    if after := re.match(r"[ \t]*(?:\r\n|\n)", resumed[end:]):
+        end += after.end()
+    return end
 
 
 def _strip_silent_blocks_with_mask(text: str) -> Tuple[str, str]:
     """Remove controls and retain the original Markdown eligibility mask."""
+    visible, mask, _ = _control_boundary(text)
+    return visible, mask
+
+
+def _control_boundary(text: str) -> tuple[str, str, bool]:
+    """Remove silent spans from both sources before looking for a trailing control."""
     ranges, markdown_mask = _reply_markdown_source(text)
     if not ranges:
-        return text, markdown_mask
-
+        return text, markdown_mask, False
+    start, end = ranges[-1]
+    open_silent = end == len(text) and not _SILENT_CLOSE_RE.search(text, text.index(">", start) + 1)
     cleaned = _remove_ranges(text, ranges)
     cleaned_mask = _remove_ranges(markdown_mask, ranges)
-    return _trim_blank_boundary_lines_with_mask(cleaned, cleaned_mask)
+    visible, mask = _trim_blank_boundary_lines_with_mask(cleaned, cleaned_mask)
+    return visible, mask, open_silent
 
 
 def _reply_markdown_source(text: str) -> Tuple[List[Tuple[int, int]], str]:
@@ -2353,6 +2454,12 @@ def _raw_html_end(
         return None
     match = HTML_TAG_RE.match(text[start:closer])
     return closer if match is not None and match.end() == closer - start else None
+
+
+def button_block(text: str) -> str:
+    """The block behind a ``---`` line that a text ends with, as it stands there; empty without one."""
+    match = _BUTTON_BLOCK_RE.search(text) if "\n---" in text else None
+    return match.group() if match else ""
 
 
 def _extract_buttons(

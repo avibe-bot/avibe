@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -872,6 +872,36 @@ describe('ArchivedChatsRow via limit=0', () => {
     await waitFor(() => expect(screen.getByText('已归档 · 11')).toBeTruthy());
   });
 
+  it('keeps a stable zero-height FlipList slot when flipId is set, drawing nothing at 0 and populating in place at >0', () => {
+    const view = render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/projects']}>
+          <ArchivedChatsRow variant="sidebar" count={0} flipId="archived" />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const slot = document.querySelector<HTMLElement>('[data-flip-id="archived"]');
+    expect(slot).toBeTruthy();
+    expect(slot?.getAttribute('aria-hidden')).toBe('true');
+    expect(slot?.className).toContain('h-0');
+    expect(document.querySelector('[data-archived-entry]')).toBeNull();
+
+    view.rerender(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/projects']}>
+          <ArchivedChatsRow variant="sidebar" count={2} flipId="archived" />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    // Same DOM element stays mounted so an in-flight FlipList glide is never interrupted.
+    expect(document.querySelector('[data-flip-id="archived"]')).toBe(slot);
+    expect(slot?.getAttribute('aria-hidden')).toBeNull();
+    expect(slot?.className).not.toContain('h-0');
+    expect(screen.getByText('已归档 · 2')).toBeTruthy();
+  });
+
   it('Finding 11: keeps the last confirmed count when a later re-read fails, while clearing on authorization change', async () => {
     let handlers: WorkbenchEventHandlers | null = null;
     const listArchivedChats = vi
@@ -1357,7 +1387,7 @@ describe('ArchivedChatsPage (/archived)', () => {
     }
   });
 
-  it('Finding 8b: preserves the loaded row count across reconnect/archive reloads instead of cutting back to 30', async () => {
+  it('Finding 8b: skips redundant initial onConnected fetch, preserves loaded count on reconnect, and windows rows', async () => {
     let handlers: WorkbenchEventHandlers | null = null;
     const makeBatch = (prefix: string, count: number) =>
       Array.from({ length: count }, (_, i) => row({ id: `${prefix}_${i}`, title: `${prefix} ${i}` }));
@@ -1371,7 +1401,7 @@ describe('ArchivedChatsPage (/archived)', () => {
       .mockResolvedValueOnce({ total: 60, rows: page1, next: 'c2' })
       // Manual loadMore page 2 -> 60 rows loaded
       .mockResolvedValueOnce({ total: 60, rows: page2, next: null })
-      // Reconnect reload must fetch BOTH page 1 and page 2 to preserve 60 rows
+      // True reconnect reload batches up to 60 in one call (or follows cursor if capped at 30)
       .mockResolvedValueOnce({ total: 60, rows: page1, next: 'c2' })
       .mockResolvedValueOnce({ total: 60, rows: page2, next: null });
 
@@ -1394,16 +1424,24 @@ describe('ArchivedChatsPage (/archived)', () => {
     );
 
     await waitFor(() => expect(screen.getByText('p1 0')).toBeTruthy());
-    fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
-    await waitFor(() => expect(screen.getByText('p2 29')).toBeTruthy());
-    expect(document.querySelectorAll('[data-archived-row]').length).toBe(60);
+    // Cold-load SSE: initial state is 'connecting', so the first onConnected does NOT double-fetch.
+    await act(async () => {
+      handlers?.onConnectionState?.('connecting');
+      handlers?.onConnected?.();
+    });
+    expect(listArchivedChats).toHaveBeenCalledTimes(1);
 
+    fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+    await waitFor(() => expect(document.querySelector('[data-archived-loaded]')?.getAttribute('data-archived-loaded')).toBe('60'));
+    // Windowing keeps mounted DOM rows bounded while all 60 rows remain loaded.
+    expect(document.querySelectorAll('[data-archived-row]').length).toBeLessThan(60);
+
+    // Second onConnected (true reconnect) preserves all 60 loaded rows.
     await act(async () => {
       handlers?.onConnected?.();
     });
     await waitFor(() => expect(listArchivedChats).toHaveBeenCalledTimes(4));
-    expect(document.querySelectorAll('[data-archived-row]').length).toBe(60);
-    expect(screen.getByText('p2 29')).toBeTruthy();
+    expect(document.querySelector('[data-archived-loaded]')?.getAttribute('data-archived-loaded')).toBe('60');
   });
 
   it('Finding 12: a page read begun before a restored event does not bring the restored row back', async () => {
@@ -1488,16 +1526,18 @@ describe('ArchivedChatsPage (/archived)', () => {
         </I18nextProvider>,
       );
 
-      // Initial mount must fetch both pages (60 rows) and restore scrollTop to 1200
-      // synchronously when those rows commit (before paint and before passive effects).
+      // Initial mount must fetch both pages (60 rows), restore scrollTop to 1200
+      // synchronously when those rows commit, and window around the restored offset.
       let scrollWhenRowsLanded: number | null = null;
       await waitFor(() => {
-        expect(screen.getByText('ret2 29')).toBeTruthy();
+        expect(document.querySelector('[data-archived-loaded]')?.getAttribute('data-archived-loaded')).toBe('60');
         scrollWhenRowsLanded ??= scroller.scrollTop;
       });
-      expect(document.querySelectorAll('[data-archived-row]').length).toBe(60);
       expect(scrollWhenRowsLanded).toBe(1200);
       expect(scroller.scrollTop).toBe(1200);
+      // Row near scrollTop 1200 (index ~20 at 58px stride) is mounted while far rows are windowed out.
+      expect(screen.getByText('ret1 20')).toBeTruthy();
+      expect(document.querySelectorAll('[data-archived-row]').length).toBeLessThan(60);
     } finally {
       scroller.remove();
       clearMobileProjectsListSnapshot();
@@ -1537,12 +1577,18 @@ describe('ArchivedChatsPage (/archived)', () => {
     );
 
     await waitFor(() => expect(screen.getByText('初始一')).toBeTruthy());
+    // Cold-load SSE ('connecting' -> first onConnected) does not trigger a duplicate fetch.
+    await act(async () => {
+      handlers?.onConnectionState?.('connecting');
+      handlers?.onConnected?.();
+    });
+    expect(listArchivedChats).toHaveBeenCalledTimes(1);
 
     // Start loadMore on old cursor.
     fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
     expect(listArchivedChats).toHaveBeenCalledTimes(2);
 
-    // Reconnect re-read begins while loadMore is in flight -> Load more becomes disabled and cannot fire again.
+    // True reconnect (second onConnected) begins while loadMore is in flight -> Load more becomes disabled.
     await act(async () => {
       handlers?.onConnected?.();
     });
@@ -1622,6 +1668,406 @@ describe('ArchivedChatsPage (/archived)', () => {
     } finally {
       shell.remove();
       window.IntersectionObserver = OrigIO;
+    }
+  });
+
+  it('renders wide Vaults/Skills desktop frame with header count, 4-column single-line rows, and server-paged search states', async () => {
+    clearMobileProjectsListSnapshot();
+    const origMatchMedia = window.matchMedia;
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('min-width: 768px'),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+
+    const productBot: Bot = {
+      handle: 'product',
+      display_name: '产品伙伴',
+      role: 'Product',
+      avatar: { kind: 'preset', value: 'bot-a' },
+      is_main: false,
+      session_id: 'ses_product',
+      agent_name: 'vibey',
+      hide_details: false,
+    };
+    const botsState: BotsState = {
+      enabled: true,
+      canManage: true,
+      bots: [productBot],
+      loaded: true,
+      listed: true,
+      mainBot: null,
+      limit: null,
+      atLimit: false,
+      statusBySession: {},
+      botForSession: () => undefined,
+      botForAgent: () => undefined,
+      botForHandle: (h) => (h === 'product' ? productBot : undefined),
+      displayName: (b) => b.display_name || b.handle,
+      afterWrite: async () => undefined,
+      holdOrder: () => () => undefined,
+      setHideDetails: async () => false,
+      openProfile: () => undefined,
+      profileRequest: null,
+      closeProfile: () => undefined,
+    };
+
+    const listArchivedChats = vi.fn(async (params?: { q?: string | null }) => {
+      const q = params?.q?.trim() ?? '';
+      if (!q) {
+        return {
+          total: 2,
+          rows: [
+            row({ id: 'top_1', title: '发布节奏复盘', partner: 'product', project_name: 'Avibe Core', restorable: true }),
+            row({ id: 'ses_2', title: '旧版本迁移方案', partner: null, project_name: 'Legacy', restorable: false }),
+          ],
+          next: null,
+        };
+      }
+      if (q === '产品伙伴') {
+        return {
+          total: 1,
+          rows: [row({ id: 'top_1', title: '发布节奏复盘', partner: 'product', project_name: 'Avibe Core', restorable: true })],
+          next: null,
+        };
+      }
+      if (q === 'error-case') {
+        throw new Error('server down');
+      }
+      return { total: 0, rows: [], next: null };
+    });
+
+    const api = {
+      listArchivedChats,
+      connectWorkbenchEvents: vi.fn(() => () => undefined),
+    } as unknown as ApiContextType;
+
+    try {
+      const view = render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <ApiContext.Provider value={api}>
+            <BotsContext.Provider value={botsState}>
+              <MemoryRouter initialEntries={['/archived']}>
+                <Routes>
+                  <Route path="/archived" element={<ArchivedChatsPage />} />
+                  <Route path="/chat/:id" element={<div data-testid="opened-chat">chat</div>} />
+                </Routes>
+              </MemoryRouter>
+            </BotsContext.Provider>
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+
+      // Desktop WorkbenchPageHeader renders h1 + count subtitle inside max-w-[1200px].
+      await waitFor(() => expect(screen.getByRole('heading', { level: 1, name: '已归档' })).toBeTruthy());
+      expect(screen.getByText('共 2 条')).toBeTruthy();
+      expect(document.querySelector('[data-archived-page]')?.className).toContain('max-w-[1200px]');
+      expect(screen.getByText('产品伙伴 · Avibe Core')).toBeTruthy();
+      expect(document.querySelector('[data-archived-restore="top_1"]')).toBeTruthy();
+      expect(document.querySelector('[data-archived-restore="ses_2"]')).toBeNull();
+
+      // Search by partner name (Enter submits immediately) -> updates count and list.
+      const input = screen.getByRole('textbox', { name: '搜索已归档会话' });
+      fireEvent.change(input, { target: { value: '产品伙伴' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await waitFor(() => expect(screen.getByText('找到 1 条')).toBeTruthy());
+      expect(screen.queryByText('旧版本迁移方案')).toBeNull();
+      expect(listArchivedChats).toHaveBeenLastCalledWith({
+        limit: 30,
+        q: '产品伙伴',
+        cache: false,
+        handleError: false,
+      });
+
+      // Nothing found state offers Clear search button.
+      fireEvent.change(input, { target: { value: '无匹配' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await waitFor(() => expect(screen.getByText('没有找到匹配的已归档会话。')).toBeTruthy());
+      expect(screen.getByText('找到 0 条')).toBeTruthy();
+
+      // Search error state clears stale rows and shows Retry.
+      fireEvent.change(input, { target: { value: 'error-case' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await waitFor(() => expect(screen.getByRole('button', { name: '加载失败，点击重试' })).toBeTruthy());
+      expect(screen.queryByText('没有找到匹配的已归档会话。')).toBeNull();
+
+      // Clearing search returns to the full archived list.
+      fireEvent.change(input, { target: { value: '' } });
+      await waitFor(() => expect(screen.getByText('共 2 条')).toBeTruthy());
+      expect(screen.getByText('旧版本迁移方案')).toBeTruthy();
+
+      // Opening a topic while searching saves the query and Back restores it.
+      fireEvent.change(input, { target: { value: '产品伙伴' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await waitFor(() => expect(screen.getByText('找到 1 条')).toBeTruthy());
+      fireEvent.click(screen.getByText('发布节奏复盘'));
+      await waitFor(() => expect(screen.getByTestId('opened-chat')).toBeTruthy());
+      view.unmount();
+
+      // Re-mount /archived without URL query -> remembered query is restored cleanly.
+      render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <ApiContext.Provider value={api}>
+            <BotsContext.Provider value={botsState}>
+              <MemoryRouter initialEntries={['/archived']}>
+                <ArchivedChatsPage />
+              </MemoryRouter>
+            </BotsContext.Provider>
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+      await waitFor(() => expect(screen.getByText('找到 1 条')).toBeTruthy());
+      expect((screen.getByRole('textbox', { name: '搜索已归档会话' }) as HTMLInputElement).value).toBe('产品伙伴');
+    } finally {
+      window.matchMedia = origMatchMedia;
+      clearMobileProjectsListSnapshot();
+    }
+  });
+
+  it('windows a 200-row list to a bounded set of mounted DOM rows and slides the window on scroll', async () => {
+    clearMobileProjectsListSnapshot();
+    const scroller = document.createElement('div');
+    scroller.id = 'app-shell-scroll';
+    scroller.scrollTop = 0;
+    document.body.appendChild(scroller);
+
+    const manyRows = Array.from({ length: 200 }, (_, i) => row({ id: `row_${i}`, title: `归档项 ${i}` }));
+    const api = {
+      listArchivedChats: vi.fn().mockResolvedValue({ total: 200, rows: manyRows, next: null }),
+      connectWorkbenchEvents: vi.fn(() => () => undefined),
+    } as unknown as ApiContextType;
+
+    try {
+      render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <ApiContext.Provider value={api}>
+            <MemoryRouter initialEntries={['/archived']}>
+              <ArchivedChatsPage />
+            </MemoryRouter>
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+
+      await waitFor(() => expect(screen.getByText('归档项 0')).toBeTruthy());
+      expect(document.querySelector('[data-archived-loaded]')?.getAttribute('data-archived-loaded')).toBe('200');
+      const mountedAtTop = document.querySelectorAll('[data-archived-row]').length;
+      expect(mountedAtTop).toBeGreaterThan(10);
+      expect(mountedAtTop).toBeLessThan(50);
+      expect(screen.queryByText('归档项 150')).toBeNull();
+      expect(document.querySelector('[data-archived-spacer="bottom"]')).toBeTruthy();
+
+      // Scroll down to row 150 (~8700px at 58px stride): row 150 mounts and row 0 unmounts.
+      scroller.scrollTop = 150 * 58;
+      await act(async () => {
+        scroller.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => window.requestAnimationFrame(() => r(undefined)));
+      });
+      await waitFor(() => expect(screen.getByText('归档项 150')).toBeTruthy());
+      expect(screen.queryByText('归档项 0')).toBeNull();
+      expect(document.querySelector('[data-archived-spacer="top"]')).toBeTruthy();
+      expect(document.querySelectorAll('[data-archived-row]').length).toBeLessThan(55);
+    } finally {
+      scroller.remove();
+      clearMobileProjectsListSnapshot();
+    }
+  });
+
+  it('handles narrow desktop folding, single-decrement header count, search transitions without false empty/white card, focus across 30->60 & scroll, IME blur, removed partner_name, and already-connected SSE reconnect', async () => {
+    clearMobileProjectsListSnapshot();
+    const origMatchMedia = window.matchMedia;
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('min-width: 768px'),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    let pageWidth = 440;
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.hasAttribute('data-archived-page') ? pageWidth : 0;
+      },
+    });
+
+    let handlers: WorkbenchEventHandlers | null = null;
+    let resolvePendingSearch: ((val: { total: number; rows: ArchivedChatRow[]; next: null }) => void) | null = null;
+    let rejectPendingSearch: ((err: Error) => void) | null = null;
+    const makeBatch = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) =>
+        row({
+          id: `${prefix}_${i}`,
+          title: `${prefix} ${i}`,
+          partner: i === 0 ? 'retired_bot' : null,
+          partner_name: i === 0 ? '调研伙伴' : null,
+          project_name: i === 0 ? null : 'Avibe Core',
+          restorable: true,
+        }),
+      );
+    const batch1 = makeBatch('b1', 30);
+    const batch2 = makeBatch('b2', 30);
+
+    let serverTotal = 60;
+    const listArchivedChats = vi.fn(async (params?: { cursor?: string | null; q?: string | null }) => {
+      const q = params?.q?.trim() ?? '';
+      if (q === 'empty') return { total: 0, rows: [], next: null };
+      if (q === 'slow' || q === 'slow2') {
+        return new Promise<{ total: number; rows: ArchivedChatRow[]; next: null }>((resolve, reject) => {
+          resolvePendingSearch = resolve;
+          rejectPendingSearch = reject;
+        });
+      }
+      if (q === '中文合成') {
+        return { total: 1, rows: [row({ id: 'ime_1', title: '中文合成命中', restorable: true })], next: null };
+      }
+      if (params?.cursor === 'c2') return { total: serverTotal, rows: batch2, next: null };
+      return { total: serverTotal, rows: batch1, next: 'c2' };
+    });
+    const restoreSession = vi.fn(async () => {
+      serverTotal -= 1;
+      return { session: { id: 'b1_1', status: 'active' } };
+    });
+    const api = {
+      listArchivedChats,
+      restoreSession,
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+
+    const emptyBots: BotsState = {
+      enabled: true,
+      canManage: true,
+      bots: [],
+      loaded: true,
+      listed: true,
+      mainBot: null,
+      limit: null,
+      atLimit: false,
+      statusBySession: {},
+      botForSession: () => undefined,
+      botForAgent: () => undefined,
+      botForHandle: () => undefined,
+      displayName: (b) => b.display_name || b.handle,
+      afterWrite: async () => undefined,
+      holdOrder: () => () => undefined,
+      setHideDetails: async () => false,
+      openProfile: () => undefined,
+      profileRequest: null,
+      closeProfile: () => undefined,
+    };
+
+    try {
+      const view = render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <ApiContext.Provider value={api}>
+            <BotsContext.Provider value={emptyBots}>
+              <MemoryRouter initialEntries={['/archived']}>
+                <Link to="/archived">侧边栏已归档</Link>
+                <ArchivedChatsPage />
+              </MemoryRouter>
+            </BotsContext.Provider>
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+
+      await waitFor(() => expect(screen.getByText('b1 0')).toBeTruthy());
+      // 1. Narrow desktop (440px content width): folds to compact two-line layout so titles keep full width.
+      expect(document.querySelector('[data-archived-layout]')?.getAttribute('data-archived-layout')).toBe('compact');
+      // Removed partner with known partner_name displays quiet muted name with no face.
+      const retiredLink = document.querySelector<HTMLElement>('[data-archived-row="b1_0"]')!;
+      expect(retiredLink.textContent).toContain('调研伙伴');
+      expect(retiredLink.querySelector('img, svg')).toBeNull();
+      expect(screen.getByText('共 60 条')).toBeTruthy();
+
+      // 2. Already-connected shared SSE stream: first onConnected is a real reconnect and MUST reconcile.
+      await act(async () => {
+        handlers?.onConnectionState?.('connected');
+      });
+      const callsBeforeGap = listArchivedChats.mock.calls.length;
+      await act(async () => {
+        handlers?.onConnected?.();
+      });
+      await waitFor(() => expect(listArchivedChats.mock.calls.length).toBeGreaterThan(callsBeforeGap));
+
+      // 3. Bring back + SSE restored for the same row decrements header count exactly once (60 -> 59).
+      fireEvent.click(document.querySelector('[data-archived-restore="b1_1"]')!);
+      await act(async () => {
+        handlers?.onSessionActivity?.({ session_id: 'b1_1', scope_id: null, event: 'restored' });
+      });
+      await waitFor(() => expect(screen.getByText('共 59 条')).toBeTruthy());
+
+      // 4. Keyboard focus on row 5 survives 30 -> 60 windowing transition without falling to body.
+      const row5 = document.querySelector<HTMLElement>('[data-archived-row="b1_5"]')!;
+      row5.focus();
+      expect(document.activeElement).toBe(row5);
+      fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+      await waitFor(() => expect(document.querySelector('[data-archived-loaded]')?.getAttribute('data-archived-loaded')).toBe('59'));
+      expect(document.activeElement).toBe(row5);
+
+      // 5. While a new search is in flight, count keeps settled wording (never "找到 59 条");
+      //    after failing, starting another search shows skeleton (never blank white card).
+      const input = screen.getByRole('textbox', { name: '搜索已归档会话' });
+      fireEvent.change(input, { target: { value: 'slow' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(screen.queryByText('找到 59 条')).toBeNull();
+      expect(screen.getByText('共 59 条')).toBeTruthy();
+
+      await act(async () => {
+        rejectPendingSearch?.(new Error('boom'));
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(screen.getByRole('button', { name: '加载失败，点击重试' })).toBeTruthy());
+
+      // Starting a new search from failed state shows loading skeleton, not empty white card.
+      fireEvent.change(input, { target: { value: 'slow2' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(document.querySelector('[aria-busy="true"]')).toBeTruthy();
+
+      // Resolving to nothing found, then clearing search shows skeleton (never "没有已归档的会话。").
+      await act(async () => {
+        resolvePendingSearch?.({ total: 0, rows: [], next: null });
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(screen.getByText('没有找到匹配的已归档会话。')).toBeTruthy());
+      // Make next unfiltered fetch stay pending briefly to verify skeleton replaces empty state.
+      listArchivedChats.mockImplementationOnce(() => new Promise(() => {}));
+      fireEvent.click(screen.getAllByRole('button', { name: '清空搜索' })[1]);
+      expect(screen.queryByText('没有已归档的会话。')).toBeNull();
+      expect(document.querySelector('[aria-busy="true"]')).toBeTruthy();
+
+      // 6. IME composition end on blur commits the newly composed value in the same event.
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: '中文合成' } });
+      fireEvent.blur(input);
+      await waitFor(() => expect(screen.getByText('中文合成命中')).toBeTruthy());
+
+      // 7. Clicking the sidebar Archived link (`/archived`) clears active `?q=` search and reloads unfiltered.
+      fireEvent.click(screen.getByRole('link', { name: '侧边栏已归档' }));
+      await waitFor(() => expect((input as HTMLInputElement).value).toBe(''));
+      await waitFor(() => expect(screen.getByText('b1 0')).toBeTruthy());
+
+      // Switching container width >= 680 activates wide 4-column layout.
+      pageWidth = 960;
+      view.unmount();
+      render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <ApiContext.Provider value={api}>
+            <BotsContext.Provider value={emptyBots}>
+              <MemoryRouter initialEntries={['/archived']}>
+                <ArchivedChatsPage />
+              </MemoryRouter>
+            </BotsContext.Provider>
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+      await waitFor(() => expect(document.querySelector('[data-archived-layout]')?.getAttribute('data-archived-layout')).toBe('wide'));
+    } finally {
+      window.matchMedia = origMatchMedia;
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      clearMobileProjectsListSnapshot();
     }
   });
 });

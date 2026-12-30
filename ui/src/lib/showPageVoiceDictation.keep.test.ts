@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import { ShowPageVoiceDictation, type ShowPageVoiceDictationInput } from './showPageVoiceDictation';
-import { VOICE_LEVEL_INTERVAL_MS, type VoiceRecordingPipelineOptions } from './voiceRecording';
+import { isVoiceCaptureActive, VOICE_LEVEL_INTERVAL_MS, type VoiceRecordingPipelineOptions } from './voiceRecording';
 import type { VoiceRealtimeOptions } from './voiceRealtime';
 import { deleteVoiceTake, isVoiceTakeLive, readVoiceTakeAudio, readVoiceTakes } from './voiceTakeStore';
 import { finalizeVoiceDictation, VoiceTranscriptionError } from './voiceTranscription';
@@ -102,6 +102,79 @@ afterEach(async () => {
 });
 
 describe('ShowPageVoiceDictation keeps its take', () => {
+  it('shelves a cancelled take in memory alone, asks nothing of the network, and transcribes it when taken back', async () => {
+    setLocalSnapshotPrincipal('local');
+    const finalize = vi.fn(async () => ({ text: 'every word', cleanup: 'success' as const }));
+    const take = harness({ finalize, stopOnFinish: false });
+    await take.dictation.start();
+    take.pipeline().onSegment(new Blob(['minute'], { type: 'audio/wav' }), { durationMs: 60_000, final: false });
+    await vi.waitFor(async () => expect(await readVoiceTakes('ses_a')).toHaveLength(1));
+
+    take.dictation.shelve();
+    expect(take.finish).toHaveBeenCalledTimes(1);
+    expect(take.realtimeAbort).toHaveBeenCalled();
+    // Taken back before the capture wrote its last audio: it waits for that audio.
+    expect(take.dictation.unshelve()).toBe(true);
+    const words = take.dictation.done;
+    await idle();
+    expect(finalize).not.toHaveBeenCalled();
+    expect(take.enqueued).toEqual([]);
+    expect(await readVoiceTakes()).toEqual([]);
+
+    take.stop();
+    await expect(words).resolves.toBe('every word');
+    expect(finalize).toHaveBeenCalledTimes(1);
+    const [segments] = finalize.mock.calls[0] as unknown as [{ sequence: number; final: boolean }[]];
+    expect(segments.map(({ sequence, final }) => [sequence, final])).toEqual([[0, false], [1, true]]);
+    await idle();
+    expect(await readVoiceTakes()).toEqual([]);
+  });
+
+  it('stops the uploads of a take whose live recognition had failed once it is shelved', async () => {
+    let signal: AbortSignal | undefined;
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '' }, {
+      getUserMedia: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+      createRealtime: () => ({ start: async () => undefined, sendPcm: () => true, finish: vi.fn(), abort: vi.fn() }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn() }),
+      createQueue: (options) => {
+        signal = options.signal;
+        return { enqueue: async () => undefined };
+      },
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    expect(signal?.aborted).toBe(false);
+    dictation.shelve();
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it('frees the microphone when shelved, and closes at once when the reader stops waiting for a capture that never ends', async () => {
+    setLocalSnapshotPrincipal('local');
+    const take = harness({ stopOnFinish: false });
+    await take.dictation.start();
+    expect(isVoiceCaptureActive()).toBe(true);
+    take.dictation.shelve();
+    expect(isVoiceCaptureActive()).toBe(false);
+    expect(take.dictation.unshelve()).toBe(true);
+    await expect(take.dictation.setAside()).resolves.toBe(false);
+    expect(take.pipelineAbort).toHaveBeenCalled();
+    await expect(take.dictation.done).rejects.toMatchObject({ code: 'cancelled' });
+  });
+
+  it('throws a shelved take away without sending any of it', async () => {
+    setLocalSnapshotPrincipal('local');
+    const finalize = vi.fn();
+    const take = harness({ finalize });
+    await take.dictation.start();
+    take.dictation.shelve();
+    await idle();
+    take.dictation.abort();
+    await expect(take.dictation.done).rejects.toMatchObject({ code: 'cancelled' });
+    expect(take.dictation.unshelve()).toBe(false);
+    expect(finalize).not.toHaveBeenCalled();
+    expect(take.enqueued).toEqual([]);
+  });
+
   it('stores each segment as it is recorded, keeps the text until it lands, then forgets it', async () => {
     setLocalSnapshotPrincipal('local');
     const take = harness();
@@ -209,6 +282,18 @@ describe('ShowPageVoiceDictation set aside', () => {
     take.dictation.abort();
     await idle();
     expect(await readVoiceTakes('ses_a')).toHaveLength(1);
+    // Retargeting after setAside() moves the persisted take onto the adopted session without
+    // losing its setAside flag or audio.
+    take.dictation.retarget('ses_adopted');
+    await vi.waitFor(async () => {
+      expect(await readVoiceTakes('ses_a')).toEqual([]);
+      expect((await readVoiceTakes('ses_adopted'))[0]).toMatchObject({
+        id: 'kept-take',
+        target: 'ses_adopted',
+        status: 'pending',
+        setAside: true,
+      });
+    });
   });
 
   it.each([

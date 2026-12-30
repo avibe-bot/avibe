@@ -117,6 +117,8 @@ export type ArchivedChatRow = {
   code: string | null;
   /** Partner handle when this archived row is a partner's topic; null for an ordinary chat. */
   partner?: string | null;
+  /** Stored partner display name (present even if the partner was later removed, when still known). */
+  partner_name?: string | null;
 };
 
 export type ArchivedChatsPage = {
@@ -148,6 +150,11 @@ export type WorkbenchSessionCreate = {
   speed?: 'fast';
   title?: string;
   metadata?: Record<string, unknown>;
+  /** Reuse a leftover untouched empty topic for this caller and place, else mark the new one empty. */
+  reuse_empty?: boolean;
+  opened_empty?: boolean;
+  /** Session IDs this browser knows have local unsent work (e.g. non-owner drafts) and must not be reused. */
+  exclude_session_ids?: string[];
 };
 
 export type WorkbenchSessionUpdate = {
@@ -213,6 +220,10 @@ export type WorkbenchEventHandlers = {
    *  The server sends it only to the account's own streams; it is taken as a
    *  nudge to re-read, so the read path stays the one place a record is adopted. */
   onNotificationPreferencesChanged?: () => void;
+  /** Shared to-dos changed (put in, struck, put back, hurry or line updated): re-read GET /api/todos. */
+  onTodosChanged?: (data: { session_id?: string }) => void;
+  /** This person's own saved messages changed on any device: re-read GET /api/keeps. */
+  onKeepsChanged?: () => void;
   onConnectionState?: (state: WorkbenchEventConnectionState) => void;
   onEventBridgeStatus?: (data: { connected: boolean }) => void;
   onAuthorizationChanged?: (data: {
@@ -379,6 +390,12 @@ export type WorkbenchMessage = {
   author_name: string | null;
   /** Read-side author lifecycle state (e.g. ``'removed'`` when the configured assistant was deleted). */
   author_display_state?: string | null;
+  /** Read-side actor on partner-main-chat ``topic_opened`` / ``topic_ended`` lines, resolved per reader. */
+  topic_actor?: {
+    kind: 'you' | 'partner' | 'person' | 'owner';
+    name?: string | null;
+    handle?: string | null;
+  } | null;
   // Read-side display name for a human sender on an Organization instance,
   // resolved from author_id. Absent on a personal instance and whenever the
   // sender cannot be resolved; never carries the underlying email address.
@@ -403,6 +420,8 @@ export type WorkbenchMessage = {
   // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
   // `retired`) until the person sends it again or removes it; it holds nothing back.
   unconfirmed?: boolean;
+  /** On a `queued` row: it met a Turn that was just ending, and the next one begins with it. */
+  next_turn?: boolean;
   /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
    *  on his own message: he stopped before the partner had it, and it never goes by itself. */
   unsent?: boolean;
@@ -598,6 +617,18 @@ export type InboxSession = {
   category?: InboxCategory;
 };
 
+/** A stranger's first letter that rang and has not been seen yet (owner only). */
+export type InboxFirstLetter = {
+  id: string;
+  letter: string;
+  address: string;
+  partner: string;
+  name: string | null;
+  at: string;
+  rang_at: string;
+  text: string;
+};
+
 export type InboxFeedResult = {
   sessions: InboxSession[];
   next_cursor: string | null;
@@ -606,6 +637,8 @@ export type InboxFeedResult = {
   category_by_session?: Record<string, InboxCategory>;
   /** Sessions explicitly marked unread by the reader. */
   marked_unread?: string[];
+  /** Stranger first letters that rang and have not been seen yet (owner only). */
+  first_letters?: InboxFirstLetter[];
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
   /** The emojis in this person's menu (`lib/atHand`). */

@@ -4013,7 +4013,7 @@ async def test_cancel_without_runtime_resumes_only_eligible_input(managers, pers
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("order", ["receipt_first", "terminal_first", "recovery", "intervening_fence"])
-async def test_refused_bot_input_starts_before_older_harness_work(managers, order):
+async def test_refused_bot_input_starts_before_older_harness_work(managers, monkeypatch, order):
     """MESSAGE-DELIVERY-339: a Turn ending during the steer can't give the next slot away."""
     manager, _, engine, _, starts = managers
     _seed_session(engine, "ses_main")
@@ -4045,17 +4045,34 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     ), context=_context("ses_main"))
     if order == "intervening_fence":
         assert await manager.terminalize_turn(first.turn_id)
+        with engine.connect() as conn:  # The next Turn cannot begin yet: it waits, and the page says so.
+            assert not delivery_store.starts_next_turn(conn, delivery_store.get_delivery(conn, person.delivery_id))
         assert starts == [(first.turn_id, "first")]
         await manager._finish_steer(fence.delivery_id, steer_result(SteerOutcome.REFUSED), context=None)
     elif order != "terminal_first":
         with engine.connect() as conn:
             assert delivery_store.ordering_head(conn, "ses_main")["id"] == person.delivery_id
             assert delivery_store.list_queued(conn, "ses_main")[0]["id"] == person.delivery_id
+            # The page is told that the next Turn begins with it, so it is not shown as undelivered. What waits is.
+            shown = {row["id"]: row for row in delivery_store.list_queued(conn, "ses_main", include_steering=True)}
+            assert (shown[person.delivery_id]["state"], shown[person.delivery_id].get("next_turn")) == ("queued", True)
+            assert "next_turn" not in shown[older.delivery_id]
+            row = delivery_store.get_delivery(conn, person.delivery_id)
+            assert delivery_store.public_delivery_payload(row, conn)["next_turn"] is True
+            # A later Turn that began without it is one it waits for.
+            passed_over = {**row, "delivery_history_json": row["delivery_history_json"].replace(first.turn_id, "trn_before")}
+            assert not delivery_store.starts_next_turn(conn, passed_over)
         if order == "recovery":
             await manager._terminalize_durable_turn_async(
                 first.turn_id, "completed", settled_by="terminal_result", evidence_kind="terminal_result",
                 resume_successors=False,
             )
+            with engine.connect() as conn:
+                row = delivery_store.get_delivery(conn, person.delivery_id)
+                assert delivery_store.starts_next_turn(conn, row)
+                with monkeypatch.context() as held:  # Held until its owner retries it: that is waiting.
+                    held.setattr(delivery_store, "explicit_start_retry_receipt", lambda _head: {"reason": "model_supply_refusal"})
+                    assert not delivery_store.starts_next_turn(conn, row)
             [observation], _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
             assert observation.delivery_id == person.delivery_id
             assert await manager.recover_runtime_delivery_observation(observation)
@@ -4066,6 +4083,40 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     assert (row["state"], row["priority"]) == ("claimed", "p1")
     assert starts == [(first.turn_id, "first"), (row["turn_id"], "please check")]
     assert _row(engine, older.delivery_id)["state"] == "queued"
+
+
+@pytest.mark.parametrize("over", [False, True])
+@pytest.mark.parametrize("rows, begins", [
+    ([("a", {}), ("b", {})], ["a", "b"]),  # Both sent while it ended: one batch.
+    ([("older", None), ("a", {})], []),  # An older input goes first, as a Turn of its own.
+    ([("a", {}), ("other_room", {"room_id": "topk7m2x9qf4c"})], ["a"]),
+    ([("a", {"native_message_id": "im-1"}), ("b", {"native_message_id": "im-2"})], ["a"]),
+])
+def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begins, over):
+    """MESSAGE-DELIVERY-339: the page's answer is the batch the next Turn claims, whether or not the last one is over."""
+    from core.session_turns import _collect_delivery_segment
+
+    manager, _, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(manager))
+    with engine.begin() as conn:
+        for index, (key, given) in enumerate(rows):
+            person = given is not None
+            delivery_store.insert_delivery(
+                conn, delivery_id=key, session_id="ses_fsm", priority="p3", state="queued", dispatch_text=key,
+                now=f"2026-12-30T04:22:{index:02d}Z", snapshot=delivery_store.message_snapshot(
+                    scope_id=None, session_id="ses_fsm", platform="avibe", author="user" if person else "harness",
+                    source="user" if person else "harness", message_type="user" if person else "harness", text=key, **(given or {}),
+                ),
+                history_event={"kind": "steer", "outcome": "refused", "turn_id": turn, "receipt": {"reason": "run_closed"}} if person else None,
+            )
+        if over:
+            conn.execute(update(session_turns).where(session_turns.c.id == turn).values(
+                state="terminal", terminal_outcome="completed", terminal_at="2026-12-30T04:22:31Z",
+            ))
+    with engine.connect() as conn:
+        told = [row["id"] for row in delivery_store.list_queued(conn, "ses_fsm", include_steering=True) if row.get("next_turn")]
+        claimed = [row["id"] for row in _collect_delivery_segment(delivery_store.claimable_fifo_prefix(conn, "ses_fsm"))]
+    assert told == begins == [key for key in claimed if key != "older"]
 
 
 @pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])
@@ -10106,11 +10157,13 @@ def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers,
     "account-channel-only",
 ])
 def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatch, case):
+    from dataclasses import replace
     from datetime import datetime, timedelta, timezone
 
     from core import device_channel_release
     from core.caller_context import CallerContext
-    from core.handlers import browser_channel
+    from core.handlers import browser_account_channel, browser_channel
+    from vibe.authorization import instance_owner_context
 
     manager, _other, engine, _writer, _starts = managers
 
@@ -10131,6 +10184,20 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
                 monkeypatch.setattr(browser_channel.receipts, "_owner_subject", lambda *_: "owner")
                 link = connection.admission.link
                 hold = connection.hold
+                account = browser_channel.AccountGrant(
+                    binding_id="binding", key_version=1, receipt_id="fixture-receipt", session_id="identity",
+                    authority=instance_owner_context(), checked_at=browser_channel.account_checked_at(),
+                    key_fingerprint="fixture-fingerprint",
+                )
+                connection.admission = replace(connection.admission, account=account)
+                channel._connections[connection.id] = connection
+
+                def require_fixture_admission(_db, *, admission, scope, **_evidence):
+                    # This delivery fixture starts after account authentication.
+                    # The browser continuity matrix exercises the real evidence.
+                    assert admission is connection.admission and scope == admission.scope
+
+                monkeypatch.setattr(browser_account_channel, "require_admission_current", require_fixture_admission)
                 with engine.begin() as conn:
                     browser_channel.grants.create(conn, {
                         "id": hold.id, "request_id": "fixture-request", "device_id": link.device_id,

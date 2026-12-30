@@ -16,12 +16,18 @@ export function DesktopScreen({ overlay, page }: { overlay?: ReactNode; page?: R
   const home = useLocation().pathname === '/';
   return (
     <div className="relative flex h-full bg-background text-foreground">
-      <div className="h-full w-(--app-sidebar-w) shrink-0">
+      {!home && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 page-glow-console"
+        />
+      )}
+      <div className="relative h-full w-(--app-sidebar-w) shrink-0">
         <SidebarColumn>
           <WorkbenchSidebar />
         </SidebarColumn>
       </div>
-      <main className={clsx('relative h-full min-w-0 flex-1 overflow-hidden', home ? 'bg-background' : 'page-glow-console')}>
+      <main className={clsx('relative h-full min-w-0 flex-1 overflow-hidden', home && 'bg-background')}>
         <div className="mx-auto h-full px-10 py-8">
           {page ?? (
             <Routes>

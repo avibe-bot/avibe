@@ -307,6 +307,12 @@
   "archived": {
     "title": "Ended",
     "entry": "Ended · {{count}}",
+    "headerCount_one": "{{count}} ended",
+    "headerCount_other": "{{count}} ended",
+    "searchCount_one": "{{count}} ended matching",
+    "searchCount_other": "{{count}} ended matching",
+    "searchLabel": "Search ended topics",
+    "searchEmpty": "No matching ended topics.",
     "empty": "No ended topics."
   },
   "waits": {

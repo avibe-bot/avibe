@@ -639,7 +639,7 @@
 }
 
 .setup-add-row-detail {
-  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--muted);
   overflow: hidden;

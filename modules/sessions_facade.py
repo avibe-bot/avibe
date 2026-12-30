@@ -716,6 +716,9 @@ class SessionsFacade:
                 poll_info.processing_indicator = processing_indicator
             self.sessions_store.update_active_poll(poll_info)
 
+    def is_abandoned_opencode_session(self, native: str) -> bool:
+        return self.sessions_store.is_abandoned_opencode_session(native)
+
     def get_active_poll(self, opencode_session_id: str) -> Optional[ActivePollInfo]:
         return self.sessions_store.get_active_poll(opencode_session_id)
 

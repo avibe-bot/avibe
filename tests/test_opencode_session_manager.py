@@ -1173,3 +1173,65 @@ def test_sessions_facade_remove_agent_session_delegates_to_store() -> None:
         ("telegram::user::58181121", "claude", "telegram_58181121"),
         ("telegram::user::58181121", "claude", "telegram_58181121"),
     ]
+
+
+def test_wait_for_session_idle_returns_immediately_on_v2_interrupted_turn_and_waits_for_active_or_inbox() -> None:
+    """Contract: wait_for_session_idle does not stall on V2 interrupted turns with an earlier uncompleted assistant row, and waits while status is busy or V2 inbox is non-empty."""
+    import time
+
+    manager = OpenCodeSessionManager(SimpleNamespace(sessions=SimpleNamespace()), "opencode")
+
+    interrupted_history = [
+        {"info": {"id": "u1", "role": "user", "time": {"created": 50}}, "parts": []},
+        {"info": {"id": "a1", "role": "assistant", "time": {"created": 100}}, "parts": []},
+        {
+            "info": {
+                "id": "idle1",
+                "role": "assistant",
+                "time": {"created": 200, "completed": 200},
+                "error": {"name": "MessageAbortedError", "data": {"message": "OpenCode turn interrupted"}},
+            },
+            "parts": [],
+        },
+    ]
+    interrupted_server = SimpleNamespace(
+        get_session_status=AsyncMock(return_value=None),
+        list_pending_inbox_items=AsyncMock(return_value=[]),
+        list_messages=AsyncMock(return_value=interrupted_history),
+    )
+    started = time.monotonic()
+    asyncio.run(manager.wait_for_session_idle(interrupted_server, "oc-1", "/repo", timeout_seconds=2.0))
+    assert time.monotonic() - started < 0.5
+
+    completed_step = [
+        {"info": {"id": "u1", "role": "user", "time": {"created": 50}}, "parts": []},
+        {"info": {"id": "a1", "role": "assistant", "time": {"created": 100, "completed": 150}}, "parts": []},
+    ]
+    busy_server = SimpleNamespace(
+        get_session_status=AsyncMock(side_effect=[{"type": "busy"}, None]),
+        list_pending_inbox_items=AsyncMock(side_effect=[[{"id": "inb_1"}], []]),
+        list_messages=AsyncMock(return_value=completed_step),
+    )
+    asyncio.run(manager.wait_for_session_idle(busy_server, "oc-2", "/repo", timeout_seconds=2.0))
+    assert busy_server.get_session_status.await_count >= 2
+
+    inbox_server = SimpleNamespace(
+        get_session_status=AsyncMock(return_value=None),
+        list_pending_inbox_items=AsyncMock(side_effect=[[{"id": "inb_1"}], []]),
+        list_messages=AsyncMock(return_value=completed_step),
+    )
+    asyncio.run(manager.wait_for_session_idle(inbox_server, "oc-3", "/repo", timeout_seconds=2.0))
+    assert inbox_server.list_pending_inbox_items.await_count == 2
+
+    trailing_user_in_progress = [
+        {"info": {"id": "u1", "role": "user", "time": {"created": 50}}, "parts": []},
+        {"info": {"id": "a1", "role": "assistant", "time": {"created": 100}}, "parts": []},
+        {"info": {"id": "u2", "role": "user", "time": {"created": 120}}, "parts": []},
+    ]
+    trailing_user_server = SimpleNamespace(
+        get_session_status=AsyncMock(return_value=None),
+        list_pending_inbox_items=AsyncMock(return_value=[]),
+        list_messages=AsyncMock(side_effect=[trailing_user_in_progress, completed_step]),
+    )
+    asyncio.run(manager.wait_for_session_idle(trailing_user_server, "oc-4", "/repo", timeout_seconds=2.0))
+    assert trailing_user_server.list_messages.await_count == 2

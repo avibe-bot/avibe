@@ -27,7 +27,9 @@ NOW = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
 
 
 def _seed(conn):
-    conn.execute(state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+    # Strangers and ordinary mail are stopped here, and a test that is about them lets them in: what is said of friends holds without them too.
+    conn.execute(state_meta.insert(), [dict(key="letters." + key, value_json=value, updated_at="t") for key, value in (
+        ("preview", "true"), ("strangers", "false"), ("outside", "false"))])
     mail_names.create(conn, checkfirst=True)
     conn.execute(mail_names.insert(), [dict(name=bot, bot=bot, note="", writes_from=True, removed=False,
                                            since=NOW.isoformat(), generation=bot)
@@ -148,7 +150,7 @@ def test_only_open_names_enable_mail_but_old_reads_survive_close(store, monkeypa
     _at(monkeypatch, days=2)
     assert store.purge(1) == 1
     with store.engine.begin() as conn:
-        conn.execute(state_meta.delete().filter_by(key="letters.preview"))
+        conn.execute(state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     sql = []
     event.listen(store.engine, "before_cursor_execute", lambda c, cur, stmt, *rest: sql.append(stmt))
     for call in (lambda: store.require_writer(""), store.log, lambda: store.purge(1)):
@@ -180,7 +182,7 @@ def test_sender_hour_and_day_are_rolling_across_restarts(store, monkeypatch):
     for hour in range(7):
         _at(monkeypatch, hours=hour)
         for i in range(30 if hour < 6 else 20):
-            _queue(store, ("bob", "carol", "dave")[i % 3])
+            _queue(store, ("bob", "carol", "dave", "erin")[i % 4])  # No one of them so many that his own day is full.
         restarted = MailStore(store.engine, store.config)
         with pytest.raises(MailError, match="rate_limited") as exc:
             _queue(restarted, "main")

@@ -7,6 +7,7 @@ import logging
 import re
 import unicodedata
 
+from core import topic_ending
 from core.caller_context import caller_context_from_env
 from core.citations import without_citation_markers
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
@@ -118,12 +119,19 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
             return _refused('im_not_editable')
     if saved:
         return {**json.loads(saved), 'changed': False, 'replayed': True}
+    if topic_ending.stays(conn, sid, mid, withdrawn=bool(display.get('withdrawn'))):
+        return _refused('holds_a_card', ref=ref)
     cut = latest(conn, [(sid, None)])
     number = revisions.visible_revision(target, cut)
     head = revisions.standing(conn, sid, mid, generation, cut.event_id if cut else None, number)
-    if head and head.state == 'unsupported' and head.reason:
-        return _refused('unsupported_content')
-    if not head or number is None or head.revision != number:
+    held = head and head.state == 'unsupported' and head.reason
+    if held:
+        if not display.get('withdrawn'):
+            return _refused('unsupported_content' if held in ('attachment', 'media') else 'holds_a_card')
+        if code := revisions.stays(conn, sid, mid, target, cut, held):
+            return _refused(code, ref=ref)
+        number = 1
+    elif not head or number is None or head.revision != number:
         return _refused('superseded', ref=ref)
     if numbered:
         base, key = number, f'room:{mid}@{number}'
@@ -139,7 +147,7 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         return _refused('frozen')
     if emoji := message_reactions.of_a_person(conn, mid):
         return _refused('reacted', emoji=emoji)  # It is his answer to these words, not to others.
-    if head.state != 'live':
+    if head.state != 'live' and not held:
         return _refused('superseded', ref=ref)
     if base > number:
         return _refused('invalid_request')
@@ -149,6 +157,8 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         return display
     if closed := revisions.closed_by(conn, sid, target, cut):
         return _refused(closed, ref=ref)
+    if held:
+        revisions.begin_versions(conn, sid, mid)
     changed = revisions.change_display(conn, sid, mid, display, base=base, op_key=key)
     if changed is None:
         raise RuntimeError('Missing display under writer')

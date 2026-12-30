@@ -60,6 +60,11 @@ function parseFutureLocalReset(resetAt: string | null): Date | null {
   return parsed;
 }
 
+/** True when `message` carries a structured quota notice rendered in place of stored text. */
+export function hasQuotaNotice(message: QuotaNoticeCandidate): boolean {
+  return readQuotaNotice(message) !== null;
+}
+
 /**
  * Render a quota failure notice in the device's local timezone from ``reset_at``.
  * Returns ``null`` for non-quota notices and legacy stored lines that carry no

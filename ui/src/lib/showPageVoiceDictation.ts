@@ -143,6 +143,9 @@ export class ShowPageVoiceDictation {
   /** Aborted when capture stops: segments sent while recording stop retrying on their own, and
    *  finalization takes them over within its bounded window. */
   private readonly captureRetries = new AbortController();
+  /** Aborted with the take, and when it is shelved: the live socket and the segments sent while
+   *  recording stop at once. */
+  private readonly uploads = new AbortController();
   /** When the take's automatic attempts end (epoch ms), set when capture stops. */
   private settleBy: number | undefined;
   private readonly dictationId: string;
@@ -173,6 +176,11 @@ export class ShowPageVoiceDictation {
   private setAsideRequested = false;
   /** Settles `setAside` for a capture that was still writing its last segment. */
   private setAsideDecided: ((kept: boolean) => void) | null = null;
+  /** Cancelled by the reader, who may still take it back (`shelve`): its audio waits in memory. */
+  private shelved = false;
+  /** Settles once a shelved take's capture has written its last segment. */
+  private readonly captureOver: Promise<void>;
+  private endCapture!: () => void;
   /** Speech heard since the last live preview (or the start), in ms. */
   private speechWithoutPreviewMs = 0;
   private live = true;
@@ -204,6 +212,7 @@ export class ShowPageVoiceDictation {
       finalize: dependencies.finalize ?? finalizeVoiceDictation,
       newDictationId: dependencies.newDictationId ?? newDictationId,
     };
+    this.captureOver = new Promise((resolve) => { this.endCapture = resolve; });
     this.dictationId = this.dependencies.newDictationId();
     this.trace = new VoiceCaptureTrace(input.entry ?? 'show_page', this.dictationId);
     if (input.holdMiss) this.trace.holdMiss = input.holdMiss;
@@ -212,9 +221,10 @@ export class ShowPageVoiceDictation {
     if (input.pressedAt !== undefined) this.trace.pressed(input.pressedAt);
     this.keeper = input.keep ? new VoiceTakeKeeper(this.dictationId, input.keep) : null;
     this.context = resolveVoiceContext(input.context);
+    this.abortController.signal.addEventListener('abort', () => this.uploads.abort(), { once: true });
     this.queue = this.dependencies.createQueue({
       concurrency: VOICE_TRANSCRIPTION_CONCURRENCY,
-      signal: this.abortController.signal,
+      signal: this.uploads.signal,
       retrySignal: this.captureRetries.signal,
       dictationId: this.dictationId,
       context: this.context,
@@ -277,7 +287,7 @@ export class ShowPageVoiceDictation {
         before: this.input.before,
         after: this.input.after,
         context: this.context,
-        signal: this.abortController.signal,
+        signal: this.uploads.signal,
         onPreview: (preview) => {
           if (!desktopVoiceLock.current(this.lockToken) || this.abortController.signal.aborted) return;
           this.speechWithoutPreviewMs = 0;
@@ -358,6 +368,9 @@ export class ShowPageVoiceDictation {
           this.settleBy = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
           this.captureRetries.abort();
           this.releaseCaptureClaim();
+          this.endCapture();
+          // Nothing is asked of it until the reader takes it back.
+          if (this.shelved && !this.abortController.signal.aborted) return;
           if (this.setAsideRequested) {
             // Everything it recorded is in, its last audio too: kept, or discarded.
             this.decideSetAside();
@@ -417,6 +430,11 @@ export class ShowPageVoiceDictation {
     this.keeper?.forget();
   }
 
+  /** Move this take's durable recovery target onto a real session once pending creation adopts. */
+  retarget(sessionId: string): void {
+    this.keeper?.retarget(sessionId);
+  }
+
   /**
    * The surface holding this take is gone (unmounted, navigated away). Nothing is sent from it,
    * but nothing is lost either: a take still recording finishes (what was heard is kept), one
@@ -425,11 +443,41 @@ export class ShowPageVoiceDictation {
   detach(): void {
     if (this.abortController.signal.aborted) return;
     if (!this.stopped) this.pipeline?.finish();
-    if (!this.keeper) {
+    if (!this.keeper || this.shelved) {
       this.abort();
       return;
     }
     void this.done.then(() => undefined, () => undefined).finally(() => this.keeper?.release());
+  }
+
+  /**
+   * The reader cancelled this take and may take it back for a moment: capture stops and nothing
+   * more is sent, but what was recorded waits in this page's memory, and nowhere else, until
+   * `unshelve()` or `abort()`. `done` settles only then.
+   */
+  shelve(): void {
+    if (this.abortController.signal.aborted || this.shelved) return;
+    this.shelved = true;
+    this.keeper?.forget();
+    this.uploads.abort();
+    this.realtime?.abort();
+    // Not `realtimeFailed()`: that would send what was recorded over HTTP.
+    this.realtimeState = 'failed';
+    this.finish();
+    // Its microphone is closing: the next press, on any surface, is not refused for it.
+    this.releaseCaptureClaim();
+  }
+
+  /** The reader took a shelved take back: once its last audio is in, all of it is transcribed and
+   *  `done` settles, as for any take. False when it was discarded meanwhile. */
+  unshelve(): boolean {
+    if (!this.shelved || this.abortController.signal.aborted) return false;
+    void this.captureOver.then(() => {
+      if (this.abortController.signal.aborted) return;
+      this.settleBy = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
+      void this.finalize().then((text) => this.resolve(text), (error) => this.reject(error));
+    });
+    return true;
   }
 
   /** Discards the take: capture stops, nothing more is sent, and its kept copy is deleted. A take
@@ -443,6 +491,7 @@ export class ShowPageVoiceDictation {
     this.pipeline?.abort();
     this.stream?.getTracks().forEach((track) => track.stop());
     this.releaseCaptureClaim();
+    this.endCapture();
     this.reject(cancelledError());
   }
 
@@ -456,7 +505,7 @@ export class ShowPageVoiceDictation {
    */
   setAside(): Promise<boolean> {
     if (this.abortController.signal.aborted) return Promise.resolve(false);
-    if (!this.keeper || !this.pipeline || this.stopped) {
+    if (!this.keeper || this.shelved || !this.pipeline || this.stopped) {
       if (!this.worthKeeping()) {
         this.abort();
         return Promise.resolve(false);
@@ -493,7 +542,7 @@ export class ShowPageVoiceDictation {
   /** A take set aside is kept only when there is a place to keep it, it held speech, it recorded
    *  audio, and it is long enough not to be a slip. */
   private worthKeeping(): boolean {
-    if (!this.keeper || this.startedAt === undefined) return false;
+    if (!this.keeper || this.shelved || this.startedAt === undefined) return false;
     if (capturedNothing(this.captureError) || this.isSilent()) return false;
     if (!this.segments.some((segment) => segment.blob !== null)) return false;
     return (this.endedAt ?? Date.now()) - this.startedAt >= VOICE_SET_ASIDE_MIN_MS;
@@ -518,7 +567,7 @@ export class ShowPageVoiceDictation {
   }
 
   /** The silence gate: no live words, no moment loud enough for speech, and nothing unjudged. */
-  private isSilent(): boolean {
+  isSilent(): boolean {
     return !this.heardWords && !this.unjudgedAudio && this.activity.silent();
   }
 
@@ -557,7 +606,7 @@ export class ShowPageVoiceDictation {
     };
     this.segments.push(segment);
     this.keeper?.segment(segment, blob);
-    if (this.realtimeState !== 'failed' || final) return;
+    if (this.realtimeState !== 'failed' || final || this.shelved) return;
     segment.transcriptionStarted = true;
     segment.task = this.queue.enqueue(segment);
   }

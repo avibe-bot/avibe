@@ -204,6 +204,87 @@ async def test_effective_copy_round_trips_exact_dry_wire_and_survives_online_sli
     assert replay.wire.body == baseline.wire.body
 
 
+@pytest.mark.parametrize("legacy_answered", [False, True])
+async def test_refused_input_after_upgrade_restart_older_writer_and_return(engine, session, tmp_path, legacy_answered):
+    from core.agent_core.ai.provider import Done
+    from storage.context_return import switch
+    from tests.agent_core.fakes import input_row
+
+    transcript = SQLiteTranscriptStore(engine)
+    original = UserMessage((text("the old message"),))
+    mid = _input(engine, session, "the old message")
+    await transcript.consume_input(session, mid, original)
+    await transcript.append_response(session, assistant("", stop_reason="refusal"), final=True)
+    if legacy_answered:
+        await transcript.append_response(session, assistant("answer under old version"), final=True)
+    provider = ScriptedProvider([[Done(assistant("new answer"))]])
+    agent = Agent(session_id=session, models=FakeModelRouter(provider), tools=(), hooks=(), store=transcript,
+                  jobs=FakeJobHost(), cwd=str(tmp_path))
+    question = input_row(_input(engine, session, "next question"), "next question")
+    events = [event async for event in agent.run(question, turn_id="fresh")]
+    assert events[-1].reason == "completed"
+    expected = original if legacy_answered else UserMessage((text(
+        "[A message was left out here: the provider refused to answer it.]"),))
+    assert provider.requests[0].messages[0] == expected
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+        content = conn.scalars(select(messages.c.content_json).where(messages.c.session_id == session)).all()
+        assert "refusal_omitted" not in "".join(content)
+    engine.dispose()
+    restarted = SQLiteTranscriptStore(engine)
+    assert context_view((await restarted.load_for_run(session)).entries).messages[0] == expected
+    # A writer with no knowledge of the new response annotation leaves the prior one intact.
+    await restarted.append_response(session, assistant("answer after downgrade"), final=True)
+    version = _capture(engine, session)
+    _, entries = decode(version.id, version.body)
+    assert entries[0].message == original
+    assert context_view(entries).messages[0] == expected
+    pid = _save(engine, session, version=version)
+    await restarted.consume_input(session, _input(engine, session, "later"), UserMessage((text("later"),)))
+    switch(engine, session, pid, save_present=False)
+    restored = (await SQLiteTranscriptStore(engine).load_for_run(session)).entries
+    assert context_view(restored).messages[0] == expected
+    assert context_view(restored, originals=True).messages[0] == original
+
+
+@pytest.mark.parametrize("phase", ["pending", "after_tool", "new_turn"])
+async def test_refusal_recovery_survives_a_cold_same_turn_resume(engine, session, tmp_path, phase):
+    """A cold adapter must neither replay the unchanged retry nor earn another substitution."""
+    from core.agent_core.ai.provider import Done, ProviderError
+    from tests.agent_core.fakes import input_row
+
+    def run_with(provider):
+        return Agent(session_id=session, models=FakeModelRouter(provider), tools=(), hooks=(),
+                     store=SQLiteTranscriptStore(engine), jobs=FakeJobHost(), cwd=str(tmp_path))
+
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(session, _input(engine, session, "known"), UserMessage((text("known"),)))
+    await store.append_response(session, assistant(calls=[ToolCallBlock("a", "echo")]), final=False)
+    await store.append_tool_result(session, ToolResultMessage("a", "echo", (text("first batch"),)), details={})
+    question = input_row(_input(engine, session, "my question"), "my question")
+    refused = [Done(assistant("", stop_reason="refusal"))]
+    tool = [Done(assistant(calls=[ToolCallBlock("b", "echo")]))]
+    # A cut with no committed reply, either on the substitution or on the next tool's result.
+    cut = [ProviderError("server", "shutdown", False, continuable=True, pending_input_retry=True)]
+    first = ScriptedProvider([refused, refused, *([tool] if phase == "after_tool" else []), cut])
+    events = [event async for event in run_with(first).run(question, turn_id="original")]
+    assert events[-1].reason == "error"
+    events_before = events[-1].cause
+    assert len(first.requests) == (4 if phase == "after_tool" else 3)
+    engine.dispose()
+    provider = ScriptedProvider([refused, refused, [Done(assistant("unexpected recovery"))]])
+    turn_id = "fresh" if phase == "new_turn" else "original"
+    events = [event async for event in run_with(provider).resume(question, turn_id=turn_id)]
+    assert len(provider.requests) == {"pending": 1, "after_tool": 2, "new_turn": 3}[phase]
+    assert provider.requests[0].messages == first.requests[-1].messages
+    assert events[-1].reason == ("completed" if phase == "new_turn" else "error")
+    if phase == "pending":
+        assert not any((events_before.continuable, events_before.pending_input_retry))
+        rows = (await SQLiteTranscriptStore(engine).load_for_run(session)).entries
+        assert rows[-1].message.refusal_omitted == (question.message_id,)
+        assert "my question" not in repr(context_view(rows).messages)
+
+
 async def test_legacy_hosted_omission_preserves_signed_successor_wire(engine, session):
     from core.agent_core.ai.preview import preview_wire_request
     from core.agent_core.ai.provider import ModelEndpoint, ModelRequest
@@ -525,73 +606,48 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     assert client.get(SETTING, **options).status_code == 200
 
 
-async def test_remote_manager_ipc_guard_stays_off_controller_event_loop(engine, session, manager, monkeypatch):
+async def _assert_remote_list_off_loop(monkeypatch, handle, manager, session):
     import asyncio
     import threading
-    import time
 
     import storage.resource_access_service as ras
-    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+    from tests.scenarios.permissions.test_cli_invocation_authority import _snapshot
+
+    caller = {"kind": "remote", "resource_user_context": _snapshot("member")}
+    loop = asyncio.get_running_loop()
+    controller_thread = threading.get_ident()
+    real_state = ras._configured_resource_state
+    entered = threading.Event()
+
+    def checked_state(*args, **kwargs):
+        if threading.get_ident() == controller_thread:
+            pytest.fail("credential lookup ran on the controller loop")
+        # The lookup cannot finish until the controller runs its callback. This
+        # also catches a controller that synchronously waits for a worker.
+        release = threading.Event()
+        loop.call_soon_threadsafe(release.set)
+        if not release.wait(timeout=10):
+            pytest.fail("controller loop did not run during credential lookup")
+        entered.set()
+        return real_state(*args, **kwargs)
+
+    monkeypatch.setattr(ras, "_configured_resource_state", checked_state)
+    result = await handle(
+        manager,
+        {"caller": caller, "session_id": session, "action": "list", "payload": {}, "language": "en"},
+    )
+    assert entered.is_set()
+    assert result["ok"] is True, result
+
+
+async def test_remote_manager_ipc_guard_stays_off_controller_event_loop(engine, session, manager, monkeypatch):
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance
 
     _pair_instance()
     with engine.begin() as conn:
         store.set_enabled(conn, True)
     _save(engine, session)
-
-    real_state = ras._configured_resource_state
-    lookup_lock = threading.Lock()
-    held = threading.Event()
-    entered = threading.Event()
-
-    def hold_credential_lookup():
-        with lookup_lock:
-            held.set()
-            time.sleep(2.0)
-
-    def slow_state(*args, **kwargs):
-        entered.set()
-        with lookup_lock:
-            return real_state(*args, **kwargs)
-
-    monkeypatch.setattr(ras, "_configured_resource_state", slow_state)
-
-    holder = threading.Thread(target=hold_credential_lookup, daemon=True)
-    holder.start()
-    assert held.wait(timeout=2.0)
-
-    max_gap = 0.0
-    ticks = 0
-    started = asyncio.Event()
-    stop = asyncio.Event()
-
-    async def measure_loop_standstill():
-        nonlocal max_gap, ticks
-        last = time.monotonic()
-        started.set()
-        while not stop.is_set():
-            await asyncio.sleep(0.02)
-            now = time.monotonic()
-            max_gap = max(max_gap, now - last)
-            ticks += 1
-            last = now
-
-    caller = {"kind": "remote", "resource_user_context": _snapshot("member")}
-    ticker = asyncio.create_task(measure_loop_standstill())
-    await started.wait()
-    try:
-        result = await service.handle(
-            manager,
-            {"session_id": session, "action": "list", "payload": {}, "language": "en", "caller": caller},
-        )
-    finally:
-        stop.set()
-        await ticker
-        holder.join(timeout=5.0)
-
-    assert entered.is_set()
-    assert result["ok"] is True, result
-    assert max_gap < 0.25, f"controller event loop stalled for {max_gap:.3f}s during credential lookup (ticks={ticks})"
-    assert ticks >= 20, f"expected event loop to keep ticking during 2s lookup, saw {ticks} ticks"
+    await _assert_remote_list_off_loop(monkeypatch, service.handle, manager, session)
 
 
 async def test_what_a_return_to_a_save_point_left_behind_does_not_count(engine, session, manager):

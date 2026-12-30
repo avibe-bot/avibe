@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from core.folder_health import read_folder
 from config.workdirs import ensure_workdir
 import signal
@@ -33,6 +34,22 @@ STREAM_BUFFER_LIMIT = 128 * 1024 * 1024  # 128 MB
 # Enough of a launcher's last words to say why it exited before ``initialize``.
 _STDERR_TAIL_LINES = 64
 _LAUNCH_EXIT_GRACE_SECONDS = 2.0
+_LOG_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT")
+# What a parser quotes of the file: the line it draws (``2 | key = ...``), a string, and a value in backticks. Kept are
+# the backticks around what it expected, where it stands, and a provider's name.
+_QUOTED_LINE_RE = re.compile(r"\s*\d*\s*\|")
+_QUOTED_TEXT_RE = re.compile(
+    r"""(\b(?:expected|one of|in|or|provider) `[^`]*`|, `[^`]*`)|"(?:[^"\\]|\\.)*(?:"|$)|(?<!\w)'[^']*(?:'|$)|`[^`]*(?:`|$)""")
+
+
+def codex_words(error: Exception | str) -> str:
+    """What a program says is wrong, without what it quotes: a line of its configuration may hold a key."""
+    from core.handlers.model_hub.events import bounded_diagnostic_detail
+
+    lines = str(getattr(error, "message", error)).splitlines()
+    text = " ".join(line for line in lines if not _QUOTED_LINE_RE.match(line))
+    text = _QUOTED_TEXT_RE.sub(lambda found: found[1] or "“…”", text)
+    return bounded_diagnostic_detail(text) or ("" if isinstance(error, str) else type(error).__name__)
 
 
 # Avibe owns the user-facing surface, durable automation, and agent delegation.
@@ -95,6 +112,7 @@ class CodexRPCError(RuntimeError):
     def __init__(self, error: Any) -> None:
         super().__init__(f"Codex RPC error: {error}")
         self.code = error.get("code") if isinstance(error, dict) else None
+        self.message = str(error.get("message") or "") if isinstance(error, dict) else str(error)
 
     @property
     def request_rejected(self) -> bool:
@@ -771,6 +789,7 @@ class CodexTransport:
     async def _stderr_reader(self) -> None:
         """Drain stderr and log it."""
         assert self._process and self._process.stderr
+        about_configuration = False
         try:
             while True:
                 line = await self._process.stderr.readline()
@@ -778,7 +797,11 @@ class CodexTransport:
                     break
                 decoded = line.decode(errors="ignore").rstrip()
                 self._stderr_tail.append(decoded[:2000])
-                logger.info("Codex stderr: %s", decoded[:2000])
+                if _QUOTED_LINE_RE.match(decoded):
+                    continue  # A line of its configuration, drawn under an error.
+                # An error can go on over several lines, up to the next one that begins with a time.
+                about_configuration = "config" in decoded.lower() or (about_configuration and not _LOG_TIME_RE.match(decoded))
+                logger.info("Codex stderr: %s", codex_words(decoded) if about_configuration else decoded[:2000])
         except asyncio.CancelledError:
             return
         except Exception:

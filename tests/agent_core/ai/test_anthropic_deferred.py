@@ -16,6 +16,7 @@ from core.agent_core.messages import (
     ToolResultMessage, UserMessage, message_from_dict, message_to_dict,
 )
 from core.handlers.model_hub.hosted_admission import hosted_content
+from vibe.backend_model_catalog import hosted_tool_spec
 from tests.agent_core.ai import test_hosted_replay as replay
 from tests.agent_core.ai._wire import build_wire_request
 from tests.agent_core.ai.test_search_history_recovery import PREFILL
@@ -145,41 +146,76 @@ async def test_portable_mixed_group_does_not_discard_results_errors_or_assistant
     assert "max_uses_exceeded" in error["text"] and own["text"] == "checking"
 
 
-@pytest.mark.parametrize("cut", [False, True])
-async def test_chained_search_pin_handback_finishes_without_repeating_client_calls(cut):
+def _tools_bytes(wire):
+    # Slice the HTTP body itself: serializing the parsed tools could hide byte changes.
+    tools = wire.content.decode().split('"tools":', 1)[1].lstrip()
+    _, end = json.JSONDecoder().raw_decode(tools)
+    return tools[:end].encode()
+
+
+@pytest.mark.parametrize("case", ["completed", "pending", "refused", "cut"])
+async def test_chained_search_keeps_tools_until_real_handback_without_repeating_client_calls(case):
+    """MH-HOSTED-VIBEY-006: native execution without permission to replay old searches."""
     first, pending = _exchange("SSC", 1, [])
-    second, _ = _exchange("CS", 2, pending)
-    read, sent = FakeTool("read"), []
+    second, remaining = _exchange("C" if case == "completed" else "CS", 2, pending)
+    refused = case in {"refused", "cut"}
+    store = InMemoryTranscriptStore()
+    read, search, sent = FakeTool("read"), replay._hosted_tool("web_search"), []
 
     def gateway(wire):
         sent.append(wire)
         number, body = len(sent), json.loads(wire.content)
         if number <= 2:
             return httpx.Response(200, headers=_served(), text=first if number == 1 else second)
-        if hosted_content(body, "anthropic", pinned=True).replays:
+        if case == "refused" and number == 3:
+            return httpx.Response(409, json=replay._hosted_unsupported())
+        if hosted_content(body, "anthropic", pinned=PIN_SOURCE_HEADER in wire.headers).replays or (case == "cut" and number == 3):
             return httpx.Response(409, json=replay._PIN_UNAVAILABLE)
         assistant, user = body["messages"][-2:]
         if assistant["content"][-1]["type"] == "text" and all(b["type"] == "tool_result" for b in user["content"]):
             return httpx.Response(400, json=replay._anthropic_refusal(PREFILL, via_gateway=True))
-        if cut and number == 4:
+        if case == "cut" and number == 4:
             stream = _response(_text("partial"), stop_reason="end_turn", input_tokens=7, output_tokens=2)
             return httpx.Response(200, headers=_served(source=OTHER), text=stream.rsplit("data: ", 2)[0])
-        return httpx.Response(200, headers=_served(), text=_sse([{"type": "text", "text": "done"}], stop="end_turn"))
+        if case == "refused" and number == 4:
+            call = {**CLIENT, "id": "toolu_search", "name": "web_search", "input": {"query": "next"}}
+            return httpx.Response(200, headers=_served(), text=_sse([call]))
+        results = [{**RESULT, "tool_use_id": ident} for ident in remaining] if not refused else []
+        if case == "completed":
+            results = _blocks("F")  # A new native search after the deferred group completed.
+        done = _sse([*results, {"type": "text", "text": "done"}], stop="end_turn", searches=int(bool(results)))
+        return httpx.Response(200, headers=_served(), text=done)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
-        router = replay._Hops(client, (replay._endpoint("anthropic", replay=False),))
+        endpoint = replay._endpoint("anthropic", replay=False)
+        spec = hosted_tool_spec("anthropic", "anthropic", MODEL, "web_search")
+        native = replace(endpoint.hosted_tools["web_search"], declaration=spec.declaration)
+        router = replay._Hops(client, (replace(endpoint, hosted_tools={"web_search": native}),))
         agent = Agent(
-            session_id="session", models=router, tools=(replay._hosted_tool("web_search"), read),
-            hooks=(), store=InMemoryTranscriptStore(), jobs=FakeJobHost(), cwd="/test-owned",
+            session_id="session", models=router, tools=(search, read),
+            hooks=(), store=store, jobs=FakeJobHost(), cwd="/test-owned",
         )
         row = input_row("input", "search")
         events = [event async for event in agent.run(row, turn_id="turn")]
-        if cut:
+        if case == "cut":
             assert events[-1].reason == "error"
             events = [event async for event in agent.resume(row, turn_id="turn")]
-    assert events[-1].reason == "completed"
-    assert len(read.calls) == 2 and len(sent) == (5 if cut else 4)
-    assert PIN_SOURCE_HEADER in sent[2].headers and PIN_SOURCE_HEADER not in sent[3].headers
+    assert events[-1].reason == "completed" and len(read.calls) == 2
+    tools = _tools_bytes(sent[0])
+    assert json.loads(tools)[0]["type"] == "web_search_20250305"
+    assert all(PIN_SOURCE_HEADER in wire.headers for wire in sent[:3])
+    if refused:
+        assert PIN_SOURCE_HEADER not in sent[3].headers and "input_schema" in json.loads(_tools_bytes(sent[3]))[0]
+        assert [args for args, _ in search.calls] == ([{"query": "next"}] if case == "refused" else [])
+        assert len(sent) == 5
+    else:
+        assert [_tools_bytes(wire) for wire in sent] == [tools] * 3
+        assert not search.calls
+        final = store.rows["session"][-1].message
+        assert [b.id for b in final.content if isinstance(b, HostedToolBlock)] == (remaining or ["srvtoolu_0"])
+        blocks = json.loads(sent[2].content)["messages"][-2]["content"]
+        assert [b["tool_use_id"] for b in blocks if b["type"] == "web_search_tool_result"] == pending
+        assert [b["id"] for b in blocks if b["type"] == "server_tool_use"] == remaining
 
 
 @pytest.mark.parametrize("shape", SHAPES)

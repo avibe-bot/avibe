@@ -67,6 +67,10 @@ def _primary_answer(rows, anchor, session_id, cwd):
             continue
         if row.get("isApiErrorMessage") or row.get("error") is not None or row.get("isSidechain") or row.get("agentId"):
             return None
+        # Claude can interleave attachments between the input and the answer.
+        # They are links in the primary chain, not out-of-band bookkeeping.
+        if kind == "attachment" and (not uid or row.get("sessionId") != session_id or row.get("cwd", cwd) != cwd):
+            return None
         if not uid and kind not in ("user", "assistant"):
             continue
         if not uid or uid in seen or (parent and row.get("parentUuid") != parent):

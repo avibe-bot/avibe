@@ -160,7 +160,7 @@ async def test_entry_to_controller_without_body_or_application_pool(paired, monk
 
 
 @pytest.mark.asyncio
-async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatch, fallback):
+async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatch, fallback, caplog):
     _, calls = paired
     ring = mail_ring.MailRing()
     monkeypatch.setattr(ui_server.app, "mail_ring", ring)
@@ -197,6 +197,12 @@ async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatc
         original, reader, writer = fallback.pop()
         assert original is scope and original == before and reader is receive and writer is send
     assert len(calls) == 1 and ring._pending is None
+    # However often somebody rings, it is one line in ten minutes, and it holds nothing of his.
+    caplog.set_level("INFO", "vibe.mail_ring")
+    said = ring._say(1000.0, 0.0)
+    ring._refused["no keys yet"] = 2
+    assert ring._say(said + 599, said) == said and ring._say(said + 600, said) == said + 600 and ring._say(said + 1200, said + 600) == said + 600
+    assert [record.getMessage() for record in caplog.records] == [f"Mail ring not taken: not from avibe.bot ({len(cases) - 1})", "Mail ring not taken: no keys yet (2)"]  # Another path is another door.
 
 
 @pytest.mark.asyncio

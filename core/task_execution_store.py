@@ -300,6 +300,12 @@ class TaskExecutionStore:
             request_id, COMMAND_WORKER_METADATA_KEY, identity
         )
 
+    def forget_copied_command_worker(self, request_id: str) -> bool:
+        """Keep restart settlement, but never report another home's command as a failure."""
+        return self._merge_inflight_metadata(
+            request_id, COMMAND_WORKER_METADATA_KEY, None, also_set={"quiet_command_run_id": request_id}
+        )
+
     def record_task_execution_snapshot(
         self, request: TaskExecutionRequest, task: ScheduledTask, *, delivery_gate: bool = False,
     ) -> bool:
@@ -316,7 +322,6 @@ class TaskExecutionStore:
             "on_failure": task.on_failure if task.has_command else None,
             "created_by": metadata.get("created_by"),
             "words": metadata.get("words"),
-            "plan": metadata.get("plan"),
         }
         prior = request.metadata or {}
         changes = {key: value for key, value in facts.items() if prior.get(key) != value}

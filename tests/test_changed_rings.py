@@ -18,6 +18,8 @@ from tests.two_rooms import begin, step
 
 WORDS = ("One", "Two", "Three")
 SENDS = push._send_to_enabled_subscriptions  # The fixtures put a list in its place.
+RING_AGAIN = push.ring_again
+NEW_WORDS = push.new_words
 
 
 @pytest.fixture
@@ -184,6 +186,8 @@ def waits(monkeypatch):
     monkeypatch.setattr(push, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 3.0)
     monkeypatch.setattr(push, "_ON_SCREEN_DELAY", 3600.0)
     monkeypatch.setattr(push, "_send_to_enabled_subscriptions", sent)
+    monkeypatch.setattr(push, "ring_again", RING_AGAIN)
+    monkeypatch.setattr(push, "new_words", NEW_WORDS)
     monkeypatch.setattr(revision_events, "_emit", lambda *_: None)
     waits.rang = lambda: [(call.args[0]["body"], bool(call.args[0].get("quiet"))) for call in sent.call_args_list]
     yield waits
@@ -318,18 +322,6 @@ async def test_a_change_before_him_does_not_put_off_the_ring_of_the_first(talk, 
         assert rang == []
     await waits.over(2)
     assert rang == [("Change 2", False)] and len(waits.all) == 2
-
-
-async def test_a_word_from_before_topics_were_off_is_not_changed_because_a_new_one_came(talk, here, rung):  # noqa: F811
-    engine, owner, _ = talk
-    first, *_ = await _said(talk, here, rung)
-    for enabled in (False, True):
-        assert owner("PUT", "/api/settings/experimental/topic-list", payload={"enabled": enabled}).status_code == 200
-    assert _call(engine, _ref(first, here), "late")["code"] == "superseded"
-    await step(engine, "turn_said", "Four", address=here, words="Four")
-    fourth = [row for row in page(owner, here)["messages"] if row["author"] == "agent"][-1]
-    assert _call(engine, _ref(first, here), "late")["code"] == "superseded"
-    assert _call(engine, _ref(fourth, here), "Four, corrected")["ok"]
 
 
 async def test_what_it_forgot_in_a_reset_is_not_its_own_to_change(talk, here, rung):  # noqa: F811

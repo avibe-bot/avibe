@@ -1546,8 +1546,12 @@ export default async () => {
     }
 
 
-@pytest.mark.parametrize(("dispatched", "effect"), [(False, "refused"), (None, "unverifiable")])
-def test_desktop_sdk_refresh_has_two_images_and_never_replays(tmp_path: Path, dispatched, effect) -> None:
+@pytest.mark.parametrize(("dispatched", "effect", "progress"), [
+    (False, "refused", {}),
+    (None, "unverifiable", {}),
+    (None, "unverifiable", {"characters_sent": 4}),
+])
+def test_desktop_sdk_refresh_has_two_images_and_never_replays(tmp_path: Path, dispatched, effect, progress) -> None:
     from core.computer_server import _fold_tool_result
 
     def frame(frame_id, **fields):
@@ -1562,17 +1566,21 @@ def test_desktop_sdk_refresh_has_two_images_and_never_replays(tmp_path: Path, di
         })
         return response
 
-    replacement = frame("new-frame", refusal={"code": "desktop_target_changed", "dispatched": dispatched})
+    refusal = {"code": "desktop_target_changed", "dispatched": dispatched, **progress}
+    replacement = frame("new-frame", refusal=refusal)
     replacement["result"] = _fold_tool_result(replacement, tool_name="avibe_desktop_input")
+    action = (
+        {"kind": "type", "text": "中🦀\r\nleft"}
+        if progress else {"kind": "click", "point": {"display_id": 42, "x": 20, "y": 30}}
+    )
     result, _, requests = _run_node_script(
         tmp_path,
-        '''
-import { computer } from "@avibe/computer";
-export default async () => {
+        f'''
+import {{ computer }} from "@avibe/computer";
+export default async () => {{
   const frame = await computer.desktop.observe();
-  const action = {kind: "click", point: {display_id: 42, x: 20, y: 30}};
-  return computer.desktop.input(frame.frame_id, action);
-};
+  return computer.desktop.input(frame.frame_id, {json.dumps(action)});
+}};
 ''',
         desktop_responses={
             "get_avibe_desktop_state": frame("old-frame"),
@@ -1581,7 +1589,9 @@ export default async () => {
     )
     assert result["ok"] is True, result
     assert result["result"]["effect"] == effect
+    assert result["result"]["error"] == {"code": "desktop_target_changed", **progress}
     observation = result["result"]["observation"]
+    assert observation["refusal"] == refusal
     assert observation["frame_id"] == "new-frame"
     first, second = observation["displays"]
     assert Path(first["screenshot_path"]).read_bytes() == b"png-fixture"
@@ -1589,7 +1599,7 @@ export default async () => {
     calls = [entry["payload"] for entry in requests if entry["path"].endswith("/request")]
     assert [call["tool"] for call in calls] == ["get_avibe_desktop_state", "avibe_desktop_input"]
     assert calls[-1]["descriptor"] is None
-    assert calls[-1]["arguments"]["frame_id"] == "old-frame"
+    assert calls[-1]["arguments"] == {"frame_id": "old-frame", "action": action}
 
 
 def test_desktop_sdk_forwards_cross_display_drag_action(tmp_path: Path) -> None:

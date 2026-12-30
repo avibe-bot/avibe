@@ -277,8 +277,8 @@ test.describe('workbench home geometry', () => {
         '/api/sessions/main',
         // The home's Getting started and tip, answered by the shared harness.
         '/api/home/preferences', '/api/remote-access/status', '/api/web-push/status',
-        // The shell's pending Vault and device schedule requests, answered empty by the shared harness.
-        '/api/vault/requests', '/api/devices/requests/pending',
+        // The shell's pending Vault, device schedule, to-do and saved reads, answered empty by the shared harness.
+        '/api/vault/requests', '/api/devices/requests/pending', '/api/todos', '/api/keeps',
       ]);
       await page.route('**/api/**', (route) => {
         const request = route.request();
@@ -752,7 +752,7 @@ test.describe('settings overlay geometry', () => {
 });
 
 test.describe('page background family', () => {
-  test('draws the home flat and leaves the console wash on its siblings', async ({ page }) => {
+  test('draws the home flat and leaves the console wash on its siblings without fixed attachment', async ({ page }) => {
     await serveProduct(page);
     await page.setViewportSize(DESKTOP);
 
@@ -760,12 +760,28 @@ test.describe('page background family', () => {
     await open(page, '/');
     await expect(page.locator(SIDEBAR)).toBeVisible();
     expect(await page.locator(SHELL_SCROLL).evaluate((n) => getComputedStyle(n).backgroundImage)).toBe('none');
+    await expect(page.locator('[data-app-shell-glow]')).toHaveCount(0);
 
-    // …and the rest of the console family keeps the aurora it already had, which
-    // is the half of this decision a capture of the home alone cannot show.
+    // …and the rest of the console family keeps the aurora it already had on a
+    // dedicated fixed viewport backdrop behind `<main>`, free of
+    // `background-attachment: fixed` on the scrolling `<main>`.
     await open(page, '/agents');
-    expect(await page.locator(SHELL_SCROLL).evaluate((n) => getComputedStyle(n).backgroundImage))
-      .toContain('radial-gradient');
+    expect(await page.locator(SHELL_SCROLL).evaluate((n) => getComputedStyle(n).backgroundImage)).toBe('none');
+    const glow = page.locator('[data-app-shell-glow="console"]');
+    await expect(glow).toBeVisible();
+    const glowStyle = await glow.evaluate((n) => {
+      const s = getComputedStyle(n);
+      return {
+        backgroundImage: s.backgroundImage,
+        backgroundAttachment: s.backgroundAttachment,
+        position: s.position,
+        pointerEvents: s.pointerEvents,
+      };
+    });
+    expect(glowStyle.backgroundImage).toContain('radial-gradient');
+    expect(glowStyle.backgroundAttachment).not.toContain('fixed');
+    expect(glowStyle.position).toBe('fixed');
+    expect(glowStyle.pointerEvents).toBe('none');
   });
 });
 

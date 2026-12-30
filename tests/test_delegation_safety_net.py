@@ -1098,6 +1098,52 @@ def test_after_an_update_the_failure_of_a_run_a_command_waited_for_is_told(harne
     assert (told["session_id"], told["parent_run_id"]) == ("sesA", live.id)
 
 
+def test_what_the_start_of_the_service_asks_does_not_grow_with_the_past(harness):
+    """One statement read every Run that ever was, 345,000 of them, and each start of the owner's Avibe took 13 seconds longer
+    (2026-12-28 to 12-30). SQLite had chosen that index by itself, so what is counted here is the work and not the plan."""
+    from sqlalchemy import event
+
+    h = harness
+    _send(h, callback_session_id="sesA", armed=False)  # One that is live: the statements have something to find.
+
+    def work_of_a_start():
+        steps = {}
+
+        def count(_conn, cursor, statement, *_):
+            def step():
+                steps[statement] = steps.get(statement, 0) + 1
+                return 0
+            cursor.connection.set_progress_handler(step, 1)
+
+        engines = {h.engine, h.requests._sqlite.engine}
+        for engine in engines:
+            event.listen(engine, "before_cursor_execute", count)
+        try:
+            ScheduledTaskService(h.service.controller, store=h.service.store, request_store=h.requests).recover_processing_requests()
+        finally:
+            for engine in engines:
+                event.remove(engine, "before_cursor_execute", count)
+                with engine.connect() as conn:
+                    conn.connection.driver_connection.set_progress_handler(None, 0)
+        return steps
+
+    work_of_a_start()  # The first one settles what is live.
+    before = work_of_a_start()
+    assert any("callback_status" in statement for statement in before)
+    with h.engine.begin() as conn:
+        conn.execute(agent_runs.insert(), [dict(
+            id=f"old{i}", run_type=("agent_run", "scheduled", "watch")[i % 3], status=("succeeded", "failed", "canceled")[i % 3],
+            session_id="sesB", source_kind="agent", source_actor="sesB", callback_session_id="sesA" if i % 2 else None,
+            callback_status=None if i % 4 else "sent", created_at=NOW, updated_at=NOW, completed_at=NOW, metadata_json="{}",
+        ) for i in range(6000)])
+        conn.execute(messages.insert(), [dict(
+            id=f"old{i}", session_id="sesB", platform="avibe", author="agent", type="result", source="agent",
+            content_text="Historical reply", content_json="{}", metadata_json="{}", created_at=NOW, updated_at=NOW,
+        ) for i in range(6000)])
+    grown = {statement: (before.get(statement, 0), steps) for statement, steps in work_of_a_start().items() if steps > before.get(statement, 0) + 100}
+    assert not grown
+
+
 @pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
 @pytest.mark.parametrize(("status", "count", "public_status"), [
     ("failed", 1, "The run failed."),
@@ -1353,9 +1399,14 @@ def test_an_inherited_mark_withholds_the_text_without_claiming_a_message(harness
     said = h.requests.get_run(h.requests.get_run(run.id)["callback_run_id"])["message"]
     held = "also held" if own else "may also hold"
     assert said == f"The run was canceled. The Turn {held} a message from the user, so its text is not shown here."
-    shown = _cli_run_result_payload(h.requests, h.requests.get_run(run.id))
+    shown = _cli_run_result_payload(
+        h.requests,
+        h.requests.get_run(run.id),
+        include_withheld_reason=True,
+    )
     assert "Private reply" not in json.dumps(shown)
     assert shown.get("result_withheld", False) is not own
+    assert shown["result_withheld_reason"] == ("person_input" if own else "unknown")
 
 
 @pytest.mark.parametrize("binding", ["terminal-metadata", "foreign-metadata"])
@@ -1603,6 +1654,7 @@ def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, mon
     assert payload["status"] == "succeeded"
     assert "result_text" not in payload and "other_outputs" not in payload
     assert payload["result_withheld"] is True
+    assert payload["result_withheld_reason"] == "unknown"
     assert h.requests.get_run(run.id)["result_text"] == reply
 
     with h.engine.begin() as conn:
@@ -1613,6 +1665,7 @@ def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, mon
     assert cli.cmd_runs_show(SimpleNamespace(run_id=run.id)) == 0
     payload = json.loads(capsys.readouterr().out)["run"]
     assert payload["result_text"] == _private_return("succeeded")
+    assert payload["result_withheld_reason"] == "person_input"
 
 
 def test_notice_marker_and_outbox_roll_back_together(harness, monkeypatch):
@@ -2094,3 +2147,40 @@ def test_a_carried_copy_of_an_old_report_does_not_answer_a_newer_dispatch(harnes
     _accept(h, report, suffix="~carry")
     assert _pair(h)["state"] == "open"
     assert h.lane._notify(_pair(h))
+
+
+@pytest.mark.parametrize("how,settles", [("nobody waits", True), ("begun before", True), ("the sender waits", True), ("another matter", False)])
+async def test_a_matter_that_ends_is_the_word_back_to_the_letter_it_began_with(harness, how, settles):
+    """The end is told by the system, so the maker writes no letter. Nobody says of him then that he owes an answer."""
+    from datetime import timezone
+
+    from core.handlers.matter_news import MatterNews
+    from storage import matters, turn_speech
+
+    h, now = harness, datetime.now(timezone.utc)
+    with h.engine.begin() as conn:
+        turn_speech.set_slip(conn, True)
+        if how == "another matter":
+            matters.hold(conn, "sesB", "none", {"fix": "his own"}, now)
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        if how != "nobody waits":
+            matters.hold(conn, "sesB", turn, {"fix": "at it"}, now)
+        if how in ("the sender waits", "another matter"):
+            matters.wait(conn, "sesA", "next", {"after": "sesB/fix", "message": "go on"}, now)
+        matters.hold(conn, "sesB", turn, {"fix": {"done": "finished"}}, now)
+    _finish(h, turn, [run])
+    pair, news = _pair(h), MatterNews(h.service)
+    assert pair["state"] == "open" and not h.lane._notify(pair)  # The news is there and no input yet.
+    items, _ = news.scan(limit=8, occupied=frozenset(), cursor=None)
+    for item in items:
+        await news.process(item)
+    [told] = h.requests.list_pending()
+    assert told.session_id == "sesA"
+    if settles:
+        assert not h.lane._notify(pair)  # Nor while it is queued.
+    _accept(h, told)
+    assert _pair(h)["state"] == ("answered" if settles else "open")
+    h.lane._notify(pair)
+    assert len(_notices(h)) == (not settles)

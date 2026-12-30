@@ -103,7 +103,7 @@ export function ChatPageSkeleton({ onBack }: { onBack: () => void }) {
       )}
     >
       {/* The header bar as ChatHeaderBar draws it: the way back, and the title's place. */}
-      <div className="h-[calc(2.75rem+env(safe-area-inset-top))] shrink-0 border-b border-border bg-background/92 px-4 pt-[env(safe-area-inset-top)] backdrop-blur md:h-auto md:bg-surface/70 md:px-8 md:py-2.5 md:pt-2.5">
+      <div className="h-[calc(2.75rem+env(safe-area-inset-top))] shrink-0 border-b border-border bg-background/92 px-4 pt-[env(safe-area-inset-top)] backdrop-blur md:h-auto md:bg-chrome/70 md:px-8 md:py-2.5 md:pt-2.5">
         <div className="mx-auto flex h-full w-full max-w-(--chat-column-w) items-center gap-3 md:h-auto">
           <Button type="button" variant="outline" size="icon" onClick={onBack} aria-label={t('chat.back')} className="size-7 shrink-0">
             <ArrowLeft className="size-3.5" />

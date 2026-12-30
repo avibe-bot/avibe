@@ -3,10 +3,11 @@ import { createRef } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { atHand } from '../../lib/atHand';
-import { AT_HAND } from '../../lib/reactionEmojis';
+import { AT_HAND, atHand } from '../../lib/atHand';
 import { Markdown } from '../ui/markdown';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
+import { TodosContext } from './todo/TodosContext';
+import { TodoStore } from './todo/todoStore';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -28,6 +29,8 @@ const defaultBounds = {
 
 let selectionBounds = defaultBounds;
 let selectionLineRects = [defaultBounds];
+// Where the chat is seen, between its header and the composer.
+let chatBounds = defaultBounds;
 let coarsePointer = true;
 const originalInnerHeight = window.innerHeight;
 const originalInnerWidth = window.innerWidth;
@@ -61,15 +64,16 @@ beforeEach(() => {
     configurable: true,
     value: () => selectionLineRects,
   });
-  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
-    defaultBounds as DOMRect,
-  );
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function bounds(this: HTMLElement) {
+    return (this.dataset.testid === 'chat' ? chatBounds : defaultBounds) as DOMRect;
+  });
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
     value: { writeText },
   });
   selectionBounds = defaultBounds;
   selectionLineRects = [defaultBounds];
+  chatBounds = { ...defaultBounds, top: 0, bottom: 844 };
 });
 
 afterEach(() => {
@@ -96,7 +100,7 @@ function mountToolbar() {
   const containerRef = createRef<HTMLDivElement>();
   render(
     <>
-      <div ref={containerRef}>{TEXT}</div>
+      <div ref={containerRef} data-testid="chat">{TEXT}</div>
       <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} onAskInNew={ask} />
     </>,
   );
@@ -120,9 +124,10 @@ function mountBubble() {
   return containerRef.current!;
 }
 
+// Nobody tells of a finger here: the selection has to stand still.
 function settle() {
   fireEvent(document, new Event('selectionchange'));
-  act(() => vi.advanceTimersByTime(150));
+  act(() => vi.advanceTimersByTime(1_500));
 }
 
 function selectContainer(container: HTMLDivElement) {
@@ -130,8 +135,7 @@ function selectContainer(container: HTMLDivElement) {
   range.selectNodeContents(container);
   window.getSelection()!.removeAllRanges();
   window.getSelection()!.addRange(range);
-  fireEvent(document, new Event('selectionchange'));
-  act(() => vi.advanceTimersByTime(150));
+  settle();
 }
 
 function clearSelection() {
@@ -364,7 +368,7 @@ describe('chat selection action gesture lifetime', () => {
     fireEvent.pointerUp(button, press);
     // iOS processes the native tap after pointerup. Pointerdown.preventDefault
     // suppresses compatibility mouse events, not this touchend default action.
-    const end = new Event('touchend', { bubbles: true, cancelable: true });
+    const end = Object.assign(new Event('touchend', { bubbles: true, cancelable: true }), { touches: [] });
     fireEvent(button, end);
     expect(end.defaultPrevented).toBe(true);
     settle();
@@ -382,7 +386,7 @@ describe('chat selection action gesture lifetime', () => {
     const button = screen.getByRole('button', { name: 'chat.selection.quote' });
     fireEvent.pointerDown(button, press);
     fireEvent.pointerUp(button, { ...press, clientX: 500 });
-    const end = new Event('touchend', { bubbles: true, cancelable: true });
+    const end = Object.assign(new Event('touchend', { bubbles: true, cancelable: true }), { touches: [] });
     fireEvent(button, end);
     expect(end.defaultPrevented).toBe(false);
     expect(quote).not.toHaveBeenCalled();
@@ -671,6 +675,60 @@ describe('chat selection action gesture lifetime', () => {
     }
   });
 
+  // In the iPhone App the page runs up under the clock (59 px), the header (44) stands below it.
+  describe('in the iPhone App, between the header and the composer', () => {
+    const line = (top: number) => ({ ...defaultBounds, top, bottom: top + 22, left: 40, right: 340, width: 300, height: 22 });
+    const place = (first: number, last: number) => {
+      const lines = [line(first), line(last)];
+      selectionBounds = { ...lines[0], bottom: lines[1].bottom, height: lines[1].bottom - first };
+      selectionLineRects = lines;
+      mountToolbar();
+      return Number.parseFloat(screen.getByRole('toolbar').style.top);
+    };
+    beforeEach(() => {
+      chatBounds = { ...defaultBounds, top: 103, bottom: 730 };
+      const real = window.getComputedStyle.bind(window);
+      vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => (
+        el.getAttribute('role') === 'toolbar' ? { scrollMarginTop: '59px' } as CSSStyleDeclaration : real(el, pseudo)
+      ));
+    });
+
+    it.each([
+      ['begins above the visible chat and ends in it', -900, 480],
+      ['begins in the chat and ends below it', 300, 1_500],
+      ['fills all of it and more', -900, 1_500],
+      ['lies wholly above it', -200, -100],
+      ['lies wholly below it', 900, 1_000],
+    ])('keeps the toolbar in the visible chat when the selection %s', (_name, first, last) => {
+      const top = place(first, last);
+      expect(top).toBeGreaterThanOrEqual(103);
+      expect(top + 36).toBeLessThanOrEqual(730);
+    });
+
+    it('may lie over the header beside a line high in the chat, but never under the clock', () => {
+      expect(place(170, 170)).toBe(170 - 36 - 44 - 8);
+      cleanup();
+      // No room between the clock and the line: below it.
+      expect(place(140, 140)).toBe(140 + 22 + 44 + 8);
+    });
+
+    it('goes over the composer, clear of the words, when they are in view and leave no room beside them', () => {
+      // The keyboard is open: the App makes the page that much shorter.
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 425 });
+      chatBounds = { ...defaultBounds, top: 103, bottom: 340 };
+      const top = place(150, 310);
+      expect(top).toBe(425 - 36 - 8);
+      expect(top).toBeGreaterThanOrEqual(310 + 22 + 44);
+    });
+
+    it('flips below for a mouse too, before it would reach the clock', () => {
+      coarsePointer = false;
+      expect(place(100, 100)).toBe(100 + 22 + 8);
+      cleanup();
+      expect(place(111, 111)).toBe(111 - 36 - 8);
+    });
+  });
+
   // Rects WebKit reports for a one-line selection that starts in bold text
   // ("**v6**：…"): the bold rect sits a fraction of a pixel lower than the
   // regular-text rect after it. Offsets place the line in each viewport half.
@@ -714,6 +772,25 @@ describe('chat selection action gesture lifetime', () => {
     const top = Number.parseFloat(toolbar.getAttribute('style')!.match(/top:\s*([^;]+)/)![1]);
 
     expect(top).toBe(36);
+  });
+
+  it('flips below on a desktop when the words begin behind the header', () => {
+    coarsePointer = false;
+    chatBounds = { ...defaultBounds, top: 96, bottom: 730 };
+    selectionBounds = { ...defaultBounds, top: 88, bottom: 132, height: 44 };
+    selectionLineRects = [{ ...selectionBounds, bottom: 110 }, { ...selectionBounds, top: 110 }];
+    mountToolbar();
+    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(132 + 8);
+  });
+
+  it('stays over the composer on a desktop when there is no room above words that are all in view', () => {
+    coarsePointer = false;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 500 });
+    chatBounds = { ...defaultBounds, top: 40, bottom: 455 };
+    selectionBounds = { ...defaultBounds, top: 50, bottom: 452, height: 402 };
+    selectionLineRects = [{ ...selectionBounds, bottom: 72 }, { ...selectionBounds, top: 430 }];
+    mountToolbar();
+    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(500 - 36 - 8);
   });
 
   it.each([
@@ -761,5 +838,304 @@ describe('chat selection action gesture lifetime', () => {
     mountToolbar();
     fireEvent.keyDown(screen.getByRole('button', { name: 'chat.selection.quote' }), { key });
     expect(quote).toHaveBeenCalledExactlyOnceWith({ text: TEXT }, null);
+  });
+
+  it('switches the selection toolbar to-do button to Cross off with the dashed-check icon when the selected passage is already a to-do', () => {
+    coarsePointer = false;
+    const containerRef = createRef<HTMLDivElement>();
+    const store = new TodoStore();
+    const existingTodo = {
+      id: 'm_1:1',
+      message_id: 'm_1',
+      n: 1,
+      session_id: 'top_1',
+      partner: 'main',
+      topic: 'Release',
+      kind: 'message' as const,
+      line: 'Selected 中文消息 🌱',
+      words: { text: TEXT, nth: 0, of: 1, stands: true },
+      hurry: null,
+      by: { kind: 'me' as const },
+      at: '2026-12-28T12:00:00.000Z',
+      answered_at: null,
+    };
+    const addTodo = vi.fn();
+    const strikeTodo = vi.fn();
+    const todoPlace = { sessionId: 'top_1', partner: 'main', topic: 'Release', title: 'Release', readOnly: false };
+
+    const renderWithStore = () => (
+      <TodosContext.Provider
+        value={{
+          store,
+          canManageTodos: true,
+          addTodo,
+          strikeTodo,
+          putBackTodo: () => {},
+          setTodoHurry: () => {},
+          answerEnding: () => Promise.resolve(null),
+          setKeep: () => {},
+          unkeepWithUndo: () => {},
+          refreshTodos: () => {},
+          refreshKeeps: () => {},
+        }}
+      >
+        <div ref={containerRef}>
+          <div data-message-id="m_1">
+            <div data-message-bubble="">{TEXT}</div>
+          </div>
+        </div>
+        <SelectionQuoteToolbar containerRef={containerRef} todoPlace={todoPlace} />
+      </TodosContext.Provider>
+    );
+
+    store.seed({ todos: [], todosStatus: 'loaded', todosLoadedOnce: true });
+    const { rerender } = render(renderWithStore());
+    const bubble = containerRef.current!.querySelector('[data-message-bubble]')!;
+    const selectBubbleText = () => {
+      const range = document.createRange();
+      range.selectNodeContents(bubble);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      settle();
+    };
+
+    selectBubbleText();
+    expect(document.querySelector('[data-selection-todo]')?.textContent).toContain('todo.add');
+    expect(document.querySelector('[data-selection-todo] [data-todo-icon="add"]')).toBeTruthy();
+
+    act(() => store.seed({ todos: [existingTodo], todosStatus: 'loaded', todosLoadedOnce: true }));
+    rerender(renderWithStore());
+    expect(document.querySelector('[data-selection-todo]')?.textContent).toContain('todo.cross');
+    expect(document.querySelector('[data-selection-todo] [data-todo-icon="cross"]')).toBeTruthy();
+
+    fireEvent.click(document.querySelector('[data-selection-todo]')!);
+    expect(strikeTodo).toHaveBeenCalledExactlyOnceWith(existingTodo);
+    expect(addTodo).not.toHaveBeenCalled();
+  });
+});
+
+// Owner, 2026-12-29: the toolbar comes when the finger or the mouse button is let go, never before.
+describe('the toolbar comes at the release', () => {
+  const start = (coarse: boolean) => {
+    coarsePointer = coarse;
+    const containerRef = createRef<HTMLDivElement>();
+    render(
+      <>
+        <div ref={containerRef}>{TEXT}</div>
+        <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} />
+      </>,
+    );
+    const words = containerRef.current!.firstChild!;
+    return {
+      words,
+      select: (from: number, to: number) => {
+        window.getSelection()!.setBaseAndExtent(words, from, words, to);
+        fireEvent(document, new Event('selectionchange'));
+      },
+    };
+  };
+  const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+  const shown = () => screen.queryByRole('toolbar') !== null;
+  const mouse = (type: 'pointerDown' | 'pointerMove', on: Node, buttons: number) => (
+    fireEvent[type](on, { pointerType: 'mouse', button: 0, buttons })
+  );
+  it('waits for the mouse button through a pause, and a new drag hides it at once', () => {
+    const { words, select } = start(false);
+    mouse('pointerDown', words, 1);
+    select(0, 4);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    fireEvent.mouseUp(words, { detail: 1 });
+    wait(0);
+    expect(shown()).toBe(true);
+
+    mouse('pointerDown', words, 1);
+    select(2, 5);
+    expect(shown()).toBe(false);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    fireEvent.mouseUp(words, { detail: 1 });
+    wait(0);
+    expect(shown()).toBe(true);
+  });
+
+  it('is not lost when nobody reports the release of the mouse', () => {
+    const { words, select } = start(false);
+    mouse('pointerDown', words, 1);
+    select(0, 4);
+    mouse('pointerMove', words, 1);
+    wait(1_000);
+    expect(shown()).toBe(false);
+    mouse('pointerMove', words, 0);
+    wait(0);
+    expect(shown()).toBe(true);
+  });
+
+  it('comes when the selection stands still long enough with the button down, and goes with the next move', () => {
+    const { words, select } = start(false);
+    mouse('pointerDown', words, 1);
+    select(0, 4);
+    wait(1_500);
+    expect(shown()).toBe(true);
+    select(0, 5);
+    expect(shown()).toBe(false);
+    wait(1_400);
+    expect(shown()).toBe(false);
+  });
+
+  it('follows the keyboard as before, without going away in between', () => {
+    const { words, select } = start(false);
+    fireEvent.keyDown(words, { key: 'ArrowRight', shiftKey: true });
+    select(0, 4);
+    wait(150);
+    expect(shown()).toBe(true);
+    select(0, 5);
+    expect(shown()).toBe(true);
+  });
+
+  it("waits for a finger's lift through a pause, and shows it right after", () => {
+    const { words, select } = start(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    wait(500);
+    select(0, 2);
+    wait(1_400);
+    select(0, 5);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    fireEvent.touchEnd(words, { touches: [] });
+    // iOS writes its last range just after the lift.
+    wait(5);
+    select(0, 6);
+    wait(60);
+    expect(shown()).toBe(true);
+  });
+
+  it('comes in the end when the lift of a finger was lost', () => {
+    const { words, select } = start(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 4);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    wait(100);
+    expect(shown()).toBe(true);
+  });
+
+  it('stays as it is when it came by standing still and the finger is then let go', () => {
+    const { words, select } = start(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 4);
+    wait(1_500);
+    const toolbar = screen.getByRole('toolbar');
+    fireEvent.touchEnd(words, { touches: [] });
+    fireEvent(document, new Event('selectionchange'));
+    expect(screen.queryByRole('toolbar')).toBe(toolbar);
+    wait(200);
+    expect(screen.queryByRole('toolbar')).toBe(toolbar);
+  });
+
+  it('hides at once under a handle, whose lift only stillness tells', () => {
+    const { words, select } = start(true);
+    select(0, 4);
+    wait(1_500);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 5);
+    expect(shown()).toBe(false);
+    wait(1_400);
+    select(0, 6);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    wait(100);
+    expect(shown()).toBe(true);
+  });
+
+  it.each([['document', () => document], ['window', () => window]] as const)('shows it at once when the App tells the lift of a handle on the %s', (_where, on) => {
+    const { words, select } = start(true);
+    select(0, 4);
+    wait(1_500);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 5);
+    wait(1_000);
+    expect(shown()).toBe(false);
+    fireEvent(on(), new Event('avibe:native:selection.lift'));
+    select(0, 6);
+    wait(60);
+    expect(shown()).toBe(true);
+  });
+
+  it('does not take a drag that begins right after a tap for the end of that tap', () => {
+    const { words, select } = start(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    fireEvent.touchEnd(words, { touches: [] });
+    wait(50);
+    // Android takes the finger away from the page as it begins to select.
+    fireEvent.touchStart(words, { touches: [{ identifier: 2 }] });
+    wait(300);
+    fireEvent.touchCancel(words, { touches: [] });
+    select(0, 2);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    wait(100);
+    expect(shown()).toBe(true);
+    // A handle there tells the page nothing at all.
+    select(0, 3);
+    wait(400);
+    select(0, 4);
+    wait(1_400);
+    expect(shown()).toBe(false);
+  });
+
+  it('is not put off by a second finger', () => {
+    const { words, select } = start(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(0, 2);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }, { identifier: 2 }] });
+    select(0, 4);
+    fireEvent.touchEnd(words, { touches: [{ identifier: 1 }] });
+    wait(200);
+    expect(shown()).toBe(false);
+    fireEvent.touchEnd(words, { touches: [] });
+    wait(60);
+    expect(shown()).toBe(true);
+  });
+
+  it('leaves the keyboard free after a ctrl-click and after a lost lift', () => {
+    const { words, select } = start(false);
+    fireEvent.pointerDown(words, { pointerType: 'mouse', button: 0, buttons: 1, ctrlKey: true });
+    fireEvent.keyDown(words, { key: 'ArrowRight', shiftKey: true });
+    select(0, 2);
+    wait(150);
+    expect(shown()).toBe(true);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    fireEvent.keyDown(words, { key: 'ArrowRight', shiftKey: true });
+    select(0, 3);
+    wait(150);
+    expect(shown()).toBe(true);
+  });
+
+  it('hides a toolbar whose words went away under a press, when the next press comes', () => {
+    const { words, select } = start(false);
+    select(0, 4);
+    wait(150);
+    const button = screen.getByRole('button', { name: 'chat.selection.copy' });
+    fireEvent.pointerDown(button, { ...press, pointerType: 'mouse' });
+    window.getSelection()!.removeAllRanges();
+    fireEvent(document, new Event('selectionchange'));
+    expect(shown()).toBe(true);
+    mouse('pointerDown', words, 1);
+    expect(shown()).toBe(false);
+  });
+
+  it('takes a press on other words for a new one, not for a handle', () => {
+    const { words, select } = start(true);
+    select(0, 2);
+    wait(1_500);
+    fireEvent.touchStart(words, { touches: [{ identifier: 1 }] });
+    select(4, 6);
+    wait(1_400);
+    expect(shown()).toBe(false);
+    fireEvent.touchEnd(words, { touches: [] });
+    wait(60);
+    expect(shown()).toBe(true);
   });
 });

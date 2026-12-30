@@ -139,6 +139,7 @@ const designFrames = frames([
     route: '/chat/ses_main',
     fixtures: docsMainBotFixtures,
     hover: '[data-bot-handle="launch"]',
+    hoverWait: 5_500,
     render: () => <DesktopScreen />,
   },
   {

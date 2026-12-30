@@ -16,7 +16,7 @@ from core.json_response import JSONResponse, event_chunk
 from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, HoldProof, SnapshotResult
 from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
-from core.handlers.browser_channel import AccountGrant, BrowserChannel
+from core.handlers.browser_channel import AccountGrant, BrowserChannel, CustodyProjection
 from core.mobile_health_contract import MobileError, object_fields
 
 
@@ -57,12 +57,25 @@ async def _events(service, ticket):
                 with CancelScope(shield=True):
                     await asyncio.gather(next_frame, closed, return_exceptions=True)
             if frame["type"] == "handover.offer":
+                # Account offers have their own final writer. Let it retain
+                # the marker for retry when admission is temporarily unknown.
                 frame = await service.offer_frame(connection, frame["request_id"])
-            elif frame["type"] == "browser.read":
-                frame = await service.snapshot_frame(connection, frame)
-            if frame is not None and (connection.admission.account is None or await asyncio.to_thread(
-                device_channel_release.browser_account_channel_available, generation=generation,
-            )):
+            else:
+                available = connection.admission.account is None or await asyncio.to_thread(
+                    device_channel_release.browser_account_channel_available, generation=generation,
+                )
+                if isinstance(frame, CustodyProjection):
+                    frame = await service.custody_frame(connection, frame, stream_available=available)
+                elif not available:
+                    if frame["type"] in {"hold.ended", "hold.recovery"}:
+                        # A terminal or pause receipt cannot leave the peer
+                        # attached after the stream loses its release evidence.
+                        break
+                    continue
+                elif frame["type"] == "browser.read":
+                    frame = await service.snapshot_frame(connection, frame)
+            if frame is not None:
+                service.released_frame(connection, frame)
                 yield _frame(frame)
     finally:
         with CancelScope(shield=True):
@@ -240,11 +253,9 @@ def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
 
 
 async def _account_admission(service, envelopes, operation, data):
-    import time
-
     from core.handlers.browser_account_channel import authenticate_browser_link, install_browser_link
     from vibe.browser_channel_identity import (
-        credential_digest, load_registered_browser_identity, require_current_registration,
+        credential_digest, load_registered_browser_identity,
     )
 
     fields = {"binding_id", "key_version", "receipt_id"}
@@ -268,16 +279,14 @@ async def _account_admission(service, envelopes, operation, data):
             install_browser_link, registration, data["assertion"], data["challenge"], data["digest"], decision=decision,
         )
         return {"ok": True}
-    checked_at = time.monotonic()
     digest = credential_digest(envelopes.open_once(data["recipient"], data["sealed_credential"]))
     result = await asyncio.to_thread(authenticate_browser_link, registration, digest, decision=decision)
     admission = replace(
         result.admission,
         account=AccountGrant(
             registration.binding_id, registration.key_version, registration.receipt_id,
-            result.account_session_id, result.authority, checked_at,
+            result.account_session_id, result.authority, result.checked_at,
             registration.key_fingerprint,
         ),
     )
-    await asyncio.to_thread(require_current_registration, registration)
     return {"ticket": await service.issue_admission_ticket(admission)}

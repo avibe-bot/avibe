@@ -11,8 +11,10 @@ import vibe.runtime
 import ast
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -107,6 +109,33 @@ def test_doctor_bundles_have_identical_keys_and_interpolation() -> None:
             rendered = t(key, language, **{name: f"sample-{name}" for name in names})
             assert rendered != key
             assert not placeholder.search(rendered), f"unresolved placeholder in {language}:{key}"
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_desktop_terminal_path_uses_the_user_launcher_not_the_private_bin(monkeypatch, tmp_path, language):
+    root = tmp_path / "runtime"
+    private = root / "bin" / "vibe"
+    entry = tmp_path / ".local" / "bin" / "vibe"
+    for path in (private, entry):
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+    entry.write_text("#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\n# Avibe Desktop standalone launcher\nexit 0\n")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ROOT", str(root))
+    monkeypatch.setenv("PATH", str(private.parent))
+    items = cli._local_cli_installation_items(language=language)
+    assert [item.get("action") for item in items] == ['export PATH="$PATH:$HOME/.local/bin"']
+    assert items[0]["status"] == "warn"
+    assert items[0]["copy_action"] is True
+    monkeypatch.setenv("PATH", f"{private.parent}:{entry.parent}")
+    items = cli._local_cli_installation_items(language=language)
+    assert [item["status"] for item in items] == ["pass"]
+    assert str(entry) in items[0]["message"]
+    entry.write_text("#!/bin/sh\nexit 0\n")
+    assert not any(item.get("copy_action") for item in cli._local_cli_installation_items(language=language))
 
 
 def test_doctor_finite_vocabulary_has_one_projection_owner() -> None:
@@ -634,6 +663,50 @@ def passive_doctor(doctor_config, monkeypatch, tmp_path):
         return result
 
     return run
+
+
+@pytest.mark.parametrize("opencode_enabled", [False, True])
+@pytest.mark.parametrize("install_kind", ["pip", "uv", "desktop"])
+def test_doctor_checks_only_dependencies_owned_by_the_backend_or_install(
+    monkeypatch, tmp_path, capsys, opencode_enabled, install_kind
+):
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe.ui_server import app
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    if install_kind == "uv":
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "uv/tools/avibe-os/bin/python"))
+    elif install_kind == "desktop":
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "desktop/runtime/python/bin/python3"))
+
+    config = v2_config.V2Config.default()
+    config.language = "zh"
+    config.runtime.default_cwd = str(tmp_path)
+    config.agents.opencode.enabled = opencode_enabled
+    config.agents.opencode.cli_path = str(bin_dir / "opencode")
+    config.save()
+
+    cli.cmd_doctor(SimpleNamespace(json=True))
+    terminal_report = json.loads(capsys.readouterr().out)
+    if install_kind == "desktop":
+        monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    client = app.test_client()
+    response = client.post("/api/doctor", json={}, headers=csrf_headers(client))
+    assert response.status_code == 200
+
+    opencode_key = "agentCliMissing" if opencode_enabled else "agentDisabled"
+    for language, report in (("en", terminal_report), ("zh", response.json())):
+        items = [item for group in report["groups"] for item in group["items"]]
+        opencode_message = t(
+            f"doctor.item.{opencode_key}", language, agent="OpenCode", path=config.agents.opencode.cli_path,
+        )
+        [opencode] = [item for item in items if item["message"] == opencode_message]
+        assert opencode["status"] == ("warn" if opencode_enabled else "pass")
+        uv_warnings = [item["status"] for item in items if item["message"] == t("doctor.item.uvMissing", language)]
+        assert uv_warnings == (["warn"] if install_kind == "uv" else [])
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])

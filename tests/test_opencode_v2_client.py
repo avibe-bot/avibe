@@ -9,6 +9,7 @@ import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from tests.fake_pid_helpers import fake_pid
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -24,6 +25,7 @@ from modules.agents.opencode import client_manager as oc_client_manager
 from modules.agents.opencode import picker_inventory
 from modules.agents.opencode import server as oc_server
 from modules.agents.opencode.agent import OpenCodeAgent
+from modules.agents.opencode.client import OpenCodeServerClient
 from modules.agents.opencode.poll_loop import OpenCodePollLoop
 from modules.agents.opencode.session import (
     OPENCODE_CONTINUITY_MARKER,
@@ -112,6 +114,7 @@ def _setup_isolated_home(
         (cfg_dir / "opencode.json").write_text(json.dumps(opencode_config, indent=2), encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls, h=home: h))
     return home
 
@@ -1119,6 +1122,7 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
 
     class _BoundedV2Server:
         protocol = PROTOCOL_V2
+        generation_id = "ocg_live"
 
         def __init__(self, *, inbox_hit: str | None = None):
             self.inbox_hit = inbox_hit
@@ -1176,16 +1180,21 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
             agent.render_input = lambda text, _meta=None: text
 
             target = SimpleNamespace(
+                logical_turn_id="turn_1",
                 base_session_id="ses_1",
                 agent_request=SimpleNamespace(base_session_id="ses_1"),
             )
             req = SteerRequest(
                 target_session_id="ses_1",
                 expected_logical_turn_id="turn_1",
-                expected_native_turn_id=state.native_turn_id,
+                expected_native_turn_id="opencode:oc_1:ocg_live",
                 text="keep going",
                 attempt_id="atm_1234567890abcdef1234567890abcdef",
             )
+            target.logical_turn_id = "turn_previous"
+            stale = await agent.steer_active_turn(req, target)
+            assert stale.reason == "stale_logical_turn"
+            target.logical_turn_id = "turn_1"
             res = await agent.steer_active_turn(req, target)
             assert res.outcome is SteerOutcome.ACCEPTED
             assert observed_stop_ids == [{"msg_baseline"}]
@@ -2194,7 +2203,7 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
     (ready_dir / "sys_sample.txt").write_text("prompt", encoding="utf-8")
     gen = oc_server.OpenCodeGeneration(
         generation_id=gen_id,
-        pid=999999,
+        pid=fake_pid(999999),
         port=4096,
         spec_digest="d" * 64,
         process_created_at=None,
@@ -2206,7 +2215,6 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
         auth_secret="stop-secret",
         plugin_ready_dir=ready_dir,
     )
-    gen.process_alive = lambda: False  # type: ignore[method-assign]
 
     async def _run_stop():
         loop_thread_ids.append(threading.get_ident())
@@ -2470,7 +2478,7 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
         for proto in (PROTOCOL_V1, PROTOCOL_V2):
             gen = oc_server.OpenCodeGeneration(
                 generation_id=f"ocg_ser_{proto}",
-                pid=999998,
+                pid=fake_pid(999998),
                 port=4096,
                 spec_digest="d" * 64,
                 process_created_at=None,
@@ -2479,7 +2487,6 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
                 protocol=proto,
                 caller_context_path="",
             )
-            gen.process_alive = lambda: False  # type: ignore[method-assign]
             orig_write = oc_server.write_atomic
             write_threads: list[int] = []
             loop_tid = threading.get_ident()
@@ -2743,5 +2750,321 @@ def test_v2_provider_catalog_waits_for_cold_async_plugin_load(tmp_path, monkeypa
             assert "fixture-lab" in conn_map and conn_map["fixture-lab"]["auth_type"] == "api"
             assert any(p["id"] == "openai" and "gpt-5-local" in p["models"] for p in config_raw["providers"])
             assert "fixture-lab" in auth_raw
+
+    asyncio.run(_run())
+
+
+def test_v2_hub_overlay_preserves_model_capabilities_variants_and_strips_v2_computer_mcp() -> None:
+    """Contract: V2 Hub overlay projection preserves model limit, modalities, tool_call, reasoning, variant settings, and removes stale mcp.servers.avibe_computer."""
+    from vibe.opencode_config import managed_opencode_runtime_config_content
+
+    v1_hub_overlay = {
+        "enabled_providers": ["avibe-anthropic"],
+        "mcp": {
+            "servers": {
+                "avibe_computer": {"type": "remote", "url": "https://stale.invalid"},
+                "notes": {"type": "local", "command": ["notes"]},
+            }
+        },
+        "provider": {
+            "avibe-anthropic": {
+                "name": "Avibe Anthropic",
+                "npm": "@ai-sdk/anthropic",
+                "options": {"baseURL": "http://127.0.0.1:19999/v1", "apiKey": "hub-token"},
+                "models": {
+                    "claude-sonnet": {
+                        "id": "claude-sonnet",
+                        "name": "Claude Sonnet",
+                        "limit": {"context": 200000, "output": 16384},
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "tool_call": True,
+                        "reasoning": True,
+                        "variants": {
+                            "high": {"effort": "high"},
+                            "none": {"thinking": {"type": "disabled"}},
+                        },
+                    }
+                },
+            }
+        },
+    }
+
+    projected = json.loads(
+        managed_opencode_runtime_config_content(json.dumps(v1_hub_overlay), opencode_version="2.0.32")
+    )
+    model = projected["providers"]["avibe-anthropic"]["models"]["claude-sonnet"]
+    assert model["limit"] == {"context": 200000, "output": 16384}
+    assert model["modalities"] == {"input": ["text", "image"], "output": ["text"]}
+    assert model["tool_call"] is True
+    assert model["reasoning"] is True
+    assert model["variants"] == [
+        {"id": "high", "settings": {"effort": "high"}},
+        {"id": "none", "settings": {"thinking": {"type": "disabled"}}},
+    ]
+    assert "avibe_computer" not in projected["mcp"]["servers"]
+    assert projected["mcp"]["servers"]["notes"] == {"type": "local", "command": ["notes"]}
+
+
+def test_v2_default_config_filters_hub_providers_and_catalog_keeps_omitted_variants_and_release_date(
+    tmp_path: Path,
+) -> None:
+    """Contract: V2 get_default_config strips internal Hub entries, and _fetch_provider_catalog omits absent variants and retains release_date."""
+    from modules.agents.opencode.utils import (
+        build_opencode_model_option_items,
+        resolve_opencode_reasoning_effort,
+    )
+
+    async def handle_config(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "info": {
+                            "model": {"providerID": "avibe-openai", "id": "gpt-5"},
+                            "providers": {
+                                "avibe-openai": {"name": "Avibe OpenAI"},
+                                "openai": {"name": "OpenAI"},
+                            },
+                        }
+                    }
+                ]
+            }
+        )
+
+    async def handle_model(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "alpha-old",
+                        "providerID": "openai",
+                        "name": "Alpha Old",
+                        "release_date": "2025-01-01",
+                        "capabilities": {"reasoning": True},
+                    },
+                    {
+                        "id": "zeta-new",
+                        "providerID": "openai",
+                        "name": "Zeta New",
+                        "releaseDate": "2026-11-01",
+                        "capabilities": {"reasoning": True},
+                    },
+                    {
+                        "id": "no-reason",
+                        "providerID": "openai",
+                        "name": "No Reason",
+                        "release_date": "2024-01-01",
+                        "capabilities": {"reasoning": False},
+                    },
+                    {
+                        "id": "deepseek-chat",
+                        "providerID": "deepseek",
+                        "name": "DeepSeek Chat",
+                    },
+                ]
+            }
+        )
+
+    async def handle_provider(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "openai", "name": "OpenAI", "integrationID": "openai", "activation": "enabled"},
+                    {"id": "deepseek", "name": "DeepSeek", "integrationID": "deepseek", "activation": "disabled"},
+                ]
+            }
+        )
+
+    async def handle_integration(_req):
+        return web.json_response({"data": []})
+
+    routes = [
+        ("GET", "/api/config", handle_config),
+        ("GET", "/api/model", handle_model),
+        ("GET", "/api/provider", handle_provider),
+        ("GET", "/api/integration", handle_integration),
+    ]
+
+    async def _run():
+        async with _v2_client_server(routes, model_hub_provider_ids=("avibe-openai",)) as (hub_client, _b, _p):
+            default_cfg = await hub_client.get_default_config(str(tmp_path))
+            assert "avibe-openai" not in (default_cfg.get("providers") or {})
+            assert default_cfg.get("model") != "avibe-openai/gpt-5"
+
+        async with _v2_client_server(routes) as (direct_client, _b, _p):
+            models = await direct_client.get_available_models(str(tmp_path))
+            assert [p["id"] for p in models["providers"]] == ["openai"]
+            openai_provider = models["providers"][0]
+            zeta = openai_provider["models"]["zeta-new"]
+            assert "variants" not in zeta
+            assert zeta["release_date"] == "2026-11-01"
+            assert (
+                resolve_opencode_reasoning_effort(
+                    {"providerID": "openai", "modelID": "zeta-new"},
+                    "high",
+                    models,
+                )
+                == "high"
+            )
+            assert (
+                resolve_opencode_reasoning_effort(
+                    {"providerID": "openai", "modelID": "no-reason"},
+                    "high",
+                    models,
+                )
+                is None
+            )
+            items = build_opencode_model_option_items(models, max_total=10)
+            assert [item["value"] for item in items] == [
+                "openai/zeta-new",
+                "openai/alpha-old",
+                "openai/no-reason",
+            ]
+
+            native_models = await direct_client.get_native_available_models(str(tmp_path))
+            assert {p["id"] for p in native_models["providers"]} == {"openai", "deepseek"}
+
+    asyncio.run(_run())
+
+
+def test_binary_version_does_not_cache_transient_failure_and_ignores_nonzero_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract: Transient --version probe failures are not cached as None, and nonzero stderr output is not parsed as a version."""
+    fake_bin = tmp_path / "opencode"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    st = fake_bin.stat()
+    inputs = oc_client_manager.OpenCodeLaunchInputs(
+        executable=str(fake_bin),
+        binary_identity={"path": str(fake_bin), "stat": (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)},
+        renew_epoch=0,
+        caller_context_path=str(tmp_path / "caller.json"),
+        user_config={},
+        credentials=None,
+    )
+    oc_client_manager._binary_versions.clear()
+
+    outcomes = iter(
+        [
+            SimpleNamespace(returncode=1, stdout="", stderr="warning: wrapper 1.2.3 failed"),
+            SimpleNamespace(returncode=0, stdout="2.0.32\n", stderr=""),
+        ]
+    )
+    monkeypatch.setattr(oc_client_manager.subprocess, "run", lambda *_a, **_kw: next(outcomes))
+
+    assert oc_client_manager._binary_version(inputs) is None
+    assert oc_client_manager._binary_version(inputs) == "2.0.32"
+
+
+def test_v2_provider_api_diagnostic_isolates_v1_and_v2_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract: V2 provider diagnostics read single-source V2 credentials, never post V1 keys to V2 URLs, and V1 stays V1-only."""
+    home = _setup_isolated_home(tmp_path, monkeypatch, "v2_diag_home")
+    hits: list[str] = []
+
+    async def handle_chat(req):
+        hits.append(req.headers.get("authorization", ""))
+        return web.Response(text="<!doctype html><html><body>Login</body></html>", content_type="text/html")
+
+    routes = [("POST", "/chat/completions", handle_chat)]
+
+    async def _run():
+        async with _v2_client_server(routes) as (v2_client, base_url, _port):
+            cfg_path = home / ".config" / "opencode" / "opencode.json"
+            auth_path = home / ".local" / "share" / "opencode" / "auth.json"
+            auth_path.parent.mkdir(parents=True, exist_ok=True)
+            auth_path.write_text(json.dumps({"my-relay": {"type": "api", "key": "sk-legacy-v1"}}), encoding="utf-8")
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "my-relay": {
+                                "package": "@ai-sdk/openai-compatible",
+                                "settings": {"baseURL": base_url, "apiKey": "sk-v2-inline"},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            diag = await v2_client.get_provider_api_diagnostic("my-relay", "gpt-test")
+            assert diag is not None and "HTML page" in diag
+            assert hits == ["Bearer sk-v2-inline"]
+
+            hits.clear()
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "my-relay": {
+                                "package": "@ai-sdk/openai-compatible",
+                                "settings": {"baseURL": base_url},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert await v2_client.get_provider_api_diagnostic("my-relay", "gpt-test") is None
+            assert hits == []
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "provider": {
+                            "my-relay": {
+                                "npm": "@ai-sdk/openai-compatible",
+                                "options": {"baseURL": "https://old.example/v1", "apiKey": "sk-v1-old"},
+                            }
+                        },
+                        "providers": {
+                            "my-relay": {
+                                "package": "@ai-sdk/openai-compatible",
+                                "settings": {"baseURL": base_url},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert await v2_client.get_provider_api_diagnostic("my-relay", "gpt-test") is None
+            assert hits == []
+
+            v1_client = OpenCodeServerClient(base_url=base_url)
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "my-relay": {
+                                "package": "@ai-sdk/openai-compatible",
+                                "settings": {"baseURL": base_url, "apiKey": "sk-v2-inline"},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert await v1_client.get_provider_api_diagnostic("my-relay", "gpt-test") is None
+            assert hits == []
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "provider": {
+                            "my-relay": {
+                                "npm": "@ai-sdk/openai-compatible",
+                                "options": {"baseURL": base_url},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            v1_diag = await v1_client.get_provider_api_diagnostic("my-relay", "gpt-test")
+            assert v1_diag is not None and "HTML page" in v1_diag
+            assert hits == ["Bearer sk-legacy-v1"]
 
     asyncio.run(_run())

@@ -7,12 +7,16 @@ from dataclasses import dataclass
 import io
 import json
 import time
+from time import monotonic
 from urllib.parse import urlsplit
 import wave
 
 import aiohttp
 
+from core.handlers.device_voice import VoiceUpstreamFailure
+
 REALTIME_SECONDS = 10
+COOLDOWN_SECONDS = 30
 MAX_OUTPUT_PCM = 24000 * 2 * 30
 SEGMENT_PCM_BYTES = 24000 * 2 * 600 // 1000
 
@@ -36,11 +40,29 @@ def pcm_wav(pcm: bytes) -> bytes:
     return out.getvalue()
 
 
+@dataclass
+class RealtimeCooldown:
+    """One active Cloud destination per controller, shared across conversations."""
+
+    destination: tuple[str, str] | None = None
+    until: float = 0
+
+    def check(self, destination: tuple[str, str]) -> None:
+        if self.destination == destination and monotonic() < self.until:
+            raise VoiceUpstreamFailure("cooldown")
+        self.destination = None
+
+    def remember(self, destination: tuple[str, str]) -> None:
+        self.destination = destination
+        self.until = monotonic() + COOLDOWN_SECONDS
+
+
 class RealtimeSession:
     """One reusable Cloud socket; an unsuccessful turn always discards it."""
 
-    def __init__(self, config, instructions: str):
+    def __init__(self, config, instructions: str, *, cooldown: RealtimeCooldown | None = None):
         self.config, self.instructions = config, instructions
+        self.cooldown = cooldown or RealtimeCooldown()
         self.client = None
         self.socket = None
         self.context_task = None
@@ -94,6 +116,9 @@ class RealtimeSession:
             parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"}
         ):
             raise ValueError("voice_unavailable")
+        destination = runtime.instance_id, url
+        self.cooldown.check(destination)
+
         async def reject_redirect(*_):
             # Custom device-secret headers must never follow a redirect.
             raise ValueError("voice_unavailable")
@@ -104,14 +129,34 @@ class RealtimeSession:
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=3),
             trace_configs=[trace],
         )
-        self.socket = await self.client.ws_connect(
-            url, headers={"X-Vibe-Instance-Id": runtime.instance_id,
-                          "X-Vibe-Device-Secret": runtime.device_secret},
-            max_msg_size=2_000_000,
-        )
+        try:
+            self.socket = await self.client.ws_connect(
+                url, headers={"X-Vibe-Instance-Id": runtime.instance_id,
+                              "X-Vibe-Device-Secret": runtime.device_secret},
+                max_msg_size=2_000_000,
+            )
+        except aiohttp.WSServerHandshakeError as error:
+            if error.status == 404:
+                self.cooldown.remember(destination)
+            raise VoiceUpstreamFailure(error.status) from None
         await self.socket.send_json({"type": "start", "instructions": self.instructions})
-        if await self.socket.receive_json() != {"type": "ready", "protocol": "avibe-device-voice-v1"}:
-            raise ValueError("voice_upstream_unavailable")
+        event = await self._receive_event()
+        if event == {"type": "error", "code": "model_service_not_configured"}:
+            self.cooldown.remember(destination)
+            raise VoiceUpstreamFailure("not_configured")
+        if event == {"type": "error", "code": "upstream_unavailable"}:
+            raise VoiceUpstreamFailure("upstream")
+        if event != {"type": "ready", "protocol": "avibe-device-voice-v1"}:
+            raise VoiceUpstreamFailure("protocol")
+
+    async def _receive_event(self):
+        message = await self.socket.receive()
+        if message.type != aiohttp.WSMsgType.TEXT:
+            raise VoiceUpstreamFailure("protocol" if message.type == aiohttp.WSMsgType.BINARY else "network")
+        try:
+            return json.loads(message.data)
+        except ValueError:
+            raise VoiceUpstreamFailure("protocol") from None
 
     async def turn(self, request_id: str, wav: bytes, on_response, on_audio):
         try:
@@ -141,13 +186,13 @@ class RealtimeSession:
         response = None
         first_audio = None
         while True:
-            message = await self.socket.receive()
-            if message.type != aiohttp.WSMsgType.TEXT:
-                raise ValueError("voice_upstream_unavailable")
-            event = json.loads(message.data)
+            event = await self._receive_event()
             if not isinstance(event, dict) or event.get("turn_id") != request_id:
-                raise ValueError("voice_upstream_unavailable")
+                raise VoiceUpstreamFailure("protocol")
             kind = event.get("type")
+            if kind == "error":
+                # After ready this is a turn failure, never evidence of a missing route.
+                raise VoiceUpstreamFailure("upstream")
             if kind == "audio" and response is None and set(event) == {"type", "turn_id", "audio"}:
                 if not isinstance(event["audio"], str):
                     raise ValueError("invalid_audio")

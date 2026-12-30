@@ -264,7 +264,7 @@ from .provenance import (
     produce_turn_outcome,
     quota_cut_or_none,
 )
-from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
+from .opaque_provenance import OpaqueProvenanceRegistry, compacted_pasts, filter_opaque_history, without_compacted_pasts
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
 from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
@@ -1069,6 +1069,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # Opaque provider continuations are process-local by design. Unlike turn
         # provenance and capability evidence, this registry never touches disk.
         self.opaque_provenance = opaque_provenance or OpaqueProvenanceRegistry()
+        # Which account refused which compacted history, by fingerprint. Forgotten, it is learned again by one refusal.
+        self.refused_pasts = OpaqueProvenanceRegistry()
         # Execution identity comes from the adapter/producing admission, never
         # a packaged stamp. The static overlays below are still startup-cached.
         self.engine_stamp = UNKNOWN_ENGINE_RELEASE
@@ -8508,7 +8510,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             self.recovery.release(source.id, target, settlement_generation)
             return event_reason, False
         settlement_rule = source_settlement_rule(event_reason)
-        if decision.reason == "network" and outcome is not None and outcome.stream_started:
+        if outcome is not None and outcome.stream_started and (
+            decision.reason == "network" or not decision.write_health
+        ):
+            # The Source had just answered. A rest, however short, would also hold every other chat on
+            # it until the next request shows output.
             return event_reason, False
         if (
             decision.reason == "unclassified_error"
@@ -8601,6 +8607,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 )
             self.recovery.release(source.id, target, generation)
         return event_reason, persisted
+
+    def _has_ready_backup(self, resolved: ResolvedInvocation) -> bool:
+        """Whether the next request like this one could run through the Hub on another Source right now."""
+
+        _config, resolution = self._inspect_terminal_chain(
+            backend=resolved.backend, model_id=resolved.requested_model_id, reasoning_effort=resolved.routing_effort,
+        )
+        return any(
+            hop.runnable and hop.source is not None and hop.source.supply_channel == "hub"
+            and hop.source_id != resolved.source_id
+            for hop in resolution.inspected_hops
+        )
 
     def _inspect_terminal_chain(
         self,
@@ -9060,9 +9078,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 None,
             )
             if source is not None:
+                rest = decision
+                if outcome.dropped_stream and self._has_ready_backup(resolved):
+                    # Left without a rest, a Source that cuts every answer would never give way to it.
+                    rest = replace(
+                        decision, cooldown_seconds=RETRY_DELAYS["server_error"][0], retry_delays=None, write_health=True,
+                    )
                 _reason, source_transition_persisted = await self._settle_fallback_source(
                     source,
-                    decision,
+                    rest,
                     backend=resolved.backend,
                     model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
                     settlement_generation=resolved.settlement_generation,
@@ -9235,6 +9259,31 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 ):
                     raise _InvocationPlanChanged
                 attempt_request = request
+                short_first_byte = (
+                    backend == "vibey"
+                    and stream
+                    and not exact_retry
+                    and isinstance(request, ModelHubRequest)
+                    and source.kind == "subscription"
+                    and source.vendor == "gemini"
+                    and source.protocol == "google"
+                )
+                if short_first_byte:
+                    position = candidates.index(candidate)
+                    short_first_byte = any(
+                        hop.source is not None
+                        and hop.source_id != source.id
+                        and hop.model_id == model_id
+                        and not self._effort_refused(hop.source, hop.model_id, request)
+                        and _google_admission_skip_reason(
+                            getattr(request, "protocol", None),
+                            hop.source.protocol,
+                            hop.model_id,
+                            stream,
+                            engine=self.hosted_evidence().engine,
+                        ) is None
+                        for hop in candidates[position + 1:]
+                    )
                 identity = identity_digest(source)
                 if backend == "vibey":
                     reason = _google_admission_skip_reason(
@@ -9303,12 +9352,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         identity=identity,
                         registry=self.opaque_provenance,
                     )
+                    if pasts := compacted_pasts(attempt_request):
+                        attempt_request = without_compacted_pasts(
+                            attempt_request, pasts - self._pasts_to_ask(source, attempt_request))
                 if fast_catalog is not None:
                     # Read on this final snapshot: a hop asks for the fast tier only
                     # where its exact Source and model can carry the field.
                     fast_body = fast_catalog.body_for(source, model_id, getattr(request, "protocol", None))
                     if fast_body is not None:
                         attempt_request = _with_body_fields(attempt_request, fast_body)
+                if short_first_byte and isinstance(attempt_request, ModelHubRequest):
+                    attempt_request = attempt_request.with_payload(dict(attempt_request), short_first_byte=True)
                 if recovery_request is not None and getattr(request, "buffer_responses", False):
                     if recovery_request.resending:
                         if not await asyncio.to_thread(operator.eq, attempt_request, recovery_request.buffered_body):
@@ -9346,6 +9400,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # Use its existing owner outside the lock, then revalidate the plan.
             await self._prepare_engine_for_demand()
 
+    def _pasts_to_ask(self, source: ModelHubSourceConfig, request: Mapping[str, Any]) -> frozenset[str]:
+        """The compacted histories this Source may read: OpenAI itself says if one is another account's.
+
+        Any other provider cannot read them, and might not say so."""
+
+        if source.vendor != "openai" or not (
+            source.kind == "subscription" or source.base_url is None
+            or is_official_api_key_endpoint(source.vendor, source.base_url)
+        ):
+            return frozenset()
+        identity = identity_digest(source)
+        return frozenset(
+            past for past in compacted_pasts(request) if not self.refused_pasts.accepts(identity, past, identity))
+
     async def _invoke(
         self,
         *,
@@ -9372,10 +9440,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         acquired_handle: InvokeHandle | None = None
         generation: int | None = None
+        asked_pasts = self._pasts_to_ask(source, request) if backend != "vibey" else frozenset()
+
+        wait = getattr(request, "vibey_stream", None)
 
         def admitted(value: int, listed: bool) -> None:
             nonlocal generation
             generation = value
+            if wait is not None:
+                wait.waiting_for = "connection"
             if on_admitted is not None:
                 on_admitted(value, listed)
 
@@ -9401,6 +9474,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         async def invoke_and_meter_bodyless() -> tuple[InvokeHandle, Optional[RawCallOutcome]]:
             nonlocal acquired_handle
+            if wait is not None:
+                wait.select_hop(source.id)
             try:
                 handle = await self._invoke_admitted(
                     source=source,
@@ -9421,6 +9496,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             except InvokeCancelledError as cancelled:
                 await meter_observed(cancelled.observed, None)
                 raise
+            finally:
+                if wait is not None:
+                    wait.waiting_for = "free_slot"
             acquired_handle = handle
             if handle.stream is not None:
                 # The body is the gateway's to forward, so the tokens in it are the
@@ -9461,6 +9539,21 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self.recovery.release(source.id, model_id, generation)
                 raise cancelled
 
+        if (
+            cancelled is None and asked_pasts and not (recovery_request and recovery_request.resending) and outcome is not None
+            and outcome.rejection is not None and outcome.rejection.foreign_encrypted_content
+        ):
+            # Another account compacted this chat. Once more without that part, and without it from now on.
+            identity = identity_digest(source)
+            for past in asked_pasts:
+                self.refused_pasts.observe(identity, past, identity)
+            self.recovery.release(source.id, model_id, generation)
+            return await self._invoke(
+                source=source, model_id=model_id, request=request, stream=stream, backend=backend,
+                requested_model_id=requested_model_id, excluded_source_ids=excluded_source_ids,
+                excluded_hops=excluded_hops, supply_channel=supply_channel, exact_retry=True, on_admitted=on_admitted,
+                recovery_request=recovery_request, hosted=hosted, fast_catalog=fast_catalog,
+            )
         if (
             cancelled is None and not (recovery_request and recovery_request.resending)
             and _fast_tier_refused(outcome)
@@ -10299,7 +10392,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise AssertionError("exhausted outcome must carry supply facts")
         raise ModelHubError(
             RECOVERY_EXHAUSTED_CODE if window_closed else "mapping_target_unavailable",
-            status=400 if refused_sources and final_facts.supply_state == "interrupted" else 503,
+            # 503 asks the client to come again. Where only the person can help, the answer with the provider's own
+            # words is the last one: a second request would hear of the state alone. A Source that cannot take
+            # this one model is left out of the final chain and may still be ready.
+            status=(
+                400 if refused_sources and final_facts.supply_state == "interrupted"
+                else 409 if attempted and not unsupported_hops and final_resolution.needs_person else 503
+            ),
             supply_state=final_facts.supply_state,
             data=(
                 _recovery_cause(failed_reason or (recovery_request.reason if recovery_request is not None else None))

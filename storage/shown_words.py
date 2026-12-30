@@ -81,7 +81,7 @@ def _emphasis(state, silent):
 def _parser():
     from markdown_it import MarkdownIt
 
-    parser = MarkdownIt('commonmark', {'strikethrough_single_tilde': True}).enable(['table', 'strikethrough'])
+    parser = MarkdownIt('commonmark', {'strikethrough_single_tilde': False}).enable(['table', 'strikethrough'])
     parser.inline.ruler.at('emphasis', _emphasis)
     parser.inline.ruler.after('text', 'before_markdown', _before_markdown)
     parser.inline.ruler.after('before_markdown', 'address', _address)
@@ -106,6 +106,11 @@ def shown_links(text):
         return []
     return [(token.type == 'image', str(token.attrs.get('src') or token.attrs.get('href') or ''))
             for block in _parser().parse(text, {'asks': False}) for token in block.children or () if token.type in ('image', 'link_open')]
+
+
+def shown_files(text):
+    """The tokens of the hosted files and pictures its bubble shows."""
+    return {re.split('[/?#]', address[len('/api/media/'):], maxsplit=1)[0] for _, address in shown_links(text) if address.startswith('/api/media/')}
 
 
 @lru_cache(maxsize=256)

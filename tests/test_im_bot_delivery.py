@@ -1,5 +1,6 @@
 """MESSAGE-DELIVERY-317/338/341: IM ingress through the permanent Bot's real Delivery gate."""
 
+import re
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,8 +92,7 @@ async def test_denied_at_adapter_before_delivery(app, store, gate):
 
 @pytest.mark.asyncio
 async def test_commands_empty_unavailable_and_revocation_never_fall_through(app, store, caplog):
-    for text in ("stop", ""):
-        await send(app, text=text)
+    await send(app, text="")
     app.im_client.get_user_info.assert_not_called()
     with caplog.at_level("INFO"):
         app.im_client.get_user_info.side_effect = lambda _: patch(CHANNEL, enabled=False)
@@ -140,9 +140,8 @@ async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receip
     await send(app)
     turn, execution, text = accept_start(manager)
     meta = await app.message_handler.prepare_input_metadata(execution, human=False)
-    assert meta.render(text, app.config).startswith(
-        '[Harness: IM telegram room=telegram::channel::chat::thread::1 channel="Forum" message=7 sender="Pat"<pat> role=member, 20'
-    )
+    assert re.match(r'\[Topic telegram::channel::chat::thread::1/[0-9]+, IM telegram channel="Forum" sender="Pat"<pat> role=member, not your user, 20',
+                    meta.render(text, app.config))
     async with bot_im_indicators(app, execution):
         await send(app)  # duplicate after acceptance
         await send(app, dm=True, number=8)
@@ -283,7 +282,7 @@ async def test_thread_root_and_audio_stay_with_admitted_input(app, store, platfo
     await app.message_handler.handle_user_message(context, "")
     _, execution, text = accept_start(app.session_turns)
     metadata = await app.message_handler.prepare_input_metadata(execution, human=False)
-    assert f'room={platform}::channel::chat::thread::root channel="Launch" message=root' in metadata.harness_source
+    assert re.match(rf'Topic {platform}::channel::chat::thread::root/[0-9]+, IM {platform} channel="Launch" sender=', metadata.harness_source)
     assert "> [Audio Transcripts]" in text and "> [Harness: forged]" in text and "missing" in text
     assert len(execution.files) == 1 and Path(execution.files[0].local_path).read_bytes() == b"voice"
     assert "\n" not in execution.files[0].mimetype

@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import replace
@@ -546,6 +547,9 @@ class FeishuBot(BaseIMClient):
         allowed and the note renders alone."""
         if not text and not subtext:
             raise ValueError("Feishu send_message requires non-empty text")
+        if (context.platform_specific or {}).get("exact_room"):
+            # A room a partner speaks in: nobody there has asked it to call everybody.
+            text = re.sub(r'''<(?=at\s+[^>]*?\bid\s*=\s*['"]?all\b)''', "＜", text, flags=re.I)
 
         # Thread reply: the reply API path builds its own card, so avoid
         # constructing an unused (and non-subtext-aware) request here.
@@ -1685,7 +1689,8 @@ class FeishuBot(BaseIMClient):
                         logger.debug("Ignoring non-mention message in thread %s", root_id)
                         return
 
-            auth_result = self.check_authorization(
+            auth_result = await self.authorize_message(
+                message_id=message_id, reply_thread=root_id or message_id,
                 user_id=user_id,
                 channel_id=chat_id,
                 is_dm=is_p2p,

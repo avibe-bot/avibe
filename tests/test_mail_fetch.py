@@ -19,7 +19,7 @@ from core.mail_outside import parse_outside, parse_piece
 from core.mail_relay import Failure, RelayError
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from storage import models
-from tests.mail_relay_double import uid
+from tests.mail_relay_double import run_sync, uid
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
 from tests.test_mail_outside import KEY, LETTERS, _change, _contact, _last, post as post
@@ -38,7 +38,7 @@ def _b64(data: bytes) -> str:
 def lane(homes, monkeypatch):  # noqa: F811
     """The second lane of Two's service, driven by hand. A piece is a thousand bytes here."""
     monkeypatch.setattr(mail_outside, "PIECE", 1000)
-    work = SimpleNamespace(engine=None, service=None, stopped=False, supervisor=SimpleNamespace(run_sync=asyncio.to_thread))
+    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], supervisor=SimpleNamespace(run_sync=run_sync))
 
     def run(steps=50):
         work.service = homes.use("Two")
@@ -311,7 +311,7 @@ def test_off_costs_nothing(homes, post, large, lane):  # noqa: F811
     _contact(homes, "li@acme.example")
     large(("a.bin", _data(700)))
     with homes.use("Two").engine.begin() as conn:
-        conn.execute(models.state_meta.delete().where(models.state_meta.c.key == "letters.outside"))
+        conn.execute(models.state_meta.update().filter_by(key="letters.outside").values(value_json="false"))
     assert lane.run() == 0 and _works(homes)  # The row away: nothing runs, nothing is lost.
 
 

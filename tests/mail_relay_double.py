@@ -1,21 +1,25 @@
 """In-process mail relay at the paired HTTPS socket boundary. No plaintext API."""
 
+import base64
+import asyncio
 import hashlib
 import http.client
 import io
 import json
 import math
 import os
+import re
 import threading
 from collections import Counter
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
+from core import mail_html
 from core.mail_pins import Peer
 from tests.test_mail import NOW
 from vibe import mail_custody as custody, remote_access
@@ -102,9 +106,13 @@ class Connection:
         pass
 
     def request(self, method, path, data, headers):
+        if path.startswith("/api/v1/mail/list?from="):  # Public: whoever asks says nothing about himself.
+            assert method == "GET" and not data and headers == {"Host": "backend.test", "Connection": "close"}
+            return self._answer(*self.server.key_list(int(path.partition("=")[2])))
         _, api, version, instances, caller, mail, action = path.split("/", 6)
         assert (api, version, instances, mail) == ("api", "v1", "instances", "mail")
         assert headers.pop("X-Avibe-Mail-Client") == "3"
+        self.server.word = headers.pop("X-Avibe-Mail-Can", None)
         assert headers.pop("X-Vibe-Device-Secret") == self.server.devices[caller]
         assert headers.pop("Host") == "backend.test" and headers.pop("Connection") == "close"
         if method == "GET":
@@ -112,15 +120,19 @@ class Connection:
         else:
             assert headers.pop("Content-Type") == "application/json"
             assert len(data) <= {"friends": 1_572_864, "send": 98_304, "ack": 16_384,
-                                 "refuse": 16_384, "notes": 16_384}.get(action.removeprefix("strangers/"), 2048)
+                                 "refuse": 16_384, "notes": 16_384, "outside/send": 4_350_000, "report": 4_350_000, "files/begin": 4096}.get(action.removeprefix("strangers/"), 2048)
         assert not headers
         if action == "key":
             action = method.lower()
         elif action == "friends":
             assert method == "PUT"
+        elif action == "own":
+            assert method == "GET"
         else:
             assert method == "POST"
-        status, body = self.server.dispatch(caller, action, json.loads(data) if data else {})
+        self._answer(*self.server.dispatch(caller, action, json.loads(data) if data else {}))
+
+    def _answer(self, status, body):
         raw = body if isinstance(body, bytes) else json.dumps(body, separators=(",", ":")).encode()
         retry = "" if self.server.retry is None else f"Retry-After: {self.server.retry}\r\n"
         if self.server.chunked:
@@ -144,7 +156,9 @@ class Connection:
 
 class RelayDouble:
     pull_cap = 64
+    listed = list_key = None
     poll_after_seconds = 30
+    takes_html = True
 
     def __init__(self, monkeypatch):
         self.now = NOW
@@ -166,10 +180,19 @@ class RelayDouble:
         self.notes = {}
         self.receipts = {}
         self.strangers = {}
+        self.reports = {}  # What somebody showed to avibe.bot, by its place. None: nothing can be reported.
+        self.files = self.word = None  # `tests/mail_files_double.py`, and what the caller says that it can do.
         self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
         self.taking = set()
         self.older = False  # A build that knows nothing of strangers.
+        self.owned = None  # Whose they are: {Avibe: person}. None: a build that cannot say which are his.
         self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
+        self.outgoing = None  # Ordinary mail that went out: {letter_id: [whose, call, state, reason, number, change]}. None: not for them.
+        self.amazon = []  # What was handed over. Each once.
+        self.said = []  # Its next answers instead of taking it: (status, body), or a state.
+        self.early = []  # Its next answers before it looks whether it knows the mail.
+        self.changes = 0
+        self.ask_until = None
         self.calls = Counter()
         self.losses = {}
         self.override = {}
@@ -185,14 +208,36 @@ class RelayDouble:
     def live(self, name):
         return bool(self.registered.get(name)) and self.devices[name] == self.registered[name]
 
+    def key_list(self, start):
+        """`listed`: lines and signed heads, as `page` of them each time. None: an avibe.bot without the list."""
+        self.calls["list"] += 1
+        if "list" in self.override:
+            return self.override["list"]
+        if self.listed is None:
+            return 404, {"error": "not_found"}
+        lines, heads, page = self.listed
+        if start > len(lines):
+            return 409, {"error": "head_conflict"}
+        text = custody.encode_field
+        end = start + page
+        return 200, dict(lines=[text(raw) for raw in lines[start:end]], more=len(lines) > end, heads=[
+            dict(n=each.head.n, head=text(each.head.value), time=each.head.time, key=each.key, sig=text(each.sig)) for each in heads if each.head.n <= end or each is heads[-1]])
+
     def dispatch(self, name, action, body):
         key = action
         if key == "notes" and body["kept"]:
             key = "kept"
         if key == "lookup" and body.get("instance_id") == name:
             key = "self"
-        self.calls[key] += 1
+        if key != "own" or self.owned is not None:
+            self.calls[key] += 1
         loss = self.losses.pop(key, None)
+        if isinstance(loss, list):  # One for each call, None for one that goes through.
+            loss, rest = loss[0], loss[1:]
+            if rest:
+                self.losses[key] = rest
+        if loss == "silent":  # avibe.bot answers, and has not heard yet what the test knows.
+            return 200, dict(outcomes=[], last=body["after"], more=False, stopped=None, ask_until=self.ask_until)
         if loss == "before":
             raise OSError
         if key in self.override:
@@ -213,6 +258,7 @@ class RelayDouble:
         changes = {}
         limits["friends"] = limits["key"]
         limits["strangers/piece"] = ((60, 1), (300, 5))
+        limits["files/put"] = ((60, 1), (240, 4))
         for scope, (cap, rate) in zip(scopes, limits.get(bucket, ((12, .1), (300, 5)))):
             key = (bucket, scope)
             when, remaining = self.buckets.get(key, (self.now, cap))
@@ -257,6 +303,41 @@ class RelayDouble:
         self.strangers[key] = SimpleNamespace(to=to, sender=None, lease=self.now, expires=self.now + timedelta(days=7),
             row=dict(id=key, letter_id=letter_id, key_id=self.keys[to].key_id, sealed=sealed, outside=True))
         return key
+
+    def becomes(self, letter_id, state, reason=None, number=True):
+        """Amazon's word about a mail."""
+        self.changes += 1
+        row = self.outgoing[letter_id]
+        row[2:4], row[5] = [state, reason], self.changes
+        if number:
+            row[4] = f"<{len(self.outgoing):04}-{letter_id[:8]}@ap-southeast-1.amazonses.com>"
+
+    def ordinary(self, name, action, body):
+        """Rules of avibe-backend's lib/mail/outgoing. Its row comes before every limit, and before Amazon."""
+        if self.outgoing is None:
+            return 404, {"error": "not_found"}
+        if action == "outcomes":
+            assert body.keys() == {"after"}
+            rows = sorted((row for row in self.outgoing.values() if row[0] == name and row[5] > body["after"]), key=lambda row: row[5])[:100]
+            return 200, dict(outcomes=[dict(letter_id=row[1]["letter_id"], state=row[2], reason=row[3], message_id=row[4], change=row[5]) for row in rows],
+                             last=self.changes, more=len(rows) == 100, stopped=None, ask_until=self.ask_until)
+        assert body.keys() - {"html"} == {"letter_id", "key_id", "name", "label", "display", "to", "subject", "text", "files", "in_reply_to", "references"}
+        if "html" in body and (not self.takes_html or not mail_html.check(body["html"], [mail_html.Shown(file["name"], mail_html.picture(base64.b64decode(file["data"])[:12]) is not None) for file in body["files"]])):
+            return 400, {"error": "invalid_request"}  # The whole call, before a row is written. An avibe.bot from before 12-30 takes none.
+        if self.early:
+            return self.early.pop(0)
+        if body["key_id"] != self.keys[name].key_id or not self.live(name):
+            return 409, {"error": "state_changed"}
+        if row := self.outgoing.get(body["letter_id"]):
+            return (200, dict(state=row[2], reason=row[3], message_id=row[4])) if row[1] == body else (409, {"error": "different_letter"})
+        said = self.said.pop(0) if self.said else "sent"
+        if not isinstance(said, str):
+            return said
+        self.outgoing[body["letter_id"]] = [name, body, "sending", None, None, 0]
+        self.amazon.append(body)
+        self.becomes(body["letter_id"], said, number=said not in ("sending", "uncertain", "refused"))
+        row = self.outgoing[body["letter_id"]]
+        return 200, dict(state=row[2], reason=row[3], message_id=row[4])
 
     def stranger(self, name, action, body):
         """Rules of avibe-backend's lib/mail/strangers.ts. The row never names who wrote it."""
@@ -321,7 +402,7 @@ class RelayDouble:
     def apply_lookup(self, body):
         for other, peer in self.keys.items():
             if body in ({"label": peer.label}, {"instance_id": other}) and self.live(other):
-                return 200, asdict(peer)
+                return 200, asdict(peer) | ({"can": ["files"]} if self.word == "files" and self.files and self.files.takes(other) else {})
         return 404, {"error": "no_mailbox"}
 
     def apply(self, name, action, body):
@@ -331,13 +412,21 @@ class RelayDouble:
             return 429, {"error": "rate_limited"}
 
         def record():
-            return dict(key_id=self.keys[name].key_id if name in self.keys else None,
+            listed = {} if self.list_key is None or action != "get" else dict(list_key=custody.encode_field(self.list_key))
+            return dict(**listed, key_id=self.keys[name].key_id if name in self.keys else None,
                         on=bool(self.registered.get(name)), state=self.state.get(name, "none"))
 
         if action == "get":
             return 200, record()
+        if action.startswith("files/"):
+            return self.files.call(name, action.partition("/")[2], dict(body)) if self.files else (404, {"error": "not_found"})
+        if action in ("send", "strangers/send") and self.files and body.get("recipient_id") in self.keys:
+            if refused := self.files.sends(name, body):
+                return refused
         if action.startswith("strangers/"):
             return self.stranger(name, action.partition("/")[2], body)
+        if action.startswith("outside/"):
+            return self.ordinary(name, action.partition("/")[2], body)
         if action in ("put", "delete"):
             if action == "put":
                 x, a = body["seal_key"], body["sign_key"]
@@ -394,8 +483,19 @@ class RelayDouble:
             self.marks[name] = updated
             self.friends_state[name] = uuid4().hex
             return 200, dict(state=self.friends_state[name])
+        if action == "own":  # Rules of avibe-backend's lib/mail/own.ts.
+            if self.owned is None:
+                return 404, {"error": "not_found"}
+            return 200, {"avibes": sorted(other for other in self.keys if other != name and self.live(other) and self.owned.get(other) == self.owned[name])}
         if action == "lookup":
             return self.apply_lookup(body)
+        if action == "report":  # Rules of avibe-backend's lib/mail/report.ts.
+            if self.reports is None:
+                return 503, {"error": "unavailable"}
+            assert body.keys() == {"letter_id", "received_at", "from", "subject", "text"} and re.fullmatch("[0-7][0-9A-HJKMNP-TV-Z]{25}", body["letter_id"])
+            assert body["from"].keys() in ({"instance_id", "name"}, {"address"}) and datetime.fromisoformat(body["received_at"]).tzinfo
+            self.reports.setdefault((name, body["from"].get("instance_id", "mail"), body["letter_id"]), body)
+            return 200, {"reported": True}
         if action == "notes":
             assert len(body["kept"]) <= 128
             for key in body["kept"]:
@@ -485,3 +585,20 @@ class RelayDouble:
                     del self.rows[key]
             results.append(dict(id=key, status=200))
         return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}
+
+
+async def run_sync(operation):
+    """As narrow as `RuntimeWorkSupervisor.run_sync`: one call, and nothing with it. A wider stand-in hid that no card was ever noted as shown."""
+    return await asyncio.to_thread(operation)
+
+
+def stopped(engine, *keys) -> None:
+    """The rows that stop letters on this computer: ``letters.preview``, ``letters.strangers``, ``letters.outside``. Exactly these, no others."""
+    from storage.models import state_meta
+
+    names = ("letters.preview", "letters.strangers", "letters.outside")
+    assert set(keys) <= set(names)
+    with engine.begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key.in_(names)))
+        for key in keys:
+            conn.execute(state_meta.insert().values(key=key, value_json="false", updated_at="t"))

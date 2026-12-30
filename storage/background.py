@@ -2994,17 +2994,6 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     )
                 ):
                     return None
-                if scheduled_one_shot and expected_run_at is not None and '"plan"' in (definition["metadata_json"] or ""):
-                    from core.session_plans import PLAN, aside, put_off
-
-                    plan = _json_loads(definition["metadata_json"], {}).get(PLAN)
-                    late = False
-                    if isinstance(plan, dict) and definition["session_id"]:
-                        with aside(conn, definition["session_id"]):
-                            late = put_off(conn, definition["session_id"], definition_id)
-                    if late:
-                        return None  # The caller schedules it again.
-
                 if fire and ((definition["cron"], definition["timezone"]) != (fire.clock.cron, fire.clock.timezone)
                              or definition["retired_at"] is not None):
                     return None
@@ -5169,7 +5158,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         with run_update_event_transaction(self.engine) as conn:
             conn.execute(update(agent_runs).where(
                 agent_runs.c.status.in_(_status_query_values("queued") + _status_query_values("running")),
-                agent_runs.c.callback_session_id != "", agent_runs.c.callback_status.is_(None),
+                # ``+``: by the few that are live. Else SQLite takes the index of `callback_status` and reads every Run that never had one.
+                agent_runs.c.callback_session_id != "", literal_column("+agent_runs.callback_status").is_(None),
             ).values(callback_status="pending"))
 
     def mark_callback_pending(

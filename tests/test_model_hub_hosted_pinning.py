@@ -533,6 +533,33 @@ def _tool_result(call_id):
     return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "ok"}]}
 
 
+@pytest.mark.parametrize("boundary", [
+    "linked", "unpinned", "no_native", "steer", "wrong_client", "duplicate", "wrong_search", "settled", "older",
+])
+def test_only_linked_deferred_searches_travel_with_the_pinned_tail(boundary):
+    """MH-HOSTED-GATEWAY-003: a completion can itself open the next mixed group."""
+    first = [SERVER_USE, TOOL_USE]
+    client = _tool_result("other" if boundary == "wrong_client" else "toolu_1")
+    if boundary == "duplicate":
+        client["content"] *= 2
+    if boundary == "settled":
+        first.append(SERVER_RESULT)
+    middle = [SERVER_RESULT, {**SERVER_USE, "id": "srvtoolu_2"}, {**TOOL_USE, "id": "toolu_2"}]
+    if boundary == "wrong_search":
+        middle[0] = {**SERVER_RESULT, "tool_use_id": "other"}
+    history = [USER, {"role": "assistant", "content": first}, client,
+               {"role": "assistant", "content": middle}, _tool_result("toolu_2"),
+               {"role": "assistant", "content": [{**SERVER_RESULT, "tool_use_id": "srvtoolu_2"}]}]
+    if boundary == "steer":
+        history.insert(3, USER)
+    if boundary == "older":
+        history[:0] = [USER, {"role": "assistant", "content": [SERVER_USE, SERVER_RESULT]}]
+    tools = [] if boundary == "no_native" else [{"type": "web_search_20250305", "name": "web_search"}]
+    content = hosted_content({"messages": history, "tools": tools}, "anthropic", pinned=boundary != "unpinned")
+    assert content.replays == (set() if boundary == "linked" else {"web_search"})
+    assert content.in_flight == (set() if boundary == "unpinned" else {"web_search"})
+
+
 GEMINI_USER = {"role": "user", "parts": [{"text": "search"}]}
 GEMINI_SEARCH_CALL = {"toolCall": {"toolType": "GOOGLE_SEARCH_WEB", "args": {"queries": ["q"]}, "id": "s1"},
                       "thoughtSignature": "sig"}

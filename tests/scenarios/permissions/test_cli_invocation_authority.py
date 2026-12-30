@@ -33,6 +33,7 @@ from storage.resource_access_service import (
     RESOURCE_USER_CONTEXT_METADATA_KEY,
     metadata_with_resource_user_context,
 )
+from core.control_requests import OPERATIONS
 from core.handlers import devices
 from core.mobile_health_contract import MobileError
 from tests.fixtures.control_files import wait_for_file
@@ -481,10 +482,15 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     assert optional_paths and all(path[:2] == ("device", "tab") for path in optional_paths)
     assert not any(path[:2] == ("device", "tab") for path in default_paths)
     assert all(cli._CLI_COMMAND_FLOORS.get(path) == "member" for path in optional_paths & commands)
+    surface_commands = {path for path in commands if path[:1] == ("surface",)}
+    assert surface_commands == {("surface", action) for action in ("invite", "rotate", "revoke")}
+    assert all(cli._CLI_COMMAND_FLOORS[path] == "owner" for path in surface_commands)
     assert commands - set(cli._CLI_COMMAND_FLOORS) == set()
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
-    assert set(cli._CLI_COMMAND_FLOORS) - reachable == set()
+    # These are no commands of their own: `vibe send` asks the service for them (`--edit`, `--withdraw`, `--react`, `--done`).
+    asked_by_send = {("room", verb) for verb in ("rewrite", "withdraw", "react", "strike", "line")}
+    assert set(cli._CLI_COMMAND_FLOORS) - reachable == asked_by_send <= set(OPERATIONS.values())
     # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
     # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
     assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("topic",), ("who",)}

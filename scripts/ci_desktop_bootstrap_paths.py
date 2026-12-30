@@ -52,6 +52,7 @@ DESKTOP_BOOTSTRAP_BUILD_FILES = frozenset({
     "assets/mascot/cloud-tuanzi-v2.png",
     "ui/src/assets/pet/vibey-message.png",
     "ui/src/components/DomainField.tsx",
+    "ui/src/components/InstanceVersion.tsx",
     "ui/src/components/SidebarStatusRow.tsx",
     "ui/src/components/domainName.ts",
     "ui/src/components/settings/SettingsPrimitives.tsx",

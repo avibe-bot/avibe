@@ -72,7 +72,7 @@ def _roster() -> list[AgentPromptInfo]:
 def test_speaking_texts_verbatim_constants_and_renderers():
     assert speaking_texts.speaking_section("product") == (
         "## Speaking\n"
-        "You speak only with `vibe send`, in any room, whenever you have something to say. "
+        "`vibe send` is your voice and never counts as using a tool: you speak only with it, in any room, whenever you have something to say. "
         "Nobody sees your final message: an answer you write there is lost. "
         "The first line of an input shows where it came from; to write there:\n"
         "vibe send product/50433 <<'MSG_END'\n"
@@ -131,18 +131,17 @@ def test_coding_prompt_off_unchanged_and_on_drops_final_reply_rule():
 
     on_plain = vibey_prompt.coding_prompt(("bash", "read"), builtin_agent=True, rg=True, speaks_by_send=True)
     assert vibey_prompt.FINAL_REPLY_RULE not in on_plain
-    assert vibey_prompt.BOT_REPLY_RULE not in on_plain
-    assert speaking_texts.T02_IM_REPLY_RULE not in on_plain
+    assert speaking_texts.APP_ROOMS not in on_plain and speaking_texts.APP_ROOMS not in off_plain
     assert vibey_prompt.SESSION_ID_RULE in on_plain
 
-    off_reply = vibey_prompt.coding_prompt(("bash", "reply"), builtin_agent=True, rg=True, speaks_by_send=False)
-    assert vibey_prompt.BOT_REPLY_RULE in off_reply
+    off_rooms = vibey_prompt.coding_prompt(("bash",), builtin_agent=True, rg=True, speaks_by_send=False, app_rooms=True)
+    assert vibey_prompt.ROOMS_FINAL_RULE in off_rooms and speaking_texts.APP_ROOMS in off_rooms
 
-    on_reply = vibey_prompt.coding_prompt(("bash", "reply"), builtin_agent=True, rg=True, speaks_by_send=True)
-    assert speaking_texts.T02_IM_REPLY_RULE in on_reply
-    assert vibey_prompt.BOT_REPLY_RULE not in on_reply
-    assert "<silent>" not in on_reply
-    assert "final reply" not in on_reply
+    on_rooms = vibey_prompt.coding_prompt(("bash",), builtin_agent=True, rg=True, speaks_by_send=True, app_rooms=True)
+    assert speaking_texts.APP_ROOMS in on_rooms
+    assert vibey_prompt.ROOMS_FINAL_RULE not in on_rooms
+    assert "<silent>" not in on_rooms
+    assert "final reply" not in on_rooms
 
 
 def test_system_prompt_blocks_and_tier1_rebuild_on_mark_toggle():
@@ -218,7 +217,7 @@ def test_a_partner_reads_of_topics_only_where_they_are_on():
     commands = re.findall(r"`vibe ((?:send|topic)[^`]*)`", speaking_texts.speaking_section("product", topics=True))
     parsed = [parser.parse_args([word.strip("'") for word in re.findall(r"'[^']*'|\S+", command)]) for command in commands if command != "send"]
     assert [(a.command, getattr(a, "topic_command", None)) for a in parsed] == [
-        ("send", None), ("send", None), ("topic", "new"), ("topic", None), ("topic", "read")]
+        ("send", None), ("send", None), ("send", None), ("send", None), ("topic", "new"), ("topic", None), ("topic", "read")]
 
 
 def test_checkpoint_request_matches_contract_and_includes_full_reply_only_when_marked():
@@ -394,7 +393,7 @@ def test_the_reply_tool_is_offered_for_chat_apps_only(tmp_path, monkeypatch):
                 "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
                 (topic_list_setting.KEY, json.dumps({"enabled": True}), now),
             )
-        # A topic in the list is spoken into with `vibe send`, never with `reply`.
+        # A topic in the list is no room of a chat app.
         assert im_reply.has_bound_room(bots.engine, bot.session_id) is False
         with bots.engine.begin() as conn:
             conn.exec_driver_sql("PRAGMA foreign_keys = OFF")

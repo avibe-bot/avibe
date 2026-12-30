@@ -579,7 +579,8 @@ enum NativeBridgeConfiguration {
             nil
         },
         deviceLinkAdmission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
-        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
+        onSelectionFollow: (@MainActor (WKWebView, Int, SelectionEndGuard.FollowMode) -> Void)? = nil
     ) -> WKWebViewConfiguration {
         // `direct` exists only with a provider: a shell with no direct
         // transport neither advertises it nor answers `direct.status`.
@@ -648,6 +649,16 @@ enum NativeBridgeConfiguration {
                 in: .page
             )
         )
+        if let selectionScript = SelectionEndGuard.userScript(instanceOrigin: instanceOrigin) {
+            controller.addUserScript(selectionScript)
+        }
+        if let onSelectionFollow {
+            controller.add(
+                SelectionEndGuard.FollowHandler(instanceOrigin: instanceOrigin, onFollow: onSelectionFollow),
+                contentWorld: SelectionEndGuard.contentWorld,
+                name: SelectionEndGuard.followMessageHandlerName
+            )
+        }
         configuration.userContentController = controller
         configuration.applicationNameForUserAgent = metadata.userAgentSuffix
         return configuration

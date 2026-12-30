@@ -15,13 +15,14 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from core import mail, mail_fetch, mail_files, mail_friends, mail_names, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_friends, mail_names, mail_quiet, mail_threads
 from core.mail import Envelope
 from core.mail_content import _UTC, _unique
+from core.mail_html import clean
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.models import (
-    mail_decisions as decisions, mail_letters as letters, mail_numbers, mail_open_limits as limits, mail_peer_refs as refs,
+    mail_decisions as decisions, mail_known, mail_letters as letters, mail_numbers, mail_open_limits as limits, mail_peer_refs as refs,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,8 @@ _HEAD, _TEXT, _FILES, _ALL = 16_380, 65_536, 10, 1_048_576
 LARGE, PIECE = 25_165_824, 983_040  # Of all files of one mail that do not fit into the letter; of such a file in one piece.
 _FIELDS = frozenset(("v type name label from from_name proof spam virus auto subject date message_id text cut "
                      "files missing more").split())
+_THREADS = frozenset({"refs", "reply_to"})  # What the mail answers, and where he would like the answer. Only from an avibe.bot that knows we know them.
+REFERENCE = re.compile(r"(?=.{1,255}\Z)<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,128}@[A-Za-z0-9.-]{1,128}>\Z", re.A)
 _LATER = frozenset({"later", "place", "left_at"})  # Large files that wait at avibe.bot (C4b). A letter without them has none of these.
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _DIGEST = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -46,7 +49,6 @@ _DOMAIN = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a
 _TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,48}/[a-z0-9][a-z0-9!#$&^_.+-]{0,48}\Z", re.A)
 _NAME = re.compile(r"[\x21-\x7e]{1,64}\Z")
 _VERDICTS = frozenset({"pass", "fail", "unknown"})
-_DIRECTION = frozenset("\u061c\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\ufeff")
 
 
 def domain_address(text: str) -> tuple[str, str] | None:
@@ -66,8 +68,7 @@ def person(address: str) -> str:
 def _line(value: object, limit: int) -> str:
     if not isinstance(value, str):
         raise ValueError
-    kept = "".join(" " if ch.isspace() else ch for ch in value
-                   if ch not in _DIRECTION and (ch.isspace() or unicodedata.category(ch) not in ("Cc", "Cs")))
+    kept = "".join(" " if ch.isspace() else ch for ch in clean(value) if unicodedata.category(ch) != "Cs")
     return " ".join(kept.split())[:limit]
 
 
@@ -104,6 +105,9 @@ class OutsideLetter:
     later: tuple[dict, ...] = ()
     place: str | None = None
     left_at: str | None = None
+    auto: bool = False
+    refs: tuple[str, ...] = ()
+    reply_to: str | None = None
 
 
 def parse_outside(data: bytes) -> OutsideLetter:
@@ -114,7 +118,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
     if size > _HEAD or 4 + size > len(data):
         raise ValueError
     head = json.loads(data[4:4 + size].decode("utf-8"), object_pairs_hook=_unique)
-    if (not isinstance(head, dict) or head.keys() not in (_FIELDS, _FIELDS | _LATER) or type(head["v"]) is not int or head["v"] != 1
+    if (not isinstance(head, dict) or not _FIELDS <= head.keys() or head.keys() - _FIELDS not in (set(), _LATER, _THREADS, _LATER | _THREADS) or type(head["v"]) is not int or head["v"] != 1
             or head["type"] != "outside"):
         raise ValueError
     sender = head["from"]
@@ -137,7 +141,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
     if message_id is not None and (not isinstance(message_id, str) or not re.fullmatch(r"[\x21-\x7e]{1,255}", message_id)):
         raise ValueError
     at = 4 + size + _count(head["text"], _TEXT)
-    text = data[4 + size:at].decode("utf-8")
+    text = clean(data[4 + size:at].decode("utf-8"))  # What its user cannot see is not for the partner alone.
     files = []
     for item in head["files"]:
         if not isinstance(item, dict) or item.keys() != {"name", "type", "size"} or not isinstance(item["type"], str) or not _TYPE.match(item["type"]):
@@ -152,11 +156,16 @@ def parse_outside(data: bytes) -> OutsideLetter:
         if not isinstance(item, dict) or item.keys() != {"name", "size"}:
             raise ValueError
         missing.append((_line(item["name"], 100) or "file", None if item["size"] is None else _count(item["size"], 2**53)))
+    refs, reply_to = head.get("refs", []), head.get("reply_to")
+    if type(refs) is not list or len(refs) > 20 or not all(isinstance(ref, str) for ref in refs) or reply_to is not None and not isinstance(reply_to, str):
+        raise ValueError
+    # Hints, both of them. One that is none costs the hint and never the letter.
+    refs, reply_to = [ref for ref in refs if REFERENCE.match(ref)], reply_to if reply_to and domain_address(reply_to) else None
     later = _later(head["later"], head["place"], head["left_at"], files) if "later" in head else ()
     return OutsideLetter(
         head["name"].lower(), head["label"], sender, None if head["from_name"] is None else _line(head["from_name"], 64) or None,
         proof, head["spam"], head["virus"], _line(head["subject"], 200), head["date"], message_id, text, head["cut"],
-        tuple(files), tuple(missing), _count(head["more"], 10_000), later, head.get("place"), head.get("left_at"))
+        tuple(files), tuple(missing), _count(head["more"], 10_000), later, head.get("place"), head.get("left_at"), head["auto"], tuple(refs), reply_to)
 
 
 def _later(items: object, place: object, left_at: object, files: list[File]) -> tuple[dict, ...]:
@@ -208,21 +217,23 @@ def _wakes_too(conn, scope, bot: str, now: datetime) -> bool:
     return True
 
 
-def _place(conn, scope, letter: OutsideLetter, bot: str, known: bool, blocked: bool, now: datetime) -> tuple[str | None, str | None]:
-    """Why it told nobody (`quiet`), and what makes it a stranger's (`stranger`). Neither: it wakes. C6, the first that fits."""
+def _place(conn, scope, letter: OutsideLetter, bot: str, known: bool, listed: bool, blocked: bool, now: datetime) -> tuple[str | None, str | None]:
+    """Why it told nobody (`quiet`), and what makes it a stranger's (`stranger`). Neither: it wakes. C6, the first that fits.
+    `known`: he stands in Contacts (`listed`), or a partner was let write to him. Only of the first it can be said whose address it uses."""
     stranger = None if known and letter.proof in ("domain", "no_rule") else (
-        "outside_posing" if known and letter.proof == "failed" else "outside_unchecked" if known else "outside")
+        "outside" if not listed else "outside_posing" if letter.proof == "failed" else "outside_unchecked")
+    waits = "outside_waits" if listed else "outside"
     if letter.virus == "fail":
         return "virus", stranger
     if not bot:
         return "no_name", stranger
     if blocked:
         # Unblocked, a pile of what nobody can prove would wake him at once.
-        return "blocked", stranger or ("outside_waits" if letter.proof == "no_rule" else None)
+        return "blocked", stranger or (waits if letter.proof == "no_rule" else None)
     if stranger and letter.spam == "fail":
         return "spam", stranger
     if not stranger and letter.proof == "no_rule" and not _wakes_too(conn, scope, bot, now):
-        return None, "outside_waits"
+        return None, waits
     return None, stranger
 
 
@@ -290,18 +301,26 @@ class OutsideStore:
         if bot and not mail._recipient_enabled(conn, bot):
             bot = None
         blocked = bool(mail_friends._entry(conn, self.scope, "blocked", who))
-        known = bool(contact(conn, self.scope, letter.sender))
-        quiet, stranger = _place(conn, self.scope, letter, bot or "", known, blocked, now)
+        listed = bool(contact(conn, self.scope, letter.sender))
+        known = listed or bool(bot and letter.sender) and conn.scalar(select(mail_known.c.who).filter_by(**self.scope, bot=bot, who=letter.sender.lower())) is not None
+        quiet, stranger = _place(conn, self.scope, letter, bot or "", known, listed, blocked, now)
         facts = dict(proof=letter.proof, name=letter.sender_name, cut=letter.cut, files=arrived.files, whole=arrived.whole,
                      missing=[dict(name=name, size=size) for name, size in letter.missing], more=letter.more,
                      disk=sum(item["size"] for item in arrived.files) + (len(letter.text.encode()) if arrived.whole else 0))
+        if letter.auto:
+            facts["auto"] = True  # Written by a machine. Two of them could answer each other for ever.
+        if letter.refs:
+            facts["refs"] = list(letter.refs)
+        if letter.reply_to:
+            facts["reply_to"] = letter.reply_to  # Shown. An answer goes to who wrote.
         if letter.virus == "fail":
             facts.update(missing=[], more=0)  # Not for want of room: they were taken out, and that is said.
         elif letter.later:
             facts["later"] = mail_fetch.noted(letter, arrived.letter_id, now)
         message_id = f"{uid}@{letter.label}{mail._SUFFIX}"
+        thread, parent = not quiet and mail_threads.find(conn, self.scope, letter, who, bot or "", listed, now) or (message_id, None)
         envelope = Envelope(
-            id=uid, message_id=message_id, in_reply_to=None, thread_id=message_id, route="incoming", verified="gateway",
+            id=uid, message_id=message_id, in_reply_to=parent, thread_id=thread, route="incoming", verified="gateway",
             from_addr=address, to_addr=f"{letter.name}@{letter.label}{mail._SUFFIX}", from_bot=address, to_bot=bot or "",
             subject=letter.subject, date=now.isoformat(), created_at=now.isoformat(), hops=0,
             size_bytes=len(letter.text.encode()), quiet=quiet)
@@ -313,6 +332,8 @@ class OutsideStore:
         conn.execute(refs.insert().values(**self.scope, peer_instance_id=who, row_id=uid, wire_id=letter.message_id or uid))
         if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
+        if stranger and not quiet:
+            mail_threads.keep_ours(conn, self.scope, {uid})
         if stranger == "outside" and not quiet:
             from core import mail_junk
 

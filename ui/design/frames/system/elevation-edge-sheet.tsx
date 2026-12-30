@@ -34,7 +34,7 @@ export function ElevationEdgeSheet() {
           <div className="flex h-[84px] w-56 items-center gap-2">
             <Button variant="outline" size="xs">
               <Check />
-              {d('标记已读', 'Mark read')}
+              {d('标为已读', 'Mark read')}
             </Button>
             <Button variant="secondary" size="xs">
               {d('取消', 'Cancel')}
