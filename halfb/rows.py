@@ -858,7 +858,7 @@ def restarts(s, way):
         return {each for each in subprocess.run(["pgrep", "-f", f"{s.venv}/"], capture_output=True, text=True).stdout.split() if each not in mine}
 
     def main_pid():
-        return int(json.loads((s.home / "runtime" / "status.json").read_text())["service_pid"])
+        return int(json.loads((s.home / "runtime" / "status.json").read_text())["service_pid"] or 0)
 
     def press(by):
         t = time.time()
@@ -897,7 +897,7 @@ def restarts(s, way):
 
     def back(pid, name, t0, seconds=170):
         """A command that goes on has a process of its own under the same path, so the service itself is what is looked at."""
-        s.until(lambda: not runs(pid) and main_pid() != pid, seconds, f"{name}: the old service is gone")
+        s.until(lambda: not runs(pid) and main_pid() not in (0, pid), seconds, f"{name}: the old service is gone")
         s.until(lambda: s.api("version")["current"], 120, f"{name}: it answers again")
         s.ready()
         return round(time.time() - t0, 1)
