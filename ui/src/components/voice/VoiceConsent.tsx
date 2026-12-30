@@ -174,7 +174,7 @@ export function VoiceInputSetting() {
         if (!alive || !data) return;
         noteVoiceStatus(data, consentRead);
         // Where voice works here, or an answer was given that can still be taken back.
-        setAvailable(data.available === true || data.consent === 'granted' || data.consent === 'declined');
+        setAvailable(data.available === true || data.consent === 'granted' || data.consent === 'declined' || Boolean(data.read_aloud));
       })
       .catch(() => {});
     return () => {
@@ -183,15 +183,18 @@ export function VoiceInputSetting() {
   }, []);
   // Shown where the reader can use voice here (the status read answers them).
   if (!available) return null;
-  const enabled = consent === 'granted';
+  const readsAloud = reading.offered && reading.consent === 'granted';
+  const enabled = consent === 'granted' || readsAloud;
   const title = t(reading.offered ? 'voice.consent.both.settingTitle' : 'voice.consent.settingTitle');
-  // Allowed for the voice alone, before messages could be read aloud or with a no to that: it says no more than he allowed.
-  const both = reading.offered && !(enabled && reading.consent !== 'granted');
+  // It says no more than he allowed: the voice alone, before messages could be read aloud or with a no to that; the reading
+  // alone, when an older page or App took the voice back.
+  const says = !reading.offered || (consent === 'granted' && !readsAloud) ? 'voice.consent.settingDescription'
+    : readsAloud && consent !== 'granted' ? 'voice.consent.both.settingDescriptionAloud' : 'voice.consent.both.settingDescription';
   return (
     <SettingsPanel
       variant="preference"
       title={title}
-      description={t(both ? 'voice.consent.both.settingDescription' : 'voice.consent.settingDescription')}
+      description={t(says)}
       actions={(
         <ToggleSwitch
           enabled={enabled}

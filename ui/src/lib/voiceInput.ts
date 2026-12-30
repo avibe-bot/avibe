@@ -1,4 +1,3 @@
-import { takeSound } from './oneSound';
 import { appVoiceEnabled } from './appVoice';
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
 import { listDesktopVoiceInputDevices, sanitizeDesktopDeviceUid } from './desktopVoiceCapture';
@@ -101,8 +100,6 @@ export const requestVoiceInputStream = async (
 ): Promise<MediaStream> => {
   const devices = mediaDevices();
   if (!devices?.getUserMedia) throw new Error('Microphone capture unavailable');
-  // What is being read aloud must not be heard as his words.
-  takeSound();
 
   const selection = readVoiceInputSelection();
   if (selection === SYSTEM_DEFAULT_VOICE_INPUT) {

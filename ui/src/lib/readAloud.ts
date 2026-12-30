@@ -7,7 +7,7 @@ import { useSyncExternalStore } from 'react';
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { apiFetch } from './apiFetch';
 import { leaveSound, takeSound } from './oneSound';
-import { askReadAloudConsent, knownReadAloudConsent, refreshVoiceConsent } from './voiceConsent';
+import { askReadAloudConsent, knownReadAloudConsent, refreshVoiceConsent, subscribeVoiceConsent } from './voiceConsent';
 
 /** Between the tap and the first sound, and while it sounds. */
 export type AloudPhase = 'waiting' | 'speaking';
@@ -59,7 +59,9 @@ let silence: string | null = null;
 // opened: so it opens on nothing, which it goes on playing until the first piece is there, and between two pieces.
 let player: HTMLAudioElement | null = null;
 /** A phone that refused the later start all the same: the piece is kept, and the next tap plays it at once. */
-let kept: { id: string; piece: Piece } | null = null;
+let kept: Kept | null = null;
+/** Ends the piece that plays, for a stop: what waited for its end goes on, sees that it is over and tidies up. */
+let endPiece: (() => void) | null = null;
 
 function playNothing(): void {
   player ??= new Audio();
@@ -74,11 +76,18 @@ function playNothing(): void {
 function playPiece(piece: Piece, began: () => void): Promise<void> {
   const sound = player!;
   return new Promise((resolve, reject) => {
+    let stopped = false;
+    endPiece = () => {
+      stopped = true;
+      resolve();
+    };
     sound.loop = false;
     sound.src = piece.url;
     sound.onended = () => resolve();
     sound.onerror = () => reject(new Error('unplayable'));
     sound.play().then(() => {
+      // A stop came before the sound did: the player may be another reading's by now.
+      if (stopped) return;
       began();
       sound.onpause = () => {
         if (!sound.ended) stopAloud();
@@ -90,6 +99,10 @@ function playPiece(piece: Piece, began: () => void): Promise<void> {
 // ----- The pieces -----
 
 type Piece = { url: string; count: number };
+/** The n-th piece of a message, which the phone would not start. */
+type Kept = { id: string; n: number; piece: Piece };
+/** A piece asked for, and the piece itself as soon as it is here. */
+type Coming = { answer: Promise<Piece>; here: Piece | null };
 class Refused extends Error {
   readonly trouble: AloudTrouble | 'ask';
   constructor(trouble: AloudTrouble | 'ask') {
@@ -108,8 +121,6 @@ async function askFor(room: string, id: string, piece: number, signal: AbortSign
   if (!answer.ok) {
     const body = (await answer.json().catch(() => null)) as { code?: string; again_on?: string } | null;
     if (body?.code === 'read_aloud_consent_required') throw new Refused('ask');
-    // Switched off since this page last looked: its buttons go.
-    if (body?.code === 'voice_unavailable') void refreshVoiceConsent();
     if (body?.code === 'voice_used_up') throw new Refused({ why: 'usedUp', again: body.again_on ?? '' });
     throw new Refused({ why: body?.code === 'nothing_to_read' ? 'nothing' : 'failed' });
   }
@@ -135,6 +146,8 @@ export function stopAloud(): void {
     player.onerror = null;
     player.pause();
   }
+  endPiece?.();
+  endPiece = null;
   if (!reading) return;
   reading = null;
   told();
@@ -157,6 +170,7 @@ export function readAloud(room: string, message: WorkbenchMessage): void {
   stopAloud();
   if (knownReadAloudConsent().consent !== 'granted') {
     const mine = turn;
+    // This tap opens the player, the yes comes later: once played in a tap, an element may sound from then on.
     playNothing();
     player!.pause();
     void askReadAloudConsent().then((yes) => {
@@ -174,7 +188,8 @@ export function readAloud(room: string, message: WorkbenchMessage): void {
   said = null;
   const mine = turn;
   const { id } = message;
-  const first = kept?.id === id ? kept.piece : null;
+  const first = kept?.id === id ? kept : null;
+  if (kept && !first) URL.revokeObjectURL(kept.piece.url);
   kept = null;
   if (!first) playNothing();
   reading = { id, phase: 'waiting' };
@@ -182,38 +197,43 @@ export function readAloud(room: string, message: WorkbenchMessage): void {
   void read(room, id, mine, first);
 }
 
-async function read(room: string, id: string, mine: number, first: Piece | null): Promise<void> {
+async function read(room: string, id: string, mine: number, first: Kept | null): Promise<void> {
   const over = () => turn !== mine;
   const cut = (asked = new AbortController());
-  const ask = (piece: number) => {
-    const answer = askFor(room, id, piece, cut.signal);
+  const made = first ? [first.piece.url] : [];
+  const ask = (n: number): Coming => {
+    const coming: Coming = { here: null, answer: askFor(room, id, n, cut.signal).then((piece) => {
+      if (over()) URL.revokeObjectURL(piece.url);
+      else made.push(piece.url);
+      return (coming.here = piece);
+    }) };
     // Its failure counts when its turn comes, not while the one before it still plays.
-    answer.catch(() => undefined);
-    return answer;
+    coming.answer.catch(() => undefined);
+    return coming;
   };
-  let piece: Piece | null = null;
+  let n = first?.n ?? 0;
+  // The piece kept from a refused start has to begin in this tap, before anything is waited for.
+  let piece = first?.piece ?? null;
+  let next = first ? null : ask(n);
   try {
-    let next: Promise<Piece> | null = first ? null : ask(0);
-    for (let n = 0; n === 0 || next; n += 1) {
-      // The piece kept from a refused start has to begin in this tap, before anything is waited for.
-      const now: Piece = next ? await next : first!;
-      if (over()) {
-        URL.revokeObjectURL(now.url);
-        return;
-      }
-      piece = now;
-      next = null;
-      await playPiece(now, () => {
+    while (piece || next) {
+      if (!piece) {
+        // Between two pieces the player goes on with nothing, where the next is not here yet.
+        if (n > 0 && !next!.here) playNothing();
+        piece = next!.here ?? await next!.answer;
         if (over()) return;
-        if (n + 1 < now.count) next = ask(n + 1);
+      }
+      const { count } = piece;
+      next = null;
+      await playPiece(piece, () => {
+        if (n + 1 < count) next = ask(n + 1);
         if (reading?.phase === 'speaking') return;
         reading = { id, phase: 'speaking' };
         told();
       });
       if (over()) return;
-      URL.revokeObjectURL(now.url);
       piece = null;
-      if (next) playNothing();
+      n += 1;
     }
     stopAloud();
   } catch (error) {
@@ -221,17 +241,27 @@ async function read(room: string, id: string, mine: number, first: Piece | null)
     if (error instanceof Refused && error.trouble === 'ask') {
       stopAloud();
       await refreshVoiceConsent();
-      void askReadAloudConsent();
+      // In answer to his tap, never in the middle of a message: a yes taken back meanwhile just ends it.
+      if (n === 0) void askReadAloudConsent();
     } else if (error instanceof DOMException && error.name === 'NotAllowedError' && piece) {
-      const held = { id, piece };
-      piece = null;
       cannot(id, { why: 'failed' });
-      kept = held;
-    } else cannot(id, error instanceof Refused ? (error.trouble as AloudTrouble) : { why: 'failed' });
+      kept = { id, n, piece };
+    } else {
+      cannot(id, error instanceof Refused ? (error.trouble as AloudTrouble) : { why: 'failed' });
+      // Perhaps voice was switched off here since this page last looked: then its buttons go.
+      void refreshVoiceConsent();
+    }
   } finally {
-    if (piece) URL.revokeObjectURL(piece.url);
+    made.forEach((url) => {
+      if (url !== kept?.piece.url) URL.revokeObjectURL(url);
+    });
   }
 }
+
+// A yes taken back, in another window too, or voice switched off for this Avibe, ends what is being read.
+subscribeVoiceConsent(() => {
+  if (reading && knownReadAloudConsent().consent !== 'granted') stopAloud();
+});
 
 /** A partner's words, not his own and not a notice, with something in them that can be said. */
 export const canReadAloud = (message: WorkbenchMessage | undefined): message is WorkbenchMessage =>
@@ -246,7 +276,9 @@ const hasWords = (text: string) => /[\p{L}\p{N}]/u.test(
 
 /** How it stands with this message: being read, or just said why it could not be. */
 export function useAloud(id: string | undefined): { phase: AloudPhase | null; trouble: AloudTrouble | null } {
-  const phase = useSyncExternalStore(subscribe, () => (id && reading?.id === id ? reading.phase : null));
-  const trouble = useSyncExternalStore(subscribe, () => (id && said?.id === id ? said.trouble : null));
+  const phaseNow = () => (id && reading?.id === id ? reading.phase : null);
+  const troubleNow = () => (id && said?.id === id ? said.trouble : null);
+  const phase = useSyncExternalStore(subscribe, phaseNow, phaseNow);
+  const trouble = useSyncExternalStore(subscribe, troubleNow, troubleNow);
   return { phase, trouble };
 }

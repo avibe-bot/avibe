@@ -9715,7 +9715,8 @@
         "body": "What you say goes to a third-party AI service to be turned into text, with a little of the current conversation. When you tap “Read aloud”, that message’s text goes to the same service to be turned into speech; it can contain personal content such as health data.",
         "details": "Recordings and text go through avibe.bot to Alibaba Cloud Model Studio (Singapore), where they are turned into text and tidied, or turned into speech. avibe.bot keeps neither. The provider keeps them for a while; see the privacy policy. You can change this anytime in Settings › General.",
         "settingTitle": "Voice",
-        "settingDescription": "A third-party AI service turns what you say into text and reads messages aloud; avibe.bot keeps neither. Applies to your account on this Avibe."
+        "settingDescription": "A third-party AI service turns what you say into text and reads messages aloud; avibe.bot keeps neither. Applies to your account on this Avibe.",
+        "settingDescriptionAloud": "A third-party AI service reads messages aloud; avibe.bot doesn’t keep them. Applies to your account on this Avibe."
       }
     }
   },

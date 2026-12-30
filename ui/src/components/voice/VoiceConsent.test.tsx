@@ -121,6 +121,8 @@ describe('voice consent', () => {
     ['granted', null, 'true', 'voice.consent.settingDescription'],
     ['granted', 'granted', 'true', 'voice.consent.both.settingDescription'],
     ['declined', 'declined', 'false', 'voice.consent.both.settingDescription'],
+    // An older page or App took the voice back, and knew nothing of the reading: off has to be within reach.
+    ['declined', 'granted', 'true', 'voice.consent.both.settingDescriptionAloud'],
   ])('is one switch for both where messages can be read aloud (%s, %s), and off is off for both', async (consent, reading, on, says) => {
     const status = { available: true, consent, read_aloud: { consent: reading } };
     api.fetch.mockImplementation(async (path: string) => ({ ok: true, json: async () => (path === '/api/asr/status' ? status : { ok: true }) }));

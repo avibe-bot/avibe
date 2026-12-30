@@ -27,7 +27,7 @@ export function AloudSign({ phase, trouble }: { phase: AloudPhase | null; troubl
           aria-label={t('chat.aloud.stop')}
           title={t('chat.aloud.stop')}
           onClick={stopAloud}
-          className="relative flex h-5 items-center rounded-full px-1 text-mint-ink"
+          className="relative flex h-5 items-center rounded-full px-1 text-mint-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <span className={cn('voice-bars h-3', phase === 'waiting' && 'voice-bars-waiting')}>
             <i />
@@ -35,9 +35,9 @@ export function AloudSign({ phase, trouble }: { phase: AloudPhase | null; troubl
             <i />
             <i />
           </span>
-          <span className="sr-only" role="status">{t(phase === 'waiting' ? 'chat.aloud.waiting' : 'chat.aloud.speaking')}</span>
         </button>
       )}
+      {phase && <span className="sr-only" role="status">{t(phase === 'waiting' ? 'chat.aloud.waiting' : 'chat.aloud.speaking')}</span>}
       {trouble && (
         <span data-aloud-line={trouble.why} role="status" className="relative whitespace-nowrap px-1 text-[11px] leading-none text-gold-ink">
           {trouble.why === 'usedUp' ? t('chat.aloud.usedUp', { date: dayOf(trouble.again, i18n.resolvedLanguage ?? i18n.language) })

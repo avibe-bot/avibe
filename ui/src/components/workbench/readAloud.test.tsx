@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastContext } from '../../context/ToastContext';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { takeSound } from '../../lib/oneSound';
-import { stopAloud } from '../../lib/readAloud';
+import { readAloud, stopAloud } from '../../lib/readAloud';
+import { claimVoiceCapture } from '../../lib/voiceRuntimeCore';
 import { closeVoiceConsent, noteVoiceStatus } from '../../lib/voiceConsent';
 import { VoiceConsentHost } from '../voice/VoiceConsent';
 import { MessageActions } from './MessageActions';
@@ -81,7 +82,7 @@ beforeEach(() => {
   net.fetch.mockReset().mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === '/api/asr/status') return { ok: true, json: async () => ({ available: true, consent: 'granted', read_aloud: { consent: statusConsent } }) };
     if (path === '/api/asr/consent') return { ok: true, json: async () => ({ ok: true }) };
-    expect(path).toBe('/api/sessions/s/messages/m/aloud');
+    expect(path).toMatch(/^\/api\/sessions\/s\/messages\/(m|other)\/aloud$/);
     const { piece, ...more } = JSON.parse(init!.body as string);
     // The page names a message and a number, never a text.
     expect(more).toEqual({});
@@ -124,6 +125,12 @@ const press = async () => {
   await settle();
 };
 const sign = () => document.querySelector<HTMLElement>('[data-aloud]')?.dataset.aloud ?? null;
+/** Recordings the page still holds. */
+const live = () => {
+  const of = (made: unknown[]) => made.filter((url) => url !== SILENCE) as string[];
+  const gone = of(vi.mocked(URL.revokeObjectURL).mock.calls.map(([url]) => url));
+  return of(vi.mocked(URL.createObjectURL).mock.results.map(({ value }) => value)).filter((url) => !gone.includes(url));
+};
 const line = () => document.querySelector<HTMLElement>('[data-aloud-line]')?.textContent ?? null;
 
 describe('the button', () => {
@@ -180,7 +187,9 @@ describe('reading', () => {
 
   it.each<[string, (view: ReturnType<typeof render>) => void]>([
     ['a tap on the bars', () => fireEvent.click(document.querySelector('[data-aloud]')!)],
-    ['the microphone', () => takeSound()],
+    ['the microphone, of the page, the App or a hold', () => claimVoiceCapture(() => {}).release()],
+    ['a yes taken back in another window', () => noteVoiceStatus({ available: true, consent: 'granted', read_aloud: { consent: 'declined' } })],
+    ['voice switched off for this Avibe', () => noteVoiceStatus({ available: false, consent: 'granted' })],
     ['a sample of a voice', () => takeSound(vi.fn())],
     ['a call, or the button of a headset', () => player().pause()],
     ['another chat', (view) => view.rerender(<Chat room="other" />)],
@@ -197,8 +206,52 @@ describe('reading', () => {
     act(() => end(view));
     await settle();
     expect([sign(), player().paused, cut]).toEqual([null, true, 2]);
+    // Nothing asks him anything, and nothing of it stays behind.
+    expect([line(), screen.queryByRole('dialog')]).toEqual([null, null]);
+    expect(live()).toEqual([]);
     await act(async () => { player().onended?.(); });
     expect(asked).toEqual([0, 1]);
+  });
+
+  it('goes from piece to piece without a gap where the next is here, and leaves nothing behind at the end', async () => {
+    const sources: string[] = [];
+    render(<Chat />);
+    await press();
+    let src = player().src;
+    Object.defineProperty(player(), 'src', { configurable: true, get: () => src, set: (next: string) => { src = next; sources.push(next); } });
+    await pieceEnds();
+    await pieceEnds();
+    await pieceEnds();
+    expect([sources, sign(), live()]).toEqual([['blob:1', 'blob:2'], null, []]);
+  });
+
+  it('lets no sound and no state come after a stop that was quicker than the player', async () => {
+    let start = () => {};
+    render(<Chat />);
+    openBar();
+    vi.spyOn(Player.prototype, 'play').mockImplementationOnce(() => Promise.resolve()).mockImplementationOnce(() => new Promise((resolve) => { start = () => resolve(); }));
+    fireEvent.click(button()!);
+    await settle();
+    expect(sign()).toBe('waiting');
+    act(() => stopAloud());
+    await press();
+    const turned = player().onpause;
+    start();
+    await settle();
+    expect([player().onpause === turned, sign(), asked]).toEqual([true, 'speaking', [0, 0, 1]]);
+  });
+
+  it('keeps nothing of a piece that comes after the stop', async () => {
+    let come = () => {};
+    answer = (piece) => (piece === 1 ? new Promise((resolve) => { come = () => resolve({ status: 200, count: 3 } as never); }) : { status: 200, count: 3 });
+    render(<Chat />);
+    await press();
+    act(() => stopAloud());
+    await settle();
+    come();
+    await settle();
+    expect(vi.mocked(URL.revokeObjectURL).mock.calls.flat()).toContain('blob:1');
+    expect([sign(), live()]).toEqual([null, []]);
   });
 
   it('ends what sounded before it', async () => {
@@ -236,6 +289,20 @@ describe('reading', () => {
     expect([line(), Player.played]).toEqual(['chat.aloud.failed', []]);
     await press();
     expect([asked, Player.played, sign()]).toEqual([[0], ['blob:0'], 'speaking']);
+  });
+
+  it('goes on from where the phone refused, and forgets that for another message', async () => {
+    render(<Chat />);
+    await press();
+    Player.locked = true;
+    await pieceEnds();
+    expect([line(), asked, live()]).toEqual(['chat.aloud.failed', [0, 1], ['blob:1']]);
+    await press();
+    expect([asked, Player.played, sign()]).toEqual([[0, 1, 2], ['blob:0', 'blob:1'], 'speaking']);
+    await pieceEnds();
+    expect([line(), live()]).toEqual(['chat.aloud.failed', ['blob:2']]);
+    act(() => readAloud('s', { ...WORDS, id: 'other' }));
+    expect(live()).toEqual([]);
   });
 });
 

@@ -2,7 +2,7 @@
 import { SettingsMessagingPage } from '@/components/settings/SettingsMessagingPage';
 
 import { frames } from '../../frame';
-import { settingsFixtures, settingsPage } from './fixtures';
+import { settingsConfig, settingsFixtures, settingsPage } from './fixtures';
 
 const page = settingsPage('messages', <SettingsMessagingPage />);
 const route = '/settings/messages';
@@ -35,7 +35,10 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/asr/status': { available: true, max_file_bytes: null, consent: 'granted', read_aloud: { consent: 'granted' } } }),
+    fixtures: settingsFixtures({
+      '/api/config': { ...settingsConfig, remote_access: { ...settingsConfig.remote_access, vibe_cloud: { ...settingsConfig.remote_access.vibe_cloud, paired: true } } },
+      '/api/asr/status': { available: true, max_file_bytes: null, consent: 'granted', read_aloud: { consent: 'granted' } },
+    }),
     render: page,
   },
 ]);
