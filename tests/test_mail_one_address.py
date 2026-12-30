@@ -63,8 +63,8 @@ def test_another_partner_of_a_friends_avibe_is_a_stranger_until_he_takes_it_in(h
     calls = homes.relay.calls.copy()
     assert _api(homes, "Two", "find", address="alice@one")["kind"] == "friend"
     assert _api(homes, "Two", "find", address="carol@one") == dict(result="found", avibe="one", same_owner=None)
-    entry = _api(homes, "Two", "add", address="carol@one", name="Carol there")
-    assert (entry["address"], entry["name"], entry["named"], entry["state"]) == ("carol@one", "Carol there", True, "friend")
+    entry = _api(homes, "Two", "add", address="carol@one", name="Carol there", remark="does the books")
+    assert (entry["address"], entry["name"], entry["named"], entry["remark"], entry["state"]) == ("carol@one", "Carol there", True, "does the books", "friend")
     assert homes.relay.calls == calls  # Nobody was asked, there or at avibe.bot.
     assert _listed(homes) == ["alice@one", "carol@one"] and _boxes(homes)[0]["count"] == 0
     assert _api(homes, "Two", "add", 409, address="carol@one")["error"] == "already_friend"
@@ -311,8 +311,8 @@ def test_a_changed_key_is_taken_for_all_of_that_avibe_when_he_adds_one_of_them_a
     assert _api(homes, "Two", "find", address="alice@one")["result"] == "found"
     said = _api(homes, "Two", "add", 409, address="alice@one")
     assert said["error"] == "confirm" and said["key_changed_on"] and said["others"] == ["Carol there"] and {each["state"] for each in _api(homes, "Two")["friends"]} == {"stopped"}
-    entry = _api(homes, "Two", "add", address="alice@one", confirmed=True)
-    assert (entry["address"], entry["state"]) == ("alice@one", "friend")
+    entry = _api(homes, "Two", "add", address="alice@one", confirmed=True, remark="asked by telephone")
+    assert (entry["address"], entry["state"], entry["remark"]) == ("alice@one", "friend", "asked by telephone")
     assert {(each["address"], each["name"], each["state"], each["key_changed"]) for each in _api(homes, "Two")["friends"]} == {("alice@one", None, "friend", None), ("carol@one", "Carol there", "friend", None)}
     with book.store.engine.connect() as conn:
         assert grants._peer(grants._friend(conn, book.scope, "One")).keys() == new.keys() and book.current().dirty

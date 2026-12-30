@@ -379,7 +379,7 @@ class Friends:
             _put(conn, self.scope, "list", "", state, mail._now())
             return True
 
-    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, same_owner=None, by=None, wrote=None) -> None:
+    def take_in(self, conn, peer: Peer, name: str, now, *, confirmed=False, nickname=None, remark=None, same_owner=None, by=None, wrote=None) -> None:
         """The first address of an Avibe, or of one whose key changed the first that he adds again, with the pair of keys that avibe.bot has for it now.
         It counts at once. ``by``: the partner that proposed it. ``wrote``: the Avibe whose letter he adds it from,
         and with a stranger's its key (`stranger_scope`)."""
@@ -410,13 +410,13 @@ class Friends:
         if again:
             conn.execute(friends.update().filter_by(**self.scope, instance_id=peer.instance_id).values(
                 **asdict(peer), state="friend", key_changed=None, request=number(conn, self.scope, peer, now)))
-            also(conn, self.scope, _friend(conn, self.scope, peer.instance_id), name, now, nickname=nickname, by=by)
+            also(conn, self.scope, _friend(conn, self.scope, peer.instance_id), name, now, nickname=nickname, remark=remark, by=by)
             return _invalidate(conn, self.binding, now)
         conn.execute(work.delete().filter_by(**self.scope, kind="blocked").where(work.c.slot.in_((peer.instance_id, f"{name}@{peer.instance_id}"))))
         asked, words = _asked(conn, self.scope, peer, name, now), _words(conn, self.scope, f"{name}@{peer.instance_id}", now)
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=number(conn, self.scope, peer, now), state="friend", since=now.isoformat(), added_by=by, name=name,
                       note=None, proposal_bot=None, nickname=nickname if nickname is not None else words.get("nickname"),
-                      remark=words.get("remark"), asked_us=False, display_name=(asked["subject"] or None) if asked else None,
+                      remark=remark if remark is not None else words.get("remark"), asked_us=False, display_name=(asked["subject"] or None) if asked else None,
                       same_owner=asked["same_owner"] if asked else same_owner, key_changed=None)
         conn.execute(insert(friends).values(**self.scope, **values).on_conflict_do_update(set_=values))
         mail_quiet.befriended(conn, self.scope, peer, now, name=name)

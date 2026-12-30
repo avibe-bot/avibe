@@ -180,6 +180,16 @@ def test_taken_out_and_added_again_it_has_his_name_and_remark(homes):
         assert not conn.scalar(select(models.mail_friends.c.instance_id))
 
 
+def test_a_note_written_while_adding_is_the_note_of_the_card(homes):
+    _two(homes)
+    friend = _api(homes, "Two", "add", address="alice@one", name="Mine", remark="Release sign-off partner")
+    assert (friend["name"], friend["remark"]) == ("Mine", "Release sign-off partner")
+    _api(homes, "Two", "remove", id=friend["id"])
+    assert _api(homes, "Two", "add", 422, address="alice@one", remark="x" * 201)["error"] == "invalid_request"
+    friend = _api(homes, "Two", "add", address="alice@one", remark="x" * 200)  # What he writes now goes before what he had written then.
+    assert (friend["name"], friend["remark"]) == ("Mine", "x" * 200)
+
+
 def test_whoever_asked_with_an_older_version_is_blocked_from_its_letter(homes):
     _, two = _ask(homes)
     calls = homes.relay.calls.copy()

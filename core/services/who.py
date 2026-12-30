@@ -1422,12 +1422,17 @@ class Roster:
             bot_haystack = f"{bot_row['handle']} {bot_row['name']} {bot_row['ref']}".casefold()
             if matching_matters or any(word in bot_haystack for word in words):
                 matched_bots.append({**bot_row, "matching_matters": matching_matters[:4]})
-        return dict(
+        result = dict(
             query=query,
             sessions=matched_sessions,
             bots=matched_bots,
             remaining=max(0, len(matched_ids) - len(shown_ids)),
         )
+        if self.caller in self.bots:  # As in the whole list: whoever can have a mailbox sees his contacts.
+            from core.mail_box import found
+            if friends := found(self.conn, self.bots[self.caller].handle, words):
+                result["friends"] = friends
+        return result
 
     def _waiting_on_caller(self):
         """Senders that wait on the caller, each with the latest thing it asked.
