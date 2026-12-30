@@ -12,7 +12,7 @@ avault keeps the tunnel token, the instance secret and the session secret. `conf
 
 ## The move
 
-- `REMOTE_ACCESS_SEALING_ENABLED` switches it, and it is off. Switched off, no credential moves and nothing is written beside `config.json`; a binding that a later release has moved is opened, saved and copied as below.
+- `REMOTE_ACCESS_SEALING_ENABLED` switches it: on for macOS and Linux, off for Windows until a damaged binding can be cleared there. Switched off, no credential moves and nothing is written beside `config.json`; a binding that a later release has moved is opened, saved and copied as below.
 - After a start the service has confirmed, it seals all three credentials of a plaintext binding in one transaction, or none. It draws a new signing key; the old session secret stays as the filing key and verifies sign-ins for 30 more days, the time after which an unused sign-in ends anyway.
 - It waits while a pairing, a reset or a restart is under way, and needs no login session. Without avault it stays as it is and is tried again.
 - The release before this one reads the form, so going back one version keeps Remote Access, sign-ins and linked devices.
