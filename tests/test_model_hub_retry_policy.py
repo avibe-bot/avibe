@@ -16,6 +16,7 @@ import pytest
 from config.v2_config import ModelHubBackendModelConfig, ModelHubSourceStateConfig
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.classification import ResolutionDecision
+from core.handlers.model_hub.provenance import render_turn_outcome_copy
 from core.handlers.model_hub.retry import (
     RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE, RecoveryPolicy, retry_after_deadline,
 )
@@ -143,6 +144,90 @@ def test_retry_after_uses_response_receipt_and_keeps_long_upstream_advice(tmp_pa
             assert service.adapter.invocations == []
     asyncio.run(run())
 
+
+
+GMAIL, RELAY = "src_primary01", "src_backup001"
+CUT = _outcome(RawOutcomeKind.NETWORK_ERROR, source_id=GMAIL)
+LACKS_IT = replace(
+    _outcome(RawOutcomeKind.HTTP_ERROR, status=404, code="not_found_error", source_id=RELAY),
+    upstream_detail='Model "shared-model" is not supported by any configured account in this group',
+)
+SERVED = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=GMAIL)
+
+
+def _two_sources(tmp_path, outcomes, order=(GMAIL, RELAY)):
+    names = {GMAIL: "Gmail", RELAY: "Relay"}
+    service, clock = clock_service(tmp_path, sources=[_source(each, names[each]) for each in order], outcomes=outcomes)
+    asked = lambda: [each[0] for each in service.adapter.invocations]  # noqa: E731
+    return service, clock, asked
+
+
+async def _ask(service):
+    return await service.resolve_with_recovery(backend="codex", model_id="shared-model", request={})
+
+
+@pytest.mark.asyncio
+async def test_a_source_without_the_model_does_not_end_a_request_whose_first_source_only_stumbled(tmp_path):
+    """2026-12-30 22:38: a network fault on the first Source, "not supported by any account" on the second, a dead chat."""
+    service, clock, asked = _two_sources(tmp_path, [CUT, LACKS_IT, CUT, SERVED])
+    before = service.store.load().to_payload()
+    assert (await _ask(service)).source_id == GMAIL
+    assert asked() == [GMAIL, RELAY, GMAIL, GMAIL]  # The second one is not asked again for this request.
+    assert clock.delays == [1, 2]
+    assert service.store.load().to_payload() == before
+
+
+USED_UP = replace(
+    _outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="usage_limit_reached", source_id=GMAIL),
+    retry_after="480000", response_received_at=NOW,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "said"), [
+    (CUT, "This request could not complete: Gmail is temporarily unavailable for model shared-model, and no backup is usable. "
+          "Automatic recovery has ended. You can retry later or choose another model."),
+    (USED_UP, "Gmail quota used up."),
+])
+@pytest.mark.parametrize("order", [(GMAIL, RELAY), (RELAY, GMAIL)])
+async def test_what_the_person_reads_when_the_other_source_does_not_come_back(tmp_path, order, failure, said):
+    """The Source that could serve is named, not the request blamed and not the Source that has no such model."""
+    outcomes = [failure] * 20
+    outcomes.insert(order.index(RELAY), LACKS_IT)
+    service, _clock, asked = _two_sources(tmp_path, outcomes, order=order)
+    with pytest.raises(ModelHubError) as raised:
+        await _ask(service)
+    assert raised.value.code == RECOVERY_EXHAUSTED_CODE and asked().count(RELAY) == 1
+    assert render_turn_outcome_copy(raised.value.turn_outcome, "en") == said
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_lately_lacked_the_model_is_asked_last_for_a_while(tmp_path):
+    served = replace(SERVED, source_id=GMAIL)
+    service, clock, asked = _two_sources(tmp_path, [LACKS_IT, served, served, LACKS_IT, served], order=(RELAY, GMAIL))
+    for wait, expected in ((0, [RELAY, GMAIL]), (299, [GMAIL]), (1, [RELAY, GMAIL])):
+        clock.advance(wait)
+        service.adapter.invocations.clear()
+        assert (await _ask(service)).source_id == GMAIL
+        assert asked() == expected
+
+
+@pytest.mark.asyncio
+async def test_a_model_the_engine_has_not_registered_yet_keeps_its_place(tmp_path):
+    unregistered = replace(LACKS_IT, http_status=400, error_code=None, upstream_detail=None, local_model_unregistered=True)
+    service, _clock, asked = _two_sources(tmp_path, [unregistered, SERVED, replace(SERVED, source_id=RELAY)], order=(RELAY, GMAIL))
+    await _ask(service)
+    await _ask(service)
+    assert asked() == [RELAY, GMAIL, RELAY]
+
+
+@pytest.mark.asyncio
+async def test_a_source_without_the_model_and_no_other_says_so_at_once(tmp_path):
+    service, clock, _asked = _two_sources(tmp_path, [LACKS_IT], order=(RELAY,))
+    with pytest.raises(ModelHubError) as raised:
+        await _ask(service)
+    assert raised.value.code == "model_unavailable" and clock.delays == []
+    assert render_turn_outcome_copy(raised.value.turn_outcome, "en") == "Relay does not offer shared-model right now. Choose another model."
 
 
 def test_retry_after_ms_reaches_recovery_as_fractional_seconds(tmp_path):

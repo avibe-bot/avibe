@@ -875,6 +875,27 @@ def test_a_stalled_relay_wrapped_in_a_request_class_code_falls_back_and_cools_it
     ]
 
 
+@pytest.mark.parametrize(("status", "code", "thread", "falls_back"), [
+    # The kind of a 404, as Anthropic and Google, vLLM and Moonshot spell it, and a code of Mistral.
+    (404, "not_found_error", False, True), (404, "NotFoundError", False, True),
+    (404, "resource_not_found_error", False, True), (400, "invalid_model", False, True),
+    # Something else was not found: a thread the provider has dropped, an earlier response, an item of the history.
+    (404, "not_found_error", True, False), (404, "thread_not_found", False, False),
+    (404, "previous_response_not_found", False, False), (404, "invalid_request_error", False, False),
+    (400, "not_found_error", False, False), (400, "invalid_model_output", False, False),
+])
+def test_a_missing_model_is_told_from_everything_else_that_is_not_found(status, code, thread, falls_back):
+    """MH-ROUTING-010: only a Source that does not serve the model is passed over; a bad request is not repeated elsewhere."""
+
+    decision = classify_outcome(RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR, http_status=status, error_type=code, error_code=None, redacted_message=None,
+        stream_started=False, model_id="upstream-first", source_id="src_route041",
+    ), thread_attempt=thread)
+    expected = ("fallback", "model_unavailable", None) if falls_back else ("surface", None, "upstream_request_invalid")
+    assert (decision.action, decision.reason, decision.error_code) == expected
+    assert decision.cooldown_seconds == 0
+
+
 @pytest.mark.parametrize("code", ["model_not_found", "unknown_model"])
 def test_typed_model_error_after_output_remains_terminal(code):
     outcome = RawCallOutcome(
