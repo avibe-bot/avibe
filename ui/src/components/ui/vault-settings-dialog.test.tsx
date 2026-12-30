@@ -1729,6 +1729,31 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     await waitFor(() =>
       expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: stagedAdd.rotationId }),
     );
+    cleanup();
+
+    // 4. Route navigation unmounts Settings (while open=true) mid-flight -> when verify_window_needed resolves, cancels staged rotation instead of orphaning it.
+    let resolveUnmounted!: (outcome: unknown) => void;
+    api.cancelVaultPasskeyChange.mockClear();
+    runTwoPasskeysSingleWindowFlow.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveUnmounted = resolve;
+      }),
+    );
+
+    const mounted = await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond }));
+    expect(runTwoPasskeysSingleWindowFlow).toHaveBeenCalledTimes(4);
+
+    mounted.unmount();
+    resolveUnmounted({
+      ok: false,
+      stage: 'after-create',
+      reason: 'verify_window_needed',
+      staged: stagedAdd,
+    });
+    await waitFor(() =>
+      expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: stagedAdd.rotationId }),
+    );
   });
 
   it('browser_fallback switches Settings reactively to show the fallback note and sends the next Add click to the browser', async () => {

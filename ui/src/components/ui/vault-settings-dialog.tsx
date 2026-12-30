@@ -188,12 +188,6 @@ export const VaultSettingsDialog: React.FC<{
   const initialFlowOutcomeRef = useLatestRef(initialFlowOutcome);
   const onPasskeyStatusChangeRef = useLatestRef(onPasskeyStatusChange);
   const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   const updatePasskeyState = useCallback(
     (next: VaultPasskeyStatus | null) => {
@@ -210,7 +204,7 @@ export const VaultSettingsDialog: React.FC<{
       try {
         const res = await api.cancelVaultPasskeyChange({ rotation_id: rotationId });
         if (res?.ok) {
-          if (openRef.current && res.passkey) updatePasskeyState(res.passkey);
+          if (mountedRef.current && openRef.current && res.passkey) updatePasskeyState(res.passkey);
           return true;
         }
         return false;
@@ -220,6 +214,16 @@ export const VaultSettingsDialog: React.FC<{
     },
     [api, openRef, updatePasskeyState],
   );
+  const cancelStagedRotationRef = useLatestRef(cancelStagedRotation);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const pendingVerifyId = verifyStagedIdRef.current;
+      verifyStagedIdRef.current = null;
+      if (pendingVerifyId) void cancelStagedRotationRef.current(pendingVerifyId);
+    };
+  }, [cancelStagedRotationRef]);
 
   const applyLoadedSettings = useCallback(
     (
@@ -279,7 +283,7 @@ export const VaultSettingsDialog: React.FC<{
         // Always adopt & broadcast the committed root across all tabs even if Settings closed while in flight,
         // unless the caller (e.g. VaultsPage banner handoff) already applied it.
         if (!opts.skipApplyPasskeyChanged) applyPasskeyChangedState(outcome.wrapMeta);
-        if (!opts.skipOpenCheck && !openRef.current) return;
+        if (!mountedRef.current || (!opts.skipOpenCheck && !openRef.current)) return;
         setPendingReconcile(null);
         setConfirmUncertain(false);
         if (outcome.passkey) {
@@ -296,7 +300,7 @@ export const VaultSettingsDialog: React.FC<{
         setView('settings');
         return;
       }
-      if (!opts.skipOpenCheck && !openRef.current) {
+      if (!mountedRef.current || (!opts.skipOpenCheck && !openRef.current)) {
         if (outcome.reason === 'verify_window_needed' && outcome.staged) {
           void cancelStagedRotation(outcome.staged.rotationId);
         }
@@ -678,7 +682,7 @@ export const VaultSettingsDialog: React.FC<{
     setError(null);
     try {
       const outcome = await runPasskeyChangeStep1({ api });
-      if (!openRef.current) {
+      if (!mountedRef.current || !openRef.current) {
         if (outcome.ok && 'staged' in outcome) void cancelStagedRotation(outcome.staged.rotationId);
         return;
       }
@@ -832,7 +836,7 @@ export const VaultSettingsDialog: React.FC<{
         return;
       }
       if (outcome.reason === 'popup_blocked') {
-        if (!openRef.current) {
+        if (!mountedRef.current || !openRef.current) {
           void cancelStagedRotation(active.rotationId);
           return;
         }
