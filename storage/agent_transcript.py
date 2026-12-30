@@ -743,7 +743,7 @@ class SQLiteTranscriptStore:
         from core.closing_slip import for_people, read
 
         for_a_person = await asyncio.to_thread(
-            for_people, self._engine, session_id, display_text, display, final=final or superseded) if "{" in display_text else display_text
+            for_people, self._engine, session_id, display_text, final=final or superseded, silent="<silent" in render_text(display).lower()) if "{" in display_text else display_text
         prepared = {}
 
         def work(conn: Connection) -> ContextEntry:

@@ -382,7 +382,7 @@ class ClaudeAgent(BaseAgent):
         # The running program keeps its prompt and shell, hence its speech mark.
         keys = (
             "platform", "is_dm", "agent_session_id", "workbench_session_id", "agent_session_target",
-            "agent_backend", "vibe_agent_backend", "suppress_delivery", "speaks_by_send", "session_key_external",
+            "agent_backend", "vibe_agent_backend", "suppress_delivery", "speaks_by_send", "slip", "session_key_external",
             AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN, AGENT_TURN_TOKEN,
         )
         payload = {key: spec[key] for key in keys if key in spec}
@@ -6041,7 +6041,7 @@ class ClaudeAgent(BaseAgent):
                 context,
                 owner=record.request,
                 is_error=record.is_error,
-                last_words=said_at_last(record.text, record.activities),
+                last_words=said_at_last(record.text, record.activities, slip=(context.platform_specific or {}).get("slip") is True),
             )
         self._mark_session_idle_if_runtime_free(composite_key)
         self._signal_activity_output_settled(composite_key)

@@ -34,6 +34,7 @@ from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
 from core.citations import CitationBundle, materialize_citations, without_citation_markers
+from core import closing_slip
 from core.closing_slip import LAST_WORDS
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
@@ -438,10 +439,10 @@ _MAX_THREAD_CURRENT_MESSAGE_IDS = 2048
 _MAX_SESSION_TOKEN_TOTALS = 2048
 
 
-def _unseen(context: MessageContext) -> MessageContext:
-    """The same for what is only written down, and goes out to nobody."""
+def _unseen(context: MessageContext, *, slip: bool = True) -> MessageContext:
+    """The same for what is only written down, and goes out to nobody. Without ``slip`` it is not read for one (again)."""
     alone = copy.copy(context)
-    alone.platform_specific = {**(context.platform_specific or {}), 'suppress_delivery': True}
+    alone.platform_specific = {**(context.platform_specific or {}), 'suppress_delivery': True, **({} if slip else {'slip': False})}
     return alone
 
 
@@ -1495,6 +1496,38 @@ class ConsolidatedMessageDispatcher:
             except Exception as err:
                 logger.debug("Failed to delete status bubble %s; collapsing instead: %s", bubble_id, err)
         await self._collapse_status_bubble(context, im_client, reason=reason)
+
+    def _whose_slip(self, context: MessageContext) -> tuple[Any, str, str, Any]:
+        """For ``core.closing_slip``: the store, the Session, its Turn, and the rights its commands have. These are for what it writes
+        to be read later, None is the owner's, and they are read from the record alone: a look at the disk can stall."""
+        from core.caller_context import caller_context_from_platform_payload, caller_resource_user_context
+        from storage.db import get_cached_sqlite_engine
+
+        spec = context.platform_specific or {}
+        caller = caller_context_from_platform_payload(spec, message=context, fallback_platform=getattr(self.controller.config, "platform", None))
+        return get_cached_sqlite_engine(), str(spec.get("agent_session_id") or ""), str(spec.get("turn_token") or ""), caller_resource_user_context(caller)
+
+    async def _end_with_slip(self, context: MessageContext, said: str, *, goes_on: bool) -> closing_slip.Ended:
+        """The one place where the slip of a Turn is taken, whatever program wrote it."""
+        def take() -> closing_slip.Ended:
+            engine, session_id, turn_id, whose = self._whose_slip(context)
+            return closing_slip.end_of_turn(engine, session_id, turn_id, said, authority=whose, goes_on=goes_on)
+
+        ended = await asyncio.to_thread(take)
+        # Whoever waited is woken at once, and not at the next round of the supervisor.
+        if callable(notify := getattr(getattr(self.controller, "runtime_work_supervisor", None), "notify", None)):
+            from core.runtime_work import RuntimeWorkLane
+
+            notify(RuntimeWorkLane.MATTER_NEWS)
+        return ended
+
+    async def _without_slip(self, context: MessageContext, said: str) -> str:
+        """The words of a text that stands beside the work of another program than Vibey, which strips its own."""
+        def part() -> str:
+            engine, session_id, turn_id, whose = self._whose_slip(context)
+            return closing_slip.beside_a_step(engine, session_id, turn_id, said, authority=whose)
+
+        return await asyncio.to_thread(part)
 
     def _who_waits_for_the_end(self, context: MessageContext, runs: list[str] | None = None) -> tuple[bool, bool]:
         """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs it has taken
@@ -3242,8 +3275,9 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        another_program = posted = a_script_reads_it = last_words = False
-        if marked and not is_error and canonical_type in {'result', 'output'}:
+        another_program = posted = a_script_reads_it = last_words = in_vain = False
+        slips = marked and not is_error and (context.platform_specific or {}).get('slip') is True
+        if marked and not is_error and (canonical_type in {'result', 'output'} or slips and canonical_type == 'assistant' and '{' in (text or '')):
             from core.caller_context import caller_context_from_platform_payload
 
             caller = caller_context_from_platform_payload(context.platform_specific, message=context)
@@ -3254,24 +3288,43 @@ class ConsolidatedMessageDispatcher:
                 await join(str((context.platform_specific or {}).get('turn_token') or ''))
             of_its_own = output_semantics.metadata.get(LAST_WORDS)  # Words about something in the background, given before this end.
             posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context, of_its_own)
-            last_words = not a_script_reads_it and (len(strip_silent_blocks(text or "").strip()) or of_its_own is not None)
+            last_words = not a_script_reads_it and of_its_own is not None
         if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
-            marked = speech_end = last_words = False
+            marked = speech_end = last_words = slips = False
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
         # none about something it had in the background (``detached``).
         unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
                                  and (current_runtime_turn or output_semantics.detached))
         kept = for_a_script = None
+        said_something = bool(text and text.strip())
+        last_text = text if another_program else output_semantics.metadata.get(closing_slip.SAID)
+        if last_text is not None and closing_slip.SAID in output_semantics.metadata:  # For here alone: it is no fact about the Turn.
+            output_semantics = replace(output_semantics, metadata={k: v for k, v in output_semantics.metadata.items() if k != closing_slip.SAID})
+        if speech_end and not is_error and not a_script_reads_it and last_text is not None and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
+            ended = await self._end_with_slip(context, last_text, goes_on=not another_program)
+            if another_program:
+                text, last_words, in_vain = ended.words, len(ended.words) or last_words, ended.in_vain
+        elif speech_end and slips and another_program and not a_script_reads_it:
+            text = closing_slip.read(text or '').prose  # He pressed Stop: nothing of it counts, and nobody is shown half of it.
+        elif slips and another_program and not speech_end and '{' in (text or ''):
+            # An output that comes too late, of a Turn that another has taken the place of, changes nothing.
+            text = await self._without_slip(context, text) if current_runtime_turn or output_semantics.detached else closing_slip.read(text).prose
+            if canonical_type == 'assistant' and not text.strip():
+                return None
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
         if marked and context.platform != 'avibe' and (canonical_type == 'assistant' or canonical_type == 'toolcall' and 'vibe send' in text):
             context = _unseen(context)  # In a chat app the one would look like an answer, and the other says one twice.
+        elif not marked and not is_error and canonical_type in {'assistant', 'result', 'output'} and closing_slip.by_habit(text or ''):
+            # Written by habit where somebody reads the text. Vibey's own has been through this.
+            engine, session_id, _, _ = self._whose_slip(context)
+            text = await asyncio.to_thread(closing_slip.for_people, engine, session_id, text, final=canonical_type == 'result', silent='<silent' in text.lower())
         if unheard:
-            if text and text.strip() and another_program:
-                # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody.
+            if said_something and another_program:
+                # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody. A slip is none.
                 key = output_semantics.idempotency_key
-                kept = await self.emit_agent_message(_unseen(context), 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
+                kept = text and text.strip() and await self.emit_agent_message(_unseen(context, slip=False), 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
                 if speech_end and a_script_reads_it:
                     for_a_script = materialize_citations(text, citations)
@@ -3433,6 +3486,7 @@ class ConsolidatedMessageDispatcher:
                         "terminal_error": terminal_error,
                         "settles_run": output_semantics.settles_run,
                         **({LAST_WORDS: last_words} if last_words else {}),
+                        **({closing_slip.IN_VAIN: in_vain} if in_vain else {}),
                         **quota_evidence,
                         "output_provenance": output_semantics.provenance(context),
                     },

@@ -1505,35 +1505,6 @@ class VibeyAgent(BaseAgent):
         with self._engine.begin() as conn:
             return turn_speech.keep_slip(conn, turn_id, asks_for_a_slip(str(system)))
 
-    def _take_slip(self, run: _Run) -> None:
-        """The slip is for the system; whatever is wrong with it, the Turn ends as it would have."""
-        from core import closing_slip
-
-        as_ever = False
-        try:
-            with self._engine.connect() as conn:
-                facts, broken = closing_slip.of_turn(conn, run.session_id, run.turn_id)
-                as_ever = not (facts or broken) and closing_slip.ended_as_ever(conn, run.final_row)
-                if not (facts or broken or as_ever and not closing_slip.heard_the_news(conn, run.session_id)) or closing_slip.taken(conn, run.final_row):
-                    return
-            if as_ever:
-                with self._engine.begin() as conn:
-                    reserve_write_lock(conn)
-                    closing_slip.tell_news(conn, run.session_id, run.final_row)
-                return
-            told = [closing_slip.UNREAD] if broken else []
-            with self._engine.begin() as conn:
-                reserve_write_lock(conn)
-                closing_slip.take(conn, run.session_id, run.turn_id, run.final_row, facts, told, datetime.now(timezone.utc), authority=self._whose_turn(run))
-            self._wake_whoever_waits()
-        except Exception:
-            logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
-            if as_ever:
-                return  # There was none, and the news can come with another Turn.
-            with suppress(Exception), self._engine.begin() as conn:
-                reserve_write_lock(conn)
-                closing_slip.left_out(conn, run.session_id, run.final_row)
-
     def _whose_turn(self, run: _Run) -> Mapping[str, Any] | None:
         """The rights its commands have, for what it writes to be read later. None is the owner's. From the record alone: their
         whole environment (``_turn_environment``) looks at the disk, which can stall, and the end of a Turn waits for this."""
@@ -1571,8 +1542,10 @@ class VibeyAgent(BaseAgent):
     async def _for_people(self, session_id: str, body: str, message: AssistantMessage, *, final: bool) -> str:
         """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
         from core.closing_slip import for_people
+        from storage.agent_transcript import render_text
 
-        return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
+        silent = "{" in body and "<silent" in render_text(message).lower()
+        return await asyncio.to_thread(for_people, self._engine, session_id, body, final=final, silent=silent) if "{" in body else body
 
     def _bring_back(self, run: _Run, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody, and for what it would wait for in vain. A fault here never costs the Turn its end."""
@@ -1581,8 +1554,9 @@ class VibeyAgent(BaseAgent):
 
         try:
             said = render_text(message)
-            session_id, turn_id, words = run.session_id, run.turn_id, closing_slip.last_words(said, slip=run.slip)
+            session_id, turn_id = run.session_id, run.turn_id
             with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
+                words = closing_slip.words_left(conn, session_id, said, slip=run.slip)
                 gone = bool(words) and closing_slip.lost(conn, turn_id, len(words))[0]
                 plans, unread = closing_slip.waits_of(conn, session_id, turn_id, said) if run.slip else ({}, False)
             if not (gone or plans or unread):
@@ -1968,10 +1942,14 @@ class VibeyAgent(BaseAgent):
                                         overflow_relieved=run.overflow_relieved)
             if quiet_refusal and run.final_row and getattr(final, "refusal_notice", None) is not None:
                 await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
-            if run.slip and run.final_row and not quiet_refusal:
-                await asyncio.to_thread(self._take_slip, run)
+            output = terminal_output_for(request)
+            if run.slip and run.final_row and not quiet_refusal:  # It is taken where the Turn of every program ends (``core.closing_slip``).
+                from core.closing_slip import SAID
+                from storage.agent_transcript import render_text
+
+                output = replace(output, metadata={**output.metadata, SAID: render_text(final) if final else ''})
             return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
-                                                  request=request, output=terminal_output_for(request))
+                                                  request=request, output=output)
         if final is not None:
             if run.stop_requested and reason == "aborted":
                 reason = "completed"

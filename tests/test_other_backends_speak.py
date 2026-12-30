@@ -448,14 +448,6 @@ def test_the_way_of_the_turn_before_is_one_step(chat):
     assert len(plan) == 1 and 'ix_session_turns_session_created (session_id=?)' in plan[0]
 
 
-def test_it_is_asked_for_no_slip(chat):
-    with chat.engine.begin() as conn:
-        turn_speech.set_slip(conn, True)
-    tid = begin(chat)
-    with chat.engine.connect() as conn:
-        assert turn_speech.marked(conn, tid) and not turn_speech.facts(conn, tid).get('slip')
-
-
 def test_the_number_given_ahead_is_the_one_its_message_has(chat):
     from storage import room_numbers
     from storage.agent_session_rows import reserve_write_lock
