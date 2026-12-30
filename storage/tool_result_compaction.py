@@ -18,6 +18,7 @@ from sqlalchemy import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
 from config.json_time import utc_now
+from core.read_attribution import track_read_op
 from storage import compatibility
 from storage.db import _is_sqlite_busy
 from storage.maintenance_power import is_on_battery
@@ -275,7 +276,7 @@ def run_pass(
         if interrupted():
             return DEFER_SECONDS
         try:
-            with engine.connect() as conn, _capped_busy_timeout(conn, 0), conn.begin():
+            with track_read_op("tool_result_compaction"), engine.connect() as conn, _capped_busy_timeout(conn, 0), conn.begin():
                 db = conn.connection.driver_connection
                 db.set_progress_handler(interrupted, 10_000)
                 try:
