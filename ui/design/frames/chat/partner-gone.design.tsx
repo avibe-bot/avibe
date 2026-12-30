@@ -46,7 +46,7 @@ const fixtures: WorkbenchFixtures = chatFixtures({
 });
 
 const shot = (name: string, title: string, size: { width: number; height: number }, render: FrameSpec['render']): FrameSpec => ({
-  name, title, ...size, status: 'proposed', route: chatRoute(TOPIC_ID), fixtures, render,
+  name, title, ...size, status: 'shipped', route: chatRoute(TOPIC_ID), fixtures, render,
 });
 
 const designFrames = frames([

@@ -297,6 +297,7 @@ export interface ChatHeaderBarProps {
   canOpenShowPage?: boolean;
   canManageShowPage?: boolean;
   canReadShowPageDetail?: boolean;
+  canAnnotateShowPage?: boolean;
   canManageInstance?: boolean;
   canPinToDock?: boolean;
   // Shared session actions, rendered behind a ⋯ beside the title on desktop and
@@ -327,7 +328,7 @@ export interface ChatHeaderBarProps {
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, onRestoreTopic, restoringTopic = false, titleFieldRef, topicPartner = null, partnerGone = false }: ChatHeaderBarProps) {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canAnnotateShowPage = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, onRestoreTopic, restoringTopic = false, titleFieldRef, topicPartner = null, partnerGone = false }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -346,7 +347,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   const windowChrome = useDesktopWindowChrome();
   const readOnly = !writable;
   const sessionReadOnly = readOnlyReason !== null;
-  const showPageActions = showPageControlActions(sessionReadOnly && !(isEndedTopic(session) && !partnerGone), showPageMode);
+  const showPageActions = showPageControlActions(sessionReadOnly && !isEndedTopic(session), showPageMode);
   const showLaunchControl = showPageActions.visualize && (showPageMode || canOpenShowPage);
   // Share lives ONLY while the page is framed (owner ruling 2026-08-17): the
   // chat header never carries it, for anyone — access-only managers reach it
@@ -588,7 +589,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             Share exists only there — never on the plain chat header. */}
         {(showLaunchControl || showShareControl || showCompactSessionActions) && (
           <div className="ml-auto flex items-center gap-1.5">
-            {showPageActions.annotate && writable && (
+            {showPageActions.annotate && canAnnotateShowPage && (
               <ShowPageAnnotateControl
                 state={annotation.state}
                 onEnable={annotation.enable}

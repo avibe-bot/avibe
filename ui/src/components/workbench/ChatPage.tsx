@@ -428,27 +428,11 @@ export const ChatPage: React.FC = () => {
   const [sessionCanChat, setSessionCanChat] = useState(false);
   const canChat = capabilities.can_chat && (isPendingCreate || adoptedOnRender !== null || sessionCanChat);
   const canUseShowPages = capabilities.can_use_show_pages;
-  const canCreateShowPage = canUseShowPages && canChat && !isPendingCreate;
   const [showPageAccessResult, setShowPageAccessResult] = useState<{
     sessionId: string;
     probe: ShowPageAccessProbe;
   } | null>(null);
   const showPageAccessProbeGenerationRef = useRef(0);
-  const currentShowPageAccessProbe = canUseShowPages
-    && showPageAccessResult?.sessionId === sessionId
-    ? showPageAccessResult?.probe ?? null
-    : null;
-  const showPageAccess = currentShowPageAccessProbe?.status === 'granted'
-    ? currentShowPageAccessProbe.access
-    : null;
-  const showPageRestoreAccess = showPageRestoreAccessDecision(
-    canCreateShowPage,
-    currentShowPageAccessProbe,
-  );
-  const { canOpen: canOpenShowPage, canManage: canManageShowPage } = showPageHeaderAccess(
-    canCreateShowPage,
-    showPageAccess,
-  );
   // This session's own unread state, plus the mark-read write. Scoped to
   // `sessionId` so unread churn on unrelated sessions never re-renders this
   // page, and `inboxSessions` is read post-commit via `inboxRef` only during
@@ -627,11 +611,33 @@ export const ChatPage: React.FC = () => {
     && !isPendingCreate
     && (session.person_id === null || (botsListed && topicPartner !== null && !botForHandle(topicPartner))),
   );
-  const endedTopic = isEndedTopic(session) && !partnerGone;
+  const endedTopicHasOnlineShowPage = isEndedTopic(session);
+  const endedTopic = endedTopicHasOnlineShowPage && !partnerGone;
   const endedTopicRef = useLatestRef(endedTopic);
   const closed = readOnly && !endedTopic;
+  // Ending a partner topic keeps its Show Page online (only an archived Project shuts it),
+  // even after the partner itself has been removed; keep framing/opening allowed for an
+  // already-existing page while disabling creation (`ensure`) and annotation when `partnerGone`.
+  const showPageClosed = readOnly && !endedTopicHasOnlineShowPage;
   const writable = canChat && !closed;
   const canSend = writable && !partnerGone;
+  const canReadShowPageDetail = canUseShowPages && canChat && !isPendingCreate;
+  const canCreateShowPage = canReadShowPageDetail && !partnerGone;
+  const currentShowPageAccessProbe = canUseShowPages
+    && showPageAccessResult?.sessionId === sessionId
+    ? showPageAccessResult?.probe ?? null
+    : null;
+  const showPageAccess = currentShowPageAccessProbe?.status === 'granted'
+    ? currentShowPageAccessProbe.access
+    : null;
+  const showPageRestoreAccess = showPageRestoreAccessDecision(
+    canCreateShowPage,
+    currentShowPageAccessProbe,
+  );
+  const { canOpen: canOpenShowPage, canManage: canManageShowPage } = showPageHeaderAccess(
+    canCreateShowPage,
+    showPageAccess,
+  );
   const botConversation = mainChat || partnerTopic;
   // Contacts in the `@` picker and in-chat contact proposal cards belong solely to a partner's
   // rooms and share one `useFriends` read for the whole page.
@@ -706,7 +712,7 @@ export const ChatPage: React.FC = () => {
   // render that flips ``closed``. An effect would first commit one frame with
   // the chat surface still hidden and the iframe already gone — a blank chat.
   const showPageAccessDenied = showPageRestoreAccess === 'deny';
-  const showPageActive = isShowPageActive(closed, showPageMode, showPageAccessDenied);
+  const showPageActive = isShowPageActive(showPageClosed, showPageMode, showPageAccessDenied);
   // The voice chord belongs to the active Chat page, not to whichever child
   // happens to hold focus. Capture lets it win before the rich editor handles a
   // user-configured chord such as Ctrl+Z. Starting remains limited to a writable,
@@ -4194,7 +4200,7 @@ export const ChatPage: React.FC = () => {
   // chat's remembered surface.
   const performShowPageAction = useCallback(
     async (sid: string, target: 'inline' | 'prepare', fromUser: boolean): Promise<'opened' | 'staged' | 'failed'> => {
-      if (!canOpenShowPage || closed) return 'failed';
+      if (!canOpenShowPage || showPageClosed) return 'failed';
       // Read-only readers (Viewers, or callers without session-level edit
       // access) cannot call `/ensure`, which requires both instance and
       // project edit authority. When `/access` confirmed an existing page they
@@ -4253,7 +4259,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     },
-    [canCreateShowPage, canOpenShowPage, closed, api, t, i18n],
+    [canCreateShowPage, canOpenShowPage, closed, showPageClosed, api, t, i18n],
   );
 
   const prepareShowPageLaunch = useCallback(
@@ -4277,7 +4283,7 @@ export const ChatPage: React.FC = () => {
   useEffect(() => {
     const sid = sessionId;
     if (!sid || session?.id !== sid || showPageRestoreAttemptRef.current === sid) return;
-    if (closed) {
+    if (showPageClosed) {
       showPageRestoreAttemptRef.current = sid;
       writeChatViewMode(sid, 'chat');
       setShowPageViewResolved(true);
@@ -4301,7 +4307,7 @@ export const ChatPage: React.FC = () => {
         setShowPageViewResolved(true);
       }
     });
-  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, closed, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
+  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, showPageClosed, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
 
   // Keep the author preview on the authenticated route. The guest-facing /p
   // route has separate admission rules and intentionally rejects Limited pages
@@ -6526,7 +6532,8 @@ export const ChatPage: React.FC = () => {
           topicPartner={topicPartnerName ? { name: topicPartnerName, avatar: conversationBot?.avatar ?? null } : null}
           partnerGone={partnerGone}
           canManageShowPage={canManageShowPage}
-          canReadShowPageDetail={canCreateShowPage}
+          canReadShowPageDetail={canReadShowPageDetail}
+          canAnnotateShowPage={canSend}
           canManageInstance={capabilities.can_manage_instance}
           canPinToDock={capabilities.can_chat}
           sessionActions={sessionActions}

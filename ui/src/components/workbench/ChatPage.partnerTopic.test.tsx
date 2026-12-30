@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
     waitForAgentActivityConfigMutations: vi.fn(),
     onSessionArchived: vi.fn(),
     probeShowPageAccess: vi.fn(),
+    ensureShowPage: vi.fn(),
     restoreSession: vi.fn(),
     recoverSessionDraftAfterRejectedSend: vi.fn(),
     sendQueuedNow: vi.fn(),
@@ -170,7 +171,19 @@ vi.mock('./SelectionQuoteToolbar', () => ({
 vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => mocks.topicListEnabled }));
 
 vi.mock('./ShowPageLaunchControl', () => ({
-  ShowPageLaunchControl: () => <button type="button" data-testid="show-page-launch">show page</button>,
+  ShowPageLaunchControl: ({ onToggle, showPageMode }: { onToggle?: () => void; showPageMode?: boolean }) => (
+    <button type="button" data-testid="show-page-launch" data-open={String(Boolean(showPageMode))} onClick={onToggle}>
+      show page
+    </button>
+  ),
+}));
+
+vi.mock('./ShowPageAnnotateControl', () => ({
+  ShowPageAnnotateControl: () => <button type="button" data-testid="show-page-annotate">annotate</button>,
+}));
+
+vi.mock('./ShowPageShareControl', () => ({
+  ShowPageShareControl: () => <button type="button" data-testid="show-page-share">share</button>,
 }));
 
 vi.mock('./AgentRoutePicker', () => ({
@@ -1066,5 +1079,104 @@ describe('a topic with a partner', () => {
 
     openMenu();
     expect(screen.queryByText('chat.archived.restore')).toBeNull();
+  });
+
+  it('hides Show Page on an active gone-partner topic when no page exists, and opens an existing page directly without ensure or annotate', async () => {
+    mocks.bot = null;
+    mocks.botsListed = true;
+    mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'denied', access: null });
+    mount({ ...topic, person_id: null }, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(screen.queryByTestId('show-page-launch')).toBeNull();
+    cleanup();
+
+    mocks.api.ensureShowPage.mockClear();
+    mocks.api.probeShowPageAccess.mockResolvedValue({
+      status: 'granted',
+      access: {
+        ok: true,
+        mode: 'personal',
+        ownership_status: 'created',
+        instance_id: null,
+        organization_id: null,
+        policy_organization_id: null,
+        access_level: 'owner',
+        group_ids: [],
+        policy_revision: null,
+        last_applied_control_plane_revision: null,
+        can_use: true,
+        can_manage: true,
+        can_publish_public: true,
+      },
+    });
+    mount({ ...topic, person_id: null }, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    const launch = await screen.findByTestId('show-page-launch');
+    await act(async () => { fireEvent.click(launch); });
+    await waitFor(() => expect(screen.getByTestId('show-page-launch').getAttribute('data-open')).toBe('true'));
+    expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('show-page-annotate')).toBeNull();
+    expect(screen.getByTestId('show-page-share')).toBeTruthy();
+  });
+
+  it('keeps an existing Show Page openable (without ensure or annotate) on an ended gone-partner topic unless its Project is archived', async () => {
+    window.localStorage.clear();
+    mocks.bot = null;
+    mocks.botsListed = true;
+    mocks.api.ensureShowPage.mockClear();
+    const granted = {
+      status: 'granted' as const,
+      access: {
+        ok: true as const,
+        mode: 'personal' as const,
+        ownership_status: 'created' as const,
+        instance_id: null,
+        organization_id: null,
+        policy_organization_id: null,
+        access_level: 'owner' as const,
+        group_ids: [],
+        policy_revision: null,
+        last_applied_control_plane_revision: null,
+        can_use: true,
+        can_manage: true,
+        can_publish_public: true,
+      },
+    };
+    mocks.api.probeShowPageAccess.mockResolvedValue(granted);
+    const activeProjectEnded = mount(
+      { ...topic, status: 'archived', restorable: true, person_id: null },
+      [message('m1', TOPIC, { text: 'I looked.' })],
+    );
+    await screen.findByText('I looked.');
+    expect(activeProjectEnded.container.querySelector('[data-archived-chat-bar]')?.textContent).toBe('topics.partnerGone');
+    const launch = await screen.findByTestId('show-page-launch');
+    expect(launch.getAttribute('data-open')).toBe('false');
+    await act(async () => { fireEvent.click(launch); });
+    await waitFor(() => expect(screen.getByTestId('show-page-launch').getAttribute('data-open')).toBe('true'));
+    expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('show-page-annotate')).toBeNull();
+    cleanup();
+
+    // Reopening the ended topic remembers its Show Page view rather than falling back to Chat.
+    mocks.api.probeShowPageAccess.mockResolvedValue(granted);
+    mount(
+      { ...topic, status: 'archived', restorable: true, person_id: null },
+      [message('m1', TOPIC, { text: 'I looked.' })],
+    );
+    await waitFor(() => expect(screen.getByTestId('show-page-launch').getAttribute('data-open')).toBe('true'));
+    expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('show-page-annotate')).toBeNull();
+    cleanup();
+
+    // Archived Project shuts the topic's Show Page even if an access probe resolves granted.
+    window.localStorage.clear();
+    mocks.api.probeShowPageAccess.mockResolvedValue(granted);
+    mount(
+      { ...topic, status: 'archived', restorable: false, project_id: 'p1', project_archived: true, person_id: null },
+      [message('m1', TOPIC, { text: 'I looked.' })],
+    );
+    await screen.findByText('I looked.');
+    await act(async () => {});
+    expect(screen.queryByTestId('show-page-launch')).toBeNull();
   });
 });
