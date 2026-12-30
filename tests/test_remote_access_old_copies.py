@@ -17,9 +17,6 @@ from vibe import runtime, system_secrets as system
 def ready(owner, paired, monkeypatch):
     monkeypatch.setattr(system, "REMOTE_ACCESS_SEALING_ENABLED", True)
     monkeypatch.setattr(system, "_old_copies_blanked", False)
-    key = paths.get_remote_access_key_dir() / "machine.key"
-    key.parent.mkdir(parents=True, exist_ok=True)
-    key.write_bytes(b"k" * 32)  # The double of avault keeps none.
     runtime.mark_service_instance_started()
     return paired
 
@@ -28,15 +25,22 @@ def _values(config):
     return [getattr(config.remote_access.vibe_cloud, item.field) for item in system.REMOTE_FIELDS]
 
 
-def _a_later_start():
-    os.utime(paths.get_remote_access_key_dir() / "machine.key", (time.time() - 9999,) * 2)
+def _a_later_start(*fields):
+    """As if these envelopes, or all, had been written before this service began."""
+    for path in (system.SystemSecretStore().root / "remote.vibe_cloud").iterdir():
+        if not fields or path.name.split(".")[1] in fields:
+            os.utime(path, (time.time() - 9999,) * 2)
 
 
-@pytest.mark.parametrize("label", ["recovery", "model-hub-migration", "invalid-json"])
-def test_after_a_later_start_the_values_leave_the_copy(ready, label):
+@pytest.mark.parametrize("label,cut", [("recovery", None), ("model-hub-migration", None), ("invalid-json", "}"), ("invalid-json", '"')])
+def test_after_a_later_start_the_values_leave_the_copy(ready, label, cut):
     path, values = paths.get_config_path(), _values(ready)
-    whole = path.read_bytes()
-    written = whole[:-3] if label == "invalid-json" else whole  # Damaged, and it holds them all the same.
+    written = path.read_bytes()
+    if cut == "}":  # Damaged, and it holds them all the same.
+        written = written[:-3]
+    elif cut:  # It ends with a whole credential, before the closing quote.
+        end = max(written.index(json.dumps(value).encode()) + len(json.dumps(value)) - 1 for value in values)
+        written = written[:end]
     copy = _backup_config_file(path, label, content=written)
     os.utime(copy, (1_700_000_000,) * 2)
 
@@ -48,9 +52,17 @@ def test_after_a_later_start_the_values_leave_the_copy(ready, label):
     expected = written
     for value in values:
         assert value.encode() not in copy.read_bytes()
-        expected = expected.replace(json.dumps(value).encode(), b'""')
+        expected = expected.replace(value.encode(), b"")
     assert copy.read_bytes() == expected != written
     assert copy.stat().st_mtime == 1_700_000_000 and copy.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_credential_sealed_by_this_run_keeps_the_copies_whatever_the_age_of_the_others(ready):
+    copy = _backup_config_file(paths.get_config_path(), "recovery")
+    whole = copy.read_bytes()
+    assert system.maintain_config_credentials()
+    _a_later_start("tunnel_token", "instance_secret")
+    assert system.maintain_config_credentials() and copy.read_bytes() == whole
 
 
 def test_a_file_that_avibe_did_not_name_is_left_alone(ready):

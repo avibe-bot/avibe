@@ -1004,15 +1004,17 @@ def _blank_old_copies(config: V2Config, path: Path) -> None:
     global _old_copies_blanked
     from vibe.runtime import process_create_time
 
-    started = process_create_time(os.getpid())
-    if _old_copies_blanked or not started or not config.remote_access.vibe_cloud.has_sealed_credentials():
+    started, sealed = process_create_time(os.getpid()), config.remote_access.vibe_cloud
+    if _old_copies_blanked or not started or not sealed.has_sealed_credentials():
         return
-    if (paths.get_remote_access_key_dir() / "machine.key").stat().st_mtime >= started:
-        return
+    store = SystemSecretStore(path)
+    if any(store.path(item.key, getattr(sealed, item.field + "_generation")).stat().st_mtime >= started for item in REMOTE_FIELDS):
+        return  # Sealed by this very run of the service, whatever the age of the key.
     cloud, status = resolve_remote_access(config, bypass_agent=True)
     if status.error:
         return
-    values = [json.dumps(value, ensure_ascii=ascii).encode()
+    # From the opening quote on: a damaged file may end before the closing one.
+    values = [json.dumps(value, ensure_ascii=ascii)[:-1].encode()
               for item in REMOTE_FIELDS if (value := getattr(cloud, item.field)) for ascii in (True, False)]
     blanked = 0
     for copy_path in own_config_copies(path):
@@ -1021,7 +1023,7 @@ def _blank_old_copies(config: V2Config, path: Path) -> None:
             continue
         old = new = copy_path.read_bytes()  # As bytes: a copy of a damaged file is not JSON, and holds them all the same.
         for value in values:
-            new = new.replace(value, b'""')
+            new = new.replace(value, b'"')
         if new != old:
             write_atomic(copy_path, new, mode=stat.S_IMODE(info.st_mode))
             os.utime(copy_path, ns=(info.st_atime_ns, info.st_mtime_ns))
