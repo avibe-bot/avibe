@@ -554,6 +554,17 @@ def user_is_awaited(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> boo
     return bool(_his_to_answer(conn, waits))
 
 
+#: A wait may be weeks old, and mostly the first word decides. So they are read in portions, each to its end.
+PORTION = 50
+HIS_WORDS = (
+    "SELECT h.id, h.created_at, coalesce(h.delivered_at, h.created_at) AS heard_at, coalesce(kept.metadata_json, h.metadata_json, '{}') AS metadata_json "
+    "FROM messages h LEFT JOIN messages kept ON kept.id = :heard || h.id "
+    "WHERE h.session_id = :room AND h.type = 'user' AND (h.created_at, h.id) > (:at, :last) AND h.id NOT LIKE :heard || '%' AND coalesce(h.delivered_at, h.created_at) > :since "
+    "AND CASE WHEN json_valid(coalesce(kept.metadata_json, h.metadata_json, '{}')) AND json_valid(coalesce(h.metadata_json, '{}')) "
+    " THEN json_type(coalesce(kept.metadata_json, h.metadata_json, '{}')) = 'object' AND json_extract(h.metadata_json, '$.reaction') IS NOT 1 ELSE 0 END "
+    f"ORDER BY h.created_at, h.id LIMIT {PORTION}")
+
+
 def _his_words(conn: Connection, wait: Mapping[str, Any], *, since: str = "") -> Iterator[Mapping[str, Any]]:
     """What the person for whom this wait was written has said since in the room of its message, the oldest first, or only after
     ``since``. An emoji is no word. What he says in a topic is remembered under the partner's own id too, and was not said in the
@@ -562,21 +573,22 @@ def _his_words(conn: Connection, wait: Mapping[str, Any], *, since: str = "") ->
     Whoever asks stops where he knows enough, and nobody is compared twice: a person is dear to restore from his snapshot."""
     from storage.message_deliveries import admitted_authority
 
-    rows = conn.execute(sql(
-        "SELECT h.id, coalesce(h.delivered_at, h.created_at) AS heard_at, coalesce(kept.metadata_json, h.metadata_json, '{}') AS metadata_json "
-        "FROM agent_messages a CROSS JOIN messages said ON said.id = a.room_message_id "
-        "CROSS JOIN messages h ON h.session_id = said.session_id AND h.type = 'user' AND h.created_at > said.created_at LEFT JOIN messages kept ON kept.id = :heard || h.id "
-        "WHERE a.number = :n AND h.id NOT LIKE :heard || '%' AND coalesce(h.delivered_at, h.created_at) > :since "
-        "AND CASE WHEN json_valid(coalesce(kept.metadata_json, h.metadata_json, '{}')) AND json_valid(coalesce(h.metadata_json, '{}')) "
-        " THEN json_extract(h.metadata_json, '$.reaction') IS NOT 1 ELSE 0 END ORDER BY h.created_at, h.id"),
-        {"n": wait["on_number"], "heard": TOPIC_INPUT, "since": since}).mappings().all()
-    known: dict[str | None, bool] = {}
-    for row in rows:
-        whose_words = _json(admitted_authority(dict(row)))
-        if whose_words not in known:
-            known[whose_words] = _same_person(wait["authority_json"], whose_words)
-        if known[whose_words]:
-            yield row
+    said = conn.execute(sql("SELECT said.session_id, said.created_at FROM agent_messages a CROSS JOIN messages said ON said.id = a.room_message_id WHERE a.number = :n"),
+                        {"n": wait["on_number"]}).first()
+    if said is None:
+        return
+    room, at, last, known = said[0], said[1], "~", {}  # Behind every id of that very moment.
+    while True:
+        rows = conn.execute(sql(HIS_WORDS), {"room": room, "at": at, "last": last, "heard": TOPIC_INPUT, "since": since}).mappings().all()
+        for row in rows:
+            whose_words = _json(admitted_authority(dict(row)))
+            if whose_words not in known:
+                known[whose_words] = _same_person(wait["authority_json"], whose_words)
+            if known[whose_words]:
+                yield row
+        if len(rows) < PORTION:
+            return
+        at, last = rows[-1]["created_at"], rows[-1]["id"]
 
 
 def _his_to_answer(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> dict[int, tuple[str, str]]:

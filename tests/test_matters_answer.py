@@ -155,7 +155,24 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
     assert await asked() == once
 
 
-@pytest.mark.parametrize('broken', ['none', 'the shown one', 'the remembered one'])
+@pytest.mark.parametrize('portion', [1, 3, 50])
+async def test_his_words_are_read_in_portions_and_none_is_left_out(talk, here, turn, monkeypatch, portion):  # noqa: F811
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    for n in range(4):
+        _say(owner, here, f'Word {n}', f'word{n}')
+        await takes(engine, wakes[-1], f'turn_word{n}')
+    monkeypatch.setattr(matters, 'PORTION', portion)
+    monkeypatch.setattr(matters, 'HIS_WORDS', matters.HIS_WORDS.replace('LIMIT 50', f'LIMIT {portion}'))
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET created_at = (SELECT max(created_at) FROM messages) WHERE type = 'user' AND content_text LIKE 'Word %'")  # All in one moment.
+        [wait] = matters.waits(conn, PERSON)
+        ids = [each['id'] for each in matters._his_words(conn, wait)]
+        assert len(ids) == len(set(ids)) == 4 and ids == sorted(ids)
+
+
+@pytest.mark.parametrize('broken', ['none', 'the shown one', 'the remembered one', 'no object'])
 async def test_however_much_he_has_written_he_is_compared_once_and_what_cannot_be_read_is_nobodys(talk, here, turn, monkeypatch, broken):  # noqa: F811
     """A person restored from his snapshot costs a quarter of a millisecond, and part of the look holds the writer's lock."""
     engine, owner, wakes = talk
@@ -170,7 +187,9 @@ async def test_however_much_he_has_written_he_is_compared_once_and_what_cannot_b
     monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
     now = datetime.now(timezone.utc) + timedelta(seconds=2)
     with engine.begin() as conn:
-        if broken != 'none':
+        if broken == 'no object':
+            conn.exec_driver_sql("UPDATE messages SET metadata_json = '[]' WHERE type = 'user' AND content_text LIKE 'Word %'")
+        elif broken != 'none':
             conn.exec_driver_sql("UPDATE messages SET metadata_json = '{' WHERE type = 'user' AND content_text LIKE 'Word %' AND id " + ('NOT LIKE' if broken == 'the shown one' else 'LIKE') + " 'topic:%'")
         whole = broken == 'none' or broken == 'the remembered one' and here == PERSON  # There is one row alone.
         assert [wait['name'] for wait in matters.he_wrote_since(conn, now)] == ['cards'] * whole and len(compared) == whole
@@ -181,18 +200,18 @@ async def test_however_much_he_has_written_he_is_compared_once_and_what_cannot_b
 
 
 async def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
-    from sqlalchemy import event
+    from sqlalchemy import event, text
 
     engine, asked = talk[0], []
     with engine.begin() as conn:
         event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, parameters, *_: asked.append((statement, parameters)))
         matters.he_wrote_since(conn, datetime.now(timezone.utc))
-        list(matters._his_words(conn, {'on_number': 1, 'authority_json': None}))
+        conn.execute(text(matters.HIS_WORDS), dict(room='r', at='a', last='z', heard='topic:', since='')).all()
         plans = [[row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)] for statement, parameters in list(asked)]
     waiting, words = plans
     assert not [step for step in waiting + words if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN n') and ' e VIRTUAL TABLE' not in step], plans
     assert any('ix_agent_runs_source_session (source_kind=? AND session_id=? AND source_actor=?)' in step for step in waiting), waiting
-    assert any('ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in step for step in words), words
+    assert any('ix_messages_session_type_created_id (session_id=? AND type=? AND (created_at,id)>(?,?))' in step for step in words), words
 
 
 async def test_his_press_brings_them_once(talk, here, turn):  # noqa: F811
