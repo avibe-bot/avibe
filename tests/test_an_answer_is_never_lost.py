@@ -109,6 +109,27 @@ async def test_where_the_first_had_no_words_the_later_ones_count(engine, slip, t
     assert _shown(await _ends(engine, tmp_path, '{}', 'It is 42.')) == ['It is 42.']
 
 
+#: Word for word what Gemini 4 Neon wrote behind the line, after a goodbye (2026-12-31).
+NOTE = 'User prompt represents an isolated farewell, matching the condition to withhold output.\n{}'
+
+
+@pytest.mark.parametrize('said, works, again, seen', [
+    # Silence was its answer, and it gives its reasons.
+    ('Bye then', False, NOTE, []), ('Bye then', False, 'User prompt represents an isolated farewell.', []), ('Bye then', 'behind the line', NOTE, []),
+    # He asked, or something was done for him: he has no other word of it.
+    ('What is it?', False, NOTE, [NOTE[:-3]]), ('现在几点？', False, 'It is ten.', ['It is ten.']), ('Move it to eight', True, 'It rings at eight.', ['It rings at eight.']),
+    # And this was meant for him.
+    ('Bye then', False, "vibe send main/3 <<'MSG_END'\nBye!\nMSG_END", ['Bye!']),
+])
+async def test_an_end_without_words_is_believed_where_nothing_was_owed(engine, slip, tmp_path, said, works, again, seen):  # noqa: F811
+    ends = [[Done(assistant(each))] for each in ('{}', again)]
+    if works:
+        ends.insert(works == 'behind the line', [Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))])
+    harness = _Harness(engine, tmp_path, 'avibe', ends, session_id=SID)
+    await asyncio.wait_for(harness.agent.handle_message(harness.request(said, **ASKED)), 20)
+    assert _shown(harness) == seen and len(harness.provider.requests) == (3 if works else 2)
+
+
 @pytest.mark.parametrize('ends', ['server', 'quota_exceeded', 'length', 'a command first'])
 async def test_a_step_that_broke_off_has_chosen_nothing(engine, slip, tmp_path, ends):  # noqa: F811
     """No notice comes of it, no Retry and no wait for the quota: the Turn was done. Without his answer he would have nothing at all."""
@@ -380,6 +401,20 @@ async def test_the_other_programs_too(world, first, again, seen):  # noqa: F811
         with world.chat.engine.connect() as conn:
             [word] = speech.spoken(conn, 'turn_two')
         assert word.answers == his['number']
+
+
+@pytest.mark.parametrize('said, works, seen', [('Bye then', False, []), ('What is left?', False, [NOTE[:-3]]), ('Move it to eight', True, [NOTE[:-3]])])
+async def test_there_too_an_end_without_words_is_believed(world, said, works, seen):  # noqa: F811
+    from storage import agent_events_service
+
+    context = world.turn(text=said, told=False)
+    if works:
+        with world.chat.engine.begin() as conn:
+            agent_events_service.append(conn, scope_id=None, session_id=world.chat.sid, platform='avibe', event_type='tool_call', turn_id='turn_one', backend=world.chat.backend)
+    await world.ending(context, '{}')
+    assert len(world.lines()) == 1
+    await _next_turn(world, NOTE)
+    assert _on_the_page(world) == seen and world.lines() == []
 
 
 @pytest.mark.parametrize('scene', ['told in the second', 'he spoke in the second', 'a task'])
