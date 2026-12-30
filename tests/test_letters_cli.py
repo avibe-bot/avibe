@@ -758,7 +758,7 @@ def test_who_all_friends_group_states_headings_and_empty():
                 {"address": "desk@atlas", "state": "friend", "called": "Atlas"},
                 {"address": "lab@nord", "state": "waiting_for_user"},
                 {"address": "mia@quay", "state": "stopped"},
-                {"address": "old@reef", "state": "blocked"},
+                {"address": "old@reef", "state": "blocked", "goes": True},
             ],
         },
     }
@@ -769,11 +769,13 @@ def test_who_all_friends_group_states_headings_and_empty():
         '  desk@atlas  your user calls it "Atlas"\n'
         "  lab@nord  proposed, waits for your user\n"
         "  mia@quay  stopped: it has a new key; your user can remove it and add it again\n"
-        "  old@reef  blocked by your user; reef is not told"
+        "  old@reef  blocked by your user, reef is not told; your letter still goes, its answer comes without a notice"
     )
 
     snap["friends"]["can_write"] = False
-    assert "\nYour user's contacts on other Avibes.\n" in render_who(snap)
+    assert "\nYour user's contacts on other Avibes.\n" in render_who(snap) and render_who(snap).endswith("  old@reef  blocked by your user, reef is not told")
+    snap["friends"] = {"can_write": True, "items": [{"address": "old@reef", "state": "blocked"}]}  # Its key has changed too: nothing goes there.
+    assert render_who(snap).endswith("  old@reef  blocked by your user, reef is not told")
 
     snap["friends"] = {"can_write": True, "items": []}
     assert render_who(snap).endswith(

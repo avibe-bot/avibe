@@ -141,9 +141,39 @@ def test_a_title_is_named_together_with_what_else_is_wrong(desk, text):
         assert _settle(fine, folder=desk).text == fine
 
 
+def test_a_file_is_meant_by_its_name_with_the_emoji_joined_or_not(desk):
+    """What its user has put into the chat lies here under another name, and the mail calls it without the joiner."""
+    files = [mail_paths.Enclosed("👩💻.png", "👩💻.png", str(desk / "7f3a.png"))]
+    for said in ("👩\u200d💻.png", "👩💻.png"):
+        assert mail_paths.settle(f"![x]({said})", "", files, str(desk)).text == "![x](👩💻.png)"
+
+
+def test_of_two_files_that_differ_by_a_joiner_the_very_name_is_meant(desk):
+    files = [mail_paths.Enclosed("👩💻.png", "👩💻.png", str(desk / name)) for name in ("👩💻.png", "👩\u200d💻.png")]
+    assert mail_paths._leads("👩\u200d💻.png", files, str(desk)) == 1
+
+
+def test_the_very_path_comes_before_a_name_that_only_looks_like_it(desk):
+    (desk / "👩\u200d💻.png").write_bytes(PNG)
+    (desk / "link.png").symlink_to(desk / "👩\u200d💻.png")
+    upload = mail_paths.Enclosed("👩💻.png", "👩💻.png", str(desk / "7f3a.png"))
+    link = mail_paths.Enclosed("link.png", "link.png", str(desk / "link.png"), os.path.realpath(desk / "link.png"))
+    assert mail_paths._leads("👩\u200d💻.png", [upload, link], str(desk)) == 1
+    assert mail_paths._leads("👩\u200d💻.png", [upload], str(desk / "elsewhere")) == 0
+
+
+@pytest.mark.parametrize("text", ["[plan](my plan.pdf)", "[plan](/w/my plan.pdf)", "![[x](/w/s.pdf)](https://a.example/i.png)"])
+def test_nobody_is_sent_past_its_user_with_a_file_that_was_not_given(out, desk, text):
+    code, said = out.send(text)
+    assert code == 1 and said.startswith("Not sent") and "need not be asked" not in said and not out.relay.amazon
+
+
 def test_a_title_and_a_missing_file_stand_in_one_refusal(out, desk):
     code, said = out.send('![x](p.png "Our plan")')
     assert code == 1 and '"Our plan": a title of a link or a picture is not shown.' in said and "p.png: no file of this mail. Add --file" in said and not out.relay.amazon
+    assert "need not be asked" not in said  # What goes along is its user's to say.
+    code, said = out.send('![x](p.png "Our plan")', "--file", "p.png")
+    assert code == 1 and said.rstrip().endswith("Mend the mail, not your user's file, and send it again with every --file; your user need not be asked.") and not out.relay.amazon
 
 
 def test_a_name_that_two_files_have_is_not_chosen_between(desk):
@@ -247,7 +277,7 @@ def test_a_picture_too_large_for_a_phone_is_a_file_for_both(out, cards, desk):
 def test_what_cannot_be_shown_does_not_go(out, desk, text, line):
     """To somebody in Contacts it would be out, with all its marks, before the partner hears of it."""
     code, said = out.send(text, "--file", "p.png")
-    assert code == 1 and f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. The usual causes:" in said and not out.relay.amazon
+    assert code == 1 and f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. The usual causes:" in said and said.rstrip().endswith("Mend the mail, not your user's file, and send it again with every --file; your user need not be asked.") and not out.relay.amazon
     with out.homes.use("Two").engine.connect() as conn:
         assert not conn.execute(models.mail_sending.select()).all()
     from core import mail_files

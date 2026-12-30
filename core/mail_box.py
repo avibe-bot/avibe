@@ -289,18 +289,19 @@ def describe(conn, out, bot, *, own=False, group=None):
     if group is not None:
         origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
         rows = conn.exec_driver_sql("""
-            SELECT 'writer', name, NULL FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
+            SELECT 'writer', name, NULL, NULL FROM mail_names WHERE bot=? AND closed_at IS NULL AND writes_from=1
             UNION ALL
-            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label, nickname
+            SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label, nickname, state='friend'
               FROM mail_friends WHERE backend_origin=? AND local_instance_id=? AND state<>'ended' AND name IS NOT NULL
                 AND added_by IS NOT '@own'
             UNION ALL
-            SELECT 'waiting_for_user', json_extract(payload_json, '$.address'), NULL FROM mail_friend_work
+            SELECT 'waiting_for_user', json_extract(payload_json, '$.address'), NULL, NULL FROM mail_friend_work
               WHERE backend_origin=? AND local_instance_id=? AND kind='proposal' AND due_at>?
         """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
-        # `called` is his own name for them, `display` what they call themselves.
-        items = [dict(address=address, state=state, **({"called": his} if his else {})) for state, address, his in rows if state != "writer"]
-        items += [dict(address=f"{one.name}@{one.row.label}", state="blocked" if one.row.blocked_at else one.row.state, **({"called": one.nickname} if one.nickname else {}))
+        # `called` is his own name for them, `display` what they call themselves. `goes`: blocked, and a letter of ours goes there all the same; not where its key has changed too.
+        goes = lambda blocked, friend: {"goes": True} if blocked and friend else {}  # noqa: E731
+        items = [dict(address=address, state=state, **({"called": his} if his else {}), **goes(state == "blocked", friend)) for state, address, his, friend in rows if state != "writer"]
+        items += [dict(address=f"{one.name}@{one.row.label}", state="blocked" if one.row.blocked_at else one.row.state, **({"called": one.nickname} if one.nickname else {}), **goes(one.row.blocked_at, one.row.state == "friend"))
                   for one in contacts(conn, dict(backend_origin=origin, local_instance_id=local)).values() if one.also]
         items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **{key: each[key] for key in ("called", "display") if each[key]})
                   for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"

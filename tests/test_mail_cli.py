@@ -492,6 +492,14 @@ def test_a_blocked_senders_letter_is_never_called_unread_in_owner_log(capsys):
         assert out.split()[1] == state
 
 
+@pytest.mark.parametrize("quiet, says", [("virus", "a virus was found in it"), ("spam", "the mail service took it for spam"), ("advertising", "a model took it for advertising"), ("scam", "a model took it for a scam"), ("of tomorrow", "it was taken for junk")])
+def test_junk_is_never_called_blocked_in_owner_log(quiet, says):
+    payload = {"ok": True, "letters": [dict(route="incoming", from_addr="news@shop.example", quiet=quiet)]}
+    mail_cli.render_response(SimpleNamespace(mail_command="log", json=True), payload)
+    said = payload["letters"][0]["status"]
+    assert "blocked" not in said and f"in Junk and came without a notice: {says}" in said and said.endswith("deleted 30 days after it came.")
+
+
 def test_lost_connection_and_unknown_replies_for_owner_log_and_purge(monkeypatch, capsys):
     def lost(*_a, **_kw):
         raise internal_client.InternalServerTimeout()
