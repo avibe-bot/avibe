@@ -448,7 +448,7 @@ test.describe('phone tab bar under the Apps drawer', () => {
     await nav.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.getByRole('dialog', { name: 'Apps' }).locator('.motion-sheet')).toBeVisible();
     await nav.getByRole('button', { name: 'New topic', exact: true }).click();
-    const sheet = page.getByRole('dialog', { name: 'New topic' });
+    const sheet = page.getByRole('dialog', { name: 'Who with?' });
     await expect(sheet).toBeVisible();
     await sheet.evaluate((node) => Promise.all(node.getAnimations().map((animation) => animation.finished)));
     // Still mounted under the sheet (the sheet hides the page from assistive tech, so by selector).
