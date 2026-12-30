@@ -712,13 +712,13 @@ describe('chat selection action gesture lifetime', () => {
       expect(place(140, 140)).toBe(140 + 22 + 44 + 8);
     });
 
-    it('goes over the composer, clear of the words, when all of them are in view and fill the chat', () => {
+    it('goes over the composer, clear of the words, when they are in view and leave no room beside them', () => {
       // The keyboard is open: the App makes the page that much shorter.
-      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 470 });
-      chatBounds = { ...defaultBounds, top: 103, bottom: 380 };
-      const top = place(130, 356);
-      expect(top).toBe(470 - 36 - 8);
-      expect(top).toBeGreaterThanOrEqual(356 + 22 + 44);
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 425 });
+      chatBounds = { ...defaultBounds, top: 103, bottom: 340 };
+      const top = place(150, 310);
+      expect(top).toBe(425 - 36 - 8);
+      expect(top).toBeGreaterThanOrEqual(310 + 22 + 44);
     });
 
     it('flips below for a mouse too, before it would reach the clock', () => {
