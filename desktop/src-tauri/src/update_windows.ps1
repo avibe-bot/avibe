@@ -244,9 +244,6 @@ function Read-AvibeUpdateTicket($handoff, $requestData) {
     }
     if (-not (Test-AvibeRealFile $ticket.python) -or
         -not (Test-AvibeRealDirectory $ticket.runtime_root)) { throw 'Invalid update handoff launcher' }
-    # Retain a safely validated private receipt for abort even if its target or
-    # terminal markers make it unusable for this installation.
-    $handoff.Ticket = $ticket
     if ($ticket.selector -cne ([IO.DirectoryInfo]::new($handoff.Directory)).Name -or
         $ticket.target_version -cne $requestData.version -or
         [IO.Path]::GetFullPath($ticket.target_executable) -ine [IO.Path]::GetFullPath($requestData.executable) -or
@@ -254,6 +251,7 @@ function Read-AvibeUpdateTicket($handoff, $requestData) {
         [IO.File]::Exists((Join-Path $handoff.Directory 'finished'))) {
         throw 'Update handoff does not match this installation'
     }
+    $handoff.Ticket = $ticket
     $handoff.ValidTicket = $true
 }
 
@@ -373,11 +371,12 @@ function Disable-AvibeUpdateHandoff($handoff, [string]$reason) {
         $temporary = Join-Path $handoff.Directory ([Guid]::NewGuid().ToString() + '.tmp')
         try {
             [IO.File]::WriteAllText($temporary, ($handoff.Ticket | ConvertTo-Json))
-            [IO.File]::Replace($temporary, (Join-Path $handoff.Directory 'ticket.json'), $null)
+            [IO.File]::Replace($temporary, (Join-Path $handoff.Directory 'ticket.json'), "$temporary.previous")
         } catch {
             Write-AvibeHandoffUnconfirmed $handoff 'identity-only ticket publication unavailable'
         } finally {
             try { Remove-AvibePathNoFollow $temporary } catch { }
+            try { Remove-AvibePathNoFollow "$temporary.previous" } catch { }
         }
     }
 }

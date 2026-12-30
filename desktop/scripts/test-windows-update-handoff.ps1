@@ -198,7 +198,7 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
     $expectedFailure = $mode -in @('installer-failure', 'lost-install-failure', 'launch-failure')
     Assert-Worker ($failed -eq $expectedFailure) "unexpected result for $mode"
     Assert-Worker ($script:events.IndexOf('shell-exit') -lt $script:events.IndexOf('install')) 'shell ordering'
-    if ($mode -in @('unsupported', 'invalid-json', 'invalid-lease-flag')) {
+    if ($mode -in @('unsupported', 'invalid-json', 'invalid-lease-flag', 'stale-ack', 'stale-finished', 'wrong-target', 'wrong-selector')) {
         Assert-Worker (-not $script:events.Contains('renew') -and -not $script:events.Contains('abort')) 'unsupported claimed receipt'
         Assert-Worker ($script:events.Contains('plain-launch')) 'unsupported changed launch behavior'
     } elseif ($mode -eq 'identity-only') {
@@ -229,10 +229,6 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
         Assert-Worker ($script:events.Contains('abort')) 'failure did not release worker holder'
         if ($mode -in @('ack-missing', 'successor-exited', 'launch-failure')) {
             Assert-Worker (-not $script:events.Contains('plain-launch')) 'relaunched after successor attempt'
-        } elseif ($mode -in @('stale-ack', 'stale-finished', 'wrong-target', 'wrong-selector')) {
-            Assert-Worker ($script:events.Contains('plain-launch')) 'unconfirmed handoff blocked valid update'
-            Assert-Worker ($script:events.IndexOf('abort') -lt $script:events.IndexOf('plain-launch')) 'ordinary launch preceded release'
-            Assert-Worker (-not $script:events.Contains('successor')) 'invalid ticket passed to successor'
         } else {
             Assert-Worker ($script:events.Contains('successor') -and -not $script:events.Contains('plain-launch')) 'valid generation pin lost with lease'
             Assert-Worker ($script:events.IndexOf('abort') -lt $script:events.IndexOf('successor')) 'selector launch preceded release'

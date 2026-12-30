@@ -22,6 +22,7 @@ pub enum DrainOutcome {
 
 const HANDOFF_DIR: &str = "update-handoff";
 const TICKET: &str = "ticket.json";
+const TICKET_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 const ACK: &str = "ack";
 pub const HANDOFF_ARGUMENT: &str = "--update-handoff";
 pub const HANDOFF_ENV: &str = "AVIBE_DESKTOP_UPDATE_HANDOFF";
@@ -40,6 +41,7 @@ pub fn take_update_selector(args: &mut Vec<String>) -> Option<String> {
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Ticket {
+    selector: String,
     token: String,
     instance: String,
     runtime_id: String,
@@ -58,6 +60,7 @@ pub struct UpdateDrain {
     launcher: Arc<dyn ResolvedRuntimeLauncher>,
     runtime_id: String,
     home: PathBuf,
+    selector: String,
     token: String,
     holder: String,
     instance: Option<String>,
@@ -76,6 +79,7 @@ impl UpdateDrain {
             launcher,
             runtime_id,
             home,
+            selector: operation_id(),
             token: operation_id(),
             holder: operation_id(),
             instance: None,
@@ -112,7 +116,8 @@ impl UpdateDrain {
     pub fn stage(&mut self, app_data: &Path) -> Result<&Path, String> {
         let root = app_data.join(HANDOFF_DIR);
         make_private_directory(&root, true).map_err(|e| e.to_string())?;
-        let dir = root.join(&self.token);
+        prune_expired_tickets(&root);
+        let dir = root.join(&self.selector);
         make_private_directory(&dir, false).map_err(|e| e.to_string())?;
         self.directory = Some(dir);
         Ok(self.directory.as_deref().unwrap())
@@ -133,6 +138,7 @@ impl UpdateDrain {
             self.holder.clone()
         };
         let mut ticket = Ticket {
+            selector: self.selector.clone(),
             token: self.token.clone(),
             instance: instance.clone(),
             runtime_id: self.runtime_id.clone(),
@@ -175,7 +181,7 @@ impl UpdateDrain {
     }
 
     pub fn selector(&self) -> Option<&str> {
-        self.instance.as_ref().map(|_| self.token.as_str())
+        self.instance.as_ref().map(|_| self.selector.as_str())
     }
 
     pub fn has_lease(&self) -> bool {
@@ -277,6 +283,21 @@ fn make_private_directory(path: &Path, allow_existing: bool) -> io::Result<()> {
     }
 }
 
+fn prune_expired_tickets(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_str().is_some_and(uuid)
+            && private_entry(&path, true)
+            && fs::symlink_metadata(&path)
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= TICKET_MAX_AGE))
+        {
+            let _ = crate::private_runtime::remove_path_no_follow(&path);
+        }
+    }
+}
+
 fn write_ticket(directory: &Path, ticket: &Ticket) -> io::Result<()> {
     use std::io::Write;
     if !private_entry(directory, true) {
@@ -328,7 +349,9 @@ impl Ticket {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let pointer_path = app_data.join(crate::trampoline::CURRENT_RUNTIME_POINTER_FILE_NAME);
         let pointer = crate::trampoline::read_current_runtime_pointer(&pointer_path)?;
-        if value.token != selector
+        if value.selector != selector
+            || !uuid(&value.token)
+            || value.token == selector
             || !instance_id(&value.instance)
             || !uuid(&value.worker_holder)
             || !uuid(&value.successor_holder)
@@ -338,7 +361,7 @@ impl Ticket {
             || value.runtime_root != pointer.runtime_root
             || value.python != pointer.python
             || !value.home.is_absolute()
-            || now.checked_sub(value.issued_unix)? >= 15 * 60
+            || now.checked_sub(value.issued_unix)? >= TICKET_MAX_AGE.as_secs()
             || !crate::trampoline::is_current_runtime_pointer_usable(&pointer_path)
         {
             return None;
@@ -383,10 +406,10 @@ impl Ticket {
 
 // Only the verified forward successor has a launch proof. Runtime start uses
 // it immediately before its existing old-Controller stop boundary.
-static SUCCESSOR_PROOF: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static SUCCESSOR_CUT_CONTEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-pub(crate) fn successor_proof() -> Option<String> {
-    SUCCESSOR_PROOF.lock().unwrap().clone()
+pub(crate) fn successor_cut_context() -> Option<String> {
+    SUCCESSOR_CUT_CONTEXT.lock().unwrap().clone()
 }
 
 pub struct UpdateSuccessor {
@@ -464,7 +487,7 @@ impl UpdateSuccessor {
             "issued_unix": guard.ticket.issued_unix,
             "lease_confirmed": attached,
         });
-        *SUCCESSOR_PROOF.lock().unwrap() = Some(cut_context.to_string());
+        *SUCCESSOR_CUT_CONTEXT.lock().unwrap() = Some(cut_context.to_string());
         Some(guard)
     }
 
@@ -488,7 +511,7 @@ fn write_marker(path: &Path) -> io::Result<()> {
 
 impl Drop for UpdateSuccessor {
     fn drop(&mut self) {
-        *SUCCESSOR_PROOF.lock().unwrap() = None;
+        *SUCCESSOR_CUT_CONTEXT.lock().unwrap() = None;
         let _ = self.release.send(());
         if let Some(task) = self.renewal.take() {
             let _ = task.join();
@@ -771,6 +794,7 @@ mod tests {
         let handoffs = app_data.path().join(HANDOFF_DIR);
         make_private_directory(&handoffs, false).unwrap();
         let ticket = Ticket {
+            selector: operation_id(),
             token: operation_id(),
             instance: "e".repeat(32),
             runtime_id: pointer.runtime_id,
@@ -784,16 +808,17 @@ mod tests {
             issued_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
             lease_confirmed: true,
         };
-        let directory = handoffs.join(&ticket.token);
+        let directory = handoffs.join(&ticket.selector);
         make_private_directory(&directory, false).unwrap();
         write_ticket(&directory, &ticket).unwrap();
-        assert!(UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &unrelated).is_none());
-        assert!(UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.3", &target).is_none());
-        assert!(!calls.exists());
-        let successor = UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &target).unwrap();
-        assert!(directory.join(ACK).is_file());
-        assert!(successor_proof().unwrap().contains("\"lease_confirmed\":true"));
+        assert!(UpdateSuccessor::attach(app_data.path(), &ticket.selector, "1.2.4", &unrelated).is_none());
+        assert!(UpdateSuccessor::attach(app_data.path(), &ticket.selector, "1.2.3", &target).is_none());
         assert!(UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &target).is_none());
+        assert!(!calls.exists());
+        let successor = UpdateSuccessor::attach(app_data.path(), &ticket.selector, "1.2.4", &target).unwrap();
+        assert!(directory.join(ACK).is_file());
+        assert!(successor_cut_context().unwrap().contains("\"lease_confirmed\":true"));
+        assert!(UpdateSuccessor::attach(app_data.path(), &ticket.selector, "1.2.4", &target).is_none());
         drop(successor);
         let calls = fs::read_to_string(calls).unwrap();
         let ops: Vec<_> = calls.lines().collect();
@@ -809,24 +834,25 @@ mod tests {
         // A verified launch with a lost/no-op transfer still starts. Its
         // identity remains pinned, but Ready is not an acknowledgment.
         let ticket = Ticket {
+            selector: operation_id(),
             token: operation_id(),
             ..ticket
         };
-        let directory = handoffs.join(&ticket.token);
+        let directory = handoffs.join(&ticket.selector);
         make_private_directory(&directory, false).unwrap();
         write_ticket(&directory, &ticket).unwrap();
         fs::write(&ticket.python, b"#!/bin/sh\nexit 5\n").unwrap();
-        let successor = UpdateSuccessor::attach(app_data.path(), &ticket.token, "1.2.4", &target).unwrap();
+        let successor = UpdateSuccessor::attach(app_data.path(), &ticket.selector, "1.2.4", &target).unwrap();
         assert!(!directory.join(ACK).exists());
-        assert!(successor_proof().unwrap().contains("\"lease_confirmed\":false"));
+        assert!(successor_cut_context().unwrap().contains("\"lease_confirmed\":false"));
         successor.ready();
         assert!(directory.join("finished").is_file());
         drop(successor);
-        assert!(successor_proof().is_none());
+        assert!(successor_cut_context().is_none());
 
         // The original launcher can outlive its ticket. The private argv
         // does not become a login or deep-link command on the fallback path.
-        let mut launch = vec![HANDOFF_ARGUMENT.to_owned(), ticket.token];
+        let mut launch = vec![HANDOFF_ARGUMENT.to_owned(), ticket.selector];
         let selector = take_update_selector(&mut launch).unwrap();
         crate::private_runtime::remove_path_no_follow(&directory).unwrap();
         assert!(UpdateSuccessor::attach(app_data.path(), &selector, "1.2.4", &target).is_none());

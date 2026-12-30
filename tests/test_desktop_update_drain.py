@@ -109,7 +109,7 @@ def test_a_lost_lease_requires_fresh_admission_on_the_same_controller(monkeypatc
     exchange.assert_called_once()
 
 
-@pytest.mark.parametrize("mode", ["refused", "no_endpoint", "expired", "identity_only", "replacement"])
+@pytest.mark.parametrize("mode", ["refused", "no_endpoint", "expired", "identity_only", "probe_error", "replacement"])
 def test_forward_cut_preserves_normal_scoped_stop_unless_controller_was_replaced(mode, monkeypatch, tmp_path, caplog):
     from vibe import runtime
 
@@ -122,9 +122,12 @@ def test_forward_cut_preserves_normal_scoped_stop_unless_controller_was_replaced
         "issued_unix": int(time.time()) - (901 if mode == "expired" else 0),
     }))
     monkeypatch.setattr(internal_client, "health_identity_sync", lambda: {"desktop_runtime_id": RUNTIME_ID})
-    monkeypatch.setattr(internal_client, "desktop_update_controller_instance_sync", lambda: {
-        "no_endpoint": None, "replacement": "2" * 32,
-    }.get(mode, INSTANCE), raising=False)
+    def instance():
+        if mode == "probe_error":
+            raise OSError("descriptor unreadable")
+        return {"no_endpoint": None, "replacement": "2" * 32}.get(mode, INSTANCE)
+
+    monkeypatch.setattr(internal_client, "desktop_update_controller_instance_sync", instance)
     exchange = Mock(return_value=(Status.REFUSED, INSTANCE))
     monkeypatch.setattr(internal_client, "desktop_update_handoff_sync", exchange)
     signalled = []

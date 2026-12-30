@@ -2335,8 +2335,8 @@ fn spawn_detached_with_receipt(
     }
     if hand_over {
         command.arg(HAND_OVER_ARG);
-        if let Some(proof) = crate::update_drain::successor_proof() {
-            command.env(crate::update_drain::HANDOFF_ENV, proof);
+        if let Some(cut_context) = crate::update_drain::successor_cut_context() {
+            command.env(crate::update_drain::HANDOFF_ENV, cut_context);
         }
     }
     command.spawn()

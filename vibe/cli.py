@@ -13507,7 +13507,12 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
 
     def confirm_cut() -> None:
         nonlocal fresh_handoff
-        fresh_handoff = _confirm_desktop_update_cut(cut_context, actual_runtime_id)
+        try:
+            fresh_handoff = _confirm_desktop_update_cut(cut_context, actual_runtime_id)
+        except (OSError, TypeError, ValueError):
+            # Discovery/receipt errors cannot veto the ordinary scoped stop.
+            # An observed replacement raises _DesktopUpdateOwnerChanged instead.
+            _log_desktop_update_unconfirmed()
 
     # Health names the Runtime that answered; the stop signals only processes
     # that carry its id. The optional update check runs after selecting those
