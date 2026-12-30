@@ -10,7 +10,7 @@ import json
 from sqlalchemy import case, func, or_, select, tuple_
 
 from config.v2_config import V2Config
-from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_friends as grants, mail_names, mail_own, mail_people, mail_quiet
+from core import mail, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_friend_settings as settings, mail_friends as grants, mail_names, mail_own, mail_people, mail_quiet
 from core.mail import MailError
 from storage import messages_service, topic_summary
 from storage.models import (
@@ -213,7 +213,7 @@ def _saying(c, word, shown):
     called = [who for who, name in shown["friends"] if low in name.lower()]
     there = [f"{name}@{instance}" for instance, name, display in shown["partners"] if low in display.lower()]
     person, sound = func.lower(c.from_addr), func.coalesce(func.json_extract(facts, "$.proof"), "").in_(mail_people.SOUND)
-    said = [has(c.subject), has(c.body), has(_short(other)),
+    said = [has(c.subject), has(mail_enclosed.words(c)), has(_short(other)),
             among(ours, [bot for bot, name in shown["bots"] if low in name.lower()]),
             has(ours) & ~among(ours, [bot for bot, _ in shown["bots"]]),  # One that is gone goes by its handle.
             ~mine & (c.to_bot == "") & has(_short(c.to_addr)),  # Nobody has this name here: the row shows it as it was written.
@@ -282,7 +282,7 @@ def _rows(conn, scope, names, ids, first=_FIRST) -> list[dict]:
     """Whole letters are read for one page only. The names stand beside them as in the two boxes."""
     c, o, f, p, b, s = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c, sending.c
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.peer_instance_id, c.subject, func.substr(c.body, 1, 600).label("body"),
-                   c.read_at, c.quiet, c.stranger, c.outside, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
+                   c.read_at, c.quiet, c.stranger, c.outside, c.enclosed, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
                    select(refs.c.row_id).where(refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).exists().label("abroad"), o.stranger.label("other_road"), settings.in_his_threads(c.id).label("in_his_threads"), settings.not_added(scope).label("not_added"),
                    s.state.label("sent"), s.reason.label("why"), f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
         outbox, o.row_id == c.id).outerjoin(sending, s.row_id == c.id).outerjoin(
@@ -301,8 +301,10 @@ def _whole(conn, book, uid, strangers) -> dict:
     """What came with a letter that stands in this list, and with no other."""
     c = letters.c
     if any(conn.execute(query.where(c.id == uid)).first() for box in ("all", "junk") for _, query in _sources(book.scope, box, None, None, strangers)):
-        if row := conn.execute(select(c.outside, sending.c.files_json).outerjoin(sending, sending.c.row_id == c.id).where(c.id == uid)).first():
-            return json.loads(row.outside or "{}") or dict(files=json.loads(row.files_json or "[]"))
+        if row := conn.execute(select(c.outside, c.enclosed, sending.c.files_json).outerjoin(sending, sending.c.row_id == c.id).where(c.id == uid)).first():
+            if row.outside or row.files_json:
+                return json.loads(row.outside or "{}") or dict(files=json.loads(row.files_json or "[]"))
+            return dict(files=mail_comes_down.stored(row.enclosed), enclosed=bool(row.enclosed))
     raise MailError("changed")
 
 
@@ -319,6 +321,10 @@ def fetch(conn, book, uid, n, *, strangers=True) -> dict:
     facts = _whole(conn, book, uid, strangers)
     if mail_names.open_generation(conn) is None:
         raise MailError("no_own_mailbox")
+    if facts.get("enclosed"):
+        row = conn.execute(select(letters.c.enclosed, letters.c.stranger).where(letters.c.id == uid)).one()
+        mail_comes_down.wanted(conn, uid, [n], mail._now())
+        return dict(later=mail_comes_down.states(conn, uid, json.loads(row.enclosed), row.stranger))
     if {"n": n, "state": "waits"}.items() <= next((item for item in mail_fetch.states(conn, uid, facts) if item["n"] == n), {}).items():
         mail_fetch.want(conn, uid, [n], mail._now())
     return dict(later=mail_fetch.states(conn, uid, facts))
@@ -346,6 +352,8 @@ def _spoken(body: str) -> str:
 
 def _row(row, names, his, people, first=_FIRST) -> dict:
     mine, facts = row.route == "outgoing", json.loads(row.outside) if row.outside else None
+    body = mail_enclosed.beginning(row.body, row.enclosed)
+    came = facts or json.loads(row.enclosed or "{}")
     place = "letters" if mine or not row.quiet and not row.stranger else "junk" if row.quiet else "strangers"
     if mine:
         who, partner = dict(address=row.to_addr.removesuffix(mail._SUFFIX), name=None), settings._bot(names, row.from_bot)
@@ -379,6 +387,6 @@ def _row(row, names, his, people, first=_FIRST) -> dict:
             # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
             who["known"], who["name"] = who["name"] or who["address"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
-                ordinary=ordinary, first=" ".join((row.body if ordinary and not mine else _spoken(row.body)).split())[:first], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
+                ordinary=ordinary, first=" ".join((body if ordinary and not mine else _spoken(body)).split())[:first], files=len(came["files"]) + len(came.get("later", {}).get("files", ())) if came else 0, read=bool(row.read_at),
                 **(dict(state=page_state(row.sent, row.state, mail.came_back(row.reason, row.why)), reason=None, uncertain=False) if row.sent else
                    settings.sent_state(row, stranger=bool(row.other_road) and not ordinary) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))

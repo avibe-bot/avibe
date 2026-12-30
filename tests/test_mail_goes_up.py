@@ -358,10 +358,13 @@ def test_a_strangers_letter_asks_first_and_not_a_byte_goes_before(up, small):
     assert up.state(letter) == "waiting" and up.puts
 
 
-def test_a_letter_whose_files_nobody_knows_any_more_ends(up, small):
+@pytest.mark.parametrize("unpaired", [False, True], ids=["cleared by an older version", "unpaired under an older version"])
+def test_a_letter_whose_files_nobody_knows_any_more_ends(up, small, unpaired):
     letter = up.write(("a.bin", _data(small)))
     with up.homes.services["One"].engine.begin() as conn:
         conn.execute(models.mail_friend_work.delete().filter_by(kind=mail_goes_up.KIND))
+        if unpaired:  # What the reset of rc48 leaves of it: it ends the states it knows, and takes the pairing from every row.
+            conn.execute(models.mail_outbox.update().values(backend_origin=None, local_instance_id=None, peer_json=None, target_id=None, request=None, receipt=None))
     up.run()
     assert up.state(letter) == "failed"
 
