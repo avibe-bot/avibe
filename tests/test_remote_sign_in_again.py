@@ -1,4 +1,5 @@
 """A damaged binding gets the same Avibe back by signing in, without being cleared first."""
+import ipaddress
 import json
 import time
 from types import SimpleNamespace
@@ -11,6 +12,8 @@ from config import paths
 from config.v2_config import V2Config
 from storage import device_registry, models
 from storage.db import get_cached_sqlite_engine
+from tests.test_device_health_consent import phones as phones
+from tests.test_instance_device_registry import install as install, login
 from tests.test_pairing_recovery import _response, pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
 from tests.test_system_secrets import custody as custody
@@ -56,6 +59,9 @@ def damaged(claim_peer, custody, monkeypatch):
     config.remote_access.vibe_cloud.optimization_profile = "low_latency"
     config.save()
     installation, before = local.ensure_installation_id(), remote_access.device_binding(config)
+    cookie = remote_access.make_session_cookie(V2Config.load(), "actual@fixture.test", "owner-id", session_claims={
+        "vibe_instance_id": "inst_A", "vibe_instance_role": "owner", "vibe_instance_access_source": "owner",
+        "vibe_instance_authorization_revision": 1})
     now = int(time.time())
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(insert(models.remote_access_authorizations).values(_row(models.remote_access_authorizations, instance_id="inst_A")))
@@ -75,7 +81,7 @@ def damaged(claim_peer, custody, monkeypatch):
     assert _state() == "needs_reentry"
     answer.sent.clear()
     return SimpleNamespace(peer=claim_peer, answer=answer, binding=before, installation=installation,
-                           settings=paths.get_config_path().read_bytes(), secret=secret, epoch=epoch,
+                           settings=paths.get_config_path().read_bytes(), secret=secret, epoch=epoch, cookie=cookie,
                            back=lambda: [path.write_bytes(content) for path, content in envelopes.items()] and None)
 
 
@@ -383,3 +389,89 @@ async def test_the_page_at_this_computer_starts_it_and_reads_how_it_ends(damaged
         assert ended["state"] == "bound" and ended["health_reconnect"] is True, ended
         assert (await client.get("/api/remote-access/rebind")).json()["binding_state"] == "bound"
     assert json.loads(paths.get_config_path().read_bytes())["remote_access"]["vibe_cloud"]["instance_id"] == "inst_A"
+
+
+# ── A home that has been lived in: a phone with Health, a browser with notifications, an address ──────────────────
+
+
+@pytest.fixture
+def at_avibe_bot(custody, install):
+    """Before anything is filed under this binding: it is one of avibe.bot."""
+    install.remote_access.vibe_cloud.backend_url = "https://avibe.bot"
+    return install
+
+
+@pytest.fixture
+def lived_in(at_avibe_bot, phones, monkeypatch):
+    from tests.test_personal_claims import Peer
+
+    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
+    cloud, (store, add) = at_avibe_bot.remote_access.vibe_cloud, phones
+    phone = add("owner", "alpha").enroll()
+    phone.upload(phone.setup(["steps"])[2], 1, ["steps"])
+    cookie = login(at_avibe_bot, "owner", "owner")
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(insert(models.web_push_subscriptions).values(_row(
+            models.web_push_subscriptions, user_key="remote:owner", endpoint="https://push.test/old", enabled=1)))
+    host = cloud.public_url.removeprefix("https://")
+    instance_address._update_state(cloud.instance_id, lambda state: state.update(generation=3, generation_hostname=host))
+    monkeypatch.setattr(instance_address, "_BINDING_CACHE", None)
+
+    peer = Peer()
+    peer.account, peer.hostname = {"subject": "owner", "email": "owner@test.invalid"}, host
+    monkeypatch.setattr(remote_access, "_validated_backend_connection", peer.connection)
+    monkeypatch.setattr(remote_access, "_validated_backend_proxy_url", lambda _: None)
+    monkeypatch.setattr(remote_access, "_resolve_pairing_backend_addresses", lambda *_a: (ipaddress.ip_address("93.184.216.34"),))
+    monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *_a, **_k: None)
+    monkeypatch.setattr(claims._Flow, "_wait", lambda *_a, **_k: None)
+    monkeypatch.setattr(remote_access, "_json_request", lambda *_a, **_k: {
+        **_response(cloud.instance_id), "public_url": cloud.public_url, "redirect_uri": cloud.public_url + "/auth/callback"})
+
+    sealed = system.SystemSecretStore(allow_remote_access_sealing=True)
+    sealed.put_and_commit({item.key: getattr(_cloud(), item.field) for item in system.REMOTE_FIELDS})
+    for envelope in (sealed.root / "remote.vibe_cloud").iterdir():
+        envelope.unlink()
+    assert _state() == "needs_reentry"
+    return SimpleNamespace(peer=peer, phone=phone, cookie=cookie, instance=cloud.instance_id, store=store, days=_days(store))
+
+
+def _days(store):
+    with store.transaction(read_only=True) as db:
+        return [tuple(row) for row in db.execute("SELECT metric, day, item FROM health_days ORDER BY metric, day")]
+
+
+@pytest.mark.parametrize("killed", [
+    None, "storage.device_registry.retire_every_binding", "vibe.remote_access._config_for_pairing_record",
+    "vibe.remote_access._transition_instance_binding",
+], ids=["never", "before the devices are retired", "between that and the settings", "after the settings"])
+def test_after_it_nothing_of_the_old_binding_is_let_in_and_the_days_are_there(lived_in, monkeypatch, killed):
+    from core.mobile_health_contract import MobileError
+    from storage import device_health_retirement, web_push_service
+    from storage.device_cutover import open_paired_source
+
+    assert lived_in.days
+    _grants(lived_in.peer, seen=lived_in.instance, issued=lived_in.instance)
+    if killed:
+        with monkeypatch.context() as crash:
+            crash.setattr(killed, lambda *_a, **_k: (_ for _ in ()).throw(SystemExit("killed")))
+            with pytest.raises(SystemExit):
+                _run()
+        record, _ = remote_access._read_pending_pairing_record()
+        assert remote_access._persist_pairing(None, device_name="x", operation_id=record["operation_id"])["ok"]
+    else:
+        assert _run()["state"] == "bound"
+
+    config = V2Config.load()
+    assert _state() == "ok" and config.remote_access.vibe_cloud.instance_id == lived_in.instance
+    assert claims.rebind_claims.overview()["binding_state"] == "bound" and not remote_access._pending_pairing_path().exists()
+    assert remote_access.parse_session_identity(config, lived_in.cookie) is None
+    with pytest.raises(MobileError):
+        lived_in.phone.claim()
+    with get_cached_sqlite_engine().connect() as conn:
+        assert not web_push_service.list_enabled(conn) and not device_registry.binding_retired(conn, remote_access.device_binding(config))
+    # What the service does within a minute: it ends the phone's link in the private store, and clears what is another owner's.
+    assert device_health_retirement.finish_cleanup(open_source=open_paired_source) is False
+    lived_in.store.retire_other_identities(instance=lived_in.instance, owner="owner@test.invalid", owner_subject="owner", expected_device=None)
+    with lived_in.store.transaction(read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM devices WHERE revoked_at IS NULL").fetchone()[0] == 0
+    assert _days(lived_in.store) == lived_in.days
