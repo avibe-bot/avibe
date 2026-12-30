@@ -820,7 +820,7 @@ class EngineClient:
                 callback()
 
         trace_configs: list[aiohttp.TraceConfig] = []
-        if on_request_sent is not None or prepare_startup_retry is not None:
+        if on_request_sent is not None or prepare_startup_retry is not None or wait is not None:
             # CPA resolves the route as soon as it reads the body, while a
             # config write only applies after its 150ms reload debounce, so a
             # body written to the loopback socket precedes any route removal.
@@ -829,6 +829,9 @@ class EngineClient:
             trace = aiohttp.TraceConfig()
 
             async def request_sent(*_args: Any) -> None:
+                if wait is not None:
+                    # The local engine owns the upstream connection. We only see its first response chunk.
+                    wait.waiting_for = "provider_first_byte"
                 consume_request_sent()
 
             trace.on_request_chunk_sent.append(request_sent)
@@ -926,6 +929,8 @@ class EngineClient:
         try:
             startup_retried = False
             while True:
+                if wait is not None:
+                    wait.waiting_for = "connection"
                 request = session.post(
                     self._url(endpoint),
                     data=encoded,
@@ -940,6 +945,9 @@ class EngineClient:
                 response_correlation_ids = sanitize_response_correlation_ids(response.headers)
                 if response.status < 300:
                     break
+                # A local registration miss or retryable HTTP error is not the first stream byte.
+                if wait is not None:
+                    wait.waiting_for = "free_slot"
                 response_received_at = datetime.now(timezone.utc)
                 retry_after = _allowed_engine_header(response.headers, "Retry-After")
                 retry_after_ms = _retry_after_ms_value(response.headers)
@@ -1092,6 +1100,7 @@ class EngineClient:
                 )
             first_received = True
             if wait is not None:
+                wait.stop_watching()
                 hop['first_byte_ms'] = round((time.monotonic() - started) * 1000)
             if not stream:
                 buffered_body = _StreamPrelude()
