@@ -353,6 +353,7 @@ class TokenPlan:
     hold_on_first_hit: bool
     answer: str
     hits: int = 0
+    closing_nudge_hits: int = 0
     held: threading.Event = field(default_factory=threading.Event)
     closed: threading.Event = field(default_factory=threading.Event)
     completed: threading.Event = field(default_factory=threading.Event)
@@ -388,7 +389,21 @@ class MultiTurnMockUpstream(oc_helper.OpenCodeMockMixin):
             self.failed = True
             self.failure_reasons.append(reason)
 
-    def _resolve_plan(self, messages: list[dict[str, Any]]) -> TokenPlan | None:
+    def _resolve_plan_last_message(self, messages: list[dict[str, Any]]) -> TokenPlan | None:
+        if not messages:
+            return None
+        last = messages[-1]
+        if not isinstance(last, dict) or last.get("role") != "user":
+            return None
+        raw = json.dumps(last.get("content", ""), ensure_ascii=False)
+        matches = TOKEN_RE.findall(raw)
+        if not matches:
+            return None
+        tok = matches[-1]
+        with self.lock:
+            return self.plans.get(tok)
+
+    def _resolve_plan_history(self, messages: list[dict[str, Any]]) -> TokenPlan | None:
         for msg in reversed(messages):
             if not isinstance(msg, dict) or msg.get("role") != "user":
                 continue
@@ -493,18 +508,24 @@ class MultiTurnMockUpstream(oc_helper.OpenCodeMockMixin):
                     return
 
                 msgs = body.get("messages") or []
-                is_closing_nudge = bool(msgs) and "[Nobody reads the final message." in json.dumps(
-                    msgs[-1], ensure_ascii=False
-                )
-                plan = upstream._resolve_plan(msgs)
-                if plan is None:
-                    upstream.record_failure("unknown_token")
-                    self._reply_json({"error": "unknown_token"}, status=400)
-                    return
-
+                last_raw = json.dumps(msgs[-1], ensure_ascii=False) if msgs else ""
+                is_closing_nudge = bool(msgs) and "nobody reads the final message." in last_raw.lower()
                 if is_closing_nudge:
-                    # #6881: scripted partner answered in final text; return an empty quiet end once
+                    # #6881 / #7066: scripted partner answered in final text; verify at most one
+                    # closing-nudge follow-up per staged Turn and return an empty quiet end once
                     # (matching scripts/restore_point_guest.py::ends_quietly_when_asked_again).
+                    nudge_plan = upstream._resolve_plan_history(msgs)
+                    if nudge_plan is not None:
+                        with upstream.lock:
+                            nudge_plan.closing_nudge_hits += 1
+                            nudge_no = nudge_plan.closing_nudge_hits
+                            if nudge_no > 1:
+                                upstream.failed = True
+                                upstream.failure_reasons.append(
+                                    f"duplicate_closing_nudge:{nudge_plan.token}:hit={nudge_no}"
+                                )
+                                self._reply_json({"error": "duplicate_closing_nudge"}, status=500)
+                                return
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
@@ -534,6 +555,12 @@ class MultiTurnMockUpstream(oc_helper.OpenCodeMockMixin):
                             f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
                         )
                         self.wfile.flush()
+                    return
+
+                plan = upstream._resolve_plan_last_message(msgs)
+                if plan is None:
+                    upstream.record_failure(f"unknown_token_in_last_msg:{last_raw[:160]}")
+                    self._reply_json({"error": "unknown_token"}, status=400)
                     return
 
                 with upstream.lock:
