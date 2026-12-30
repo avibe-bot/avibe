@@ -1737,6 +1737,12 @@ struct ClaimDeliveryAction {
     elsewhere: bool,
 }
 
+type ClaimDeliveryGuards<'a> = (
+    Option<tokio::sync::MutexGuard<'a, ()>>,
+    std::sync::MutexGuard<'a, Views>,
+    std::sync::MutexGuard<'a, Presentation>,
+);
+
 /// Re-acquires the presentation locks for delivering a `desktop_claim_review` reply.
 /// `OpenElsewhere` never borrowed the active claim at admission, so transient presentation
 /// contention (`windows.try_lock`, `staging`, `pending_commit`) must not retire another
@@ -1747,14 +1753,7 @@ fn admit_claim_delivery<'a>(
     label: &str,
     receipt: &ClaimReceipt,
     action: ClaimDeliveryAction,
-) -> Result<
-    (
-        Option<tokio::sync::MutexGuard<'a, ()>>,
-        std::sync::MutexGuard<'a, Views>,
-        std::sync::MutexGuard<'a, Presentation>,
-    ),
-    ClientError,
-> {
+) -> Result<ClaimDeliveryGuards<'a>, ClientError> {
     let deny = || ClientError::new("untrusted_desktop_caller");
     let windows = if action.cancel {
         None
@@ -6215,8 +6214,19 @@ mod tests {
             "pending_commit contention must not retire caller"
         );
         presentation.lock().unwrap().pending_commit = None;
+        // Non-elsewhere actions still retire caller on staging contention.
+        presentation.lock().unwrap().staging = true;
+        let err = admit_claim_delivery(locks(), &caller, "main-account-1", &receipt, ordinary_action)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "untrusted_desktop_caller");
+        assert!(caller.check().is_err());
+        presentation.lock().unwrap().staging = false;
+        drop(doc);
 
         // 3. When the claim document really has departed (!state.account), OpenElsewhere DOES retire caller.
+        let doc = coordinator.claim_document(generation).unwrap();
+        let caller = doc.caller().unwrap();
         presentation.lock().unwrap().account = false;
         let err = admit_claim_delivery(locks(), &caller, "main-account-1", &receipt, elsewhere_action)
             .err()
