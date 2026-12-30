@@ -77,8 +77,8 @@ def test_no_word_can_be_hidden_in_signs_that_nobody_sees():
         assert mail_html.clean(f"At three.{each}") == "At three." and mail_html.clean("".join(a + b for a, b in zip("At three", each))) == "At three"
         assert len(mail_html.clean(f"😀{each}")) <= 2  # One of them may belong to it.
         assert mail_html.clean("".join(a + b for a, b in zip("─" * 64, each))) == "─" * min(64, len(each))
-    drawn = {*range(0x600, 0x606), 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x110BD, 0x110CD}  # These have a shape of their own.
-    assert {n for n in range(0x110000) if unicodedata.category(chr(n)) == "Cf" and mail_html.clean(f"a{chr(n)}b") != "ab"} == drawn
+    drawn = {*range(0x600, 0x606), 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0x110BD, 0x110CD}  # These have a shape of their own. Python 3.10 does not know 0x890 and 0x891 yet.
+    assert {n for n in range(0x110000) if (unicodedata.category(chr(n)) == "Cf" or n in drawn) and mail_html.clean(f"a{chr(n)}b") != "ab"} == drawn
 
 
 @pytest.mark.parametrize("text", ["👨\u200d👩\u200d👧", "👁\ufe0f\u200d🗨\ufe0f", "❤\ufe0f\u200d🔥", "🧑🏽\u200d💻", "🏳\ufe0f\u200d🌈", "1\ufe0f\u20e3 #\ufe0f\u20e3", "☎\ufe0f ©\ufe0f ㊗\ufe0f ↔\ufe0e ⏏\ufe0f ⭐\ufe0f", "🙂\u200d↔\ufe0f", "⛓\ufe0f\u200d💥", "می\u200cخواهم", "क्\u200dष"])

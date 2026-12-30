@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from core import mail_box, mail_enclosed, mail_list
 from core.mail_store import Answer
@@ -333,6 +334,43 @@ def test_what_is_noted_between_the_look_and_its_end_is_told_the_next_time(down, 
         assert "has not heard" not in shell("One", "outbox")[1]
     assert count() == 1
     assert "has not heard within seven days that" in shell("One", "outbox")[1] and count() == 0
+
+
+def test_a_letter_given_up_after_14_days_whose_receipt_comes_late_still_tells_that_nobody_fetched_its_files(down, shell, small):
+    """A condition of the opening (the deputy, 12-30). And without files a late receipt ends the notice, as ever."""
+    from core import mail_failures
+
+    letters = [down.up.write(("film.mov", _data(small))), down.up.write(body="No files.")]
+    down.up.run()
+    homes, c = down.up.homes, models.mail_outbox.c  # noqa: F811
+    homes.tick("One")
+    homes.relay.advance(15 * 86_400)
+    homes.tick("One")
+    engine, store = homes.services["One"].engine, homes.store("One")
+    seen = lambda: (lambda conn: (mail_failures.count(conn, "alice"), mail_failures.arrived(conn, "alice")))(engine.connect())  # noqa: E731
+    assert [homes.outcome("One", each.letter_id) for each in letters] == ["expired"] * 2 and seen() == (2, 0)
+    store.unfetched(letters[0].letter_id, (0,))
+    for each in letters:
+        with engine.connect() as conn:
+            receipt = conn.scalar(select(c.receipt).where(c.letter_id == each.letter_id))
+        store.confirm(each.letter_id, receipt)
+    assert [homes.outcome("One", each.letter_id) for each in letters] == ["taken"] * 2 and seen() == (1, 1)
+    said = shell("One", "outbox")[1]
+    assert "  delivered" in said and 'has not heard within seven days that "film.mov" arrived' in said and "No files." not in said and seen() == (0, 0), said
+
+
+@pytest.mark.parametrize("body", ["Here they are.", ""])
+def test_a_letter_is_found_by_the_names_of_its_files(down, shell, small, body):
+    down.write(("film.mov", _data(4 * small)), ("Notes.txt", b"hello"), body=body)
+    down.write(body="Another one.")
+    homes = down.up.homes  # noqa: F811
+    found = lambda name, q: len(_api(homes, name, "letters", q=q)["letters"])  # noqa: E731
+    for _ in range(2):  # Before anything of them has come, and when all is here.
+        assert [found(name, q) for name in ("One", "Two") for q in ("film.mov", "notes")] == [1] * 4
+        assert "bob@two" in shell("One", "outbox", "--all", "--q", "film.mov")[1] and "bob@two" in shell("One", "outbox", "--all", "--q", "notes")[1]
+        down.run()
+    shell("Two", "inbox", "read")
+    assert "alice@one" in shell("Two", "inbox", "--all", "--q", "film.mov")[1] and "alice@one" not in shell("Two", "inbox", "--all", "--q", "film.mp4")[1]
 
 
 def test_that_somebody_fetched_them_is_never_told(down, shell, small):
