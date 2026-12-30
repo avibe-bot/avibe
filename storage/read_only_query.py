@@ -556,7 +556,8 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         rows = [dict(row) for row in raw_rows]
         page = page_result_from_limit_plus_one(rows, page_request)
         return QueryResult(columns=columns, rows=page.items, pagination=page, note=note or (None if rows else if_none))
-    except sqlite3.DatabaseError as exc:
+    # Multiple statements raise Warning on 3.10, ProgrammingError on 3.11+.
+    except (sqlite3.DatabaseError, sqlite3.Warning) as exc:
         message = str(exc)
         code = "query_interrupted" if "interrupted" in message.lower() else "query_failed"
         conn.set_progress_handler(None, 0)

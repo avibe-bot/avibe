@@ -34,6 +34,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from config import paths
 from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
+from config.json_time import parse_iso_datetime
 from config.model_hub_archive import SetAsideSource, SourceArchive
 from config.model_hub_snapshot import ModelHubSnapshotNode
 from config.platform_registry import (
@@ -2571,7 +2572,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
                 value = raw.get(key)
                 if isinstance(value, str):
                     try:
-                        instant = datetime.fromisoformat(value)
+                        instant = parse_iso_datetime(value)
                     except ValueError:
                         continue
                     if instant.tzinfo is not None:
