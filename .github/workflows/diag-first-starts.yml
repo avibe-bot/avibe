@@ -11,17 +11,17 @@ permissions:
 
 jobs:
   starts:
-    name: rc1 to rc2 ${{ matrix.line }} ${{ matrix.shard }}
+    name: write while loading ${{ matrix.line }} ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {line: fast, shard: 1, count: 10}
-          - {line: fast, shard: 2, count: 10}
-          - {line: slow, shard: 1, count: 2}
-          - {line: nonet, shard: 1, count: 2}
+          - {line: "5000", shard: 1}
+          - {line: "5000", shard: 2}
+          - {line: "off90", shard: 1}
+          - {line: "off90", shard: 2}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -45,10 +45,5 @@ jobs:
           # The CI wheel calls itself 3.0.99rc1; only its number is set to the one it will have.
           sed -i 's/^Version: 3.0.99rc1$/Version: 3.3.0rc2/' "$SITE"/avibe_os-*.dist-info/METADATA
           grep -rl '3\.0\.99rc1' "$SITE/vibe" --include=_version.py | xargs -r sed -i 's/3\.0\.99rc1/3.3.0rc2/g'
-      - name: Starts
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/work"
-          case "${{ matrix.line }}" in slow) export SLOW=1 LIMIT=420;; nonet) export NONET=60 LIMIT=900;; esac
-          python3 diag/first-starts/first_starts.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" ${{ matrix.count }}
+      - name: Write while it loads
+        run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/write_while_loading.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" "${{ matrix.line }}"
