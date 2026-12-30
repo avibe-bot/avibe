@@ -154,7 +154,15 @@ def test_prefork_isolates_child_tmpdir_on_tmpfs_and_cleans_immediately(tmp_path:
         {
             "test_a_first.py": (
                 "import os, pathlib, tempfile\n"
+                "def test_passed_case(tmp_path, tmp_path_factory):\n"
+                "    global previous, template\n"
+                "    previous = tmp_path\n"
+                "    (previous / 'state.sqlite').write_bytes(b'case')\n"
+                "    template = tmp_path_factory.mktemp('templates') / 'shared.sqlite'\n"
+                "    template.write_bytes(b'shared')\n"
                 "def test_first(tmp_path):\n"
+                "    assert not previous.exists(), 'passed case retained until file exit'\n"
+                "    assert template.read_bytes() == b'shared'\n"
                 "    tmpdir = pathlib.Path(os.environ['TMPDIR']).resolve()\n"
                 "    assert os.environ['TEMP'] == os.environ['TMPDIR']\n"
                 "    assert os.environ['TMP'] == os.environ['TMPDIR']\n"
