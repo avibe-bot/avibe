@@ -45,7 +45,8 @@ def _posted(handler):
 
 
 rp.Handler.note, rp.Handler.do_POST = _noted, _posted
-rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS)")
+rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS|M-[A-Z0-9]+)")
+SCRIPT = {}  # CASE-M-…: what the model answers after so many results: ("call", command) or ("text", words); written by rows.py
 rp.time = types.SimpleNamespace(sleep=lambda _: time.sleep(PACE[0]), strftime=time.strftime)
 
 
@@ -80,13 +81,18 @@ def plan(body):
         step = (case, "answer after the tool", ("text", "Done."), "whole") if ran else (
             case, f"tool call, attempt {n}", ("call", f"vibe send {to} <<'MSG_END'\n{EXPECTED['TEXT-ZH']}\nMSG_END"),
             "whole" if n > 1 else "in-arguments" if case == "SEND-ARGS" else "reported")
+    elif case.startswith("M-"):
+        act = SCRIPT[case][min(ran, len(SCRIPT[case]) - 1)]
+        found = re.findall(r"\[(?:Topic )?((?:ses|top)[A-Za-z0-9_]+|main|product)/(\d+)", words)
+        to = re.search(r"TO=(\S+)", words)
+        step = case, f"{case} {ran + 1}: {act[0]}", (act[0], act[1].replace("@TO@", to[1] if to else "/".join(found[-1]) if found else "NO-ADDRESS")), "whole"
     elif case == "TOOLS":
         step = (case, f"tool {ran + 1} of 3", ("call", TOOLS[ran]), "whole") if ran < 3 else (case, "answer after the tools", ("text", EXPECTED["TEXT-ZH"]), "whole")
     elif BACKUP:
         step = (case, "the backup, whole", ("text", rp.PARTS["CLOSE-ZH"][-1]), "whole") if _here.port == BACKUP[0] else (case, "broken off", ("text", rp.PARTS["CLOSE-ZH"][0]), "break")
     else:
         step = _base(body)
-    SEEN.append(dict(t=time.time(), port=getattr(_here, "port", None), case=step[0], step=step[1], ends=step[3], asked_to_go_on=done, tail=[(x.get("role") or x.get("type"), rp.words(x)[-160:]) for x in items[-4:]]))
+    SEEN.append(dict(t=time.time(), port=getattr(_here, "port", None), case=step[0], step=step[1], ends=step[3], said=words[-400:], asked_to_go_on=done, tail=[(x.get("role") or x.get("type"), rp.words(x)[-160:]) for x in items[-4:]]))
     if "HOLD-SECOND" in words and done:
         HELD.set()
         GO.wait(90)

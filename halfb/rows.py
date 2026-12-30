@@ -1,7 +1,7 @@
 """Half B of avibe-bot/avibe#6972: a GPT answer that was cut goes on, on the installed service. What stands in the rows, on the page's
 own reading, in the inbox, in Activity and in the outbox.
 
-    python rows.py page|every|closed|concise|off|tools WORKDIR VENV
+    python rows.py page|every|closed|matter|concise|off|tools WORKDIR VENV
 """
 import json
 from pathlib import Path
@@ -128,6 +128,137 @@ def closed(s):
         must(ports == (["first", "backup"] if n == 1 else ["backup"]), f"message {n}: asked {ports}")
         must(not wait or max(wait) <= 1.5, f"message {n}: the backup was asked {wait} s after the break")
         common(f"backup {n}", L, chat)
+
+
+SLIP = re.compile(r'\\?"(?:doing|next)\\?"\s*:|"(?:doing|next)"\s*:')
+
+
+def matter(s):
+    """Row 4 of rc47: a partner with an open matter. Stop in the middle, a restart in the middle, an ordinary end; a colleague waits for it."""
+    for switch in ("+every", "+slip"):
+        print("   ", s.vibe("bot", "speaking", switch, "on").strip()[:160].replace("\n", " "), flush=True)
+    bot = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]
+    room, waiter, second = bot["session_id"], s.new_chat("Cards"), s.new_chat("Prices")
+    print("      partner", bot["handle"], room, "| who waits", waiter, second, flush=True)
+
+    def hand(sid):
+        return {r["key"]: (r["line"], r["ended"]) for r in s.rows("SELECT key, line, ended FROM session_matters WHERE session_id=?", sid)}
+
+    def standing(sid):
+        return [r["name"] for r in s.rows("SELECT name FROM session_waits WHERE session_id=? AND came_with IS NULL AND heard IS NULL", sid)]
+
+    def woken(sid):
+        return sum(x["case"] == "M-FREE" and f"TO={sid}" in x["said"] for x in tape.SEEN)
+
+    def told(sid):
+        return [r["text"] for r in s.page(sid) if r["author"] != "user" and (r.get("text") or "").strip()]
+
+    def ask(sid, case, words=""):
+        s.say(sid, f"CASE-{case} {words}".strip())
+
+    def open_still(name, words, calm=6):
+        time.sleep(calm)
+        h = hand(room)
+        must(h.get("quote", (0, 1))[1] is None, f"{name}: the matter is open {h}")
+        must(not woken(waiter) and "cards" in standing(waiter), f"{name}: who waits is not woken and still waits ({woken(waiter)}, {standing(waiter)})")
+        must(sum(words in t for t in told(room)) <= 1, f"{name}: nothing is told twice")
+        no_slip(name)
+
+    def no_slip(name):
+        for sid in (room, waiter, second):
+            L = looks(s, sid)
+            seen = json.dumps([L["page"], L["activity"], L["details"], L["inbox"]], ensure_ascii=False)
+            hit = SLIP.search(seen)
+            must(not hit and not [w for w in SECRET if w in seen], f"{name}: no slip and no hidden line on the page, in Activity or in the inbox of {sid[:9]}" + (f" ...{seen[max(0, hit.start() - 160):hit.end() + 80]}" if hit else ""))
+        must("doing" not in s.vibe("who", "--all").lower(), f"{name}: none in `vibe who`")
+
+    say = lambda words: f"vibe send @TO@ <<'MSG_END'\n{words}\nMSG_END"  # noqa: E731
+    end = '{"doing": {"%s": {"done": "%s"}}}'
+    tape.SCRIPT.update({
+        "M-OPEN": [("call", say("The offer is begun.")), ("text", '{"doing": {"quote": "writing the offer", "prices": "asking for the prices"}}')],
+        "M-WAIT": [("call", say("I wait for it.")), ("text", '{"next": {"cards": {"after": "%s/quote", "message": "CASE-M-FREE TO=%s The offer is out, tell the user."}}}' % (room, waiter))],
+        "M-WAITB": [("call", say("I wait for the prices.")), ("text", '{"next": {"list": {"after": "%s/prices", "message": "CASE-M-FREE TO=%s The prices are there, tell the user."}}}' % (room, second))],
+        "M-FREE": [("call", say("It is done, go ahead.")), ("text", "{}")],
+        "M-LONG": [("call", "sleep 40; echo sent"), ("call", say("STOPPED ONE")), ("text", end % ("quote", "the offer is out"))],
+        "M-SLOW": [("call", "echo sent"), ("text", "The offer went out at noon and the customer has it now. " + end % ("quote", "the offer is out, the customer has it and will write back by Friday"))],
+        "M-RUNS": [("call", "sleep 25; echo sent"), ("call", say("Still at it.")), ("text", "{}")],
+        "M-CUT": [("call", say("The prices are in.")), ("text", end % ("prices", "all twelve prices are in the list, checked twice against the paper, nothing is missing"))],
+        "M-END": [("call", say("The offer is out.")), ("text", end % ("quote", "the offer is out"))],
+        "M-NEXT": [("call", say("Here I am.")), ("text", "{}")],
+    })
+    ask(room, "M-OPEN")
+    s.until(lambda: "quote" in hand(room), 60, "the matter is open")
+    s.idle(room)
+    ask(waiter, "M-WAIT")
+    ask(second, "M-WAITB")
+    s.until(lambda: standing(waiter) == ["cards"] and standing(second) == ["list"], 60, "both wait")
+    s.idle(waiter), s.idle(second)
+    open_still("at the start", "The offer is begun.", 1)
+
+    def press(name, case, when):
+        since = len(tape.SEEN)
+        ask(room, case)
+        s.until(lambda: len(tape.SEEN) >= since + when, 60, f"{name}: it runs")
+        time.sleep(2.5)
+        print("      Stop:", str(s.api(f"sessions/{room}/cancel", {}))[:160], flush=True)
+        tape.PACE[0] = 0.03
+        s.idle(room)
+        open_still(name, "STOPPED ONE")
+        ask(room, "M-NEXT")
+        s.until(lambda: any("Here I am." in t for t in told(room)), 60, f"{name}: the next message is answered")
+        s.idle(room)
+        open_still(name + ", after the next message", "STOPPED ONE", 1)
+
+    press("STOP while a command runs", "M-LONG", 1)
+    tape.PACE[0] = 0.35
+    press("STOP while the slip is written", "M-SLOW", 2)
+
+    for hard in (False, True):
+        name = "KILLED while a command runs" if hard else "RESTART while a command runs"
+        since = len(tape.SEEN)
+        ask(room, "M-RUNS")
+        s.until(lambda: len(tape.SEEN) > since, 60, f"{name}: it runs")
+        time.sleep(4)
+        s.again(hard)
+        must(hand(room)["quote"][1] is None and not woken(waiter), f"{name}: right after it the matter is open, nobody is woken")
+        s.until(lambda: len(tape.SEEN) > since + 1, 120, f"{name}: the Turn goes on")
+        s.idle(room, 120)
+        print("      steps", steps(since), "| turns", s.rows("SELECT state, terminal_outcome, settled_by FROM session_turns WHERE session_id=? ORDER BY created_at DESC LIMIT 2", room), flush=True)
+        open_still(name, "It never says this.")
+
+    name, since = "RESTART while the slip is written", len(tape.SEEN)
+    tape.PACE[0] = 0.03
+    ask(room, "M-CUT")
+    s.until(lambda: any("M-CUT 1" in x for x in steps(since)), 60, f"{name}: it runs")
+    tape.PACE[0] = 0.5
+    s.until(lambda: any("M-CUT 2" in x for x in steps(since)), 60, f"{name}: the slip begins")
+    time.sleep(2)
+    must(hand(room)["prices"][1] is None, f"{name}: before it the matter is open")
+    s.again()
+    tape.PACE[0] = 0.03
+    s.until(lambda: hand(room)["prices"][1] == "done", 120, f"{name}: the matter moves once the Turn has ended")
+    s.until(lambda: woken(second), 60, f"{name}: who waits is woken")
+    s.idle(room), s.idle(second)
+    must(told(second).count("It is done, go ahead.") == 1 and not standing(second), f"{name}: who waited told his user once {told(second)}")
+    must(sum("The prices are in." in t for t in told(room)) == 1, f"{name}: the partner told him once")
+    print("      steps", steps(since), flush=True)
+    open_still(name + ", the other matter", "It never says this.")
+
+    name = "an ordinary end"
+    ask(room, "M-END")
+    s.until(lambda: hand(room)["quote"][1] == "done", 60, f"{name}: the matter is done")
+    s.until(lambda: woken(waiter), 30, f"{name}: who waits is woken")
+    s.idle(room), s.idle(waiter)
+    must(told(waiter).count("It is done, go ahead.") == 1 and not standing(waiter), f"{name}: who waited told his user once {told(waiter)}")
+    no_slip(name)
+    counts = woken(waiter), woken(second)
+    s.again()
+    time.sleep(20)
+    must((woken(waiter), woken(second)) == counts, f"after one more restart nobody is woken again {counts} {(woken(waiter), woken(second))}")
+    must(told(waiter).count("It is done, go ahead.") == 1 and told(second).count("It is done, go ahead.") == 1, "and nobody tells it twice")
+    news = s.rows("SELECT count(*) AS n FROM session_turns WHERE session_id IN (?, ?)", waiter, second)[0]["n"]
+    must(news == 4, f"each of the two had two Turns, his message and the news ({news})")
+    print("      page of the partner", [(r["author"], r["type"], (r.get("text") or "")[:50]) for r in s.page(room)], flush=True)
 
 
 def lines():
@@ -313,6 +444,8 @@ def main():
             print("   ", s.vibe("bot", "speaking", "+every", "on").strip()[:200], flush=True)
             one(s, "SEND-ARGS")
             one(s, "SEND-DONE")
+        elif LANE == "matter":
+            matter(s)
         elif LANE == "closed":
             closed(s)
         elif LANE == "tools":

@@ -112,6 +112,18 @@ class Service:
         time.sleep(1.2)
         self.until(rests, seconds, f"{chat} is idle")
 
+    def again(self, hard=False):
+        """The service is restarted while work runs: by its own command, or killed and started."""
+        if hard:
+            mine = {str(os.getpid()), str(os.getppid())}
+            theirs = [each for each in subprocess.run(["pgrep", "-f", f"{self.venv}/"], capture_output=True, text=True).stdout.split() if each not in mine]
+            subprocess.run(["kill", "-KILL", *theirs])
+            time.sleep(1)
+            self.vibe("start")
+        else:
+            self.vibe("restart")
+        self.until(lambda: self.api("version")["current"] and self.api("models/runtime/status")["runtime"]["status"].get("health") == "ok", 150, "the service answers again")
+
     def stop(self):
         subprocess.run([f"{self.venv}/bin/vibe", "stop"], env=self.env(), capture_output=True, timeout=120)
 
