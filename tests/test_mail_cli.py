@@ -329,6 +329,13 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
             "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same."
         ),
         Outcome.MAILBOX_FULL: "Not sent: too many letters already wait for other.",
+        Outcome.FILES: "Not sent yet: its files go up first. Then it goes by itself.",
+        Outcome.FILES_MISSING: "Not sent: avibe.bot did not have all of its files when it was to go. Write it again.",
+        Outcome.FILES_FULL: "Not sent: too many files already wait for other. Without them the letter goes.",
+        Outcome.FILE_CHANGED: "Not sent: one of its files was changed before it had gone up. Write it again.",
+        Outcome.TAKES_NO_FILES: "Not sent: other cannot take files yet, it has to be updated. Without them the letter goes.",
+        Outcome.NOT_UP: "Not sent: its files could not go up within seven days. Write it again.",
+        Outcome.FILE_IS_OURS: "Not sent: one of its files is among Avibe's own data, which goes to nobody.",
         Outcome.RATE_LIMITED: (
             "Not sent: it would go as a stranger's letter, and avibe.bot takes no more of those for now from this Avibe to other. "
             "Write again later; each try counts."

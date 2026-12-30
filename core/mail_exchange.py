@@ -83,6 +83,13 @@ class Outcome(str, Enum):
     UNKNOWN = "unknown"
     UNAVAILABLE = "no_exchange"
     ASKS = "asks"
+    FILES = "files"  # It goes when they lie at avibe.bot.
+    FILES_MISSING = "files_missing"
+    FILES_FULL = "files_full"
+    FILE_CHANGED = "file_changed"
+    FILE_IS_OURS = "file_is_ours"
+    TAKES_NO_FILES = "takes_no_files"
+    NOT_UP = "not_up"
 
 
 @dataclass(frozen=True)
@@ -809,10 +816,10 @@ class _Round:
                     if self.relay.available("strangers/send"):
                         self.attempt(letter_id, expected)  # At once, as a stranger's. It cannot come back here.
                     return
-                if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
+                if exc.code in (Failure.NO_MAILBOX, Failure.FULL, Failure.FILES_FULL, Failure.FILES_MISSING):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.
-                    if status.attempted_at and exc.code == Failure.FULL:
+                    if status.attempted_at and exc.code != Failure.NO_MAILBOX:
                         raise
                     self.commit(self.store.finish, letter_id, reason=exc.code.value)
                     return

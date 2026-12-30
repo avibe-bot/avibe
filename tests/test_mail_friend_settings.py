@@ -164,7 +164,7 @@ def test_his_yes_to_a_proposal_adds_at_once_tells_the_partner_and_nobody_there(h
     topic = "mail.friends.updated"
     assert len(events) == 2 and all(name == topic and set(data) == {"_event_id"} for name, data in events)
     assert set(_EVENT_LANES[topic]) == {RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES, RuntimeWorkLane.MAIL_JUNK,
-                                       RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_SENDING}
+                                       RuntimeWorkLane.MAIL_FILES, RuntimeWorkLane.MAIL_FILES_UP, RuntimeWorkLane.MAIL_SENDING}
     assert can_receive_workbench_event(instance_owner_context(), topic)
     assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member"), topic)
 
