@@ -21,9 +21,18 @@ jobs:
       fail-fast: false
       matrix:
         round: [1]
-        what: ["last v331"]
+        what: ["long v332"]
         mend: [""]
-        entries: ["0 0"]
+        entries: ["60000 4000"]
+        include:
+          - {round: 1, what: "waiting v332", mend: "", entries: "0 0"}
+          - {round: 1, what: "last v332", mend: "", entries: "0 0"}
+          - {round: 1, what: "matter v332", mend: "", entries: "0 0"}
+          - {round: 1, what: "slips v332", mend: "", entries: "0 0"}
+          - {round: 1, what: "every v332", mend: "", entries: "0 0"}
+          - {round: 1, what: "page v332", mend: "", entries: "0 0"}
+          - {round: 1, what: "closed v332", mend: "", entries: "0 0"}
+          - {round: 2, what: "last v332", mend: "", entries: "0 0"}
     name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
     env:
       WHAT: ${{ matrix.what }}
