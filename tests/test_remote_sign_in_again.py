@@ -321,6 +321,29 @@ def test_a_pairing_key_still_does_not_replace_a_damaged_binding(damaged):
     _untouched(damaged)
 
 
+def test_a_binding_damaged_twice_is_healed_twice(damaged):
+    """In one and the same process: the first sign-in that has ended says nothing about the second."""
+    claim = None
+    for again in (False, True):
+        if again:
+            store = system.SystemSecretStore(allow_remote_access_sealing=True)
+            store.put_and_commit({item.key: getattr(system.require_remote_access(V2Config.load()), item.field) for item in system.REMOTE_FIELDS})
+            for envelope in (store.root / "remote.vibe_cloud").iterdir():
+                envelope.unlink()
+            assert _state() == "needs_reentry"
+            with pytest.raises(claims.ClaimError, match="claim_unavailable"):
+                claims.sign_in_claims.state(claim)
+        overview = claims.rebind_claims.overview()
+        assert overview["can_sign_in"] and overview["attempt"] is None
+        _grants(damaged.peer)
+        claim = claims.sign_in_claims.start("zh")["claim_id"]
+        until = time.monotonic() + 10
+        while claims.sign_in_claims._flow.view["state"] not in ("bound", "error", "declined"):
+            assert time.monotonic() < until
+            time.sleep(0.01)
+        assert claims.sign_in_claims.state(claim)["state"] == "bound" and _state() == "ok"
+
+
 def test_a_computer_that_is_not_damaged_has_no_such_way(damaged):
     _grants(damaged.peer)
     assert _run()["state"] == "bound"
