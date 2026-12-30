@@ -70,6 +70,7 @@ from core.handlers.model_hub.service import (
     create_default_service,
     seeded_source_name,
 )
+from tests.scenario_harness.model_hub import separate_asyncio_timeout
 from tests.ui_server_test_helpers import (
     _save_config,
     csrf_headers,
@@ -1533,9 +1534,12 @@ def _crossed_starts(adapter, crossings):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("python_3_10", [False, True])
 @pytest.mark.parametrize("crossings", [1, 3])
-async def test_startup_waits_for_a_crossing_installation(tmp_path, monkeypatch, caplog, crossings):
+async def test_startup_waits_for_a_crossing_installation(tmp_path, monkeypatch, caplog, crossings, python_3_10):
     """Nobody has to ask for the engine first: the start goes on when the other installation is done."""
+    if python_3_10:
+        separate_asyncio_timeout(monkeypatch)
     monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._INSTALL_WAITS_S", (0.01, 0.01, 0.01))
     service, _store, adapter = _service(tmp_path, FakeAdapter())
     attempts = _crossed_starts(adapter, crossings)
@@ -1566,24 +1570,6 @@ async def test_stop_does_not_sit_out_the_wait_for_an_installation(tmp_path, monk
         await asyncio.sleep(0)
     await asyncio.wait_for(service.stop(), 2)
     assert len(attempts) == 1
-
-
-def test_hub_waits_catch_the_timeout_of_python_3_10():
-    """There ``asyncio.TimeoutError`` is not the built-in one: a wait that catches only the latter ends its task."""
-    import ast
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    escaping = []
-    for path in (*root.glob("core/handlers/model_hub/*.py"), *root.glob("vibe/model_hub_runtime/*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.Try) or "asyncio.wait_for(" not in "".join(map(ast.unparse, node.body)):
-                continue
-            caught = {ast.unparse(kind) for handler in node.handlers if handler.type is not None for kind in
-                      (handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type])}
-            if "TimeoutError" in caught and not caught & {"asyncio.TimeoutError", "Exception", "BaseException"}:
-                escaping.append(f"{path.name}:{node.lineno}")
-    assert not escaping
 
 
 def test_runtime_start_syncs_sources_before_starting_once(tmp_path):
