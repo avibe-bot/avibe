@@ -185,13 +185,13 @@ test.describe('hermetic UsageTab', () => {
     await expect(page.locator('.model-hub-usage-svg')).toBeVisible();
     await page.getByRole('radio', { name: '7 days' }).click();
     await expect(page.locator('.model-hub-usage-svg')).toBeVisible();
-    await expect(page.getByText('7 daily points')).toBeVisible();
+    await expect(page.locator('.model-hub-usage-hit-area')).toHaveCount(7);
     await page.getByRole('radio', { name: '30 days' }).click();
     await expect(page.locator('.model-hub-usage-svg')).toBeVisible();
-    await expect(page.getByText('30 daily points')).toBeVisible();
+    await expect(page.locator('.model-hub-usage-hit-area')).toHaveCount(30);
     await page.getByRole('radio', { name: '60 days' }).click();
     await expect(page.locator('.model-hub-usage-svg')).toBeVisible();
-    await expect(page.getByText('60 daily points')).toBeVisible();
+    await expect(page.locator('.model-hub-usage-hit-area')).toHaveCount(60);
     await expect(page.locator('body')).not.toContainText('T24:00:00');
   });
 
@@ -199,7 +199,7 @@ test.describe('hermetic UsageTab', () => {
     test(`${theme} theme renders the complete usage surface`, async ({ page }) => {
       await openUsage(page, theme);
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
-      await expect(page.getByRole('heading', { name: 'Exact usage details', level: 3 })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Usage details', level: 3 })).toBeVisible();
       await expect(page.locator('.model-hub-usage-svg')).toBeVisible();
     });
   }
@@ -209,7 +209,7 @@ test.describe('hermetic UsageTab', () => {
     await openUsage(page);
     const statColumns = await page.locator('.model-hub-usage-stat-grid').evaluate((node) =>
       getComputedStyle(node).gridTemplateColumns.split(' ').length);
-    expect(statColumns).toBe(1);
+    expect(statColumns).toBe(2);
     await expect(page.locator('.model-hub-usage-table-scroll')).toHaveCSS('overflow-x', 'auto');
     const fitsViewport = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
     expect(fitsViewport).toBe(true);
@@ -230,9 +230,30 @@ test.describe('hermetic UsageTab', () => {
     }));
     expect(scrollMetrics.overflowY).toBe('auto');
     expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight);
-    await page.getByRole('heading', { name: 'Exact usage details', level: 3 }).scrollIntoViewIfNeeded();
+    await page.getByRole('heading', { name: 'Usage details', level: 3 }).scrollIntoViewIfNeeded();
     expect(await scrollOwner.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
   });
+
+  // A day of heavy use is ten digits long; the axis once ran past the card's edge with them.
+  for (const width of [1280, 390, 360]) {
+    test(`figures in the billions fit the cards and the chart at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await openUsage(page, 'light', '&priced=1&big=1');
+      const card = (await page.locator('.model-hub-usage-card').first().boundingBox())!;
+      for (const window of ['24 hours', '30 days']) {
+        await page.getByRole('radio', { name: window }).click();
+        for (const tick of await page.locator('.model-hub-usage-tick--y').all()) {
+          expect((await tick.boundingBox())!.x).toBeGreaterThanOrEqual(card.x + 2);
+        }
+        await expect(page.locator('.model-hub-usage-tick--y').last()).toHaveText(/^\d+(\.\d)?B$/);
+      }
+      for (const value of await page.locator('.model-hub-usage-stat-value').all()) {
+        expect(await value.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+      }
+      await expect(page.locator('.model-hub-usage-details tfoot')).toContainText(/\d{1,3}(,\d{3}){3}/);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    });
+  }
 
   // The fixture's deleted Sources are real `src_…` IDs, as the ledger keeps them.
   for (const width of [1280, 390]) {
@@ -281,11 +302,11 @@ test.describe('hermetic UsageTab', () => {
     await openUsage(page, 'dark', '&priced=1');
     const grid = page.locator('.model-hub-usage-stat-grid--priced');
     await expect(grid.locator('.model-hub-usage-stat-card')).toHaveCount(4);
-    expect(await grid.evaluate((node) => getComputedStyle(node).gridTemplateColumns.split(' ').length)).toBe(1);
+    expect(await grid.evaluate((node) => getComputedStyle(node).gridTemplateColumns.split(' ').length)).toBe(2);
     await expect(grid).toContainText('$4.50');
-    await expect(grid).toContainText('Price table from 2026-09-23');
+    await expect(page.locator('.model-hub-usage-table-foot')).toContainText('Prices as of 2026-09-23.');
     await page.getByRole('combobox', { name: 'Metric' }).selectOption('cost');
-    await expect(page.locator('.model-hub-usage-cost-note')).toHaveText('At published API prices, not a charge');
+    await expect(page.locator('.model-hub-usage-cost-note')).toHaveText('At list prices, not a charge');
     await expect(page.locator('.model-hub-usage-svg')).toContainText('$');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   });

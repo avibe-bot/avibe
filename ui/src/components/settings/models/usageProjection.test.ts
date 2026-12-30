@@ -8,6 +8,7 @@ import {
   formatBucketAxisLabel,
   formatBucketHeading,
   formatBucketRange,
+  formatReportRange,
   isModelRow,
   pairKey,
   REMOVED_SOURCES_KEY,
@@ -247,6 +248,16 @@ describe('usageProjection', () => {
     expect(formatBucketHeading(at('2026-09-23T00:00:00+08:00', '2026-09-24T00:00:00+08:00', '2026-09-23'), 'zh').range).toBe('9月23日');
     // Two ends in different offsets always name both.
     expect(formatBucketHeading(at('2026-11-01T01:00:00-04:00', '2026-11-01T01:00:00-05:00'), 'en-US').zone).toBe('UTC-04:00 – UTC-05:00');
+  });
+
+  it('heads the report with its range: hours for an hourly one, days alone for a daily one', () => {
+    const value = (over: Partial<UsageReport>) => ({ granularity: 'hour', from_at: '2026-12-29T19:00:00+08:00', to_at: '2026-12-30T18:13:00+08:00', from_day: '2026-12-29', to_day: '2026-12-30', ...over }) as UsageReport;
+    const host = -new Date('2026-12-29T19:00:00+08:00').getTimezoneOffset() === 8 * 60;
+    expect(formatReportRange(value({}), 'zh')).toEqual({ range: '12月29日 19:00 – 12月30日 18:13', zone: host ? null : 'UTC+08:00' });
+    expect(formatReportRange(value({}), 'en-US').range).toBe('Dec 29, 19:00 – Dec 30, 18:13');
+    const daily = value({ granularity: 'day', from_day: '2026-12-01' });
+    expect(formatReportRange(daily, 'zh')).toEqual({ range: '12月1日 – 12月30日', zone: null });
+    expect(formatReportRange(daily, 'en-US')).toEqual({ range: 'Dec 1 – Dec 30', zone: null });
   });
 
   it('keeps axis labels compact while detail labels remain full', () => {

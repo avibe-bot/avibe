@@ -20,7 +20,7 @@ import { SearchBox } from '@/components/ui/search-box';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { saveNativeGeneratedDocument } from '@/lib/native';
 import { cn } from '@/lib/utils';
-import { atLeast, formatUsd } from './format';
+import { atLeast, axisFormatter, axisScale, formatUsd, shortCountFormatter, shortUsdFormatter } from './format';
 import { foldRegionRead, regionFailed, type RegionRead } from './regionRead';
 import type { UsageBucket, UsageBucketRow, UsageReport, UsageWindowKey } from './types';
 import {
@@ -32,16 +32,15 @@ import {
   filteredRows,
   foldUsageSelection,
   formatBucketAxisLabel,
-  formatBucketLabel,
   formatBucketHeading,
   formatBucketRange,
+  formatReportRange,
   emptyCounters,
   isModelRow,
   isServiceRow,
   metricRows,
   reportHasPartialHistory,
   reportIsPriced,
-  reportHasUnknownTokens,
   resolveUsageFilter,
   seriesFor,
   serviceUsageRows,
@@ -136,6 +135,15 @@ const useMetricFormat = (metric: UsageMetric) => {
   return React.useCallback(
     (value: number) => (metric === 'cost' ? formatUsd(value, i18n.language) : count(value)),
     [count, i18n.language, metric],
+  );
+};
+
+/** The same figures shortened, for the chart and what floats over it. */
+const useShortMetricFormat = (metric: UsageMetric) => {
+  const { i18n } = useTranslation();
+  return React.useMemo(
+    () => (metric === 'cost' ? shortUsdFormatter(i18n.language) : shortCountFormatter(i18n.language)),
+    [i18n.language, metric],
   );
 };
 
@@ -275,7 +283,6 @@ const MultiFilter = React.memo(function MultiFilter({
             );
           })}
           {visibleOptions.length === 0 && <p className="model-hub-usage-filter-empty">{t('settings.models.usage.filters.noMatch')}</p>}
-          <p className="model-hub-usage-filter-foot">{t('settings.models.usage.filters.hint')}</p>
         </div>
       )}
     </div>
@@ -299,6 +306,7 @@ const ChartLegend = React.memo(function ChartLegend({
   onToggle,
   labels,
   count,
+  exact,
   blank,
   noPrice,
   ariaLabel,
@@ -309,10 +317,12 @@ const ChartLegend = React.memo(function ChartLegend({
   onToggle: (key: string) => void;
   labels: Map<string, string>;
   count: (value: number) => string;
+  /** The same figure in full, as the item's title. */
+  exact: (value: number) => string;
   blank: string;
   noPrice: string;
   ariaLabel: string;
-  /** The plot's left edge, which the first swatch lines up with. */
+  /** The plot's left edge, which the first swatch lines up with; 0 on a phone, which needs the width. */
   inset: number;
 }) {
   const summaries = React.useMemo<LegendSummaryItem[]>(() => series.map((item) => {
@@ -341,6 +351,7 @@ const ChartLegend = React.memo(function ChartLegend({
             key={item.key}
             aria-pressed={!isHidden}
             className={cn('model-hub-usage-legend-item', isHidden && 'is-hidden')}
+            title={hasValues && !unpriced ? atLeast(exact(total), floor) : undefined}
             onClick={() => onToggle(item.key)}
           >
             <span className="model-hub-usage-legend-swatch" style={{ background: seriesColor(item) }} />
@@ -358,6 +369,11 @@ const TOOLTIP_INSET = 8;
 const TOOLTIP_GAP = 6;
 /** Below this chart width the detail docks full-width across the top, for touch. */
 const TOOLTIP_DOCK_BELOW = 560;
+/** Between a y-axis label and the plot. */
+const AXIS_GAP = 10;
+/** A label's width in the axis's 10px type, rounded up: a CJK unit is as wide as the type, the rest narrower. */
+const axisLabelWidth = (label: string): number => [...label]
+  .reduce((width, character) => width + (character > '\u2e80' ? 10 : 6.5), 2);
 const HOUR_TICK_STEPS = [1, 2, 3, 4, 6, 12];
 const DAY_TICK_STEPS = [1, 2, 3, 5, 7, 10, 14, 15, 30];
 
@@ -407,8 +423,9 @@ const UsageChart = React.memo(function UsageChart({
   onPin: (key: string | null) => void;
 }) {
   const { t, i18n } = useUsageTranslation();
-  const count = useCount();
-  const format = useMetricFormat(metric);
+  const exact = useMetricFormat(metric);
+  const format = useShortMetricFormat(metric);
+  const requestCount = useShortMetricFormat('requests');
   const [hovered, setHovered] = React.useState<number | null>(null);
   const [inspected, setInspected] = React.useState<number | null>(null);
   const [dismissed, setDismissed] = React.useState(false);
@@ -488,18 +505,12 @@ const UsageChart = React.memo(function UsageChart({
   );
   const narrow = width < 560;
   const height = narrow ? 236 : 292;
-  const left = narrow ? 40 : 54;
   const right = 16;
   const top = 18;
   const bottom = 38;
-  const plotWidth = Math.max(1, width - left - right);
-  const plotHeight = Math.max(1, height - top - bottom);
   const bucketCount = report.buckets.length;
-  // One bucket's share of the plot: a bar's column, or the span a line point
-  // owns between its neighbours' midpoints.
-  const bucketSpan = bars ? plotWidth / Math.max(1, bucketCount) : plotWidth / Math.max(1, bucketCount - 1);
 
-  const max = React.useMemo(() => {
+  const axis = React.useMemo(() => {
     let rawMax = 1;
     for (let index = 0; index < report.buckets.length; index += 1) {
       if (bars) {
@@ -515,9 +526,17 @@ const UsageChart = React.memo(function UsageChart({
         }
       }
     }
-    const scale = 10 ** Math.floor(Math.log10(rawMax));
-    return Math.ceil(rawMax / scale / 0.5) * scale * 0.5;
-  }, [bars, report.buckets, visibleSeries]);
+    const label = axisFormatter(i18n.language, metric === 'cost');
+    return axisScale(rawMax, metric !== 'cost').map((value) => ({ value, label: label(value) }));
+  }, [bars, i18n.language, metric, report.buckets, visibleSeries]);
+  const max = axis[axis.length - 1].value;
+  // The gutter fits the widest label, so none is cut at the card's edge.
+  const left = Math.max(narrow ? 40 : 54, ...axis.map(({ label }) => AXIS_GAP + axisLabelWidth(label)));
+  const plotWidth = Math.max(1, width - left - right);
+  const plotHeight = Math.max(1, height - top - bottom);
+  // One bucket's share of the plot: a bar's column, or the span a line point
+  // owns between its neighbours' midpoints.
+  const bucketSpan = bars ? plotWidth / Math.max(1, bucketCount) : plotWidth / Math.max(1, bucketCount - 1);
 
   const x = (index: number) => left + (bars
     ? (index + 0.5) / bucketCount
@@ -685,16 +704,15 @@ const UsageChart = React.memo(function UsageChart({
     });
   }, [bars, bucketCount, gradientId, left, max, plotHeight, plotWidth, report.buckets, visibleSeries]);
 
-  const gridLayer = React.useMemo(() => [0, 1, 2, 3, 4].map((step) => {
-    const value = max * step / 4;
+  const gridLayer = React.useMemo(() => axis.map(({ label }, step) => {
     const lineY = top + plotHeight * (1 - step / 4);
     return (
       <g key={step}>
         <line x1={left} x2={width - right} y1={lineY} y2={lineY} className="model-hub-usage-grid" />
-        <text x={left - 10} y={lineY + 4} textAnchor="end" className="model-hub-usage-tick model-hub-usage-tick--y">{format(value)}</text>
+        <text x={left - AXIS_GAP} y={lineY + 4} textAnchor="end" className="model-hub-usage-tick model-hub-usage-tick--y">{label}</text>
       </g>
     );
-  }), [format, left, max, plotHeight, width]);
+  }), [axis, left, plotHeight, width]);
 
   const hitAreasLayer = React.useMemo(() => {
     const xAt = (index: number) => left + (bars
@@ -945,10 +963,11 @@ const UsageChart = React.memo(function UsageChart({
         onToggle={toggleHidden}
         labels={labels}
         count={format}
+        exact={exact}
         blank={blankLabel}
         noPrice={noPriceLabel}
         ariaLabel={t('settings.models.usage.chart.legend') as string}
-        inset={left}
+        inset={narrow ? 0 : left}
       />
       <div
         className="model-hub-usage-chart-wrap"
@@ -1065,21 +1084,21 @@ const UsageChart = React.memo(function UsageChart({
             </div>
             <div className="model-hub-usage-tooltip-foot">
               <span>
-                {activeDetails.bucket.history_complete || activeDetails.hasModelRows ? count(activeDetails.bucketTotals.requests) : blankLabel}
+                {activeDetails.bucket.history_complete || activeDetails.hasModelRows ? requestCount(activeDetails.bucketTotals.requests) : blankLabel}
                 {' '}
                 {t('settings.models.usage.requests.unit')}
               </span>
               {activeDetails.currentPartialHour && <span>{t('settings.models.usage.chart.currentPartial')}</span>}
-              <span>{activeDetails.bucket.history_complete ? t('settings.models.usage.chart.complete') : t('settings.models.usage.chart.partial')}</span>
+              {!activeDetails.bucket.history_complete && <span>{t('settings.models.usage.chart.partial')}</span>}
             </div>
           </div>
         )}
       </div>
-      <div className="model-hub-usage-chart-foot">
-        <span>{t('settings.models.usage.chart.points', { count: report.buckets.length, granularity: t(`settings.models.usage.granularity.${report.granularity}`) })}</span>
-        {metric === 'cost' && <span className="model-hub-usage-cost-note">{t('settings.models.usage.cost.notBilled')}</span>}
-        <span>{hidden.length > 0 ? t('settings.models.usage.chart.legendOnly') : t('settings.models.usage.chart.interaction')}</span>
-      </div>
+      {metric === 'cost' && (
+        <div className="model-hub-usage-chart-foot">
+          <span className="model-hub-usage-cost-note">{t('settings.models.usage.cost.notBilled')}</span>
+        </div>
+      )}
     </div>
   );
 });
@@ -1107,9 +1126,8 @@ function buildTableRows(
     label: identity.label,
     detail: identity.removed
       ? removedHint
-      : identity.unlisted
-        ? `${identity.sourceLabel} · ${removedModel}`
-        : identity.sourceLabel,
+      // The label already begins with the Source.
+      : identity.unlisted ? removedModel : '',
     removed: identity.removed,
     counters: aggregateCounters(grouped.get(identity.key) ?? []),
   }));
@@ -1230,10 +1248,6 @@ export const UsageTab: React.FC<{
   );
   const partialHistory = React.useMemo(
     () => (report ? reportHasPartialHistory(report, filter) : false),
-    [filter, report],
-  );
-  const hasUnknownTokens = React.useMemo(
-    () => (report ? reportHasUnknownTokens(report, filter) : false),
     [filter, report],
   );
   const reportEmpty = React.useMemo(
@@ -1377,8 +1391,11 @@ export const UsageTab: React.FC<{
   const blank = t('settings.models.usage.blank') as string;
   const noPrice = noPriceText(report, t);
   const tableSubtitle = activePinnedKey === null
-    ? t('settings.models.usage.table.range')
-    : t('settings.models.usage.table.bucket', { bucket: formatBucketLabel(pinnedBucket!, i18n.language) });
+    ? null
+    : t('settings.models.usage.table.bucket', { bucket: formatBucketHeading(pinnedBucket!, i18n.language).range });
+  const priceNote = report.pricing?.price_table_date
+    ? t('settings.models.usage.priceDate', { date: report.pricing.price_table_date })
+    : report.pricing?.pending ? t('settings.models.usage.cost.fetching') : null;
 
   return (
     <div className="model-hub-usage-analytics">
@@ -1431,11 +1448,6 @@ export const UsageTab: React.FC<{
             {t('settings.models.usage.filters.reset')}
           </Button>
         )}
-        <span className="model-hub-usage-filter-context">
-          {selection.sourceIds.length > 0 ? t('settings.models.usage.filters.sourceCount', { count: selection.sourceIds.length }) : t('settings.models.usage.filters.allSources')}
-          <span>·</span>
-          {selection.modelKeys.length > 0 ? t('settings.models.usage.filters.modelCount', { count: selection.modelKeys.length }) : t('settings.models.usage.filters.allModels')}
-        </span>
       </div>
 
       {reportEmpty ? (
@@ -1450,32 +1462,23 @@ export const UsageTab: React.FC<{
             historyOnlyUnknown={historyOnlyUnknown}
             costOnlyUnknown={costOnlyUnknown}
             pricingPending={Boolean(report.pricing?.pending)}
-            priceTableDate={report.pricing?.price_table_date}
             noPrice={noPrice}
             blank={blank}
             language={i18n.language}
             count={count}
           />
-          {(partialHistory || hasUnknownTokens) && (
+          {partialHistory && (
             <div className="model-hub-usage-notice" role="status">
               <CircleHelp aria-hidden className="size-3.5 shrink-0" />
-              <span>
-                {partialHistory && t(report.granularity === 'hour'
-                  ? 'settings.models.usage.historicalHourly'
-                  : 'settings.models.usage.partialHistory')}
-                {partialHistory && hasUnknownTokens && ' '}
-                {hasUnknownTokens && t('settings.models.usage.unknownTokens')}
-              </span>
+              <span>{t('settings.models.usage.partialHistory')}</span>
             </div>
           )}
           <section className="model-hub-usage-card" aria-labelledby="model-hub-usage-chart-title">
             <div className="model-hub-usage-card-header">
               <div>
                 <h3 id="model-hub-usage-chart-title">{t('settings.models.usage.chart.title')} <span>{t(`settings.models.usage.granularity.${report.granularity}`)}</span></h3>
-                <p>{t('settings.models.usage.chart.subtitle')}</p>
               </div>
               <div className="model-hub-usage-group-control">
-                <span>{t('settings.models.usage.group.label')}</span>
                 <div role="group" aria-label={t('settings.models.usage.group.label') as string}>
                   {groupKeys.map((key) => (
                     <button
@@ -1512,6 +1515,7 @@ export const UsageTab: React.FC<{
             sortAscending={sortAscending}
             activePinnedKey={activePinnedKey}
             subtitle={tableSubtitle}
+            priceNote={priceNote}
             noPrice={noPrice}
             blank={blank}
             language={i18n.language}
@@ -1557,18 +1561,18 @@ const UsageHeading = React.memo(function UsageHeading({
     () => USAGE_WINDOW_OPTIONS.map((key) => ({ id: key, label: t(`settings.models.usage.window.${key}`) as string })),
     [t],
   );
-  const rangeSubtitle = React.useMemo(
-    () => (report
-      ? formatBucketRange({ start_at: report.from_at, end_at: report.to_at, key: report.from_at, history_complete: true, rows: [] }, i18n.language, true)
-      : t('settings.models.usage.detail')),
-    [i18n.language, report, t],
+  const covered = React.useMemo(
+    () => (report ? formatReportRange(report, i18n.language) : null),
+    [i18n.language, report],
   );
 
   return (
     <div className="model-hub-usage-heading">
       <div>
         <h2>{t('settings.models.usage.title')}</h2>
-        <p>{rangeSubtitle}</p>
+        <p>{covered === null
+          ? t('settings.models.usage.detail')
+          : [covered.range, covered.zone].filter(Boolean).join(' · ')}</p>
       </div>
       <SegmentedRadio
         value={windowKey}
