@@ -227,10 +227,17 @@ const ImageBody: React.FC<{
     const candidate = toMediaThumbUrl(src, LARGE_MEDIA_THUMB_WIDTH);
     return candidate !== src ? candidate : null;
   }, [src, name, mime, ext]);
-  const [fallbackForSrc, setFallbackForSrc] = React.useState<string | null>(null);
-  const usingFallback = fallbackSrc !== null && fallbackForSrc === src;
+  const [loadState, setLoadState] = React.useState<{
+    src: string;
+    fallback: boolean;
+    status: 'loading' | 'ready' | 'error';
+  }>(() => ({ src, fallback: false, status: 'loading' }));
+  const currentLoad = loadState.src === src
+    ? loadState
+    : { src, fallback: false, status: 'loading' as const };
+  const usingFallback = fallbackSrc !== null && currentLoad.fallback;
   const activeSrc = usingFallback ? fallbackSrc : src;
-  const [status, setStatus] = React.useState<'loading' | 'ready' | 'error'>('loading');
+  const status = currentLoad.status;
   useReportLoadState(onLoadState, status === 'ready' ? true : status === 'error' ? false : null);
   const [view, setView] = React.useState<ImageView>(FIT_VIEW);
   // The 1:1 scale (natural ÷ fit): drives the percent readout, the double-click 100% target and the
@@ -250,20 +257,15 @@ const ImageBody: React.FC<{
     // A cached image can finish before this effect (including StrictMode replay).
     // Do not overwrite its already-delivered load event with a permanent spinner.
     const image = imgRef.current;
-    if (image?.complete) {
-      if (image.naturalWidth > 0) {
-        setStatus('ready');
-      } else if (fallbackSrc && fallbackForSrc !== src) {
-        setFallbackForSrc(src);
-        setStatus('loading');
-      } else {
-        setStatus('error');
-      }
-    } else {
-      setStatus('loading');
-    }
+    setLoadState((prev) => {
+      const fallback = prev.src === src && prev.fallback;
+      if (!image?.complete) return { src, fallback, status: 'loading' };
+      if (image.naturalWidth > 0) return { src, fallback, status: 'ready' };
+      if (fallbackSrc && !fallback) return { src, fallback: true, status: 'loading' };
+      return { src, fallback, status: 'error' };
+    });
     setView(FIT_VIEW);
-  }, [activeSrc, src, fallbackSrc, fallbackForSrc]);
+  }, [activeSrc, src, fallbackSrc]);
 
   // Read geometry straight from the DOM on every gesture, so zoom/pan stays correct after the shell
   // (e.g. the Preview window) is resized with no stored size to go stale. ``offsetWidth/Height`` are
@@ -375,18 +377,19 @@ const ImageBody: React.FC<{
   const handleReset = React.useCallback(() => setView(FIT_VIEW), []);
   const handleDownload = React.useCallback(() => { onDownloadRef.current?.(); }, [onDownloadRef]);
   const handleLoad = React.useCallback(() => {
-    setStatus('ready');
+    setLoadState((prev) => ({ src, fallback: prev.src === src && prev.fallback, status: 'ready' }));
     const m = measure();
     if (m) setOneToOne(m.one);
-  }, [measure]);
+  }, [measure, src]);
   const handleError = React.useCallback(() => {
-    if (fallbackSrc && fallbackForSrc !== src) {
-      setFallbackForSrc(src);
-      setStatus('loading');
-      return;
-    }
-    setStatus('error');
-  }, [fallbackSrc, fallbackForSrc, src]);
+    setLoadState((prev) => {
+      const fallback = prev.src === src && prev.fallback;
+      if (fallbackSrc && !fallback) {
+        return { src, fallback: true, status: 'loading' };
+      }
+      return { src, fallback, status: 'error' };
+    });
+  }, [fallbackSrc, src]);
 
   if (status === 'error') return <Centered className={clsx('!bg-[#0c0c0f]', className)}>{t('preview.failed')}</Centered>;
 

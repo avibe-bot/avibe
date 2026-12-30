@@ -698,4 +698,51 @@ describe('ImageViewerProvider — converted fallback for HEIC and AVIF', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('keeps backoff and window-focus retries active when the converted fallback fails transiently', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) === '/api/media/med_avif_retry/meta') {
+        return new Response(JSON.stringify({ name: 'a.avif', content_type: 'image/avif', ext: 'avif' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    try {
+      render(
+        <I18nextProvider i18n={i18n}>
+          <ImageViewerProvider images={['/api/media/med_avif_retry']}>
+            <Opener src="/api/media/med_avif_retry" />
+          </ImageViewerProvider>
+        </I18nextProvider>,
+      );
+
+      fireEvent.click(screen.getByText('open'));
+      const mainImg = () => document.querySelector('.react-transform-component img') as HTMLImageElement;
+      expect(mainImg().getAttribute('src')).toBe('/api/media/med_avif_retry');
+
+      fireEvent.error(mainImg());
+      await waitFor(() => expect(mainImg().getAttribute('src')).toBe('/api/media/med_avif_retry/thumb?w=1600'));
+
+      // Switch to fake timers once the async /meta fetch has resolved and the converted URL is active.
+      vi.useFakeTimers();
+      const firstConverted = mainImg();
+      fireEvent.error(firstConverted);
+      act(() => { vi.advanceTimersByTime(5_000); });
+      const secondConverted = mainImg();
+      expect(secondConverted).not.toBe(firstConverted);
+      expect(secondConverted.getAttribute('src')).toBe('/api/media/med_avif_retry/thumb?w=1600');
+
+      fireEvent.error(secondConverted);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      const thirdConverted = mainImg();
+      expect(thirdConverted).not.toBe(secondConverted);
+      expect(thirdConverted.getAttribute('src')).toBe('/api/media/med_avif_retry/thumb?w=1600');
+    } finally {
+      vi.useRealTimers();
+      fetchSpy.mockRestore();
+    }
+  });
 });
