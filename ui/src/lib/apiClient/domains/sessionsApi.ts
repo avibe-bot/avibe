@@ -809,6 +809,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     listInbox: (params?: {
       platform?: string;
       unreadOnly?: boolean;
+      countsOnly?: boolean;
       limit?: number;
       before?: string;
       onlySession?: string;
@@ -820,6 +821,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const search = new URLSearchParams();
       if (params?.platform) search.set('platform', params.platform);
       if (params?.unreadOnly) search.set('unread_only', '1');
+      if (params?.countsOnly) search.set('counts_only', '1');
       if (params?.limit) search.set('limit', String(params.limit));
       if (params?.before) search.set('before', params.before);
       if (params?.onlySession) search.set('session', params.onlySession);
