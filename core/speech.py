@@ -406,8 +406,7 @@ def bring_out(conn: Connection, source: str, turn: str, unsaid, *, prepared) -> 
         row[TO_CARRY] = (turn, room, native)
     else:
         parsed = process_reply(without_citation_markers(unsaid.words), keep_file_links=True)
-        # A card that asks for a secret stands in the main chat alone.
-        sid = source if parsed.secret_requests else rooms.spoken_in(source, unsaid.address)
+        sid = rooms.spoken_in(source, unsaid.address)
         if not sid or sid != source and conn.exec_driver_sql('SELECT status FROM agent_sessions WHERE id=?', (sid,)).scalar() != 'active':
             raise RoomRefused('room_not_found', address=unsaid.address)  # He has ended the topic, or it is gone.
         try:
@@ -419,20 +418,6 @@ def bring_out(conn: Connection, source: str, turn: str, unsaid, *, prepared) -> 
         raise RoomRefused('room_unavailable')
     _stamp(conn, caller, turn, row, sid, key, fingerprint, answers)
     return row
-
-
-def _stands_there(conn, source, sid, text) -> Spoken | None:
-    """These very words were brought out for it, and are the last thing said in this room: a command that comes late says them
-    no second time."""
-    from core.closing_slip import NET
-
-    word = conn.exec_driver_sql('''SELECT n.number, n.answers, n.operation_key, m.id, m.content_text, m.created_at FROM agent_messages n
-        JOIN messages m ON m.id=n.room_message_id WHERE n.sender_session_id=? AND n.receiver_session_id=? ORDER BY n.created_at DESC LIMIT 1''',
-        (source, sid)).first()
-    if (word and (word.operation_key or '').startswith(f'{NET}:') and (word.content_text or '').strip() == text.strip() and not conn.exec_driver_sql(
-            "SELECT 1 FROM messages WHERE session_id=? AND created_at>? AND author='user' LIMIT 1", (sid, word.created_at)).first()):
-        return _word(sid, word.id, word.number, word.answers)
-    return None
 
 
 def _turn_of(conn, caller):
@@ -548,8 +533,6 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         parsed = replace(parsed, buttons=[QuickReplyButton(text=each) for each in todo['buttons']])
     if not main and parsed.secret_requests:
         raise RoomRefused('room_secret_request', address=address, handle=handle)
-    if not app and not todo and (there_already := _stands_there(conn, source, sid, parsed.text)):
-        return there_already
     row = (_keep(conn, sid, agent, text, turn, name, there[1]) if app else
            _say(conn, sid, source, agent, parsed, room_message_id(caller.response_seq or 0), prepared, parent, turn, name))
     if not (assigned := row.get('number')):

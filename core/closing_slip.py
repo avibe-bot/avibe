@@ -346,6 +346,14 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
     return last[0] if last and tuple(last[1:]) == ("harness", NET, turn_id) else None
 
 
+#: An input of a Turn with what it says of who wrote it, and where.
+_HEARD = (
+    "d.*, m.delivered_at AS heard_at, m.platform AS heard_on, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
+    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number, "
+    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role "
+    "FROM message_deliveries d JOIN messages m ON m.id = d.message_id")
+
+
 def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
     """The last thing the user said in this Turn; an emoji on a message is no word and is owed none.
 
@@ -353,9 +361,7 @@ def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
     place where others read it. There only an administrator counts. Whoever else writes in it is owed nothing: a partner may
     leave him without an answer. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
     return conn.execute(sql(
-        "SELECT d.*, m.delivered_at AS heard_at, m.platform AS heard_on, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
-        "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number "
-        "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND +d.state = 'accepted' "
+        f"SELECT {_HEARD} WHERE d.turn_id = :turn AND +d.state = 'accepted' "
         "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') = 'admin') "
         "ORDER BY m.author = 'user' DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
 
@@ -727,6 +733,10 @@ def _began_with_the_line(conn: Connection, turn_id: str) -> bool:
                         {"turn": turn_id, "net": f"{NET}:%"}).first() is not None
 
 
+#: So long the end of a Turn waits for a chat app that carries them.
+CARRY_SECONDS = 15
+
+
 @dataclass(frozen=True)
 class Unsaid:
     """Words that a person waits for, and that stand twice where nobody reads them."""
@@ -735,10 +745,10 @@ class Unsaid:
     #: Where he asked: the address of the room, and the number of his message.
     address: str
     number: int | None
-    #: The place of the response in which they stood; only Vibey counts its context.
-    place: int | None = None
     #: The room is one of a chat app.
-    app: bool = False
+    app: bool
+    #: The place of the response in which they stood; only Vibey counts its context.
+    place: int | None
 
 
 def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid | None:
@@ -749,8 +759,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     sent it"; it counts where the first had no words. An end without words, or on a slip alone, is silence that was chosen. An end
     that broke off chose nothing.
     """
-    from core.scheduled_tasks_models import parse_session_key
-    from storage import message_deliveries as store, rooms, turn_speech
+    from storage import message_deliveries as store, turn_speech
 
     if turn_speech.chat_app(conn, session_id):  # Its key is off for everybody (``turn_speech``). To be here before that goes on.
         return None
@@ -762,19 +771,36 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
         return None
     if origin == turn_id:
         gone, heard = lost(conn, turn_id, len(first))
-    else:
+        turns = _open_question(conn, turn_id)[0]
+    elif first:  # What the line asked before it came (``ask_again``), and once more now.
         asked, heard = _asked(conn, store.get_turn(conn, origin) or {"id": None, "session_id": None})
-        room = heard and heard["im_room"]
-        gone = asked is not None and all(reached_nobody(conn, turn, app_room=room) for turn in (turn_id, origin)) and not (
-            _he_sees_it(conn, asked["id"], heard, len(first)) if first and heard else not first and _he_sees_something(conn, asked["id"], heard))
-    if not gone:
+        gone = asked is not None and reached_nobody(conn, origin, app_room=heard and heard["im_room"]) and not (heard and _he_sees_it(conn, asked["id"], heard, len(first)))
+        turns = [turn_id, origin, *([asked["id"]] if asked else [])]
+    else:
+        gone, heard = lost(conn, origin, 0)
+        turns = [turn_id, *_open_question(conn, origin)[0]]
+    if not gone or not reached_nobody(conn, turn_id, app_room=heard and heard["im_room"]):
         return None
-    address, number = _where(conn, session_id, heard)
-    app = bool(heard and heard["im_room"])
-    if app and not parse_session_key(address).is_dm:
-        # Others read there what was written for nobody: it may name what is none of their business. His own chat with it is safe.
-        return Unsaid(words, rooms.address_of(session_id), None, place)
-    return Unsaid(words, address, number, place, app)
+    return Unsaid(words, *_among_fewest(conn, session_id, turns, heard), place=place)
+
+
+def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard: Mapping[str, Any] | None) -> tuple[str, int | None, bool]:
+    """The room for words that were written for nobody, the number of his message there, and whether it is one of a chat app.
+
+    One text can answer all that its Turn has heard, and name in it what stood in a topic, which a Viewer of the main chat does not
+    read (reader of #7117). So they go where the fewest read: to a direct chat among these rooms, else to a topic, else to the main
+    chat. Never to a group: there strangers read."""
+    from core.scheduled_tasks_models import parse_session_key
+    from storage import rooms
+
+    rows = conn.execute(sql(f"SELECT {_HEARD} JOIN session_turns t ON t.id = d.turn_id WHERE d.turn_id IN (SELECT value FROM json_each(:turns)) AND +d.state = 'accepted' "
+                            "ORDER BY t.created_at DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC"),
+                        {"turns": json.dumps(list(dict.fromkeys(turns)))}).mappings().all()
+    if direct := next((row for row in rows if row["im_role"] == "admin" and row["im_room"] and not rooms.topic_of(row) and parse_session_key(row["im_room"]).is_dm), None):
+        return direct["im_room"], direct["im_number"], True
+    if topic := next((row for row in rows if rooms.topic_of(row)), None):
+        return *_where(conn, session_id, {**topic, "im_room": None}), False
+    return *(_where(conn, session_id, heard) if heard and not heard["im_room"] else (rooms.address_of(session_id), None)), False
 
 
 def _written(conn: Connection, row_id: str) -> str:

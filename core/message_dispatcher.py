@@ -1532,8 +1532,10 @@ class ConsolidatedMessageDispatcher:
 
         try:
             engine, row = await asyncio.to_thread(show)
-            if row:
-                await speech.send_to_room(self.controller, engine, row, *row[speech.TO_CARRY])
+            if row:  # The Turn waits for the app, and his next message behind it.
+                became = await asyncio.wait_for(speech.send_to_room(self.controller, engine, row, *row[speech.TO_CARRY]), closing_slip.CARRY_SECONDS)
+                if not became["ok"]:
+                    logger.warning("The last words of Turn=%s did not reach the chat app: %s", row[speech.TO_CARRY][0], became.get("code"))
         except Exception:
             logger.warning("The last words of Turn=%s could not be shown", (context.platform_specific or {}).get("turn_token"), exc_info=True)
 

@@ -205,29 +205,64 @@ async def test_it_stands_in_the_room_where_he_asked(talk, partner, management_ht
     if ended:  # He has closed it, and nobody opens it again.
         return
     assert words(owner, other) == [] and words(owner, here) == words(who, here) == ['It is 42.']
-    # Its job is done a moment later, and the Session says the very same with the command after all.
+    # What the Session says later in the same words is a word of its own: he may have asked something else meanwhile.
     from tests.two_rooms import begin, step
 
     with engine.begin() as conn:
         wake = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, state='queued', priority='p1', dispatch_text='It ran.', snapshot=store.message_snapshot(
             scope_id=None, session_id=bot.session_id, platform='avibe', author='harness', source='harness', message_type='harness', text='It ran.'))
     later = await begin(engine, wake, 'turn_later')
-    for said, there in (('It is 42.', ['It is 42.']), ('It is 43.', ['It is 42.', 'It is 43.']), ('It is 43.', ['It is 42.', 'It is 43.', 'It is 43.'])):
-        await step(engine, later, f'say {len(there)} {said}', address=bot.handle if where == 'main' else topic, words=said, person=bot.session_id)
-        assert words(owner, here) == there  # What it sent itself it may send again.
+    await step(engine, later, 'say', address=bot.handle if where == 'main' else topic, words='It is 42.', person=bot.session_id)
+    assert words(owner, here) == ['It is 42.'] * 2
 
 
-@pytest.mark.parametrize('then', ['the same', 'he asked again', 'something else'])
-async def test_a_command_that_comes_late_says_them_no_second_time(engine, slip, tmp_path, then):  # noqa: F811
-    harness = await _ends(engine, tmp_path, 'It is 42.', 'Said.')
-    with engine.begin() as conn:
-        if then == 'he asked again':
-            conn.exec_driver_sql("INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) "
-                                 "VALUES ('msg_again', ?, 'avibe', 'user', 'user', 'user', 'What was it?', '{}', '{}', '9999-12-30T00:00:00Z', '9999-12-30T00:00:00Z')", (SID,))
-        there = speech._stands_there(conn, SID, SID, 'It is 42.\n' if then != 'something else' else 'It is 43.')
-        assert (there is not None) is (then == 'the same')
-        if there:
-            assert there.message_id == harness.rows('result')[0]['id']
+async def test_a_text_that_can_answer_two_rooms_stands_where_fewer_read(talk, partner, management_http, tmp_path):  # noqa: F811
+    """He asks in a topic, and beside it in the main chat, which a Viewer reads too."""
+    from tests.test_partner_topic_talk import history, steer_main_into_topic
+
+    engine, owner, wakes = talk  # noqa: F811
+    bot, _ = partner
+    topic = create(owner)
+    send(owner, topic, 'What do we pay Zebrafink?')
+    both = 'Zebrafink gets 9,000 a month. And it is noon.'
+    await steer_main_into_topic(engine, partner, tmp_path, wakes, assistant('', calls=(ToolCallBlock('c1', 'echo', {'text': 'x'}),)), both)
+    for reader in (owner, management_http('member'), management_http('viewer')):
+        assert '9,000' not in reader('GET', f'/api/sessions/{bot.session_id}/messages').text
+    assert history(engine, topic) == [('user', 'What do we pay Zebrafink?'), ('result', both)]
+
+
+@pytest.mark.parametrize('first', ['on the page', 'in the direct chat'])
+async def test_with_a_direct_chat_among_them_they_go_there(engine, slip, tmp_path, monkeypatch, first):  # noqa: F811
+    carried = AsyncMock(return_value={'ok': True})
+    monkeypatch.setattr(speech, 'send_to_room', carried)
+    monkeypatch.setattr('core.im_reply.answered', lambda *_: '7')
+    monkeypatch.setattr('modules.agents.vibey.agent.has_bound_room', lambda *_: True)
+    direct, page_ = _in_a_room('admin', 'telegram::user::7'), ASKED
+    working = _Held(Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),))))
+    harness = _Harness(engine, tmp_path, 'avibe', [working, [Done(assistant('You owe 4,000.'))], [Done(assistant('Said.'))]], session_id=SID)
+    request = harness.request('What do I owe?', **(page_ if first == 'on the page' else direct))
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(working.begun.wait(), 10)
+    later = direct if first == 'on the page' else page_
+    await _joins(harness, request, 'And when?', **{key: value for key, value in later.items() if key != 'author_name'})
+    working.go.set()
+    await asyncio.wait_for(running, 20)
+    [call] = carried.await_args_list
+    assert _shown(harness) == [] and call.args[4].to_key() == 'telegram::user::7'
+
+
+async def test_a_chat_app_that_does_not_answer_holds_no_turn_up(engine, slip, tmp_path, monkeypatch, caplog):  # noqa: F811
+    async def never(*_args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(closing_slip, 'CARRY_SECONDS', 0.1)
+    monkeypatch.setattr(speech, 'send_to_room', never)
+    monkeypatch.setattr('core.im_reply.answered', lambda *_: '7')
+    monkeypatch.setattr('modules.agents.vibey.agent.has_bound_room', lambda *_: True)
+    await _ends(engine, tmp_path, 'It is 42.', 'Sent.', how=_in_a_room('admin', 'telegram::user::7'))
+    monkeypatch.setattr(speech, 'send_to_room', AsyncMock(return_value={'ok': False, 'code': 'room_unready'}))
+    await _ends(engine, tmp_path, 'It is 42.', 'Sent.', how=_in_a_room('admin', 'telegram::user::7'))
+    assert 'could not be shown' in caplog.text and 'room_unready' in caplog.text
 
 
 def _next_turn(world, final, *, tid='turn_two', **more):  # noqa: F811
@@ -278,6 +313,34 @@ async def test_there_too_nothing_twice_and_nothing_nobody_asked_for(world, scene
     await world.ending(second, 'It is 42.')
     assert _on_the_page(world) == []
     assert len(world.lines()) == (scene == 'he spoke in the second')  # What he has said since is asked about like anything he says.
+
+
+async def _second(world, final, tid='turn_two'):  # noqa: F811
+    assert len(world.lines()) == 1, world.lines()
+    await _next_turn(world, final, tid=tid)
+
+
+async def test_there_what_the_line_was_not_about_is_not_shown(world):  # noqa: F811
+    """An administrator wrote in a group, where nobody is owed a word, and the Turn ended on a wait for a wrong name."""
+    context = world.turn(told=False)
+    with world.chat.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET author='harness', metadata_json=? WHERE session_id=?", (json.dumps(_in_a_room('admin')['metadata']), world.chat.sid))
+    await world.ending(context, '{"next": {"a": {"after": "nobody/x", "message": "x"}}}')
+    await _second(world, 'I have corrected the wait.')
+    assert _on_the_page(world) == []
+
+
+async def test_there_a_second_question_in_the_same_turn_is_a_question(world):  # noqa: F811
+    from tests.test_other_backends_speak import joins
+
+    context = world.turn(told=False)
+    with world.chat.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
+                             " VALUES ('msg_first', ?, ?, 'room', 'room', 0, '2026-01-01T00:00:00Z', 'turn_one')", (world.chat.sid, world.chat.sid))
+    joins(world.chat, 'turn_one', 'And where is it?')
+    await world.ending(context, '{}')
+    await _second(world, 'In the hall.')
+    assert _on_the_page(world) == ['In the hall.']
 
 
 async def test_told_while_it_waits_for_the_lock(engine, slip, tmp_path, monkeypatch):  # noqa: F811
@@ -332,7 +395,6 @@ async def test_the_last_words_are_looked_for_by_index(engine, slip, tmp_path):  
     with engine.connect() as conn:
         event.listen(conn, 'before_cursor_execute', note)
         closing_slip.unsaid(conn, SID, harness.controller.terminals[-1]['turn'], 'Said.')
-        speech._stands_there(conn, SID, SID, 'It is 42.')
         event.remove(conn, 'before_cursor_execute', note)
         for statement, parameters in asked:
             if statement.lstrip().upper().startswith(('SELECT', 'WITH')):
