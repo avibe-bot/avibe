@@ -160,12 +160,16 @@ export function isUnshownInput(message: Partial<Pick<WorkbenchMessage, 'source' 
 //  - an unresolved one (source deleted, or a pre-enrichment live row) falls back to
 //    the SELF-CONTAINED "From agent" (chat.source.harness) — still source semantics,
 //    never the mechanism-flavored "Automated" that read as system-triggered.
+//  - What a Session waited for has come: nobody else wrote it, so it reads as the plan the
+//    Agent made itself (chat.source.ownPlan) or as a reminder of the system's (chat.source.reminder).
 //  - Task / Watch / Webhook keep their own self-contained labels.
 //  - a Retry the person pressed has none (null): its text ("Retried") stands alone.
 // Pure so the branch is unit-tested alongside chatTriggerLink.
 export function harnessChipLabelKey(message: TriggerFields): TranslationKey | null {
   if (message.source === 'harness' && message.source_session_id) return 'chat.source.from';
   if (isVaultCallback(message)) return 'chat.source.vault';
+  if (message.metadata?.matter === 'plan') return 'chat.source.ownPlan';
+  if (message.metadata?.matter === 'note') return 'chat.source.reminder';
   const kind = message.author_name;
   if (kind === 'retry') return null;
   if (kind === 'show_intent') return 'chat.source.showIntent';

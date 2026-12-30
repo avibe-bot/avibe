@@ -596,6 +596,34 @@ def test_agent_run_provenance_hides_inaccessible_source_session(isolated_state):
     assert local_message["source_session_title"] == "Hidden Source"
 
 
+def test_news_of_a_matter_says_whether_it_is_the_agents_own_plan(isolated_state):
+    from core.handlers.matter_news import ACTOR
+
+    engine = create_sqlite_engine()
+    rows = {
+        "plan": {"kind": "answered", "written_at": "2026-12-30T09:59:47+00:00"},
+        "note": {"kind": "his", "waits": [{"name": "colour", "address": "ses_target/3"}]},
+    }
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn)
+        _seed_session(conn, scope_id, "ses_target")
+        for name, matter in rows.items():
+            _insert_agent_run(conn, f"exec_{name}", session_id="ses_target", source_kind="callback", source_actor=ACTOR)
+            conn.execute(agent_runs.update().where(agent_runs.c.id == f"exec_{name}").values(metadata_json=json.dumps({"matter": matter})))
+            _insert_harness_msg(
+                conn, scope_id, "ses_target", author_name="agent_run", native_message_id=f"agent_run:exec_{name}",
+                msg_id=f"msg_{name}", created_at="2026-12-30T10:00:00Z",
+            )
+
+    with engine.connect() as conn:
+        result = messages_service.list_session_messages(conn, session_id="ses_target")
+
+    by_id = {row["id"]: row for row in result["messages"]}
+    for name in rows:
+        assert by_id[f"msg_{name}"]["metadata"]["matter"] == name
+        assert "source_session_id" not in by_id[f"msg_{name}"]
+
+
 def test_vault_callback_message_provenance_enrichment(isolated_state):
     engine = create_sqlite_engine()
     with engine.begin() as conn:
