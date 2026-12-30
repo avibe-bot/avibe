@@ -779,6 +779,29 @@ def _run_restart_job(
             # Registered before dispatch; the stop executor joins even if UI
             # stop raises. Only successful service publication transfers ownership.
             stack.callback(prewarm.abort)
+        if validated_offline_action is None and trigger != "upgrade" and old_pid:
+            from vibe.internal_client import managed_restart_drain_sync
+
+            drain_started_at = time.monotonic()
+            drained = managed_restart_drain_sync("prepare", job_id, expected_pid=old_pid)
+            mark_duration("online_drain_seconds", drain_started_at)
+            if drained is not None:
+                # The service may have received prepare without replying.
+                # Withdraw only if the ordinary restart itself fails.
+                def withdraw_drain() -> None:
+                    if payload["state"] != RestartState.SUCCEEDED.value:
+                        managed_restart_drain_sync("abort", job_id, expected_pid=old_pid)
+
+                stack.callback(withdraw_drain)
+            if not drained:
+                write("restart handoff not confirmed")
+                # The fallback may replace a hung service, but does not grant
+                # permission to stop a different Controller that took over.
+                holder_pid = None
+                with contextlib.suppress(OSError):
+                    holder_pid = runtime.service_lock_holder_pid()
+                if holder_pid is not None and holder_pid != old_pid:
+                    return fail("service owner changed before ordinary restart", 3, started_at=restart_started_at)
         write("stopping UI and service" if restart_ui else "stopping service (Web UI kept running)")
         stop_runtime_started_at = time.monotonic()
         try:
