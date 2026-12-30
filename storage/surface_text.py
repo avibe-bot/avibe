@@ -81,6 +81,19 @@ def _origin(conn, row) -> tuple[str, str] | None:
     return (sid, rid) if saved == original else None
 
 
+def is_original_hardware_input(conn, row, session_id: str) -> bool:
+    """Classify a delivered input using the original reservation, never display metadata."""
+    if row["session_id"] != session_id:
+        return False
+    event = deliveries.initial_delivery_event(row)
+    context = event.get("context") if event.get("kind") == "admission" else None
+    fact = context.get(FACT) if isinstance(context, dict) else None
+    return (isinstance(fact, dict) and fact.get("kind") == fact.get("origin") == "voice_hardware"
+            and fact.get("policy") == "can_act"
+            and all(isinstance(fact.get(k), str) and fact[k] for k in ("surface_id", "request_id", "launch_id"))
+            and not deliveries.turn_carry(row) and _origin(conn, row) is not None)
+
+
 def _current_delivery(conn, original):
     """Follow only the existing carry owner's deterministic, attested successor."""
     row = original

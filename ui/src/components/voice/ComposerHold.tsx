@@ -370,9 +370,14 @@ export function ComposerHoldSurface({
   );
 }
 
-/** The ring a mouse press fills, from the gesture's ring delay to its hold. */
+/** How far the ring closes before the microphone is open. A full one says "speak now", and words spoken then were
+ *  lost with a slow device (Product, 2026-12-30): the card takes the ring's place at the moment it opens. */
+const RING_BEFORE_MIC = 0.9;
+
+/** The ring a mouse press fills, from the gesture's ring delay to its hold. It stands until the microphone is open. */
 export function PressRing({ progress, durationMs }: { progress: number; durationMs?: number | null }) {
   const circumference = 2 * Math.PI * 15;
+  const gap = circumference * (1 - RING_BEFORE_MIC);
   const animated = durationMs != null && durationMs > 0 && progress < 1;
   return (
     <span
@@ -389,9 +394,12 @@ export function PressRing({ progress, durationMs }: { progress: number; duration
           strokeWidth="3"
           strokeLinecap="round"
           className={animated ? 'stroke-mint voice-press-ring-fill' : 'stroke-mint'}
-          strokeDasharray={animated ? circumference : `${circumference * Math.min(1, Math.max(0, progress))} ${circumference}`}
+          strokeDasharray={animated ? circumference : `${circumference * RING_BEFORE_MIC * Math.min(1, Math.max(0, progress))} ${circumference}`}
+          // Where the animation ends, and where the ring stands when motion is reduced.
+          strokeDashoffset={animated ? gap : undefined}
           style={animated ? ({
             '--voice-press-ring-circumference': String(circumference),
+            '--voice-press-ring-gap': String(gap),
             '--voice-press-ring-duration': `${durationMs}ms`,
           } as CSSProperties) : undefined}
         />

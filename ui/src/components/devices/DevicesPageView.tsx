@@ -374,7 +374,9 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
             <span className="flex w-9 shrink-0 justify-center pt-0.5 text-destructive-ink [&_svg]:size-4"><TriangleAlert /></span>
             <div className="min-w-0 flex-1">
               <div className="text-[13px] font-medium text-foreground">{t('devices.reach.held.damagedLead')}</div>
-              <p className="mt-0.5 max-w-2xl text-pretty text-[12px] leading-relaxed text-muted">{t('devices.reach.held.damagedBody')}</p>
+              <p className="mt-0.5 max-w-2xl text-pretty text-[12px] leading-relaxed text-muted">
+                {t(reach.organization ? 'devices.reach.held.damagedBodyOrganization' : 'devices.reach.held.damagedBody')}
+              </p>
             </div>
           </div>
           <div className="shrink-0 max-md:pl-[50px]">

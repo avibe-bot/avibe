@@ -163,7 +163,7 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
 ])
 async def test_who_asked_and_was_told_nothing_is_asked_about_once(engine, slip, tmp_path, published, how, said, final, comes_back, switched_on):  # noqa: F811
     """With the switch of the slip and without it. Then what looks like one is an answer: this Session never wrote any, and an
-    end without words says that there is nothing to say."""
+    end without words says that there is nothing to say. Here it answers the line with words again, so he is shown the first ones."""
     comes_back = comes_back is True or comes_back == 'slip' and switched_on
     with engine.begin() as conn:
         turn_speech.set_slip(conn, switched_on)
@@ -183,10 +183,11 @@ async def test_who_asked_and_was_told_nothing_is_asked_about_once(engine, slip, 
     if comes_back:
         assert _is_the_line(_inputs(harness)[-1])
     [terminal] = harness.controller.terminals
-    assert not terminal['is_error'] and not harness.rows('result') and not harness.rows('notify') and not harness.rows('error')
-    # Neither the words nor the line stand in the chat, on the page or in any event.
-    assert final in ('', '{}') or final not in repr(published)
-    assert 'nobody reads' not in repr(published)
+    assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('error')
+    words = closing_slip.last_words(final, slip=True) if switched_on else final
+    assert [row['content_text'] for row in harness.rows('result')] == ([words or 'I said it is 42.'] if comes_back else [])
+    # Neither a slip nor the line stands in the chat, on the page or in any event.
+    assert not (switched_on and '"doing"' in repr(published)) and 'nobody reads' not in repr(published)
 
 
 def test_the_look_for_an_answer_on_a_page_goes_by_the_page(engine):  # noqa: F811
@@ -416,7 +417,8 @@ async def test_who_was_told_costs_no_writers_lock(engine, speech_partner, tmp_pa
 @pytest.mark.parametrize('continuable', [False, True])
 @pytest.mark.parametrize('kind', ['server', 'rate_limit', 'overloaded', 'network', 'overflow', 'authentication', 'quota_exceeded', 'invalid_request'])
 async def test_what_becomes_of_that_one_request_is_no_failure(engine, slip, tmp_path, published, kind, continuable):  # noqa: F811
-    """The work was done. It is asked once: no notice, no Retry, no wait for the quota, and never the work a second time."""
+    """The work was done, and he is shown what it had said. It is asked once: no notice, no Retry, no wait for the quota, and never the
+    work a second time."""
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))]] + [
         [ProviderError(kind, 'refused', kind in {'rate_limit', 'overloaded', 'network', 'server'}, retry_after_s=90, continuable=continuable)] for _ in range(6)], session_id=SID)
     request = harness.request('What is it?', **ASKED)
@@ -424,7 +426,7 @@ async def test_what_becomes_of_that_one_request_is_no_failure(engine, slip, tmp_
     assert len(harness.provider.requests) == 2
     [terminal] = harness.controller.terminals
     assert not terminal['is_error'], terminal
-    assert not harness.rows('notify') and not harness.rows('error') and not harness.rows('result')
+    assert not harness.rows('notify') and not harness.rows('error') and [row['content_text'] for row in harness.rows('result')] == ['It is 42.']
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE author_name=?", (closing_slip.NET,)).scalar() == 1
         assert json.loads(message_deliveries.get_turn(conn, _turn(request.context))['terminal_evidence_json'] or '{}').get('speaks_by_send') is True
@@ -1057,15 +1059,17 @@ async def test_a_restart_after_the_work_was_done_ends_the_turn(engine, slip, tmp
     await asyncio.wait_for(harness.agent.handle_message(request), 20)
     assert len(harness.provider.requests) == asked
     [terminal] = harness.controller.terminals
-    assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('result') and not harness.rows('error')
+    assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('error')
+    assert [row['content_text'] for row in harness.rows('result')] == ([] if died == 'the final was there' else ['It is 42.'])
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the quote'
     assert _kept(engine) == [{}]
 
 
-@pytest.mark.parametrize('net', [True, False])
+@pytest.mark.parametrize('net', [True, False, 'words'])
 async def test_killed_at_any_write_nothing_is_lost_and_nothing_counts_twice(engine, slip, tmp_path, monkeypatch, net):  # noqa: F811
-    """The gate deputy's scene: a picture of the database at every commit of the Turn, and a new process that goes on from each."""
+    """The gate deputy's scene: a picture of the database at every commit of the Turn, and a new process that goes on from each.
+    ``words``: it answers the line with words too, and he is shown the first ones, once, wherever it died."""
     import shutil
     import sqlite3
 
@@ -1088,7 +1092,7 @@ async def test_killed_at_any_write_nothing_is_lost_and_nothing_counts_twice(engi
         said = [''.join(getattr(block, 'text', '') for block in message.content) if isinstance(message, UserMessage) else None for message in request.messages]
         after = request.messages[max(n for n, words in enumerate(said) if words is not None and 'nobody reads' not in words) + 1:]
         if any(isinstance(message, UserMessage) for message in after):
-            yield Done(assistant(last))
+            yield Done(assistant(f'I said so.\n{last}' if net == 'words' else last))
         elif any(isinstance(message, ToolResultMessage) for message in after):
             yield Done(assistant('It is 42.' if net else last))
         else:
@@ -1134,7 +1138,9 @@ async def test_killed_at_any_write_nothing_is_lost_and_nothing_counts_twice(engi
             lines = conn.exec_driver_sql('SELECT count(*) FROM messages WHERE author_name = ?', (closing_slip.NET,)).scalar()
         [terminal] = again.controller.terminals
         assert [json.loads(each)['words'] for each in news] == ['free'], number  # Whoever waits is told once, wherever it died.
-        assert not terminal['is_error'] and not again.rows('notify') and not again.rows('result') and lines == int(net), number
+        assert not terminal['is_error'] and not again.rows('notify') and lines == bool(net), number
+        # A step that never came to its end has chosen no silence.
+        assert [row['content_text'] for row in again.rows('result')] == (['It is 42.'] if net == 'words' or net and (held, waits) == ([], []) else []), number
         # Between the line and its answer the Turn ends with what was there: the second slip was never written.
         assert (held, waits) == (['quote'], ['b']) or (net and (held, waits) == ([], []) and not again.provider.requests), (number, held, waits)
         context.platform_specific.pop('vibey_resume', None)

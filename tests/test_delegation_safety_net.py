@@ -2186,3 +2186,50 @@ async def test_a_matter_that_ends_is_the_word_back_to_the_letter_it_began_with(h
     assert _pair(h)["state"] == ("answered" if settles else "open")
     h.lane._notify(pair)
     assert len(_notices(h)) == (not settles)
+
+
+def test_scan_reuses_prefetched_rows_and_deduplicates_shared_recipient_probes(harness):
+    """Scanning open pairs with shared recipients reuses prefetched joins and a single-snapshot cache."""
+    from sqlalchemy import event
+    from storage.session_delegations import eligible_pair
+
+    h = harness
+    # Seed 4 open pairs pointing at 2 shared recipients (sesB held by active watch, sesC idle).
+    # sesA -> sesB, sesD -> sesB, ses_main -> sesB (all held by sesB's watch), sesA -> sesC (eligible).
+    for sender in ("sesA", "sesD", "ses_main"):
+        _accept(h, _send(h, sender=sender, recipient="sesB"))
+    _accept(h, _send(h, sender="sesA", recipient="sesC"))
+    future = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    with h.engine.begin() as conn:
+        conn.execute(run_definitions.insert().values(
+            id="w_hold_sesb", name="Hold sesB", definition_type="watch", session_id="sesB",
+            enabled=1, metadata_json="{}", created_at=future,
+            updated_at=future,
+        ))
+
+    # Measure uncached baseline query count and exact expected held flags.
+    uncached_reads: list[str] = []
+    event.listen(h.engine, "before_cursor_execute", lambda _c, _cu, s, *_: uncached_reads.append(s) if s.startswith("SELECT") else None)
+    with h.engine.connect() as conn:
+        raw_rows = list(conn.execute(candidate_query(limit=32)).mappings())
+        expected = {
+            str(row["run_id"]): eligible_pair(conn, {col.name: row[col.name] for col in session_delegations.c}) is None
+            for row in raw_rows
+        }
+
+    scan_reads: list[str] = []
+    listener = lambda _c, _cu, s, *_: scan_reads.append(s) if s.startswith("SELECT") else None
+    event.listen(h.engine, "before_cursor_execute", listener)
+    try:
+        items, has_more = h.lane.scan(limit=32, occupied=frozenset(), cursor=None)
+    finally:
+        event.remove(h.engine, "before_cursor_execute", listener)
+
+    assert not has_more and len(items) == 4
+    assert {item.partition_key: item.cursor_only for item in items} == expected
+    assert sum(1 for item in items if not item.cursor_only) == 1
+    # Prefetched candidate_query + 1 batched agent_sessions status lookup + shared _goes_on memo
+    # must eliminate all redundant per-row re-queries and cut total SELECTs by >50%.
+    assert len(scan_reads) * 2 < len(uncached_reads), (len(scan_reads), len(uncached_reads))
+    assert sum(1 for sql in scan_reads if "FROM session_delegations" in sql) == 2  # candidate_query + sesC open children
+    assert sum(1 for sql in scan_reads if "FROM agent_sessions" in sql) == 1  # single batched status prefetch

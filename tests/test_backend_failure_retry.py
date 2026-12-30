@@ -139,6 +139,9 @@ def _restart_failure_notice(tmp_path, *, backend, delivery="ready", before_resta
     """Recover an accepted Turn through the real notice dispatcher and storage."""
     cut = _accepted_turn(tmp_path, backend=backend, delivery=delivery, jobs=jobs)
     manager, engine, session_id = cut.manager, cut.engine, cut.session_id
+    if backend == "claude":
+        with engine.begin() as conn:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(native_session_id="bound"))
     _restart(cut, before_restart)
     assert cut.starts == []
     if delivery != "ready":
@@ -215,6 +218,23 @@ def test_restart_notice_retries_through_web_and_controller(isolated_state, tmp_p
         reloaded = messages_service.get_message(conn, notice["id"])
     assert reloaded["text"] == notice["text"]
     assert reloaded["content"]["failure_retry"]["state"] == "accepted"
+
+
+def test_restart_without_claude_conversation_cannot_continue(isolated_state, tmp_path):
+    """MESSAGE-DELIVERY-030: restart before the Session bind left no resume target."""
+    from core.backend_failure_retry import notice_retryable
+    from vibe import ui_server
+
+    cut = _accepted_turn(tmp_path, backend="claude")
+    _restart(cut)
+    notice, = _notices(cut.engine, cut.session_id)
+    assert not notice_retryable(notice)
+    client = ui_server.app.test_client()
+    with patch("vibe.internal_client.dispatch_async", AsyncMock()) as dispatch:
+        response = client.post(f"/api/sessions/{cut.session_id}/messages", headers=csrf_headers(client),
+                               json={"retry_for": notice["id"]})
+    assert response.status_code == 409
+    dispatch.assert_not_awaited()
 
 
 def _request_stop(engine, _session_id, turn_id):
@@ -958,6 +978,8 @@ def test_restart_notice_keeps_retry_boundary_guards(isolated_state, tmp_path, ch
 def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None):
     scope_id, session_id = _make_session(tmp_path, agent_backend=backend)
     with create_sqlite_engine().begin() as conn:
+        if backend == "claude" and not not_written:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(native_session_id="bound"))
         notice, turn, inputs = seed_failed_notice(
             conn,
             session_id=session_id,
@@ -965,6 +987,7 @@ def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None
             backend=backend,
             not_written=not_written,
             content=content,
+            claude_resume="bound" if backend == "claude" and not not_written else None,
         )
     return session_id, notice, turn, inputs
 
@@ -1907,12 +1930,17 @@ def _workspace_notice_for(notice, *, run_id=None):
         )
 
 
-def test_workspace_notice_names_its_session_and_retries_there(isolated_state, tmp_path):
+@pytest.mark.parametrize("backend", ["codex", "claude"])
+def test_workspace_notice_names_its_session_and_retries_there(isolated_state, tmp_path, backend):
     """Owner, 11-18: a 工作区通知 error opens its Session and retries it, through the chat page's retry."""
     from vibe.ui_server import app
 
-    session_id, notice, _turn, _inputs = _retry_notice(tmp_path)
+    session_id, notice, _turn, _inputs = _retry_notice(tmp_path, backend=backend)
     workspace_notice = _workspace_notice_for(notice)
+    if backend == "claude":
+        # A workspace report names the Turn, but has no live-client proof of its own.
+        assert workspace_notice["content"]["failure_source"] == {"session_id": session_id, "retry": False}
+        return
     # The live ``message.new`` payload names it too, not only a later read.
     assert workspace_notice["content"]["failure_source"] == {"session_id": session_id, "retry": True}
     with create_sqlite_engine().connect() as conn:

@@ -61,6 +61,13 @@
           mode = null;
         }
 
+        // Paint app windows while the stylesheet is still in flight. Once loaded,
+        // the live theme token takes over, including later theme changes.
+        if (/^\/apps\//i.test(window.location.pathname)) {
+          var light = mode === "light" || (mode !== "dark" && window.matchMedia("(prefers-color-scheme: light)").matches);
+          document.documentElement.style.backgroundColor = "var(--color-background, " + (light ? "#f4f6fb" : "#080812") + ")";
+        }
+
         if (mode === "light" || mode === "dark") {
           document.documentElement.setAttribute("data-theme", mode);
         }

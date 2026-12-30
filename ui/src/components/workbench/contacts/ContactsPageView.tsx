@@ -5,11 +5,11 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Ban, BookUser, Mail } from 'lucide-react';
-import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import { WorkbenchPageHeader } from '@/components/workbench/WorkbenchPageHeader';
+import { WorkbenchSplitShell } from '@/components/workbench/WorkbenchSplitShell';
 
 import { ContactAvatar } from './ContactAvatar';
 import type { PartnerListRowModel, WaitsRowModel } from './contactsModel';
@@ -85,6 +85,10 @@ export interface ContactsPageViewProps {
   onNavigate?: (href: string) => void;
   /** Reports whether a pointer or touch is currently on the partners list so its order holds still. */
   onPartnersPointerHoldChange?: (held: boolean) => void;
+  /** Split-scroll coordination props supplied by the routed page container. */
+  isDesktop?: boolean;
+  historyKey?: string;
+  detailKey?: string | null;
 }
 
 export function ContactsPageView({
@@ -115,6 +119,9 @@ export function ContactsPageView({
   onSelectBlocked,
   onNavigate,
   onPartnersPointerHoldChange,
+  isDesktop,
+  historyKey,
+  detailKey = null,
 }: ContactsPageViewProps) {
   const { t } = useTranslation();
   const mouseInsideRef = useRef(false);
@@ -173,28 +180,24 @@ export function ContactsPageView({
     <p className="px-1 pt-1 text-xs leading-relaxed text-muted">{inviteHint}</p>
   ) : null;
 
-  return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 py-2 md:max-w-5xl md:gap-6">
-      {topStrip && !detailOpen ? topStrip : null}
+  const header = (
+    <div
+      data-contacts-title=""
+      tabIndex={-1}
+      className="rounded outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <WorkbenchPageHeader
+        icon={<BookUser className="size-5" />}
+        title={t('contacts.title')}
+        subtitle={headerState}
+        accent="mint"
+        actions={headerActions}
+      />
+    </div>
+  );
 
-      {/* The title spans the page; the list and what is open beside it begin level under it (as on 智能). */}
-      <div
-        data-contacts-title=""
-        tabIndex={-1}
-        className={clsx('rounded outline-none focus-visible:ring-2 focus-visible:ring-ring', detailOpen && 'max-md:hidden')}
-      >
-        <WorkbenchPageHeader
-          icon={<BookUser className="size-5" />}
-          title={t('contacts.title')}
-          subtitle={headerState}
-          accent="mint"
-          actions={headerActions}
-        />
-      </div>
-
-      <div className="flex flex-col gap-5 md:grid md:grid-cols-2 md:items-start md:gap-10">
-        <div className={clsx('flex min-w-0 flex-col gap-5', detailOpen && 'max-md:hidden')}>
-
+  const list = (
+    <>
           {/* The door to the letters stands before the people, where one sees it on opening the page. */}
           {mailRow ? (
             <ContactsGroup>
@@ -390,14 +393,23 @@ export function ContactsPageView({
               ) : null}
             </ContactsGroup>
           ) : null}
-        </div>
+    </>
+  );
 
-        {detail ? (
-          <aside className={clsx('min-w-0', !detailOpen && 'max-md:hidden')}>
-            {detail}
-          </aside>
-        ) : null}
-      </div>
-    </div>
+  return (
+    <WorkbenchSplitShell
+      splitAt="md"
+      columns="equal"
+      maxWidth="5xl"
+      headerGap="1.25rem"
+      isSplit={isDesktop}
+      topStrip={topStrip}
+      header={header}
+      list={list}
+      detail={detail}
+      detailOpen={detailOpen}
+      historyKey={historyKey}
+      detailKey={detailKey ?? selectedHandle ?? selectedOutsideKey ?? null}
+    />
   );
 }

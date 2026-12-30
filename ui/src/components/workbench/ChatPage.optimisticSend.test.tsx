@@ -1491,6 +1491,26 @@ describe('ChatPage send while the agent is busy', () => {
     expect(transcriptRowsOf('sent before empty 202')[0]?.getAttribute('aria-busy')).toBeNull();
   });
 
+  // Its answer shows the send alone. The Turn took it with the one before it, as one message.
+  it.each(['stream', 'read'])('does not take a claimed answer for the message it becomes (%s)', async (by) => {
+    await seededChat();
+    const tail = deferred<{ messages: WorkbenchMessage[]; next_after_id: string | null }>();
+    mocks.api.listSessionMessages.mockReturnValue(tail.promise);
+    const { post, result } = send('second of two');
+    await act(async () => post.reply.resolve(Response.json(serverRow(post, 'd2', { state: 'claimed', queued: false } as never), { status: 202 })));
+    await act(async () => result);
+    expect(transcriptRowsOf('second of two')).toHaveLength(1);
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+
+    const merged = message('d1', 'first and second', {
+      type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'c1', merged_delivery_ids: ['d1', 'd2'] },
+    });
+    if (by === 'stream') act(() => mocks.events!.onMessageNew(merged));
+    await act(async () => tail.resolve({ messages: [message('m1', 'cached answer'), merged], next_after_id: null }));
+    expect(screen.getAllByText('first and second')).toHaveLength(1);
+    expect(screen.queryByText('second of two')).toBeNull();
+  });
+
   it('never replaces an already-streamed user row with an empty 202 POST answer', async () => {
     await seededChat();
     const tailRead = deferred<{ messages: WorkbenchMessage[]; next_after_id: string | null }>();

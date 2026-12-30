@@ -4,8 +4,8 @@
 // The version beside a name is that instance's own: on another computer's instance
 // it is that instance's version, not this computer's app's (ui/design:
 // update/instance-and-app). On the desktop app the row sits below a line across
-// the whole sidebar, and neither 28 px button has a fill until the pointer is on
-// it (Max, 2026-11-22 12:51, 13:00). The instance's reads from the left: the
+// the whole sidebar, and neither button has a fill until the pointer is on it (Max,
+// 2026-11-22 12:51, 13:00); the version chip has the Web's size (owner, 2026-12-30). The instance's reads from the left: the
 // status dot, 10 px from the button's left, top and bottom edges (13:15), then the
 // name. One click on it opens the Instances page (owner, 2026-11-28; the page:
 // ui/design: desktop/instances/instances-*, current-shared-*): no menu in between,

@@ -105,7 +105,7 @@ export function RebindRow({ state, canReset, needsBrowser, open, actions }: {
             <KeptTail text={t('devices.rebind.damagedReason')} />
           </p>
           <p className="mt-1 max-w-3xl text-pretty text-[11px] leading-relaxed text-foreground">
-            <KeptTail text={t('devices.rebind.damagedBeforeAction')} />
+            <KeptTail text={t(state.organization ? 'devices.reach.held.damagedBodyOrganization' : 'devices.rebind.damagedBeforeAction')} />
           </p>
           {state.refusal && <Line tone="warning">{rebindRefusalText(t, state.refusal)}</Line>}
         </>
@@ -261,7 +261,7 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
           />
           <p className="text-[13px] font-medium leading-relaxed text-foreground"><KeptTail fill text={t('devices.rebind.asNewLocal.untouched')} /></p>
           <p className="rounded-lg bg-field/60 px-3.5 py-2.5 text-[12px] leading-relaxed text-muted">
-            <KeptTail fill text={t('devices.rebind.asNewLocal.next')} />
+            <KeptTail fill text={t(dialog.damaged && dialog.organization ? 'devices.rebind.asNewLocal.nextOrganization' : 'devices.rebind.asNewLocal.next')} />
           </p>
           <DialogFooter>
             <Button variant="ghost" disabled={busy} onClick={actions.onRebindClose}>{t('common.cancel')}</Button>

@@ -259,7 +259,7 @@ _TERMINAL_RESULT_LATCH_KEY = "_avibe_terminal_result_latch"
 # silently omitted (Codex P1 #3338692433).
 _FLUSH_REBUILT_KEYS = frozenset(
     {"platform", "is_dm", "workbench_session_id", "agent_session_id", "agent_session_target", "turn_token",
-     "delivery_source", "harness_members", "harness_late_warning"}
+     "delivery_source", "harness_members", "harness_late_warning", "original_hardware_input"}
 )
 _EXECUTION_ROUTING_KEYS = _FLUSH_REBUILT_KEYS | frozenset(
     {
@@ -1986,11 +1986,15 @@ class SessionTurnManager:
         prepare = getattr(handler, "prepare_input_metadata", None)
         if not callable(prepare) or not inspect.iscoroutinefunction(prepare):
             return None
-        context = self._delivery_context(str(deliveries[0]["session_id"]))
-        payload = self._hydrate_delivery_batch_context(context, deliveries)
-        scheduled = payload.get("source") == "harness"
-        if scheduled:
-            self._restore_scheduled_dispatch_context(context, deliveries[0])
+        def hydrate():
+            context = self._delivery_context(str(deliveries[0]["session_id"]))
+            payload = self._hydrate_delivery_batch_context(context, deliveries)
+            scheduled = payload.get("source") == "harness"
+            if scheduled:
+                self._restore_scheduled_dispatch_context(context, deliveries[0])
+            return context, scheduled
+
+        context, scheduled = await self._run_off_loop(hydrate)
         return await prepare(context, human=not scheduled)
 
     def _restore_scheduled_dispatch_context(
@@ -4280,6 +4284,17 @@ class SessionTurnManager:
             leader = deliveries[0]
             leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
             target_sid = receiver_session_id or str(leader["session_id"])
+            # Recovery can hydrate one leader for an already materialized batch. The
+            # Message retains its members; never label their combined words as a device question.
+            context.platform_specific.pop("original_hardware_input", None)
+            surface = context.platform_specific["delivery_admission_context"].get("surface_request")
+            if (len(deliveries) == 1 and first.get("source") == "user"
+                    and isinstance(surface, dict) and surface.get("origin") == "voice_hardware"
+                    and not (first.get("metadata") or {}).get("merged_delivery_ids")):
+                from storage.surface_text import is_original_hardware_input
+
+                if is_original_hardware_input(conn, leader, target_sid):
+                    context.platform_specific["original_hardware_input"] = True
             if leader_turn_id:
                 try:
                     from storage import turn_speech
@@ -4553,13 +4568,19 @@ class SessionTurnManager:
 
             refs = [(delivery_store.delivery_payload(row).get("content") or {}).get("attachments") or []
                     for row in deliveries]
-            with self._sqlite_engine().connect() as conn:
-                specs = [file for row, items in zip(deliveries, refs)
-                         for file in resolve_delivery_attachments(conn, row, items)]
-            files = tuple(file_attachments_from_specs(specs) or ())
-            # Never accept the text while silently losing one of its attachments.
-            # Resolve only session-bound tokens, never caller-supplied local paths.
-            if len(files) != sum(map(len, refs)) or any(not Path(file.local_path).is_file() for file in files):
+
+            def resolve_files():
+                with self._sqlite_engine().connect() as conn:
+                    specs = [file for row, items in zip(deliveries, refs)
+                             for file in resolve_delivery_attachments(conn, row, items)]
+                files = tuple(file_attachments_from_specs(specs) or ())
+                # Never accept the text while silently losing one of its attachments.
+                if len(files) != sum(map(len, refs)) or any(not Path(file.local_path).is_file() for file in files):
+                    return None
+                return files
+
+            files = await self._run_off_loop(resolve_files) if any(refs) else ()
+            if files is None:
                 return await self._finish_steer(
                     delivery_id,
                     steer_result(SteerOutcome.REFUSED, reason="attachments_unavailable"),
@@ -4745,6 +4766,13 @@ class SessionTurnManager:
             return await self._run_off_loop(_bind_observed_native)
         return turn, identity
 
+    async def _read_named_delivery(self, delivery_id: str) -> dict[str, Any] | None:
+        def read():
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.get_delivery(conn, delivery_id)
+
+        return await self._run_off_loop(read)
+
     async def deliver(
         self,
         request: DeliveryRequest,
@@ -4769,10 +4797,7 @@ class SessionTurnManager:
         if not content_present and request.content == "":
             request = replace(request, content=None)
         if request.priority == "p3" and not content_present:
-            delivery = None
-            if request.delivery_id:
-                with self._sqlite_engine().connect() as conn:
-                    delivery = delivery_store.get_delivery(conn, request.delivery_id)
+            delivery = await self._read_named_delivery(request.delivery_id) if request.delivery_id else None
             # submit() is a wake-up, not the producer of hidden retry provenance.
             # Neither its default user fields nor caller-supplied markers decide
             # whether an empty Delivery is an authorized continuation.
@@ -5291,8 +5316,7 @@ class SessionTurnManager:
             if request.delivery_id is not None:
                 # Acceptance drops dispatch_text. Redelivering a named input is
                 # a receipt lookup, not the separate empty-P1 Send now command.
-                with self._sqlite_engine().connect() as conn:
-                    existing = delivery_store.get_delivery(conn, request.delivery_id)
+                existing = await self._read_named_delivery(request.delivery_id)
                 if existing is None or existing["session_id"] != request.session_id:
                     raise ValueError("Delivery does not belong to the target Session")
                 return DeliveryResult(
@@ -5708,7 +5732,7 @@ class SessionTurnManager:
             rearm_caught_cancellation()
         if delivery["state"] == "claimed" and turn_id:
             await self._start_persisted_turn(turn_id, context=context)
-            live_result = self._reload_committed_delivery_result_best_effort(
+            live_result = await self._reload_committed_delivery_result_off_loop(
                 str(delivery["id"]),
                 attempted_turn_id=turn_id,
             )
@@ -7678,9 +7702,10 @@ class SessionTurnManager:
                 if shared_bot_inputs:
                     reserve_write_lock(conn)
                 latest = delivery_store.get_turn(conn, turn_id)
-                session_status = conn.execute(
-                    select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
-                ).scalar_one_or_none()
+                session = conn.execute(select(
+                    agent_sessions.c.status, agent_sessions.c.agent_backend, agent_sessions.c.native_session_id,
+                ).where(agent_sessions.c.id == session_id)).one_or_none()
+                session_status = session.status if session else None
                 fresh_deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
                 if (
                     latest is None
@@ -7697,6 +7722,17 @@ class SessionTurnManager:
                     for row in fresh_deliveries
                     if not self._has_resolvable_delivery_input(conn, row)
                 }
+                # Admission and launch can be separated by a restart. Check the actual
+                # resume target as well as the Session row before releasing a continuation.
+                for row in fresh_deliveries:
+                    native = (delivery_store.failure_retry_binding(row) or {}).get("claude_native")
+                    if native:
+                        from core.agent_session_context import resolve_context_agent_session_target
+
+                        target = resolve_context_agent_session_target(resolved) or {}
+                        if (not session or session.agent_backend != "claude" or resolved_backend != "claude"
+                                or session.native_session_id != native or target.get("native_session_id") != native):
+                            invalid.add(row["id"])
                 # Both the final routing context and the bound Turn must still
                 # support the Vibey retry input.
                 if str(latest["backend"]) != "vibey" or resolved_backend != "vibey":
@@ -14666,8 +14702,12 @@ class SessionTurnManager:
             scheduled_metadata[SCHEDULED_PROVENANCE_KEY] = capture_scheduled_provenance(
                 context
             )
-        with self._sqlite_engine().connect() as conn:
-            busy = delivery_store.active_turn(conn, session_id) is not None
+
+        def is_busy() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.active_turn(conn, session_id) is not None
+
+        busy = await self._run_off_loop(is_busy)
         source_value = "harness" if source == SOURCE_SCHEDULED else "user"
         delivery_id = str(spec.get("delivery_id") or "").strip() or None
         native_message_id = str(spec.get("native_message_id") or "").strip() or None

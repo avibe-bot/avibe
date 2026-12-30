@@ -9,10 +9,11 @@ Pillow or ffmpeg work.
 
 Both entry points degrade cleanly to ``None`` (caller serves the original
 file) whenever a derivative cannot be produced, is animated, is below the
-video size threshold, or is not strictly smaller than the original.
+video size threshold, or (except for browser-unreadable HEIC/HEIF/AVIF stills)
+is not strictly smaller than the original.
 Deterministic skips are recorded in a bounded LRU negative cache keyed by the
 same source-fingerprinted cache key so repeated Range / revalidation requests
-do not re-run Pillow or ffmpeg, while mutating the file auto-invalidates.
+do not re-run Pillow, sips, or ffmpeg, while mutating the file auto-invalidates.
 """
 
 from __future__ import annotations
@@ -27,9 +28,11 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,6 +43,7 @@ from config import paths
 from config.atomic_io import replace_snapshot
 from core.daemon_pool import DaemonPool
 from core.live_database_files import require_non_database_file
+from core.media_types import registered_image_formats
 from core.mobile_storage_boundary import is_mobile_private_path
 
 logger = logging.getLogger(__name__)
@@ -52,6 +56,53 @@ WEBP_THUMB_METHOD = 4
 # Cap decoded pixels well below Pillow's ~89M default decompression-bomb warning
 # threshold so a single hostile image cannot exhaust process memory.
 MAX_THUMB_IMAGE_PIXELS = 50_000_000
+
+# macOS system image converter used for HEIC/HEIF (and AVIF on older Pillow builds
+# lacking libavif), always confined inside /usr/bin/sandbox-exec with no network
+# and writes limited to a fresh per-conversion work directory.
+SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
+SIPS_BIN = "/usr/bin/sips"
+SIPS_TIMEOUT_SECONDS = 15
+MAX_CONCURRENT_SIPS_JOBS = 2
+# The picture may come from anybody. Whoever takes the decoder over reads that one file and nothing else of the user, starts
+# nothing, reaches nobody and writes only beside its result. HEVC itself is decoded by Apple's own service: without it, and
+# without shared surfaces, sips returns an empty picture and no error.
+_SIPS_SANDBOX_PROFILE = """(version 1)
+(allow default)
+(deny network*)
+(deny file-write*)
+(deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/folders") (subpath "/private/var/db")
+    (subpath "/private/var/root") (subpath "/private/tmp") (subpath "/private/var/tmp") (subpath "/private/var/log"))
+(allow file-read-metadata)
+(allow file-read* (literal (param "SRC")))
+(allow file-read* file-write* (subpath (param "WORK")) (literal "/dev/null"))
+(deny file-write-create (vnode-type SYMLINK))
+(deny process-exec*)
+(allow process-exec* (literal "/usr/bin/sips"))
+(deny process-fork)
+(deny signal (target others))
+(deny appleevent-send)
+(deny job-creation)
+(deny mach-register)
+(deny mach-lookup)
+(allow mach-lookup (global-name "com.apple.lsd.mapdb") (xpc-service-name "com.apple.coremedia.videodecoder"))
+(deny iokit-open)
+(allow iokit-open (iokit-user-client-class "IOSurfaceRootUserClient"))
+(deny ipc-posix-shm-write-create)
+(deny ipc-sysv*)
+"""
+
+# Formats that browsers in Lockdown Mode (or Chrome/Firefox for HEIC) cannot
+# render natively: keep their converted WebP even when larger than the original.
+_KEEP_LARGER_IMAGE_FORMATS: frozenset[str] = frozenset({"AVIF", "HEIC", "HEIF"})
+
+# ISO BMFF ftyp brands used to distinguish animated image sequences from still
+# HEIC/HEIF/AVIF pictures before invoking /usr/bin/sips.
+_ISO_BMFF_ANIMATED_BRANDS: frozenset[bytes] = frozenset({b"avis", b"hevc", b"hevx", b"hevm", b"hevs", b"msf1"})
+_ISO_BMFF_AVIF_BRANDS: frozenset[bytes] = frozenset({b"avif"})
+_ISO_BMFF_HEIC_BRANDS: frozenset[bytes] = frozenset({b"heic", b"heix", b"heim", b"heis", b"heif"})
+_SIPS_WIDTH_RE = re.compile(r"^\s*pixelWidth:\s*(\d+)\s*$", re.MULTILINE)
+_SIPS_HEIGHT_RE = re.compile(r"^\s*pixelHeight:\s*(\d+)\s*$", re.MULTILINE)
 
 # Videos at or below 4 MiB already start quickly without transcode overhead.
 VIDEO_PREVIEW_MIN_SOURCE_BYTES = 4 * 1024 * 1024
@@ -125,6 +176,7 @@ _KEY_LOCKS: dict[str, _KeyLockEntry] = {}
 _EVICTION_LOCK = threading.Lock()
 _PINNED_CACHE_FILES: dict[str, int] = {}
 _FFMPEG_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_FFMPEG_JOBS)
+_SIPS_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_SIPS_JOBS)
 _NEGATIVE_CACHE_LOCK = threading.Lock()
 _NEGATIVE_CACHE: OrderedDict[str, None] = OrderedDict()
 _WARMUP_LOCK = threading.Lock()
@@ -445,6 +497,268 @@ def _cleanup_path(path: Path | None) -> None:
         pass
 
 
+def _sniff_isobmff_image_kind(path: Path) -> str | None:
+    """Inspect the ISO BMFF ``ftyp`` box without decoding pixels.
+
+    Returns ``"animated"``, ``"avif"``, ``"heic"``, or ``None``.
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(512)
+    except OSError:
+        return None
+    if len(head) < 16 or head[4:8] != b"ftyp":
+        return None
+    box_size = int.from_bytes(head[0:4], "big")
+    if box_size == 1:
+        if len(head) < 24:
+            return None
+        box_size = int.from_bytes(head[8:16], "big")
+        if box_size < 24:
+            return None
+        brand_offset = 16
+    elif box_size == 0:
+        box_size = len(head)
+        brand_offset = 8
+    elif box_size < 16:
+        return None
+    else:
+        brand_offset = 8
+    if len(head) < brand_offset + 8:
+        return None
+    end = min(box_size, len(head))
+    major_brand = head[brand_offset : brand_offset + 4]
+    brands = {major_brand}
+    compat_start = brand_offset + 8
+    for pos in range(compat_start, end - 3, 4):
+        brands.add(head[pos : pos + 4])
+    if brands & _ISO_BMFF_ANIMATED_BRANDS:
+        return "animated"
+    if brands & _ISO_BMFF_AVIF_BRANDS:
+        return "avif"
+    if (brands & _ISO_BMFF_HEIC_BRANDS) or b"mif1" in brands:
+        return "heic"
+    return None
+
+
+def _sandboxed_sips_cmd(work_dir: str, source: str, *sips_args: str) -> list[str]:
+    return [
+        SANDBOX_EXEC_BIN,
+        "-D",
+        f"WORK={work_dir}",
+        "-D",
+        f"SRC={source}",
+        "-p",
+        _SIPS_SANDBOX_PROFILE,
+        SIPS_BIN,
+        *sips_args,
+    ]
+
+
+def _run_sips(cmd: list[str], *, work_dir: str, capture_stdout: bool = False) -> subprocess.CompletedProcess[bytes]:
+    """Run sandboxed ``/usr/bin/sips`` with no shell, a hard timeout, and guaranteed kill on expiry.
+
+    Nothing of this process's environment goes along: it may hold keys. ``TMPDIR`` points at ``work_dir``."""
+    proc = subprocess.Popen(
+        cmd,
+        env={"PATH": "/usr/bin:/bin", "HOME": work_dir, "TMPDIR": work_dir, "LC_ALL": "C.UTF-8"},
+        cwd=work_dir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+    )
+    try:
+        stdout, _ = proc.communicate(timeout=SIPS_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        proc.wait()
+        raise
+    except BaseException:
+        proc.kill()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        proc.wait()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout or b"", stderr=b"")
+
+
+def _parse_sips_dimensions(output: bytes) -> tuple[int, int] | None:
+    text = output.decode("utf-8", errors="replace")
+    w_match = _SIPS_WIDTH_RE.search(text)
+    h_match = _SIPS_HEIGHT_RE.search(text)
+    if not w_match or not h_match:
+        return None
+    width = int(w_match.group(1))
+    height = int(h_match.group(1))
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def _open_regular_file_nofollow(path: Path):
+    """Open ``path`` for reading without following symlinks or blocking on FIFOs.
+
+    Returns an open binary file object for a non-empty regular file, or ``None``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _decode_with_sips_to_png(
+    source_path: Path,
+    canonical: str,
+    expected_st: os.stat_result,
+    *,
+    require_canonical: bool,
+    bucket: int,
+    cache_dir: Path,
+    cache_key: str,
+    max_pixels: int,
+) -> tuple[Path | None, Path | None, bool]:
+    """Decode a still HEIC/AVIF source via sandboxed ``/usr/bin/sips`` into a private work dir.
+
+    Returns ``(png_path, work_dir, cache_negatively)``. Caller must always remove ``work_dir``
+    when non-``None``. Never invokes ``sips`` without ``/usr/bin/sandbox-exec``.
+    """
+    if sys.platform != "darwin":
+        return None, None, True
+    if not os.path.isfile(SANDBOX_EXEC_BIN) or not os.path.isfile(SIPS_BIN):
+        return None, None, False
+    # Canonical paths on macOS always begin with "/"; reject anything else so a
+    # leading "-" can never be interpreted by sips as an option flag.
+    if not os.path.isabs(canonical) or canonical.startswith("-"):
+        return None, None, False
+    resolved_dir = os.path.realpath(str(cache_dir))
+    if not os.path.isabs(resolved_dir) or resolved_dir.startswith("-"):
+        return None, None, False
+
+    work_dir: Path | None = None
+    try:
+        raw_work = tempfile.mkdtemp(prefix=f".{cache_key}.", suffix=".tmp.d", dir=resolved_dir)
+        if os.name != "nt":
+            os.chmod(raw_work, 0o700)
+        work_dir_str = os.path.realpath(raw_work)
+        work_dir = Path(work_dir_str)
+        sips_out = work_dir / "out.png"
+
+        with _SIPS_SEMAPHORE:
+            if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
+                return None, None, False
+            probe = _run_sips(
+                _sandboxed_sips_cmd(work_dir_str, canonical, "-g", "pixelWidth", "-g", "pixelHeight", canonical),
+                work_dir=work_dir_str,
+                capture_stdout=True,
+            )
+            if probe.returncode != 0:
+                logger.debug("media_derivatives: sandboxed sips probe failed (rc=%s) for %s", probe.returncode, canonical)
+                return None, None, True
+            dims = _parse_sips_dimensions(probe.stdout)
+            if dims is None:
+                return None, None, True
+            width, height = dims
+            if width * height > max_pixels:
+                return None, None, True
+
+            sips_args: list[str] = []
+            # sips -Z upscales smaller images, so only downsample when needed.
+            if max(width, height) > bucket:
+                sips_args.extend(["-Z", str(bucket)])
+            sips_args.extend(["-s", "format", "png", "--out", str(sips_out), canonical])
+
+            if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
+                return None, None, False
+            completed = _run_sips(
+                _sandboxed_sips_cmd(work_dir_str, canonical, *sips_args),
+                work_dir=work_dir_str,
+                capture_stdout=False,
+            )
+        if completed.returncode != 0:
+            logger.debug("media_derivatives: sandboxed sips convert failed (rc=%s) for %s", completed.returncode, canonical)
+            return None, None, True
+        try:
+            out_st = os.lstat(sips_out)
+        except OSError:
+            return None, None, True
+        if not stat.S_ISREG(out_st.st_mode) or out_st.st_size <= 0:
+            return None, None, True
+        out_dir = work_dir
+        work_dir = None
+        return sips_out, out_dir, False
+    except UnsafeMediaSourceError:
+        raise
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        logger.debug("media_derivatives: sandboxed sips decode skipped for %s", canonical, exc_info=True)
+        return None, None, False
+    finally:
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _encode_pillow_image_to_webp(
+    img: Image.Image,
+    *,
+    bucket: int,
+    cache_dir: Path,
+    cache_key: str,
+) -> Path:
+    transposed = ImageOps.exif_transpose(img)
+    converted: Image.Image | None = None
+    tmp_path: Path | None = None
+    try:
+        work = transposed
+        if work.mode not in ("RGB", "RGBA"):
+            converted = work.convert("RGBA" if work.has_transparency_data else "RGB")
+            work = converted
+        work.thumbnail((bucket, bucket), Image.Resampling.LANCZOS)
+
+        fd, raw_tmp = tempfile.mkstemp(
+            prefix=f".{cache_key}.",
+            suffix=".tmp.webp",
+            dir=str(cache_dir),
+        )
+        os.close(fd)
+        tmp_path = Path(raw_tmp)
+        work.save(
+            tmp_path,
+            format="WEBP",
+            quality=WEBP_THUMB_QUALITY,
+            method=WEBP_THUMB_METHOD,
+        )
+        result = tmp_path
+        tmp_path = None
+        return result
+    finally:
+        _cleanup_path(tmp_path)
+        if converted is not None:
+            converted.close()
+        if transposed is not img:
+            transposed.close()
+
+
 def get_or_create_image_thumbnail(
     source_path: Path,
     *,
@@ -491,48 +805,68 @@ def get_or_create_image_thumbnail(
             return None
 
         tmp_path: Path | None = None
+        sips_work_dir: Path | None = None
+        keep_larger = False
+        max_pixels = _effective_max_image_pixels()
         try:
-            with Image.open(resolved) as img:
+            try:
+                with Image.open(resolved, formats=registered_image_formats()) as img:
+                    if on_image_open is not None:
+                        on_image_open()
+                    width, height = img.size
+                    if width <= 0 or height <= 0 or width * height > max_pixels:
+                        _record_negative_cache(cache_key)
+                        return None
+                    if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                        _record_negative_cache(cache_key)
+                        return None
+                    keep_larger = (img.format or "").upper() in _KEEP_LARGER_IMAGE_FORMATS
+                    tmp_path = _encode_pillow_image_to_webp(
+                        img,
+                        bucket=bucket,
+                        cache_dir=resolved_cache_dir,
+                        cache_key=cache_key,
+                    )
+            except UnidentifiedImageError:
+                isobmff_kind = _sniff_isobmff_image_kind(resolved)
                 if on_image_open is not None:
                     on_image_open()
-                width, height = img.size
-                if width <= 0 or height <= 0 or width * height > _effective_max_image_pixels():
+                if isobmff_kind not in ("heic", "avif"):
                     _record_negative_cache(cache_key)
                     return None
-                if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                sips_png_path, sips_work_dir, cache_negatively = _decode_with_sips_to_png(
+                    source_path,
+                    canonical,
+                    st,
+                    require_canonical=require_canonical,
+                    bucket=bucket,
+                    cache_dir=resolved_cache_dir,
+                    cache_key=cache_key,
+                    max_pixels=max_pixels,
+                )
+                if sips_png_path is None:
+                    if cache_negatively:
+                        _record_negative_cache(cache_key)
+                    return None
+                sips_handle = _open_regular_file_nofollow(sips_png_path)
+                if sips_handle is None:
                     _record_negative_cache(cache_key)
                     return None
-
-                transposed = ImageOps.exif_transpose(img)
-                converted: Image.Image | None = None
-                try:
-                    work = transposed
-                    if work.mode not in ("RGB", "RGBA"):
-                        converted = work.convert("RGBA" if work.has_transparency_data else "RGB")
-                        work = converted
-                    work.thumbnail((bucket, bucket), Image.Resampling.LANCZOS)
-
-                    fd, raw_tmp = tempfile.mkstemp(
-                        prefix=f".{cache_key}.",
-                        suffix=".tmp.webp",
-                        dir=str(resolved_cache_dir),
+                with sips_handle, Image.open(sips_handle, formats=("PNG",)) as decoded:
+                    width, height = decoded.size
+                    if width <= 0 or height <= 0 or width * height > max_pixels:
+                        _record_negative_cache(cache_key)
+                        return None
+                    keep_larger = True
+                    tmp_path = _encode_pillow_image_to_webp(
+                        decoded,
+                        bucket=bucket,
+                        cache_dir=resolved_cache_dir,
+                        cache_key=cache_key,
                     )
-                    os.close(fd)
-                    tmp_path = Path(raw_tmp)
-                    work.save(
-                        tmp_path,
-                        format="WEBP",
-                        quality=WEBP_THUMB_QUALITY,
-                        method=WEBP_THUMB_METHOD,
-                    )
-                finally:
-                    if converted is not None:
-                        converted.close()
-                    if transposed is not img:
-                        transposed.close()
 
             deriv_size = tmp_path.stat().st_size
-            if deriv_size <= 0 or deriv_size >= st.st_size:
+            if deriv_size <= 0 or (not keep_larger and deriv_size >= st.st_size):
                 _record_negative_cache(cache_key)
                 return None
 
@@ -550,6 +884,8 @@ def get_or_create_image_thumbnail(
             logger.debug("media_derivatives: skipping image thumbnail for %s", canonical, exc_info=True)
             return None
         finally:
+            if sips_work_dir is not None:
+                shutil.rmtree(sips_work_dir, ignore_errors=True)
             _cleanup_path(tmp_path)
 
     _evict_cache_if_needed(resolved_cache_dir, keep_path=target_path)

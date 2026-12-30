@@ -1148,8 +1148,44 @@ def test_queued_owner_report_and_ordinary_prompt_start_separate_turns(managers, 
     assert _row(engine, inputs[1][1])["turn_id"] != first_turn
 
 
+def _record_read_threads(monkeypatch, owner, name):
+    read = getattr(owner, name)
+    threads = []
+
+    def record(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, record)
+    return threads
+
+
 @pytest.mark.anyio
-async def test_scheduled_submit_passes_metadata_separately_to_native_steering(managers) -> None:
+async def test_submit_and_named_receipt_reads_leave_the_controller_loop(managers, monkeypatch):
+    from dataclasses import replace
+
+    manager, _, engine, _, _ = managers
+    loop = threading.get_ident()
+    active = _record_read_threads(monkeypatch, delivery_store, "active_turn")
+    reloads = _record_read_threads(monkeypatch, manager, "_committed_delivery_result")
+    manager._start_persisted_turn = AsyncMock(return_value=False)
+    result = await manager.submit("ses_fsm", _context(), "first", delivery_intent="steer")
+    assert not result.target_was_busy
+    assert active and loop not in active
+    assert reloads and loop not in reloads
+
+    delivery, = _rows(engine)
+    reads = _record_read_threads(monkeypatch, delivery_store, "get_delivery")
+    named = DeliveryRequest(session_id="ses_fsm", priority="p1", delivery_id=delivery["id"])
+    receipt = await manager.deliver(named, context=_context())
+    assert receipt.state == "claimed"
+    with pytest.raises(ValueError, match="P3 requires content"):
+        await manager.deliver(replace(named, priority="p3"), context=_context())
+    assert len(reads) == 2 and loop not in reads
+
+
+@pytest.mark.anyio
+async def test_scheduled_submit_passes_metadata_separately_to_native_steering(managers, monkeypatch) -> None:
     manager, _other, engine, _engine_b, _starts = managers
     metadata = AgentInputMetadata(harness_source="agent run run-1 from #source-session")
     prepare = AsyncMock(return_value=metadata)
@@ -1166,6 +1202,7 @@ async def test_scheduled_submit_passes_metadata_separately_to_native_steering(ma
             "source_session_id": "source-session",
         }
     )
+    payload_reads = _record_read_threads(monkeypatch, delivery_store, "execution_delivery_payload")
     result = await manager.deliver(
         DeliveryRequest(
             session_id="ses_fsm",
@@ -1188,6 +1225,7 @@ async def test_scheduled_submit_passes_metadata_separately_to_native_steering(ma
 
     assert result.state == "accepted"
     prepare.assert_awaited_once()
+    assert payload_reads and threading.get_ident() not in payload_reads
     assert prepare.await_args.kwargs == {"human": False}
     assert prepare.await_args.args[0].platform_specific["source_session_id"] == "source-session"
     manager._steer.assert_awaited_once()
@@ -4089,13 +4127,17 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, monk
 
 
 @pytest.mark.parametrize("over", [False, True])
+@pytest.mark.parametrize("met", [
+    ("refused", "run_closed"), ("refused", "runtime_closing"), ("not_active", "no_matching_active_turn"),
+    ("refused", "unsupported"),  # The program takes nothing while it works: that is waiting, until the Turn is over.
+])
 @pytest.mark.parametrize("rows, begins", [
     ([("a", {}), ("b", {})], ["a", "b"]),  # Both sent while it ended: one batch.
     ([("older", None), ("a", {})], []),  # An older input goes first, as a Turn of its own.
     ([("a", {}), ("other_room", {"room_id": "topk7m2x9qf4c"})], ["a"]),
     ([("a", {"native_message_id": "im-1"}), ("b", {"native_message_id": "im-2"})], ["a"]),
 ])
-def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begins, over):
+def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begins, met, over):
     """MESSAGE-DELIVERY-339: the page's answer is the batch the next Turn claims, whether or not the last one is over."""
     from core.session_turns import _collect_delivery_segment
 
@@ -4110,7 +4152,7 @@ def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begin
                     scope_id=None, session_id="ses_fsm", platform="avibe", author="user" if person else "harness",
                     source="user" if person else "harness", message_type="user" if person else "harness", text=key, **(given or {}),
                 ),
-                history_event={"kind": "steer", "outcome": "refused", "turn_id": turn, "receipt": {"reason": "run_closed"}} if person else None,
+                history_event={"kind": "steer", "outcome": met[0], "turn_id": turn, "receipt": {"reason": met[1]}} if person else None,
             )
         if over:
             conn.execute(update(session_turns).where(session_turns.c.id == turn).values(
@@ -4119,7 +4161,8 @@ def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begin
     with engine.connect() as conn:
         told = [row["id"] for row in delivery_store.list_queued(conn, "ses_fsm", include_steering=True) if row.get("next_turn")]
         claimed = [row["id"] for row in _collect_delivery_segment(delivery_store.claimable_fifo_prefix(conn, "ses_fsm"))]
-    assert told == begins == [key for key in claimed if key != "older"]
+    assert begins == [key for key in claimed if key != "older"]
+    assert told == ([] if met[1] == "unsupported" and not over else begins)
 
 
 @pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])
@@ -10465,7 +10508,9 @@ def test_browser_wait_across_session_reset(managers, browser_wait, monkeypatch, 
 def test_content_p1_with_attachment_steers_the_active_turn(
     managers,
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    from core import workbench_media
     from storage import media_service
 
     manager, _other, engine, _engine_b, _starts = managers
@@ -10485,6 +10530,7 @@ def test_content_p1_with_attachment_steers_the_active_turn(
         )
     manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
 
+    attachments = _record_read_threads(monkeypatch, workbench_media, "resolve_delivery_attachments")
     admitted = asyncio.run(
         manager.deliver(
             DeliveryRequest(
@@ -10500,6 +10546,7 @@ def test_content_p1_with_attachment_steers_the_active_turn(
     assert admitted.state == "accepted"
     assert admitted.turn_id == turn_id
     request = manager._steer.await_args.args[1]
+    assert attachments and threading.get_ident() not in attachments
     assert request.text == "review this first"
     assert request.files[0].local_path == str(attachment)
     row = _row(engine, str(admitted.delivery_id))

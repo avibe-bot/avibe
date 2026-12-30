@@ -78,8 +78,8 @@ describe('ApiProvider expected error codes', () => {
     const inbox = { sessions: [], next_cursor: null, unread_by_session: {} };
     apiFetch.mockImplementation(async () => Response.json(inbox));
 
-    await expect(api.listInbox({ platform: 'avibe', limit: 1, backgroundPush: true })).resolves.toEqual(inbox);
-    expect(apiFetch).toHaveBeenLastCalledWith('/api/inbox?platform=avibe&limit=1', {
+    await expect(api.listInbox({ platform: 'avibe', limit: 1, countsOnly: true, backgroundPush: true })).resolves.toEqual(inbox);
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/inbox?platform=avibe&counts_only=1&limit=1', {
       headers: { 'X-Avibe-Background-Push': '1' },
     });
 

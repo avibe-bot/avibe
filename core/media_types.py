@@ -21,7 +21,24 @@ MEDIA_TYPES_BY_EXT: dict[str, str] = json.loads(
 for _ext, _mime in MEDIA_TYPES_BY_EXT.items():
     mimetypes.add_type(_mime, f".{_ext}")
 
+# Older Python / minimal Linux hosts can omit newer still-image types from
+# mimetypes; register them so HEIC/HEIF/AVIF resolve consistently everywhere.
+for _ext, _mime in (("avif", "image/avif"), ("heic", "image/heic"), ("heif", "image/heif")):
+    if not mimetypes.guess_type(f"image.{_ext}")[0]:
+        mimetypes.add_type(_mime, f".{_ext}")
+
 INLINE_SAFE_MEDIA_MAJOR_TYPES = {"audio", "video"}
+
+# Pillow format identifiers for the picture formats Avibe displays.
+DISPLAY_IMAGE_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "GIF", "WEBP", "AVIF", "BMP", "ICO")
+
+
+def registered_image_formats(wanted: tuple[str, ...] = DISPLAY_IMAGE_FORMATS) -> tuple[str, ...]:
+    """Return the subset of ``wanted`` registered in Pillow's ``Image.OPEN`` table."""
+    from PIL import Image
+
+    Image.init()
+    return tuple(fmt for fmt in wanted if fmt in Image.OPEN)
 
 
 def is_inline_safe_type(mime: str | None, allowlist: set[str]) -> bool:

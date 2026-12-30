@@ -358,6 +358,10 @@ class _SessionRuntime:
 
 
 _CALL_JOB_SLOT = "call_job_slot_v1"
+_DEVICE_ANSWER = (
+    "For this device question only, check relevant records with tools, then give the complete verified answer "
+    "in one short spoken sentence when possible. Keep any necessary details."
+)
 
 
 class VibeyAgent(BaseAgent):
@@ -1948,6 +1952,10 @@ class VibeyAgent(BaseAgent):
                 from storage.agent_transcript import render_text
 
                 output = replace(output, metadata={**output.metadata, SAID: render_text(final) if final else ''})
+            if run.came_back or context.platform_specific.get('vibey_resume'):  # Only the record knows what came before a restart.
+                from core.closing_slip import CAME_BACK
+
+                output = replace(output, metadata={**output.metadata, CAME_BACK: True})
             return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
                                                   request=request, output=output)
         if final is not None:
@@ -2637,6 +2645,10 @@ class VibeyAgent(BaseAgent):
             metadata = replace(metadata, in_sight=await asyncio.to_thread(self._said_in_sight, session_id))
         composed = self.compose_input(body, metadata)
         rendered = composed.text
+        if metadata and metadata.original_hardware_input:
+            # Carry finds the handoff at the start of this block; context
+            # edits find the original words at its end, before attachments.
+            rendered = composed.header + _DEVICE_ANSWER + "\n" + composed.text[len(composed.header):]
         content = ([text_block(rendered)] if rendered or not images else []) + images
         handoff = (metadata.handoff or "").rstrip() if metadata else ""
         quotes_body = bool(metadata and metadata.quotes_body())

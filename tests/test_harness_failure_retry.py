@@ -17,7 +17,7 @@ from core.session_turns import DeliveryRequest, SessionTurnManager, capture_sche
 from storage import message_deliveries, messages_service
 from storage.background import attach_agent_run_delivery_in_connection
 from storage.db import create_sqlite_engine
-from storage.models import agent_runs
+from storage.models import agent_runs, agent_sessions
 from tests.backend_failure_retry_helpers import previous_process as _previous_process, seed_failed_notice
 from tests.scenario_harness.message_delivery import MessageDeliveryController
 from tests.test_harness_failure_visibility import _drain_service
@@ -65,6 +65,8 @@ def _harness_restart_notice(tmp_path, *, backend="codex", target="same", linked=
         context=context(session_id),
     ))
     with engine.begin() as conn:
+        if backend == "claude":
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == session_id).values(native_session_id="bound"))
         assert attach_agent_run_delivery_in_connection(
             conn, run.id, session_id=session_id, delivery_id=original.delivery_id,
         )
