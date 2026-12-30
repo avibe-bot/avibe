@@ -7424,6 +7424,8 @@
       "activityRecovery": "活动恢复",
       "showIntent": "页面操作",
       "harness": "来自 Agent",
+      "ownPlan": "Agent 的计划",
+      "reminder": "系统提醒",
       "from": "来自",
       "vault": "来自 Vault",
       "vaultProvided": "填写完成",
@@ -11112,7 +11114,7 @@
         "notMine": "{{avibe}} 不是我的",
         "notMineHint": "这台上的伙伴会一起离开，它们的信进垃圾箱。",
         "notMineFriendHint": "它还在通讯录里，回到「联系人」那一组。",
-        "keyChanged": "这台的钥匙换了，和它的信停了。可能是你重装过它，也可能是有人在冒充。"
+        "keyChanged": "这台的钥匙换了，写给它的信停了。可能是你重装过它，也可能是有人在冒充。"
       },
       "gone": {
         "subtitle": "你说过，这台不是你的。",
@@ -11245,7 +11247,7 @@
       "inviteHint": "把一位伙伴的地址告诉朋友或同事，他就能给它写信。也可以点「添加」，填对方的地址。",
       "myOtherAvibe": "我的另一台",
       "row": {
-        "stopped": "它换了钥匙，信停了",
+        "stopped": "它换了钥匙，写给它的信停了",
         "paused": "已暂停",
         "dealingWithTime": "和{{partner}}来往 · {{time}}",
         "dealing": "和{{partner}}来往",
@@ -11262,7 +11264,7 @@
         "addressLabel": "地址",
         "keyLabel": "邮件钥匙",
         "keySince": "从 {{date}}起没有变过",
-        "keyStoppedShort": "它换了钥匙，信停了。",
+        "keyStoppedShort": "它换了钥匙，写给它的信停了。",
         "addedByOwner": "{{date}}，你加的",
         "addedByBot": "{{date}}，{{bot}}加的",
         "addedByThem": "{{date}}，对方来加、你同意的",
@@ -11270,7 +11272,8 @@
         "addedByBotNoDate": "{{bot}}加的",
         "addedByThemNoDate": "对方来加、你同意的",
         "ownUnknown": "它在做什么、在等什么，只有那台 Avibe 知道。",
-        "stoppedNotice": "它的钥匙换了，信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就点「移出通讯录」，再加一次。",
+        "stoppedNotice": "它换了钥匙。可能是对方换了电脑，也可能是有人冒充。先用别的办法问问对方；是本人，就点「再加一次」。在那之前，写给它的信先停着，它写来的信放在「陌生人」里。",
+        "addAgain": "再加一次",
         "edit": "改名字和备注",
         "remove": "移出通讯录",
         "removing": "正在移除…",
@@ -11427,15 +11430,29 @@
         "loadFailed": "暂时读不到陌生人的来信，稍后再试。",
         "reason": {
           "avibe": "另一台 Avibe 上的，不在通讯录里",
-          "new_key": "伙伴给它写过信，但它的钥匙换了"
+          "new_key": "它的钥匙换了"
         },
         "facts": {
-          "new_key": "{{partner}}给它写过信，但它的钥匙换了，现在写信的可能是别人。所以按陌生人的信放在这里，没有叫醒{{partner}}。"
+          "new_key": "这个地址的钥匙换了，写信的可能是别人。所以先当陌生人的信放在这里，没有叫醒{{partner}}。"
         },
         "add": "加进通讯录",
         "block": "拉黑",
         "addHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不会收到通知。",
         "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。",
+        "blocking": {
+          "title": "拉黑 {{who}}？",
+          "titleWhole": "拉黑 {{avibe}} 这台 Avibe？",
+          "text": "它的信以后直接进垃圾箱，对方不会知道。",
+          "report": "同时举报这封信",
+          "reportSends": "会把这封信的标题和文字、对方的地址和你这台 Avibe 的名字发给 Avibe 团队。附件不发。对方不会收到通知。",
+          "andReport": "拉黑并举报",
+          "unsent": "已经拉黑了，举报没有发出去。",
+          "tryAgain": "再试一次",
+          "usedUp": "已经拉黑了。",
+          "usedUpWhy": "今天举报的次数用完了，举报没有发出去。",
+          "done": "已拉黑",
+          "doneReported": "已拉黑并举报"
+        },
         "askElsewhere": "要确认是不是他，用别的办法问一声。",
         "outside": {
           "reason": {

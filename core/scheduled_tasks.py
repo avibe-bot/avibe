@@ -5625,11 +5625,17 @@ class ScheduledTaskService:
             # live lock as leaked.
             if self._session_lock_owners.get(lock_key) == request_id:
                 self._session_lock_owners.pop(lock_key, None)
-        self._wake_runtime_work(
-            RuntimeWorkLane.REQUESTS,
-            RuntimeWorkLane.RUN_CALLBACKS,
-            RuntimeWorkLane.FAILURE_NOTICES,
-        )
+        if self.request_store.sqlite_backend is None:
+            self._wake_runtime_work(
+                RuntimeWorkLane.REQUESTS,
+                RuntimeWorkLane.RUN_CALLBACKS,
+                RuntimeWorkLane.FAILURE_NOTICES,
+            )
+        else:
+            # SQLite terminal commits emit RUNS_UPDATED_EVENT with exact RunUpdateHint
+            # wake routing for RUN_CALLBACKS and FAILURE_NOTICES; freeing the in-memory
+            # session slot only needs REQUESTS.
+            self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
         # ``_execute_claimed_request`` already terminalizes cancellations and
         # records ordinary failures. A task cancelled before its coroutine enters, or
         # while its start was landing, has no execution of its own to settle: an owned
@@ -6535,9 +6541,12 @@ class ScheduledTaskService:
             self._session_lock_owners.pop(intent.lock_key, None)
             self._inflight_sessions.discard(intent.lock_key)
         self._refresh_live_claims()
-        self._wake_runtime_work(
-            RuntimeWorkLane.REQUESTS, RuntimeWorkLane.RUN_CALLBACKS, RuntimeWorkLane.FAILURE_NOTICES
-        )
+        if self.request_store.sqlite_backend is None:
+            self._wake_runtime_work(
+                RuntimeWorkLane.REQUESTS, RuntimeWorkLane.RUN_CALLBACKS, RuntimeWorkLane.FAILURE_NOTICES
+            )
+        else:
+            self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
 
     def _load_claimed_task(self, task_id: str, *, consumed_one_shot: bool) -> Optional[ScheduledTask]:
         """The definition a claimed task fire runs, read fresh: a scheduled one-shot is
@@ -7590,16 +7599,40 @@ class ScheduledTaskService:
             error=str(terminal_error) if terminal_error is not None else None,
             deferred_run_ids=deferred_run_ids,
         )
-        settled_any = any(
-            result.get("terminal_transition") or result.get("text_backfilled")
+        settled_runs = [
+            result.get("run")
             for result in results.values()
-        )
-        if settled_any:
-            self._wake_runtime_work(
-                RuntimeWorkLane.REQUESTS,
-                RuntimeWorkLane.RUN_CALLBACKS,
-                RuntimeWorkLane.FAILURE_NOTICES,
-            )
+            if result.get("terminal_transition") or result.get("text_backfilled")
+        ]
+        if settled_runs:
+            lanes = [RuntimeWorkLane.REQUESTS]
+            if any(
+                not isinstance(run, Mapping)
+                or (
+                    str(run.get("callback_session_id") or "").strip()
+                    and str(run.get("callback_status") or "").strip() == "pending"
+                    and run.get("completed_at") is not None
+                )
+                for run in settled_runs
+            ):
+                lanes.append(RuntimeWorkLane.RUN_CALLBACKS)
+            if any(
+                not isinstance(run, Mapping)
+                or "metadata" not in run
+                or (
+                    isinstance(metadata := run.get("metadata"), Mapping)
+                    and (
+                        (
+                            isinstance(notice := metadata.get(OWED_FAILURE_NOTICE_KEY), Mapping)
+                            and str(notice.get("state") or "").strip() == "pending"
+                        )
+                        or bool(metadata.get("outage_action_summary"))
+                    )
+                )
+                for run in settled_runs
+            ):
+                lanes.append(RuntimeWorkLane.FAILURE_NOTICES)
+            self._wake_runtime_work(*lanes)
         return retired_jobs
 
     def _retract_escalation_of_stopped_fire(self, execution_id: str) -> None:

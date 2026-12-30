@@ -91,11 +91,12 @@ _SURFACE_PATTERNS = re.compile(
 _MODEL_SURFACE_PATTERNS = re.compile(
     r"(?:model[_ -]?(?:(?:is[_ -]?)?not[_ -]?(?:found|available|accessible)|"
     r"does[_ -]?not[_ -]?exist)|"
-    r"unknown[_ -]?model|no[_ -]?such[_ -]?model)",
+    r"unknown[_ -]?model|no[_ -]?such[_ -]?model|^invalid[_ -]?model(?:[_ -]?(?:id|name))?$)",
     re.IGNORECASE,
 )
 MODEL_UNAVAILABLE_CODES = frozenset({"model_not_found", "unknown_model"})
-_MODEL_NOT_FOUND_ERROR_CODES = frozenset({"not_found_error"})
+# The kind of a 404, as providers and relays spell it. It does not say what was not found.
+_NOT_FOUND_KIND = re.compile(r"(?:resource[_ -]?)?not[_ -]?found(?:[_ -]?error)?")
 
 
 @dataclass(frozen=True)
@@ -284,14 +285,25 @@ def names_model_refusal(outcome: RawCallOutcome) -> bool:
 
     return machine_codes_name_model(outcome) or (
         outcome.http_status == 404
-        and any(code in _MODEL_NOT_FOUND_ERROR_CODES for code in machine_error_codes(outcome))
+        and any(_NOT_FOUND_KIND.fullmatch(code) for code in machine_error_codes(outcome))
+    )
+
+
+def _model_is_what_was_not_found(outcome: RawCallOutcome) -> bool:
+    """A 404 can also mean a file, a container, a thread or an earlier response, and says so in a code of its own or
+    only in its text. It means the model when nothing but "not found" is coded and the text names this very model."""
+
+    codes = machine_error_codes(outcome)
+    return (
+        outcome.http_status == 404 and bool(codes) and all(_NOT_FOUND_KIND.fullmatch(code) for code in codes)
+        and bool(outcome.model_id) and outcome.model_id.casefold() in (outcome.upstream_detail or "").casefold()
     )
 
 
 def machine_codes_name_model(outcome: RawCallOutcome) -> bool:
     """Whether a machine code itself names the model as not served (``model_not_found``, ``unknown_model``)."""
 
-    return bool(_MODEL_SURFACE_PATTERNS.search(_error_text(outcome)))
+    return any(_MODEL_SURFACE_PATTERNS.search(code) for code in machine_error_codes(outcome))
 
 
 def _status_clears_request(http_status: int | None) -> bool:
@@ -353,13 +365,14 @@ def _classify_unstreamed(
     # Signed machine-code rows precede every transport and status heuristic,
     # except that a status clearing the request outranks the request family.
     before_output = outcome.kind is RawOutcomeKind.HTTP_ERROR and not outcome.stream_started
+    unoffered = before_output and (machine_codes_name_model(outcome) or _model_is_what_was_not_found(outcome))
     for code in machine_error_codes(outcome):
         machine_row = _MACHINE_ERROR_TAXONOMY.get(code)
         if machine_row is None:
             continue
         # A typed refusal names this model on this hop even behind a relay's
         # generic status/type. Prose and a generic not_found_error do not.
-        if before_output and code in MODEL_UNAVAILABLE_CODES:
+        if (before_output and code in MODEL_UNAVAILABLE_CODES) or (unoffered and machine_row.family == "request"):
             return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
         if code == "unknown_model" and outcome.stream_started:
             # This spelling previously used the model-pattern terminal path.
@@ -397,6 +410,9 @@ def _classify_unstreamed(
     # above can establish a Source-wide cause from a provider 403.
     if outcome.http_status == 403:
         return ResolutionDecision("fallback", reason="request_refused", downstream_status=400)
+
+    if unoffered:
+        return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
 
     error_text = _error_text(outcome)
     if not clears_request and (_SURFACE_PATTERNS.search(error_text) or names_model_refusal(outcome)):

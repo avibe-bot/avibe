@@ -302,6 +302,23 @@ class WatchBookkeeping(dict):
     """Local-only hint. JSON bridges deliberately drop the subtype, not the event."""
 
 
+class RunUpdateHint(dict):
+    """Local-only run-event hint carrying exact wake needs without changing wire/SSE JSON."""
+
+    __slots__ = ("has_pending_callback", "has_owed_failure_notice")
+
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        *,
+        has_pending_callback: bool = True,
+        has_owed_failure_notice: bool = True,
+    ) -> None:
+        super().__init__(payload)
+        self.has_pending_callback = bool(has_pending_callback)
+        self.has_owed_failure_notice = bool(has_owed_failure_notice)
+
+
 def publish_definitions_updated(*, definition_type: str, bookkeeping: bool = False) -> None:
     """Publish a payload-free scheduling hint after a definition commit."""
 

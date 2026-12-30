@@ -192,11 +192,12 @@ def _read(engine, caller, args, invocation) -> dict:
             mid = conn.exec_driver_sql('SELECT room_message_id FROM agent_messages WHERE number=? AND receiver_session_id=?',
                                        (int(upto), room)).scalar() if re.fullmatch('[1-9][0-9]{0,17}', upto) else upto
             rows = _words(conn, caller, room, around_id=mid, limit=MESSAGES) if mid else []
-            rows = rows[:next((n for n, row in enumerate(rows, 1) if row['id'] == mid), 0)]
-            if not rows:
+            end = next((n for n, row in enumerate(rows, 1) if row['id'] == mid), 0)
+            if not end:
                 raise TopicRefused('no_message', address=address, number=upto)
+            rows, newer = rows[:end], len(rows) - end  # At most ``MESSAGES``.
         else:
-            rows = _words(conn, caller, room, limit=MESSAGES + 1, tail=True)
+            rows, newer = _words(conn, caller, room, limit=MESSAGES + 1, tail=True), 0
         own, size, kept = handle == caller.handle, 0, []
         for row in reversed(rows):
             size += len(row['text'] or '')
@@ -209,7 +210,8 @@ def _read(engine, caller, args, invocation) -> dict:
         older = rows[-len(kept) - 1] if len(rows) > len(kept) else None
         place = {'address': address, 'main': True} if room == bot_session_id_for_handle(conn, handle) else _facts(
             conn, sessions.get_session(conn, room, authorization_context=caller.authority))
-    return {**place, 'handle': handle, 'own': own, 'older': older and (older.get('number') or older['id']), 'messages': [{
+    return {**place, 'handle': handle, 'own': own, 'older': older and (older.get('number') or older['id']),
+            'newer': f'{newer} or more' if newer == MESSAGES else newer, 'messages': [{
         'number': row.get('number'), 'who': _who(row, own, handle), 'at': row['created_at'], 'text': row['text'] or '',
         'quotes': (row.get('quote') or {}).get('number') or answers.get(row.get('number')),
         'quoted': message_quotes.line(room, row['quote']) if row.get('quote') and not row['quote'].get('answers') else None,

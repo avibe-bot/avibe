@@ -6,7 +6,9 @@ import os
 import shutil
 import signal
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from functools import partial
@@ -18,11 +20,12 @@ import httpx
 import pytest
 
 from config import paths
-from core.control_ipc import ControlIpcClientEndpoint
+from core.control_ipc import ControlIpcClientEndpoint, PosixUnixSocketHost
 from vibe import internal_client
 from vibe import restart_supervisor
 from vibe import runtime
 from vibe.macos_session_diagnostics import CommandResult, MacOSSessionProbe
+from vibe.restart_supervisor import _fetch_packaged_engine  # before conftest replaces it
 
 pytestmark = pytest.mark.reap_processes
 
@@ -844,6 +847,35 @@ def test_restart_job_prepares_show_runtime_after_service_start(monkeypatch, tmp_
     assert runtime.read_json(runtime.get_restart_status_path())["state"] == "succeeded"
 
 
+@pytest.mark.parametrize("trigger,expected", [
+    ("upgrade", ["fetch", "stop_runtime", "start_runtime"]),
+    ("cli", ["stop_runtime", "start_runtime"]),
+])
+def test_an_update_fetches_its_engine_while_the_old_version_still_answers(monkeypatch, tmp_path, trigger, expected):
+    from vibe.model_hub_runtime import installer
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    calls = []
+
+    def fetch(limit_seconds, log):
+        calls.append("fetch")
+        raise OSError("disk full")  # Whatever goes wrong with it, the restart goes on.
+
+    monkeypatch.setattr(installer, "fetch_packaged_engine", fetch)
+    monkeypatch.setattr(restart_supervisor, "_fetch_packaged_engine", _fetch_packaged_engine)
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls))
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda start_ui=True, **_kwargs: _fake_start_runtime(calls))
+    monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
+    monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
+
+    assert restart_supervisor._run_restart_job(job_id="jobengine", delay_seconds=0, vibe_path="/bin/vibe", trigger=trigger) == 0
+    assert calls == expected
+
+
 def test_restart_job_schedules_pending_followup_after_success(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     paths.ensure_data_dirs()
@@ -1067,7 +1099,9 @@ def test_restart_job_waits_for_service_lock_release_before_start(monkeypatch, tm
     monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls))
     monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda start_ui=True, **_kwargs: _fake_start_runtime(calls))
 
-    lock_checks = iter([(False, 111), (True, None)])
+    # The first probe checks that unconfirmed handoff still names the old
+    # service; the next two model its lock still held and then released.
+    lock_checks = iter([(False, 111), (False, 111), (True, None)])
 
     def service_instance_lock_available(**kwargs):
         calls.append("lock_available")
@@ -1082,7 +1116,7 @@ def test_restart_job_waits_for_service_lock_release_before_start(monkeypatch, tm
     rc = restart_supervisor._run_restart_job(job_id="joblock", delay_seconds=0, vibe_path="/bin/vibe", trigger="test")
 
     assert rc == 0
-    assert calls == ["stop_runtime", "lock_available", "lock_available", "start_runtime"]
+    assert calls == ["lock_available", "stop_runtime", "lock_available", "lock_available", "start_runtime"]
     assert runtime.read_json(runtime.get_restart_status_path())["state"] == "succeeded"
 
 
@@ -1251,23 +1285,43 @@ def test_schedule_restart_service_scope_adds_flag(monkeypatch, tmp_path):
     assert "--scope" not in commands[-1]
 
 
-def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path):
-    """scope='service' restarts only the service: the UI is neither stopped nor
-    started, so its recorded pid is preserved across the restart."""
+@pytest.mark.parametrize("trigger, online_grace", [("web-ui", 30.0), ("upgrade", 0.0)])
+def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path, trigger, online_grace):
+    """MESSAGE-DELIVERY-359: the grace is online; the stop-to-ready interval is unchanged."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     paths.ensure_data_dirs()
     paths.get_runtime_pid_path().write_text("111", encoding="utf-8")
     calls = []
     captured: dict[str, bool] = {}
+    elapsed, online = 0.0, True
+    boundaries = []
+
+    def drain(operation, token, *, expected_pid):
+        nonlocal elapsed
+        assert operation == "prepare" and token == "jobsvc" and expected_pid == 111 and online
+        elapsed += 30.0
+        return True
 
     def stub_stop(stop_ui=True, **_kwargs):
+        nonlocal elapsed, online
         captured["stop_ui"] = stop_ui
+        assert online
+        boundaries.append(elapsed)  # Last old-service observation.
+        online = False
+        elapsed += 0.5
         return _fake_stop_runtime(calls)
 
     def stub_start(start_ui=True, **_kwargs):
+        nonlocal elapsed, online
         captured["start_ui"] = start_ui
+        assert not online
+        elapsed += 0.75
+        online = True
+        boundaries.append(elapsed)  # First successor observation.
         return _fake_start_runtime(calls)
 
+    monkeypatch.setattr(restart_supervisor, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: elapsed}))
+    monkeypatch.setattr(internal_client, "managed_restart_drain_sync", drain)
     monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", stub_stop)
     monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", stub_start)
     monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
@@ -1276,15 +1330,113 @@ def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
 
     rc = restart_supervisor._run_restart_job(
-        job_id="jobsvc", delay_seconds=0, vibe_path="/bin/vibe", trigger="web-ui", scope="service"
+        job_id="jobsvc", delay_seconds=0, vibe_path="/bin/vibe", trigger=trigger, scope="service"
     )
 
     assert rc == 0
+    assert boundaries == [online_grace, online_grace + 1.25]
     # The UI was deliberately left running on both the stop and start sides.
     assert captured == {"stop_ui": False, "start_ui": False}
     status = runtime.read_json(runtime.get_restart_status_path())
     assert status["ok"] is True
     assert status["scope"] == "service"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket crash residue")
+@pytest.mark.parametrize("owner, stop_fails", [
+    ("dead", False), ("listener_gone", False), ("listener_unread", False), ("listener_unread", True),
+    ("replacement", False),
+])
+def test_restart_job_without_confirmed_handoff(monkeypatch, tmp_path, owner, stop_fails):
+    """MESSAGE-DELIVERY-359: a dead or hung controller cannot prevent ordinary restart."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    calls = []
+    ipc_calls = []
+    transport_errors = []
+
+    def stop(**kwargs):
+        result = _fake_stop_runtime(calls)
+        if stop_fails:
+            raise RuntimeError("could not stop test service")
+        return result
+
+    class ShortReadTimeout(httpx.HTTPTransport):
+        def handle_request(self, request):
+            request.extensions["timeout"]["read"] = 0.1
+            try:
+                return super().handle_request(request)
+            except (httpx.ConnectError, httpx.ReadTimeout) as exc:
+                transport_errors.append(type(exc))
+                raise
+
+    drain = internal_client.managed_restart_drain_sync
+
+    def observed_drain(operation, *args, **kwargs):
+        result = drain(operation, *args, **kwargs)
+        ipc_calls.append((operation, result))
+        return result
+
+    monkeypatch.setattr(internal_client, "_sync_transport", lambda endpoint: ShortReadTimeout(uds=str(endpoint.socket_path)))
+    monkeypatch.setattr(internal_client, "managed_restart_drain_sync", observed_drain)
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_environment_prewarm", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", stop)
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda **kwargs: _fake_start_runtime(calls))
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
+    if owner == "replacement":
+        monkeypatch.setattr(runtime, "service_instance_lock_available", lambda: (False, os.getpid()))
+    # macOS has a short AF_UNIX path limit. Keep this socket in a test-owned
+    # directory separate from pytest's longer AVIBE_HOME path.
+    with tempfile.TemporaryDirectory() as root:
+        host = PosixUnixSocketHost(Path(root) / "s")
+        monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(host.socket_path))
+        bound = host.bind()
+        try:
+            host.publish(bound)
+            if owner != "listener_unread":
+                bound.listener.close()
+            with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as process:
+                try:
+                    paths.get_runtime_pid_path().write_text(str(process.pid), encoding="utf-8")
+                    if owner == "dead":
+                        process.kill()
+                        process.wait(timeout=5)
+                    # Both endpoint records survive; the real IPC client gets
+                    # either a refused connection or a listening socket that
+                    # nobody accepts or reads.
+                    assert internal_client.resolve_control_endpoint().descriptor is not None
+                    rc = restart_supervisor._run_restart_job(
+                        job_id="job-unreachable", delay_seconds=0, vibe_path="/bin/vibe",
+                        trigger="web-ui", scope="service",
+                    )
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+        finally:
+            bound.listener.close()
+
+    status = runtime.read_json(runtime.get_restart_status_path())
+    if owner == "replacement":
+        assert rc == 3
+        assert calls == []
+        assert status["error"] == "service owner changed before ordinary restart"
+        assert ipc_calls == [("prepare", False), ("abort", False)]
+    elif not stop_fails:
+        assert rc == 0
+        assert calls == ["stop_runtime", "start_runtime"]
+        assert status["new_pid"] == 222
+        assert ipc_calls == [("prepare", False)]
+    else:
+        assert rc == 2
+        assert calls == ["stop_runtime"]
+        assert status["error"] == "stop runtime failed: could not stop test service"
+        assert ipc_calls == [("prepare", False), ("abort", False)]
+    expected_error = httpx.ReadTimeout if owner == "listener_unread" else httpx.ConnectError
+    assert transport_errors == [expected_error] * len(ipc_calls)
+    assert "not confirmed" in Path(status["log_path"]).read_text(encoding="utf-8")
 
 
 def test_failed_upgrade_restart_reports_terminal_failure_without_package_rollback(monkeypatch, tmp_path):
