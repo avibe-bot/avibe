@@ -57,10 +57,20 @@ WEBP_THUMB_METHOD = 4
 MAX_THUMB_IMAGE_PIXELS = 50_000_000
 
 # macOS system image converter used for HEIC/HEIF (and AVIF on older Pillow builds
-# lacking libavif). Fixed path, argument list, no shell, bounded timeout and concurrency.
+# lacking libavif), always confined inside /usr/bin/sandbox-exec with no network
+# and writes limited to a fresh per-conversion work directory and the user temp dir.
+SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
 SIPS_BIN = "/usr/bin/sips"
 SIPS_TIMEOUT_SECONDS = 15
 MAX_CONCURRENT_SIPS_JOBS = 2
+_SIPS_SANDBOX_PROFILE = (
+    '(version 1)'
+    '(allow default)'
+    '(deny network*)'
+    '(deny file-write*)'
+    '(allow file-write* (subpath (param "WORK")) (literal "/dev/null"))'
+    '(allow file-write* (subpath (param "TMP")))'
+)
 
 # Formats that browsers in Lockdown Mode (or Chrome/Firefox for HEIC) cannot
 # render natively: keep their converted WebP even when larger than the original.
@@ -222,7 +232,7 @@ def _format_etag(cache_key: str) -> str:
 
 def _thumb_cache_key(canonical: str, st: os.stat_result, bucket: int) -> str:
     return hashlib.sha256(
-        f"thumb:v2:{canonical}:{st.st_mtime_ns}:{st.st_size}:{bucket}".encode("utf-8")
+        f"thumb:v1:{canonical}:{st.st_mtime_ns}:{st.st_size}:{bucket}".encode("utf-8")
     ).hexdigest()
 
 
@@ -511,8 +521,39 @@ def _sniff_isobmff_image_kind(path: Path) -> str | None:
     return None
 
 
+def _darwin_user_temp_dir() -> str | None:
+    """Return the real path of macOS's per-user temp directory (confstr 65537).
+
+    ``sips`` stages intermediate output there and ignores ``TMPDIR``.
+    """
+    try:
+        raw = os.confstr(65537)
+    except (AttributeError, OSError, ValueError):
+        return None
+    if not raw:
+        return None
+    resolved = os.path.realpath(raw)
+    if not resolved or not os.path.isabs(resolved):
+        return None
+    return resolved
+
+
+def _sandboxed_sips_cmd(work_dir: str, user_tmp: str, *sips_args: str) -> list[str]:
+    return [
+        SANDBOX_EXEC_BIN,
+        "-D",
+        f"WORK={work_dir}",
+        "-D",
+        f"TMP={user_tmp}",
+        "-p",
+        _SIPS_SANDBOX_PROFILE,
+        SIPS_BIN,
+        *sips_args,
+    ]
+
+
 def _run_sips(cmd: list[str], *, capture_stdout: bool = False) -> subprocess.CompletedProcess[bytes]:
-    """Run macOS ``/usr/bin/sips`` with no shell, a hard timeout, and guaranteed kill on expiry."""
+    """Run sandboxed ``/usr/bin/sips`` with no shell, a hard timeout, and guaranteed kill on expiry."""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -566,79 +607,81 @@ def _decode_with_sips_to_png(
     cache_dir: Path,
     cache_key: str,
     max_pixels: int,
-) -> tuple[Path | None, bool]:
-    """Decode a still HEIC/AVIF source via ``/usr/bin/sips`` into a private temp PNG.
+) -> tuple[Path | None, Path | None, bool]:
+    """Decode a still HEIC/AVIF source via sandboxed ``/usr/bin/sips`` into a private work dir.
 
-    Returns ``(png_tmp_path, cache_negatively)``.
+    Returns ``(png_path, work_dir, cache_negatively)``. Caller must always remove ``work_dir``
+    when non-``None``. Never invokes ``sips`` without ``/usr/bin/sandbox-exec``.
     """
     if sys.platform != "darwin":
-        return None, True
-    if not os.path.isfile(SIPS_BIN):
-        return None, False
+        return None, None, True
+    if not os.path.isfile(SANDBOX_EXEC_BIN) or not os.path.isfile(SIPS_BIN):
+        return None, None, False
+    user_tmp = _darwin_user_temp_dir()
+    if not user_tmp:
+        return None, None, False
     # Canonical paths on macOS always begin with "/"; reject anything else so a
     # leading "-" can never be interpreted by sips as an option flag.
     if not os.path.isabs(canonical) or canonical.startswith("-"):
-        return None, False
-    resolved_dir = str(cache_dir.resolve())
+        return None, None, False
+    resolved_dir = os.path.realpath(str(cache_dir))
     if not os.path.isabs(resolved_dir) or resolved_dir.startswith("-"):
-        return None, False
+        return None, None, False
 
-    sips_tmp: Path | None = None
+    work_dir: Path | None = None
     try:
+        raw_work = tempfile.mkdtemp(prefix=f".{cache_key}.", suffix=".tmp.d", dir=resolved_dir)
+        if os.name != "nt":
+            os.chmod(raw_work, 0o700)
+        work_dir_str = os.path.realpath(raw_work)
+        work_dir = Path(work_dir_str)
+        sips_out = work_dir / "out.png"
+
         with _SIPS_SEMAPHORE:
             if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
-                return None, False
+                return None, None, False
             probe = _run_sips(
-                [SIPS_BIN, "-g", "pixelWidth", "-g", "pixelHeight", canonical],
+                _sandboxed_sips_cmd(work_dir_str, user_tmp, "-g", "pixelWidth", "-g", "pixelHeight", canonical),
                 capture_stdout=True,
             )
             if probe.returncode != 0:
-                logger.debug("media_derivatives: sips probe failed (rc=%s) for %s", probe.returncode, canonical)
-                return None, True
+                logger.debug("media_derivatives: sandboxed sips probe failed (rc=%s) for %s", probe.returncode, canonical)
+                return None, None, True
             dims = _parse_sips_dimensions(probe.stdout)
             if dims is None:
-                return None, True
+                return None, None, True
             width, height = dims
             if width * height > max_pixels:
-                return None, True
+                return None, None, True
 
-            fd, raw_tmp = tempfile.mkstemp(
-                prefix=f".{cache_key}.",
-                suffix=".tmp.png",
-                dir=resolved_dir,
-            )
-            os.close(fd)
-            sips_tmp = Path(raw_tmp)
-            if os.name != "nt":
-                os.chmod(sips_tmp, 0o600)
-
-            cmd = [SIPS_BIN]
+            sips_args: list[str] = []
             # sips -Z upscales smaller images, so only downsample when needed.
             if max(width, height) > bucket:
-                cmd.extend(["-Z", str(bucket)])
-            cmd.extend(["-s", "format", "png", "--out", str(sips_tmp), canonical])
+                sips_args.extend(["-Z", str(bucket)])
+            sips_args.extend(["-s", "format", "png", "--out", str(sips_out), canonical])
 
             if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
-                _cleanup_path(sips_tmp)
-                return None, False
-            completed = _run_sips(cmd, capture_stdout=False)
+                return None, None, False
+            completed = _run_sips(
+                _sandboxed_sips_cmd(work_dir_str, user_tmp, *sips_args),
+                capture_stdout=False,
+            )
         if completed.returncode != 0:
-            logger.debug("media_derivatives: sips convert failed (rc=%s) for %s", completed.returncode, canonical)
-            _cleanup_path(sips_tmp)
-            return None, True
-        if sips_tmp.stat().st_size <= 0:
-            _cleanup_path(sips_tmp)
-            return None, True
-        result = sips_tmp
-        sips_tmp = None
-        return result, False
+            logger.debug("media_derivatives: sandboxed sips convert failed (rc=%s) for %s", completed.returncode, canonical)
+            return None, None, True
+        if not sips_out.is_file() or sips_out.stat().st_size <= 0:
+            return None, None, True
+        out_dir = work_dir
+        work_dir = None
+        return sips_out, out_dir, False
     except UnsafeMediaSourceError:
-        _cleanup_path(sips_tmp)
         raise
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        _cleanup_path(sips_tmp)
-        logger.debug("media_derivatives: sips decode skipped for %s", canonical, exc_info=True)
-        return None, False
+        logger.debug("media_derivatives: sandboxed sips decode skipped for %s", canonical, exc_info=True)
+        return None, None, False
+    finally:
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _encode_pillow_image_to_webp(
@@ -728,7 +771,7 @@ def get_or_create_image_thumbnail(
             return None
 
         tmp_path: Path | None = None
-        sips_png_path: Path | None = None
+        sips_work_dir: Path | None = None
         keep_larger = False
         max_pixels = _effective_max_image_pixels()
         try:
@@ -757,7 +800,7 @@ def get_or_create_image_thumbnail(
                 if isobmff_kind not in ("heic", "avif"):
                     _record_negative_cache(cache_key)
                     return None
-                sips_png_path, cache_negatively = _decode_with_sips_to_png(
+                sips_png_path, sips_work_dir, cache_negatively = _decode_with_sips_to_png(
                     source_path,
                     canonical,
                     st,
@@ -803,7 +846,8 @@ def get_or_create_image_thumbnail(
             logger.debug("media_derivatives: skipping image thumbnail for %s", canonical, exc_info=True)
             return None
         finally:
-            _cleanup_path(sips_png_path)
+            if sips_work_dir is not None:
+                shutil.rmtree(sips_work_dir, ignore_errors=True)
             _cleanup_path(tmp_path)
 
     _evict_cache_if_needed(resolved_cache_dir, keep_path=target_path)

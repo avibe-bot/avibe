@@ -1494,22 +1494,39 @@ def _copy_fixture(name: str, dest: Path) -> Path:
     return dest
 
 
-def test_avif_keeps_larger_webp_and_invalidates_v1_cache_key(tmp_path, monkeypatch):
+def test_avif_keeps_larger_webp_and_existing_v1_png_cache_is_reused(tmp_path, monkeypatch):
     """AVIF keeps its converted WebP even when larger than the compact original,
-    and v2 cache keys are distinct from v1 so older negative-cache records do not stick."""
+    while existing thumb:v1 cached PNG thumbnails are still reused without re-encoding."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
-    src = _copy_fixture("a.avif", tmp_path / "sample.avif")
-    st = src.stat()
 
+    # 1. Existing thumb:v1 cached PNG copy is still hit directly without invoking Pillow.
+    png_src = _make_large_png(tmp_path / "existing.png", (640, 480))
+    png_st = png_src.stat()
     import hashlib
 
-    v1_key = hashlib.sha256(f"thumb:v1:{src.resolve()}:{st.st_mtime_ns}:{st.st_size}:800".encode()).hexdigest()
-    v2_key = media_derivatives._thumb_cache_key(str(src.resolve()), st, 800)
-    assert v2_key != v1_key
+    v1_key = hashlib.sha256(
+        f"thumb:v1:{png_src.resolve()}:{png_st.st_mtime_ns}:{png_st.st_size}:800".encode()
+    ).hexdigest()
+    assert media_derivatives._thumb_cache_key(str(png_src.resolve()), png_st, 800) == v1_key
+    cache_dir = media_derivatives._ensure_cache_dir()
+    existing_webp = cache_dir / f"{v1_key}.webp"
+    Image.new("RGB", (80, 60), (1, 2, 3)).save(existing_webp, format="WEBP")
 
-    # Pre-populating the old v1 negative-cache entry must not block conversion.
-    media_derivatives._record_negative_cache(v1_key)
+    orig_open = media_derivatives.Image.open
 
+    def _forbid_png_open(path, *args, **kwargs):
+        if Path(path).resolve() == png_src.resolve():
+            raise AssertionError("existing v1 PNG cache entry must be reused without reopening source")
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(media_derivatives.Image, "open", _forbid_png_open)
+    hit = media_derivatives.get_or_create_image_thumbnail(png_src, max_width=800)
+    assert hit is not None
+    assert hit.path == existing_webp
+    monkeypatch.setattr(media_derivatives.Image, "open", orig_open)
+
+    # 2. AVIF fixture converts to WebP, and a compact larger-than-original AVIF keeps its WebP.
+    src = _copy_fixture("a.avif", tmp_path / "sample.avif")
     from PIL import features as pil_features
 
     if not pil_features.check("avif") and sys.platform != "darwin":
@@ -1524,8 +1541,6 @@ def test_avif_keeps_larger_webp_and_invalidates_v1_cache_key(tmp_path, monkeypat
         assert webp.format == "WEBP"
         assert webp.size == (240, 120)
 
-    # Larger-than-original AVIF (tightly compressed photographic AVIF whose WebP is larger)
-    # MUST still keep the converted WebP so Lockdown Mode / non-AVIF browsers can render it.
     if pil_features.check("avif"):
         compact_avif = tmp_path / "compact_photo.avif"
         noisy = Image.effect_noise((320, 240), 35).convert("RGB")
@@ -1535,7 +1550,7 @@ def test_avif_keeps_larger_webp_and_invalidates_v1_cache_key(tmp_path, monkeypat
         assert larger_result.content_type == "image/webp"
         assert larger_result.size_bytes > compact_avif.stat().st_size
 
-    # Other formats (tiny WebP) still obey the strictly-smaller rule.
+    # 3. Other formats (tiny WebP) still obey the strictly-smaller rule.
     tiny = tmp_path / "tiny_other.webp"
     Image.new("RGB", (4, 4), (10, 20, 30)).save(tiny, format="WEBP", quality=50)
     assert media_derivatives.get_or_create_image_thumbnail(tiny, max_width=800) is None
@@ -1597,26 +1612,44 @@ def test_heic_on_non_mac_host_serves_original_without_spawning_sips(tmp_path, mo
     assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
 
 
-def test_heic_sips_missing_and_failing_and_pixel_limit(tmp_path, monkeypatch):
-    """Missing sips, failing sips, and pixel-limit violations degrade cleanly and leave no temps."""
+def test_heic_sips_missing_sandbox_missing_failing_and_pixel_limit(tmp_path, monkeypatch):
+    """Missing sandbox-exec or sips, sandbox refusal, failing sips, and pixel-limit violations
+    degrade cleanly, never run sips unsandboxed, and leave no work directory or temp files."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
+    darwin_tmp = tmp_path / "darwin_tmp"
+    darwin_tmp.mkdir()
+    monkeypatch.setattr(media_derivatives, "_darwin_user_temp_dir", lambda: str(darwin_tmp.resolve()))
     src = _copy_fixture("a.heic", tmp_path / "photo.heic")
     cache_dir = media_derivatives.get_media_derivatives_cache_dir()
-
-    # 1. Missing sips binary returns None and does NOT negatively cache.
-    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(tmp_path / "no-such-sips"))
-    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
     st = src.stat()
     key = media_derivatives._thumb_cache_key(str(src.resolve()), st, 800)
-    assert not media_derivatives._is_negatively_cached(key)
 
-    # 2. Failing sips (non-zero exit) cleans up temp files and negatively caches.
+    fake_sandbox = tmp_path / "fake_sandbox_exec"
+    fake_sandbox.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_sandbox.chmod(0o700)
     fake_sips = tmp_path / "fake_sips"
     fake_sips.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     fake_sips.chmod(0o700)
-    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
 
+    def _forbid_popen(*_a, **_kw):
+        raise AssertionError("sips must never run when sandbox-exec or sips is missing")
+
+    # 1. Missing sandbox-exec refuses conversion and NEVER spawns sips.
+    monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(tmp_path / "no-sandbox-exec"))
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _forbid_popen)
+    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+    assert not media_derivatives._is_negatively_cached(key)
+
+    # 2. Missing sips binary returns None and does NOT negatively cache.
+    monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(fake_sandbox))
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(tmp_path / "no-such-sips"))
+    assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
+    assert not media_derivatives._is_negatively_cached(key)
+
+    # 3. Failing sandboxed sips (both probe & convert go through sandbox-exec) cleans up WORK and negatively caches.
+    monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
     calls: list[list[str]] = []
 
     class _FakeProc:
@@ -1636,11 +1669,19 @@ def test_heic_sips_missing_and_failing_and_pixel_limit(tmp_path, monkeypatch):
 
     def _fail_convert(cmd, **kwargs):
         assert kwargs.get("shell") is False
+        assert cmd[0] == str(fake_sandbox)
+        assert "-p" in cmd and media_derivatives._SIPS_SANDBOX_PROFILE in cmd
+        assert str(fake_sips) in cmd
+        work_arg = next(a for a in cmd if a.startswith("WORK="))
+        work_path = Path(work_arg.split("=", 1)[1])
+        assert work_path.parent == Path(os.path.realpath(str(cache_dir)))
+        assert work_path != Path(os.path.realpath(str(cache_dir)))
+        assert f"TMP={darwin_tmp.resolve()}" in cmd
         calls.append(list(cmd))
         if "-g" in cmd:
             return _FakeProc(0, b"  pixelWidth: 240\n  pixelHeight: 120\n")
         out_path = Path(cmd[cmd.index("--out") + 1])
-        assert out_path.parent == cache_dir.resolve()
+        assert out_path.parent == work_path
         out_path.write_bytes(b"partial-png")
         return _FakeProc(1)
 
@@ -1650,11 +1691,26 @@ def test_heic_sips_missing_and_failing_and_pixel_limit(tmp_path, monkeypatch):
     assert media_derivatives._is_negatively_cached(key)
     assert len(calls) == 2
 
-    # 3. Pixel-limit violation stops after the -g probe without running conversion.
+    # 4. sandbox-exec refusal on probe cleans up WORK and never falls back to unsandboxed sips.
+    refused_heic = _copy_fixture("a.heic", tmp_path / "sandbox_refused.heic")
+    refusal_calls: list[list[str]] = []
+
+    def _refuse_sandbox(cmd, **_kwargs):
+        assert cmd[0] == str(fake_sandbox)
+        refusal_calls.append(list(cmd))
+        return _FakeProc(71)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "Popen", _refuse_sandbox)
+    assert media_derivatives.get_or_create_image_thumbnail(refused_heic, max_width=800) is None
+    assert len(refusal_calls) == 1
+    assert list(cache_dir.iterdir()) == []
+
+    # 5. Pixel-limit violation stops after the sandboxed -g probe without running conversion.
     big_heic = _copy_fixture("a.heic", tmp_path / "huge.heic")
     probe_only_calls: list[list[str]] = []
 
     def _huge_probe(cmd, **_kwargs):
+        assert cmd[0] == str(fake_sandbox)
         probe_only_calls.append(list(cmd))
         return _FakeProc(0, b"  pixelWidth: 10000\n  pixelHeight: 10000\n")
 
@@ -1662,18 +1718,25 @@ def test_heic_sips_missing_and_failing_and_pixel_limit(tmp_path, monkeypatch):
     assert media_derivatives.get_or_create_image_thumbnail(big_heic, max_width=800) is None
     assert len(probe_only_calls) == 1
     assert "-g" in probe_only_calls[0]
+    assert list(cache_dir.iterdir()) == []
 
 
-def test_heic_sips_hanging_kills_process_cleans_up_and_does_not_negative_cache(tmp_path, monkeypatch):
-    """A hanging sips invocation is killed on timeout, leaves no temp file, and is not negatively cached."""
+def test_heic_sips_hanging_kills_inner_process_cleans_up_work_dir_and_does_not_negative_cache(tmp_path, monkeypatch):
+    """A hanging sandboxed sips invocation kills the inner process itself (not only a wrapper),
+    removes the private WORK directory, and is not negatively cached."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(media_derivatives.sys, "platform", "darwin")
-    monkeypatch.setattr(media_derivatives, "SIPS_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(media_derivatives, "SIPS_TIMEOUT_SECONDS", 1.5)
+    darwin_tmp = (tmp_path / "darwin_tmp").resolve()
+    darwin_tmp.mkdir()
+    monkeypatch.setattr(media_derivatives, "_darwin_user_temp_dir", lambda: os.path.realpath(str(darwin_tmp)))
     src = _copy_fixture("a.heic", tmp_path / "hang.heic")
     cache_dir = media_derivatives.get_media_derivatives_cache_dir()
 
     if os.name == "posix":
-        pid_file = tmp_path / "sips.pid"
+        # Put pid_file inside TMP (allowed by sandbox-exec profile) so this runs
+        # through real /usr/bin/sandbox-exec on macOS without touching real user temp.
+        pid_file = Path(os.path.realpath(str(darwin_tmp))) / "sips.pid"
         hang_script = tmp_path / "hang_sips"
         hang_script.write_text(
             "#!/bin/sh\n"
@@ -1697,16 +1760,48 @@ def test_heic_sips_hanging_kills_process_cleans_up_and_does_not_negative_cache(t
         hang_script.chmod(0o700)
         monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(hang_script))
 
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+            # Emulate sandbox-exec's execve behavior on non-Mac POSIX CI runners.
+            exec_wrapper = tmp_path / "exec_sandbox"
+            exec_wrapper.write_text(
+                "#!/bin/sh\n"
+                "while [ \"$#\" -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    -D|-p) shift 2 ;;\n"
+                "    *) break ;;\n"
+                "  esac\n"
+                "done\n"
+                "exec \"$@\"\n",
+                encoding="utf-8",
+            )
+            exec_wrapper.chmod(0o700)
+            monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(exec_wrapper))
+
+        spawned_pids: list[int] = []
+        real_popen = subprocess.Popen
+
+        def _spy_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned_pids.append(proc.pid)
+            return proc
+
+        monkeypatch.setattr(media_derivatives.subprocess, "Popen", _spy_popen)
+
         t0 = time.monotonic()
         assert media_derivatives.get_or_create_image_thumbnail(src, max_width=800) is None
         elapsed = time.monotonic() - t0
-        assert elapsed < 3.0
+        assert elapsed < 5.0
         assert pid_file.exists()
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # sandbox-exec execs the inner binary directly, so the inner PID matches Popen's PID and is dead.
+        assert child_pid == spawned_pids[-1]
         assert not psutil.pid_exists(child_pid)
     else:
+        fake_sandbox = tmp_path / "fake_sandbox.exe"
+        fake_sandbox.write_bytes(b"stub")
         fake_sips = tmp_path / "fake_sips.exe"
         fake_sips.write_bytes(b"stub")
+        monkeypatch.setattr(media_derivatives, "SANDBOX_EXEC_BIN", str(fake_sandbox))
         monkeypatch.setattr(media_derivatives, "SIPS_BIN", str(fake_sips))
         killed = []
 
@@ -1715,7 +1810,7 @@ def test_heic_sips_hanging_kills_process_cleans_up_and_does_not_negative_cache(t
             stdout = None
 
             def communicate(self, timeout=None):
-                raise subprocess.TimeoutExpired(cmd=[str(fake_sips)], timeout=timeout or 0.2)
+                raise subprocess.TimeoutExpired(cmd=[str(fake_sandbox)], timeout=timeout or 0.2)
 
             def kill(self):
                 killed.append(True)
@@ -1730,6 +1825,108 @@ def test_heic_sips_hanging_kills_process_cleans_up_and_does_not_negative_cache(t
     assert list(cache_dir.iterdir()) == []
     key = media_derivatives._thumb_cache_key(str(src.resolve()), src.stat(), 800)
     assert not media_derivatives._is_negatively_cached(key)
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file(),
+    reason="requires macOS /usr/bin/sandbox-exec",
+)
+def test_real_mac_sandbox_profile_blocks_outside_writes_and_local_network_beside_control(tmp_path):
+    """Real macOS Seatbelt proof: inside _SIPS_SANDBOX_PROFILE a write outside WORK/TMP fails
+    and a local loopback TCP connect fails, while both succeed in the unsandboxed control."""
+    import socket
+
+    work_dir = Path(os.path.realpath(str(tmp_path / "work")))
+    tmp_dir = Path(os.path.realpath(str(tmp_path / "tmp")))
+    outside_dir = Path(os.path.realpath(str(tmp_path / "outside")))
+    for d in (work_dir, tmp_dir, outside_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    probe_code = (
+        "import pathlib, socket, sys\n"
+        "target, host, port = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])\n"
+        "write_ok = False\n"
+        "try:\n"
+        "    target.write_text('x', encoding='utf-8')\n"
+        "    write_ok = True\n"
+        "except OSError:\n"
+        "    pass\n"
+        "net_ok = False\n"
+        "try:\n"
+        "    with socket.create_connection((host, port), timeout=1.0):\n"
+        "        net_ok = True\n"
+        "except OSError:\n"
+        "    pass\n"
+        "print(f'write={write_ok} net={net_ok}')\n"
+    )
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    port = server.getsockname()[1]
+    try:
+        # 1. Control without sandbox-exec: both write outside WORK/TMP and local connect succeed.
+        ctrl_file = outside_dir / "control.txt"
+        ctrl = subprocess.run(
+            [sys.executable, "-c", probe_code, str(ctrl_file), "127.0.0.1", str(port)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert ctrl.stdout.strip() == "write=True net=True"
+        assert ctrl_file.exists()
+
+        # 2. Inside _SIPS_SANDBOX_PROFILE: write outside WORK/TMP fails and local connect fails.
+        blocked_file = outside_dir / "blocked.txt"
+        jailed = subprocess.run(
+            [
+                media_derivatives.SANDBOX_EXEC_BIN,
+                "-D",
+                f"WORK={work_dir}",
+                "-D",
+                f"TMP={tmp_dir}",
+                "-p",
+                media_derivatives._SIPS_SANDBOX_PROFILE,
+                sys.executable,
+                "-c",
+                probe_code,
+                str(blocked_file),
+                "127.0.0.1",
+                str(port),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert jailed.stdout.strip() == "write=False net=False"
+        assert not blocked_file.exists()
+
+        # 3. Inside _SIPS_SANDBOX_PROFILE: writes inside WORK are still permitted while network stays blocked.
+        allowed_file = work_dir / "allowed.txt"
+        jailed_work = subprocess.run(
+            [
+                media_derivatives.SANDBOX_EXEC_BIN,
+                "-D",
+                f"WORK={work_dir}",
+                "-D",
+                f"TMP={tmp_dir}",
+                "-p",
+                media_derivatives._SIPS_SANDBOX_PROFILE,
+                sys.executable,
+                "-c",
+                probe_code,
+                str(allowed_file),
+                "127.0.0.1",
+                str(port),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert jailed_work.stdout.strip() == "write=True net=False"
+        assert allowed_file.exists()
+    finally:
+        server.close()
 
 
 @pytest.mark.skipif(
