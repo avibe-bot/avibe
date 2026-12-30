@@ -34,7 +34,7 @@ TEXT = {
         "Nothing changed."
     ),
     "heading": "Remote access on this computer",
-    "line_domain": "  Domain:  {url}",
+    "line_domain": "  Address: {url}",
     "line_binding": "  Binding: {state}",
     "line_tunnel_running": "  Tunnel:  running",
     "line_tunnel_stopped": "  Tunnel:  stopped",
@@ -90,9 +90,9 @@ TEXT = {
         "bindings, and can then be bound as a new computer, to any account."
     ),
     "reset_lose_way_back": (
-        "  - If this computer was bound to an Avibe before, it can no longer be bound\n"
-        "    to that one again. That Avibe's domain and the people with access to it\n"
-        "    do not move to the new binding."
+        "  - If this computer was bound to an Avibe before, that one is not taken over\n"
+        "    by itself: neither its address nor the people with access to it. Its owner\n"
+        "    can choose that address again in the link that follows, if it still exists."
     ),
     "reset_lose_heading": "You lose:",
     "reset_lose_access": "  - Remote access through {host} stops at once.",
@@ -215,25 +215,23 @@ TEXT = {
     "link_expired": "The link expired before it was approved. Nothing was bound. For a new link:\n" + LOGIN,
     "already_bound": "This computer is already bound. Nothing changed.",
     "name_back": (
-        "Taking the old name back\n"
+        "Taking the old address back\n"
         "\n"
-        "A name that is given up is kept for the account that had it for 30 days;\n"
-        "during that time nobody else can claim it.\n"
-        "The old Avibe gives up its name when it is deleted on avibe.bot. Until then\n"
-        "the name stays with it.\n"
-        "To use {old} for this computer:\n"
-        "delete the old Avibe on avibe.bot first. Then choose the name when avibe.bot\n"
-        "asks you to name this computer's Avibe, or afterwards in Devices, under\n"
-        "\"Change the domain\". avibe.bot decides whether the name can be taken; it is\n"
+        "If the old Avibe still exists on avibe.bot, its owner can use {old} on\n"
+        "this computer: open the link below, choose \"Use an address I already have\", and\n"
+        "the people with access to it keep it. If another computer uses that address now,\n"
+        "it can no longer be opened from elsewhere.\n"
+        "If the old Avibe was deleted, the account that had it can claim its name again\n"
+        "for 30 days. Choose it when avibe.bot asks for a name; it is\n"
         "not guaranteed."
     ),
     "old_name": "the old name",
-    "name_back_pointer": "Had another name before? See \"Taking the old name back\" in: vibe remote rebind --help",
+    "name_back_pointer": "Had another address before? See \"Taking the old address back\" in: vibe remote rebind --help",
     "refused_active": (
         "avibe.bot refused: that Avibe is running on another computer that was active in\n"
         "the last 15 minutes. Nothing was bound.\n"
-        "To move it to this computer: quit Avibe on that computer, wait 15 minutes and\n"
-        "try again.\n"
+        "To use its address on this computer: quit Avibe on that computer, wait 15 minutes\n"
+        "and try again.\n"
         "If that computer is no longer yours to reach: delete that Avibe on avibe.bot and\n"
         "bind again; its access list is lost, and its name is kept for your account for\n"
         "30 days."
@@ -358,8 +356,8 @@ TEXT = {
         "Two unfinished things are on this computer:\n"
         "  - a binding that was approved earlier and can still be completed"
     ),
-    "keep_domain": "      Domain: {host}",
-    "keep_domain_unknown": "      Its domain is shown when it has finished.",
+    "keep_domain": "      Address: {host}",
+    "keep_domain_unknown": "      Its address is shown when it has finished.",
     "keep_body": (
         "  - a reset that was started and cannot be continued: {category}\n"
         "\n"
@@ -459,7 +457,7 @@ TEXT.update({
         "avibe.bot, and a request this computer already sent there is not taken back. It\n"
         "asks first, and runs by hand only: not from an Agent, a Task, a script or a\n"
         "pipe. An SSH session works. To bind the computer again afterwards, run\n"
-        "vibe remote rebind."
+        "vibe remote login."
     ),
     "local_reset_title": "Clear this computer's binding",
     "local_reset_intro": "This clears the binding saved on this computer, and nothing else.",
@@ -480,7 +478,7 @@ TEXT.update({
         "    it was, it is not taken back: avibe.bot may still delete it."
     ),
     "local_reset_question": "Type yes to clear this computer's binding. Press Enter to leave everything as it is: ",
-    "local_reset_again": "To bind it again:\n" + COMMAND,
+    "local_reset_again": "To bind it again:\n" + LOGIN,
     "local_reset_nothing": "This computer is not bound. Nothing changed.",
     "local_reset_busy": (
         "Another change to this computer's binding or domain is running. Nothing changed.\n"

@@ -436,7 +436,7 @@ def test_completing_an_earlier_binding_is_its_own_question_never_the_reset_quest
         assert _walk(bound_terminal, [answer]) == 0
         out = capsys.readouterr().out
         assert "Two unfinished things are on this computer:" in out
-        assert "      Domain: fixture.avibe.bot" in out and "its record on this computer is damaged." in out
+        assert "      Address: fixture.avibe.bot" in out and "its record on this computer is damaged." in out
         assert "Answer yes to complete the binding and drop the reset." in out
         assert "Type yes to bind as a new computer" not in out and "You lose:" not in out
         assert out.rstrip().endswith("Both are as they were, with remote access off.")

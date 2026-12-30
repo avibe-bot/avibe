@@ -2426,14 +2426,13 @@ def _remote_rebind_help_text() -> str:
           and the command asks separately whether to clear this computer only. It
           lists what is lost and asks first.
 
-        Taking the old name back
-          A name given up is kept for the account that had it for 30 days. An Avibe
-          gives it up when it is deleted on avibe.bot (by Unbind, by Bind as a new
-          computer, or on avibe.bot itself) or when its domain is changed, not when
-          only this computer is cleared.
-          To use it again, choose it at the naming step on avibe.bot, signed in with
-          that account, or later in Devices, under "Change the domain". avibe.bot
-          decides whether the name can be taken.
+        Taking the old address back
+          If the old Avibe still exists on avibe.bot, open the link that login or rebind
+          prints and choose "Use an address I already have". The people with access keep
+          it, and a computer that uses the address now can no longer be opened from
+          elsewhere. The name of a deleted Avibe is kept for the account that had it for
+          30 days: choose it when avibe.bot asks for a name. avibe.bot decides whether it
+          can be taken.
 
         Examples:
           vibe remote rebind

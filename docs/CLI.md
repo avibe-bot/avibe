@@ -806,7 +806,7 @@ vibe remote login --wait
 
 The first command prints the link and returns at once. Only that account can then bind the computer: if another one confirms, nothing is bound. The second waits for it and says how it ended; `--cancel` ends the link. The account can also be given by its id. Afterwards the main chat says to whom the computer belongs and how to undo it. An Agent inside Avibe cannot bind the computer: turn on remote access in Devices, or run the command by hand.
 
-If the Avibe of this computer was moved to another computer, avibe.bot refuses the binding that is left here. `vibe remote login` then says so, lists what clearing it costs on this computer, and asks for a typed `yes` before it prints a link. That is also the way to move the Avibe back.
+If the address of this computer opens another computer now, avibe.bot refuses the binding that is left here. `vibe remote login` then says so, lists what clearing it costs on this computer, and asks for a typed `yes` before it prints a link. That is also the way to take the address back.
 
 There is no pairing key to copy. If avibe.bot already gave you one, `vibe remote pair <key>` takes it.
 
