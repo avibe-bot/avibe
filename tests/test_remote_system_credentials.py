@@ -440,7 +440,7 @@ def sign_in(config, secret):
     now = int(remote.time.time())
     return remote._encode_session_cookie(secret, {
         'email': 'owner@example.com', 'sub': 'owner', 'instance_id': config.remote_access.vibe_cloud.instance_id,
-        'iat': now, 'exp': now + 3600, 'auth_time': now, 'browser_session_id': 'a' * 32})
+        'iat': now, 'exp': now + 3600, 'auth_time': now, 'browser_session_id': 'a' * 32, 'authorization_ref': 'b' * 32})
 
 
 def test_a_signing_key_of_its_own_renames_nothing(paired, monkeypatch):
