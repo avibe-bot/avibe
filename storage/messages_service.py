@@ -2717,36 +2717,21 @@ def _latest_message_value(session_id, platform, column_name=None, *, at=None, de
     if column_name is None:
         details = tuple(t for t in _INBOX_PREVIEW_TYPES if t in DETAIL_TYPES)
         if details:
-            if detail_rooms is not None:
-                # Split the rare rooms that have a detail row (e.g. vault) from
-                # the 99% that do not so the common ELSE arm never references
-                # ``msg.type`` and stays 100% covering on ``ix_messages_inbox_agent_reply``.
-                filtered_msg = messages.alias()
-                filtered_stamp = transcript_order_value(filtered_msg)
-                filtered = (
-                    select(filtered_stamp)
-                    .where(
-                        _inbox_message(filtered_msg, session_id, platform),
-                        filtered_msg.c.type.in_(
-                            bindparam('type', types, expanding=True, literal_execute=True, unique=True)
-                        ),
-                        filtered_msg.c.type.not_in(details),
-                    )
-                    .order_by(filtered_stamp.desc(), filtered_msg.c.id.desc())
-                    .limit(1)
-                    .correlate(session_id.table)
-                    .scalar_subquery()
-                )
-                return case(
-                    (session_id.in_(select(detail_rooms.c.session_id)), filtered),
-                    else_=query.scalar_subquery(),
-                )
             # The reply index stores stamp and id but not type. One covering
             # existence probe by Session and type, independent of platform history.
             # CASE is lazy: on a miss no message table page is needed.
             other = messages.alias('detail_rooms')
-            has_detail = select(1).where(other.c.session_id == session_id, other.c.type.in_(details)
-                                         ).correlate(session_id.table).exists()
+            session_has_detail = select(1).where(
+                other.c.session_id == session_id, other.c.type.in_(details)
+            ).correlate(session_id.table).exists()
+            if detail_rooms is not None:
+                rooms_cte, rooms_under_cap = detail_rooms
+                has_detail = case(
+                    (rooms_under_cap, session_id.in_(select(rooms_cte.c.session_id))),
+                    else_=session_has_detail,
+                )
+            else:
+                has_detail = session_has_detail
             query = query.where(case((has_detail, msg.c.type.not_in(details)), else_=True))
     if at is not None:
         # Stamp is fixed. Ordering by it again makes SQLite sort ties in a temp tree.
@@ -2780,11 +2765,26 @@ def visible_message_at(session_id, platform='avibe', *, preview_at=None, annotat
     # Aggregate only the Session's stamped user rows or its annotations.
     newest = func.max(func.nullif(stamp, ''))
     stamped = select(newest).where(user, msg.c.read_at.is_not(None))
+    session_notes = select(newest).where(where, msg.c.type == ANNOTATION_TYPE).correlate(session_id.table).scalar_subquery()
     if annotations is not None:
-        notes = select(func.max(annotations.c.note_at)).where(annotations.c.session_id == session_id)
+        notes_cte, notes_under_cap = annotations
+        notes_expr = case(
+            (
+                notes_under_cap,
+                select(func.max(notes_cte.c.note_at))
+                .where(notes_cte.c.session_id == session_id)
+                .correlate(session_id.table)
+                .scalar_subquery(),
+            ),
+            else_=session_notes,
+        )
     else:
-        notes = select(newest).where(where, msg.c.type == ANNOTATION_TYPE)
-    clocks = [preview_at, *(q.correlate(session_id.table).scalar_subquery() for q in (latest, stamped, notes))]
+        notes_expr = session_notes
+    clocks = [
+        preview_at,
+        *(q.correlate(session_id.table).scalar_subquery() for q in (latest, stamped)),
+        notes_expr,
+    ]
     return func.nullif(func.max(*(func.coalesce(value, '') for value in clocks)), '')
 
 
@@ -2981,32 +2981,43 @@ def list_inbox_sessions(
     # For multi-session platform feeds, pre-compute the tiny sets of detail rooms
     # (vault) and annotations once via ``(platform, type)`` instead of probing
     # ``ix_messages_session_type_created_id`` once per visible Session.
-    detail_rooms_cte = None
-    annotations_cte = None
+    detail_rooms_guard = None
+    annotations_guard = None
     narrow_session_set = only_session is not None or (unread_only and unread_by_session is not None)
     # Only materialize platform-wide detail-room / annotation CTEs on unscoped
     # multi-session feeds when the platform-wide row count for that type is
-    # bounded (checked via a covering ``ix_messages_unread_scope`` OFFSET probe).
-    # Scoped feeds and databases with large historical annotation/detail volume
-    # stay session-keyed so unrelated archived or out-of-scope rows never slow
-    # down inbox loading.
+    # bounded, guarded inside the same single SQL statement by a covering
+    # ``OFFSET _INBOX_TYPE_CTE_CAP LIMIT 1`` non-correlated existence probe.
+    # Scoped feeds and databases exceeding the cap stay session-keyed so
+    # unrelated archived or out-of-scope rows never slow down inbox loading.
     allow_type_ctes = not narrow_session_set and readable_sessions is None and platform is not None
 
-    def _within_materialize_cap(msg_types: tuple[str, ...]) -> bool:
-        probe = (
-            select(literal(1))
-            .where(messages.c.platform == platform, messages.c.type.in_(msg_types))
-            .offset(_INBOX_TYPE_CTE_CAP)
-            .limit(1)
+    def _under_type_cap(msg_types: tuple[str, ...]):
+        probe_msg = messages.alias()
+        type_filter = (
+            probe_msg.c.type.in_(msg_types)
+            if len(msg_types) > 1 or msg_types != (ANNOTATION_TYPE,)
+            else probe_msg.c.type == ANNOTATION_TYPE
         )
-        return conn.execute(probe).first() is None
+        return ~select(literal(1)).where(
+            probe_msg.c.platform == platform,
+            type_filter,
+        ).offset(_INBOX_TYPE_CTE_CAP).limit(1).exists()
 
     if allow_type_ctes:
         details = tuple(t for t in _INBOX_PREVIEW_TYPES if t in DETAIL_TYPES)
-        if details and _within_materialize_cap(details):
+        if details:
+            detail_under_cap = _under_type_cap(details)
+            detail_guard = (
+                select(literal(1).label("ok"))
+                .where(detail_under_cap)
+                .limit(1)
+                .subquery("inbox_detail_guard")
+            )
             detail_msg = messages.alias("inbox_detail_rooms")
             detail_rooms_cte = _staged_cte(
                 select(detail_msg.c.session_id.label("session_id"))
+                .select_from(detail_guard.join(detail_msg, literal(True)))
                 .where(
                     detail_msg.c.platform == platform,
                     detail_msg.c.type.in_(details),
@@ -3015,12 +3026,13 @@ def list_inbox_sessions(
                 "inbox_detail_rooms",
                 materialized=use_materialized,
             )
+            detail_rooms_guard = (detail_rooms_cte, detail_under_cap)
 
     filter_unread_in_sql = unread_only and unread_by_session is None
     candidate_columns: list[Any] = [
         agent_sessions.c.id.label("session_id"),
         _latest_message_value(
-            agent_sessions.c.id, platform, detail_rooms=detail_rooms_cte
+            agent_sessions.c.id, platform, detail_rooms=detail_rooms_guard
         ).label("preview_stamp"),
     ]
     if filter_unread_in_sql:
@@ -3069,9 +3081,16 @@ def list_inbox_sessions(
     if filter_unread_in_sql:
         eligible_where.append(candidates_cte.c.unread_count > 0)
 
-    if allow_type_ctes and _within_materialize_cap((ANNOTATION_TYPE,)):
+    if allow_type_ctes:
         from storage.message_deliveries import TOPIC_INPUT
 
+        annot_under_cap = _under_type_cap((ANNOTATION_TYPE,))
+        annot_guard = (
+            select(literal(1).label("ok"))
+            .where(annot_under_cap)
+            .limit(1)
+            .subquery("inbox_notes_guard")
+        )
         annot_msg = messages.alias("inbox_notes")
         annot_stamp = transcript_order_value(annot_msg)
         eligible_session_ids = select(candidates_cte.c.session_id).where(*eligible_where)
@@ -3080,6 +3099,7 @@ def list_inbox_sessions(
                 annot_msg.c.session_id.label("session_id"),
                 func.nullif(annot_stamp, "").label("note_at"),
             )
+            .select_from(annot_guard.join(annot_msg, literal(True)))
             .where(
                 annot_msg.c.platform == platform,
                 annot_msg.c.type == ANNOTATION_TYPE,
@@ -3092,12 +3112,13 @@ def list_inbox_sessions(
             "inbox_annotations",
             materialized=use_materialized,
         )
+        annotations_guard = (annotations_cte, annot_under_cap)
 
     last_activity_col = visible_message_at(
         candidates_cte.c.session_id,
         platform,
         preview_at=candidates_cte.c.preview_stamp,
-        annotations=annotations_cte,
+        annotations=annotations_guard,
     ).label("last_activity_at")
     ranked_columns: list[Any] = [
         candidates_cte.c.session_id,
