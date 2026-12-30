@@ -48,7 +48,7 @@ from core.session_turns import (
     _scheduled_merge_key,
     _segment_dispatch_text,
 )
-from core.agent_input import AgentInputMetadata, harness_source
+from core.agent_input import AgentInputMetadata, RoomInputEntry, harness_source
 from core.handlers.message_handler import MessageHandler
 from core.message_context import TERMINAL_COMMIT_KEY, resolve_turn_sink_key
 from modules.agents.service import AgentService
@@ -121,7 +121,8 @@ def _complete_capture_admission(context: MessageContext) -> None:
     payload = context.platform_specific or {}
     assert "_turn_lifecycle_admission" not in payload
     assert "_turn_lifecycle_snapshot" not in payload
-    json.dumps(payload)
+    # Whose words these are and in which room, for the line above them.
+    json.dumps(payload, default=lambda o: vars(o) if isinstance(o, RoomInputEntry) else json.JSONEncoder().default(o))
 
 
 def _agentless_context(session_id: str = "ses_fsm") -> MessageContext:
