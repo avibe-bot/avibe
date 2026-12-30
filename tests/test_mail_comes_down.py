@@ -278,6 +278,41 @@ def test_a_strangers_files_wait_for_a_word_and_his_programs_for_nobody(down, sma
     assert [each["name"] for each in down.states()["files"]] == ["a.pdf"] and [each["state"] for each in down.states()["later"]] == ["program"]
 
 
+@pytest.mark.parametrize("own", [False, True])
+def test_a_strangers_letter_that_turns_out_to_be_from_his_own_avibe_has_all_of_its_files(down, small, monkeypatch, own):
+    """Beside a contact's, of which only what fits into the day comes by itself."""
+    from core import mail_friends as grants, mail_own
+    from tests.test_mail_strangers import _open, _yes
+
+    homes = down.up.homes  # noqa: F811
+    monkeypatch.setattr(mail_fetch, "PER_DAY", 2 * small)
+    for name in ("One", "Two"):
+        with homes.services[name].engine.begin() as conn:
+            conn.execute(models.mail_friends.delete())
+    _open(homes)
+    letter = down.up.write(("a.bin", _data(small)), ("b.bin", _data(5 * small)), stranger=True)
+    assert _yes(homes, "One", letter.envelope.id) == "sending"
+    down.up.run()
+    homes.tick("One"), homes.tick("Two")
+    assert [each["state"] for each in down.states()["later"]] == ["waits", "waits"]
+    book, peer = grants.Friends(homes.store("Two")), homes.relay.keys["One"]
+    if own:
+        mail_own.OwnAvibes(book).meet(peer, open_door=True)
+    else:
+        book.add(peer, "alice")
+    assert [each["state"] for each in down.states()["later"]] == ["coming", "coming" if own else "waits"]
+    down.run()
+    assert [each["name"] for each in down.states()["later"]] == ([] if own else ["b.bin"])
+
+
+def test_a_letter_of_his_own_avibe_has_all_of_its_files(down, small, monkeypatch):
+    monkeypatch.setattr(mail_fetch, "PER_DAY", small)
+    with down.up.homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.mail_friends.update().values(added_by="@own", same_owner=True))
+    down.write(("a.bin", _data(small)), ("b.bin", _data(5 * small)))
+    assert [each["state"] for each in down.states()["later"]] == ["coming", "coming"]
+
+
 def test_a_block_ends_what_is_on_its_way(down, small):
     down.write(("a.bin", _data(3 * small)))
     with down.up.homes.services["Two"].engine.begin() as conn:

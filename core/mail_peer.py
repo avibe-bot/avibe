@@ -338,16 +338,16 @@ class PeerMailStore:
             mail_quiet.keep(conn, uid, now)
             conn.execution_options(mail_friends_changed=True)  # The owner's pages show it.
             return Decision("stored", row_id=uid, receipt=value.receipt)
-        self._files(conn, uid, friend, now)
+        self._files(conn, uid, now)
         mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
         return Decision("stored", row_id=uid, arrival=replace(envelope, from_bot=value.from_name), receipt=value.receipt)
 
     @staticmethod
-    def _files(conn: Connection, uid: str, friend, now: datetime) -> None:
+    def _files(conn: Connection, uid: str, now: datetime) -> None:
         """Of somebody he knows they come by themselves, as many as fit into the day."""
         from core import mail_comes_down
 
-        mail_comes_down.arrived(conn, uid, conn.scalar(select(letters.c.enclosed).where(letters.c.id == uid)), friend, now)
+        mail_comes_down.arrived(conn, uid, now)
 
     def answered(self, conn: Connection, parent, bot: str) -> None:
         """An answer proves that the letter arrived, whatever became of the sending."""

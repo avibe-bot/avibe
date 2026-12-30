@@ -11,12 +11,12 @@ import shutil
 import threading
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 
 from core import mail_enclosed, mail_fetch, mail_files, mail_goes_up, mail_own
 from core.mail_fetch import LargeFiles, Never, Rests, Road, _Bad, _open
 from core.private_fs import ensure_private_directory
-from storage.models import mail_letters as letters
+from storage.models import mail_friends as friends, mail_letters as letters, mail_peer_refs as refs
 
 AVIBES = Road("fetch_avibe", letters.c.enclosed)
 FREE = 5 << 30  # Bytes that stay free on this disk, whoever wants a file.
@@ -27,12 +27,17 @@ def program(name: str) -> bool:
     return mail_goes_up.program([name]) is not None
 
 
-def arrived(conn, uid: str, enclosed: str | None, friend, now: datetime) -> None:
-    """In the transaction that stores the letter of somebody he knows, or that makes a stranger's one a known one's."""
-    if not enclosed:
+def arrived(conn, uid: str, now: datetime) -> None:
+    """In the transaction that stores the letter of somebody he knows, or that makes a stranger's one a known one's. Whether it is from one of his own Avibes
+    is asked here, so that no road to a letter can forget it."""
+    c = letters.c
+    row = conn.execute(select(c.enclosed, friends.c.added_by).select_from(letters.join(refs, refs.c.row_id == c.id).outerjoin(friends, and_(
+        friends.c.instance_id == c.peer_instance_id, friends.c.backend_origin == refs.c.backend_origin,
+        friends.c.local_instance_id == refs.c.local_instance_id))).where(c.id == uid)).first()
+    if not row or not row.enclosed:
         return
-    facts = json.loads(enclosed)
-    if friend and friend.added_by == mail_own.OWN:
+    facts = json.loads(row.enclosed)
+    if row.added_by == mail_own.OWN:
         mail_fetch.want(conn, uid, list(_open(facts, now)), now, AVIBES)
     else:
         mail_fetch.by_itself(conn, uid, facts, now, AVIBES)

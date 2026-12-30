@@ -161,7 +161,7 @@ class StrangerStore:
         if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
         else:
-            self.peers._files(conn, uid, self.peers._friend(conn, peer.instance_id), now)
+            self.peers._files(conn, uid, now)
         if stranger == "avibe" and not quiet and not away:
             mail_key_notices.first(conn, self.scope, peer.instance_id, uid, envelope.from_addr.removesuffix(mail._SUFFIX), now)
         if wakes:
