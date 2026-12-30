@@ -576,3 +576,36 @@ async def test_not_heard_listens_again_only_after_the_matching_drained_receipt(s
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_route_ipc_yields_to_stt_by_the_original_admission_fence():
+    """The board has less than the standard realtime window left before second 24."""
+    import time
+
+    from avibe_device import server
+
+    entered, joined = asyncio.Event(), asyncio.Event()
+    deadlines = []
+
+    async def stalled_route(action, **kwargs):
+        assert action == "route_turn"
+        deadlines.append(kwargs["_admission_deadline"])
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            joined.set()
+
+    conversation = object.__new__(server.Conversation)
+    conversation.host = SimpleNamespace(call=stalled_route)
+    conversation.conversation_id = "conversation"
+    conversation.request_id = "request"
+    utterance = SimpleNamespace(wav=lambda: b"saved audio")
+    log = {}
+    now, wall = time.monotonic(), time.time()
+    async with asyncio.timeout(2):
+        result = await conversation._try_route(utterance, now + 16.25, lambda phase: None, log)
+    assert result is None and entered.is_set() and joined.is_set()
+    assert wall < deadlines[0] <= wall + .35
+    assert log == {"realtime_failure": "timeout", "realtime_fallback": 1}

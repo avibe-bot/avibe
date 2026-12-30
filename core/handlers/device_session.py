@@ -37,6 +37,10 @@ BADGE_CALIBRATION_SECONDS = 60
 LOCAL_ZONE_REFRESH_SECONDS = 60
 
 
+def _has_recognized_words(text: str) -> bool:
+    return bool(re.sub(r"[\s。！？,.!?，、…]", "", text))
+
+
 class _WriterBusy(Exception):
     """BEGIN IMMEDIATE failed before any mutation in this attempt."""
 
@@ -135,6 +139,8 @@ class Conversation:
     live_turns: dict[str, LiveTurn] = field(default_factory=dict)
     realtime_request: str | None = None
     realtime_grant: str | None = None
+    realtime_until: float = 0
+    realtime_candidate: str | None = None
 
 
 class DeviceSessions:
@@ -448,29 +454,45 @@ class DeviceSessions:
             if not conversation.closed:
                 await self._close_owner(peer, conversation)
 
-    async def route_turn(self, peer, cid, rid, wav, emit):
+    def record_transcription(self, conversation: Conversation, rid: str, text: str) -> bool:
+        """Both recognition paths use the same cue and recovery eligibility."""
+        heard = _has_recognized_words(text)
+        conversation.unheard_request = None if heard else rid
+        return heard
+
+    async def route_turn(self, peer, cid, rid, wav, emit, *, deadline):
         """A Cloud attempt can grant one direct envelope, never admit work."""
-        from core.handlers.device_realtime import RealtimeSession, pcm_wav
+        from core.handlers.device_realtime import REALTIME_SECONDS, RealtimeSession, pcm_wav
+        from core.handlers.device_voice import VoiceUpstreamFailure
 
         conversation = self._conversation(cid)
-        await self.check(peer, conversation)
         identifier(rid)
+        loop = asyncio.get_running_loop()
+        until = loop.time() + min(REALTIME_SECONDS, max(0, deadline - time.time()))
         if (conversation.envelope is not None or conversation.realtime_request is not None
                 or conversation.idle or rid in conversation.requests or len(conversation.requests) >= 128):
             raise ValueError("invalid_device_request")
         conversation.realtime_grant = None
+        conversation.realtime_candidate = None
+        conversation.realtime_until = until
         conversation.realtime_request = rid
         direct = False
         succeeded = False
+
+        def validate_text(text):
+            try:
+                transcript({"type": "input.text", "request_id": rid, "text": text})
+            except wire.SurfaceError as error:
+                raise VoiceUpstreamFailure("protocol") from error
 
         async def route_arrived(route_ms):
             await emit({"event": "realtime_route", "at_ns": time.monotonic_ns(), "route_ms": route_ms})
 
         async def direct_input(text):
             nonlocal direct
-            transcript({"type": "input.text", "request_id": rid, "text": text})
+            validate_text(text)
             words = normalized_utterance(text)
-            direct = words not in RECOVERY_WORDS and direct_reply(words) is None
+            direct = (_has_recognized_words(text) and words not in RECOVERY_WORDS and direct_reply(words) is None)
             if direct:
                 await self.check(peer, conversation)
                 await emit({"event": "realtime_input", "at_ns": time.monotonic_ns(), "text": text})
@@ -478,7 +500,10 @@ class DeviceSessions:
 
         async def direct_audio(pcm):
             await self.check(peer, conversation)
+            if loop.time() >= until:
+                raise VoiceUpstreamFailure("timeout")
             if rid not in conversation.requests:
+                conversation.realtime_candidate = rid
                 conversation.realtime_grant = rid
             await emit({"event": "audio", "at_ns": time.monotonic_ns(), "text": "",
                         "audio": base64.b64encode(pcm_wav(pcm)).decode("ascii")})
@@ -486,11 +511,18 @@ class DeviceSessions:
         cloud = RealtimeSession(self.controller.config, "Give concise, warm spoken answers.",
                                 cooldown=self.realtime_cooldown)
         try:
-            turn = await cloud.routed_turn(rid, wav, on_route=route_arrived, on_direct=direct_input, on_audio=direct_audio)
-            await self.check(peer, conversation)
-            transcript({"type": "input.text", "request_id": rid, "text": turn.transcript})
-            succeeded = True
-            return {"request_id": rid, "route": "direct" if direct else "text", "text": turn.transcript}
+            async with asyncio.timeout_at(until):
+                await self.check(peer, conversation)
+                turn = await cloud.routed_turn(rid, wav, on_route=route_arrived, on_direct=direct_input, on_audio=direct_audio)
+                await self.check(peer, conversation)
+                if loop.time() >= until:
+                    raise VoiceUpstreamFailure("timeout")
+                validate_text(turn.transcript)
+                self.record_transcription(conversation, rid, turn.transcript)
+                succeeded = True
+                return {"request_id": rid, "route": "direct" if direct else "text", "text": turn.transcript}
+        except asyncio.TimeoutError as error:
+            raise VoiceUpstreamFailure("timeout") from error
         finally:
             conversation.realtime_request = None
             if not succeeded:
@@ -513,6 +545,7 @@ class DeviceSessions:
         if len(conversation.requests) >= 128:
             raise ValueError("device_request_limit")
         conversation.realtime_grant = None
+        conversation.realtime_candidate = None
         conversation.requests.add(rid)
         conversation.envelope = Envelope(rid, None, (), (output,))
         return {"request_id": rid, "segment_id": "s1"}
@@ -612,6 +645,7 @@ class DeviceSessions:
         if not isinstance(text, str):
             raise ValueError("invalid_device_request")
         conversation.realtime_grant = None
+        conversation.realtime_candidate = None
         words = normalized_utterance(text)
         explicit_recovery = words in RECOVERY_WORDS
         if not text.strip() or explicit_recovery:
@@ -727,18 +761,19 @@ class DeviceSessions:
 
     async def playback(self, peer, cid, rid, segments, *, phase="drained", deadline=None, playback_id=None):
         candidate = self._conversation(cid)
-        if phase == "started" and candidate.realtime_grant == rid and segments == ["s1"]:
+        if (phase == "started" and candidate.realtime_candidate == rid and segments == ["s1"]
+                and candidate.envelope is None):
             await self.check(peer, candidate)
-            if (candidate.realtime_grant == rid and candidate.envelope is None and not candidate.idle
-                    and rid not in candidate.requests):
-                if candidate.epoch is not None:
-                    identifier(playback_id)
-                candidate.realtime_grant = None
-                candidate.requests.add(rid)
-                candidate.envelope = Envelope(rid, None, (), (), realtime=True)
-        if (phase == "started" and candidate.envelope is None and segments == ["s1"]
-                and candidate.realtime_request == rid):
-            raise ValueError("speech_withheld")
+            if candidate.idle or candidate.realtime_candidate != rid or candidate.envelope is not None:
+                raise ValueError("device_playback_mismatch")
+            if candidate.realtime_grant != rid or asyncio.get_running_loop().time() >= candidate.realtime_until:
+                raise ValueError("speech_withheld")
+            if candidate.epoch is not None:
+                playback_id = identifier(playback_id)
+            candidate.realtime_grant = None
+            candidate.requests.add(rid)
+            candidate.envelope = Envelope(rid, None, (), (), phase="started", playback_id=playback_id, realtime=True)
+            return candidate.epoch is not None
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
         check_first_frame = envelope.notify or envelope.requires_recent or (envelope.realtime and conversation.epoch is not None)
         if phase == "started" and envelope.phase == "prepared":

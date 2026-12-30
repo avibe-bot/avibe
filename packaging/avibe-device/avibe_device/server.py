@@ -14,8 +14,8 @@ from aiohttp import WSMsgType, web
 
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
-from .controls import DeviceControls
-from .host import OPEN_SECONDS, REASONS, Host, HostFailure, failure_detail
+from .controls import DeviceControls, intent
+from .host import OPEN_SECONDS, REALTIME_SECONDS, REASONS, Host, HostFailure, failure_detail
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
@@ -914,9 +914,10 @@ class Conversation:
         self.turn_log[key] = min(self.turn_log.get(key, elapsed), elapsed)
 
     async def _try_route(self, utterance, deadline, enter, log):
-        """Return (text, control reply, outcome) or None to use STT once."""
+        """Return (text, outcome) or None to use STT once."""
         enter("realtime")
-        text = control = None
+        route_until = min(time.monotonic() + REALTIME_SECONDS, deadline - 16)
+        text = None
         spoken = "played"
         player = None
         frames = asyncio.Queue(maxsize=50)  # After the first packet: at most 49 packets and the end marker.
@@ -938,16 +939,13 @@ class Conversation:
             played.append("s1")
 
         async def emit(event):
-            nonlocal text, control, spoken, player, count
+            nonlocal text, spoken, player, count
             if event["event"] == "realtime_route":
                 self._timing("route", event["at_ns"], since_ns=self.capture_stopped_ns)
                 log["cloud_route_ms"] = event["route_ms"]
             elif event["event"] == "realtime_input":
                 text, spoken = self._heard_text(event["text"])
-                if spoken != "played":
-                    raise _LocalRoute
-                control = await self.controls.run(text)
-                if control is not None:
+                if spoken is None or (self.controls.enabled and intent(text) is not None):
                     raise _LocalRoute
             elif event["event"] == "audio" and text is not None:
                 packet = self.codec.output_frames(base64.b64decode(event["audio"], validate=True), reset=count == 0)
@@ -957,7 +955,7 @@ class Conversation:
                 if player is None:
                     self._timing("first_audio_validated")
                     player = self.scope.spawn(self._play_managed(
-                        ["s1"], lambda played: stream(played, packet), deadline, enter, log, started=started))
+                        ["s1"], lambda played: stream(played, packet), deadline - 16, enter, log, started=started))
                 else:
                     frames.put_nowait(packet)
             else:
@@ -965,26 +963,34 @@ class Conversation:
 
         try:
             try:
-                result = await self.host.call("route_turn", _emit=emit, conversation_id=self.conversation_id,
-                    request_id=self.request_id, audio=base64.b64encode(utterance.wav()).decode("ascii"))
+                async with asyncio.timeout_at(route_until):
+                    if time.monotonic() >= route_until:
+                        raise asyncio.TimeoutError
+                    result = await self.host.call("route_turn", _emit=emit, conversation_id=self.conversation_id,
+                        request_id=self.request_id, audio=base64.b64encode(utterance.wav()).decode("ascii"),
+                        _admission_deadline=time.time() + max(0, route_until - time.monotonic()))
             except _LocalRoute:
-                return text, control, spoken
-            except (ValueError, asyncio.TimeoutError) as error:
-                if isinstance(error, HostFailure) and error.detail is not None:
-                    log["realtime_failure"] = error.detail
+                return text, spoken
+            except (HostFailure, asyncio.TimeoutError) as error:
+                if isinstance(error, HostFailure):
+                    if error.reason not in {"voice_unavailable", "voice_upstream_unavailable"}:
+                        raise  # Binding refusal and unknown IPC termination fail closed.
+                    detail = error.detail
+                else:
+                    detail = "timeout"
+                if detail is not None:
+                    log["realtime_failure"] = detail
                 if player is not None:
-                    # Discard queued audio after a failed upstream continuation.
-                    # A started envelope drains its audible prefix once.
+                    # Keep the first packet owned by the player. In-flight
+                    # started must resolve: only a positive refusal permits STT.
                     while not frames.empty():
                         frames.get_nowait()
                     frames.put_nowait(None)
-                    try:
-                        await player
-                    except HostFailure:
-                        if authorized:
-                            raise
+                    accepted = await player
                     if authorized:
-                        return None, None, "interrupted"
+                        return None, "interrupted"
+                    if accepted is not False:
+                        raise ValueError("speech_withheld")
                 log["realtime_fallback"] = 1
                 return None
             if result.get("request_id") != self.request_id:
@@ -992,11 +998,11 @@ class Conversation:
             if player is not None and result.get("route") == "direct":
                 frames.put_nowait(None)
                 accepted = await player
-                return None, None, "silent" if accepted is False else "played"
+                return None, "silent" if accepted is False else "played"
             if result.get("route") != "text":
                 raise ValueError("host_voice_unavailable")
             text, spoken = self._heard_text(result["text"])
-            return text, None, spoken
+            return text, spoken
         finally:
             if player is not None and not player.done():
                 player.cancel()
@@ -1009,10 +1015,9 @@ class Conversation:
         its player are owned by this capture, and can never dispatch work.
         """
         text = ""
-        control = None
         routed = await self._try_route(utterance, deadline, enter, log) if utterance.started and self.route_v2 else None
         if routed is not None:
-            text, control, outcome = routed
+            text, outcome = routed
             if text is None or outcome is None:
                 return outcome
         elif utterance.started:
@@ -1029,7 +1034,7 @@ class Conversation:
                 chunks.append(event)
                 self._timing("first_sentence", event["at_ns"])
         async with asyncio.timeout(max(0.0, deadline - 16 - time.monotonic())):
-            reply = control if control is not None else (await self.controls.run(text) if text else None)
+            reply = await self.controls.run(text) if text else None
             if reply is not None:
                 response = await self.host.call("device_control",
                     conversation_id=self.conversation_id, request_id=self.request_id, text=text, output=reply)

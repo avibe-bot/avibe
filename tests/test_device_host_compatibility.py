@@ -111,8 +111,8 @@ async def _capture(ws, *, silent=False, voiced_frames=4, start=None):
     return start["request_id"]
 
 
-async def _drain(ws):
-    tts = await ws.receive_json(timeout=8)
+async def _drain(ws, *, start=None):
+    tts = start if start is not None else await ws.receive_json(timeout=8)
     assert tts["type"] == "tts" and tts["state"] == "start"
     await ws.send_json({**tts, "type": "playback", "state": "started"})
     frames = 0

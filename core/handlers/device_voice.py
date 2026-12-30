@@ -521,7 +521,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             if not isinstance(value, str) or len(value) > MAX_AUDIO_BYTES * 4 // 3 + 4:
                 raise ValueError("invalid_audio")
             payload = await sessions.route_turn(peer, args["conversation_id"], args["request_id"],
-                                                base64.b64decode(value, validate=True), emit)
+                                                base64.b64decode(value, validate=True), emit, deadline=request.deadline)
         elif (action == "transcribe"
               and set(args) in ({"action", "audio", "conversation_id", "request_id"},
                                 {"action", "audio", "conversation_id", "request_id", "short_clip"})):
@@ -541,8 +541,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 if isinstance(error, VoiceUpstreamFailure):
                     payload["failure_detail"] = error.detail
             await sessions.check(peer, conversation)
-            conversation.unheard_request = args["request_id"] if not re.sub(r"[\s。！？,.!?，、…]", "", payload["text"]) else None
-            if conversation.unheard_request:
+            if not sessions.record_transcription(conversation, args["request_id"], payload["text"]):
                 payload = {**payload, "outcome": "not_heard"}
         elif action == "speech" and set(args) == {"action", "text"}:
             payload = await cloud_audio(controller.config, "speech", args["text"])

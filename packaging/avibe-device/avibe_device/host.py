@@ -6,6 +6,7 @@ import json
 from .sentence import is_complete_sentence
 
 
+REALTIME_SECONDS = 10
 OPEN_SECONDS = 5  # Shared managed open/acquisition admission limit.
 
 

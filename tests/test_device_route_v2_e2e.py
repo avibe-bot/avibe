@@ -270,3 +270,194 @@ async def test_route_v2_checks_local_intents_before_cloud_audio(device_runtime, 
         assert device_runtime.calls == ["speech"]
         assert device_runtime.speech_texts == ["电量还剩67%。" if control else "Hello!"]
         assert _durable_rows(device_runtime) == ([], [])
+
+
+@pytest.mark.parametrize("source", ["direct", "delegate", "stt"])
+async def test_punctuation_capture_uses_the_same_retry_as_stt(device_runtime, monkeypatch, source):
+    from core.handlers.device_voice import cloud_audio
+
+    async def punctuation_audio(config, action, value):
+        if action == "transcribe":
+            device_runtime.calls.append(action)
+            return {"text": "。"}
+        return await cloud_audio(config, action, value)
+
+    monkeypatch.setattr("core.handlers.device_voice.cloud_audio", punctuation_audio)
+
+    async def replay(ws, rid):
+        await ws.send_json({"type": "input_transcript", "turn_id": rid, "transcript": "。"})
+        await ws.send_json({"type": "route", "turn_id": rid, "decision": source, "route_ms": 210,
+                            **({"question": "Untrusted rewrite"} if source == "delegate" else {})})
+        if source == "direct":
+            await ws.send_json({"type": "audio", "turn_id": rid, "audio": base64.b64encode(PCM).decode()})
+            await ws.send_json({"type": "response", "turn_id": rid, "transcript": "Do not play this."})
+        await ws.send_json({"type": "turn_done", "turn_id": rid, "input_transcript": "。"})
+
+    ready = "avibe-device-voice-v1" if source == "stt" else PROTOCOL
+    async with replay_cloud(monkeypatch, replay, ready=ready) as cloud, managed_board() as ws:
+        await _wake(ws)
+        await _capture(ws)
+        following = await _drain(ws)
+        await _capture(ws, silent=True, start=following)
+        assert (await ws.receive(timeout=8)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        assert cloud.upgrades == 1
+        assert device_runtime.speech_texts == ["I did not catch that. Please say it again."]
+        assert device_runtime.calls == (["transcribe"] if source == "stt" else []) + ["speech"]
+        assert _durable_rows(device_runtime) == ([], [])
+
+
+async def test_route_final_owner_check_cannot_outlive_the_realtime_ipc_budget(device_runtime, monkeypatch):
+    from core.handlers import device_realtime, device_session
+
+    monkeypatch.setattr(device_realtime, "REALTIME_SECONDS", .25)
+    entered = asyncio.Event()
+    released = asyncio.Event()
+    check = device_session.DeviceSessions.check
+
+    async def held_check(self, peer, conversation):
+        if conversation.realtime_request and not entered.is_set():
+            entered.set()
+            await released.wait()
+        return await check(self, peer, conversation)
+
+    monkeypatch.setattr(device_session.DeviceSessions, "check", held_check)
+
+    async def replay(ws, rid):
+        await ws.send_json({"type": "route", "turn_id": rid, "decision": "delegate", "route_ms": 15,
+                            "question": "Unsafe rewrite"})
+        await ws.send_json({"type": "input_transcript", "turn_id": rid, "transcript": "Do not deliver this late text."})
+        await ws.send_json({"type": "turn_done", "turn_id": rid, "input_transcript": "Do not deliver this late text."})
+
+    async with replay_cloud(monkeypatch, replay), managed_board() as ws:
+        await _wake(ws)
+        await _capture(ws)
+        try:
+            await asyncio.wait_for(entered.wait(), 4)
+            await _drain(ws)
+            assert device_runtime.calls == ["transcribe", "speech"]
+            rows, deliveries = _durable_rows(device_runtime)
+            assert [row["content_text"] for row in rows if row["type"] == "user"] == [QUESTION]
+            assert len(deliveries) == 1
+        finally:
+            released.set()
+
+
+@pytest.mark.parametrize("boundary", ["before_authorization", "after_authorization"])
+async def test_route_timeout_resolves_the_in_flight_started_receipt(device_runtime, monkeypatch, boundary):
+    from core.handlers import device_realtime, device_voice
+
+    monkeypatch.setattr(device_realtime, "REALTIME_SECONDS", 1.5)
+    started_inbound, release_started, route_failed = (asyncio.Event() for _ in range(3))
+    playback_results = []
+    current = device_voice.handle_device_voice
+
+    async def observe(controller, request, **kwargs):
+        args = request.arguments
+        started = args["action"] == "playback" and args.get("phase") == "started"
+        if started and not started_inbound.is_set():
+            started_inbound.set()
+            if boundary != "after_authorization":
+                await release_started.wait()
+        result = await current(controller, request, **kwargs)
+        if started:
+            playback_results.append(result["payload"])
+        if args["action"] == "route_turn" and not result["payload"]["ok"]:
+            assert result["payload"]["failure_detail"] == "timeout"
+            route_failed.set()
+        return result
+
+    monkeypatch.setattr(device_voice, "handle_device_voice", observe)
+
+    async def replay(ws, rid):
+        await ws.send_json({"type": "route", "turn_id": rid, "decision": "direct", "route_ms": 20})
+        await ws.send_json({"type": "input_transcript", "turn_id": rid, "transcript": "This is a short question."})
+        await ws.send_json({"type": "audio", "turn_id": rid, "audio": base64.b64encode(PCM).decode()})
+        assert (await ws.receive(timeout=4)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+
+    async with replay_cloud(monkeypatch, replay), aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            await wake(ws, sid)
+            rid = await _capture(ws)
+            try:
+                await asyncio.wait_for(started_inbound.wait(), 3)
+                if boundary == "after_authorization":
+                    start = await ws.receive_json(timeout=3)
+                    assert start["state"] == "start" and start["request_id"] == rid
+                    await asyncio.wait_for(route_failed.wait(), 4)
+                    following = await _drain(ws, start=start)
+                    assert following["state"] == "start"
+                    assert len(playback_results) == 1 and playback_results[0]["ok"]
+                    assert not device_runtime.calls and _durable_rows(device_runtime) == ([], [])
+                else:
+                    await asyncio.wait_for(route_failed.wait(), 4)
+                    assert not device_runtime.calls and _durable_rows(device_runtime) == ([], [])
+                    release_started.set()
+                    await _drain(ws)
+                    assert [result["ok"] for result in playback_results] == [False, True]
+                    assert playback_results[0]["reason"] == "speech_withheld"
+                    assert device_runtime.calls == ["transcribe", "speech"]
+                    rows, deliveries = _durable_rows(device_runtime)
+                    assert [row["content_text"] for row in rows if row["type"] == "user"] == [QUESTION]
+                    assert len(deliveries) == 1
+            finally:
+                release_started.set()
+
+
+async def test_new_signed_owner_cancels_route_without_stt_or_playback(device_runtime, monkeypatch):
+    entered, cloud_closed = asyncio.Event(), asyncio.Event()
+
+    async def replay(ws, rid):
+        await ws.send_json({"type": "route", "turn_id": rid, "decision": "direct", "route_ms": 20})
+        await ws.send_json({"type": "input_transcript", "turn_id": rid, "transcript": "Tell me something."})
+        entered.set()
+        message = await ws.receive(timeout=8)
+        assert message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        cloud_closed.set()
+
+    async with replay_cloud(monkeypatch, replay), aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as old:
+            sid = await idle_hello(old)
+            await wake(old, sid)
+            await _capture(old)
+            await asyncio.wait_for(entered.wait(), 4)
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as new:
+                assert await idle_hello(new) != sid
+                assert (await old.receive(timeout=4)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                await asyncio.wait_for(cloud_closed.wait(), 4)
+                assert not device_runtime.calls and _durable_rows(device_runtime) == ([], [])
+
+
+async def test_unheard_route_reads_a_pending_result_before_considering_a_retry(device_runtime, monkeypatch):
+    from tests.test_device_session_e2e import ANSWER
+
+    runtime = device_runtime
+    captures = 0
+
+    async def replay(ws, rid):
+        nonlocal captures
+        captures += 1
+        text = QUESTION if captures == 1 else "。"
+        await ws.send_json({"type": "route", "turn_id": rid, "decision": "delegate", "route_ms": 20,
+                            "question": "Untrusted rewrite"})
+        await ws.send_json({"type": "input_transcript", "turn_id": rid, "transcript": text})
+        await ws.send_json({"type": "turn_done", "turn_id": rid, "input_transcript": text})
+
+    async with replay_cloud(monkeypatch, replay), managed_board() as ws:
+        await _wake(ws)
+        await _capture(ws)
+        following = await _drain(ws)
+        await asyncio.wait_for(runtime.entered.wait(), 4)
+        runtime.release.set()
+        await asyncio.wait_for(runtime.finished.wait(), 4)
+        await _until(lambda: runtime.session_id not in runtime.controller.session_turns.in_flight,
+                     "pending result committed")
+        await _capture(ws, start=following)
+        await _drain(ws)
+        assert runtime.speech_texts == ["I'll ask Vibey to handle it.", ANSWER]
+        assert runtime.calls == ["speech", "speech"]
+        rows, deliveries = _durable_rows(runtime)
+        assert [row["content_text"] for row in rows if row["type"] == "user"] == [QUESTION]
+        assert len(deliveries) == 1

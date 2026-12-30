@@ -14,9 +14,8 @@ import wave
 
 import aiohttp
 
+from avibe_device.host import REALTIME_SECONDS
 from core.handlers.device_voice import VoiceUpstreamFailure
-
-REALTIME_SECONDS = 10
 COOLDOWN_SECONDS = 30
 MAX_OUTPUT_PCM = 24000 * 2 * 30
 SEGMENT_PCM_BYTES = 24000 * 2 * 600 // 1000
