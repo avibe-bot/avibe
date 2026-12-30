@@ -16,7 +16,7 @@ import type { Passage } from '../../lib/letters';
 import { lightLines } from '../../lib/lightUp';
 import { canReadAloud, readAloud, stopAloud, useAloud, useAloudAvailable } from '../../lib/readAloud';
 import { keyOf, myReaction } from '../../lib/reactions';
-import { copyTextToClipboard } from '../../lib/utils';
+import { cn, copyTextToClipboard } from '../../lib/utils';
 import { passageAt, passageBoxes } from '../../lib/wordPlaces';
 import { Drawing } from './EmojiDrawing';
 import { TodoBarItems, type TodoChatPlace } from './todo/TodoMarks';
@@ -263,8 +263,9 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
     const timer = window.setTimeout(onClose, COPIED_MS);
     return () => window.clearTimeout(timer);
   }, [copied, onClose]);
-  // Five words in a row: on a phone narrower than 390 they stand a little closer, so that none is cut off.
-  const item = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium max-[389px]:px-2.5 max-[374px]:px-2';
+  // Five words in a row: on a phone narrower than 390 they stand a little closer, so that none is cut off. A row
+  // without the fifth stands as it always did.
+  const item = cn('h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium', canRead && 'max-[389px]:px-2.5 max-[374px]:px-2');
   const hasCopy = Boolean(message.text?.trim());
   const hasActionRow = !emojisOnly && Boolean(onQuote || hasCopy || todoPlace || canRead);
   return createPortal(

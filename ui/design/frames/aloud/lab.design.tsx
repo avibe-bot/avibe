@@ -75,6 +75,9 @@ const fixtures: WorkbenchFixtures = workbenchFixtures(
 // One element for every sentence: the tap that asks opens it, so that it may sound a moment later (a phone
 // refuses a sound that no tap began).
 let player: HTMLAudioElement | null = null;
+// A phone that refused the later start once: from then on a sentence starts in the tap itself, so that a second
+// tap does read it.
+let inTheTap = false;
 const engine: AloudEngine = {
   available: CASE !== 'off',
   begin(which, tell) {
@@ -112,18 +115,16 @@ const engine: AloudEngine = {
       };
       sound.src = `${SOUNDS}${VOICE}_${SAMPLE[which.id] ?? 'none'}.mp3`;
       sound.load();
-      void sound.play().catch(() => undefined);
-      sound.pause();
-      // A real voice needs a second or two for its first sound; the recorded one waits as long.
-      later(() => {
+      const start = () => {
         if (broken) {
           tell.cannot('failed');
           return;
         }
-        const failed = () => {
+        const failed = (error?: unknown) => {
+          if (error instanceof DOMException && error.name === 'NotAllowedError') inTheTap = true;
           if (!over) tell.cannot('failed');
         };
-        sound.onerror = failed;
+        sound.onerror = () => failed();
         sound.onplaying = () => {
           if (!over) tell.sound();
         };
@@ -131,7 +132,14 @@ const engine: AloudEngine = {
           if (!over) tell.end();
         };
         void sound.play().catch(failed);
-      }, FIRST_SOUND_MS);
+      };
+      if (inTheTap) start();
+      else {
+        void sound.play().catch(() => undefined);
+        sound.pause();
+        // A real voice needs a second or two for its first sound; the recorded one waits as long.
+        later(start, FIRST_SOUND_MS);
+      }
     }
     return cut;
   },
