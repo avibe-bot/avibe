@@ -115,6 +115,14 @@ function ActiveBotHold({
       await api.sendSessionMessage(bot.session_id, { text, metadata });
       return true;
     },
+    prepareSend: () => {
+      const sessionId = botForHandle(targetRef.current?.handle)?.session_id;
+      return async (text, metadata) => {
+        if (!sessionId) return false;
+        await api.sendSessionMessage(sessionId, { text, metadata });
+        return true;
+      };
+    },
     onTap: () => tapRef.current?.(),
     onRingStart: () => {
       if (availableRef.current === false || voiceConsentForPress() !== 'granted') return;
@@ -192,7 +200,7 @@ function ActiveBotHold({
     };
   }, [hold.available]);
 
-  const { bind: gesture, phase, sendLocked } = hold;
+  const { acceptsPress, bind: gesture, phase, sendLocked } = hold;
   useEffect(() => {
     if (phase === 'idle') prefetchedContextRef.current = null;
   }, [phase]);
@@ -200,7 +208,7 @@ function ActiveBotHold({
     onPointerDown: (event, onTap) => {
       // The press a hold may take decides who the take goes to; a press while a take is pending
       // (or with another button) leaves it as it is.
-      if (phase === 'idle' && event.button === 0) {
+      if ((acceptsPress ?? phase === 'idle') && event.button === 0) {
         prefetchedContextRef.current = null;
         const next: Target = { handle: bot.handle, pointer: event.pointerType === 'mouse' ? 'mouse' : 'touch' };
         targetRef.current = next;
@@ -225,7 +233,7 @@ function ActiveBotHold({
     },
     onContextMenu: gesture.onContextMenu,
     style: AVATAR_HOLD_STYLE,
-  }), [gesture, phase, sendLocked]);
+  }), [acceptsPress, gesture, phase, sendLocked]);
 
   useEffect(() => {
     bindImplRef.current = bind;

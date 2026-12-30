@@ -201,6 +201,9 @@ export const NATIVE_NO_SOUND_MS = 5_000;
 export type HoldToTalkOptions = {
   /** Sends the final text; resolves true once the message is accepted. */
   send: (text: string, metadata: VoiceMessageMetadata) => Promise<boolean>;
+  /** Optional synchronous snapshot of the send target captured when delivery begins (before any
+   *  FIFO queue wait behind an earlier in-flight send), for multi-target surfaces like BotHold. */
+  prepareSend?: () => (text: string, metadata: VoiceMessageMetadata) => Promise<boolean>;
   /** Extra metadata captured when a press is accepted (before the hold threshold) and carried
    *  on every send of that take (release, lock, interruption, retry, and undo-resume). */
   sendMetadata?: () => Record<string, unknown> | null | undefined;
@@ -744,6 +747,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   };
   const activeSendRef = useRef<InFlightSend | null>(null);
   const inFlightSendsRef = useRef<Set<InFlightSend>>(new Set());
+  const sendQueueRef = useRef<Promise<void> | null>(null);
   const attachPendingPrior = useCallback((promise: Promise<string | null>) => {
     const token = Symbol('restored-prior');
     pendingPriorRef.current = { promise, token };
@@ -1077,7 +1081,24 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setFinalizing(false);
     setSettleFor(mode);
     toPhase('settling');
-    const ok = await latest.current.send(words, metadata).catch(() => false);
+    // Snapshot multi-target send recipients synchronously before any FIFO queue wait.
+    const sendBound = latest.current.prepareSend?.();
+    // Serialize outgoing voice sends in strict FIFO order so a fast second take can never
+    // overtake a slow earlier send on the wire, while keeping hold capture free immediately.
+    const priorSend = sendQueueRef.current;
+    let releaseSendQueue!: () => void;
+    const queueSlot = new Promise<void>((resolve) => { releaseSendQueue = resolve; });
+    sendQueueRef.current = queueSlot;
+    let ok = false;
+    try {
+      if (priorSend) await priorSend;
+      if (mounted.current && desktopVoiceLock.allowed()) {
+        ok = await (sendBound ?? latest.current.send)(words, metadata).catch(() => false);
+      }
+    } finally {
+      if (sendQueueRef.current === queueSlot) sendQueueRef.current = null;
+      releaseSendQueue();
+    }
     inFlightSendsRef.current.delete(inFlight);
     if (activeSendRef.current === inFlight) activeSendRef.current = null;
     // The words landed: the kept copy goes, whether or not this surface is still here.
@@ -2932,14 +2953,21 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     };
     moveTake(take.current);
     for (const prior of detachedPriorsRef.current) moveTake(prior);
+    for (const sending of inFlightSendsRef.current) {
+      moveTake(sending.take);
+      for (const prior of sending.detachedPriors) moveTake(prior);
+    }
     moveTake(undoRef.current?.interruptedTake);
     undoRef.current?.priorTakes?.forEach((prior) => moveTake(prior));
     for (const dictation of setAsideDictationsRef.current) dictation.retarget(sessionId);
     setAsideDictationsRef.current.clear();
   }, []);
 
+  const acceptsPress = phase === 'idle' || (phase === 'settling' && !finalizing && settleFor === 'send');
+
   return {
     phase,
+    acceptsPress,
     over,
     liveStore,
     retarget,

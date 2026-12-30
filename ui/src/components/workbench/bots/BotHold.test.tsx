@@ -23,10 +23,12 @@ const hold = vi.hoisted(() => ({
   progress: 0,
   ringDurationMs: null as number | null,
   available: true as boolean | null,
+  acceptsPress: undefined as boolean | undefined,
   discard: vi.fn(),
   sendLocked: vi.fn(),
   options: null as null | {
     send?: (text: string, metadata: Record<string, unknown>) => Promise<boolean>;
+    prepareSend?: () => (text: string, metadata: Record<string, unknown>) => Promise<boolean>;
     sendMetadata?: () => Record<string, unknown> | null | undefined;
     context?: () => unknown;
     onRingStart?: () => void;
@@ -43,7 +45,7 @@ vi.mock('../../voice/useHoldToTalk', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../voice/useHoldToTalk')>()),
   useHoldToTalk: (options: NonNullable<typeof hold.options>) => ({
     ...((hold.options = options), {}),
-    phase: hold.phase, interruptReason: 'send-failed', text: hold.phase === 'starting' ? '' : 'heard', stash: '', seconds: hold.phase === 'starting' ? 0 : 3,
+    phase: hold.phase, acceptsPress: hold.acceptsPress, interruptReason: 'send-failed', text: hold.phase === 'starting' ? '' : 'heard', stash: '', seconds: hold.phase === 'starting' ? 0 : 3,
     progress: hold.progress, ringDurationMs: hold.ringDurationMs, outcome: null,
     available: hold.available, holdable: hold.phase !== 'interrupted', canRetry: false, micStarting: hold.phase === 'starting',
     bind: {
@@ -400,5 +402,48 @@ describe('the hold every Bot avatar shares', () => {
       expect(document.querySelector('[data-voice-target="lock"]')).not.toBeNull();
       expect(document.querySelector('[data-voice-target="cancel"]')).not.toBeNull();
     });
+  });
+
+  it('locks in each Bot recipient synchronously via prepareSend when a follow-up hold switches Bots during a slow send', async () => {
+    hold.sendSessionMessage.mockReset().mockResolvedValue({ id: 'msg_bot_voice' });
+    const twoAvatars = () => (
+      <MemoryRouter>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: capabilitiesFor('owner') }}
+        >
+          <BotsContext.Provider value={state([pm, cso], true)}>
+            <BotHoldProvider>
+              <Avatar of={pm} />
+              <Avatar of={cso} />
+            </BotHoldProvider>
+          </BotsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>
+    );
+    const { getByText, rerender } = render(twoAvatars());
+
+    // Hold pm -> begins settling send -> prepareSend captures ses_pm synchronously.
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'touch' });
+    const sendPm = hold.options!.prepareSend!();
+
+    // While pm's send awaits the server (acceptsPress = true), user starts a follow-up hold on cso.
+    hold.phase = 'settling';
+    hold.acceptsPress = true;
+    rerender(twoAvatars());
+    fireEvent.pointerDown(getByText('cso'), { button: 0, pointerType: 'touch' });
+    const sendCso = hold.options!.prepareSend!();
+
+    // Even after targetRef moved to cso, pm's bound sender still delivers to ses_pm and cso's to ses_cso.
+    await expect(sendPm('To PM', { input: 'voice' })).resolves.toBe(true);
+    await expect(sendCso('To CSO', { input: 'voice' })).resolves.toBe(true);
+    expect(hold.sendSessionMessage).toHaveBeenNthCalledWith(1, 'ses_pm', {
+      text: 'To PM',
+      metadata: { input: 'voice' },
+    });
+    expect(hold.sendSessionMessage).toHaveBeenNthCalledWith(2, 'ses_cso', {
+      text: 'To CSO',
+      metadata: { input: 'voice' },
+    });
+    hold.acceptsPress = undefined;
   });
 });

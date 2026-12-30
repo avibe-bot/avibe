@@ -2134,8 +2134,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       touchHeldRef.current = false;
       // The controls in the box are buttons, never a hold.
       if (isInteractiveTarget(event.target)) return;
-      // The same conditions the hook takes a press on.
-      const takes = event.button === 0 && hold.phase === 'idle' && canHoldNow(event.pointerType) && !isAnyVoiceCaptureActive();
+      // The same conditions the hook takes a press on (including when an earlier voice send is
+      // settling in the background after transcription finished).
+      const holdAcceptsPress = hold.acceptsPress ?? hold.phase === 'idle';
+      const takes = event.button === 0 && holdAcceptsPress && canHoldNow(event.pointerType) && !isAnyVoiceCaptureActive();
       touchHeldRef.current = takes && event.pointerType !== 'mouse';
       if (takes) {
         const rect = event.currentTarget.getBoundingClientRect();

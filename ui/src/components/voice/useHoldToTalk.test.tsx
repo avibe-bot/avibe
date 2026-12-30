@@ -6121,7 +6121,7 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     });
   });
 
-  it('accepts a new hold immediately while an earlier send awaits the server and isolates both outcomes', async () => {
+  it('accepts a new hold immediately while an earlier send awaits the server, preserves FIFO send order, and isolates both outcomes', async () => {
     let settleFirst!: (ok: boolean) => void;
     let settleSecond!: (ok: boolean) => void;
     send
@@ -6146,24 +6146,31 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     expect(pipeline.takes).toHaveLength(2);
     expect(hold.phase).toBe('listening');
     expect(hold.text).toBe('');
+    expect(hold.outcome).toBeNull();
 
     await speak('第二句');
     expect(hold.phase).toBe('recording');
     expect(hold.text).toBe('第二句');
 
-    // Take #1's slow send succeeds while take #2 is still recording: must land #1 without disturbing #2.
-    await act(async () => settleFirst(true));
-    await flush();
-    expect(pipeline.takes[0].landed).toHaveBeenCalledOnce();
-    expect(hold.phase).toBe('recording');
-    expect(hold.text).toBe('第二句');
-
-    // Release take #2 -> sends cleanly on its own.
+    // Release and finish transcribing take #2 BEFORE take #1's slow send returns:
+    // take #2 must wait behind take #1 in FIFO order rather than overtaking it on the wire.
     await elapse(1_000);
     up(el);
     await act(async () => pipeline.takes[1].resolve('第二句完整'));
     await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('settling');
+
+    // Once take #1 settles, take #1 lands silently (no 'sent' outcome overriding take #2) and
+    // take #2 immediately leaves for the server in strict FIFO order.
+    await act(async () => settleFirst(true));
+    await flush();
+    expect(pipeline.takes[0].landed).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenNthCalledWith(2, '第二句完整', { input: 'voice' });
+    expect(hold.phase).toBe('settling');
+    expect(hold.outcome).toBeNull();
+
     await act(async () => settleSecond(true));
     await flush();
     expect(pipeline.takes[1].landed).toHaveBeenCalledOnce();
@@ -6171,7 +6178,7 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     expect(hold.outcome).toBe('sent');
   });
 
-  it('detaches a failed earlier send to pending voice messages without interrupting or bleeding into a new hold', async () => {
+  it('detaches a failed earlier send to pending voice messages with no card or haptic over a running hold', async () => {
     let settleFirst!: (ok: boolean) => void;
     send
       .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
@@ -6192,14 +6199,20 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     await speak('第二句继续');
     expect(hold.phase).toBe('recording');
     expect(hold.text).toBe('第二句继续');
+    native.impact.mockClear();
+    native.notify.mockClear();
 
-    // Take #1 fails on the server: its dictation detaches to pending voice messages, never interrupts #2.
+    // Take #1 fails on the server: its dictation detaches to pending voice messages, never interrupts
+    // or vibrates over #2, and never changes #2's text or phase.
     await act(async () => settleFirst(false));
     await flush();
     expect(pipeline.takes[0].detach).toHaveBeenCalledOnce();
     expect(pipeline.takes[0].landed).not.toHaveBeenCalled();
+    expect(native.impact).not.toHaveBeenCalled();
+    expect(native.notify).not.toHaveBeenCalled();
     expect(hold.phase).toBe('recording');
     expect(hold.interruptReason).toBeNull();
+    expect(hold.outcome).toBeNull();
     expect(hold.text).toBe('第二句继续');
 
     // Take #2 completes and sends only its own words.
@@ -6211,5 +6224,38 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     expect(pipeline.takes[1].landed).toHaveBeenCalledOnce();
     expect(hold.phase).toBe('idle');
     expect(hold.outcome).toBe('sent');
+  });
+
+  it('does not send a queued follow-up take after unmount and leaves it detached in pending voice messages', async () => {
+    let settleFirst!: (ok: boolean) => void;
+    send
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }))
+      .mockResolvedValueOnce(true);
+
+    const view = render(<Harness send={send} onTap={onTap} />);
+    const el = view.getByTestId('held');
+    await flush();
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('第一句'));
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[1].resolve('第二句待发'));
+    await flush();
+    // Take #2 is waiting behind take #1 in the FIFO queue.
+    expect(send).toHaveBeenCalledTimes(1);
+
+    // Leaving the page detaches both takes; when take #1 lands, take #2 must NOT send off-page.
+    view.unmount();
+    expect(pipeline.takes[1].detach).toHaveBeenCalled();
+    await act(async () => settleFirst(true));
+    await flush();
+    expect(pipeline.takes[0].landed).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });

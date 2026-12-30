@@ -630,6 +630,16 @@ describe('the system’s touch gestures', () => {
     expect(document.querySelector('.bg-mint\\/10')).not.toBeNull();
   });
 
+  it('suppresses touchstart on a follow-up hold started while an earlier voice send settles in the background', async () => {
+    const { rerender } = renderComposer();
+    await asrAvailable();
+    hookMock.state = { phase: 'settling', settleFor: 'send', acceptsPress: true };
+    rerender(view());
+    fireEvent.pointerDown(textarea(), { button: 0, pointerType: 'touch' });
+    expect(touchStart(textarea()).defaultPrevented).toBe(true);
+    expect(box().style.touchAction).toBe('none');
+  });
+
   it('leaves a touch the hold refused to the system', async () => {
     renderComposer();
     await asrAvailable();
