@@ -319,9 +319,14 @@ export const SettingsMicrophonePage: React.FC = () => {
     const onVisibilityChange = () => {
       if (document.hidden) stop(true);
     };
+    const onPageHide = () => {
+      stop(true);
+    };
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
       stop();
     };
   }, [stop]);

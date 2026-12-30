@@ -838,9 +838,14 @@ def adapt_app_windows(source):
     # test: all fixture local/control stores are ephemeral, explicitly limiting
     # runtime evidence to separation of the test-owned stores.
     text = text.replace(".incognito(source.runtime.disposable)", ".incognito(true)")
-    needle = "    let status = launch_owned(source, request, protocol, None).await;"
+    # Pause inside the serializer, then observe the final result after the
+    # document fence and replay handling have settled.
+    needle = "            launch_owned(source, request, protocol, None, Some(deadline)).await"
     assert text.count(needle) == 1
-    text = text.replace(needle, '    fixture::pause("launch").await;\n' + needle +
+    text = text.replace(needle, '            fixture::pause("launch").await;\n' + needle)
+    needle = "    let status = launch_serialized(source, request, protocol).await;"
+    assert text.count(needle) == 1
+    text = text.replace(needle, needle +
                         '\n    println!("{}",serde_json::json!({"event":"app_launch_finished","requestId":request.request_id,"status":status}));')
     # The native acceptance fixture observes the effect decision while AppKit
     # presentation is suppressed. This is deliberately not visible-window proof.

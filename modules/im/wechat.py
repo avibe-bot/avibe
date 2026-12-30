@@ -1565,7 +1565,7 @@ class WeChatBot(BaseIMClient):
         if parsed and parsed[0] == "stop" and (handler := self.on_command_callbacks.get("stop")):
             if self.sessions and not self.sessions.try_record_processed_message(*disposition):
                 return
-            self._spawn_scoped_stop(from_user, context, handler, parsed[1], notice=self._t("error.stopFailedShort", context.channel_id))
+            self._spawn_scoped_stop(from_user, self._run_stop(context, handler, parsed[1]))
             return
         if await self.dispatch_text_command(
             context,

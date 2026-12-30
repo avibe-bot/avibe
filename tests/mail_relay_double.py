@@ -385,7 +385,7 @@ class RelayDouble:
                     row.row = dict(row.row, lease_token=uid())
                     row.lease = self.now + timedelta(seconds=120)
                     letters.append(row.row)
-            return 200, dict(letters=letters[:64], poll_after_seconds=300, **({"outside": word} if word else {}))
+            return 200, dict(letters=self._beside(name, letters[:64]), poll_after_seconds=300, **({"outside": word} if word else {}))
         assert action == "ack" and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:
@@ -398,6 +398,9 @@ class RelayDouble:
                 del self.strangers[item["id"]]
             results.append(dict(id=item["id"], status=200))
         return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}
+
+    def _beside(self, name, letters):
+        return [self.files.beside(name, letter) for letter in letters] if self.files else letters
 
     def apply_lookup(self, body):
         for other, peer in self.keys.items():
@@ -563,7 +566,7 @@ class RelayDouble:
                 row.next = self.now + timedelta(seconds=row.delay)
                 row.delay = min(21600, row.delay * 2)
                 letters.append(item)
-            return 200, dict(letters=letters, friends_state=state, poll_after_seconds=self.poll_after_seconds)
+            return 200, dict(letters=self._beside(name, letters), friends_state=state, poll_after_seconds=self.poll_after_seconds)
         assert action in ("ack", "refuse") and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:

@@ -486,6 +486,7 @@ class Controller:
         # binds the routing-context builder + exposes the gate endpoints; the gate,
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
+        from core.mail_comes_down import FromAvibes
         from core.mail_exchange_work import ExchangeWork
         from core.mail_fetch import LargeFiles
         from core.mail_goes_up_lane import GoesUp
@@ -520,6 +521,7 @@ class Controller:
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES, LargeFiles(self.mail_exchange)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_UP, GoesUp(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES_DOWN, FromAvibes(self.mail_exchange)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_SENDING, OutgoingMail(self.mail_exchange)),
         ]
         # The internal server publishes the Session gate before waiting on this

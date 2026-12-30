@@ -1550,9 +1550,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     try {
       await captureClaim.ready;
       if (!desktopVoiceLock.current(lockToken)) return;
-      // In the iOS App the App records this take too, once its microphone is allowed
+      // In the iOS App the App records this take too, asking natively when supported
       // (lib/nativeVoiceCapture): one owner of the audio session, and no microphone of the page's.
-      const nativeCapture = await voiceRuntime.nativeCaptureAllowed();
+      micRequestedAt = trace.mark();
+      const nativeCapture = await voiceRuntime.ensureNativeCapturePermission();
       if (!desktopVoiceLock.current(lockToken)) return;
       if (isAndroidCompatibility() && !nativeCapture) {
         captureClaim.release();
@@ -1560,7 +1561,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         showToast(t('voice.micFailed'), 'error');
         return;
       }
-      micRequestedAt = trace.mark();
       stream = nativeCapture ? voiceRuntime.emptyVoiceStream() : await requestVoiceInputStream();
       // The App's capture settles its own microphone.
       if (!nativeCapture) trace.micSettled(micRequestedAt);

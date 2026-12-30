@@ -13796,9 +13796,9 @@ def _read_session_bootstrap(session_id, authorization_context, session):
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        conn.exec_driver_sql('BEGIN')  # The messages, the one a Turn has just taken, and the queue, all of one moment.
         if is_partner_topic(session_id):
             from storage.project_access_service import can_read_partner_history
-            conn.exec_driver_sql('BEGIN')
             if not can_read_partner_history(conn, authorization_context, session_id):
                 return None, False
         can_chat = _session_can_chat(conn, authorization_context, session_id)
@@ -14882,8 +14882,8 @@ def sessions_messages_list(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
-        if is_partner_topic(session_id):
-            conn.exec_driver_sql('BEGIN')
+        # One moment for the messages and the one a Turn has just taken: accepted in between, it would be in neither.
+        conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -16698,6 +16698,7 @@ async def sessions_messages_create(session_id: str):
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
         with engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")  # Its state, and whether the next Turn begins with it, are of one moment.
             current = message_deliveries.get_delivery(conn, taken)
             if current is None:
                 return {**message, "state": "retired"}
@@ -16855,6 +16856,9 @@ async def sessions_messages_create(session_id: str):
         pending = True
     if pending:
         return _taken_message({**current, "delivery_state": state, "queued": state == "reserved" or bool(current.get("queued"))})
+    # The row was read after the dispatch had answered: a Turn may have taken in between what waited then.
+    if state not in ENQUEUED_SUBMISSION_STATES:
+        body = {**body, "queued": False}
     return jsonify({**current, **body}), 202
 
 
@@ -17259,9 +17263,11 @@ def _web_pending_input_count(queued: list[dict]) -> int:
 
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
+    from storage.background import _sqlite_read_snapshot
     from storage.sender_identity import attach_sender_labels
 
-    rows = message_deliveries.list_queued(conn, queue_of(conn, session_id), include_steering=True)
+    with _sqlite_read_snapshot(conn):  # The rows, and whether the next Turn begins with them, are of one moment.
+        rows = message_deliveries.list_queued(conn, queue_of(conn, session_id), include_steering=True)
     visible = [row for row in rows if _queue_item_for_context(conn, session_id, row, context)]
     visible = message_deliveries.public_delivery_payloads(visible, conn, context)
     attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved" or row.get("next_turn")])
