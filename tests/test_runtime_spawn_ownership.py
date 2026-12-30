@@ -21,6 +21,7 @@ import pytest
 
 from core import process_isolation
 from core.watch_protocol import LAST_DELIVERY_ENV, WATCH_ID_ENV
+from tests.fake_pid_helpers import fake_pid
 from vibe import runtime
 
 MARKER = "avibe-spawn-ownership-probe"
@@ -72,7 +73,7 @@ def test_ui_worker_can_take_over_only_its_own_windows_redirector(tmp_path, monke
     if case == 'different-port':
         worker_command[-1] = '5124'
     parent = SimpleNamespace(
-        pid=1357, cmdline=lambda: command, create_time=lambda: 1.0,
+        pid=fake_pid(), cmdline=lambda: command, create_time=lambda: 1.0,
         _proc=SimpleNamespace(exe=lambda: str(base if case == 'different-image' else launcher)),
     )
     worker = SimpleNamespace(
@@ -90,6 +91,8 @@ def test_ui_worker_can_take_over_only_its_own_windows_redirector(tmp_path, monke
 
     if case == 'unreadable':
         parent.cmdline = denied
+        # Windows has no ps fallback. Never ask the POSIX test host about the simulated parent.
+        monkeypatch.setattr(runtime, '_get_process_command_from_ps', lambda pid: None)
     if case == 'unknown-image':
         parent._proc.exe = denied
     if case == 'redirector':

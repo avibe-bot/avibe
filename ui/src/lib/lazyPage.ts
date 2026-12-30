@@ -1,6 +1,8 @@
 import { createElement, use } from 'react';
 import type { ComponentType } from 'react';
 
+import { isChunkLoadError } from './chunkLoadError';
+
 /** A component whose code is its own chunk, fetched by `preload` or on first render. */
 export type LazyPage<P extends object> = ComponentType<P> & {
   preload: () => Promise<ComponentType<P>>;
@@ -20,6 +22,30 @@ export function resetFailedPages(): void {
   for (const reset of [...failedPages]) reset();
 }
 
+const RETRY_MS = 1_000;
+/** How long a load goes on trying while the document is being left. */
+const LEAVING_MS = 30_000;
+let leavingAt = -Infinity;
+globalThis.addEventListener?.('beforeunload', () => { leavingAt = Date.now(); });
+
+/**
+ * Loads a page a render waits for, with one quiet second try. From the start of a
+ * reload until the next document arrives, WebKit answers every import with an error
+ * and asks the server for nothing, and that reload can be slow or never come: then
+ * the tries go on for a while, since the first one after it succeeds.
+ */
+async function loadPatiently<T>(load: () => Promise<T>, awaited: () => boolean): Promise<T> {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return await load();
+    } catch (error) {
+      const again = tries === 1 || Date.now() - leavingAt < LEAVING_MS;
+      if (!awaited() || !again || !isChunkLoadError(error)) throw error;
+    }
+    await new Promise((resolve) => { setTimeout(resolve, RETRY_MS); });
+  }
+}
+
 /**
  * A component loaded on demand (docs/plans/web-ui-first-load.md). `preload`
  * starts the fetch early — for the page the app opens on, and for the other
@@ -27,7 +53,7 @@ export function resetFailedPages(): void {
  * renders at once, as itself (no wrapper, so nothing remounts when it arrives).
  * Before that it suspends to the nearest `<Suspense>`; a router navigation is a
  * transition, which keeps the current screen up meanwhile. A fetch that fails
- * under a render stays cached so React hands it to the nearest error boundary
+ * under a render is tried again (`loadPatiently`), then stays cached so React hands it to the nearest error boundary
  * once without looping, until `reset()` (or `resetFailedPages()`). One that no
  * render waited for, a prefetch, leaves nothing behind: the first opening
  * fetches anew.
@@ -38,7 +64,7 @@ export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>
   let failed = false;
   let usedSuspense = false;
   const preload = () => {
-    pending ??= load().then(
+    pending ??= loadPatiently(load, () => usedSuspense).then(
       (component) => {
         loaded = component;
         return component;

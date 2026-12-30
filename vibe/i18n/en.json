@@ -194,6 +194,7 @@
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "storageWaiting": "Restart Avibe once to use phone features.",
     "storageLowSpace": "Not enough disk space for phone features. Free up space, then restart Avibe once.",
+    "storageWindowsUnavailable": "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. We're fixing it. Opening Avibe and chatting work as usual.",
     "storageUnusable": "The device data on this Avibe can't be used. Clear it, then link your phone again.",
     "expired": "Device voice request expired.",
     "localOnly": "Device voice requires the local host.",

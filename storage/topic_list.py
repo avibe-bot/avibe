@@ -189,8 +189,11 @@ def _page(keys: list[tuple], counts: dict, place: str, limit: int, cursor: tuple
 
 
 def _sorted_at():
-    c = agent_sessions.c
-    return func.coalesce(messages_service.visible_message_at(c.id), c.created_at).label('sorted_at')
+    # Rows are ranked by these texts, and by the page as times: a chat's whole second and a message's fraction of it must
+    # agree, or an empty chat stands in the first page here and at the end of the list there.
+    created = agent_sessions.c.created_at
+    created = func.replace(created, 'Z', case((created.like('%.%'), 'Z'), else_='.000000Z'))
+    return func.coalesce(messages_service.visible_message_at(agent_sessions.c.id), created).label('sorted_at')
 
 
 def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext, stamps: dict) -> dict:

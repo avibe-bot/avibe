@@ -174,4 +174,47 @@ describe('lazyPage', () => {
     expect(screen.getByRole('button').textContent).toBe('page 0');
     expect(load).toHaveBeenCalledTimes(2);
   });
+
+  it('tries a file that did not arrive once more, and keeps trying only while the document is being left', async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const lost = new TypeError('Importing a module script failed.');
+    const open = async (load: () => Promise<typeof Counter>) => {
+      const Page = lazyPage(load);
+      await mount(<Boundary><Suspense fallback={<p>loading</p>}><Page label="page" /></Suspense></Boundary>);
+    };
+    const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    try {
+      const once = vi.fn<() => Promise<typeof Counter>>().mockRejectedValueOnce(lost).mockResolvedValue(Counter);
+      await open(once);
+      expect(screen.queryByText('failed')).toBeNull();
+      await pass(1_000);
+      expect(screen.getByText('page 0')).toBeTruthy();
+      cleanup();
+
+      const gone = vi.fn<() => Promise<typeof Counter>>().mockRejectedValue(lost);
+      await open(gone);
+      await pass(5_000);
+      expect(screen.getByText('failed')).toBeTruthy();
+      expect(gone).toHaveBeenCalledTimes(2);
+      cleanup();
+
+      const crashed = vi.fn<() => Promise<typeof Counter>>().mockRejectedValue(new Error('broken module'));
+      await open(crashed);
+      expect(screen.getByText('failed')).toBeTruthy();
+      expect(crashed).toHaveBeenCalledTimes(1);
+      cleanup();
+
+      window.dispatchEvent(new Event('beforeunload'));
+      const leaving = vi.fn<() => Promise<typeof Counter>>().mockRejectedValue(lost);
+      await open(leaving);
+      await pass(20_000);
+      expect(screen.queryByText('failed')).toBeNull();
+      await pass(12_000);
+      expect(screen.getByText('failed')).toBeTruthy();
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
