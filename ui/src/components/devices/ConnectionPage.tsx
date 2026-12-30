@@ -89,10 +89,11 @@ export function ConnectionPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { remote, capabilities, letters } = useInstanceAuthorization();
+  const { remote, instanceKind, capabilities, letters } = useInstanceAuthorization();
   // Connection and direct switches are Member-managed; address, unbinding, rebinding and host LAN stay the owner's.
   const canManage = capabilities.can_manage_instance;
   const owner = capabilities.is_instance_owner;
+  const organization = instanceKind === 'organization';
   const lettersEnabledRef = useLatestRef(letters === true && owner);
   const unbindAbort = useRef<AbortController | null>(null);
   const asNewAbort = useRef<AbortController | null>(null);
@@ -655,9 +656,9 @@ export function ConnectionPage() {
     if (!rebind) return undefined;
     if (rebind.state === 'ready') return { ...rebind, busy: flowBusy, refusal: rebindRefused ?? rebind.refusal };
     if (rebind.state === 'asNewOffered') return { ...rebind, busy: flowBusy || rebindBusy, refusal: rebindRefused };
-    if (rebind.state === 'damaged') return { ...rebind, busy: rebindBusy, refusal: rebindRefused };
+    if (rebind.state === 'damaged') return { ...rebind, busy: rebindBusy, refusal: rebindRefused, ...(organization ? { organization: true } : {}) };
     return rebind;
-  }, [flowBusy, rebind, rebindBusy, rebindRefused]);
+  }, [flowBusy, organization, rebind, rebindBusy, rebindRefused]);
   const rebindStateRef = useLatestRef(rebindState);
 
   // Binding as a new computer deletes the binding at avibe.bot first, as unbinding does; after
@@ -690,6 +691,7 @@ export function ConnectionPage() {
             healthConnected: answer.hasSyncedHealthData,
             hasOpenMailbox,
             damaged: true,
+            ...(organization ? { organization: true } : {}),
           });
         } catch (error) {
           if (alive.current && asNewAbort.current === controller) {
@@ -742,7 +744,7 @@ export function ConnectionPage() {
         }
       }
     })();
-  }, [addressRef, flowRef, readHasOpenMailbox, readRebind, rebindStateRef, unbindReportRef]);
+  }, [addressRef, flowRef, organization, readHasOpenMailbox, readRebind, rebindStateRef, unbindReportRef]);
 
   const confirmAsNew = useCallback(() => {
     const confirmation = resetConfirmation.current;
