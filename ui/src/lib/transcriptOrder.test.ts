@@ -181,6 +181,8 @@ describe('mergeById', () => {
 
   it('fills late-arriving source-session provenance onto an existing live row (A9a)', () => {
     const live = { id: 'm1', created_at: t(1), source_session_id: null } as unknown as WorkbenchMessage;
+    // What the row is (`matter`) is known only to the read as well.
+    expect(mergeById([live], [{ ...live, metadata: { matter: 'plan' } } as WorkbenchMessage])[0].metadata).toEqual({ matter: 'plan' });
     const enriched = {
       id: 'm1',
       created_at: t(1),
