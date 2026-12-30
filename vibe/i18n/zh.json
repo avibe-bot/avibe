@@ -172,6 +172,8 @@
     },
     "consultVibey": "我问问 Vibey。",
     "chatInterrupted": "回复中断了。",
+    "voiceNotConfigured": "这台 Avibe 还没有开语音",
+    "voiceQuotaExhausted": "这个月的语音用完了",
     "sessionHandoffGeneric": "已经转交了。",
     "sessionHandoff": "我让{name}去办。",
     "fallbackTime": "这里现在是{time}。",
@@ -247,6 +249,16 @@
     "applyOnStart": "配置将在下次启动时应用。",
     "applyUnacknowledged": "控制器未确认后端刷新请求。",
     "restartAccepted": "{agent} 已重启。正在进行的工作会在原来的运行环境中完成，新的对话轮次会使用新的运行环境。"
+  },
+  "readAloud": {
+    "invalid_piece": "要念的段落应该是从 0 开始的数字。",
+    "voice_unavailable": "这个 Avibe 现在不能念消息。",
+    "session_send_forbidden": "能在这个对话里发消息的人才能让它念出来。",
+    "not_found": "没有这条可以念的消息。",
+    "read_aloud_consent_required": "先允许使用语音，再点一次。",
+    "nothing_to_read": "这条没有能念的文字。",
+    "voice_used_up": "这个月念完了。",
+    "voice_failed": "没念出来，再点一次。"
   },
   "errors": {
     "agentModelRequired": "请先在 Avibe 中为 {backend} Agent 或会话选择模型。",

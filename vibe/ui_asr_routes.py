@@ -731,7 +731,7 @@ def asr_status():
                 # account's answer to where its text goes then. Left out while it is not offered.
                 **(
                     {"read_aloud": {"consent": ui_server._voice_consent_for(ui_server._voice_consent_user_key(), about="read_aloud")}}
-                    if read_aloud.offers(config.remote_access.vibe_cloud.instance_id)
+                    if read_aloud.offers(config)
                     else {}
                 ),
                 # Whether, in the iOS App, the App recognises holds and records

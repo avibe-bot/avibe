@@ -172,6 +172,8 @@
     },
     "consultVibey": "I'll ask Vibey.",
     "chatInterrupted": "The reply was interrupted.",
+    "voiceNotConfigured": "Voice is not set up for this Avibe yet.",
+    "voiceQuotaExhausted": "This month's voice is used up.",
     "sessionHandoffGeneric": "I've passed that along.",
     "sessionHandoff": "I'll ask {name} to handle it.",
     "fallbackTime": "It's {time} here.",
@@ -247,6 +249,16 @@
     "applyOnStart": "Configuration will apply on next start.",
     "applyUnacknowledged": "Backend refresh was not acknowledged by the controller.",
     "restartAccepted": "{agent} restarted. Running work finishes where it started; new turns use the new runtime."
+  },
+  "readAloud": {
+    "invalid_piece": "The part to read is a number from 0.",
+    "voice_unavailable": "Messages cannot be read aloud on this Avibe.",
+    "session_send_forbidden": "Only people who can write in this chat can have a message read aloud.",
+    "not_found": "There is no such message to read.",
+    "read_aloud_consent_required": "Allow voice first, then tap again.",
+    "nothing_to_read": "Nothing here to read aloud.",
+    "voice_used_up": "Reading aloud is used up for this month.",
+    "voice_failed": "It was not read. Tap again."
   },
   "errors": {
     "agentModelRequired": "Select a model for the {backend} Agent or Session in Avibe before running it.",

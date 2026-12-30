@@ -1,5 +1,7 @@
 """A partner's message read aloud: what is said, in which pieces and whose voice, and who may ask for it."""
 import asyncio
+import json
+import time
 from types import SimpleNamespace
 
 from aiohttp import web
@@ -7,6 +9,7 @@ import pytest
 
 from core import read_aloud
 from core.handlers.device_voice import speech_prose
+from storage.models import messages
 from tests.test_device_voice import audio, site
 from tests.test_partner_topic_talk import create, end, start, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
@@ -66,14 +69,44 @@ def test_where_nothing_can_be_said_there_is_no_piece(text):
     assert read_aloud.pieces(text) == []
 
 
+def test_nothing_of_a_message_is_lost_but_the_address_itself():
+    said = lambda text: " ".join(" ".join(read_aloud.pieces(text)).split())  # noqa: E731
+    # Chinese has no space beside an address.
+    assert said("请看https://example.com/a，谢谢你。明天见。") == "请看，谢谢你。明天见。"
+    assert said("写给alice@example.com就好，或者看docs.example.com/start。") == "写给就好，或者看。"
+    # A bare name is the subject of its sentence, not a place to go to.
+    assert said("avibe.bot 不保存录音，改在 main.py 里。") == "avibe.bot 不保存录音，改在 main.py 里。"
+    assert said("It returns List<String> now.\n\nAnd this goes on.") == "It returns List now. And this goes on."
+    assert said("<details>\n<summary>more</summary>\n\nInside.\n\n</details>\n\nAfter.") == "Inside. After."
+    assert said("按一下 ` 键，再回车。\n\n好了。") == "按一下 键，再回车。 好了。"
+    # The voice box leaves such paragraphs out, as it did.
+    assert speech_prose("It returns List<String> now.\n\nAnd this goes on.") == ""
+    assert speech_prose("按一下 ` 键。") == "按一下"
+
+
+def test_a_very_long_message_is_cut_in_no_time_and_dashes_are_no_piece():
+    began = time.perf_counter()
+    words = "这是一句没有句号的很长的话" * 4000
+    assert "".join(read_aloud.pieces(words)).rstrip("。") == words and time.perf_counter() - began < 1
+    assert read_aloud.pieces("-" * 150 + "a") == ["-" * 30 + "a."]
+
+
+def _config(instance_id, voice=True, joined=True):
+    cloud = SimpleNamespace(instance_id=instance_id, is_runtime_paired=lambda: joined)
+    return SimpleNamespace(audio_asr=SimpleNamespace(enabled=voice), remote_access=SimpleNamespace(vibe_cloud=cloud))
+
+
 def test_what_avibe_bot_last_said_is_kept_for_this_instance_alone(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    assert not read_aloud.offers("one")
+    assert not read_aloud.offers(_config("one"))
     read_aloud.heard("one", True)
-    assert read_aloud.offers("one") and not read_aloud.offers("two") and not read_aloud.offers(None)
-    # The answer to a later report leaves the word out.
-    read_aloud.heard("one", False)
-    assert not read_aloud.offers("one")
+    assert read_aloud.offers(_config("one")) and not read_aloud.offers(_config("two")) and not read_aloud.offers(_config(None))
+    assert not read_aloud.offers(_config("one", voice=False)) and not read_aloud.offers(_config("one", joined=False))
+    # The answer to a later report leaves the word out; so does one to another Avibe this home has become since.
+    for later in ("one", "two"):
+        read_aloud.heard("one", True)
+        read_aloud.heard(later, False)
+        assert not read_aloud.offers(_config("one"))
 
 
 def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, monkeypatch):
@@ -93,7 +126,7 @@ def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, m
             return {"ok": True, **said}
         monkeypatch.setattr(remote_access, "_post_runtime_status", ask)
         assert remote_access.report_runtime_status(config)["ok"] is (said is not None)
-        return read_aloud.offers(config.remote_access.vibe_cloud.instance_id)
+        return read_aloud.offers(config)
 
     # A report that did not get through takes nothing back; an answer without the word does.
     assert [report(said) for said in ({}, {"read_aloud": True}, None, {"read_aloud": "yes"}, {"read_aloud": True}, {})] == [
@@ -103,10 +136,12 @@ def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, m
 @pytest.fixture
 async def cloud(monkeypatch):
     """avibe.bot, as far as speech goes. ``answers`` are the statuses it gives, the last one again and again."""
-    asked, answers = [], [200]
+    here = SimpleNamespace(asked=[], answers=[200], slow=0)
+    asked, answers = here.asked, here.answers
 
     async def speech(request):
         asked.append((await request.json(), request.headers.get("X-Avibe-Speech-Use")))
+        await asyncio.sleep(here.slow)
         status = answers.pop(0) if len(answers) > 1 else answers[0]
         return web.Response(body=audio(), content_type="audio/wav") if status == 200 else web.Response(status=status)
 
@@ -116,9 +151,9 @@ async def cloud(monkeypatch):
     monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: SimpleNamespace(
         base_url=f"http://127.0.0.1:{port}", instance_id="synthetic", device_secret="synthetic"))
     monkeypatch.setattr("vibe.ui_read_aloud_routes._AGAIN_AFTER_SECONDS", 0)
-    monkeypatch.setattr(read_aloud, "offers", lambda _instance: True)
+    monkeypatch.setattr(read_aloud, "_said", lambda _instance: True)
     monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user, about="voice": "granted" if about == "read_aloud" else None)
-    yield SimpleNamespace(asked=asked, answers=answers)
+    yield here
     await runner.cleanup()
 
 
@@ -147,6 +182,18 @@ async def test_the_partner_reads_its_message_in_its_own_voice_piece_by_piece(tal
     assert spoken.replace(" ", "").endswith("就好。") and "问就好" not in spoken.replace(" ", "")
 
 
+async def test_a_mark_without_a_name_is_not_said_and_the_voice_box_asks_as_before(talk, cloud):  # noqa: F811
+    from core.handlers.device_voice import cloud_audio
+
+    engine, _, _ = talk
+    with engine.connect() as conn:
+        words = read_aloud.words_of(conn, "问@<mail:alice@example.com>就好，见 #<sesmissing99> 和 @<agent:nobodysuch>。")
+    spoken = "".join(read_aloud.pieces(words))
+    assert spoken.startswith("问就好，见") and not any(sign in spoken for sign in ("@", "#", "alice", "missing", "<"))
+    await cloud_audio(SimpleNamespace(), "speech", "好。")
+    assert cloud.asked == [({"text": "好。"}, None)]
+
+
 async def test_only_who_may_write_here_may_have_a_partners_words_read(talk, here, published, cloud, management_http):  # noqa: F811
     engine, owner, wakes = talk
     said = await _spoken(engine, owner, wakes, here)
@@ -160,6 +207,12 @@ async def test_only_who_may_write_here_may_have_a_partners_words_read(talk, here
     for payload in ({}, {"piece": -1}, {"piece": "0"}, {"piece": True}, {"text": "Other words"}):
         assert owner("POST", route, payload=payload).status_code == 400
     assert cloud.asked == []
+    # Words of the page's own beside a number are not looked at.
+    assert (await asyncio.to_thread(owner, "POST", route, payload={"piece": 0, "text": "Other words"})).status_code == 200
+    assert [body["text"] for body, _ in cloud.asked] == read_aloud.pieces(said["text"])[:1]
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == said["id"]).values(content_json=json.dumps({"kind": "result", "withdrawn": True, "text": ""})))
+    assert (await _aloud(owner, here, said["id"])).status_code == 404 and len(cloud.asked) == 1
 
 
 async def test_nothing_is_read_where_it_is_not_offered_or_not_allowed(talk, here, published, cloud, monkeypatch):  # noqa: F811
@@ -169,10 +222,89 @@ async def test_nothing_is_read_where_it_is_not_offered_or_not_allowed(talk, here
         monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user, about="voice", answer=answer: answer if about == "read_aloud" else "granted")
         refused = await _aloud(owner, here, said["id"])
         assert (refused.status_code, refused.get_json()["code"]) == (403, "read_aloud_consent_required")
-    monkeypatch.setattr(read_aloud, "offers", lambda _instance: False)
+    monkeypatch.setattr(read_aloud, "_said", lambda _instance: False)
     refused = await _aloud(owner, here, said["id"])
     assert (refused.status_code, refused.get_json()["code"]) == (503, "voice_unavailable")
     assert cloud.asked == []
+
+
+async def test_voice_switched_off_by_the_owner_ends_the_reading_too(talk, here, published, cloud):  # noqa: F811
+    from core.services import settings
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+
+    def switch(on):
+        config = settings.load_config()
+        config.audio_asr.enabled = on
+        config.save()
+        return "read_aloud" in owner("GET", "/api/asr/status").get_json()
+
+    assert switch(True) and (await _aloud(owner, here, said["id"])).status_code == 200
+    # Also in the middle of a message: every piece asks again.
+    assert not switch(False)
+    refused = await _aloud(owner, here, said["id"], 1)
+    assert (refused.status_code, refused.get_json()["code"]) == (503, "voice_unavailable")
+    assert len(cloud.asked) == 1
+
+
+async def test_the_answer_he_gave_is_the_one_that_counts(talk, here, published, cloud, monkeypatch):  # noqa: F811
+    from core.voice_consent import get_voice_consent
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda user, about="voice": get_voice_consent(user, about=about))
+    for answer, status in (({"choice": "granted"}, 403), ({"choice": "granted", "about": "both"}, 200), ({"choice": "declined", "about": "read_aloud"}, 403)):
+        assert owner("PUT", "/api/asr/consent", payload=answer).status_code == 200
+        assert (await _aloud(owner, here, said["id"])).status_code == status
+    assert len(cloud.asked) == 1 and owner("GET", "/api/asr/status").get_json()["consent"] == "granted"
+
+
+@pytest.mark.parametrize("answer, asked", [(200, 1), (502, 1)])
+async def test_a_page_that_hung_up_pays_for_nothing_more(talk, here, published, cloud, monkeypatch, answer, asked):  # noqa: F811
+    from vibe import ui_read_aloud_routes, ui_server
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    gone, inside = asyncio.Event(), ui_server.app.middleware_stack
+
+    async def from_outside(scope, receive, send):
+        # Around every middleware of the page's server, for one of them hides this from ``Request.is_disconnected``.
+        bodies = iter([receive])
+
+        async def hearing():
+            for body in bodies:
+                return await body()
+            while not gone.is_set():
+                await asyncio.sleep(.01)
+            return {"type": "http.disconnect"}
+
+        await inside(scope, hearing, send)
+
+    monkeypatch.setattr(ui_server.app, "middleware_stack", from_outside)
+    monkeypatch.setattr(ui_read_aloud_routes, "_AGAIN_AFTER_SECONDS", 5)
+    cloud.answers[:] = [answer]
+    # A piece still being made, and the second before the other try: stopped there and then.
+    cloud.slow = 5 if answer == 200 else 0
+    began = time.monotonic()
+    reading = asyncio.create_task(_aloud(owner, here, said["id"]))
+    while not cloud.asked:
+        await asyncio.sleep(.01)
+    await asyncio.sleep(.05)
+    gone.set()
+    assert (await reading).status_code == 499 and time.monotonic() - began < 3
+    # And when he was gone before anything was asked for.
+    assert (await _aloud(owner, here, said["id"])).status_code == 499
+    assert len(cloud.asked) == asked
+
+
+@pytest.mark.parametrize("language, words", [("zh", "这个月念完了。"), ("en", "Reading aloud is used up for this month.")])
+async def test_a_refusal_speaks_his_language(talk, here, published, cloud, monkeypatch, language, words):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    cloud.answers[:] = [429]
+    monkeypatch.setattr("vibe.ui_server._request_ui_language", lambda: language)
+    assert (await _aloud(owner, here, said["id"])).get_json()["message"] == words
 
 
 @pytest.mark.parametrize("answers, status, code, asked", [
@@ -214,7 +346,7 @@ async def test_one_question_asks_about_both_and_an_old_answer_says_nothing_of_th
 
     answer(choice="granted")  # As a page or an App from before the reading sends it.
     assert stands() == ("granted", None)  # avibe.bot has not said that this Avibe offers it.
-    monkeypatch.setattr(read_aloud, "offers", lambda _instance: True)
+    monkeypatch.setattr(read_aloud, "_said", lambda _instance: True)
     assert stands() == ("granted", {"consent": None})
     answer(choice="declined", about="read_aloud")
     assert stands() == ("granted", {"consent": "declined"})
