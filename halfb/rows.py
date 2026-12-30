@@ -890,17 +890,22 @@ def restarts(s, way):
             down = [t for t, ok in self.seen if not ok]
             return round(max(down) - min(down), 1) if down else 0.0
 
-    def back(old, name, t0, seconds=170):
-        s.until(lambda: not old & service(), seconds, f"{name}: the old processes are gone")
+    def runs(pid):
+        return Path(f"/proc/{pid}").exists()
+
+    def back(pid, name, t0, seconds=170):
+        """A command that goes on has a process of its own under the same path, so the service itself is what is looked at."""
+        s.until(lambda: not runs(pid) and main_pid() != pid, seconds, f"{name}: the old service is gone")
         s.until(lambda: s.api("version")["current"], 120, f"{name}: it answers again")
         s.ready()
         return round(time.time() - t0, 1)
 
     def job():
         d = json.loads((s.home / "runtime" / "restart_status.json").read_text())
-        return {k: (round(v, 1) if isinstance(v, float) else v) for k, v in {**d, **(d.get("durations") or {})}.items() if k in ("state", "error", "message", "exit_code") or k.endswith("_seconds")}
+        flat = {**d, **{k: v for x in d.values() if isinstance(x, dict) for k, v in x.items()}}
+        return {k: (round(v, 1) if isinstance(v, float) else v) for k, v in flat.items() if k in ("state", "error") or k.endswith("_seconds")}
 
-    def judge(name, words, commands, since, t0, times):
+    def judge(name, words, commands, since, t0, times, whole=True):
         want = [f"DONE-{w}" for w in words]
         s.until(lambda: all(any(w in t.split() for t in told()) for w in want), 240, f"{name}: all are answered {[t[:40] for t in told()][-8:]}")
         first = round(time.time() - t0, 1)
@@ -917,7 +922,10 @@ def restarts(s, way):
         ran = busy.read_text() if busy.exists() else ""
         for c in commands:
             must(ran.count(f"begun-{c}\n") == 1, f"{name}: the command ran once ({ran.count(f'begun-{c}' + chr(10))})")
-            must("WATCHED" in c or ran.count(f"ended-{c}\n") == 1, f"{name}: and to its end")
+            if whole:
+                must("WATCHED" in c or ran.count(f"ended-{c}\n") == 1, f"{name}: and to its end")
+            else:  # `vibe stop` ends what runs, on every version
+                print(f"      {name}: the command came to its end {ran.count(f'ended-{c}' + chr(10))} times", flush=True)
         must({r["state"] for r in s.rows("SELECT state FROM message_deliveries WHERE session_id=?", room)} == {"accepted"}, f"{name}: nothing is left waiting")
         table.append((name, *times, first))
         print(f"      {name}: back after {times[0]} s, no answer from the page for {times[1]} s, all told after {first} s | steps {steps(since)}", flush=True)
@@ -940,7 +948,7 @@ def restarts(s, way):
 
     if way in ("command", "button"):
         for k in range(1, 4):
-            old, eye, had = service(), Watcher(), (len(told()), len(tape.SEEN))
+            old, eye, had = main_pid(), Watcher(), (len(told()), len(tape.SEEN))
             eye.start()
             t0 = press(way)
             took = back(old, f"idle {k}", t0)
@@ -951,7 +959,7 @@ def restarts(s, way):
             print(f"      idle {k}: back after {took} s, no answer from the page for {eye.gap()} s | {job()}", flush=True)
         for k, (what, kind, pace) in enumerate((("a command of 30 s", "BUSY", 0.02), ("a command of 55 s", "BUSYL", 0.02), ("an answer of 14 s", "LONGA", 0.1), ("an answer of a minute", "LONGA", 0.5), ("a command in a Watch", "WATCHED", 0.02), ("a second restart while the first one waits", "BUSY", 0.02)), 1):
             since, words, commands = turn(what, kind, k, pace)
-            old, eye = service(), Watcher()
+            old, eye, all_old = main_pid(), Watcher(), service()
             eye.start()
             t0 = press(way)
             time.sleep(0.7)
@@ -960,12 +968,12 @@ def restarts(s, way):
             words.append(f"W-THREE{k}")
             if what.startswith("a second"):
                 time.sleep(4)
-                must(bool(old & service()), f"{what}: the first one still waits for the work")
+                must(runs(old), f"{what}: the first one still waits for the work")
                 try:
                     press(way)
                 except (SystemExit, RuntimeError) as refused:  # said, not judged: what counts is that everything is done once
                     print("      the second one:", str(refused)[:300].replace("\n", " | "), flush=True)
-            s.until(lambda: not old & service(), 170, f"{what}: the old processes are gone")
+            s.until(lambda: not runs(old), 170, f"{what}: the old service is gone")
             tape.PACE[0] = 0.02
             took = back(old, what, t0)
             eye.over = True
@@ -979,31 +987,37 @@ def restarts(s, way):
             if kind == "WATCHED":
                 words.append(f"W-FIN{k}")
             judge(what, words, commands, since, t0, (took, eye.gap()))
+            must(not all_old & service(), f"{what}: no process of before is left")
             print(f"      his word was taken in {taken} s after the press | {job()}", flush=True)
     elif way == "frozen":
         for k, by in enumerate(("command", "button"), 1):
             name = f"frozen, by the {by}"
             since, words, commands = turn(name, "BUSY", k)
-            old, eye, pid = service(), Watcher(), main_pid()
+            eye, pid = Watcher(), main_pid()
             os.kill(pid, signal.SIGSTOP)
             state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
             must(state.startswith("T"), f"{name}: the service {pid} stands still ({state})")
             eye.start()
             time.sleep(1)
             t0 = press(by)
-            took = back(old, name, t0)
+            took = back(pid, name, t0)
             eye.over = True
             judge(name, words, commands, since, t0, (took, eye.gap()))
             print(f"      {job()}", flush=True)
     else:
         for k, (name, to) in enumerate((("back to rc1", os.environ["HALFB_OLD"]), ("up again", new_venv), ("back to rc1 once more", os.environ["HALFB_OLD"]), ("up again once more", new_venv)), 1):
-            since, words, commands = turn(name, "BUSYL" if k < 3 else "BUSY", k)
+            since, words, commands = turn(name, "BUSYL" if k % 2 else "BUSY", k)
             old = service()
             t0 = time.time()
-            s.stop()
-            s.until(lambda: not old & service(), 60, f"{name}: nothing runs")
-            s.venv = to
-            s.vibe("start")
+            if k < 3:  # stopped, the other version started
+                s.stop()
+                s.until(lambda: not [p for p in old if Path(f"/proc/{p}").exists()], 60, f"{name}: nothing runs")
+                s.venv = to
+                s.vibe("start")
+            else:  # restarted into the other version, by that one's own command
+                s.venv = to
+                print("      restart:", s.vibe("restart").strip().replace("\n", " | ")[:200], flush=True)
+                s.until(lambda: not [p for p in old if Path(f"/proc/{p}").exists()], 120, f"{name}: the old processes are gone")
             s.until(lambda: s.api("version")["current"], 120, f"{name}: it answers")
             try:
                 s.api("models/runtime/install", {})
@@ -1012,7 +1026,7 @@ def restarts(s, way):
             s.ready()
             took = round(time.time() - t0, 1)
             print(f"      now {s.api('version')['current']}", flush=True)
-            judge(name, words, commands, since, t0, (took, ""))
+            judge(name, words, commands, since, t0, (took, ""), whole=k > 2)
     had = len(told()), len(tape.SEEN)
     s.again()
     time.sleep(20)

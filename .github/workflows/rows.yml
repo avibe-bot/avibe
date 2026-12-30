@@ -28,8 +28,9 @@ jobs:
           - {round: 1, what: "button src-e0ff37d4b6284072d7975fbad907cd0ff40e8b5b", mend: "", entries: "0 0"}
           - {round: 1, what: "frozen src-e0ff37d4b6284072d7975fbad907cd0ff40e8b5b", mend: "", entries: "0 0"}
           - {round: 1, what: "rc1 src-e0ff37d4b6284072d7975fbad907cd0ff40e8b5b", mend: "", entries: "0 0"}
-          - {round: 1, what: "wakes src-e0ff37d4b6284072d7975fbad907cd0ff40e8b5b", mend: "", entries: "0 0"}
+          - {round: 1, what: "wakes v331", mend: "", entries: "0 0"}
           - {round: 1, what: "command v331", mend: "", entries: "0 0"}
+          - {round: 1, what: "frozen v331", mend: "", entries: "0 0"}
     name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
     env:
       WHAT: ${{ matrix.what }}
