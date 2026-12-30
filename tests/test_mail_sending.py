@@ -960,7 +960,7 @@ def test_who_reported_it_has_got_it(out):
 def test_nobody_drops_a_file_or_a_subject_in_silence(out, command):
     for more in (("--subject", "x"), ("--file", "report.pdf")):
         code, said = out.shell("Two", "send", *command, *more, text="hello")
-        assert code == 1 and ("ordinary mail" in said or "alone" in said), said
+        assert code == 1 and ("are for what leaves this Avibe" in said or "alone" in said), said
 
 
 @pytest.mark.parametrize("until", ["9999-99-99T99:99:99Z", "2026-12-28T........Z", "2026-12-28", 5])
