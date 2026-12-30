@@ -705,6 +705,22 @@ class Relay:
         _exact(obj, "dropped")
         _require(obj["dropped"] is True)
 
+    def get_files(self, key_id: str, sender_id: str, letter_id: str, file: int, pieces: list[int]) -> dict[int, str]:
+        """An address for each of at most four pieces of a file that somebody sent us. `NoFiles("gone")`: nobody has them any more."""
+        _, obj = self._call("files/get", dict(key_id=key_id, letter_id=letter_id, file=file, pieces=pieces, **{"from": sender_id}))
+        _exact(obj, "pieces")
+        _require(isinstance(obj["pieces"], list) and len(obj["pieces"]) == len(pieces))
+        for each, piece in zip(obj["pieces"], pieces):
+            _exact(each, "piece", "url")
+            _require(type(each["piece"]) is int and each["piece"] == piece and type(each["url"]) is str)
+        return {each["piece"]: each["url"] for each in obj["pieces"]}
+
+    def done_files(self, key_id: str, sender_id: str, letter_id: str, file: int) -> None:
+        """This file is here, whole and looked at. It can be said twice."""
+        _, obj = self._call("files/done", dict(key_id=key_id, letter_id=letter_id, file=file, **{"from": sender_id}))
+        _exact(obj, "done")
+        _require(obj["done"] is True)
+
     def own(self) -> set[str]:
         """The other Avibes of the same person that have letters on. Their numbers: a key comes by the look-up alone."""
         _, obj = self._call("own")
