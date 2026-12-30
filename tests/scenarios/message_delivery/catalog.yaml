@@ -761,16 +761,13 @@ scenarios:
       - tests/test_managed_restart.py::test_web_stays_online_and_durable_until_managed_supervisor_handoff
       - tests/test_restart_supervisor.py::test_restart_job_service_scope_keeps_ui
   - id: MESSAGE-DELIVERY-360
-    name: A managed restart continues the exact Vibey Turn after a proved safe cut and keeps uncertain effects blocked until Stop
+    name: A managed restart continues Vibey work and fences an old process from recommitting a delayed continuation
     status: covered
     kind: recovery
     layer: contract
     test:
-      - tests/test_managed_restart.py::test_managed_cut_reuses_the_turn_only_with_join_and_effect_evidence
-      - tests/test_managed_restart.py::test_managed_cut_never_kills_foreground_shell_and_resumes_after_proved_exit
-      - tests/test_managed_restart.py::test_managed_unknown_start_cannot_launch_from_delivery_recovery
-      - tests/test_managed_restart.py::test_a_joined_turn_can_retry_until_its_runner_actually_takes_over
-      - tests/test_managed_restart.py::test_managed_cut_leaves_followup_behind_the_open_hosted_search
+      - tests/test_managed_restart.py::test_vacant_resume_can_retry_until_a_runner_takes_over
       - tests/test_managed_restart.py::test_second_restart_fences_a_resume_before_it_can_dispatch
+      - tests/test_managed_restart.py::test_managed_restart_uses_the_existing_shell_recovery
 next_priority:
   - MESSAGE-DELIVERY-342

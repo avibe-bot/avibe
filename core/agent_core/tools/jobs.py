@@ -729,27 +729,6 @@ class LocalJobHost:
         identity = self._identity(job_id)
         return identity is None or not _group_exists(identity.pid)
 
-    def completed_for_restart(self, job_id: str, call: CallInstance, exit_code: int) -> bool | None:
-        """True when the tree is gone; None if the exact exit is known but the tree still exists."""
-        try:
-            meta = self.meta(job_id)
-            identity = self._identity_from_meta(meta)
-            if not identity or call_instance(meta) != call or self._exit_code(job_id) != exit_code:
-                return False
-            if _WINDOWS:
-                # The job object cannot outlive this wrapper. Its exit receipt can.
-                try:
-                    exists = abs(psutil.Process(identity.pid).create_time() - identity.create_time) <= 0.01
-                except psutil.NoSuchProcess:
-                    exists = False
-            else:
-                exists = _group_exists(identity.pid)
-            if self.stop_reason(job_id) is not None:
-                return False  # An exit receipt can precede a forced stop of the remaining tree.
-            return None if exists else True
-        except (OSError, ValueError, TypeError, KeyError, psutil.Error):
-            return False
-
     def status(self, job_id: str) -> JobStatus:
         exit_code = self._exit_code(job_id)
         if exit_code is not None:

@@ -662,9 +662,7 @@ class _EarlyStop:
 class _ManagedRestart:
     token: str
     released: asyncio.Event = field(default_factory=asyncio.Event)
-    changed: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[bool] | None = None
-    cutting: bool = False
     resume_claim_failed: bool = False
 
 
@@ -715,7 +713,7 @@ class Turn:
     terminal_is_error: bool = False
     computer_use_admission_closed: bool = False
     finishing: bool = False
-    managed_restart_cut: bool = False
+    resume_dispatch_deferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -7573,11 +7571,9 @@ class SessionTurnManager:
         writer, before the native dispatch.
         """
 
-        from core.restart_resume import managed_start_held
-
         with self._sqlite_engine().connect() as conn, _sqlite_read_snapshot(conn):
             turn = delivery_store.get_turn(conn, turn_id)
-            if turn is None or turn["state"] != "starting" or opencode_owner.waiting(turn) or managed_start_held(conn, turn):
+            if turn is None or turn["state"] != "starting" or opencode_owner.waiting(turn):
                 return None
             if (
                 expected_start_attempt_id is not None
@@ -7679,8 +7675,6 @@ class SessionTurnManager:
     async def _launch_persisted_turn(
         self, turn: dict[str, Any], deliveries: list[dict[str, Any]], context: Optional["MessageContext"],
     ) -> bool:
-        from core.restart_resume import managed_start_held
-
         turn_id = str(turn["id"])
         backend = str(turn.get("backend") or "").strip()
         attempt_id = str(turn["start_attempt_id"])
@@ -7935,14 +7929,6 @@ class SessionTurnManager:
                     return projected.logical_turn_id == turn_id
                 if self._managed_restart is not None:
                     return False
-                if backend == "vibey":
-                    # A handoff may have left a durable hold while this launch
-                    # was awaiting validation or the Session launch lock.
-                    with self._sqlite_engine().connect() as conn:
-                        latest = delivery_store.get_turn(conn, turn_id)
-                        if (latest is None or latest["state"] != "starting" or latest.get("start_attempt_id") != attempt_id
-                                or managed_start_held(conn, latest)):
-                            return False
                 await self._run(
                     str(turn["session_id"]),
                     resolved,
@@ -8062,7 +8048,7 @@ class SessionTurnManager:
             self._restore_scheduled_dispatch_context(resolved, delivery)
         return source, text
 
-    async def _rerun_turn(self, turn_id: str) -> bool:
+    async def _rerun_turn(self, turn_id: str, restart_epoch: int) -> bool:
         """Rerun an accepted Vibey Turn in place, as a transcript resume of itself.
 
         The ordinary runner holds it, so Stop, steers, and its terminal result address
@@ -8070,14 +8056,14 @@ class SessionTurnManager:
         item 2). Its input was consumed before the restart, so the rerun carries none.
         """
 
-        from core.restart_resume import managed_cut, managed_cut_allows_resume
+        from core.restart_resume import resume_dispatch, resume_dispatch_ready
 
-        if self._managed_restart is not None:
+        if self._resume_dispatch_fenced(restart_epoch):
             return False
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
             deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id) if turn is not None else []
-            cut = managed_cut(conn, turn) if turn is not None else None
+            receipt = resume_dispatch(conn, turn) if turn is not None else None
         if turn is None or turn["state"] != "active" or not deliveries:
             return False
         session_id = str(turn["session_id"])
@@ -8118,30 +8104,19 @@ class SessionTurnManager:
             projected = self.in_flight.get(session_id)
             if projected is not None and not projected.task.done():
                 return projected.logical_turn_id == turn_id
-            if self._managed_restart is not None:
+            if self._resume_dispatch_fenced(restart_epoch) or not receipt or not resume_dispatch_ready(turn, receipt):
                 return False
-            if cut is not None and (cut.get("phase") != "ready" or not managed_cut_allows_resume(turn, cut)):
-                return False
-            attempt = str(turn["start_attempt_id"])
-            if cut is not None:
-                # The status write precedes the in-flight projection. Let the
-                # drain see this dispatch before that write can yield.
-                self._dispatching_starts[attempt] = session_id
-            try:
-                await self._run(
-                    session_id,
-                    resolved,
-                    "",
-                    source=source,
-                    logical_turn_id=turn_id,
-                    delivery_id=str(deliveries[0]["id"]),
-                    durable_preallocated=True,
-                    lifecycle_snapshot=lifecycle_snapshot if source == SOURCE_HUMAN else None,
-                    **({"managed_resume": _ManagedResume(cut, self._managed_restart_epoch)} if cut is not None else {}),
-                )
-            finally:
-                if cut is not None:
-                    self._dispatching_starts.pop(attempt, None)
+            await self._run(
+                session_id,
+                resolved,
+                "",
+                source=source,
+                logical_turn_id=turn_id,
+                delivery_id=str(deliveries[0]["id"]),
+                durable_preallocated=True,
+                lifecycle_snapshot=lifecycle_snapshot if source == SOURCE_HUMAN else None,
+                managed_resume=_ManagedResume(receipt, restart_epoch),
+            )
         projected = self.in_flight.get(session_id)
         if projected is not None and projected.logical_turn_id == turn_id:
             projected.task.add_done_callback(partial(self._after_rerun, session_id, projected))
@@ -8155,7 +8130,7 @@ class SessionTurnManager:
         shutdown leaves the command for the next start's rerun."""
 
         if (getattr(self.controller, "shutdown_requested", False) is True
-                or (runner.managed_restart_cut and runner.cancel_settled_by != SETTLED_BY_STOPPED)):
+                or (runner.resume_dispatch_deferred and runner.cancel_settled_by != SETTLED_BY_STOPPED)):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -13087,9 +13062,7 @@ class SessionTurnManager:
         return getattr(getattr(self.controller, "config", None), "language", "en")
 
     async def _interruption_context(self, session_id: str, turn_id: str, message_key: str) -> "MessageContext":
-        if message_key in {
-            "turn.interrupted.ownerWaiting", "turn.interrupted.ownerAbandoned", "turn.interrupted.managedRestartUnconfirmed",
-        }:
+        if message_key in {"turn.interrupted.ownerWaiting", "turn.interrupted.ownerAbandoned"}:
             return await asyncio.to_thread(self._owner_notice_context, session_id, turn_id)
         return self._delivery_context(session_id)
 
@@ -13326,8 +13299,6 @@ class SessionTurnManager:
                 reported += 1
                 if message_key == "turn.interrupted.ownerWaiting":
                     await self._mark_owner_notice_delivered(turn_id)
-                elif message_key == "turn.interrupted.managedRestartUnconfirmed":
-                    await self._run_off_loop(partial(self._mark_managed_notice_delivered, turn_id))
             else:
                 # "Ready" is the transport's claim, not a delivered message: a
                 # transient API error still loses the notice. Popping happened
@@ -13739,40 +13710,23 @@ class SessionTurnManager:
         return True
 
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
-        """Recover the original Turn or leave it with its current owner.
-
-        A joined proof survives generation rotation until the new runner takes it.
-        Transport waits and unsettled steers are retryable; a managed cut with
-        uncertain effects stays owned for explicit Stop. Ordinary crash recovery
-        still settles interrupted tools in the Vibey adapter.
-        """
-
-        from core.restart_resume import managed_cut, managed_cut_allows_resume, stop_requested
-
-        if self._managed_restart is not None:
+        """Continue the original Turn, leaving shell settlement to the Vibey adapter."""
+        restart_epoch = self._managed_restart_epoch
+        if self._resume_dispatch_fenced(restart_epoch):
             return "wait"
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
             if turn is None or str(turn.get("start_attempt_id") or "") != attempt_id:
                 return "unavailable"
             if self._start_is_live(str(turn["session_id"]), turn_id, attempt_id):
-                return "rerun"  # Another recovery pass took this Turn during steer reconciliation.
-            cut = managed_cut(conn, turn)
-            stopping = cut is not None and stop_requested(conn, turn)
+                return "rerun"
             decision = self._restart_resume_coordinator().lost_runtime(conn, turn)
-            if cut is not None and not stopping and (
-                not managed_cut_allows_resume(turn, cut) or decision.disposition == "unavailable"
-            ):
-                if not cut.get("notified"):
-                    self._owner_wait_notice(turn, "managedRestartUnconfirmed", backend="vibey")
-                return "blocked"
         if decision.disposition != "continue_native":
             return decision.disposition
         session_id = str(turn["session_id"])
         try:
             platform = str(getattr(self._delivery_context(session_id), "platform", "") or "")
         except Exception:
-            # Setting up the rerun failed, not the Turn: it stays open and recovery retries.
             logger.exception("restart rerun could not resolve Turn=%s's surface; retrying", turn_id)
             return "wait"
         if not self._transport_can_deliver(platform):
@@ -13780,21 +13734,20 @@ class SessionTurnManager:
             if (session_id, turn_id) not in held:
                 held.append((session_id, turn_id))
             return "held"
-        if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
-            return "wait"  # it changed meanwhile: the retry decides again
+        # The durable rotation and running-status write precede the projection.
+        # The drain must already see this continuation when either one yields.
+        self._dispatching_starts[attempt_id] = session_id
         try:
-            started = await self._rerun_turn(turn_id)
+            if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
+                return "wait"
+            started = await self._rerun_turn(turn_id, restart_epoch)
         except Exception:
-            # Setting up the rerun failed, not the Turn: it stays open and recovery retries.
             logger.exception("restart rerun could not start Turn=%s; retrying", turn_id)
             return "wait"
-        if not started and cut is not None:
-            if self._managed_restart is not None:
-                return "wait"
-            current = await self._run_off_loop(partial(self._read_owner_turn, turn_id))
-            if current and current["state"] == "active":
-                self._owner_wait_notice(current, "managedRestartUnconfirmed", backend="vibey")
-            return "blocked"
+        finally:
+            self._dispatching_starts.pop(attempt_id, None)
+        if not started and self._resume_dispatch_fenced(restart_epoch):
+            return "wait"
         return "rerun" if started else "unavailable"
 
     def _rotate_for_rerun(self, turn_id: str, attempt_id: str, decided_version: int) -> bool:
@@ -13804,8 +13757,8 @@ class SessionTurnManager:
         its own generation since) moved its version, so this one releases nothing."""
 
         from core.restart_resume import (
-            PROCESS_TOKEN, managed_cut, managed_cut_allows_resume, managed_cut_identity, record_managed_cut,
-            restart_resume_plan, restart_streak, transcript_is_safe_to_continue,
+            PROCESS_TOKEN, record_resume_dispatch, restart_resume_plan, restart_streak,
+            resume_dispatch, resume_dispatch_identity, resume_dispatch_ready,
         )
 
         with self._sqlite_engine().begin() as conn:
@@ -13818,15 +13771,8 @@ class SessionTurnManager:
                 or restart_resume_plan(conn, turn) != "rerun"
             ):
                 return False
-            cut = managed_cut(conn, turn)
-            if cut is not None:
-                if not managed_cut_allows_resume(turn, cut):
-                    return False
-                if not transcript_is_safe_to_continue(conn, turn):
-                    record_managed_cut(conn, turn, {**cut, "phase": "pending"})
-                    return False
-                if cut["phase"] == "ready":
-                    return True  # The vacant generation can still take its first runner.
+            if (dispatch := resume_dispatch(conn, turn)) is not None and resume_dispatch_ready(turn, dispatch):
+                return True  # This vacant generation has not yet been claimed.
             streak, response_seq = restart_streak(conn, turn)
             rotated = delivery_store.rotate_restart_generation(
                 conn,
@@ -13838,15 +13784,15 @@ class SessionTurnManager:
             )
             if rotated is None:
                 return False
-            if cut is not None:
-                record_managed_cut(conn, rotated, {**cut, "phase": "ready", "owner": managed_cut_identity(rotated)})
+            record_resume_dispatch(conn, rotated, {
+                "phase": "ready", "owner": resume_dispatch_identity(rotated), "generation": rotated["version"],
+            })
             return True
 
     def _claim_managed_resume(self, turn_id: str, expected: dict[str, Any], *, withdraw: bool = False) -> bool:
         """Spend or restore the vacant generation's exact dispatch receipt."""
         from core.restart_resume import (
-            managed_cut, managed_cut_allows_resume, record_managed_cut, restart_resume_plan,
-            transcript_is_safe_to_continue,
+            record_resume_dispatch, restart_resume_plan, resume_dispatch, resume_dispatch_ready,
         )
 
         with self._sqlite_engine().begin() as conn:
@@ -13854,36 +13800,33 @@ class SessionTurnManager:
             turn = delivery_store.get_turn(conn, turn_id)
             if turn is None or turn["state"] == "terminal":
                 return withdraw
-            saved = managed_cut(conn, turn)
+            saved = resume_dispatch(conn, turn)
             consumed = {**expected, "phase": "consumed"}
-            if expected.get("phase") != "ready" or not managed_cut_allows_resume(turn, expected):
+            if not resume_dispatch_ready(turn, expected):
                 return False
             if withdraw:
                 if saved == expected:
                     return True
                 if saved != consumed:
                     return False
-                record_managed_cut(conn, turn, expected)
+                record_resume_dispatch(conn, turn, expected)
                 return True
             if saved != expected or restart_resume_plan(conn, turn) != "rerun":
                 return False
-            if not transcript_is_safe_to_continue(conn, turn):
-                record_managed_cut(conn, turn, {**expected, "phase": "pending"})
-                return False
-            record_managed_cut(conn, turn, consumed)
+            record_resume_dispatch(conn, turn, consumed)
             return True
 
-    def _managed_resume_fenced(self, resume: _ManagedResume) -> bool:
+    def _resume_dispatch_fenced(self, restart_epoch: int) -> bool:
         # A withdrawn handoff permits a fresh recovery pass, not a dispatch
         # that was already on the losing side of that handoff.
-        return (resume.restart_epoch != self._managed_restart_epoch or self._managed_restart is not None
+        return (restart_epoch != self._managed_restart_epoch or self._managed_restart is not None
                 or self._shutting_down or getattr(self.controller, "shutdown_requested", False) is True)
 
     async def _admit_managed_resume(self, turn_id: str, resume: _ManagedResume) -> bool:
         """Arbitrate on the controller loop; keep custody of any delegated writer."""
         from core.runtime_work import land_step
 
-        if self._managed_resume_fenced(resume):
+        if self._resume_dispatch_fenced(resume.restart_epoch):
             return False
         completed = asyncio.get_running_loop().create_future()
         self._managed_resume_claims.add(completed)
@@ -13900,7 +13843,7 @@ class SessionTurnManager:
             except Exception:
                 claimed = None
                 logger.exception("Could not claim managed continuation for Turn=%s", turn_id)
-            if claimed and not cancelled and not self._managed_resume_fenced(resume):
+            if claimed and not cancelled and not self._resume_dispatch_fenced(resume.restart_epoch):
                 proved = True
                 return True  # The projected runner calls dispatch before its next yield.
             if claimed is False:
@@ -13966,35 +13909,24 @@ class SessionTurnManager:
 
         await asyncio.to_thread(save)
 
-    def _owner_wait_notice(self, turn: dict, key: str, *, backend: str = "opencode") -> None:
+    def _owner_wait_notice(self, turn: dict, key: str) -> None:
         tid = turn["id"]
-        if key in {"ownerWaiting", "managedRestartUnconfirmed"}:
+        if key == "ownerWaiting":
             if tid in self._owner_wait_announced:
                 return
             self._owner_wait_announced.add(tid)
 
         async def send():
             delivered = await self._report_interrupted_turn(
-                turn["session_id"], "", tid, backend,
+                turn["session_id"], "", tid, "opencode",
                 message_key=f"turn.interrupted.{key}", notice_id=f"{key}:{tid}",
             )
             if delivered and key == "ownerWaiting":
                 await self._mark_owner_notice_delivered(tid)
-            elif delivered and key == "managedRestartUnconfirmed":
-                await self._run_off_loop(partial(self._mark_managed_notice_delivered, tid))
 
         task = asyncio.create_task(send())
         self._owner_notices.add(task)
         task.add_done_callback(self._owner_notices.discard)
-
-    def _mark_managed_notice_delivered(self, turn_id: str) -> None:
-        from core.restart_resume import managed_cut, record_managed_cut
-
-        with self._sqlite_engine().begin() as conn:
-            reserve_write_lock(conn)
-            turn = delivery_store.get_turn(conn, turn_id)
-            if turn and (cut := managed_cut(conn, turn)) is not None:
-                record_managed_cut(conn, turn, {**cut, "notified": True})
 
     def _read_owner_turn(self, tid: str) -> dict | None:
         with self._sqlite_engine().connect() as conn:
@@ -14127,8 +14059,6 @@ class SessionTurnManager:
         cannot still be executing in another live controller recovery pass.
         """
 
-        from core.restart_resume import managed_cut
-
         if session_id is not None:
             await self._join_session_delivery_admission(session_id)
             await self._join_session_native_start(session_id)
@@ -14156,15 +14086,6 @@ class SessionTurnManager:
                     and latest["state"] in delivery_store.TURN_OWNER_STATES
                     and latest.get("control_receipt_outcome") == "not_active"
                 )
-                preacceptance_cut = (
-                    managed_cut(conn, latest) if latest and latest["state"] == "starting" and latest["backend"] == "vibey"
-                    else None
-                )
-            if preacceptance_cut is not None and not terminal_stop_receipt:
-                if (not preacceptance_cut.get("notified")
-                        and not self._start_is_live(target_session, turn_id, latest["start_attempt_id"])):
-                    self._owner_wait_notice(latest, "managedRestartUnconfirmed", backend="vibey")
-                continue
             if opencode_owner.waiting(latest):
                 await self._resume_opencode_wait(
                     latest, notify=not delivery_store._start_receipt(latest).get("opencode_wait_notified"),
@@ -14308,7 +14229,7 @@ class SessionTurnManager:
                     latest is not None
                     and latest["state"] == "active"
                     and latest.get("start_receipt_outcome") == "accepted"
-                    and (service_restart or (latest["backend"] == "vibey" and managed_cut(conn, latest) is not None))
+                    and service_restart
                     and str(latest.get("backend") or "") in _NON_RESTORABLE_RUNTIME_BACKENDS
                 ):
                     lost_active_turns.append(
@@ -15032,12 +14953,13 @@ class SessionTurnManager:
             deferred_managed_resume = False
 
             def defer_managed_resume() -> None:
-                nonlocal deferred_managed_resume
+                nonlocal deferred_managed_resume, settled_by
                 current = self.in_flight.get(session_id)
                 if current is not None and current.task is asyncio.current_task():
                     if current.cancel_settled_by == SETTLED_BY_STOPPED:
+                        settled_by = SETTLED_BY_STOPPED
                         return
-                    current.managed_restart_cut = True
+                    current.resume_dispatch_deferred = True
                     current.task.add_done_callback(
                         lambda _task: self._retry_restart_recovery(session_id, logical_turn_id)
                     )
@@ -15049,7 +14971,7 @@ class SessionTurnManager:
                 if durable_turn_registered and logical_turn_id:
                     try:
                         allowed = await self._run_dispatch_allowed(logical_turn_id, attempt_id)
-                        if managed_resume is not None and self._managed_resume_fenced(managed_resume):
+                        if managed_resume is not None and self._resume_dispatch_fenced(managed_resume.restart_epoch):
                             defer_managed_resume()
                             return
                         if not allowed:
@@ -15062,7 +14984,7 @@ class SessionTurnManager:
                             )
                             return
                     except Exception as exc:
-                        if managed_resume is not None and self._managed_resume_fenced(managed_resume):
+                        if managed_resume is not None and self._resume_dispatch_fenced(managed_resume.restart_epoch):
                             defer_managed_resume()
                             return
                         if not _is_sqlite_busy(exc):
@@ -15130,7 +15052,7 @@ class SessionTurnManager:
                 # must not release queued work as though the user had stopped it.
                 raise
             except Exception:
-                if managed_resume is not None and not admitted and self._managed_resume_fenced(managed_resume):
+                if managed_resume is not None and not admitted and self._resume_dispatch_fenced(managed_resume.restart_epoch):
                     defer_managed_resume()
                     return
                 # Preserve the exact boundary phase even when the handler's own
@@ -15193,8 +15115,6 @@ class SessionTurnManager:
                     reconciled = "changed" in durable_terminal_result
 
                     async def reconcile_release() -> dict[str, Any]:
-                        if turn and turn.managed_restart_cut and terminal_commit is None and settled_by != SETTLED_BY_STOPPED:
-                            return {"defer_queue_resume": True}
                         result = await self._reconcile_durable_runner_release_async(
                             logical_turn_id,
                             cancelled=cancelled,
@@ -15245,7 +15165,7 @@ class SessionTurnManager:
                     released_projection = turn is not None and self.in_flight.get(session_id) is turn
                     if released_projection:
                         self.in_flight.pop(session_id, None)
-                    if released_projection and not (turn.managed_restart_cut and not durable_terminal_result.get("changed")):
+                    if released_projection:
                         # After the terminal write, so its session.status precedes
                         # turn.end as it does when the emit's own write lands (#2735).
                         bus.publish(
@@ -15278,8 +15198,7 @@ class SessionTurnManager:
                     # this one owned is still ``running``. Placed after the failure
                     # emit above so the honest outbound terminal writes first and this
                     # guarded write degrades to a no-op.
-                    if not (turn and turn.managed_restart_cut and settled_by != SETTLED_BY_STOPPED):
-                        self._settle_turn_owned_agent_runs(context, settled_by)
+                    self._settle_turn_owned_agent_runs(context, settled_by)
                     if browser_caller is not None:
                         await self._run_browser_hook(browser.finish_turn, browser_caller)
                     await self._flush_controller_session_bind(session_id)
@@ -15328,7 +15247,7 @@ class SessionTurnManager:
                 status_step.result()
             except Exception:
                 logger.debug("set_agent_status_async failed for session=%s", session_id, exc_info=True)
-            if managed_resume is not None and (status_cancelled or self._managed_resume_fenced(managed_resume)):
+            if managed_resume is not None and (status_cancelled or self._resume_dispatch_fenced(managed_resume.restart_epoch)):
                 self._retry_restart_recovery(session_id, logical_turn_id)
                 if status_cancelled:
                     rearm_caught_cancellation()
@@ -15821,55 +15740,18 @@ class SessionTurnManager:
             raise
 
     async def abort_managed_restart(self, token: str) -> bool:
-        from core.restart_resume import managed_cut, record_managed_cut
-
         current = self._managed_restart
         if current is None or current.token != token or current.released.is_set():
             return False
         current.released.set()
-        current.changed.set()
         if self._managed_restart_expiry is not None:
             self._managed_restart_expiry.cancel()
             self._managed_restart_expiry = None
-        if current.task is not None and not current.task.done():
-            # The cutoff writer may be recording a hold. Join it before clearing
-            # any holds that belong to this withdrawal, without cancelling that writer.
-            await asyncio.gather(asyncio.shield(current.task), return_exceptions=True)
-        retry: list[tuple[str, str]] = []
-        try:
-            if current.cutting:
-                live = {run.logical_turn_id for run in self.in_flight.values()
-                        if not run.managed_restart_cut and not run.task.done()}
-
-                def withdraw() -> list[tuple[str, str]]:
-                    retry = []
-                    with self._sqlite_engine().begin() as conn:
-                        reserve_write_lock(conn)
-                        for turn in delivery_store.recovery_turns(conn):
-                            if turn["backend"] != "vibey":
-                                continue
-                            cut = managed_cut(conn, turn)
-                            if cut is None or cut.get("token") != token:
-                                continue
-                            if cut.get("phase") == "pending" and turn["id"] in live:
-                                record_managed_cut(conn, turn, None)
-                            else:
-                                retry.append((turn["session_id"], turn["id"]))
-                    return retry
-
-                retry = await self._run_off_loop(withdraw)
-        finally:
-            self._managed_restart = None
-            self._schedule_delivery_recovery_recheck(delay=0)
-        for session, turn_id in retry:
-            self._retry_restart_recovery(session, turn_id)
-            if waiting := self._restart_recovery_wakes.get(session):
-                waiting[1].set()
+        self._managed_restart = None
+        self._schedule_delivery_recovery_recheck(delay=0)
+        for _, wake in self._restart_recovery_wakes.values():
+            wake.set()
         return True
-
-    def managed_restart_pause(self) -> tuple[asyncio.Event, asyncio.Event] | None:
-        cut = self._managed_restart
-        return (cut.released, cut.changed) if cut is not None and cut.cutting else None
 
     def _managed_restart_busy(self) -> bool:
         # A durable owner can be waiting for transport with no runner. Only
@@ -15897,172 +15779,20 @@ class SessionTurnManager:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
-            await asyncio.sleep(min(0.2, remaining))
+            try:
+                await asyncio.wait_for(handoff.released.wait(), min(0.2, remaining))
+            except asyncio.TimeoutError:
+                pass
         if handoff.released.is_set() or getattr(self.controller, "shutdown_requested", False) is True:
             return False
-        handoff.cutting = True
-        proof_deadline = loop.time() + self.MANAGED_RESTART_PROOF_TIMEOUT
-        return await self._cut_vibey_for_managed_restart(handoff, proof_deadline)
-
-    def is_managed_restart_cut(self, context: "MessageContext") -> bool:
-        # The cancelling manager owns this flag. Never infer it from request metadata.
-        payload = context.platform_specific or {}
-        turn = self.in_flight.get(str(payload.get("agent_session_id") or ""))
-        return bool(turn and turn.task is asyncio.current_task() and turn.managed_restart_cut
-                    and turn.logical_turn_id == payload.get("turn_token")
-                    and turn.cancel_settled_by != SETTLED_BY_STOPPED)
-
-    async def _cut_vibey_for_managed_restart(self, handoff: _ManagedRestart, deadline: float) -> bool:
-        from modules.agents.vibey import VibeyAgent
-
-        from core.restart_resume import (
-            managed_cut, managed_cut_identity, record_managed_cut, stop_requested, transcript_is_safe_to_continue,
-        )
-
-        service = getattr(self.controller, "agent_service", None)
-        adapter = getattr(service, "agents", {}).get("vibey")
-        pause = handoff.released, handoff.changed
-        projected_ids: set[str] = set()
-        for session_id, projected in self.in_flight.items():
-            if (projected.logical_turn_id and not projected.task.done()
-                    and self._context_backend(projected.context) == "vibey"):
-                projected_ids.add(projected.logical_turn_id)
-                if isinstance(adapter, VibeyAgent):
-                    adapter.pause_for_managed_restart(session_id, projected.logical_turn_id, pause)
-
-        # The pause keeps effects at their existing owners. Put the hold on disk
-        # before cancelling any model read. A crash before the join never grants a resume.
-        def claim() -> list[dict[str, Any]]:
-            claimed = []
-            with self._sqlite_engine().begin() as conn:
-                if not self._has_durable_schema(conn):
-                    return claimed
-                reserve_write_lock(conn)
-                for turn in delivery_store.recovery_turns(conn):
-                    if turn["backend"] != "vibey" or stop_requested(conn, turn):
-                        continue
-                    if turn["state"] == "starting" and (
-                        turn["id"] in projected_ids or turn["start_receipt_outcome"] == "unknown"
-                    ):
-                        if turn["start_receipt_outcome"] is None:
-                            # A native acceptance writer can lag behind the actual run.
-                            turn = delivery_store.mark_start_unknown(
-                                conn, turn["id"], expected_version=turn["version"],
-                                receipt={"reason": "managed_restart_while_acceptance_unproven"},
-                            )
-                            if turn is None:
-                                continue
-                    elif turn["state"] != "active" or turn["id"] not in projected_ids:
-                        # An ownerless Turn may already be waiting for startup
-                        # recovery or an IM transport. This handoff did not cut it.
-                        continue
-                    exact = managed_cut_identity(turn)
-                    previous = managed_cut(conn, turn)
-                    if previous is not None and not (
-                        previous.get("phase") == "consumed" and previous.get("owner") != exact and all(exact[:3])
-                    ):
-                        continue
-                    record_managed_cut(conn, turn, {"phase": "pending", "owner": exact, "token": handoff.token})
-                    if turn["state"] == "active":
-                        claimed.append(turn)
-            return claimed
-
-        def confirm(turn: dict[str, Any]) -> bool:
-            """Retry only a known shell exit whose wrapper or group is still retiring."""
-            group_retiring = False
-            confirmed_shells = set()
-
-            def check_shell(job_id, call, exit_code):
-                nonlocal group_retiring
-                completion = adapter.completed_shell_for_restart(job_id, call, exit_code)
-                group_retiring |= completion is None
-                if completion is True:
-                    confirmed_shells.add((job_id, call, exit_code))
-                # Inspect the rest of the transcript before waiting on any group.
-                # None still cannot authorize a joined receipt below.
-                return completion is not False
-
-            exact = managed_cut_identity(turn)
-            expected = {"phase": "pending", "owner": exact, "token": handoff.token}
-
-            def current_owner(conn):
-                current = delivery_store.get_turn(conn, turn["id"])
-                if (current and current["state"] == "active" and managed_cut_identity(current) == exact
-                        and managed_cut(conn, current) == expected and not stop_requested(conn, current)):
-                    return current
-                return None
-
-            # The group probes can touch the filesystem and kernel repeatedly.
-            # They must never take the write lock away from incoming messages.
-            with self._sqlite_engine().connect() as conn, _sqlite_read_snapshot(conn):
-                current = current_owner(conn)
-                if current is None or not transcript_is_safe_to_continue(conn, current, verify_shell=check_shell):
-                    return False
-            if group_retiring:
-                return True
-            with self._sqlite_engine().begin() as conn:
-                reserve_write_lock(conn)
-                current = current_owner(conn)
-                if current is not None and transcript_is_safe_to_continue(
-                    conn, current, verify_shell=lambda *shell: shell in confirmed_shells,
-                ):
-                    record_managed_cut(conn, current, {"phase": "joined", "owner": exact, "token": handoff.token})
-            return False
-
-        loop = asyncio.get_running_loop()
-        # A delegated claim may itself hold the SQLite writer. Wait before our
-        # own cutoff transaction so that contention cannot hide a late commit
-        # or extend the proof window. The fence prevents any new claim here.
+        # Only a delegated dispatch writer needs positive settlement before the
+        # supervisor can stop. Native work keeps the ordinary shutdown path.
         if self._managed_resume_claims:
+            deadline = loop.time() + self.MANAGED_RESTART_PROOF_TIMEOUT
             done, outstanding = await asyncio.wait(self._managed_resume_claims, timeout=max(0.0, deadline - loop.time()))
             if outstanding or loop.time() >= deadline or not all(claim.result() for claim in done):
                 return False
-        if handoff.released.is_set() or handoff.resume_claim_failed:
-            return False
-        pending = await self._run_off_loop(claim)
-        joining: dict[asyncio.Task, dict[str, Any]] = {}
-        while pending or joining:
-            handoff.changed.clear()
-            still_running = []
-            if (not handoff.released.is_set() and loop.time() < deadline
-                    and getattr(self.controller, "shutdown_requested", False) is not True):
-                for turn in pending:
-                    projected = self.in_flight.get(turn["session_id"])
-                    spec = (projected.context.platform_specific or {}) if projected else {}
-                    exact = (
-                        projected and projected.logical_turn_id == turn["id"] and not projected.task.done()
-                        and not projected.finishing and not projected.cancel_settled_by
-                        and spec.get("delivery_start_attempt_id") == turn["start_attempt_id"]
-                        and spec.get("agent_runtime_turn_key") == turn["runtime_key"]
-                        and spec.get("agent_runtime_turn_token") == turn["runtime_turn_id"]
-                        and turn["runtime_key"] and turn["runtime_turn_id"]
-                    )
-                    if not exact or not isinstance(adapter, VibeyAgent):
-                        continue
-                    if adapter.pause_for_managed_restart(turn["session_id"], turn["id"], pause):
-                        projected.managed_restart_cut = projected.cancel_defers_queue_resume = True
-                        projected.task.cancel()
-                        projected.task.add_done_callback(lambda _: handoff.changed.set())
-                        joining[projected.task] = turn
-                    else:
-                        still_running.append(turn)
-            pending = still_running
-            recheck_groups = False
-            for task in tuple(joining):
-                if task.done():
-                    if task.cancelled() and loop.time() < deadline and await self._run_off_loop(partial(confirm, joining[task])):
-                        recheck_groups = True
-                    else:
-                        joining.pop(task)
-            remaining = deadline - loop.time()
-            if handoff.released.is_set() or remaining <= 0 or not (pending or joining):
-                break
-            try:
-                await asyncio.wait_for(handoff.changed.wait(), min(0.025, remaining) if recheck_groups else remaining)
-            except asyncio.TimeoutError:
-                if not recheck_groups:
-                    break
-        return not handoff.released.is_set()
+        return not handoff.released.is_set() and not handoff.resume_claim_failed
 
     async def release_for_service_shutdown(self) -> int:
         """Settle accepted Run owners and early Stops without draining replacement work.

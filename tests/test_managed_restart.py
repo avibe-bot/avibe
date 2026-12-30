@@ -1,4 +1,4 @@
-"""Managed restart: live acceptance, bounded wait and the original Turn's proof."""
+"""Managed restart: online queue admission and dispatch of the original Turn."""
 
 import asyncio
 
@@ -59,238 +59,69 @@ async def test_online_restart_drains_existing_work_but_keeps_new_messages(manage
             await asyncio.gather(draining, return_exceptions=True)
 
 
-@pytest.mark.parametrize('boundary', [
-    'model', 'committed-file', 'open-shell', 'recovered-shell', 'stop-during-drain', 'abort-model',
-])
-async def test_managed_cut_reuses_the_turn_only_with_join_and_effect_evidence(
-    engine, session, tmp_path, boundary,
-):
-    """MESSAGE-DELIVERY-360: Only an exact joined owner resumes, and an unknown effect waits for Stop."""
-    from core.agent_core.messages import ToolCallBlock, ToolResultMessage, text
-    from core.handlers.model_hub.adapter import RawOutcomeKind
-    from core.restart_resume import managed_cut
-    from storage.agent_transcript import SQLiteTranscriptStore
-    from tests.agent_core.fakes import assistant
-    from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, LiveInvokeHandle, _outcome, _source
-    from tests.test_model_hub_needs_person_launch import _Chat
-    from tests.test_model_hub_vibey_consumer import _body, _vibey_service
-    from tests.test_vibey_agent import _until
+async def _accepted_vibey_turn(engine, tmp_path):
+    from core.agent_core.messages import UserMessage, text
+    from tests.test_vibey_agent import _Harness, _turn
 
-    source = _source('src_managed', 'Model', protocol='openai_chat')
-    result = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source.id)
-    stream = BlockingLiveInvokeHandle(result)
-    old = _Chat(engine, tmp_path, _vibey_service(tmp_path, [source], handles=[
-        stream, LiveInvokeHandle(result, (_body('openai_chat', True),)),
-        LiveInvokeHandle(result, (_body('openai_chat', True),)),
-    ]))
-    old.turns.MANAGED_RESTART_GRACE = 0
-    new = None
-    try:
-        admitted = await old.turns.deliver(DeliveryRequest(session_id=SESSION, priority='p3', content='original'),
-                                          context=old.context())
-        await asyncio.wait_for(stream.started.wait(), 3)
-        await old.turns._join_pending_native_start(admitted.turn_id)
-        def current():
-            with engine.connect() as conn:
-                turn = deliveries.get_turn(conn, admitted.turn_id)
-                return turn, managed_cut(conn, turn)
-
-        assert current()[0]['start_receipt_outcome'] == 'accepted'
-        if boundary in {'committed-file', 'open-shell', 'recovered-shell'}:
-            transcript = SQLiteTranscriptStore(engine)
-            name = 'write' if boundary == 'committed-file' else 'bash'
-            call = ToolCallBlock('call_1', name, {})
-            await transcript.append_response(SESSION, assistant('', calls=(call,)), final=False, turn_id=admitted.turn_id)
-            if boundary != 'open-shell':
-                result_message = ToolResultMessage(call.id, call.name, (text('recorded outcome'),))
-                await transcript.append_tool_result(SESSION, result_message, turn_id=admitted.turn_id,
-                                                    details={'recovered': boundary == 'recovered-shell'})
-        assert await old.turns.prepare_managed_restart('handoff')
-        assert stream.cancelled.is_set()
-        turn, proof = current()
-        safe = boundary not in {'open-shell', 'recovered-shell'}
-        assert turn['state'] == 'active', turn
-        assert proof['phase'] == ('joined' if safe else 'pending')
-        assert old.turns.in_flight == {}
-        follower = await old.turns.deliver(DeliveryRequest(session_id=SESSION, priority='p1', content='next'),
-                                          context=old.context())
-        assert follower.state == 'queued'
-        if boundary == 'abort-model':
-            assert await old.turns.abort_managed_restart('handoff')
-            await _until(lambda: len(old.starts) >= 2, 'the withdrawn restart did not return its joined Turn')
-            await old.settled()
-            assert old.starts == ['original', '', 'next']
-            assert current()[0]['state'] == 'terminal'
-            return
-        if boundary == 'stop-during-drain':
-            assert (await old.turns.cancel(SESSION, person_stop=True))['ok']
-            assert current()[0]['terminal_outcome'] == 'canceled'
-            assert old.starts == ['original']  # The owner released now; the gate still keeps the FIFO.
-        service = _vibey_service(tmp_path, [source], handles=[
-            LiveInvokeHandle(result, (_body('openai_chat', True),)),
-            LiveInvokeHandle(result, (_body('openai_chat', True),)),
-        ])
-        new = _Chat(engine, tmp_path, service)
-        await new.turns.recover_durable_delivery_state(service_restart=True)
-        if safe:
-            await new.settled()
-            assert new.starts == (['next'] if boundary == 'stop-during-drain' else ['', 'next'])
-            assert current()[0]['state'] == 'terminal'
-        else:
-            pending_notices = tuple(new.turns._owner_notices)
-            await asyncio.gather(*pending_notices)
-            assert current()[0]['state'] == 'active'
-            assert not new.starts and not service.adapter.requests
-            assert any('could not confirm' in row['content_text'] for row in new.notices())
-            # Repeated startup also must not cross the persisted hold.
-            await new.turns.recover_durable_delivery_state(service_restart=True)
-            assert not service.adapter.requests
-            assert (await new.turns.cancel(SESSION, person_stop=True))['ok']
-            await new.settled()
-            assert new.starts == ['next']
-            assert current()[0]['terminal_outcome'] == 'canceled'
-    finally:
-        await old.turns.abort_managed_restart('handoff')
-        await old.gateway.close()
-        if new is not None:
-            await new.gateway.close()
-
-
-async def test_managed_unknown_start_cannot_launch_from_delivery_recovery(engine, session, tmp_path, monkeypatch):
-    """MESSAGE-DELIVERY-360: Both startup and background delivery recovery honor the same hold."""
-    from core.restart_resume import managed_cut_identity, record_managed_cut
-    from tests.test_model_hub_needs_person_launch import _Chat, SessionDeliveryRecoveryHandler
-    from tests.test_model_hub_vibey_consumer import _vibey_service
-    from tests.test_vibey_agent import _until
-
-    chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [], handles=[]))
-    launches = []
-
-    async def capture(*args, **kwargs):
-        launches.append(kwargs["logical_turn_id"])
-
-    monkeypatch.setattr(chat.turns, "_run", capture)
-    original = await chat.turns.deliver(
-        DeliveryRequest(session_id=SESSION, priority="p3", content="must not replay"), context=chat.context(),
+    seed = _Harness(engine, tmp_path, "avibe", [])
+    request = seed.request("original")
+    seed.controller._native_start(request.context)
+    await seed.agent.store.consume_input(
+        SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("original"),)),
     )
-    assert launches == [original.turn_id]
-    launches.clear()
-    try:
-        # An earlier recovery passed its first check before the hold landed.
-        async with chat.turns._session_launch_lock(SESSION):
-            earlier = asyncio.create_task(chat.turns._start_persisted_turn(original.turn_id))
-            await _until(lambda: bool(chat.turns._dispatching_starts), "the earlier start never reached the launch lock")
-            with engine.begin() as conn:
-                turn = deliveries.get_turn(conn, original.turn_id)
-                turn = deliveries.mark_start_unknown(conn, original.turn_id, expected_version=turn["version"], receipt={})
-                record_managed_cut(conn, turn, {"phase": "pending", "owner": managed_cut_identity(turn), "token": "old"})
-        assert not await earlier and not launches
-        await chat.turns.recover_durable_delivery_state(service_restart=True)
-        await asyncio.gather(*chat.turns._owner_notices)
-        assert any("could not confirm" in row["content_text"] for row in chat.notices())
-        recovery = SessionDeliveryRecoveryHandler(chat.turns)
-        for item in recovery.scan(limit=8, occupied=frozenset())[0]:
-            if not item.cursor_only:
-                await recovery.process(item)
-        assert not launches
-        assert (await chat.turns.cancel(SESSION, person_stop=True))["ok"]
-        with engine.connect() as conn:
-            assert deliveries.get_turn(conn, original.turn_id)["state"] == "terminal"
-    finally:
-        await chat.gateway.close()
+    return _turn(request.context)
 
 
-@pytest.mark.parametrize("failure", ["context", "process", "offline", "offline-legacy", "second-managed-cut"])
-async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engine, session, tmp_path, monkeypatch, failure):
-    """MESSAGE-DELIVERY-360: A prepared generation survives a lost launch and transport wait."""
+@pytest.mark.parametrize("failure", ["context", "process", "offline"])
+async def test_vacant_resume_can_retry_until_a_runner_takes_over(engine, session, tmp_path, monkeypatch, failure):
+    """MESSAGE-DELIVERY-360: A vacant generation survives a lost launch and transport wait."""
     import json
 
     from core import restart_resume
     from core.handlers.model_hub.adapter import RawOutcomeKind
-    from core.restart_resume import managed_cut, record_managed_cut
-    from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, LiveInvokeHandle, _outcome, _source
+    from core.restart_resume import resume_dispatch
+    from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome, _source
     from tests.test_model_hub_needs_person_launch import _Chat
     from tests.test_model_hub_vibey_consumer import _body, _vibey_service
 
+    turn_id = await _accepted_vibey_turn(engine, tmp_path)
     src = _source("src_handoff", "Model", protocol="openai_chat")
     outcome = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=src.id)
-    stream = BlockingLiveInvokeHandle(outcome)
-    old = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[stream]))
-    old.turns.MANAGED_RESTART_GRACE = 0
-    chats = [old]
+    chats = []
 
-    def successor(answer=None):
-        answer = answer or LiveInvokeHandle(outcome, (_body("openai_chat", True),))
-        follower = LiveInvokeHandle(outcome, (_body("openai_chat", True),))
-        chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[answer, follower]))
+    def successor():
+        chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[
+            LiveInvokeHandle(outcome, (_body("openai_chat", True),)),
+            LiveInvokeHandle(outcome, (_body("openai_chat", True),)),
+        ]))
         chats.append(chat)
         return chat
 
+    chat = successor()
     try:
-        original = await old.turns.deliver(
-            DeliveryRequest(session_id=SESSION, priority="p3", content="original"), context=old.context(),
-        )
-        await asyncio.wait_for(stream.started.wait(), 3)
-        await old.turns._join_pending_native_start(original.turn_id)
-        if failure == "process":
-            # One earlier real interruption consumed part of the restart budget.
-            with engine.begin() as conn:
-                turn = deliveries.get_turn(conn, original.turn_id)
-                receipt = json.loads(turn["start_receipt_json"])
-                receipt.update(restart_streak=1, restart_process="older", restart_response_seq=None)
-                assert deliveries.cas_turn(
-                    conn, original.turn_id, expected_version=turn["version"], expected_states=("active",),
-                    values={"start_receipt_json": json.dumps(receipt)},
-                )
-        assert await old.turns.prepare_managed_restart("first")
-        assert (await old.turns.deliver(
-            DeliveryRequest(session_id=SESSION, priority="p3", content="next"), context=old.context(),
+        assert (await chat.turns.deliver(
+            DeliveryRequest(session_id=SESSION, priority="p3", content="next"), context=chat.context(),
         )).state == "queued"
-        if failure == "second-managed-cut":
-            second_stream = BlockingLiveInvokeHandle(outcome)
-            chat = successor(second_stream)
-            await chat.turns.recover_durable_delivery_state(service_restart=True)
-            await asyncio.wait_for(second_stream.started.wait(), 3)
-            await chat.turns._join_pending_native_start(original.turn_id)
-            with engine.connect() as conn:
-                turn = deliveries.get_turn(conn, original.turn_id)
-                assert turn["runtime_turn_id"] and managed_cut(conn, turn)["phase"] == "consumed"
-            chat.turns.MANAGED_RESTART_GRACE = 0
-            old_recoveries = []
-            adapter = chat.controller.agent_service.agents["vibey"]
-
-            async def settle(_session):
-                old_recoveries.append("settlement")
-
-            with monkeypatch.context() as scope:
-                scope.setattr(adapter, "_schedule_recovery", lambda: old_recoveries.append("scheduled"))
-                scope.setattr(chat.turns, "_settle_vibey_session", settle)
-                assert await chat.turns.prepare_managed_restart("second")
-            assert not old_recoveries
-            assert second_stream.cancelled.is_set()
-            with engine.connect() as conn:
-                assert managed_cut(conn, deliveries.get_turn(conn, original.turn_id))["phase"] == "joined"
-            chat = successor()
-        elif failure in {"offline", "offline-legacy"}:
-            if failure == "offline-legacy":
-                # Model the same lost runtime from a prior ordinary restart.
-                with engine.begin() as conn:
-                    turn = deliveries.get_turn(conn, original.turn_id)
-                    record_managed_cut(conn, turn, None)
-            chat = successor()
+        if failure == "offline":
             with monkeypatch.context() as scope:
                 scope.setattr(chat.turns, "_transport_can_deliver", lambda _platform: False)
                 await chat.turns.recover_durable_delivery_state(service_restart=True)
                 assert not chat.starts and not chat.turns.in_flight and chat.turns._reruns_awaiting_transport
-                # No task is making progress during the grace. A second handoff is immediate.
                 assert await asyncio.wait_for(chat.turns.prepare_managed_restart("offline"), 0.5)
             with engine.connect() as conn:
-                cut = managed_cut(conn, deliveries.get_turn(conn, original.turn_id))
-                assert cut is None if failure == "offline-legacy" else cut["phase"] == "joined"
+                assert resume_dispatch(conn, deliveries.get_turn(conn, turn_id)) is None
             chat = successor()
         else:
-            chat = successor()
-            async def interrupted_launch(*args, **kwargs):
+            with engine.begin() as conn:
+                turn = deliveries.get_turn(conn, turn_id)
+                receipt = json.loads(turn["start_receipt_json"])
+                receipt.update(restart_streak=1, restart_process="older", restart_response_seq=None)
+                assert deliveries.cas_turn(
+                    conn, turn_id, expected_version=turn["version"], expected_states=("active",),
+                    values={"start_receipt_json": json.dumps(receipt)},
+                )
+
+            async def interrupted_launch(*_args):
                 raise asyncio.CancelledError
 
             resolve = chat.turns._delivery_context
@@ -299,8 +130,8 @@ async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engi
             def fail_to_resolve(session_id):
                 nonlocal lookups
                 lookups += 1
-                if lookups == 2:  # After rotation, while preparing the new runner.
-                    raise OSError("temporary context lookup failure")
+                if lookups == 2:
+                    raise OSError("temporary context lookup failure after rotation")
                 return resolve(session_id)
 
             with monkeypatch.context() as scope:
@@ -314,75 +145,22 @@ async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engi
                     assert lookups >= 2
             assert not chat.starts
             with engine.connect() as conn:
-                turn = deliveries.get_turn(conn, original.turn_id)
-                assert turn["runtime_turn_id"] is None and managed_cut(conn, turn)["phase"] == "ready"
-            if failure == "process":
+                turn = deliveries.get_turn(conn, turn_id)
+                assert turn["runtime_turn_id"] is None and resume_dispatch(conn, turn)["phase"] == "ready"
                 assert deliveries.restart_receipt(turn)["restart_streak"] == 2
+            if failure == "process":
                 monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "replacement-process")
                 chat = successor()
         await chat.turns.recover_durable_delivery_state(service_restart=True)
         await chat.settled()
         assert chat.starts == ["", "next"]
         with engine.connect() as conn:
-            assert deliveries.get_turn(conn, original.turn_id)["terminal_outcome"] == "completed"
+            assert deliveries.get_turn(conn, turn_id)["terminal_outcome"] == "completed"
     finally:
         for chat in chats:
             if handoff := chat.turns._managed_restart:
                 await chat.turns.abort_managed_restart(handoff.token)
             await chat.gateway.close()
-
-
-async def test_managed_cut_leaves_followup_behind_the_open_hosted_search(engine, session, tmp_path, monkeypatch):
-    """MESSAGE-DELIVERY-360: The old runner must not insert a user row into a deferred search exchange."""
-    from core.agent_core.messages import AssistantMessage, HostedAction, HostedNative, HostedRecord, HostedSummary, HostedToolBlock
-    from core.handlers.model_hub.adapter import RawOutcomeKind
-    from storage.agent_transcript import SQLiteTranscriptStore
-    from tests.agent_core.ai.test_anthropic_deferred import USE
-    from tests.agent_core.fakes import ORIGIN
-    from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, _outcome, _source
-    from tests.test_model_hub_needs_person_launch import _Chat
-    from tests.test_model_hub_vibey_consumer import _vibey_service
-
-    source = _source("src_deferred", "Model", protocol="openai_chat")
-    stream = BlockingLiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source.id))
-    chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [source], handles=[stream]))
-    chat.turns.MANAGED_RESTART_GRACE = 0
-    adapter = chat.controller.agent_service.agents["vibey"]
-    try:
-        original = await chat.turns.deliver(
-            DeliveryRequest(session_id=SESSION, priority="p3", content="search"), context=chat.context(),
-        )
-        await asyncio.wait_for(stream.started.wait(), 3)
-        await chat.turns._join_pending_native_start(original.turn_id)
-        # The persisted shape is a native Anthropic search waiting on its next
-        # request. Keep control of that next request at the real model read.
-        exchange = AssistantMessage(
-            (HostedToolBlock(id=USE["id"], tool="web_search", action=HostedAction(type="search", queries=("search",)),
-                             record=HostedRecord(status="pending"),
-                             native=HostedNative(source_id=source.id, payload=(USE,))),),
-            origin=ORIGIN, stop_reason="tool_use", hosted_summary=HostedSummary(),
-        )
-        await SQLiteTranscriptStore(engine).append_response(SESSION, exchange, final=False, turn_id=original.turn_id)
-        assert await adapter._deferred_continuation_open(SESSION)
-        followup = await chat.turns.deliver(
-            DeliveryRequest(session_id=SESSION, priority="p1", content="follow-up"), context=chat.context(),
-        )
-        with engine.connect() as conn:
-            added = deliveries.get_delivery(conn, followup.delivery_id)
-            assert added["state"] == "accepted" and added["turn_id"] == original.turn_id
-        old_recovery = []
-        monkeypatch.setattr(adapter, "_schedule_recovery", lambda: old_recovery.append("scheduled"))
-        assert await chat.turns.prepare_managed_restart("handoff")
-        assert stream.cancelled.is_set()
-        assert await adapter._deferred_continuation_open(SESSION)
-        with engine.connect() as conn:
-            assert conn.exec_driver_sql(
-                "SELECT context_seq FROM messages WHERE id=?", (added["message_id"],),
-            ).scalar_one() is None
-        assert not old_recovery
-    finally:
-        await chat.turns.abort_managed_restart("handoff")
-        await chat.gateway.close()
 
 
 @pytest.mark.parametrize("boundary", [
@@ -395,7 +173,7 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
     from sqlalchemy import event
 
     from core.handlers.model_hub.adapter import RawOutcomeKind
-    from core.restart_resume import managed_cut
+    from core.restart_resume import resume_dispatch
     from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, LiveInvokeHandle, _outcome, _source
     from tests.test_model_hub_needs_person_launch import _Chat
     from tests.test_model_hub_vibey_consumer import _body, _vibey_service
@@ -403,8 +181,8 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
 
     src = _source("src_second_restart", "Model", protocol="openai_chat")
     outcome = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=src.id)
-    first_stream, forbidden_stream = BlockingLiveInvokeHandle(outcome), BlockingLiveInvokeHandle(outcome)
-    first = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[first_stream]))
+    forbidden_stream = BlockingLiveInvokeHandle(outcome)
+    first = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[]))
     middle = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[forbidden_stream]))
     latest = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[
         LiveInvokeHandle(outcome, (_body("openai_chat", True),)),
@@ -427,11 +205,7 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
 
     monkeypatch.setattr(middle.turns, "_settle_model_hub_turn", lambda *args: old_settlements.append(args))
     try:
-        original = await first.turns.deliver(
-            DeliveryRequest(session_id=SESSION, priority="p3", content="original"), context=first.context(),
-        )
-        await asyncio.wait_for(first_stream.started.wait(), 3)
-        await first.turns._join_pending_native_start(original.turn_id)
+        turn_id = await _accepted_vibey_turn(engine, tmp_path)
         assert await first.turns.prepare_managed_restart("first")
         assert (await first.turns.deliver(
             DeliveryRequest(session_id=SESSION, priority="p3", content="next"), context=first.context(),
@@ -479,13 +253,14 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
         tasks.append(recovery)
         await asyncio.wait_for(entered.wait(), 3)
         with engine.connect() as conn:
-            cut = managed_cut(conn, deliveries.get_turn(conn, original.turn_id))
+            cut = resume_dispatch(conn, deliveries.get_turn(conn, turn_id))
             before_commit = boundary in ("status", "dispatch-guard", "claim-commit-timeout")
             assert cut["phase"] == ("ready" if before_commit else "consumed")
             expected = {**cut, "phase": "ready"}
         draining = asyncio.create_task(middle.turns.prepare_managed_restart("second"))
         tasks.append(draining)
-        await _until(lambda: middle.turns.managed_restart_pause() is not None, "restart did not reach cutoff")
+        await _until(lambda: middle.turns._managed_restart is not None, "restart did not install its fence")
+        await asyncio.sleep(0)  # Let the zero-grace drain run to its first wait.
         if boundary in ("claim", "withdraw-refused"):
             assert not draining.done(), "drained lost track of the committed claim"
             released_thread.set()
@@ -502,9 +277,9 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
                      "the interrupted resume did not give back ownership")
         assert not middle.starts and not forbidden_stream.started.is_set() and not old_settlements
         with engine.connect() as conn:
-            turn = deliveries.get_turn(conn, original.turn_id)
+            turn = deliveries.get_turn(conn, turn_id)
             assert turn["state"] == "active"
-            assert managed_cut(conn, turn) == (cut if boundary == "withdraw-refused" else expected)
+            assert resume_dispatch(conn, turn) == (cut if boundary == "withdraw-refused" else expected)
         if boundary != "withdraw-refused":
             await latest.turns.recover_durable_delivery_state(service_restart=True)
             await latest.settled()
@@ -604,117 +379,102 @@ async def test_web_stays_online_and_durable_until_managed_supervisor_handoff(iso
 
 
 @pytest.mark.reap_processes
-@pytest.mark.parametrize('shell_boundary', ['running', 'before-deadline', 'during-join', 'group-exiting', 'group-lingers'])
-async def test_managed_cut_never_kills_foreground_shell_and_resumes_after_proved_exit(
-    engine, session, tmp_path, shell_boundary, monkeypatch,
-):
-    """MESSAGE-DELIVERY-360: A real shell's effects happen once, whether it is joined or unconfirmed."""
-    import json
+@pytest.mark.parametrize('state', ['running', 'watch', 'nonzero', 'lost-receipt'])
+async def test_managed_restart_uses_the_existing_shell_recovery(engine, session, tmp_path, state):
+    """MESSAGE-DELIVERY-360: A managed restart continues the same Turn and never restarts its original shell call."""
     import os
-    import shlex
+    import signal
+    from datetime import datetime, timedelta, timezone
 
-    from core.agent_core.tools import jobs as job_runtime
+    from core.agent_core.messages import ToolCallBlock, UserMessage, text
     from core.handlers.model_hub.adapter import RawOutcomeKind
-    from core.restart_resume import managed_cut
     from modules.agents.vibey.tools import local_tool_suite
-    from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, LiveInvokeHandle, _outcome, _source
+    from tests.agent_core.fakes import assistant
+    from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome, _source
     from tests.test_model_hub_needs_person_launch import _Chat
     from tests.test_model_hub_vibey_consumer import _body, _vibey_service
-    from tests.test_vibey_agent import _until
+    from tests.test_vibey_agent import _Harness, _instance, _real_job, _turn, _until
 
     if os.name == 'nt':
-        pytest.skip('the fixture command is POSIX shell')
-    sentinel = tmp_path / 'effect'
-    release = tmp_path / 'release'
-    command = f'printf x >> {shlex.quote(str(sentinel))}; while [ ! -e {shlex.quote(str(release))} ]; do sleep 0.05; done'
-    call = json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{
-        'index': 0, 'id': 'call_shell', 'type': 'function',
-        'function': {'name': 'bash', 'arguments': json.dumps({'command': command})},
-    }]}, 'finish_reason': None}]})
-    chunks = (f'data: {call}\n\n'.encode(),
-              b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
-              b'data: [DONE]\n\n')
-    source = _source('src_managed_shell', 'Model', protocol='openai_chat')
-    response = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source.id)
-    next_model = BlockingLiveInvokeHandle(response)
-    old = _Chat(engine, tmp_path, _vibey_service(tmp_path, [source], handles=[
-        LiveInvokeHandle(response, chunks), next_model,
+        pytest.skip('the test uses a real POSIX shell and process group')
+    source = _source('src_rc50_shell', 'Model', protocol='openai_chat')
+    outcome = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source.id)
+    old = _Chat(engine, tmp_path, _vibey_service(tmp_path, [source], handles=[]))
+    new = _Chat(engine, tmp_path, _vibey_service(tmp_path, [source], handles=[
+        LiveInvokeHandle(outcome, (_body('openai_chat', True),)),
+        LiveInvokeHandle(outcome, (_body('openai_chat', True),)),
     ]))
-    jobs_dir = tmp_path / 'managed-jobs'
-    suite = local_tool_suite(str(jobs_dir))
-    old.controller.agent_service.agents['vibey']._tool_suite = suite
+    jobs_dir = str(tmp_path / 'original-jobs')
+    suite = local_tool_suite(jobs_dir)
+    new.controller.agent_service.agents['vibey']._tool_suite = local_tool_suite(jobs_dir)
+    seed = _Harness(engine, tmp_path, 'avibe', [], suite=suite)
+    request = seed.request('write once')
+    turn_id = _turn(request.context)
+    seed.controller._native_start(request.context)
+    await seed.agent.store.consume_input(
+        SESSION, request.context.platform_specific['delivery_id'], UserMessage((text('write once'),)),
+    )
+    command = 'printf x >> effect; ' + (
+        'exit 7' if state == 'nonzero' else 'while [ ! -e release ]; do sleep 0.05; done'
+    )
+    call = ToolCallBlock('call_shell', 'bash', {'command': command})
+    response = await seed.agent.store.append_response(SESSION, assistant('', calls=(call,)), final=False)
+    job = await _real_job(suite, command, call=_instance(response, call.id), cwd=tmp_path)
+    runner = asyncio.create_task(asyncio.Event().wait())
+    context = old.context()
+    context.platform_specific['agent_session_target'] = {'agent_backend': 'vibey'}
+    old.turns.in_flight[SESSION] = Turn(task=runner, context=context, logical_turn_id=turn_id)
     old.turns.MANAGED_RESTART_GRACE = 0
-    new = None
-    probes = []
+    release = tmp_path / 'release'
+    sentinel = tmp_path / 'effect'
     try:
-        admitted = await old.turns.deliver(DeliveryRequest(session_id=SESSION, priority='p3', content='write once'),
-                                          context=old.context())
         await _until(sentinel.exists, 'the original shell never performed its effect')
-        (job,) = [path for path in jobs_dir.iterdir() if (path / 'meta.json').is_file()]
-        original_task = old.turns.in_flight[SESSION].task
-        if shell_boundary in {'before-deadline', 'group-exiting', 'group-lingers'}:
-            release.touch()
-            await asyncio.wait_for(next_model.started.wait(), 5)
-            await _until(lambda: suite.jobs.exited_without_group(job.name), 'the wrapper process group did not exit')
-        if shell_boundary in {'group-exiting', 'group-lingers'}:
-            pgid = suite.jobs.meta(job.name)['process']['pgid']
-            group_exists = job_runtime._group_exists
-
-            def pending_exit(probed):
-                if probed != pgid:
-                    return group_exists(probed)
-                probes.append(probed)
-                if shell_boundary == 'group-exiting':
-                    # A probe must not hold the same SQLite writer used to
-                    # accept messages while the service is still online.
-                    with engine.connect() as conn:
-                        conn.exec_driver_sql("PRAGMA busy_timeout=0")
-                        conn.exec_driver_sql("BEGIN IMMEDIATE")
-                        conn.rollback()
-                        conn.exec_driver_sql("PRAGMA busy_timeout=5000")
-                return shell_boundary == 'group-lingers' or len(probes) <= 2
-
-            monkeypatch.setattr(job_runtime, '_group_exists', pending_exit)
-        drain = asyncio.create_task(old.turns.prepare_managed_restart('handoff'))
-        if shell_boundary == 'during-join':
-            await _until(lambda: old.turns.managed_restart_pause() is not None, 'restart did not enter proof window')
-            release.touch()
-        assert await drain
-        shell_completed = shell_boundary != 'running'
-        with engine.connect() as conn:
-            turn = deliveries.get_turn(conn, admitted.turn_id)
-            assert managed_cut(conn, turn)['phase'] == (
-                'joined' if shell_completed and shell_boundary != 'group-lingers' else 'pending'
-            )
-        assert sentinel.read_text() == 'x'
-        if shell_boundary == 'group-lingers':
-            assert original_task.cancelled() and len(probes) >= 2
-            return
-        if shell_boundary == 'group-exiting':
-            assert len(probes) >= 3
-        if not shell_completed:
-            assert not original_task.done()
-            assert suite.jobs.status(job.name).state == 'running'
-            release.touch()
-            await _until(lambda: suite.jobs.status(job.name).state == 'exited', 'shell should exit normally')
-            assert suite.jobs.stop_reason(job.name) is None
-            assert not next_model.started.is_set()
-            assert await old.turns.abort_managed_restart('handoff')
-            with engine.connect() as conn:
-                assert managed_cut(conn, deliveries.get_turn(conn, admitted.turn_id)) is None
-            await asyncio.wait_for(next_model.started.wait(), 5)
-            return
-        assert original_task.cancelled()
-        service = _vibey_service(tmp_path, [source], handles=[LiveInvokeHandle(response, (_body('openai_chat', True),))])
-        new = _Chat(engine, tmp_path, service)
-        new.controller.agent_service.agents['vibey']._tool_suite = suite
+        if state == 'nonzero':
+            await _until(lambda: suite.jobs.status(job).state == 'exited', 'shell did not exit')
+        if state == 'lost-receipt':
+            pgid = suite.jobs.meta(job)['process']['pgid']
+            assert os.getpgid(pgid) == pgid != os.getpgrp()
+            os.killpg(pgid, signal.SIGKILL)
+            await _until(lambda: suite.jobs.status(job).state == 'gone', 'test job group did not exit')
+            assert suite.jobs.stop_reason(job) is None
+        if state == 'watch':
+            meta = suite.jobs.meta(job)
+            meta['created_at'] = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()
+            suite.jobs._write_meta(job, meta)
+        assert await old.turns.prepare_managed_restart('handoff')
+        assert (await old.turns.deliver(DeliveryRequest(session_id=SESSION, priority='p3', content='next'),
+                                        context=old.context())).state == 'queued'
+        if state in {'running', 'watch'}:
+            assert suite.jobs.status(job).state == 'running'
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
         await new.turns.recover_durable_delivery_state(service_restart=True)
+        if state == 'running':
+            await _until(lambda: bool(new.starts), 'the original Turn did not resume')
+            assert not new.service.adapter.requests  # The successor waits for the same foreground job.
+            release.touch()
         await new.settled()
-        assert new.starts == [''] and sentinel.read_text() == 'x'
+        assert new.starts == ['', 'next'] and sentinel.read_text() == 'x'
+        [result] = [row for row in await seed.context_rows() if row.kind == 'tool_result']
+        details = result.payload['details']
+        assert details['job_id'] == job
+        if state == 'watch':
+            assert details['watch_id'] and suite.jobs.status(job).state == 'running'
+        elif state == 'lost-receipt':
+            assert result.message.is_error
+            assert result.message.content == (text(
+                '[command cut off; no result recorded. It may already have taken effect, in part or whole: check before running it again]'
+            ),)
+        else:
+            assert details['exit_code'] == (7 if state == 'nonzero' else 0)
     finally:
         release.touch()
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
         await old.turns.abort_managed_restart('handoff')
-        next_model.release()
+        if suite.jobs.status(job).state == 'running':
+            await suite.jobs.wait(job, deadline_s=1)
+            if suite.jobs.status(job).state == 'running':
+                await suite.jobs.kill(job)
         await old.gateway.close()
-        if new is not None:
-            await new.gateway.close()
+        await new.gateway.close()

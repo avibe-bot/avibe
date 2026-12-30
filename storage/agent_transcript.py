@@ -1254,7 +1254,7 @@ class SQLiteTranscriptStore:
             if not conn.connection.dbapi_connection.in_transaction:
                 conn.exec_driver_sql("BEGIN")
             if turn_id is not None:
-                return turn_context_entries(conn, session_id, turn_id)
+                return _turn_context_entries(conn, session_id, turn_id)
             return _context_entries(conn, session_id)
 
 async def _settle(task: asyncio.Future[Any]) -> None:
@@ -2022,7 +2022,7 @@ def _context_rows(conn: Connection, session_id: str, bound: Optional[int], *, af
 
 
 @track_read_op("turn_history")
-def turn_context_entries(conn: Connection, session_id: str, turn_id: str) -> list[ContextEntry]:
+def _turn_context_entries(conn: Connection, session_id: str, turn_id: str) -> list[ContextEntry]:
     """Read one Turn through its owner indexes, without loading Session history or forks."""
     entries: list[ContextEntry] = []
     for table, index, owner, columns, to_entry in (

@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from core.agent_core.agent.loop import Agent
+from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ToolCallBlock
 from core.agent_core.tools.base import ToolResult
 from core.control_requests import new_request
@@ -14,7 +15,6 @@ from core.handlers.cli_requests import handle_control_request
 from core.speech import spoken
 from core.speech_route import ENV, send_room
 from storage import message_deliveries as store, messages_service as messages, topic_list_setting
-from tests.agent_core.fakes import FakeJobHost, FakeModelRouter, FakeTool, InMemoryTranscriptStore, ScriptedProvider
 from tests.test_agent_messages import _send
 from tests.test_partner_speech import _call, _running
 from tests.test_partner_topic_talk import accept, end, start, talk  # noqa: F401
@@ -25,16 +25,15 @@ from vibe.authorization import AuthorizationContext
 
 
 async def _tool(tid, call, execute, *, marked=True, watch=False, name='bash'):
-    tool = FakeTool(name, execute=execute)
-    agent = Agent(
-        session_id=call.session_id, cwd='.', env={ENV: 'inherited'}, speaks_by_send=marked,
-        models=FakeModelRouter(ScriptedProvider([])), tools=(tool,), hooks=(),
-        store=InMemoryTranscriptStore(), jobs=FakeJobHost(),
-    )
-    agent._ctx.turn_id = tid
+    async def invoke(fn):
+        return await fn()
+
+    agent = SimpleNamespace(session_id=call.session_id, cwd='.', env={ENV: 'inherited'},
+                            _ctx=SimpleNamespace(turn_id=tid, cancel=CancelToken()), _speaks_by_send=marked, defer_command_path=False,
+                            _scope=SimpleNamespace(call=invoke), _cleanup=AsyncMock())
     block = ToolCallBlock(call.tool_call_id, name, {'command': 'true', 'watch': watch})
-    outcome = await agent._execute(tool, block, call, AsyncMock())
-    assert not outcome.is_error, outcome.content
+    outcome = await Agent._execute(agent, SimpleNamespace(execute=execute), block, call, AsyncMock())
+    assert not outcome.is_error
 
 
 def _request(address, **kwargs):
