@@ -1,7 +1,7 @@
 """Half B of avibe-bot/avibe#6972: a GPT answer that was cut goes on, on the installed service. What stands in the rows, on the page's
 own reading, in the inbox, in Activity and in the outbox.
 
-    python rows.py page|every|closed|matter|concise|off|tools WORKDIR VENV
+    python rows.py page|every|closed|matter|slips|concise|off|tools WORKDIR VENV
 """
 import json
 from pathlib import Path
@@ -262,6 +262,55 @@ def matter(s):
     print("      page of the partner", [(r["author"], r["type"], (r.get("text") or "")[:50]) for r in s.page(room)], flush=True)
 
 
+def slips(s):
+    """What Opus 5.6, GPT-6.3 and Gemini 4 Neon really wrote as their last messages (12-30, three Turns each, made-up shop): taken by the installed service."""
+    for switch in ("+every", "+slip"):
+        s.vibe("bot", "speaking", switch, "on")
+    real = json.loads((Path(__file__).parent / "slips.json").read_text())
+
+    def hand(sid):
+        return {r["name"]: (r["line"], r["ended"]) for r in s.rows("SELECT name, line, ended FROM session_matters WHERE session_id=?", sid)}
+
+    for k, (who, finals) in enumerate(real.items(), 1):
+        chat, waiter = s.new_chat(who), s.new_chat("Waits for " + who)
+        (name, line), = json.loads(finals[0][finals[0].index("{"):])["doing"].items()
+        for n, words in enumerate(finals, 1):
+            tape.SCRIPT[f"M-R{k}{n}"] = [("call", f"vibe send @TO@ <<'MSG_END'\nSaid {k}.{n}.\nMSG_END"), ("text", words)]
+        tape.SCRIPT[f"M-W{k}"] = [("call", "vibe send @TO@ <<'MSG_END'\nI wait.\nMSG_END"), ("text", json.dumps({"next": {"go": {"after": f"{chat}/{name}", "message": f"CASE-M-F{k} TO={waiter} It is over."}}}, ensure_ascii=False))]
+        tape.SCRIPT[f"M-F{k}"] = [("call", "vibe send @TO@ <<'MSG_END'\nIt is over, go ahead.\nMSG_END"), ("text", "{}")]
+
+        def woken():
+            return sum(x["case"] == f"M-F{k}" for x in tape.SEEN) // 2
+
+        for n in (1, 2, 3):
+            since = len(tape.SEEN)
+            s.say(chat, f"CASE-M-R{k}{n}")
+            s.until(lambda: len(tape.SEEN) >= since + 2, 60, f"{who} {n}: its two requests")
+            s.idle(chat)
+            h = hand(chat)
+            must(list(h) == [name] and h[name][1] == ("done" if n == 3 else None), f"{who}, Turn {n}: {'the matter is done' if n == 3 else 'one matter, open'} {h}")
+            if n == 1:
+                s.say(waiter, f"CASE-M-W{k}")
+                s.until(lambda: s.rows("SELECT name FROM session_waits WHERE session_id=? AND came_with IS NULL AND heard IS NULL", waiter), 60, f"{who}: a colleague waits for {name!r}")
+                s.idle(waiter)
+            if n == 2:
+                must(not woken(), f"{who}, Turn 2: nobody is woken")
+        s.until(woken, 40, f"{who}: who waits is woken")
+        s.idle(waiter)
+        texts = [r["text"] for r in s.page(waiter) if r["author"] != "user" and (r.get("text") or "").strip()]
+        must(woken() == 1 and texts.count("It is over, go ahead.") == 1, f"{who}: who waits was woken once and told his user once")
+        for sid in (chat, waiter):
+            L = looks(s, sid)
+            seen = json.dumps([L["page"], L["activity"], L["details"], L["inbox"]], ensure_ascii=False)
+            prose = [w for w in (f[:f.index("{")].strip()[:40] for f in finals) if w and w in seen]
+            hit = re.search(r'\\?"(?:doing|next)\\?"\s*:', seen)
+            must(not hit and not prose, f"{who}: no slip and nothing beside it on the page, in Activity or in the inbox" + (f" {prose} ...{seen[max(0, hit.start() - 160):hit.end() + 80] if hit else ''}" if hit or prose else ""))
+        said = [r["text"] for r in s.page(chat) if r["author"] != "user" and (r.get("text") or "").strip()]
+        must(said == [f"Said {k}.{n}." for n in (1, 2, 3)], f"{who}: he has read the three messages and nothing else {said}")
+        turns = s.rows("SELECT count(*) AS n FROM session_turns WHERE session_id=?", chat)[0]["n"]
+        must(turns == 3 and sum(x["case"].startswith(f"M-R{k}") for x in tape.SEEN) == 6, f"{who}: three Turns, two requests each, no line came back ({turns})")
+
+
 def lines():
     return len(Path("/tmp/probe6972/tool-runs.txt").read_text().splitlines())
 
@@ -445,6 +494,8 @@ def main():
             print("   ", s.vibe("bot", "speaking", "+every", "on").strip()[:200], flush=True)
             one(s, "SEND-ARGS")
             one(s, "SEND-DONE")
+        elif LANE == "slips":
+            slips(s)
         elif LANE == "matter":
             matter(s)
         elif LANE == "closed":
