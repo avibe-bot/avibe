@@ -214,6 +214,7 @@ async def test_returned_steer_is_pinned_when_the_failed_request_auto_continues(
     assert harness.controller.im_client.sent[-1] == "recovered"
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_repeated_retry_keeps_original_and_retry_steer_inputs_but_not_old_history(
     engine, session, tmp_path, published, monkeypatch
 ):

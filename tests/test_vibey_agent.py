@@ -1963,6 +1963,7 @@ async def _blocked_second_turn(engine, tmp_path, *, finished_step: bool):
     return source, running, release
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_users_fork_of_a_turn_mid_tool_batch_gets_exactly_the_previous_ended_turn(
     engine, session, tmp_path, published
 ) -> None:
@@ -2044,6 +2045,7 @@ async def test_a_fork_at_the_empty_prefix_still_carries_the_fork_notice(engine, 
     assert "stays with the Session that started it" in notice
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_self_fork_keeps_the_live_turns_input_and_finished_steps(engine, session, tmp_path, published) -> None:
     source, running, release = await _blocked_second_turn(engine, tmp_path, finished_step=True)
     with engine.begin() as conn:
@@ -2507,6 +2509,7 @@ async def test_silent_only_result_completes_without_forced_retry_or_notice(
     assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_silent_stop_resumes_the_same_transcript_without_a_notice(
     engine, session, tmp_path, published, continuation_policy
 ) -> None:
@@ -2919,6 +2922,7 @@ async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_me
     assert "continue" not in [row["content_text"] or "" for row in harness.rows("user")]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_user_metadata_cannot_trigger_vibey_resume(
     engine, session, tmp_path, published
 ) -> None:
@@ -2956,6 +2960,7 @@ async def test_restored_chat_uses_its_original_transcript(engine, session, tmp_p
     assert "pick a fruit" in sent and "a plum" in sent and "which fruit?" in sent
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_transient_failure_shows_one_notice_after_five_continuations(
     engine, session, tmp_path, published, continuation_policy
 ) -> None:
@@ -3248,6 +3253,7 @@ async def test_model_hub_records_a_source_stall_as_the_backend_reported_it(engin
     _assert_valid("turn-provenance.schema.json", record)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_an_unreadable_image_is_listed_by_path_and_the_turn_runs(engine, session, tmp_path, published) -> None:
     from modules.im.base import FileAttachment
 
@@ -3391,6 +3397,7 @@ async def test_a_route_refused_mid_run_whose_fix_is_in_models_says_where(engine,
 
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_every_model_hub_resolution_names_its_turn(engine, session, tmp_path, published) -> None:
     """MH-VIBEY-008: the loop's later model calls run in their own tasks, where a Turn cannot be found by task."""
     harness = _Harness(engine, tmp_path, "telegram", _tool_turn())
@@ -3572,6 +3579,7 @@ async def test_model_rename_during_an_upstream_call_is_seen_only_on_the_next_req
     assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_turn_dispatch_did_not_resolve_from_its_session_keeps_its_route(
     engine, session, tmp_path, published
 ) -> None:
@@ -3794,6 +3802,7 @@ async def test_a_failed_compaction_is_logged_with_why_and_never_shown(engine, se
     assert harness.controller.im_client.sent == []
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_the_footer_reports_the_runs_final_outcome(engine, session, tmp_path, published, caplog) -> None:
     class _LeakyJobs(FakeJobHost):
         async def kill(self, job_id, *, reason="killed") -> None:
@@ -3882,6 +3891,7 @@ async def test_the_failure_log_keeps_a_crafted_served_hop_on_its_line(engine, se
     assert served.startswith("hub WARNING forged line/anthropic/mmm") and len(served) == 200
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_silent_final_whose_cleanup_fails_shows_the_internal_error(engine, session, tmp_path, published) -> None:
     """The leak decided the outcome, so it is the cause: never the empty-reply copy for a reply that was silent."""
 
@@ -3908,6 +3918,7 @@ async def test_a_silent_final_whose_cleanup_fails_shows_the_internal_error(engin
     assert harness.controller.terminals[-1]["is_error"] is True
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 async def test_a_silent_final_shows_nothing_and_completes(engine, session, tmp_path, published, platform) -> None:
     harness = _Harness(engine, tmp_path, platform, [[Done(assistant("<silent>nothing to add</silent>"))]])
@@ -3950,6 +3961,7 @@ def _settle_speech(engine, tid, outcome, evidence):
     return result
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize('body', ['private-final-491', ''])
 async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     engine, speech_partner, tmp_path, published, continuation_policy, body,
@@ -4144,6 +4156,7 @@ def _recorded_pushes(monkeypatch) -> list[dict]:
     return pushes
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_silent_final_after_narration_shows_no_reply(engine, session, tmp_path, published, monkeypatch) -> None:
     """Scenario: MESSAGE-DELIVERY-334.
 
@@ -4444,6 +4457,7 @@ def _as_agent(request: AgentRequest, agent) -> AgentRequest:
     return request
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_the_built_in_agent_knows_it_is_vibey_on_every_turn(engine, session, tmp_path, published) -> None:
     # Owner decision (2026-10-10): the backend's built-in Agent is Vibey. Its preamble comes from the Agent record, so
     # the Session's system prompt is the same on every Turn, which keeps the provider's cache.
@@ -4488,6 +4502,7 @@ async def test_another_agent_on_the_backend_is_not_told_it_is_vibey(engine, sess
     assert "You are Rex, a careful code reviewer." in system and f"- {CONCURRENT_CALLS_RULE}" in system
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_the_instruction_files_enter_between_the_head_and_avibes_sections_and_are_read_every_turn(
     engine, session, tmp_path, published, monkeypatch
 ) -> None:
@@ -4630,6 +4645,7 @@ async def test_skill_observation_describes_the_applied_catalog_not_a_deferred_ca
     assert any(entry["skill_name"] == "first-skill" for entry in observed[1]["content"]["entries"])
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_pending_write_failure_uses_fresh_candidate_instead_of_resetting_its_deadline(
     engine, session, tmp_path, published, monkeypatch,
 ) -> None:
@@ -4757,6 +4773,7 @@ async def test_an_idle_session_holds_no_adapter_state(engine, session, tmp_path,
     assert not getattr(harness.agent.store, "_responses", {})
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_background_final_settles_with_its_committed_text(engine, session, tmp_path, published) -> None:
     harness = _Harness(engine, tmp_path, "telegram", [[Done(assistant("the nightly summary"))]])
     request = harness.request("summarize the night")
@@ -4801,6 +4818,7 @@ async def test_a_stop_while_the_input_is_prepared_starts_no_run(engine, session,
     ]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_stop_after_the_final_reply_committed_loses_the_race(
     engine, session, tmp_path, published, monkeypatch
 ) -> None:
@@ -4937,6 +4955,7 @@ async def test_a_run_the_service_stop_cut_leaves_its_turn_open_for_its_restart_r
         await running
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("platform", "case"), [("telegram", "undelivered"), ("telegram", "delivered"), ("avibe", "silent")]
 )
@@ -5469,6 +5488,7 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
 
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 async def test_recovered_committed_final_reparses_an_envelope_before_display_override(
     engine, session, tmp_path, monkeypatch, published,
@@ -5747,6 +5767,7 @@ def _wire_tool_loop(protocol: str, body: dict) -> tuple[list[str], list[str]]:
     )
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("models", "thinking"),
     [
@@ -5834,6 +5855,7 @@ async def test_a_turn_that_changes_model_between_tool_calls_sends_each_model_a_v
     assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("hub_protocol", "declaration", "include"),
     [
@@ -5890,6 +5912,7 @@ async def test_a_hop_resolved_native_hosted_tool_reaches_the_gateway_pinned_to_i
     assert harness.controller.im_client.sent == ["hi"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_native_search_is_kept_as_one_hosted_call_and_replayed_next_turn_as_a_synthetic_call(
     engine, session, tmp_path, published
 ) -> None:
@@ -5948,6 +5971,7 @@ async def test_a_native_search_is_kept_as_one_hosted_call_and_replayed_next_turn
 
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("outcome", ["completed", "error", "stop"])
 async def test_anthropic_deferred_search_shows_only_its_completion_live_and_on_reload(
@@ -6049,6 +6073,7 @@ async def test_anthropic_deferred_search_shows_only_its_completion_live_and_on_r
 
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("background", [False, True], ids=["foreground", "background"])
 @pytest.mark.parametrize("deferred", [False, True], ids=["ordinary", "deferred"])
@@ -6149,6 +6174,7 @@ async def test_native_search_card_survives_the_delivery_policy(
         assert lines == [event["text"]]  # the same ordinary hosted line, including on IM
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("client_finished", [False, True])
 @pytest.mark.parametrize("case", ["continue", "stopped", "preflight_failed", "partial_failure"])
 async def test_restart_defers_accepted_steer_until_native_search_continuation(
@@ -6282,6 +6308,7 @@ def _anthropic_reply(*blocks: str, stop_reason: str) -> str:
     return "".join(events)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("status", "answer", "is_error", "seen", "code"),
     [
@@ -6388,6 +6415,7 @@ async def test_a_proxied_hosted_call_runs_on_the_turns_executor_chain_and_keeps_
     assert sent["type"] == "tool_result" and seen in json.dumps(sent)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("executor", ["local", "exa", "jina", "policy"])
 @pytest.mark.usefixtures('historical_parent_graph')
@@ -6549,6 +6577,7 @@ async def _historical_image(harness):
     return result
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_historical_image_replays_and_compacts_without_a_live_tool(engine, session, tmp_path, published):
     """MH-HOSTED-UI-012: a different provider sees portable history, not a live declaration or orphan result."""
     import httpx
@@ -6597,6 +6626,7 @@ async def test_historical_image_replays_and_compacts_without_a_live_tool(engine,
     assert not any(isinstance(message, ToolResultMessage) for message in after.messages)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("mode", ["live", "recovered-final", "replayed-delivery"])
 async def test_generated_image_and_quick_replies_survive_settlement(
@@ -6909,6 +6939,7 @@ def conversation(request, session):
     return session if request.param == "chat" else open_conversation(request.param)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @in_every_room
 @pytest.mark.parametrize("code", ["upstream_http2_stream_error", "upstream_stream_read_error"])
 @pytest.mark.parametrize("envelope", ["error", "nested_error", "response.failed"])
@@ -7003,6 +7034,7 @@ async def test_responses_transport_cut_keeps_the_written_prefix_and_continues(
     assert [block.text for partial in partials for block in partial.content if isinstance(block, TextBlock)] == prefixes
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform,style,restart", [
     ("slack", "concise", False), ("discord", "off", False), ("telegram", "verbose", False),
     ("slack", "concise", True),
@@ -7070,6 +7102,7 @@ async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
     assert not harness.rows("notify")
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("surface", ["avibe", "telegram"])
 @pytest.mark.parametrize("end", [
     "stop", "exhausted", "suppressed", "private-exhausted", "envelope-exhausted", "repeated-private-exhausted",
@@ -7165,6 +7198,7 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
         assert assistant_texts == ([*prefixes, tail] if end == "exhausted" else prefixes)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("prefix,suffix,kept,continued,shown", [
     pytest.param(
@@ -7371,6 +7405,7 @@ async def test_responses_transport_cut_rejoins_only_visible_text(
     assert assistant_texts(sent[-1]) == [*fragments, continued]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("drop", sorted(_THINKING_DROPS))
 @pytest.mark.parametrize("drops", [1, 2])
 async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then_transcript_continuation(
@@ -7412,6 +7447,7 @@ async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then
     assert harness.controller.im_client.sent == ["hi"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize('shape,stops,ending', [
     ('patient_drop', [300], 'failed'),
     ('hang', [300], 'answered'), ('always_400', [300], 'answered'), ('admitted', [300], 'answered'),
@@ -7642,6 +7678,7 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         assert hop['first_output_ms'] == {'ping': 400000, 'early_ping': 201000, 'split': 16000}.get(shape, 290000)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("protocol", ["openai_chat", "google"])
 async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     engine, session, tmp_path, published, continuation_policy, monkeypatch, protocol,
@@ -7823,6 +7860,7 @@ async def test_steering_during_foreground_commands(engine, session, tmp_path, pu
                 await suite.jobs.kill(job)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_turn_runs_bash_through_the_real_job_host(engine, session, tmp_path, published) -> None:
     command = "printf 'hi from bash'"
     call = ToolCallBlock(id="call_bash", name="bash", arguments={"command": command})
@@ -8675,6 +8713,7 @@ async def test_legacy_hit_settles_once_before_shared_scan_ends_and_miss_waits_fo
         await recovery.stop()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("slot", ["missing", "corrupt", "foreign"])
 async def test_bad_call_job_slot_does_not_wedge_the_session(
     engine, session, tmp_path, published, slot,
@@ -8881,6 +8920,7 @@ def _cited_search_turn() -> list:
     return [[Done(message)]]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_a_native_hosted_call_reaches_im_as_one_line_with_its_cited_answer(
@@ -8934,6 +8974,7 @@ def _recorded_cited_answer(*, cited: bool = True, said_first: str = "") -> list:
     return [[Done(message)]]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("cited", "said_first", "answer"),
     [
@@ -8981,6 +9022,7 @@ async def test_an_answer_split_into_adjacent_text_blocks_reads_as_written(
     assert [citation["url"] for citation in citations] == ([RELEASE] if cited else [])
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 async def test_unannotated_citation_markers_degrade_before_delivery_and_reload(
     engine, session, tmp_path, published, platform
@@ -9029,6 +9071,7 @@ async def test_unannotated_citation_markers_degrade_before_delivery_and_reload(
     assert "citations" not in (reloaded["content"] or {})
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_a_native_hosted_call_reaches_the_workbench_as_a_card_and_cited_answer(
@@ -9057,6 +9100,7 @@ async def test_a_native_hosted_call_reaches_the_workbench_as_a_card_and_cited_an
     assert result["content_text"].startswith("Domain filters shipped.") and f"]({CHANGELOG})" in result["content_text"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform", ["telegram", "avibe"])
 @pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
@@ -9234,6 +9278,7 @@ async def test_a_final_whose_cited_text_is_all_silent_stays_silent(engine, sessi
     assert not any(CHANGELOG in (row["content_text"] or "") for row in harness.rows("result") + harness.rows("assistant"))
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_a_turns_failed_model_request_is_kept_with_its_session_and_turn(engine, session, tmp_path, published):
     """Production wiring: every model request a Vibey Turn sends is captured under the agent's state directory and
     tagged with its Session and Turn; the successful Turn's request is gone, the refused one stays byte-exact."""
@@ -9272,6 +9317,7 @@ async def test_a_turns_failed_model_request_is_kept_with_its_session_and_turn(en
     assert sorted((store.path(m['id']) / REQUEST_FILE).read_bytes() for m in entries) == sorted(sent[1:])
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("language", ["en", "zh"])
 async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_copy_once(
     engine, session, tmp_path, published, caplog, language
@@ -9329,6 +9375,7 @@ async def test_mid_tool_call_refusal_retries_once_and_uses_localized_copy_on_sec
     assert harness.controller.terminal_errors[-1] == expected
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_length_stopped_final_with_text_records_localized_error_not_reply_body(
     engine, session, tmp_path, published
 ) -> None:
