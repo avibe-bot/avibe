@@ -2985,8 +2985,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     // The App's own capture needs no audio context of the page's; still load the voice runtime
     // during the hold delay so capture starts immediately once the hold threshold lands.
+    // Also prime the cloud token and stale TLS preconnect hint at 0 ms touch-down so cold starts
+    // overlap the ~200 ms hold delay instead of waiting for hold recognition.
     // When the runtime is already loaded, invoke prewarmVoiceCapture() synchronously on the
     // pointerdown call stack so Safari/WebKit preserves user activation for AudioContext.
+    if (availableRef.current === true && voiceConsentForPress() === 'granted') primeCloudToken();
     const loadedRuntime = getLoadedVoiceRuntime();
     if (loadedRuntime) {
       if (!appRecordsEveryTake()) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);
