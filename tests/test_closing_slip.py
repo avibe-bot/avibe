@@ -65,6 +65,15 @@ def test_a_text_is_parted_into_its_slip_and_its_words(said, facts, prose):
     assert closing_slip.read(said) == closing_slip.Slip(facts, prose)
 
 
+def test_what_is_copied_from_the_example_is_nobodys_matter():
+    """Grok 4.6 wrote the slip of the prompt as its own."""
+    shown = speaking_texts.speaking_section('main', topics=True, slip=True)
+    example = shown[shown.index('{"doing"'):shown.index('\ndoing: each')]
+    assert json.loads(example)['doing']['rc36'] == 'signing the Mac build' and closing_slip.read(example) == closing_slip.Slip({'matters': {}}, '')
+    mine = '{"doing": {"rc36": "signing it once more", "test machine": {"done": "free again"}, "roof": "at it"}, "next": {"dark cards": {"after": "sesabc1234567/x", "message": "go"}}}'
+    assert closing_slip.read(mine).facts == {'matters': {'rc36': 'signing it once more', 'roof': 'at it'}, 'next': {'dark cards': {'after': 'sesabc1234567/x', 'message': 'go'}}}
+
+
 @pytest.mark.parametrize('said,prose', [
     # Cut off, also inside its first key: nobody is shown a half, and none is taken.
     ('{"doing": ', ''), ('Sent.\n{"doing": "the quo', 'Sent.'), ('Sent.\n```json\n{"next": {"a": {"at":', 'Sent.'), ('Sent.\n{"doi', 'Sent.'), ('Sent.\n```json\n{', 'Sent.'),
