@@ -2,8 +2,9 @@
 // a switch, off by default, on 设置 › 设备 (new devices need his yes); the moment of turning it on; the new
 // device that waits, with three ways in; the question on a known device; the mail, in both cases; the page
 // the mail's link opens. One device, the same words in every place.
-// The pictures each run on a state of their own. The page to hold (`try-*`) shares one state between its
-// panes, which the page around it puts side by side: the known device, the new device, the mail.
+// The pictures each run on a state of their own. The page to hold (`try`) puts its panes (`try-*`: the
+// known device, the new device, the mail, the computer that runs Avibe) one at a time on a phone and side
+// by side on a wide screen; they share one state, and the page itself is what answers a pane that opens late.
 // Every name, address and sentence of a person here is made up. 203.0.113.0/24 is an address range kept for
 // examples; the city beside it is made up too.
 import { useEffect, useState, type ReactNode } from 'react';
@@ -118,8 +119,9 @@ function DevicesLab({ lab, self }: { lab: Lab; self: 'iphone' | 'host' }) {
       bulk={self === 'host' ? 'all_remote' : 'other_sessions'}
       view={view}
       detail={devices.some((each) => each.id === detail) ? detail : undefined}
-      guard={{ on: state.guard, justOn: state.guard && state.justOn ? { known: devices.filter((each) => each.kind !== 'host' && !each.waiting).length, passkey: state.passkey } : undefined }}
-      onGuardChange={(on) => act({ type: 'guard', on, actor })}
+      // The lines speak of the moment it was turned on: what was signed in then, never what came after.
+      guard={{ on: state.guard, justOn: state.guard && state.justOn ? { known: state.justOn.length, passkey: state.passkey } : undefined }}
+      onGuardChange={(on) => act({ type: 'guard', on, actor, known: devices.filter((each) => each.kind !== 'host' && !each.waiting).map((each) => each.id) })}
       onDismissGuardNote={() => act({ type: 'dismissJustOn' })}
       // Staged: in the product this leads to where a passkey is made; here one tap stands for having made it.
       onMakePasskey={() => {
@@ -214,7 +216,11 @@ function Staged({ children }: { children: ReactNode }) {
 
 // ----- The new device -----
 
+/** What belongs to one sign-in (a passkey that did not pass) starts over with the next. */
 function NewDevicePane({ lab }: { lab: Lab }) {
+  return <NewDeviceOnce key={lab.state.cameAt} lab={lab} />;
+}
+function NewDeviceOnce({ lab }: { lab: Lab }) {
   const { state, act } = lab;
   const [asking, setAsking] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -237,7 +243,7 @@ function NewDevicePane({ lab }: { lab: Lab }) {
           <Staged>演示 · 这一页是编的</Staged>
           <h1 className="text-xl font-semibold">一台没见过的设备</h1>
           <p className="text-[14px] leading-relaxed text-muted">
-            {state.stage === 'out' ? '它刚被拿掉了，回到了登录之前。' : `这是 ${NEW_NAME}，这个 Avibe 没见过它。`}
+            {state.stage === 'out' ? '它刚被退出，回到了登录之前。' : `这是 ${NEW_NAME}，这个 Avibe 没见过它。`}
             在 avibe.bot 登录 {ACCOUNT} 之后会怎样，点一下看。
           </p>
           <Button variant="brand" data-new-sign-in="" onClick={() => act({ type: 'signIn', device: NEW_NAME, city: NEW_FROM.city, ip: NEW_FROM.ip })}>登录</Button>
@@ -279,10 +285,15 @@ function NewDevicePane({ lab }: { lab: Lab }) {
 
 // ----- The mail, and the page its link opens -----
 
-function MailPane({ lab, start = 'inbox' }: { lab: Lab; start?: 'inbox' | 'mail' | 'link' }) {
+/** A new letter is a new row in the inbox: where he stood in the last one does not stay in front of it. */
+function MailPane({ lab, start }: { lab: Lab; start?: 'inbox' | 'mail' | 'link' }) {
+  return <MailOnce key={lab.state.mail ? lab.state.cameAt : 'none'} lab={lab} start={start} />;
+}
+function MailOnce({ lab, start = 'inbox' }: { lab: Lab; start?: 'inbox' | 'mail' | 'link' }) {
   const { state, act } = lab;
   const [view, setView] = useState(start);
-  const [struck, setStruck] = useState(false);
+  // Where the device stood when he tapped the button: inside (signed out) or still outside (kept out).
+  const [struck, setStruck] = useState<null | 'in' | 'waiting'>(null);
   const device = newDeviceOf(state);
   const kind: MailCase | null = state.mail;
   if (!kind) {
@@ -301,10 +312,10 @@ function MailPane({ lab, start = 'inbox' }: { lab: Lab; start?: 'inbox' | 'mail'
         <StrikePage
           device={device}
           host={HOST}
-          waiting={state.stage === 'waiting'}
+          waiting={struck ? struck === 'waiting' : state.stage === 'waiting'}
           state={strike}
           onStrike={() => {
-            setStruck(true);
+            setStruck(state.stage === 'waiting' ? 'waiting' : 'in');
             act({ type: 'strike', device: NEW_NAME });
           }}
         />
@@ -395,6 +406,151 @@ function Shared({ pane }: { pane: Pane }) {
   return <MailPane lab={lab} />;
 }
 
+// ----- The page around the panes: what he holds -----
+
+type HeldPane = 'known' | 'new' | 'mail';
+type HeldTheme = 'light' | 'dark';
+const HELD: ReadonlyArray<{ id: HeldPane; label: string; wide: string }> = [
+  { id: 'known', label: '常用设备', wide: '常用的设备（他的手机）' },
+  { id: 'new', label: '新设备', wide: '新设备' },
+  { id: 'mail', label: '邮件', wide: '他的邮箱' },
+];
+const HOST_PANE = { width: 1280, height: 800 };
+/** A pane is a frame of this same address. */
+const paneSrc = (pane: string, theme: HeldTheme) => `?${new URLSearchParams({ frame: `device/new/try-${pane}`, lang: 'zh', theme }).toString()}`;
+const BAR = '#101014';
+
+function Pick<T extends string>({ value, options, onChange, name }: { value: T; options: ReadonlyArray<{ id: T; label: string }>; onChange: (next: T) => void; name: string }) {
+  return (
+    <div data-around-pick={name} className="inline-flex shrink-0 rounded-full border border-border bg-surface p-0.5">
+      {options.map((each) => (
+        <button
+          key={each.id}
+          type="button"
+          aria-pressed={value === each.id}
+          onClick={() => onChange(each.id)}
+          className={`whitespace-nowrap rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-colors ${value === each.id ? 'bg-foreground text-background' : 'text-muted hover:text-foreground'}`}
+        >
+          {each.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** The whole lab. It holds the panes' one state itself, so a pane that opens later is told where things
+ *  stand; its own controls (he has a passkey or not, from the start) act on that state like any pane. */
+function Around() {
+  const { state, act } = useSharedLab();
+  const [theme, setTheme] = useState<HeldTheme>(() => (new URLSearchParams(window.location.search).get('theme') === 'dark' ? 'dark' : 'light'));
+  const [width, setWidth] = useState(() => window.innerWidth);
+  const [pane, setPane] = useState<HeldPane>('known');
+  // On a phone a pane is loaded when first opened and then stays, each where he left it.
+  const [opened, setOpened] = useState<HeldPane[]>(['known']);
+  const [round, setRound] = useState(0);
+  const [seenMail, setSeenMail] = useState(0);
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+  const open = (next: HeldPane) => {
+    if (next === 'mail') setSeenMail(state.cameAt);
+    setOpened((had) => (had.includes(next) ? had : [...had, next]));
+    setPane(next);
+  };
+  const fromStart = () => {
+    act({ type: 'reset' });
+    // Every pane starts over too: its own place (an open letter, a sheet) belongs to the round before.
+    setRound((had) => had + 1);
+    setOpened(['known']);
+    setPane('known');
+    setSeenMail(0);
+  };
+  const setPasskey = (owned: boolean) => act({ type: 'passkeyOwned', owned });
+  // Where something waits for him: a question on the known device, a letter he has not opened.
+  const waits: Record<HeldPane, boolean> = {
+    known: state.guard && state.stage === 'waiting' && !state.cardClosed,
+    new: false,
+    mail: Boolean(state.mail) && state.cameAt > seenMail,
+  };
+
+  if (width < 1000) {
+    const small = { flexShrink: 0, height: 30, padding: '0 8px', borderRadius: 999, border: '1px solid rgba(255,255,255,0.3)', background: 'transparent', color: '#fff', fontSize: 12 } as const;
+    return (
+      <div data-around="phone" style={{ position: 'fixed', inset: 0, background: BAR }}>
+        <div data-around-bar="" style={{ position: 'fixed', inset: '0 0 auto 0', height: 44, zIndex: 5, display: 'flex', alignItems: 'center', gap: 4, padding: '0 6px', background: BAR, color: '#fff', fontSize: 13 }}>
+          {HELD.map((each) => (
+            <button
+              key={each.id}
+              type="button"
+              data-around-tab={each.id}
+              aria-pressed={pane === each.id}
+              onClick={() => open(each.id)}
+              style={{ position: 'relative', flex: 1, minWidth: 0, height: 30, borderRadius: 999, border: 0, fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap', background: pane === each.id ? '#fff' : 'transparent', color: pane === each.id ? BAR : '#fff' }}
+            >
+              {each.label}
+              {waits[each.id] && pane !== each.id && <span data-around-dot="" style={{ position: 'absolute', top: 4, right: 6, width: 7, height: 7, borderRadius: 999, background: '#f5b942' }} />}
+            </button>
+          ))}
+          <button type="button" data-around-passkey="" aria-pressed={state.passkey} onClick={() => setPasskey(!state.passkey)} style={small}>{state.passkey ? '有密钥' : '无密钥'}</button>
+          <button type="button" data-around-reset="" onClick={fromStart} style={small}>重来</button>
+        </div>
+        {HELD.filter((each) => opened.includes(each.id)).map((each) => (
+          <iframe
+            key={`${each.id}-${round}-${theme}`}
+            data-pane={each.id}
+            title={each.label}
+            src={paneSrc(each.id, theme)}
+            style={{ position: 'fixed', inset: '44px 0 0 0', width: '100%', height: 'calc(100% - 44px)', border: 0, visibility: pane === each.id ? 'visible' : 'hidden', pointerEvents: pane === each.id ? 'auto' : 'none' }}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  const scale = Math.max(0.4, Math.min(1, (width - 64) / HOST_PANE.width));
+  const order: HeldPane[] = ['new', 'known', 'mail'];
+  return (
+    <main data-around="wide" className="h-screen overflow-y-auto bg-background px-8 py-6 text-foreground">
+      <header className="mb-5 flex flex-wrap items-center gap-x-3 gap-y-3">
+        <div className="min-w-0 flex-1 basis-[420px]">
+          <Staged>演示 · 名字、地址、城市都是编的</Staged>
+          <h1 className="mt-2 text-xl font-semibold">一台新设备</h1>
+          <p className="mt-1 max-w-3xl text-[13px] leading-relaxed text-muted">
+            都可以点，四块连着：在「新设备」上登录，看「常用的设备」和「邮件」里出现什么。先不开开关试一次，再到「常用的设备」里打开「新设备要我点头」试一次。
+          </p>
+        </div>
+        <Pick name="passkey" value={state.passkey ? 'yes' : 'no'} onChange={(next) => setPasskey(next === 'yes')} options={[{ id: 'no', label: '他没有通行密钥' }, { id: 'yes', label: '他有通行密钥' }]} />
+        <Pick name="theme" value={theme} onChange={setTheme} options={[{ id: 'light', label: '浅色' }, { id: 'dark', label: '深色' }]} />
+        <Button variant="outline" size="sm" data-around-reset="" onClick={fromStart}>从头再来</Button>
+      </header>
+      <div className="flex flex-wrap items-start gap-8">
+        {order.map((id) => {
+          const each = HELD.find((it) => it.id === id)!;
+          return (
+            <section key={id} className="shrink-0">
+              <h2 className="mb-2 text-[13px] font-medium text-muted">{each.wide}</h2>
+              <div className="overflow-hidden rounded-3xl border border-border" style={PHONE}>
+                <iframe key={`${round}-${theme}`} data-pane={id} title={each.wide} src={paneSrc(id, theme)} style={{ ...PHONE, border: 0, display: 'block' }} />
+              </div>
+            </section>
+          );
+        })}
+      </div>
+      <section className="mt-8 pb-8">
+        <h2 className="mb-2 text-[13px] font-medium text-muted">运行 Avibe 的那台电脑：这里不用登录，同样会问</h2>
+        <div className="overflow-hidden rounded-xl border border-border" style={{ width: Math.round(HOST_PANE.width * scale), height: Math.round(HOST_PANE.height * scale) }}>
+          <iframe key={`${round}-${theme}`} data-pane="host" title="运行 Avibe 的那台电脑" src={paneSrc('host', theme)} style={{ ...HOST_PANE, border: 0, display: 'block', transform: `scale(${scale})`, transformOrigin: '0 0' }} />
+        </div>
+      </section>
+    </main>
+  );
+}
+
 const shot = (
   name: string, title: string, size: { width: number; height: number }, pane: Pane, preset: Partial<LabState>,
   more: { route?: string; click?: FrameStep[]; wait?: number } = {},
@@ -428,7 +584,8 @@ const afterAll: Partial<LabState> = { ...letIn, cameAt: 591, yes: { by: 'passkey
 ], n: 594 };
 
 const designFrames = frames([
-  // To hold: three panes of one state. The page around them puts them side by side.
+  // To hold: the page, and the panes of one state it puts one at a time or side by side.
+  { name: 'try', title: '拿在手里 · 整页：手机上一次一块，宽屏上并排', ...PHONE, status: 'proposed', route: DEVICES, fixtures, render: () => <Around /> },
   hold('try-known', '拿在手里 · 常用的设备（手机）', PHONE, 'known'),
   hold('try-host', '拿在手里 · 运行 Avibe 的那台电脑', { width: 1280, height: 800 }, 'host'),
   hold('try-new', '拿在手里 · 新设备', PHONE, 'new'),
@@ -445,7 +602,8 @@ const designFrames = frames([
   // 3 · The new device that waits.
   shot('wait-phone', '3 · 手机 · 新设备登录以后停在这里：三条路', PHONE, 'new', waiting),
   shot('wait-desktop', '3 · 桌面 · 三条路并排', { width: 1280, height: 800 }, 'new', waiting),
-  shot('wait-bare-phone', '3 · 手机 · 没有通行密钥：那一条灰着，写着为什么', PHONE, 'new', waitingBare),
+  shot('wait-bare-phone', '3 · 手机 · 没有通行密钥：只有两条', PHONE, 'new', waitingBare),
+  shot('wait-bare-desktop', '3 · 桌面 · 没有通行密钥：两条并排', { width: 1280, height: 800 }, 'new', waitingBare),
   shot('wait-passkey-failed-phone', '3 · 手机 · 通行密钥没有通过：一行字', PHONE, 'new', waiting, { click: ['[data-wait-passkey]', '[data-passkey-fail]'] }),
   shot('wait-refused-phone', '3 · 手机 · 他点了「不是我」：这台只读到一句', PHONE, 'new', keptOut),
   // 4 · The question on a known device.
@@ -456,7 +614,7 @@ const designFrames = frames([
   shot('list-waiting-phone', '4 · 手机 · 卡收起以后：它在设备列表最上面等着', TALL, 'known', { ...waiting, cardClosed: true }),
   shot('list-waiting-detail-phone', '4 · 手机 · 点开它：同样的四样，同样的两个回答', TALL, 'known', { ...waiting, cardClosed: true }, { click: [ROW(NEW_NAME)] }),
   shot('list-known-detail-phone', '4 · 手机 · 进来以后点开它：第一次来是哪天、从哪里、谁点的头；退出它的那句话也跟着变了', TALL, 'known', letIn, { click: [ROW(NEW_NAME)] }),
-  shot('activity-phone', '4 · 手机 · 活动：每一步都留着一行，拿掉的那台也在', TALL, 'known', afterAll, { click: ['button:has-text("{t:devices.list.all}")'] }),
+  shot('activity-phone', '4 · 手机 · 活动：每一步都留着一行，退出的那台也在', TALL, 'known', afterAll, { click: ['button:has-text("{t:devices.list.all}")'] }),
   {
     name: 'card-member-desktop', title: '4 · 桌面 · 别人的第一台设备：同一张卡，写着是谁，由所有者回答', ...DESK, status: 'proposed', route: DEVICES, fixtures,
     render: () => (
@@ -473,8 +631,9 @@ const designFrames = frames([
   shot('mail-asks-desktop', '5 · 桌面 · 同一封信', { width: 1000, height: 1100 }, 'mail', waiting),
   // 6 · The link in the mail, opened.
   shot('link-phone', '6 · 手机 · 点了信里的按钮：他自己的 Avibe 的一页，只有一个按钮；打开它什么都不会发生', PHONE, 'link', signedIn),
-  shot('link-done-phone', '6 · 手机 · 点了「拿掉它」：拿掉了，接着该做什么', PHONE, 'link', signedIn, { click: ['[data-strike]'] }),
-  shot('link-waiting-phone', '6 · 手机 · 它还在门外时打开这一页', PHONE, 'link', waiting),
+  shot('link-done-phone', '6 · 手机 · 点了「让它退出」：它退出了，接着该做什么', PHONE, 'link', signedIn, { click: ['[data-strike]'] }),
+  shot('link-waiting-phone', '6 · 手机 · 它还在门外时打开这一页：挡住它', PHONE, 'link', waiting),
+  shot('link-waiting-done-phone', '6 · 手机 · 点了「挡住它」：挡住了', PHONE, 'link', waiting, { click: ['[data-strike]'] }),
   shot('link-used-phone', '6 · 手机 · 这个链接用过了：一句话', PHONE, 'link', { ...signedIn, stage: 'out', linkUsed: true }),
   shot('link-desktop', '6 · 桌面 · 同一页', { width: 1280, height: 800 }, 'link', signedIn),
 ]);

@@ -1,7 +1,9 @@
 // SCRATCH (a new device), never merged. What a server would hold, for the lab: whether new devices need his
 // yes, where the one new device stands, which mail was written, and the record. One reducer; a picture runs
 // it on a state of its own, the page to hold shares one state between its panes (the known device, the new
-// device, the mail), which are separate frames of the same address, through the browser's own storage.
+// device, the mail), which are separate frames of the same address: they tell one another over a channel,
+// the page around them is always there to answer a pane that opens later, and the tab's own storage keeps
+// the state over a reload.
 import { useMemo, useReducer, useSyncExternalStore } from 'react';
 
 import type { ActivityEvent } from '@/components/devices/types';
@@ -11,15 +13,16 @@ export type LogEntry = { n: number; deviceId?: string; device: string | null; ev
 export type LabState = {
   /** 「新设备要我点头」. */
   guard: boolean;
-  /** Turned on a moment ago: the lines under the switch. */
-  justOn: boolean;
+  /** Turned on a moment ago: the devices that were signed in at that moment and still are, for the lines
+   *  under the switch. They speak of that moment only, and go with his first answer to a card. */
+  justOn: string[] | null;
   /** He has a passkey this Avibe knows. */
   passkey: boolean;
   stage: Stage;
   /** It has been inside at some time. */
   wasIn: boolean;
   /** Who said yes. */
-  yes: null | { by: 'device'; device: string } | { by: 'passkey' } | { by: 'host' };
+  yes: null | { by: 'device'; device: string } | { by: 'passkey' } | { by: 'host' } | { by: 'guardOn' };
   /** The step at which it signed in: its time in the record. */
   cameAt: number;
   cardClosed: boolean;
@@ -36,7 +39,7 @@ export type LabState = {
 };
 
 export type LabAction =
-  | { type: 'guard'; on: boolean; actor: string }
+  | { type: 'guard'; on: boolean; actor: string; known: string[] }
   | { type: 'dismissJustOn' }
   | { type: 'passkeyOwned'; owned: boolean }
   | { type: 'signIn'; device: string; city: string; ip: string }
@@ -50,8 +53,14 @@ export type LabAction =
 
 export const NEW_ID = 'new-device';
 export const FRESH: LabState = {
-  guard: false, justOn: false, passkey: false, stage: 'idle', wasIn: false, yes: null, cameAt: 0,
+  guard: false, justOn: null, passkey: false, stage: 'idle', wasIn: false, yes: null, cameAt: 0,
   cardClosed: false, cardAnswer: null, mail: null, linkUsed: false, signedOut: [], log: [], n: 560, rev: 0,
+};
+
+/** The lines under the switch count only what was signed in then and still is. */
+const without = (ids: string[] | null, id: string): string[] | null => {
+  const left = ids?.filter((each) => each !== id) ?? [];
+  return left.length ? left : null;
 };
 
 export function reduce(state: LabState, action: LabAction): LabState {
@@ -60,13 +69,18 @@ export function reduce(state: LabState, action: LabAction): LabState {
   switch (action.type) {
     case 'guard':
       if (state.guard === action.on) return state;
-      return { ...state, n, guard: action.on, justOn: action.on, log: logged(null, { kind: action.on ? 'guardOn' : 'guardOff', actor: action.actor }) };
+      return {
+        ...state, n, guard: action.on, justOn: action.on && action.known.length ? action.known : null,
+        // What is inside at that moment is known from that moment.
+        yes: action.on && state.stage === 'in' && !state.yes ? { by: 'guardOn' } : state.yes,
+        log: logged(null, { kind: action.on ? 'guardOn' : 'guardOff', actor: action.actor }),
+      };
     case 'dismissJustOn':
-      return { ...state, justOn: false };
+      return { ...state, justOn: null };
     case 'passkeyOwned':
       return { ...state, passkey: action.owned };
     case 'signIn': {
-      const base = { ...state, n, cameAt: n, wasIn: false, yes: null, cardClosed: false, cardAnswer: null, linkUsed: false } as LabState;
+      const base = { ...state, n, cameAt: n, wasIn: false, yes: null, cardClosed: false, cardAnswer: null, linkUsed: false, justOn: without(state.justOn, NEW_ID) } as LabState;
       const from = { city: action.city, ip: action.ip };
       return state.guard
         ? { ...base, stage: 'waiting', mail: 'asks', log: logged(action.device, { kind: 'asked', ...from }, NEW_ID) }
@@ -75,18 +89,18 @@ export function reduce(state: LabState, action: LabAction): LabState {
     case 'answer':
       if (state.stage !== 'waiting') return state;
       return action.yes
-        ? { ...state, n, stage: 'in', wasIn: true, cardAnswer: 'yes', cardClosed: false, yes: action.host ? { by: 'host' } : { by: 'device', device: action.actor }, log: logged(action.device, { kind: 'letIn', actor: action.actor }, NEW_ID) }
-        : { ...state, n, stage: 'out', cardAnswer: 'no', cardClosed: false, log: logged(action.device, { kind: 'keptOut', actor: action.actor }) };
+        ? { ...state, n, stage: 'in', wasIn: true, justOn: null, cardAnswer: 'yes', cardClosed: false, yes: action.host ? { by: 'host' } : { by: 'device', device: action.actor }, log: logged(action.device, { kind: 'letIn', actor: action.actor }, NEW_ID) }
+        : { ...state, n, stage: 'out', justOn: null, cardAnswer: 'no', cardClosed: false, log: logged(action.device, { kind: 'keptOut', actor: action.actor }) };
     case 'passkey':
       if (state.stage !== 'waiting') return state;
       return { ...state, n, stage: 'in', wasIn: true, yes: { by: 'passkey' }, cardAnswer: null, log: logged(action.device, { kind: 'letIn', passkey: true }, NEW_ID) };
     case 'strike':
       if (state.stage === 'waiting') return { ...state, n, stage: 'out', linkUsed: true, cardAnswer: null, log: logged(action.device, { kind: 'keptOut', link: true }) };
-      if (state.stage === 'in') return { ...state, n, stage: 'out', linkUsed: true, log: logged(action.device, { kind: 'signedOut', link: true }) };
+      if (state.stage === 'in') return { ...state, n, stage: 'out', linkUsed: true, justOn: without(state.justOn, NEW_ID), log: logged(action.device, { kind: 'signedOut', link: true }) };
       return { ...state, linkUsed: true };
     case 'signOut':
-      if (action.isNew) return state.stage === 'in' ? { ...state, n, stage: 'out', log: logged(action.name, { kind: 'signedOut', actor: action.actor }) } : state;
-      return { ...state, n, signedOut: [...state.signedOut, action.id], log: logged(action.name, { kind: 'signedOut', actor: action.actor }) };
+      if (action.isNew) return state.stage === 'in' ? { ...state, n, stage: 'out', justOn: without(state.justOn, NEW_ID), log: logged(action.name, { kind: 'signedOut', actor: action.actor }) } : state;
+      return { ...state, n, signedOut: [...state.signedOut, action.id], justOn: without(state.justOn, action.id), log: logged(action.name, { kind: 'signedOut', actor: action.actor }) };
     case 'leave':
       return { ...state, stage: 'idle', cardAnswer: null, mail: state.mail };
     case 'closeCard':
@@ -106,7 +120,7 @@ export function useOwnLab(initial: Partial<LabState> = {}): Lab {
 
 // ----- One state for every pane of the page to hold -----
 
-export const LAB_KEY = 'avibe.lab.newDevice.v1';
+export const LAB_KEY = 'avibe.lab.newDevice.v2';
 const HELLO = 'hello';
 let shared: LabState = FRESH;
 let begun = false;
@@ -114,14 +128,26 @@ const listeners = new Set<() => void>();
 const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(LAB_KEY);
 const told = () => listeners.forEach((each) => each());
 /** The design canvas gives every document a storage of its own, kept in memory, so that a frame's state comes
- *  from its fixtures alone. The panes of this lab are separate documents of one tab and have to meet: in the
- *  tab's real session storage, reached past that, which is gone when the tab closes. */
+ *  from its fixtures alone; it replaces the window's own accessor, and a window has no other. The lab's
+ *  documents keep their one state over a reload in the tab's real session storage, which an empty frame of
+ *  the same address still reaches; it is gone when the tab closes. Without it the channel alone holds. */
+let place: Storage | null | undefined;
 function meetingPlace(): Storage | null {
+  if (place !== undefined) return place;
   try {
-    return (Object.getOwnPropertyDescriptor(Window.prototype, 'sessionStorage')?.get?.call(window) as Storage | undefined) ?? null;
+    const door = document.createElement('iframe');
+    door.hidden = true;
+    door.tabIndex = -1;
+    door.setAttribute('aria-hidden', 'true');
+    document.body.append(door);
+    const storage = door.contentWindow?.sessionStorage ?? null;
+    // Asked once, so that a browser that refuses says so here and not at every change.
+    storage?.getItem(LAB_KEY);
+    place = storage;
   } catch {
-    return null;
+    place = null;
   }
+  return place;
 }
 function take(raw: string | null) {
   if (!raw) return;
@@ -138,8 +164,7 @@ function begin() {
   if (begun || typeof window === 'undefined') return;
   begun = true;
   take(meetingPlace()?.getItem(LAB_KEY) ?? null);
-  // Another pane changed it, or has just opened and asks where things stand (panes of separate tabs share no
-  // storage, only this channel).
+  // Another pane changed it, or has just opened and asks where things stand.
   channel?.addEventListener('message', (event) => {
     if (event.data === HELLO) {
       if (shared.rev > 0) channel.postMessage(JSON.stringify(shared));

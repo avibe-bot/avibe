@@ -184,8 +184,8 @@ export function KnockCard({ device, viewerAccount, answer, more = 0, busy, onAns
   const { t, i18n } = useTranslation();
   const Icon = kindIcon[device.kind];
   const other = Boolean(viewerAccount) && device.account !== viewerAccount;
+  // How the address was learned stands in the detail, the mail and the link's page, not here.
   const from = recordFrom(t, device.record);
-  const seen = recordSeen(t, device.record);
   return (
     <div
       role="alertdialog"
@@ -203,9 +203,7 @@ export function KnockCard({ device, viewerAccount, answer, more = 0, busy, onAns
           <div className="mt-0.5 text-[11px] leading-relaxed text-muted">
             {[other ? null : device.account, deviceTime(device.record.at, t, i18n.language, 'stamp')].filter(Boolean).join(t('devices.partSeparator'))}
           </div>
-          {(from || seen) && (
-            <div className="text-[11px] leading-relaxed text-muted">{[from, seen].filter(Boolean).join(t('devices.partSeparator'))}</div>
-          )}
+          {from && <div className="text-[11px] leading-relaxed text-muted">{from}</div>}
         </div>
         <button type="button" onClick={onClose} aria-label={t('devices.guard.card.close')} title={t('devices.guard.card.close')} className="-mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded-md text-muted transition hover:bg-wash hover:text-foreground">
           <X className="size-4" />
@@ -240,8 +238,9 @@ export function KnockPlace({ children }: { children: ReactNode }) {
 export type WaitState = 'waiting' | 'refused' | 'expired';
 
 /** What the new device itself shows after the sign-in, before anything of this Avibe: that it is new, by
- *  which name it is asked about, and the three ways in, one beside the other. Two of them are answered
- *  elsewhere and need nothing here; the third is done here. */
+ *  which name it is asked about, and the ways in, one beside the other. Two of them are answered elsewhere
+ *  and need nothing here; the third is done here, and is not listed for whoever has no passkey: a way that
+ *  is not there helps nobody who stands outside. */
 export function WaitingPage({ device, state = 'waiting', until, known = true, passkey = true, passkeyBusy = false, passkeyFailed = false, offline = false, onPasskey, onSignOut, onAgain }: {
   device: NewDevice;
   state?: WaitState;
@@ -280,16 +279,18 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, pa
   const ways: Array<{ id: string; icon: typeof Globe; name: string; how: string; off?: boolean; action?: ReactNode }> = [
     { id: 'known', icon: Smartphone, name: t('devices.guard.wait.known'), how: t(known ? 'devices.guard.wait.knownHow' : 'devices.guard.wait.knownNone'), off: !known },
     { id: 'host', icon: Laptop, name: t('devices.guard.wait.host'), how: t('devices.guard.wait.hostHow') },
-    {
-      id: 'passkey', icon: KeyRound, name: t('devices.guard.wait.passkey'), how: t(passkey ? 'devices.guard.wait.passkeyHow' : 'devices.guard.wait.passkeyNone'), off: !passkey,
-      action: passkey ? (
+  ];
+  if (passkey) {
+    ways.push({
+      id: 'passkey', icon: KeyRound, name: t('devices.guard.wait.passkey'), how: t('devices.guard.wait.passkeyHow'),
+      action: (
         <Button variant="brand" size="sm" disabled={passkeyBusy} data-wait-passkey="" onClick={onPasskey} className="max-md:shrink-0 md:w-full">
           {passkeyBusy && <LoaderCircle className="motion-safe:animate-spin" />}
           {t('devices.guard.wait.passkeyAction')}
         </Button>
-      ) : undefined,
-    },
-  ];
+      ),
+    });
+  }
   return (
     <main data-wait-page="waiting" className="flex min-h-screen items-center justify-center bg-background px-5 py-8 text-foreground">
       <div className="w-full max-w-md md:max-w-2xl">
@@ -302,7 +303,7 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, pa
           <span className="ml-2 font-medium">{[device.name, device.record.city].filter(Boolean).join(t('devices.partSeparator'))}</span>
         </p>
         <div className="mt-6 flex items-center justify-between gap-3">
-          <span className="text-[12px] font-semibold text-muted">{t('devices.guard.wait.ways')}</span>
+          <span data-wait-ways="" className="text-[12px] font-semibold text-muted">{t(ways.length === 3 ? 'devices.guard.wait.ways' : 'devices.guard.wait.waysFew')}</span>
           <span role="status" data-wait-listening="" className="inline-flex items-center gap-1.5 text-[12px] text-muted">
             <span className="relative flex size-2">
               <span className="absolute inline-flex size-full rounded-full bg-mint opacity-60 motion-safe:animate-ping" />
@@ -312,7 +313,7 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, pa
           </span>
         </div>
         {/* One beside the other where there is room, one under the other on a phone; one surface, hairlines between. */}
-        <ul className="mt-2 overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0 md:grid md:grid-cols-3">
+        <ul className={`mt-2 overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0 md:grid ${ways.length === 3 ? 'md:grid-cols-3' : 'md:grid-cols-2'}`}>
           {ways.map((way) => (
             <li key={way.id} data-wait-way={way.id} className="flex items-center gap-3 border-b border-border px-4 py-3 last:border-b-0 md:flex-col md:items-start md:gap-2.5 md:border-b-0 md:border-r md:px-4 md:py-4 md:last:border-r-0">
               <span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${way.off ? 'bg-field text-muted/60' : 'bg-field text-muted'}`}><way.icon size={18} /></span>
@@ -337,12 +338,13 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, pa
 export type StrikeState = 'ask' | 'busy' | 'done' | 'used' | 'gone' | 'failed';
 
 /** What the link in the mail opens: a page of his own Avibe with one button. Opening it does nothing; the
- *  button removes this one device, and nothing else can be done from here. No sign-in is asked. */
+ *  button signs this one device out, or keeps it out while it still waits, and nothing else can be done
+ *  from here. No sign-in is asked. */
 export function StrikePage({ device, host, waiting = false, state = 'ask', onStrike }: {
   device: NewDevice;
   /** This Avibe's address, as the browser shows it. */
   host?: string;
-  /** The device is still outside. */
+  /** The device is still outside, or was when the button was tapped: it is kept out, not signed out. */
   waiting?: boolean;
   state?: StrikeState;
   onStrike?: () => void;
@@ -357,7 +359,9 @@ export function StrikePage({ device, host, waiting = false, state = 'ask', onStr
         <div className="mb-5 grid size-12 place-items-center rounded-2xl border border-edge bg-field"><Icon className="size-5 text-muted" /></div>
         {over ? (
           <>
-            <h1 className="text-xl font-semibold text-foreground">{t(state === 'done' ? 'devices.guard.strike.done' : state === 'used' ? 'devices.guard.strike.used' : 'devices.guard.strike.gone')}</h1>
+            <h1 className="text-xl font-semibold text-foreground">
+              {state === 'done' ? t(waiting ? 'devices.guard.strike.doneWaiting' : 'devices.guard.strike.doneIn') : t(state === 'used' ? 'devices.guard.strike.used' : 'devices.guard.strike.gone')}
+            </h1>
             <RecordFacts device={device} absolute className="mt-5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0" />
             {state === 'done' && (
               <p className="mt-5 text-[13px] leading-relaxed text-foreground">
@@ -370,13 +374,13 @@ export function StrikePage({ device, host, waiting = false, state = 'ask', onStr
           </>
         ) : (
           <>
-            <h1 className="text-xl font-semibold text-foreground">{t('devices.guard.strike.title')}</h1>
+            <h1 className="text-xl font-semibold text-foreground">{t(waiting ? 'devices.guard.strike.titleWaiting' : 'devices.guard.strike.titleIn')}</h1>
             <p className="mt-2 text-[14px] leading-relaxed text-muted">{t(waiting ? 'devices.guard.strike.leadWaiting' : 'devices.guard.strike.leadIn')}</p>
             <RecordFacts device={device} absolute className="mt-5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0" />
             {state === 'failed' && <p role="alert" className="mt-3 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.strike.failed')}</p>}
             <Button variant="destructive" className="mt-6 w-full" disabled={state === 'busy'} data-strike="" onClick={onStrike}>
               {state === 'busy' && <LoaderCircle className="motion-safe:animate-spin" />}
-              {t('devices.guard.strike.action')}
+              {t(waiting ? 'devices.guard.strike.actionWaiting' : 'devices.guard.strike.actionIn')}
             </Button>
           </>
         )}

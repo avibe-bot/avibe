@@ -230,8 +230,9 @@ try {
   await server.close();
 }
 
-// SCRATCH (a new device), never merged: the BUILT page to hold, walked as three pages of one browser: the
-// known device, the new device and the mail, which share one state. What was seen goes to `_walk/newdevice.json`.
+// SCRATCH (a new device), never merged: the BUILT page to hold, walked as he holds it: the page AROUND the
+// panes, on a phone (one pane at a time under the black bar) and on a wide screen (side by side). What was
+// seen goes to `_walk/newdevice.json`, with a picture of the whole page at each step.
 async function newDeviceWalk() {
   const dir = join(out, '_walk');
   await mkdir(dir, { recursive: true });
@@ -245,141 +246,295 @@ async function newDeviceWalk() {
     response.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(body);
   });
   await new Promise((done) => built.listen(0, '127.0.0.1', done));
-  const seen = {};
+  const seen = { phone: {}, wide: {} };
   const errors = [];
-  const address = (frame) => `http://127.0.0.1:${built.address().port}/_newdevice/design.html?frame=device%2Fnew%2F${frame}&theme=light&lang=zh`;
+  const address = `http://127.0.0.1:${built.address().port}/_newdevice/design.html?frame=device%2Fnew%2Ftry&theme=light&lang=zh`;
   const walker = await launchSafeBrowser({ contextOptions: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 } });
-  const open = async (frame, ready) => {
-    const page = await walker.context.newPage();
-    page.on('pageerror', (error) => errors.push(`${frame}: ${String(error)}`));
-    await page.goto(address(frame));
-    await page.locator(ready).first().waitFor({ timeout: 40_000 });
-    await page.waitForTimeout(400);
-    return page;
-  };
-  const part = async (name, what) => {
+  const SWITCH = '[data-guard] [role="switch"]';
+  const LINES = '[data-guard-just-on]';
+  const part = async (where, name, what) => {
     try {
       await what();
     } catch (error) {
-      errors.push(`${name}: ${String(error).slice(0, 400)}`);
+      errors.push(`${where} · ${name}: ${String(error).slice(0, 400)}`);
     }
   };
-  const text = (page, selector) => page.locator(selector).first().innerText({ timeout: 8000 }).catch(() => null);
-  const count = (page, selector) => page.locator(selector).count();
-  const names = (page) => page.evaluate(() => [...document.querySelectorAll('section button .truncate.font-medium')].map((each) => each.textContent));
-  let known, fresh, mail;
-  await part('open', async () => {
-    known = await open('try-known', '[data-guard]');
-    fresh = await open('try-new', '[data-new-device="idle"]');
-    mail = await open('try-mail', '[data-mail-pane="empty"]');
-    seen.atStart = { switchOn: await known.locator('[data-guard] [role="switch"]').getAttribute('aria-checked'), devices: await names(known) };
-  });
-  await part('switch off: it signs in', async () => {
+  const text = (scope, selector) => scope.locator(selector).first().innerText({ timeout: 8000 }).catch(() => null);
+  const count = (scope, selector) => scope.locator(selector).count();
+  const names = (scope) => scope.locator('section button .truncate.font-medium').allTextContents();
+  const checked = (scope) => scope.locator(SWITCH).getAttribute('aria-checked', { timeout: 8000 }).catch(() => null);
+  const mailPane = (scope) => scope.locator('[data-mail-pane]').first().getAttribute('data-mail-pane', { timeout: 8000 }).catch(() => null);
+  const picture = (page, name) => page.screenshot({ path: join(dir, `${name}.png`) }).catch(() => undefined);
+
+  // ----- A phone: one pane at a time -----
+  const phone = await walker.context.newPage();
+  phone.on('pageerror', (error) => errors.push(`phone: ${String(error)}`));
+  const P = seen.phone;
+  const known = phone.frameLocator('iframe[data-pane="known"]');
+  const fresh = phone.frameLocator('iframe[data-pane="new"]');
+  const mail = phone.frameLocator('iframe[data-pane="mail"]');
+  const tab = async (id, ready) => {
+    await phone.locator(`[data-around-tab="${id}"]`).click();
+    if (ready) await phone.frameLocator(`iframe[data-pane="${id}"]`).locator(ready).first().waitFor({ timeout: 40_000 });
+    await phone.waitForTimeout(300);
+  };
+  const dots = async () => ({ known: await count(phone, '[data-around-tab="known"] [data-around-dot]'), mail: await count(phone, '[data-around-tab="mail"] [data-around-dot]') });
+  const signIn = async () => {
+    await tab('new', '[data-new-device="idle"]');
     await fresh.locator('[data-new-sign-in]').click();
-    await fresh.locator('[data-mail-pane], nav, [data-testid]').first().waitFor({ timeout: 15_000 }).catch(() => undefined);
-    await fresh.waitForTimeout(900);
-    seen.offSignedIn = {
-      newDevicePage: await fresh.evaluate(() => ({ waiting: Boolean(document.querySelector('[data-wait-page]')), idle: Boolean(document.querySelector('[data-new-device]')), text: document.body.innerText.slice(0, 80) })),
-      cardOnKnown: await count(known, '[data-knock-card]'),
-      devices: await names(known),
-      mailRow: await text(mail, '[data-mail-row]'),
-    };
+    await fresh.locator('[data-new-device]').waitFor({ state: 'detached', timeout: 15_000 });
+    await phone.waitForTimeout(500);
+  };
+  await part('phone', 'open', async () => {
+    await phone.goto(address);
+    await phone.locator('[data-around="phone"]').waitFor({ timeout: 40_000 });
+    await known.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await phone.waitForTimeout(500);
+    P.atStart = { bar: await text(phone, '[data-around-bar]'), switchOn: await checked(known), devices: await names(known), panesLoaded: await count(phone, 'iframe[data-pane]') };
+    await picture(phone, 'phone-01-start');
+  });
+  await part('phone', 'switch off: it signs in, and the letter is in the mailbox', async () => {
+    await signIn();
+    P.off = { dots: await dots(), waits: await count(fresh, '[data-wait-page]') };
+    await picture(phone, 'phone-02-new-device-in');
+    await tab('mail', '[data-mail-pane]');
+    P.off.mailPane = await mailPane(mail);
+    P.off.mailRow = await text(mail, '[data-mail-row]');
+    await picture(phone, 'phone-03-mail-row');
     await mail.locator('[data-mail-row]').click();
     await mail.locator('[data-mail="signedIn"]').waitFor({ timeout: 8000 });
-    await mail.screenshot({ path: join(dir, 'nd-1-mail-signed-in.png'), fullPage: true });
+    P.off.mailButton = await text(mail, '[data-mail-open]');
+    await picture(phone, 'phone-04-mail');
     await mail.locator('[data-mail-open]').click();
     await mail.locator('[data-strike-page="ask"]').waitFor({ timeout: 8000 });
-    seen.linkOpened = { devicesStill: await names(known), button: await text(mail, '[data-strike]') };
+    P.offLink = { ask: await text(mail, '[data-strike-page] h1'), lead: await text(mail, '[data-strike-page] h1 + p'), button: await text(mail, '[data-strike]') };
+    await tab('known', '[data-guard]');
+    P.offLink.openingDidNothing = await names(known);
+    await tab('mail', '[data-strike-page="ask"]');
+    await picture(phone, 'phone-05-link');
     await mail.locator('[data-strike]').click();
     await mail.locator('[data-strike-page="done"]').waitFor({ timeout: 8000 });
-    await known.waitForTimeout(600);
-    seen.struck = {
-      page: (await text(mail, '[data-strike-page]'))?.slice(0, 160),
-      devices: await names(known),
-      newDevice: await fresh.evaluate(() => document.querySelector('[data-new-device]')?.getAttribute('data-new-device') ?? null),
-    };
-    await mail.screenshot({ path: join(dir, 'nd-2-struck.png') });
+    P.offLink.done = await text(mail, '[data-strike-page] h1');
+    P.offLink.then = await text(mail, '[data-strike-page] p');
+    await picture(phone, 'phone-06-signed-out-by-link');
+    await tab('known', '[data-guard]');
+    P.offLink.devicesAfter = await names(known);
+    await tab('new', '[data-new-device="idle"]');
+    P.offLink.newDevice = (await text(fresh, '[data-new-device]'))?.slice(0, 70);
   });
-  await part('the switch', async () => {
-    await known.locator('[data-guard] [role="switch"]').click();
-    await known.locator('[data-guard-just-on]').waitFor({ timeout: 8000 });
-    seen.justOn = { switchOn: await known.locator('[data-guard] [role="switch"]').getAttribute('aria-checked'), lines: await text(known, '[data-guard-just-on]') };
-    await known.screenshot({ path: join(dir, 'nd-3-switch-on.png') });
-    await known.locator('[data-guard-just-on] button:has-text("看过了")').click();
-    seen.justOnDismissed = await count(known, '[data-guard-just-on]');
-  });
-  await part('switch on: it waits, and is kept out', async () => {
+  await part('phone', 'switch on: it holds from pane to pane, the device waits and is asked about', async () => {
+    await tab('known', '[data-guard]');
+    await known.locator(SWITCH).click();
+    await known.locator(LINES).waitFor({ timeout: 8000 });
+    P.justOn = await text(known, LINES);
+    await picture(phone, 'phone-07-switch-on');
+    await tab('new', '[data-new-device="idle"]');
     await fresh.locator('[data-new-sign-in]').click();
     await fresh.locator('[data-wait-page="waiting"]').waitFor({ timeout: 8000 });
-    await known.locator('[data-knock-card="asks"]').waitFor({ timeout: 8000 });
-    seen.waiting = {
-      ways: await fresh.evaluate(() => [...document.querySelectorAll('[data-wait-way]')].map((each) => each.textContent)),
-      passkeyButton: await count(fresh, '[data-wait-passkey]'),
-      card: await text(known, '[data-knock-card]'),
-      firstRow: (await names(known))[0],
-      rowSays: await text(known, '[data-device-waiting]'),
-    };
-    await fresh.screenshot({ path: join(dir, 'nd-4-waiting.png') });
-    await known.screenshot({ path: join(dir, 'nd-5-card.png') });
-    await known.locator('[data-knock-no]').first().click();
-    await known.locator('[data-knock-card="no"]').waitFor({ timeout: 8000 });
-    await fresh.locator('[data-wait-page="refused"]').waitFor({ timeout: 8000 });
-    seen.keptOut = { card: await text(known, '[data-knock-card]'), newDevice: await text(fresh, '[data-wait-page]'), devices: await names(known) };
-    await known.screenshot({ path: join(dir, 'nd-6-kept-out.png') });
-    await known.locator('[data-knock-card] button[aria-label="收起"]').click();
-    seen.cardPutAway = await count(known, '[data-knock-card]');
-  });
-  await part('switch on: it waits, and is let in', async () => {
-    await fresh.locator('button:has-text("退出登录")').click();
-    await fresh.locator('[data-new-sign-in]').click();
-    await fresh.locator('[data-wait-page="waiting"]').waitFor({ timeout: 8000 });
-    await known.locator('[data-knock-card="asks"]').waitFor({ timeout: 8000 });
-    await mail.reload();
-    await mail.locator('[data-mail-row]').waitFor({ timeout: 40_000 });
-    seen.mailAsks = await text(mail, '[data-mail-row]');
-    await mail.locator('[data-mail-row]').click();
-    await mail.locator('[data-mail="asks"]').waitFor({ timeout: 8000 });
-    await mail.screenshot({ path: join(dir, 'nd-7-mail-asks.png'), fullPage: true });
+    await phone.waitForTimeout(400);
+    P.waiting = { head: await text(fresh, '[data-wait-ways]'), ways: await fresh.locator('[data-wait-way]').allTextContents(), passkeyButton: await count(fresh, '[data-wait-passkey]'), dots: await dots() };
+    await picture(phone, 'phone-08-waiting-without-passkey');
+    await tab('known', '[data-knock-card="asks"]');
+    P.asked = { switchOn: await checked(known), card: await text(known, '[data-knock-card]'), lines: await text(known, LINES), firstRow: (await names(known))[0], rowSays: await text(known, '[data-device-waiting]') };
+    await picture(phone, 'phone-09-card');
+    await tab('mail', '[data-mail-pane]');
+    P.asked.mailPane = await mailPane(mail);
+    P.asked.mailRow = await text(mail, '[data-mail-row]');
+    P.asked.oldLinkPageStill = await count(mail, '[data-strike-page]');
+    await picture(phone, 'phone-10-new-letter');
+    await tab('known', '[data-knock-card="asks"]');
     await known.locator('[data-knock-yes]').first().click();
     await known.locator('[data-knock-card="yes"]').waitFor({ timeout: 8000 });
+    P.yes = { card: await text(known, '[data-knock-card]'), linesLeft: await count(known, LINES) };
+    await picture(phone, 'phone-11-let-in');
+    await tab('new');
     await fresh.locator('[data-wait-page]').waitFor({ state: 'detached', timeout: 8000 });
-    await fresh.waitForTimeout(900);
-    seen.letIn = { card: await text(known, '[data-knock-card]'), newDeviceWaits: await count(fresh, '[data-wait-page]'), devices: await names(known) };
+    P.yes.newDeviceWaits = await count(fresh, '[data-wait-page]');
+    await picture(phone, 'phone-12-new-device-inside');
+    await tab('known', '[data-guard]');
     await known.locator('[data-knock-card]').waitFor({ state: 'detached', timeout: 8000 });
-    await known.locator('button:has-text("Safari · iPhone")').first().click();
-    await known.locator('[data-device-record]').first().waitFor({ timeout: 8000 });
-    seen.record = await known.evaluate(() => [...document.querySelectorAll('[data-device-record]')].map((each) => each.textContent));
-    await known.screenshot({ path: join(dir, 'nd-8-record.png') });
-    await known.keyboard.press('Escape');
+    P.yes.devices = await names(known);
+    P.yes.switchOn = await checked(known);
   });
-  await part('signed out from the list, and the passkey', async () => {
-    // He signs it out in its detail: the sentence there says what coming back takes now.
-    await known.locator('button:has-text("Safari · iPhone")').first().click();
-    seen.wayOutSentence = await known.evaluate(() => [...document.querySelectorAll('[role="dialog"] p')].pop()?.textContent ?? null);
-    await known.locator('[role="dialog"] button:has-text("退出这台设备")').click();
-    await fresh.locator('[data-new-device="idle"]').waitFor({ timeout: 8000 });
-    seen.signedOut = { devices: await names(known), newDevice: (await text(fresh, '[data-new-device]'))?.slice(0, 60) };
-    // He has a passkey now, as the control beside the panes sets it, and the device comes again.
-    await known.evaluate(() => window.__lab.act({ type: 'passkeyOwned', owned: true }));
+  await part('phone', 'from the start', async () => {
+    await tab('mail', '[data-mail-pane]');
+    await phone.locator('[data-around-reset]').click();
+    await known.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await phone.waitForTimeout(500);
+    P.reset = { tabKnown: await phone.locator('[data-around-tab="known"]').getAttribute('aria-pressed'), switchOn: await checked(known), devices: await names(known), panesLoaded: await count(phone, 'iframe[data-pane]') };
+    await tab('new', '[data-new-device]');
+    P.reset.newDevice = await fresh.locator('[data-new-device]').first().getAttribute('data-new-device');
+    P.reset.canSignIn = await count(fresh, '[data-new-sign-in]');
+    await tab('mail', '[data-mail-pane]');
+    P.reset.mailPane = await mailPane(mail);
+    await picture(phone, 'phone-13-from-the-start');
+  });
+  await part('phone', 'with a passkey: three ways, not passed, passed, the record', async () => {
+    await phone.locator('[data-around-passkey]').click();
+    P.passkey = { bar: await text(phone, '[data-around-passkey]') };
+    await tab('known', '[data-guard]');
+    await known.locator(SWITCH).click();
+    await known.locator(LINES).waitFor({ timeout: 8000 });
+    P.passkey.justOn = await text(known, LINES);
+    await tab('new', '[data-new-device="idle"]');
     await fresh.locator('[data-new-sign-in]').click();
+    await fresh.locator('[data-wait-page="waiting"]').waitFor({ timeout: 8000 });
+    P.passkey.head = await text(fresh, '[data-wait-ways]');
+    P.passkey.ways = await fresh.locator('[data-wait-way]').allTextContents();
+    await picture(phone, 'phone-14-waiting-with-passkey');
     await fresh.locator('[data-wait-passkey]').click();
+    await fresh.locator('[data-passkey-fail]').waitFor({ timeout: 8000 });
+    await phone.waitForTimeout(300);
+    await picture(phone, 'phone-15-passkey-window');
     await fresh.locator('[data-passkey-fail]').click();
-    seen.passkeyFailed = await text(fresh, '[data-wait-page] [role="alert"]');
+    P.passkey.failed = await text(fresh, '[data-wait-page] [role="alert"]');
     await fresh.locator('[data-wait-passkey]').click();
     await fresh.locator('[data-passkey-pass]').click();
     await fresh.locator('[data-wait-page]').waitFor({ state: 'detached', timeout: 8000 });
-    await known.waitForTimeout(700);
-    seen.passkeyIn = { cardOnKnown: await count(known, '[data-knock-card]'), devices: await names(known) };
-    await known.locator('button:has-text("全部")').first().click();
-    await known.waitForTimeout(500);
-    seen.activity = await known.evaluate(() => [...document.querySelectorAll('section .flex.items-baseline')].map((each) => each.textContent).slice(0, 16));
-    await known.screenshot({ path: join(dir, 'nd-9-activity.png'), fullPage: true });
+    await tab('known', '[data-guard]');
+    P.passkey.devices = await names(known);
+    P.passkey.card = await count(known, '[data-knock-card]');
+    P.passkey.lines = await text(known, LINES);
+    await known.locator('button:has-text("Safari · iPhone")').first().click();
+    await known.locator('[data-device-record]').first().waitFor({ timeout: 8000 });
+    P.passkey.record = await known.locator('[data-device-record]').allTextContents();
+    P.passkey.wayOut = await known.locator('[role="dialog"] p').last().textContent();
+    await phone.waitForTimeout(300);
+    await picture(phone, 'phone-16-record');
+    await known.locator('[role="dialog"] button:has-text("退出这台设备")').click();
+    await phone.waitForTimeout(600);
+    P.passkey.afterSignOut = { devices: await names(known), lines: await text(known, LINES) };
   });
-  await part('a pane opened later knows where things stand', async () => {
-    const late = await open('try-known', '[data-guard]');
-    await late.waitForTimeout(600);
-    seen.latePane = { switchOn: await late.locator('[data-guard] [role="switch"]').getAttribute('aria-checked'), devices: await names(late) };
-    await late.close();
+  await part('phone', 'still outside, and kept out by the link in the mail', async () => {
+    await tab('new', '[data-new-device="idle"]');
+    P.block = { newDeviceSays: (await text(fresh, '[data-new-device]'))?.slice(0, 70) };
+    await fresh.locator('[data-new-sign-in]').click();
+    await fresh.locator('[data-wait-page="waiting"]').waitFor({ timeout: 8000 });
+    P.block.failedLineStill = await count(fresh, '[data-wait-page] [role="alert"]');
+    await tab('mail', '[data-mail-row]');
+    P.block.mailRow = await text(mail, '[data-mail-row]');
+    await mail.locator('[data-mail-row]').click();
+    await mail.locator('[data-mail="asks"]').waitFor({ timeout: 8000 });
+    P.block.mailButton = await text(mail, '[data-mail-open]');
+    await picture(phone, 'phone-17-mail-asks');
+    await mail.locator('[data-mail-open]').click();
+    await mail.locator('[data-strike-page="ask"]').waitFor({ timeout: 8000 });
+    P.block.ask = await text(mail, '[data-strike-page] h1');
+    P.block.lead = await text(mail, '[data-strike-page] h1 + p');
+    P.block.button = await text(mail, '[data-strike]');
+    await picture(phone, 'phone-18-link-while-outside');
+    await mail.locator('[data-strike]').click();
+    await mail.locator('[data-strike-page="done"]').waitFor({ timeout: 8000 });
+    P.block.done = await text(mail, '[data-strike-page] h1');
+    await picture(phone, 'phone-19-kept-out-by-link');
+    await tab('new', '[data-wait-page="refused"]');
+    P.block.newDevice = await text(fresh, '[data-wait-page]');
+    await tab('known', '[data-guard]');
+    P.block.card = await count(known, '[data-knock-card]');
+    P.block.devices = await names(known);
+    await known.locator('button:has-text("全部")').first().click();
+    await phone.waitForTimeout(500);
+    P.activity = (await known.locator('section .flex.items-baseline').allTextContents()).slice(0, 14);
+    await picture(phone, 'phone-20-activity');
+  });
+  await part('phone', 'after a reload', async () => {
+    await phone.reload();
+    await phone.locator('[data-around="phone"]').waitFor({ timeout: 40_000 });
+    await known.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await phone.waitForTimeout(500);
+    P.afterReload = { switchOn: await checked(known), passkey: await text(phone, '[data-around-passkey]'), devices: await names(known) };
+    await tab('mail', '[data-mail-pane]');
+    P.afterReload.mailPane = await mailPane(mail);
+  });
+  await phone.close();
+
+  // ----- A wide screen: the panes side by side, and the computer that runs Avibe -----
+  const wide = await walker.context.newPage();
+  wide.on('pageerror', (error) => errors.push(`wide: ${String(error)}`));
+  const W = seen.wide;
+  const wKnown = wide.frameLocator('iframe[data-pane="known"]');
+  const wFresh = wide.frameLocator('iframe[data-pane="new"]');
+  const wMail = wide.frameLocator('iframe[data-pane="mail"]');
+  const wHost = wide.frameLocator('iframe[data-pane="host"]');
+  await part('wide', 'open', async () => {
+    await wide.setViewportSize({ width: 1440, height: 1960 });
+    await wide.goto(address);
+    await wide.locator('[data-around="wide"]').waitFor({ timeout: 40_000 });
+    await wKnown.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await wHost.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await wFresh.locator('[data-new-device="idle"]').waitFor({ timeout: 40_000 });
+    await wMail.locator('[data-mail-pane="empty"]').waitFor({ timeout: 40_000 });
+    await wide.waitForTimeout(500);
+    W.atStart = { switchOn: await checked(wKnown), hostSwitchOn: await checked(wHost), devices: await names(wKnown) };
+    await picture(wide, 'wide-01-start');
+  });
+  await part('wide', 'it goes in once, is signed out by the link, and everything starts over', async () => {
+    await wFresh.locator('[data-new-sign-in]').click();
+    await wFresh.locator('[data-new-device]').waitFor({ state: 'detached', timeout: 15_000 });
+    await wMail.locator('[data-mail-row]').waitFor({ timeout: 8000 });
+    W.off = { mailRow: await text(wMail, '[data-mail-row]'), devices: await names(wKnown), hostDevices: await names(wHost) };
+    await picture(wide, 'wide-02-in');
+    await wide.locator('[data-around-reset]').click();
+    await wFresh.locator('[data-new-device="idle"]').waitFor({ timeout: 40_000 });
+    await wMail.locator('[data-mail-pane]').first().waitFor({ timeout: 40_000 });
+    await wKnown.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await wHost.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await wide.waitForTimeout(500);
+    W.reset = { newDevice: await wFresh.locator('[data-new-device]').first().getAttribute('data-new-device'), mailPane: await mailPane(wMail), devices: await names(wKnown), hostDevices: await names(wHost) };
+    await picture(wide, 'wide-03-from-the-start');
+    await wFresh.locator('[data-new-sign-in]').click();
+    await wFresh.locator('[data-new-device]').waitFor({ state: 'detached', timeout: 15_000 });
+    await wMail.locator('[data-mail-row]').waitFor({ timeout: 8000 });
+    W.again = { mailRow: await text(wMail, '[data-mail-row]'), devices: await names(wKnown) };
+    await wMail.locator('[data-mail-row]').click();
+    await wMail.locator('[data-mail-open]').click();
+    await wMail.locator('[data-strike]').click();
+    await wMail.locator('[data-strike-page="done"]').waitFor({ timeout: 8000 });
+    await wide.waitForTimeout(400);
+    W.again.done = await text(wMail, '[data-strike-page] h1');
+    W.again.newDevice = (await text(wFresh, '[data-new-device]'))?.slice(0, 70);
+    await picture(wide, 'wide-04-signed-out-by-link');
+  });
+  await part('wide', 'switch on: a new letter is a new row, both are asked, the computer answers', async () => {
+    await wKnown.locator(SWITCH).click();
+    await wKnown.locator(LINES).waitFor({ timeout: 8000 });
+    await wide.waitForTimeout(300);
+    W.on = { lines: await text(wKnown, LINES), hostLines: await text(wHost, LINES), hostSwitchOn: await checked(wHost) };
+    await wFresh.locator('[data-new-sign-in]').click();
+    await wFresh.locator('[data-wait-page="waiting"]').waitFor({ timeout: 8000 });
+    await wMail.locator('[data-mail-row]').waitFor({ timeout: 8000 });
+    await wHost.locator('[data-knock-card="asks"]').waitFor({ timeout: 8000 });
+    W.asked = {
+      mailRow: await text(wMail, '[data-mail-row]'), oldLinkPageStill: await count(wMail, '[data-strike-page]'),
+      card: await text(wKnown, '[data-knock-card]'), hostCard: await text(wHost, '[data-knock-card]'),
+      head: await text(wFresh, '[data-wait-ways]'), lines: await text(wKnown, LINES),
+    };
+    await picture(wide, 'wide-05-asked');
+    await wHost.locator('[data-knock-yes]').first().click();
+    await wHost.locator('[data-knock-card="yes"]').waitFor({ timeout: 8000 });
+    await wFresh.locator('[data-wait-page]').waitFor({ state: 'detached', timeout: 8000 });
+    await wide.waitForTimeout(400);
+    W.yes = { linesLeft: await count(wKnown, LINES), hostLinesLeft: await count(wHost, LINES), devices: await names(wKnown) };
+    await picture(wide, 'wide-06-let-in');
+    await wKnown.locator('[data-knock-card]').waitFor({ state: 'detached', timeout: 8000 });
+    await wKnown.locator('button:has-text("Safari · iPhone")').first().click();
+    await wKnown.locator('[data-device-record]').first().waitFor({ timeout: 8000 });
+    W.yes.record = await wKnown.locator('[data-device-record]').allTextContents();
+    await wide.keyboard.press('Escape');
+  });
+  await part('wide', 'the other controls', async () => {
+    await wide.locator('[data-around-pick="passkey"] button:has-text("他有通行密钥")').click();
+    W.passkey = await text(wide, '[data-around-pick="passkey"] [aria-pressed="true"]');
+    await wide.locator('[data-around-pick="theme"] button:has-text("深色")').click();
+    await wKnown.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await wHost.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
+    await wMail.locator('[data-mail-pane]').first().waitFor({ timeout: 40_000 });
+    await wide.waitForTimeout(900);
+    W.dark = {
+      page: await wide.evaluate(() => document.documentElement.getAttribute('data-theme')), pane: await wKnown.locator('html').getAttribute('data-theme'),
+      switchOn: await checked(wKnown), devices: await names(wKnown), mailPane: await mailPane(wMail),
+    };
+    await picture(wide, 'wide-07-dark');
   });
   await writeFile(join(dir, 'newdevice.json'), JSON.stringify({ seen, errors }, null, 2));
   await walker.close();
@@ -390,7 +545,7 @@ async function newDeviceWalk() {
 if (prefixes.some((prefix) => prefix.startsWith('device/new')) && lang === 'zh') {
   const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-newdevice.scratch.mjs'), join(out, '_newdevice')], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
   if (built.status !== 0) console.error(`new device build: exit ${built.status}`);
-  else await Promise.race([newDeviceWalk().catch((error) => console.error(`new device walk: ${String(error)}`)), new Promise((done) => setTimeout(done, 300_000))]);
+  else await Promise.race([newDeviceWalk().catch((error) => console.error(`new device walk: ${String(error)}`)), new Promise((done) => setTimeout(done, 420_000))]);
 }
 
 if (manifestPath && shots.length) {
