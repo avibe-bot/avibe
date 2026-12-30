@@ -108,8 +108,11 @@ def speech_prose(text: str) -> str:
 
 #: A name or a command inside a sentence, short enough to be said; anything like a program is not.
 _SAYABLE_CODE = re.compile(r"[^{}<>$|\\=;@]{1,40}")
-#: A run without a space and without Chinese, which stands right beside an address: ``请看https://…，谢谢``.
-_RUN = re.compile(r"[^\s\u2e80-\uffff]+")
+#: An address and no more than the address, whatever stands right beside it: ``请看https://…，谢谢``, ``See(https://…)``.
+_REST = r"""[^\s\u2e80-\uffff<>"'()\[\]{},;]*[^\s\u2e80-\uffff<>"'()\[\]{},;.:!?]"""
+_ADDRESS = re.compile(
+    rf"(?<![\w+.-])(?:[a-z][a-z0-9+.-]*://{_REST}|www\.{_REST}|(?:mailto:)?[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+    rf"|(?:[\w-]+\.)+(?:com|org|net|io|ai|dev|app|bot|cn|co|me|edu|gov)/(?:{_REST})?)", re.ASCII | re.IGNORECASE)
 
 
 def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
@@ -141,27 +144,23 @@ def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
         def handle_startendtag(self, tag, attrs):
             pass
 
-    def is_address(word: str) -> bool:
-        candidate = word.strip(".,;:!?。！？，、()[]{}<>\"'")
-        if "://" in candidate or "@" in candidate or candidate.casefold().startswith(("//", "www.", "mailto:")):
-            return True
-        if whole and "/" not in candidate:
-            return False
-        try:
-            host = urlsplit("//" + candidate).hostname or ""
-        except ValueError:
-            host = ""
-        labels = host.split(".")
-        return (len(labels) > 1 and len(labels[-1]) >= 2 and labels[-1].isalpha()
-                and all(label and all(c.isalnum() or c == "-" for c in label) for label in labels))
-
     def without_addresses(value: str) -> str:
         # CommonMark recognizes angle-bracket autolinks, not bare addresses.
         # Filter only text leaves here; Markdown structure is already parsed.
         if whole:
-            return _RUN.sub(lambda run: "" if is_address(run[0]) else run[0], value)
+            return _ADDRESS.sub("", value)
         for word in value.split():
-            if is_address(word):
+            candidate = word.strip(".,;:!?。！？，、()[]{}<>\"'")
+            address = "://" in candidate or "@" in candidate or candidate.casefold().startswith(("//", "www.", "mailto:"))
+            if not address:
+                try:
+                    host = urlsplit("//" + candidate).hostname or ""
+                except ValueError:
+                    host = ""
+                labels = host.split(".")
+                address = (len(labels) > 1 and len(labels[-1]) >= 2 and labels[-1].isalpha()
+                           and all(label and all(c.isalnum() or c == "-" for c in label) for label in labels))
+            if address:
                 value = value.replace(word, "")
         return value
 
