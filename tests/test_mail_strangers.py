@@ -523,7 +523,7 @@ def test_the_owner_sees_two_boxes_and_blocks_and_unblocks_a_stranger(homes):  # 
     assert _rows(homes, "Two") == []
 
 
-def test_he_reports_a_strangers_letter_and_it_arrives_or_he_hears_that_it_did_not(homes):  # noqa: F811
+def test_he_reports_a_strangers_letter_and_it_arrives_or_he_hears_that_it_did_not(homes, caplog):  # noqa: F811
     from tests.test_mail_friend_settings import _api
 
     _open(homes)
@@ -538,6 +538,7 @@ def test_he_reports_a_strangers_letter_and_it_arrives_or_he_hears_that_it_did_no
     assert _api(homes, "Two", "block", id=letter.id) == {}
     assert _api(homes, "Two", "report", id=letter.id) == {"reported": True} and len(homes.relay.reports) == 1
 
+    assert "avibe.bot was asked" not in caplog.text
     for word, status, said in ((dict(error="unavailable"), 503, {"error": "later"}), (dict(error="not_found"), 404, {"error": "later"}),
                                (dict(error="rate_limited"), 429, {"error": "limit", "retry_after": 73}), (dict(reported=False), 200, {"error": "later"})):
         homes.relay.override["report"] = status, word
@@ -545,6 +546,10 @@ def test_he_reports_a_strangers_letter_and_it_arrives_or_he_hears_that_it_did_no
     homes.relay.override.clear()
     homes.relay.losses["report"] = "after"
     assert _api(homes, "Two", "report", 503, id=letter.id) == {"error": "later"}
+    # The page has one word for most of them. The log says which it was, and nothing of whom or what.
+    lines = [r.getMessage() for r in caplog.records if r.name == "vibe.mail_friends"]
+    assert [line.rpartition(": ")[2] for line in lines] == ["unavailable", "not_found", "rate_limited", "malformed", "unreachable"]
+    assert all(line.startswith("Contacts: avibe.bot was asked for report and did not do it: ") for line in lines)
 
 
 def test_nothing_else_is_reported(homes):  # noqa: F811
