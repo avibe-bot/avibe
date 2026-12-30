@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import shutil
 import sys
 import time
 import urllib.error
+import urllib.request
 from types import SimpleNamespace
 
 import pytest
@@ -97,7 +99,7 @@ def test_native_runner_applies_full_patch_before_supplement(monkeypatch, tmp_pat
     assert events == []
 
 
-def test_native_runner_retries_pinned_source_fetch_twice(monkeypatch, tmp_path):
+def test_native_runner_shares_single_three_attempt_download_budget(monkeypatch, tmp_path):
     script = RUNNER.read_text()
     match = re.search(r"@'\n(from __future__ import annotations\n.*?)\n'@", script, re.S)
     assert match
@@ -117,84 +119,97 @@ def test_native_runner_retries_pinned_source_fetch_twice(monkeypatch, tmp_path):
     manifest_path = tmp_path / "sources.json"
     manifest_path.write_text(json.dumps(manifest))
     destination = tmp_path / "source"
-    sleeps: list[float] = []
-    monkeypatch.setattr(time, "sleep", sleeps.append)
+    prepare_path = ROOT / "desktop/scripts/prepare-cua-driver.py"
+    real_prepare = runpy.run_path(str(prepare_path))
+    real_download = real_prepare["download"]
+    real_run_path = runpy.run_path
+
+    def _run_path_wrapper(path_str, *args, **kwargs):
+        if Path(path_str) == prepare_path:
+            return {
+                "download": real_download,
+                "extract_driver_source": lambda selected, path, target: target,
+                "apply_driver_patch": lambda selected, target: None,
+            }
+        return real_run_path(path_str, *args, **kwargs)
+
+    class _FakeResponse(io.BytesIO):
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            self.close()
+
+    monkeypatch.setattr(runpy, "run_path", _run_path_wrapper)
     monkeypatch.setattr(
         sys,
         "argv",
-        ["helper", "prepare.py", str(manifest_path), str(patch1), str(patch2), str(patch7), str(archive), str(destination)],
+        ["helper", str(prepare_path), str(manifest_path), str(patch1), str(patch2), str(patch7), str(archive), str(destination)],
     )
 
-    # 1. Transient transport error + truncated download both retry and succeed on the 3rd attempt.
-    attempts = 0
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
 
-    def flaky_download(url, path):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise urllib.error.URLError("transient reset")
-        if attempts == 2:
-            path.write_bytes(b"truncated")
-            return
-        path.write_bytes(archive_bytes)
+    # 1. Mixed HTTP 503 + truncated archive + valid archive shares one 3-attempt budget.
+    requests = 0
 
-    monkeypatch.setattr(
-        runpy,
-        "run_path",
-        lambda _: {
-            "download": flaky_download,
-            "extract_driver_source": lambda selected, path, target: target,
-            "apply_driver_patch": lambda selected, target: None,
-        },
-    )
+    def mixed_urlopen(request, timeout=None):
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+        if requests == 2:
+            return _FakeResponse(b"truncated")
+        return _FakeResponse(archive_bytes)
+
+    monkeypatch.setattr(urllib.request, "urlopen", mixed_urlopen)
     exec(helper, {})
-    assert attempts == 3
+    assert requests == 3
     assert sleeps == [2.0, 6.0]
 
-    # 2. Exhausting all 3 attempts surfaces the real download error.
-    attempts = 0
+    # 2. Persistent HTTP 503 makes exactly 3 requests and 2 sleeps (never 9 requests).
+    requests = 0
     sleeps.clear()
 
-    def always_fails(url, path):
-        nonlocal attempts
-        attempts += 1
-        raise urllib.error.URLError("codeload unreachable")
+    def persistent_503(request, timeout=None):
+        nonlocal requests
+        requests += 1
+        raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, io.BytesIO(b""))
 
-    monkeypatch.setattr(
-        runpy,
-        "run_path",
-        lambda _: {
-            "download": always_fails,
-            "extract_driver_source": lambda selected, path, target: target,
-            "apply_driver_patch": lambda selected, target: None,
-        },
-    )
-    with pytest.raises(urllib.error.URLError, match="codeload unreachable"):
-        exec(helper, {})
-    assert attempts == 3
-    assert sleeps == [2.0, 6.0]
-
-    # 3. Permanent HTTP 404 fails immediately without sleeping or retrying.
-    attempts = 0
-    sleeps.clear()
-
-    def http_404(url, path):
-        nonlocal attempts
-        attempts += 1
-        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-
-    monkeypatch.setattr(
-        runpy,
-        "run_path",
-        lambda _: {
-            "download": http_404,
-            "extract_driver_source": lambda selected, path, target: target,
-            "apply_driver_patch": lambda selected, target: None,
-        },
-    )
+    monkeypatch.setattr(urllib.request, "urlopen", persistent_503)
     with pytest.raises(urllib.error.HTTPError):
         exec(helper, {})
-    assert attempts == 1
+    assert requests == 3
+    assert sleeps == [2.0, 6.0]
+
+    # 3. Persistent truncated archive makes exactly 3 requests and raises ValueError.
+    requests = 0
+    sleeps.clear()
+
+    def persistent_truncated(request, timeout=None):
+        nonlocal requests
+        requests += 1
+        return _FakeResponse(b"truncated")
+
+    monkeypatch.setattr(urllib.request, "urlopen", persistent_truncated)
+    with pytest.raises(ValueError, match="downloaded source archive hash"):
+        exec(helper, {})
+    assert requests == 3
+    assert sleeps == [2.0, 6.0]
+
+    # 4. Permanent HTTP 404 makes exactly 1 request and 0 sleeps.
+    requests = 0
+    sleeps.clear()
+
+    def http_404(request, timeout=None):
+        nonlocal requests
+        requests += 1
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "urlopen", http_404)
+    with pytest.raises(urllib.error.HTTPError):
+        exec(helper, {})
+    assert requests == 1
     assert sleeps == []
 
 
@@ -253,12 +268,8 @@ def test_production_capture_is_a_required_parallel_windows_job():
     downloads = [step["with"] for step in driver_job()["steps"] if step.get("uses", "").startswith("actions/download-artifact@")]
     assert downloads == [
         {
-            "pattern": "windows-driver-leg-debug-${{ github.sha }}-${{ github.run_id }}-*",
-            "path": "${{ runner.temp }}/incoming/debug",
-        },
-        {
-            "pattern": "windows-driver-leg-release-${{ github.sha }}-${{ github.run_id }}-*",
-            "path": "${{ runner.temp }}/incoming/release",
+            "pattern": "windows-driver-leg-*-${{ github.sha }}-${{ github.run_id }}-*",
+            "path": "${{ runner.temp }}/incoming",
         },
     ]
     workflow = yaml.safe_load((ROOT / ".github/workflows/windows-driver.yml").read_text())
@@ -289,10 +300,11 @@ def test_driver_workflow_receives_actionlint_validation():
 
 
 @pytest.mark.parametrize('fault', [
-    None, 'cross-attempt-rerun', 'missing-leg', 'sha', 'run', 'attempt', 'attempt-dir-mismatch',
-    'future-attempt', 'newest-attempt-failed', 'stray-dir', 'source', 'duplicate', 'missing-case',
-    'missing-refusal', 'missing-verdict', 'failed-refusal', 'exe', 'capture', 'changed-receipt',
-    'dc-patch', 'dc-missing', 'dc-unverified', 'dc-policy', 'dc-snapshot', 'dc-wire',
+    None, 'cross-attempt-rerun', 'missing-leg', 'single-flattened', 'sha', 'run', 'attempt',
+    'attempt-dir-mismatch', 'future-attempt', 'newest-attempt-failed', 'stray-dir', 'source',
+    'duplicate', 'missing-case', 'missing-refusal', 'missing-verdict', 'failed-refusal',
+    'exe', 'capture', 'changed-receipt', 'dc-patch', 'dc-missing', 'dc-unverified',
+    'dc-policy', 'dc-snapshot', 'dc-wire',
 ])
 def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault):
     binder = runpy.run_path(str(ROOT / 'desktop/scripts/windows_driver_evidence.py'))
@@ -303,8 +315,8 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
     incoming = tmp_path / 'incoming'
     debug_attempt = '3' if fault == 'future-attempt' else '2'
     release_attempt = '1' if fault == 'cross-attempt-rerun' else '2'
-    debug_dir = incoming / 'debug' / f'windows-driver-leg-debug-{sha}-{run_id}-{debug_attempt}'
-    release_dir = incoming / 'release' / f'windows-driver-leg-release-{sha}-{run_id}-{release_attempt}'
+    debug_dir = incoming / f'windows-driver-leg-debug-{sha}-{run_id}-{debug_attempt}'
+    release_dir = incoming / f'windows-driver-leg-release-{sha}-{run_id}-{release_attempt}'
     debug, release = debug_dir / rootname, release_dir / rootname
     debug.mkdir(parents=True)
     transport = release / 'logs/refusal-transport'
@@ -362,29 +374,35 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
         write(root / 'leg.json', stamp)
     if fault == 'cross-attempt-rerun':
         # Attempt 1 debug failed (no leg.json) while attempt 1 release passed; attempt 2 debug passed.
-        failed_debug = incoming / 'debug' / f'windows-driver-leg-debug-{sha}-{run_id}-1' / rootname
+        failed_debug = incoming / f'windows-driver-leg-debug-{sha}-{run_id}-1' / rootname
         (failed_debug / 'logs').mkdir(parents=True)
         (failed_debug / 'logs/fatal.txt').write_text('attempt 1 transient setup failure')
     if fault == 'newest-attempt-failed':
         # Attempt 1 debug passed, then attempt 2 debug failed (no leg.json): must NOT fall back to attempt 1.
-        older_debug_dir = incoming / 'debug' / f'windows-driver-leg-debug-{sha}-{run_id}-1'
+        older_debug_dir = incoming / f'windows-driver-leg-debug-{sha}-{run_id}-1'
         shutil.copytree(debug_dir, older_debug_dir)
         old_root = older_debug_dir / rootname
         write(old_root / 'leg.json', binder['stamp'](old_root, 'debug', {**identity, 'attempt': '1'}))
         (debug / 'leg.json').unlink()
     if fault == 'stray-dir':
-        (incoming / 'debug' / f'windows-driver-leg-debug-{"c" * 40}-{run_id}-2').mkdir(parents=True)
+        (incoming / f'windows-driver-leg-debug-{"c" * 40}-{run_id}-2').mkdir(parents=True)
+    if fault == 'single-flattened':
+        # Simulates actions/download-artifact flattening directly into incoming/ when only one artifact matched.
+        shutil.rmtree(debug_dir)
+        shutil.move(str(release), str(incoming / rootname))
+        shutil.rmtree(release_dir)
     if fault == 'changed-receipt':
         junit(debug / 'junit-case0.xml', 'changed')
     if fault == 'missing-leg':
         shutil.rmtree(debug_dir)
     if fault and fault != 'cross-attempt-rerun':
         reasons = {
-            'missing-leg': 'Missing debug leg artifact', 'sha': 'leg identity', 'run': 'leg identity',
+            'missing-leg': 'Missing debug leg artifact', 'single-flattened': 'Unexpected leg artifact name',
+            'sha': 'leg identity', 'run': 'leg identity',
             'attempt': 'leg identity', 'attempt-dir-mismatch': 'leg identity',
             'future-attempt': 'Out-of-range debug leg attempt',
             'newest-attempt-failed': 'leg.json',
-            'stray-dir': 'Unexpected debug leg artifact name',
+            'stray-dir': 'Unexpected leg artifact name',
             'source': 'source or ordinary-user profile', 'duplicate': 'Duplicate native receipt',
             'missing-case': 'Missing or extra native receipts', 'missing-refusal': 'junit.xml',
             'missing-verdict': 'verdict.json', 'failed-refusal': 'source refusal verdict',

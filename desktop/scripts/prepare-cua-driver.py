@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -289,7 +290,11 @@ def verify_managed_policy_surface(
         raise ValueError("managed Computer Use policy does not match the pinned tool snapshot")
 
 
-def download(url: str, target: Path) -> None:
+class _ArchiveDigestMismatch(http.client.IncompleteRead):
+    """Signals a truncated/corrupted download so retry_urlopen shares its 3-attempt budget."""
+
+
+def download(url: str, target: Path, *, expected_sha256: str | None = None) -> None:
     request = urllib.request.Request(
         url,
         headers={"User-Agent": "avibe-desktop-cua-driver-builder/1"},
@@ -301,12 +306,17 @@ def download(url: str, target: Path) -> None:
         try:
             with target.open("wb") as output:
                 shutil.copyfileobj(response, output)
+            if expected_sha256 is not None and digest(target) != expected_sha256:
+                raise _ArchiveDigestMismatch(b"")
         except Exception:
             target.unlink(missing_ok=True)
             raise
 
     retry_urlopen = run_path(str(ROOT.parent / "scripts" / "release_asset_download.py"))["retry_urlopen"]
-    retry_urlopen(request, write_stream, timeout=120)
+    try:
+        retry_urlopen(request, write_stream, timeout=120)
+    except _ArchiveDigestMismatch as exc:
+        raise ValueError("downloaded source archive hash does not match sources.json") from exc
 
 
 def extract_driver_source(manifest: dict, archive_path: Path, destination: Path) -> Path:

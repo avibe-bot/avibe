@@ -267,7 +267,7 @@ function Invoke-CargoJson(
 
 $pythonHelper = @'
 from __future__ import annotations
-import copy, hashlib, json, runpy, sys, time, urllib.error
+import copy, hashlib, inspect, json, runpy, sys
 from pathlib import Path
 
 prepare_path, manifest_path, patch1_path, patch2_path, patch7_path, archive_path, source_destination = map(Path, sys.argv[1:])
@@ -295,26 +295,13 @@ if digest(patch2_path) != windows_patches.get('patches/0002-windows-security-bou
     raise ValueError('0002 patch hash does not match sources.json')
 if digest(patch7_path) != windows_patches.get('patches/0007-windows-desktop-control.patch'):
     raise ValueError('0007 patch hash does not match sources.json')
-retry_delays = (2.0, 6.0)
-for fetch_attempt in range(len(retry_delays) + 1):
-    try:
-        archive_path.unlink(missing_ok=True)
-        module['download'](source['url'], archive_path)
-        if digest(archive_path) != source.get('sha256'):
-            raise ValueError('downloaded source archive hash does not match sources.json')
-        break
-    except Exception as exc:
-        archive_path.unlink(missing_ok=True)
-        non_retryable_http = isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429
-        if non_retryable_http or fetch_attempt == len(retry_delays):
-            raise
-        delay = retry_delays[fetch_attempt]
-        print(
-            f'source archive fetch retry {fetch_attempt + 1}/{len(retry_delays)}: {type(exc).__name__}: {exc}',
-            file=sys.stderr,
-            flush=True,
-        )
-        time.sleep(delay)
+download_fn = module['download']
+if 'expected_sha256' in inspect.signature(download_fn).parameters:
+    download_fn(source['url'], archive_path, expected_sha256=source.get('sha256'))
+else:
+    download_fn(source['url'], archive_path)
+if digest(archive_path) != source.get('sha256'):
+    raise ValueError('downloaded source archive hash does not match sources.json')
 custom2 = copy.deepcopy(manifest)
 custom2['driver']['patch'] = copy.deepcopy(custom2['driver']['patch'])
 custom2['driver']['patch']['file'] = 'patches/0002-windows-security-boundary.patch'
