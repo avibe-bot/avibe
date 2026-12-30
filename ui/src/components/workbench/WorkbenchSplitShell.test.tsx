@@ -477,4 +477,83 @@ describe('WorkbenchSplitShell', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps pending detail anchoring alive when listAnchor resolves from letter id to thread id before the detail loads', async () => {
+    function Harness() {
+      const [listLoaded, setListLoaded] = useState(false);
+      const [detailLoaded, setDetailLoaded] = useState(false);
+      return (
+        <>
+          <button type="button" data-testid="load-list" onClick={() => setListLoaded(true)}>
+            Load list
+          </button>
+          <button type="button" data-testid="load-detail" onClick={() => setDetailLoaded(true)}>
+            Load detail
+          </button>
+          <WorkbenchSplitShell
+            splitAt="md"
+            columns="mail"
+            maxWidth="6xl"
+            isSplit
+            header={<h1>Mail</h1>}
+            list={listLoaded ? <div data-thread="t_42">Thread 42</div> : <div>Loading list…</div>}
+            detail={
+              detailLoaded ? (
+                <div>
+                  <div data-letter="l_older">Older</div>
+                  <div data-letter="l_newest">Newest</div>
+                </div>
+              ) : (
+                <div>Loading thread…</div>
+              )
+            }
+            detailOpen
+            historyKey="deep-list-first-k1"
+            detailKey="l_newest"
+            detailAnchor={{ attr: 'data-letter', value: 'l_newest' }}
+            listAnchor={{ attr: 'data-thread', value: listLoaded ? 't_42' : 'l_newest' }}
+          />
+        </>
+      );
+    }
+
+    const { getByTestId } = render(<Harness />);
+    const listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    setScrollMetrics(listEl, { clientHeight: 400, scrollHeight: 1600, top: 100 });
+    setScrollMetrics(detailEl, { clientHeight: 400, scrollHeight: 1600, top: 100 });
+
+    const origGetBounding = Element.prototype.getBoundingClientRect;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === listEl || this === detailEl) {
+        return { top: 100, bottom: 500, left: 0, right: 400, width: 400, height: 400, x: 0, y: 100, toJSON: () => ({}) };
+      }
+      if (this.getAttribute('data-thread') === 't_42') {
+        return { top: 760, bottom: 820, left: 0, right: 400, width: 400, height: 60, x: 0, y: 760, toJSON: () => ({}) };
+      }
+      if (this.getAttribute('data-letter') === 'l_newest') {
+        return { top: 920, bottom: 1080, left: 420, right: 900, width: 480, height: 160, x: 420, y: 920, toJSON: () => ({}) };
+      }
+      return origGetBounding.call(this);
+    });
+
+    try {
+      // List finishes first and swaps listAnchor from letter id -> thread id.
+      await act(async () => {
+        fireEvent.click(getByTestId('load-list'));
+        await Promise.resolve();
+      });
+      // Row t_42 (bottom 820 vs visibleBottom 492) scrolls into view in listEl.
+      expect(listEl.scrollTop).toBe(328);
+
+      // Detail finishes afterwards: pending detail anchor MUST still run!
+      await act(async () => {
+        fireEvent.click(getByTestId('load-detail'));
+        await Promise.resolve();
+      });
+      expect(detailEl.scrollTop).toBe(808);
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });

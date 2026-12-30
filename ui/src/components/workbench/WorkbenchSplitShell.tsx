@@ -225,7 +225,9 @@ export function WorkbenchSplitShell({
   const prevListScopeKeyRef = useRef<string | null | undefined>(undefined);
   const restoringListRef = useRef(false);
   const restoringDetailRef = useRef(false);
+  const popRestoredRef = useRef(false);
   const listAnchoredOnceRef = useRef(false);
+  const prevListAnchorScopeRef = useRef<string | null | undefined>(undefined);
 
   const detailAnchorAttr = detailAnchor?.attr ?? null;
   const detailAnchorValue = detailAnchor?.value ?? null;
@@ -368,6 +370,7 @@ export function WorkbenchSplitShell({
 
     // 1. Browser Back / Forward (`POP`) with a saved snapshot: restore BOTH columns.
     const saved = isPop && historyKey ? readSplitScroll(historyKey) : undefined;
+    popRestoredRef.current = saved !== undefined;
     if (saved !== undefined) {
       // Apply zero offsets once up front so subsequent observer callbacks while the
       // sibling pane finishes loading never undo manual scrolling on a 0-offset pane.
@@ -477,92 +480,6 @@ export function WorkbenchSplitShell({
         lastUsedPaneRef.current = 'detail';
       }
 
-      // Deep-link anchor inside the detail pane (e.g. `?open=<olderLetterId>`):
-      // stay pending while sequential fetches load the thread, cancelling only once
-      // anchored, on user interaction, or on navigation/unmount.
-      if (detailAnchorAttr && detailAnchorValue && detailEl && (isFirstRun || detailChanged)) {
-        const anchor: SplitAnchorTarget = { attr: detailAnchorAttr, value: detailAnchorValue };
-        let stopped = false;
-        const tryAnchor = () => {
-          if (stopped) return;
-          if (detailEl.scrollTop > 0) {
-            stop();
-            return;
-          }
-          const target = findAnchorElement(detailEl, anchor);
-          if (!target) return;
-          if (scrollChildIntoPane(detailEl, target, 'head')) {
-            stop();
-          }
-        };
-        const stop = () => {
-          stopped = true;
-          observer?.disconnect();
-          mutation?.disconnect();
-        };
-        const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(tryAnchor);
-        const mutation = typeof MutationObserver === 'undefined' ? null : new MutationObserver(tryAnchor);
-        observer?.observe(detailEl);
-        mutation?.observe(detailEl, { childList: true, subtree: true });
-        tryAnchor();
-        const frame = requestAnimationFrame(tryAnchor);
-        for (const evt of USER_INTERRUPT_EVENTS) {
-          detailEl.addEventListener(evt, stop, { passive: true, capture: true });
-        }
-        cleanups.push(() => {
-          stopped = true;
-          cancelAnimationFrame(frame);
-          observer?.disconnect();
-          mutation?.disconnect();
-          for (const evt of USER_INTERRUPT_EVENTS) {
-            detailEl.removeEventListener(evt, stop, true);
-          }
-        });
-      }
-
-      // Initial deep-link anchor inside the left list (e.g. arriving directly at `?view=mail&open=<id>`):
-      // stay pending until rows load, cancelling on first user interaction or navigation.
-      if (listAnchorAttr && listAnchorValue && !listAnchoredOnceRef.current && listEl.scrollTop === 0) {
-        const anchor: SplitAnchorTarget = { attr: listAnchorAttr, value: listAnchorValue };
-        let stopped = false;
-        const tryListAnchor = () => {
-          if (stopped) return;
-          if (listEl.scrollTop > 0) {
-            stop();
-            return;
-          }
-          const target = findAnchorElement(listEl, anchor);
-          if (!target) return;
-          if (scrollChildIntoPane(listEl, target, 'nearest')) {
-            listAnchoredOnceRef.current = true;
-            stop();
-          }
-        };
-        const stop = () => {
-          stopped = true;
-          observer?.disconnect();
-          mutation?.disconnect();
-        };
-        const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(tryListAnchor);
-        const mutation = typeof MutationObserver === 'undefined' ? null : new MutationObserver(tryListAnchor);
-        observer?.observe(listEl);
-        mutation?.observe(listEl, { childList: true, subtree: true });
-        tryListAnchor();
-        const frame = requestAnimationFrame(tryListAnchor);
-        for (const evt of USER_INTERRUPT_EVENTS) {
-          listEl.addEventListener(evt, stop, { passive: true, capture: true });
-        }
-        cleanups.push(() => {
-          stopped = true;
-          cancelAnimationFrame(frame);
-          observer?.disconnect();
-          mutation?.disconnect();
-          for (const evt of USER_INTERRUPT_EVENTS) {
-            listEl.removeEventListener(evt, stop, true);
-          }
-        });
-      }
-
       if (historyKey) {
         rememberSplitScroll(historyKey, {
           listTop: listEl.scrollTop,
@@ -581,12 +498,114 @@ export function WorkbenchSplitShell({
     isPop,
     detailKey,
     listScopeKey,
-    detailAnchorAttr,
-    detailAnchorValue,
-    listAnchorAttr,
-    listAnchorValue,
     hasDetailPane,
   ]);
+
+  // Deep-link anchor inside the detail pane (e.g. `?open=<olderLetterId>`):
+  // independent of `listAnchor` so resolving the thread row id in the list never
+  // cancels a pending detail-anchor wait while sequential fetches load the thread.
+  useLayoutEffect(() => {
+    if (!isSplitActive() || popRestoredRef.current) return undefined;
+    if (!detailAnchorAttr || !detailAnchorValue) return undefined;
+    const detailEl = detailScrollRef.current;
+    if (!detailEl) return undefined;
+
+    const anchor: SplitAnchorTarget = { attr: detailAnchorAttr, value: detailAnchorValue };
+    let stopped = false;
+    let frame = 0;
+
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      mutation?.disconnect();
+      for (const evt of USER_INTERRUPT_EVENTS) {
+        detailEl.removeEventListener(evt, stop, true);
+      }
+    };
+
+    const tryAnchor = () => {
+      if (stopped) return;
+      if (detailEl.scrollTop > 0) {
+        stop();
+        return;
+      }
+      const target = findAnchorElement(detailEl, anchor);
+      if (!target) return;
+      if (scrollChildIntoPane(detailEl, target, 'head')) {
+        stop();
+      }
+    };
+
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(tryAnchor);
+    const mutation = typeof MutationObserver === 'undefined' ? null : new MutationObserver(tryAnchor);
+    tryAnchor();
+    if (stopped) return undefined;
+
+    observer?.observe(detailEl);
+    mutation?.observe(detailEl, { childList: true, subtree: true });
+    frame = requestAnimationFrame(tryAnchor);
+    for (const evt of USER_INTERRUPT_EVENTS) {
+      detailEl.addEventListener(evt, stop, { passive: true, capture: true });
+    }
+    return stop;
+  }, [isSplitActive, historyKey, isPop, detailKey, detailAnchorAttr, detailAnchorValue, hasDetailPane]);
+
+  // Initial deep-link anchor inside the left list (e.g. arriving directly at `?view=mail&open=<id>`):
+  // independent of detail loading, bringing the highlighted row into view once if below the fold.
+  useLayoutEffect(() => {
+    if (prevListAnchorScopeRef.current !== listScopeKey) {
+      prevListAnchorScopeRef.current = listScopeKey;
+      listAnchoredOnceRef.current = false;
+    }
+    if (!isSplitActive() || popRestoredRef.current) return undefined;
+    if (!listAnchorAttr || !listAnchorValue || listAnchoredOnceRef.current) return undefined;
+    const listEl = listScrollRef.current;
+    if (!listEl || listEl.scrollTop > 0) return undefined;
+
+    const anchor: SplitAnchorTarget = { attr: listAnchorAttr, value: listAnchorValue };
+    let stopped = false;
+    let frame = 0;
+
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      mutation?.disconnect();
+      for (const evt of USER_INTERRUPT_EVENTS) {
+        listEl.removeEventListener(evt, stop, true);
+      }
+    };
+
+    const tryListAnchor = () => {
+      if (stopped) return;
+      if (listEl.scrollTop > 0) {
+        stop();
+        return;
+      }
+      const target = findAnchorElement(listEl, anchor);
+      if (!target) return;
+      if (scrollChildIntoPane(listEl, target, 'nearest')) {
+        listAnchoredOnceRef.current = true;
+        stop();
+      }
+    };
+
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(tryListAnchor);
+    const mutation = typeof MutationObserver === 'undefined' ? null : new MutationObserver(tryListAnchor);
+    tryListAnchor();
+    if (stopped) return undefined;
+
+    observer?.observe(listEl);
+    mutation?.observe(listEl, { childList: true, subtree: true });
+    frame = requestAnimationFrame(tryListAnchor);
+    for (const evt of USER_INTERRUPT_EVENTS) {
+      listEl.addEventListener(evt, stop, { passive: true, capture: true });
+    }
+    return stop;
+  }, [isSplitActive, historyKey, isPop, listScopeKey, listAnchorAttr, listAnchorValue]);
 
   // Forward wheel events over the pinned page header and pinned left list header to
   // the scroll column directly beneath the cursor. The scroll columns themselves have
