@@ -5,7 +5,7 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_comes_down, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
+from core import mail, mail_comes_down, mail_enclosed, mail_failures, mail_fetch, mail_files, mail_friends, mail_names, mail_outside, mail_own, mail_people
 from core.mail_friends import contacts
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
@@ -503,15 +503,15 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
                 UNION ALL SELECT value FROM json_each(:unseen)
                 UNION ALL SELECT id FROM mail_letters WHERE from_bot=:sender AND date>:week AND route='outgoing'
             """).bindparams(relay=(now - timedelta(days=21)).isoformat(), week=(now - timedelta(days=7)).isoformat(),
-                            unseen=json.dumps(pending), sender=bot)), o.state != "taken", o.reason.is_distinct_from("taken_back"))
+                            unseen=json.dumps(pending), sender=bot)), (o.state != "taken") | mail_enclosed.unfetched(c), o.reason.is_distinct_from("taken_back"))
     query = query.add_columns(_answered(incoming))
     if incoming:
         query = query.add_columns(c.read_at, c.quiet, c.stranger)
     else:
         query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, o.stranger, numbers.c.ended_at,
-                                  select(mail_sending.c.reason).where(mail_sending.c.row_id == c.id).scalar_subquery().label("why"))
+                                  select(mail_sending.c.reason).where(mail_sending.c.row_id == c.id).scalar_subquery().label("why"), mail_enclosed.told(c).label("told"))
     if words:
-        query = query.add_columns(case((c.read_at.is_not(None), c.body)).label("body") if incoming else c.body)
+        query = query.add_columns(case((c.read_at.is_not(None), mail_enclosed.words(c))).label("body") if incoming else mail_enclosed.words(c).label("body"))
     debts = {}
     for row in conn.execute(query):
         reason = None
@@ -536,7 +536,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         if reason:
             item["reason"] = reason
         if not incoming and notice:
-            debts[row.number] = (row.id, row.reason, row.ended_at)
+            debts[row.number] = (row.id, row.reason, row.ended_at, row.told)
         if row.stranger:
             item["stranger"] = row.stranger
         priority = (not row.quiet, not row.stranger) if incoming else not history and notice
@@ -546,12 +546,15 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
     shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked", "junk")}
     owed.extend(debts[n] for n in shown if n in debts)
     if shown:
-        bodies = select(numbers.c.number, c.body).join_from(numbers, letters, c.id == numbers.c.row_id)
+        bodies = select(numbers.c.number, c.id, c.body, c.enclosed).join_from(numbers, letters, c.id == numbers.c.row_id)
         if incoming:
             bodies = bodies.where(c.read_at.is_not(None))
-        for n, body in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
-            if body:
+        for n, uid, body, enclosed in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
+            if body := mail_enclosed.beginning(body, enclosed):
                 shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
+            if enclosed and not incoming:  # How far its files are and what they wait for, or which of them nobody fetched.
+                facts = json.loads(enclosed)
+                shown[n].update(mail_comes_down.way(conn, uid), **(dict(unfetched=[facts["files"][at]["name"] for at in facts["unfetched"]]) if "unfetched" in facts else {}))
     return _ordered(result)
 
 
@@ -588,9 +591,10 @@ def settle(engine, sid, bot, owed):
             rows = conn.exec_driver_sql("""
                 SELECT o.row_id FROM json_each(?) AS seen
                 JOIN mail_outbox o ON o.row_id=json_extract(seen.value,'$[0]')
-                JOIN mail_numbers n ON n.row_id=o.row_id JOIN mail_letters l ON l.id=o.row_id
-                WHERE l.from_bot=? AND l.route='outgoing' AND o.state='failed'
-                  AND o.reason IS json_extract(seen.value,'$[1]') AND n.ended_at IS json_extract(seen.value,'$[2]')
+                JOIN mail_numbers n ON n.row_id=o.row_id JOIN (SELECT id, from_bot, route,
+                    json_extract(CASE WHEN json_valid(enclosed) THEN enclosed END,'$.unfetched') AS told FROM mail_letters) l ON l.id=o.row_id
+                WHERE l.from_bot=? AND l.route='outgoing' AND (o.state='failed' OR l.told IS NOT NULL)
+                  AND o.reason IS json_extract(seen.value,'$[1]') AND n.ended_at IS json_extract(seen.value,'$[2]') AND l.told IS json_extract(seen.value,'$[3]')
             """, (json.dumps(owed), bot)).scalars().all()
             mail_failures.forget(conn, bot, rows, listed=True)
     except SQLAlchemyError:

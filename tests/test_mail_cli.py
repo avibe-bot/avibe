@@ -346,7 +346,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
         ),
         Outcome.KEY_CHANGED: (
             "Not sent: other has a new key. "
-            "Your user has to remove it from the contacts and add it again; then write again."
+            "If your user has not taken it yet, they add the address again in Contacts. Then write again."
         ),
         Outcome.BLOCKED: "Not sent: your user has blocked other since its key changed.",
         Outcome.ASKS: "Not sent yet: your user sees it first and presses Send, or does not.",
@@ -384,7 +384,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
     # Owner log addresses the owner directly; Bot sentences above stay in third person ("Your user...").
     owner_key = (
         "Not sent: other has a new key. "
-        "Remove it from the contacts and add it again; then the letter can be written again."
+        "If you have not taken it yet, add the address again in Contacts. Then the letter can be written again."
     )
     assert mail_cli.outcome_sentence("key_changed", "bob@other.avibe.email", owner=True) == owner_key
     assert mail_cli.outcome_sentence("held", "bob@other.avibe.email", owner=True) == owner_key
@@ -642,7 +642,7 @@ def test_real_exchange_numbered_cli_reply_across_rename_key_change_and_reassigne
     rc, key_err = invoke("Two", "ses_bob", ["send", "alice@one/1"], stdin="after key rotation\n")
     assert rc == 1 and key_err == (
         "Not sent: one-renamed has a new key. "
-        "Your user has to remove it from the contacts and add it again; then write again.\n"
+        "If your user has not taken it yet, they add the address again in Contacts. Then write again.\n"
     )
     assert homes.relay.calls["send"] == calls_before
     assert invoke("Two", "ses_bob", ["outbox", "--all"]) == (0, before_outbox)

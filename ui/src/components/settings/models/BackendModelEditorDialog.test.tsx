@@ -264,7 +264,7 @@ describe('BackendModelEditorDialog', () => {
       const { onCommit } = renderEditor({ backend, model: { ...saved, ...(backend === 'opencode' ? { native_protocol: 'openai_responses' as const } : {}) }, takenIds: new Set([saved.id, 'taken']) });
 
       await rename(user, 'relay-opus-2');
-      const note = screen.getByText(/Agents and Sessions that use this model switch to the new ID/);
+      const note = screen.getByText(/Agents and conversations that use this model switch to the new ID/);
       expect(note.textContent).toContain('An old ID written in a command or script does not change.');
       expect(note.textContent?.includes('A conversation in progress may be interrupted.')).toBe(warns);
       // Every parameter stays; only the ID moves.

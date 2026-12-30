@@ -48,7 +48,7 @@ def test_each_piece_has_its_sum_and_comes_back_as_it_was(home, size):
     assert [mail_sources.read(source, n) for n in range(len(pieces))] == pieces
 
 
-@pytest.mark.parametrize("where", ["state/vibe.sqlite", "config/config.json", "custody/x", "logs/a.log", "memory/a.md", "x", "state/vault/machine.key", "state/mail/other", "state/agent_core/jobs/out.log", "backups/a.zip",
+@pytest.mark.parametrize("where", ["state/vibe.sqlite", "config/config.json", "custody/x", "logs/a.log", "memory/a.md", "x", "state/vault/machine.key", "state/vault/remote-access/machine.key", "state/vault/remote-access/binding.json", "state/mail/other", "state/agent_core/jobs/out.log", "backups/a.zip",
                                    "added-next-year/a.txt"])
 def test_nothing_of_avibes_own_goes(home, where):
     assert _why(_put(home / ".avibe" / where)) == "file_is_ours"

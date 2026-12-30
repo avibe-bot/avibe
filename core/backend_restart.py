@@ -14,6 +14,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, TypeVar
+
+from core.private_fs import take_back
 from modules.agents.catalog import NATIVE_CLI_BACKENDS
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,42 @@ def pending_native_backends(directory: Path) -> set[str]:
     return set(blocked)
 
 
+class NativeLeasePathError(OSError):
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        super().__init__(f"Unsafe native lease path: {path}")
+
+
+def _open_native_lock(path: Path):
+    try:
+        flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        if os.name == "nt" and path.is_symlink():
+            raise NativeLeasePathError(path)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | flags, 0o600)
+            mode = "a+b"
+        except PermissionError:
+            if os.name != "posix":
+                raise
+            # A read-only copy can still be secured and flocked by its owner.
+            fd = os.open(path, os.O_RDONLY | flags)
+            mode = "rb"
+        try:
+            if os.name == "posix":
+                take_back(path, fd=fd)
+            else:
+                # Windows synthesizes 0666, not a POSIX permission mask.
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise NativeLeasePathError(path)
+            return os.fdopen(fd, mode)
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError as exc:
+        raise NativeLeasePathError(path) from exc
+
+
 class NativeCredentialLease:
     """Non-reentrant, cross-process ownership of backend-native credentials.
 
@@ -102,33 +140,16 @@ class NativeCredentialLease:
         if self._handles:
             raise RuntimeError("Native credential lease is not reentrant")
         try:
-            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            directory_stat = self.directory.lstat()
-            if not stat.S_ISDIR(directory_stat.st_mode) or (
-                hasattr(os, "getuid") and directory_stat.st_uid != os.getuid()
-            ):
-                raise OSError("Unsafe native lease directory")
+            try:
+                self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                info = self.directory.lstat()
+            except OSError as exc:
+                raise NativeLeasePathError(self.directory) from exc
+            if not stat.S_ISDIR(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+                raise NativeLeasePathError(self.directory)
             for backend in self.backends:
-                fd = os.open(
-                    self.directory / f"{backend}.lock",
-                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                )
-                handle = os.fdopen(fd, "a+b")
+                handle = _open_native_lock(self.directory / f"{backend}.lock")
                 self._handles.append(handle)
-                info = os.fstat(handle.fileno())
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_nlink != 1
-                    or (hasattr(os, "getuid") and info.st_uid != os.getuid())
-                    # POSIX-only: Windows synthesizes st_mode from file
-                    # attributes, so a writable file always reports 0o666 and the
-                    # 0o600 above cannot change it. Asserting it there would
-                    # reject every lease rather than describe one. The equivalent
-                    # guarantee on Windows is an ACL check, not a mode mask.
-                    or (os.name == "posix" and info.st_mode & 0o077)
-                ):
-                    raise OSError("Unsafe native lease file")
                 if not _try_lock(handle):
                     raise NativeMigrationBlockedError("native_auth_in_progress", (backend,))
             if not recovery:

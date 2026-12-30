@@ -5,6 +5,7 @@
 import { useTranslation } from 'react-i18next';
 
 import { MailProposalCardFrame, MailProposalSettledLine } from '@/components/workbench/letters/MailProposalInChat';
+import { BlockLetterDialogView, type BlockLetterDialogViewProps } from '@/components/workbench/contacts/threads/BlockLetterDialog';
 import { ThreadsPageView, type ThreadsPageViewProps } from '@/components/workbench/contacts/threads/ThreadsPageView';
 import { SendLetterCard, ThreadView } from '@/components/workbench/contacts/threads/ThreadView';
 import {
@@ -297,6 +298,23 @@ const FILES = {
   ],
 } satisfies Record<string, MailThread[]>;
 
+/** A stranger's letter that he may want to block, and to report: an ordinary mail, one from another Avibe, and one
+ *  from a long address under a long name. */
+const pitch = (who: MailParty) =>
+  thread('t_pitch', '三天让你的网站排到第一', WAIBI, [
+    came(who, 18 * MIN, '你好！\n\n我们专做搜索排名，三天见效，不满意退全款。名额只剩两个，今天付定金再减一半。\n\n把你的手机号回给我，客服马上联系你。'),
+  ], { unread: true, box: 'strangers', reason: who.kind === 'stranger' ? 'avibe' : 'outside', deleteOn: ahead(30 * DAY) });
+const PITCHES = {
+  mail: pitch({ kind: 'address', name: '李经理', address: 'li@acme.example', proven: true }),
+  avibe: pitch(QA),
+  long: pitch({
+    kind: 'address',
+    name: '全网搜索排名优化与品牌推广服务中心（官方唯一授权）客户经理李',
+    address: 'li.customer-success.north-region@growth-marketing-services.acme.example',
+    proven: true,
+  }),
+};
+
 /** A thread as the list is told of it. */
 const rowOf = (each: MailThread): MailThreadRow => {
   const { letters } = each;
@@ -345,6 +363,10 @@ export interface ThreadsScene {
   longAddress?: boolean;
   /** A letter with large files more in the week (`t_files`). */
   files?: keyof typeof FILES;
+  /** A stranger's letter more in the week (`t_pitch`). */
+  pitch?: keyof typeof PITCHES;
+  /** The question before he blocks its writer, over the page. */
+  block?: Pick<BlockLetterDialogViewProps, 'who'> & Partial<BlockLetterDialogViewProps>;
 }
 
 const noop = () => undefined;
@@ -359,8 +381,9 @@ function listOf(which: ThreadsCase, week: MailThread[]): MailThreadRow[] {
 }
 
 /** The week, with the letter to the editor as a scene wants it. */
-function weekOf({ state, why, lookalike, froms, longAddress, files }: ThreadsScene): MailThread[] {
+function weekOf({ state, why, lookalike, froms, longAddress, files, pitch: writer }: ThreadsScene): MailThread[] {
   if (files) return [...FILES[files], ...THREADS];
+  if (writer) return [PITCHES[writer], ...THREADS];
   if (longAddress) {
     const long = (who: MailParty): MailParty => ({ ...who, address: 'li.gong.accounts-receivable@acme-pay-settlement.example' });
     return THREADS.map((each) => (each.id !== 't_posing' ? each : { ...each, letters: each.letters.map((one) => ({ ...one, who: long(one.who) })) }));
@@ -436,16 +459,29 @@ function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPag
   };
 }
 
+const blockDialog = ({ block }: ThreadsScene) =>
+  block ? <BlockLetterDialogView open step="ask" report={false} onReport={noop} onConfirm={noop} onClose={noop} {...block} /> : null;
+
 /** Mail on a phone: the list, or the thread that was opened from it. */
 export function ThreadsPhoneScene(scene: ThreadsScene) {
   const { t } = useTranslation();
-  return <ThreadsPageView {...propsOf(scene, true, t('contacts.mail.title'))} />;
+  return (
+    <>
+      <ThreadsPageView {...propsOf(scene, true, t('contacts.mail.title'))} />
+      {blockDialog(scene)}
+    </>
+  );
 }
 
 /** Mail in the window: the list on the left at one width, and the open thread on the right. */
 export function ThreadsDeskScene(scene: ThreadsScene) {
   const { t } = useTranslation();
-  return <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false, t('contacts.mail.title'))} />} />;
+  return (
+    <>
+      <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false, t('contacts.mail.title'))} />} />
+      {blockDialog(scene)}
+    </>
+  );
 }
 
 /** The letters that wait, as cards in the partner's chat: one that answers a letter, one long, one he declined. */

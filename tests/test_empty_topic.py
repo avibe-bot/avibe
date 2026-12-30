@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 
-from storage import empty_topic, message_deliveries, projects_service, topic_list_setting
+from storage import empty_topic, message_deliveries, projects_service
 from storage.db import get_cached_sqlite_engine
 from tests.test_core_services_sessions import isolated_state  # noqa: F401
 from tests.test_member_management_parity import management_http  # noqa: F401
@@ -25,7 +25,6 @@ def _enable_topics_and_project(tmp_path):
     finally:
         agent_store.close()
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         workdir = tmp_path / "proj"
         workdir.mkdir(exist_ok=True)
         project = projects_service.create_project(conn, str(workdir))
@@ -543,7 +542,6 @@ def test_round2_roster_show_ensure_sse_fallback_project_default_archive_and_patc
             raise RuntimeError("db busy")
 
     with monkeypatch.context() as mp:
-        mp.setattr("storage.topic_list_setting.events_enabled", lambda _eng: True)
         mp.setattr(ui_server, "_projects_engine", lambda: _FailingEngine())
         raw_frame = json.dumps(
             {

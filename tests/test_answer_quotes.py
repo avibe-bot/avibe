@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from storage import messages_service, topic_list_setting
+from storage import messages_service
 from storage.db import get_cached_sqlite_engine
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.two_rooms import begin, room, step, wait_here  # noqa: F401
@@ -14,8 +14,6 @@ ANA = "ses_main"
 @pytest.fixture
 def chat(partner, management_http, room):  # noqa: F811
     engine = get_cached_sqlite_engine()
-    with engine.begin() as conn:  # A partner speaks for itself where topics are on.
-        topic_list_setting.update_settings(conn, {"enabled": True})
     return engine, room(ANA)
 
 

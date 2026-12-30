@@ -13,7 +13,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from core import mail, mail_enclosed, mail_files, mail_friends, mail_html, mail_own, mail_paths, mail_sources
@@ -186,7 +186,7 @@ def programs(conn, uid: str, names) -> list[str]:
 def keep(conn, scope: dict, parcel: Parcel, now: datetime) -> None:
     """In the transaction that writes the letter."""
     files = [dict(asdict(source), name=name) for name, source in zip(parcel.names, parcel.sources)]
-    mail_friends._put(conn, scope, KIND, parcel.uid, dict(files=files, until=(now + TRIED_FOR).isoformat(), gone=0, tries=0, why=None), now, due=now)
+    mail_friends._put(conn, scope, KIND, parcel.uid, dict(files=files, until=(now + TRIED_FOR).isoformat(), gone=0, tries=0, why=None, moved=now.isoformat()), now, due=now)
     mail_friends.changed(conn)
 
 
@@ -205,7 +205,7 @@ def next_state(conn, scope: dict, uid: str, now: datetime) -> str:
     said = payload(conn, scope, uid)
     if said is None:
         return "waiting"
-    save(conn, scope, uid, dict(said, until=(now + TRIED_FOR).isoformat()), now)
+    save(conn, scope, uid, dict(said, until=(now + TRIED_FOR).isoformat(), moved=now.isoformat()), now)
     return STATE
 
 
@@ -227,6 +227,29 @@ def rows(conn, scope: dict) -> list[Row]:
 
 
 def orphans(scope: dict):
-    """Its files are not known here any more: an older version has cleared them away, or a reset has."""
-    return select(outbox.c.row_id).filter_by(**scope, state=STATE).where(~select(work.c.id).where(
-        work.c.kind == KIND, work.c.slot == outbox.c.row_id, work.c.due_at.is_not(None), *(work.c[key] == value for key, value in scope.items())).exists())
+    """Its files are not known here any more: an older version has cleared them away. Or it was unpaired under one that does not know this state, and left it
+    standing without a pairing."""
+    known = select(work.c.id).where(work.c.kind == KIND, work.c.slot == outbox.c.row_id, work.c.due_at.is_not(None), *(work.c[key] == value for key, value in scope.items()))
+    return select(outbox.c.row_id).where(outbox.c.state == STATE, outbox.c.backend_origin.is_(None) | and_(*(outbox.c[key] == value for key, value in scope.items()), ~known.exists()))
+
+
+#: Why a letter with files did not go, where it was for the files.
+ENDED = frozenset({"file_changed", "file_is_ours", "takes_no_files", "files_full", "files_missing", "not_up"})
+
+
+def still(moved: str | None) -> bool:
+    """Whether nothing has moved for five minutes. Asked where it is shown: without a line, asleep or before a Keychain that asks no lane runs that could say so."""
+    return moved is not None and mail._now() - datetime.fromisoformat(moved) > timedelta(minutes=5)
+
+
+def standing(conn, uid: str, size: int) -> dict:
+    """For the page of a letter of ours that names files of so many bytes: how far they are, or why it did not go. Nothing once it has left."""
+    row = conn.execute(select(outbox.c.state, outbox.c.reason, work.c.payload_json).select_from(outbox.outerjoin(
+        work, (work.c.slot == outbox.c.row_id) & (work.c.kind == KIND))).where(outbox.c.row_id == uid)).first()
+    if not row or row.state != STATE and not (row.state == "failed" and row.reason in ENDED):
+        return {}
+    said = json.loads(row.payload_json or "{}")
+    why, ended = said.get("why") or {}, row.state != STATE
+    word = row.reason if ended else why.get("word") or ("not_now" if still(said.get("moved")) else None)
+    return dict(up=dict(gone=said.get("gone", 0), size=size, why=word, name=why.get("name"),
+                        until=None if ended else said.get("until"), **(dict(ended=True) if ended else {})))

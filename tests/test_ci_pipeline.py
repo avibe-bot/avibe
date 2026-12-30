@@ -622,6 +622,7 @@ def test_ios_ancestor_opt_in_is_confined_to_trusted_publishers() -> None:
     ("publish.yml", "publish-avibe-os", "pypa/gh-action-pypi-publish@"),
     ("publish.yml", "publish-vibe-remote", "pypa/gh-action-pypi-publish@"),
     ("desktop-release.yml", "stage-macos", "desktop_release.py stage"),
+    ("desktop-release.yml", "stage-rc-macos", "desktop_release.py stage"),
     ("desktop-release.yml", "stage-desktop", "desktop_release.py stage"),
     ("desktop-release.yml", "announce-stable", "github_release.py announce"),
 ])

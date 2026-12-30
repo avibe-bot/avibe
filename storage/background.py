@@ -38,6 +38,7 @@ from config import paths
 from config.json_time import (
     json_dumps as _json_dumps,
     json_loads as _json_loads,
+    parse_iso_datetime,
     utc_now_iso as _utc_now_iso,
 )
 from config.platform_registry import PLATFORM_REGISTRY
@@ -373,7 +374,7 @@ def resolve_run_at(run_at: str, timezone_name: Optional[str]) -> datetime:
     """
 
     tz = ZoneInfo(timezone_name or "UTC")
-    instant = datetime.fromisoformat(run_at)
+    instant = parse_iso_datetime(run_at)
     return instant.replace(tzinfo=tz) if instant.tzinfo is None else instant.astimezone(tz)
 
 

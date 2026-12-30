@@ -4,7 +4,6 @@ import { Folder } from 'lucide-react';
 import type { MessageSearchMatch, MessageSearchSession } from '../../../context/ApiContext';
 import { useBots } from '../../../context/BotsContext';
 import { isPartnerTopicId } from '../../../lib/partnerTopicId';
-import { useTopicListEnabled } from '../../../lib/topicList/useTopicListEnabled';
 import { Badge } from '../../ui/badge';
 import { BotFace } from '../bots/BotFace';
 import { SearchResultRow } from './SearchResultRow';
@@ -30,7 +29,6 @@ export const SearchResultGroup: React.FC<SearchResultGroupProps> = ({
   const { t } = useTranslation();
   const { botForHandle, displayName, listed: botsListed } = useBots();
   // A topic may stand in no project: no folder then, and no dash for a name.
-  const topics = useTopicListEnabled();
   const projectName = session.project_name?.trim() || session.project_id?.trim() || null;
   const partnerHandle = session.partner?.trim() || null;
   const partnerBot = partnerHandle ? botForHandle(partnerHandle) : undefined;
@@ -42,7 +40,7 @@ export const SearchResultGroup: React.FC<SearchResultGroupProps> = ({
     ? (projectName ? t('archived.partnerInProject', { partner: partnerName, project: projectName }) : partnerName)
     : partnerHandle && botsListed
       ? null
-      : (projectName || (topics ? null : '—'));
+      : projectName;
   const sessionLabel = session.title || session.session_id;
 
   return (

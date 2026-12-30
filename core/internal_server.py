@@ -1115,7 +1115,7 @@ def create_app(
         if isinstance(health, PlatformCredentialHealth):
             from vibe.system_secrets import controller_health
             payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
-            payload['remote_restart_proof'] = True
+            payload['remote_restart_proof'] = True  # Read by the command line of 3.3.0.
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
@@ -1136,11 +1136,19 @@ def create_app(
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
 
-    @app.post('/internal/restart/readiness')
-    async def _restart_readiness(request: Request) -> dict:
-        generation = (await _safe_json(request)).get('generation')
-        ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
-        return {'ready': ready}
+    @app.post("/internal/restart/drain")
+    async def _managed_restart_drain(request: Request) -> Any:
+        payload = await _safe_json(request)
+        token, operation = payload.get("token"), payload.get("operation")
+        pid = payload.get("expected_pid")
+        if (not instance_id or not request.headers.get("authorization")
+                or type(pid) is not int or pid != os.getpid()):
+            return JSONResponse(status_code=409, content={"ok": False})
+        if not isinstance(token, str) or not 1 <= len(token) <= 64 or operation not in ("prepare", "abort"):
+            return JSONResponse(status_code=400, content={"ok": False})
+        if operation == "prepare":
+            return {"ok": await manager.prepare_managed_restart(token)}
+        return {"ok": await manager.abort_managed_restart(token)}
 
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:

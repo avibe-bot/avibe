@@ -1,18 +1,29 @@
 # Remote Access system credentials
 
-The tunnel token, the instance secret and the session secret can be kept by avault instead of in `config.json`. This release reads that form. It does not write it: `REMOTE_ACCESS_SEALING_ENABLED` is off, and an installation that has never sealed anything behaves as before.
+avault keeps the tunnel token, the instance secret and the session secret. `config.json` holds references only.
 
 ## The form
 
-- `config.json` holds references only. The envelopes are in `state/vault/system/remote.vibe_cloud/`.
-- They are sealed under **a key file of their own**, `state/vault/remote-access/machine.key`, written by avault with owner-only access (mode 0600; an owner-only ACL on Windows). Avibe opens them with avault's one-shot command and `--store file`. They never ask the macOS Keychain or a TPM, so the login session does not matter. The resident agent and the User Vault keep the host's default store.
-- The session credential is either one secret or a document `{v, signing_key, filing_key, filing_key_verifies_until}`. `signing_key` signs sign-ins, OAuth handshakes and private Show Page visits. `filing_key` is the name this pairing's devices, notifications, mail and Health data are filed under, and never changes with the signing key. Until `filing_key_verifies_until`, a sign-in signed with `filing_key` is still verified. Pairing, reset and rotation replace the document as a whole.
+- The envelopes are in `state/vault/system/remote.vibe_cloud/`, sealed under **a key file of their own**, `state/vault/remote-access/machine.key`, written by avault with owner-only access (mode 0600; an owner-only ACL on Windows). Avibe opens them with avault's one-shot command and `--store file`. They never ask the macOS Keychain or a TPM, so the login session does not matter. The resident agent and the User Vault keep the host's default store.
+- What the key file protects: a `config.json` written after the move holds no key. A copy of the whole Avibe folder has the key as well, and goes on on another computer without binding again.
+- avault refuses a key file that others could read, which a copied folder can look like. Avibe then makes that folder and file private to this user and tries once more; a link, or a file this user may not change, stays refused.
+- The session credential is a document `{v, signing_key, filing_key, filing_key_verifies_until}`, or one secret for both uses. `signing_key` signs sign-ins, OAuth handshakes and private Show Page visits. `filing_key` is the name this pairing's devices, notifications, mail and Health data are filed under, and never changes with the signing key. Until `filing_key_verifies_until`, a sign-in signed with `filing_key` is still verified. Pairing, reset and rotation replace the document as a whole.
+- `state/vault/remote-access/binding.json` is the last good `remote_access` section: addresses and references. It follows every save and is removed when the binding is.
+
+## The move
+
+- `REMOTE_ACCESS_SEALING_ENABLED` switches it: on for macOS and Linux, off for Windows until a damaged binding can be cleared there. Switched off, no credential moves and nothing is written beside `config.json`; a binding that a later release has moved is opened, saved and copied as below.
+- After a start the service has confirmed, it seals all three credentials of a plaintext binding in one transaction, or none. It draws a new signing key; the old session secret stays as the filing key and verifies sign-ins for 30 more days, the time after which an unused sign-in ends anyway.
+- A home that an earlier version may have used waits seven days from the first confirmed start of a version that moves (`state/remote-access-move.json`): a version older than this form starts on a moved binding and keeps it, but Remote Access stays closed there until Avibe is updated again. The service lock says whether the version that ran last knows the form; after one that does not, the seven days begin anew. A new home, and a binding that has moved already, do not wait. A binding made during the wait stays in plain text until it ends.
+- It waits while a pairing, a reset or a restart is under way, and needs no login session. Without avault it stays as it is and is tried again.
+- The release before this one reads the form, so going back one version keeps Remote Access, sign-ins and linked devices.
 
 ## Rules
 
 - Never copy a resolved value to settings, diagnostics or a new identity format. A change in storage alone must not change a cookie, binding, journal, mail scope or push receipt.
 - Unseal before writer locks, pin only matching immutable generations inside them, and defer while custody is unavailable.
 - Only verified damage admits local repair. What this version cannot read pauses Remote Access and is tried again; it is never called damage.
+- **A settings file that cannot be read does not take Remote Access with it.** Readers take the section from `binding.json`; nothing overwrites the damaged file, and saves stay refused until it is repaired.
 - A restart first opens the credentials as the next start will, and is refused if it cannot.
 - Keep `/ready` unchanged; report incidents through `/api/health`.
 

@@ -126,6 +126,7 @@ from vibe.ui_workspace_routes import (
 )
 from vibe.ui_agents_bots_routes import register_agents_bots_routes
 from vibe.ui_asr_routes import register_asr_routes
+from vibe.ui_read_aloud_routes import register_read_aloud_routes
 from vibe.ui_chat_open_routes import register_chat_open_routes
 from vibe.ui_media_preview_routes import register_media_preview_routes
 from vibe.ui_backend_routes import register_backend_routes
@@ -432,6 +433,7 @@ register_backend_routes(app)
 register_agents_bots_routes(app)
 register_web_push_routes(app)
 register_asr_routes(app)
+register_read_aloud_routes(app)
 register_chat_open_routes(app)
 register_media_preview_routes(app)
 
@@ -4862,10 +4864,7 @@ async def health():
 def _web_runtime_status() -> dict:
     from vibe import runtime
 
-    payload = json.loads(runtime.render_status(detect_extra_processes=False))
-    if refusal := payload.get("startup_refusal"):
-        payload["detail"] = runtime.space_refusal_detail(refusal, _request_ui_language())
-    return payload
+    return json.loads(runtime.render_status(detect_extra_processes=False, language=_request_ui_language()))
 
 
 @app.route("/status")
@@ -8296,39 +8295,20 @@ def _coded_error_response(code: str, message: str, status: int, **extra: Any):
     )
 
 
-def _topic_list_copy_enabled_sync(*, conn=None, engine=None) -> bool:
-    """Read the topic-list switch for a Web error response; fail back to False."""
-    from storage import topic_list_setting
+async def _topic_copy_for_session(session_id: str) -> bool:
+    """Whether a Web error response for ``session_id`` uses topic copy.
 
-    try:
-        if conn is not None:
-            return topic_list_setting.enabled(conn)
-        target_engine = _projects_engine() if engine is None else engine
-        with target_engine.connect() as read_conn:
-            return topic_list_setting.enabled(read_conn)
-    except Exception:
-        return False
-
-
-async def _topic_list_copy_enabled(*, engine=None, session_id: str | None = None) -> bool:
-    """Read the topic-list switch off the event loop for async Web error responses.
-
-    When ``session_id`` is given, Bot sessions (including ones whose Agent was
-    deleted) always stay on shipped copy because a partner's chat is not a topic.
+    Bot main sessions (including ones whose Agent was deleted) stay on shipped
+    copy because a partner's chat is not a topic.
     """
-    from storage import topic_list_setting
-
     try:
-        if session_id is not None and await asyncio.to_thread(_is_bot_session, session_id):
-            return False
-        scope = (lambda: _projects_engine().connect()) if engine is None else engine.connect
-        return await _session_db(scope, topic_list_setting.enabled)
+        return not await asyncio.to_thread(_is_bot_session, session_id)
     except Exception:
         return False
 
 
-def _topic_list_web_t(key: str, lang: str, *, topic_list: bool = False, **kwargs: Any) -> str:
-    """Resolve ``topicList.<key>`` when the topic-list switch is on, else ``<key>``."""
+def _topic_list_web_t(key: str, lang: str, *, topic_list: bool = True, **kwargs: Any) -> str:
+    """Resolve ``topicList.<key>`` when topic copy applies, else ``<key>``."""
     if topic_list:
         overridden_key = f"topicList.{key}"
         translated = t(overridden_key, lang, **kwargs)
@@ -9579,7 +9559,10 @@ def control():
     status["last_action"] = action
     if action == "status":
         failure = runtime.service_start_failure()
-        if failure and "startup_refusal" in failure:
+        if failure and (
+            "startup_refusal" in failure
+            or failure.get("code") == runtime.SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE
+        ):
             return jsonify({"ok": True, "action": action, "status": _web_runtime_status()})
     if action == "start":
         invoked_at = time.time()
@@ -9594,11 +9577,13 @@ def control():
                 409,
             )
         except RuntimeError:
-            failure = runtime.service_start_failure(since=invoked_at)
-            if not failure or "startup_refusal" not in failure:
+            failure = runtime.service_start_failure(since=invoked_at, language=_request_ui_language())
+            if not failure or (
+                "startup_refusal" not in failure
+                and failure.get("code") != runtime.SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE
+            ):
                 raise
-            detail = runtime.space_refusal_detail(failure["startup_refusal"], _request_ui_language())
-            return jsonify({"ok": False, "action": action, "error": detail, "status": _web_runtime_status()}), 409
+            return jsonify({"ok": False, "action": action, "error": failure["detail"], "status": _web_runtime_status()}), 409
         runtime.write_status("running", "started", service_pid, status.get("ui_pid"))
     elif action == "stop":
         runtime.write_status("stopping", "stopping", status.get("service_pid"), status.get("ui_pid"))
@@ -10124,6 +10109,34 @@ def personal_claim_start():
 @app.route("/api/remote-access/rebind", methods=["GET"])
 def rebind_status():
     return _claim_route(lambda service: jsonify(service.overview()), constrained=True)
+
+
+@app.route("/api/remote-access/rebind/sign-in", methods=["POST"])
+def sign_in_again_start():
+    """A damaged binding gets its Avibe back: a link to avibe.bot, opened by the person at this computer."""
+    from vibe.personal_claim_client import ClaimError
+    from vibe.personal_claims import sign_in_claims
+
+    def start(_service):
+        if not isinstance(request.json, dict) or set(request.json) - {"locale"}:
+            raise ClaimError("invalid_request")
+        return jsonify(sign_in_claims.start(request.json.get("locale", "en"), on_bound=_on_claim_bound)), 201
+
+    return _claim_route(start, constrained=True)
+
+
+@app.route("/api/remote-access/rebind/sign-in/<claim_id>", methods=["GET"])
+def sign_in_again_state(claim_id):
+    from vibe.personal_claims import sign_in_claims
+
+    return _claim_route(lambda _service: jsonify(sign_in_claims.state(claim_id)), constrained=True)
+
+
+@app.route("/api/remote-access/rebind/sign-in/<claim_id>/cancel", methods=["POST"])
+def sign_in_again_cancel(claim_id):
+    from vibe.personal_claims import sign_in_claims
+
+    return _claim_route(lambda _service: jsonify(sign_in_claims.cancel(claim_id)), constrained=True)
 
 
 @app.route("/api/remote-access/rebind/claims", methods=["POST"])
@@ -12936,8 +12949,6 @@ def sessions_list():
 
     engine = _projects_engine()
     with track_read_op("ui_sessions_list") as span, engine.connect() as conn:
-        if unscoped:
-            conn.exec_driver_sql("BEGIN")  # same snapshot for switch, page and unread
         result = workbench_sessions_service.list_sessions(
             conn,
             unscoped=unscoped,
@@ -13078,10 +13089,8 @@ def sessions_create():
             workdir = None
             if root:
                 from core.vibe_agents import ensure_default_agent_access
-                from storage import sessions_service, topic_list_setting
+                from storage import sessions_service
 
-                if not topic_list_setting.enabled(conn):
-                    return jsonify({"error": "project_id is required"}), 400
                 context = getattr(g, "authorization_context", None)
                 if not _has_runtime_management_access(context):
                     raise workbench_sessions_service.ProjectAccessDeniedError
@@ -13222,7 +13231,6 @@ def sessions_create():
         message = _topic_list_web_t(
             "error.projectAccessDenied",
             _request_ui_language(),
-            topic_list=_topic_list_copy_enabled_sync(engine=engine),
         )
         return _coded_error_response(code, message, 403)
     except workbench_sessions_service.ProjectArchivedError as err:
@@ -13233,7 +13241,6 @@ def sessions_create():
             _topic_list_web_t(
                 "error.projectArchived",
                 _request_ui_language(),
-                topic_list=_topic_list_copy_enabled_sync(engine=engine),
             ),
             409,
         )
@@ -13285,7 +13292,6 @@ def desktop_mini_session_ensure():
             _topic_list_web_t(
                 "error.projectAccessDenied",
                 lang,
-                topic_list=_topic_list_copy_enabled_sync(engine=engine),
             ),
             403,
         )
@@ -13480,14 +13486,7 @@ async def sessions_fork(session_id: str):
             authorization_context=authorization_context,
         )
     except SessionForkError as err:
-        from core.services.session_fork import SESSION_AGENT_UNAVAILABLE_CODE
-
-        topic_list = (
-            await _topic_list_copy_enabled()
-            if getattr(err, "code", None) == SESSION_AGENT_UNAVAILABLE_CODE
-            else False
-        )
-        return _session_fork_error_response(err, topic_list=topic_list)
+        return _session_fork_error_response(err, topic_list=True)
     except LookupError as err:
         # Same coded shape as the branch above: this is the same route answering the
         # same ``session_not_found`` code from a different exception type.
@@ -14079,7 +14078,7 @@ async def _backend_switch_preflight(engine, session_id: str, requested_backend, 
         return _backend_busy_response(
             current_backend=current.get("agent_backend"),
             requested_backend=requested_backend,
-            topic_list=await _topic_list_copy_enabled(engine=engine),
+            topic_list=True,
         ), None
     return None, runtime_idle_through_turn
 
@@ -14145,9 +14144,9 @@ def _publish_session_update_activity(
     previous_scope_id = previous_session.get("scope_id")
     current_scope_id = session.get("scope_id")
     if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") in {"foreground", "topic"}:
-        from storage import project_access_service as access, topic_list_setting
+        from storage import project_access_service as access
 
-        if topic_list_setting.events_enabled(_projects_engine()) and all(
+        if all(
             scope is None or access.project_id_from_scope_id(scope) for scope in (previous_scope_id, current_scope_id)
         ):
             broker.publish("session.activity", {
@@ -14198,7 +14197,7 @@ _PERSON_FIELDS = frozenset({"model", "reasoning_effort", "speed"})
 async def sessions_update(session_id: str):
     from core.services import sessions as workbench_sessions_service
     from core.vibe_agents import AgentIsBotError
-    from storage import topic_list, topic_list_setting
+    from storage import topic_list
     from storage.workbench_sessions_service import BOT_SESSION_UPDATABLE_FIELDS
     from vibe import internal_client
     from vibe.sse_broker import broker
@@ -14276,7 +14275,7 @@ async def sessions_update(session_id: str):
     # ``False``, so the 404s below are unchanged, and every non-archived PATCH pays
     # only one indexed read and keeps its existing preflight ordering.
     if await _session_db(engine.connect, workbench_sessions_service.is_session_archived, session_id):
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
+        return _session_archived_response(topic_list=await _topic_copy_for_session(session_id))
     should_check_backend_lock = "agent_backend" in updatable
     requested_backend = updatable.get("agent_backend")
     identity_requested = "agent_id" in updatable or "agent_name" in updatable
@@ -14315,7 +14314,7 @@ async def sessions_update(session_id: str):
             from storage.agent_session_rows import reserve_write_lock
 
             reserve_write_lock(conn)
-            if "scope_id" in updatable and topic_list_setting.enabled(conn):
+            if "scope_id" in updatable:
                 # The old raw scope edit must not bypass shared confirmation.
                 # CLI scope moves use the storage service, not this web route.
                 raise topic_list.ListError(400, "invalid_payload")
@@ -14366,7 +14365,7 @@ async def sessions_update(session_id: str):
         # short-circuit above already answers the common case; this catches a
         # session archived BETWEEN that read and this write, and keeps the service
         # guard authoritative rather than trusting the route's preflight.
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
+        return _session_archived_response(topic_list=await _topic_copy_for_session(session_id))
     except workbench_sessions_service.ReservedSessionError as err:
         # The reserved workspace-notifications session refuses modification the
         # same way it refuses archive: a flipped visibility or title would
@@ -14791,14 +14790,14 @@ async def sessions_archive(session_id: str):
             internal_client.InternalServerUnavailable,
             internal_client.InternalServerTimeout,
         ):
-            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
+            return _session_archive_unavailable_response(topic_list=await _topic_copy_for_session(session_id))
         except Exception:
             logger.debug(
                 "archive: controller lifecycle failed for %s",
                 session_id,
                 exc_info=True,
             )
-            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
+            return _session_archive_unavailable_response(topic_list=await _topic_copy_for_session(session_id))
 
         status_code = archive_result.get("status_code")
         body = archive_result.get("body")
@@ -14820,7 +14819,7 @@ async def sessions_archive(session_id: str):
             or candidate.get("id") != session_id
             or candidate.get("status") != "archived"
         ):
-            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
+            return _session_archive_unavailable_response(topic_list=await _topic_copy_for_session(session_id))
         session = candidate
 
     revoked_vault_scopes = session.pop("revoked_vault_grant_scopes", [])
@@ -16187,7 +16186,7 @@ async def sessions_messages_create(session_id: str):
     if session.get("status") == "archived" and not where.topic:  # An ended topic comes back with his words, below.
         if native_answer:
             return jsonify({"answer": answer.receipt("stale")}), 409
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
+        return _session_archived_response(topic_list=await _topic_copy_for_session(session_id))
     if session_is_runtime_owned(session_id=session_id, visibility=session.get("visibility")):
         return _reserved_session_response(RESERVED_SESSION_READ_ONLY_I18N_KEY)
     if where.person is None:
@@ -16210,7 +16209,6 @@ async def sessions_messages_create(session_id: str):
                 _topic_list_web_t(
                     "errors.sessionContinueAgentUnavailable",
                     _request_ui_language(),
-                    topic_list=await _topic_list_copy_enabled(engine=engine),
                     backend=display_name_for_backend(continue_on_backend),
                 ),
                 409,
@@ -16576,7 +16574,7 @@ async def sessions_messages_create(session_id: str):
     except RetryUnavailable as error:
         return _coded_error_response(error.code, error.code, 409)
     except workbench_sessions_service.SessionArchivedError:
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
+        return _session_archived_response(topic_list=await _topic_copy_for_session(session_id))
     except workbench_sessions_service.SessionBackendLockedError as err:
         return _backend_locked_response(err)
     except (ValueError, LookupError) as err:
@@ -16620,7 +16618,7 @@ async def sessions_messages_create(session_id: str):
         # Archived between the pre-flight check and the reservation — stay terminal.
         if native_answer:
             return jsonify({"answer": answer.receipt("stale")}), 409
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
+        return _session_archived_response(topic_list=await _topic_copy_for_session(session_id))
     if reopened is not None:
         _publish_restored(reopened)
     # A page knows only the shown id. The controller and the Delivery know the one it was taken under.
@@ -16982,7 +16980,7 @@ async def sessions_reset(session_id: str):
     except PermissionError as err:
         return _coded_error_response("agent_access_forbidden", str(err), 403)
     if session.get("status") == "archived" and not is_partner_topic(session_id):  # It is the partner that forgets.
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
+        return _session_archived_response(topic_list=await _topic_copy_for_session(session_id))
     if (person := await _person_of(session_id)) is None:
         return _nobody_there()
     try:
@@ -17895,13 +17893,12 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             unread_by_session,
             bot_session_ids=bots,
         )
-        from storage import topic_list, topic_list_setting
+        from storage import topic_list
 
-        if topic_list_setting.events_enabled(engine):
-            try:
-                data["unread_projects"] = topic_list.unread_places(conn, unread_by_session, context=context)
-            except Exception:
-                logger.debug("Topic unread projection unavailable", exc_info=True)
+        try:
+            data["unread_projects"] = topic_list.unread_places(conn, unread_by_session, context=context)
+        except Exception:
+            logger.debug("Topic unread projection unavailable", exc_info=True)
         current_badge_total = notification_badge_total(
             unread_by_category,
             get_notification_preferences(_notification_user_key_for_context(context)),
@@ -17948,17 +17945,15 @@ def _local_owner_event_passes_through(context, event_type: str, payload: str, to
     if data.get("only_user_key"):
         return False
     if event_type == "session.activity":
-        from storage import empty_topic, topic_list_setting
+        from storage import empty_topic
 
         # Private empty sessions must always run through worker visibility and strip only_user_key,
-        # even when Topics are off or the local owner stream omits an explicit context.
+        # even when the local owner stream omits an explicit context.
         if empty_topic.may_be_private(topic_engine, data.get("session_id")):
             return False
-        # Moves can be suppressed even with Topics off. Read the live in-memory
-        # flag, not a snapshot; a failed subscription must retry on the worker.
         if data.get("event") == "moved" or topic_engine is None:
             return False
-        if context is not None and topic_list_setting.events_enabled(topic_engine):
+        if context is not None:
             return False
     return True
 
@@ -17976,30 +17971,26 @@ def _partner_topic_event_allowed(context, sid):
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
-    from storage import empty_topic, topic_list, topic_list_setting
+    from storage import empty_topic, topic_list
 
     # A transient read error at stream startup must not disable projection
     # until reconnect. Retry on the worker only, never on the publisher loop.
     if event_type in {"session.activity", "inbox.session.updated", "inbox.unread.changed"}:
         try:
-            engine = _projects_engine()
-            topic_list_setting.subscribe(engine)
-            empty_topic.subscribe(engine)
+            empty_topic.subscribe(_projects_engine())
         except Exception:
-            logger.debug("Topic list setting unavailable at delivery", exc_info=True)
+            logger.debug("Empty topic cache unavailable at delivery", exc_info=True)
     if event_type == "session.activity":
         data = _workbench_event_data(payload)
         if data and data.get("event") == "moved":
             from storage import project_access_service
 
-            if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
+            if not context or not context.can_read_instance:
                 return None
             topic = is_partner_topic(data["session_id"])
             owner = manages(context)
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
-                if topic and not topic_list_setting.enabled(conn):
-                    return None
                 for key in ("previous_project_id", "project_id"):
                     pid = data.get(key)
                     if topic and not owner and (not pid or not project_access_service.is_active_project(conn, pid)):
@@ -18022,7 +18013,6 @@ def _workbench_payload_for_delivery(context, event_type, payload):
     live_rows = (
         context is not None
         and event_type in {'session.activity', 'inbox.session.updated'}
-        and topic_list_setting.events_enabled(_projects_engine())
     )
     if not live_rows:
         return _workbench_event_payload_for_context(context, event_type, payload)
@@ -18084,11 +18074,10 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     from vibe.inbox_bridge import is_bridge_connected
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
 
-    from storage import empty_topic, topic_list_setting
+    from storage import empty_topic
 
     def subscribe_topics():
         engine = _projects_engine()
-        topic_list_setting.subscribe(engine)
         empty_topic.subscribe(engine)
         return engine
 
@@ -18096,7 +18085,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
         topic_engine = await asyncio.to_thread(subscribe_topics)
     except Exception:
         topic_engine = None
-        logger.debug("Topic list setting unavailable at subscription", exc_info=True)
+        logger.debug("Empty topic cache unavailable at subscription", exc_info=True)
 
     stream_via = "direct" if _is_direct_ingress_request() else "other"
     authorization_context = getattr(g, "authorization_context", None)
@@ -22540,10 +22529,7 @@ def _reconcile_remote_access_for_ui_start(config: V2Config | None) -> None:
     try:
         from vibe import remote_access
 
-        from vibe.system_secrets import record_remote_startup
         result = remote_access.restore_connector()
-        record_remote_startup(serving=bool(result.get('ok') and config.remote_access.vibe_cloud.enabled
-                                           and remote_access._connector_requested_path().is_file()))
         if isinstance(result, dict) and result.get("ok") is False:
             logger.warning("Remote access reconcile after UI start failed: %s", result.get("error"))
     except Exception:

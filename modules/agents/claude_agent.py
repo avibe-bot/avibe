@@ -6,6 +6,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
+from core import async_timeouts
 from core.folder_health import FolderTimeout
 from core.agent_auth_service import classify_auth_error
 from core.agent_tool_policy import runs_in_background as tool_runs_in_background
@@ -533,12 +534,12 @@ class ClaudeAgent(BaseAgent):
                 )).scalar_one_or_none() == native
 
         try:
-            async with asyncio.timeout(CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS):
+            async with async_timeouts.timeout(CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS):
                 await self.controller.flush_session_bind(sid)  # Shields the bind itself.
                 if await asyncio.to_thread(matches):
                     client._vibe_claude_resumable = True
                     return {"native": native, "code": code}
-        except TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             logger.info(
                 "Claude resume binding verification timed out after %.2fs",
                 CLAUDE_RESUME_PROOF_TIMEOUT_SECONDS,

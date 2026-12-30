@@ -186,53 +186,6 @@ describe('SidebarTopics (desktop sidebar)', () => {
     vi.useRealTimers();
   });
 
-  it('keeps WorkbenchSidebar identical to master when topic_list switch is off', () => {
-    const actions = makeActions();
-    const legacyTree = makeLegacyTree(actions);
-    const topicActivate = vi.fn(() => () => {});
-    const topicStore: TopicListStore = {
-      projects: [PROJ_OAK],
-      projectsLoaded: true,
-      projectsError: null,
-      group: () => ({ rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
-      isOpen: () => false,
-      toggle: vi.fn(),
-      loadMore: vi.fn(),
-      reload: vi.fn(),
-      move: vi.fn().mockResolvedValue('moved'),
-      activate: topicActivate,
-    };
-
-    render(
-      <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
-      <InstanceAuthorizationContext.Provider
-        value={{
-          remote: false,
-          instanceKind: null,
-          instanceRole: 'owner',
-          capabilities: OWNER_INSTANCE_CAPABILITIES,
-          topicList: false,
-        }}
-      >
-        <WorkbenchProjectsContext.Provider value={legacyTree}>
-          <WorkbenchProjectsActionsContext.Provider value={actions}>
-            <TopicListContext.Provider value={topicStore}>
-              <MemoryRouter initialEntries={['/']}>
-                <WorkbenchSidebar />
-              </MemoryRouter>
-            </TopicListContext.Provider>
-          </WorkbenchProjectsActionsContext.Provider>
-        </WorkbenchProjectsContext.Provider>
-      </InstanceAuthorizationContext.Provider>
-      </UnsavedChangesContext.Provider>,
-    );
-
-    expect(screen.getByText('workbench.projectsLabel')).toBeTruthy();
-    expect(document.querySelector('[data-sidebar-topics]')).toBeNull();
-    expect(topicActivate).not.toHaveBeenCalled();
-    expect(legacyTree.activate).toHaveBeenCalledTimes(1);
-  });
-
   it('draws one-line rows without sentence/time, enforces unread counts (open, closed, beyond), stays open, and activates selected row', () => {
     // This browser once folded the section; it cannot be folded any more, so that is not read.
     window.localStorage.setItem('avibe.sidebar.sections.v1', JSON.stringify({ projects: false }));

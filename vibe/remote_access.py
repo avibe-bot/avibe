@@ -2104,6 +2104,9 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             logger.debug("Direct runtime-status response handoff failed")
         _replace_active_hostnames(config, result.get("active_hostnames"))
         instance_address.note_generation_hint(result.get("hostname_generation"))
+        from core import read_aloud
+
+        read_aloud.heard(request_instance_id, result.get("read_aloud") is True)
         reported_kind = _normalized_instance_kind(result.get("instance_kind"))
         if reported_kind is not None and not migrating and not runtime.database_migration_in_progress():
             # Capture-before-IO: overlapping heartbeats can arrive out of
@@ -5378,13 +5381,21 @@ def rotate_session_secret(config: V2Config) -> None:
     from vibe.system_secrets import SystemSecretStore
 
     store = SystemSecretStore()
+    held = config.remote_access.vibe_cloud
+    if not held.has_sealed_credentials():
+        live = V2Config.load().remote_access.vibe_cloud
+        if (live.has_sealed_credentials() and live.instance_id == held.instance_id
+                and resolve_remote_access(live)[0].session_secret == held.session_secret):
+            config.remote_access.vibe_cloud = live  # The move came between the caller's save and now.
     key = 'sys.remote.vibe_cloud.default.session_secret'
     new_secret = secrets.token_urlsafe(32)
-    prepared = store.prepare_live({key: new_secret})
+    # Rotation must not turn an unmigrated binding into a one-field cutover.
+    sealed = config.remote_access.vibe_cloud.has_sealed_credentials()
+    prepared = store.prepare_live({key: new_secret}) if sealed else {}
     with config_file_lock():
         cfg = V2Config.load()
         cloud = cfg.remote_access.vibe_cloud
-        if (cloud.instance_id != config.remote_access.vibe_cloud.instance_id
+        if (cloud.has_sealed_credentials() != sealed or cloud.instance_id != config.remote_access.vibe_cloud.instance_id
                 or cloud.session_secret_generation != config.remote_access.vibe_cloud.session_secret_generation
                 or cloud.session_secret != config.remote_access.vibe_cloud.session_secret):
             raise ValueError('local_binding_changed')
@@ -6131,11 +6142,11 @@ def _check_pairing_home() -> None:
 
 
 @contextmanager
-def _pairing_persist_lock():
-    """Enter the existing config lock while preserving body exceptions."""
+def _pairing_persist_lock(*, fresh: bool = False):
+    """Enter the existing config lock while preserving body exceptions. ``fresh``: open the credentials anew for it."""
 
     _check_pairing_home()
-    lock = config_file_lock()
+    lock = config_file_lock(fresh=True) if fresh else config_file_lock()
     try:
         lock.__enter__()
     except Exception as exc:
@@ -6204,6 +6215,22 @@ def _pairing_identity_from_cloud(cloud: Any) -> dict[str, Any]:
                 else str(getattr(cloud, field, "") or "")
             )
         )
+        for field in _PAIRING_IDENTITY_FIELDS
+    }
+
+
+def _source_identity(cloud: Any) -> dict[str, Any]:
+    """The binding that another one may replace. One whose credentials are gone is known by its references to them."""
+    return (_identity_by_reference if resolve_remote_access(cloud)[1].state == "needs_reentry" else _pairing_identity_from_cloud)(cloud)
+
+
+def _identity_by_reference(cloud: Any) -> dict[str, Any]:
+    named = {field: f"{getattr(cloud, field + '_ref', None)}:{getattr(cloud, field + '_generation', None)}"
+             for field in ("tunnel_token", "instance_secret", "session_secret")}
+    return {
+        field: named.get(field) or (bool(cloud.enabled) if field == "enabled" else
+                                    _normalized_instance_kind(cloud.instance_kind) or "" if field == "instance_kind" else
+                                    str(getattr(cloud, field, "") or ""))
         for field in _PAIRING_IDENTITY_FIELDS
     }
 
@@ -6588,7 +6615,7 @@ def pending_pairing_status(config: V2Config | None) -> dict[str, Any] | None:
             _pairing_identity_from_cloud(config.remote_access.vibe_cloud)
         )
     if config is not None and phase in {"redeemed", "applied"}:
-        current_identity = _pairing_identity_from_cloud(config.remote_access.vibe_cloud)
+        current_identity = _identity_for(record, config)
         current_fingerprint = _pairing_identity_fingerprint(current_identity)
         can_resume = current_fingerprint == record["target_fingerprint"] or (
             phase == "redeemed" and current_fingerprint == record["source_fingerprint"]
@@ -6620,9 +6647,10 @@ def _same_pairing_request(record: Mapping[str, Any], backend_url: str, pairing_k
 
 
 def _new_pairing_claim(
-    config: V2Config, backend_url: str, device_name: str, *, pairing_key: str = "",
+    config: V2Config, backend_url: str, device_name: str, *, pairing_key: str = "", damaged: bool = False,
 ) -> dict[str, Any]:
-    source_identity = _pairing_identity_from_cloud(config.remote_access.vibe_cloud)
+    cloud = config.remote_access.vibe_cloud
+    source_identity = _identity_by_reference(cloud) if damaged else _pairing_identity_from_cloud(cloud)
     claim = {
         "schema_version": _PENDING_PAIRING_SCHEMA_VERSION,
         "operation_id": secrets.token_hex(16),
@@ -6630,7 +6658,9 @@ def _new_pairing_claim(
         "source_fingerprint": _pairing_identity_fingerprint(source_identity),
         "source_instance_id": str(source_identity.get("instance_id") or ""),
         "source_backend_url": str(source_identity.get("backend_url") or ""),
-        **({"source_registry_binding": device_binding(config)} if source_identity.get("instance_id") else {}),
+        # The name its devices are filed under went with the credentials of a damaged binding.
+        **({"source_damaged": True} if damaged else
+           {"source_registry_binding": device_binding(config)} if source_identity.get("instance_id") else {}),
         "backend_url": backend_url,
         "device_name": device_name,
         "session_secret": secrets.token_urlsafe(32),
@@ -6847,7 +6877,7 @@ def prepare_pairing_revocation(
         candidate_is_unpaired
         or previous_cloud is None
         or (previous_cloud != current_cloud and
-            _pairing_identity_from_cloud(previous_cloud) != _pairing_identity_from_cloud(current_cloud))
+            _source_identity(previous_cloud) != _source_identity(current_cloud))
     ):
         _stop_direct_lifecycle_before_pairing_discard(base_config)
         from vibe.direct_certificates import discard_direct_certificates
@@ -7062,11 +7092,12 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
 @pairing_operation
 def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: str, installation: str,
                         subject: str, claim_id: str, instance_id: str, hostname: str,
-                        binding_disposition: str | None = None, plain: bool = False) -> dict[str, Any]:
+                        binding_disposition: str | None = None, plain: bool = False, damaged: bool = False) -> dict[str, Any]:
     """Atomic handoff into the same request-bound pairing journal used by Desktop.
 
     ``plain``: an ordinary pairing key. avibe.bot redeems it without a request id, so the journal keeps
     who and what it was for, but neither the key nor a request to repeat.
+    ``damaged``: this computer's binding has lost its credentials and gets back the same Avibe, never another.
     """
     from vibe import desktop_local_instance as local
     from storage.importer import ensure_sqlite_state
@@ -7075,7 +7106,7 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
     _run_pending_deferred_context_migration()
     _check_pairing_home()
     ensure_sqlite_state()
-    with _pairing_persist_lock():
+    with _pairing_persist_lock(fresh=damaged):
         config, identity, pending = local._config(), local._installation_id(), local._pending()
         if identity != installation or local.claim_revision(config, identity, pending) != revision:
             return {"ok": False, "error": "local_binding_changed"}
@@ -7087,9 +7118,13 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
                     binding_disposition not in ("existing", "new") or not is_constrained_key(key)
                     or not config.remote_access.vibe_cloud.has_credential('instance_secret') or not config.remote_access.vibe_cloud.instance_id):
                 return {"ok": False, "error": "local_binding_changed"}
+        elif damaged:
+            cloud = config.remote_access.vibe_cloud
+            if not plain or instance_id != cloud.instance_id or resolve_remote_access(cloud)[1].state != "needs_reentry":
+                return {"ok": False, "error": "local_binding_changed"}
         elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.has_any_credential() or config.remote_access.vibe_cloud.instance_id:
             return {"ok": False, "error": "local_binding_changed"}
-        claim = (_new_pairing_claim(config, backend_url, device, pairing_key=key) if plain else
+        claim = (_new_pairing_claim(config, backend_url, device, pairing_key=key, damaged=damaged) if plain else
                  _with_redeem_request(_new_pairing_claim(config, backend_url, device), backend_url, device, key))
         claim["personal_claim"] = {"claim_id": claim_id, "installation_id": installation, "account_id": subject,
                                    "instance_id": instance_id, "public_url": "https://" + hostname}
@@ -7340,6 +7375,20 @@ def _redeem_pairing_claim(
     )
 
 
+def _identity_for(record: Mapping[str, Any], config: V2Config) -> dict[str, Any]:
+    """This computer's binding as the journal's own claim saw it.
+
+    A damaged source is known by its references, also when its credentials can be opened again: once the key is
+    redeemed, avibe.bot has ended them. Whatever else stands here, such as the new binding, is read as ever.
+    """
+    cloud = config.remote_access.vibe_cloud
+    if record.get("source_damaged"):
+        source = _identity_by_reference(cloud)
+        if _pairing_identity_fingerprint(source) == record["source_fingerprint"]:
+            return source
+    return _pairing_identity_from_cloud(cloud)
+
+
 def _persist_pairing_impl(
     result: Mapping[str, Any] | None,
     *,
@@ -7442,7 +7491,7 @@ def _persist_pairing_impl(
                     "detail": f"current pairing identity unavailable: {exc}",
                     "pairing": {"ok": False, "recoverable": False},
                 }
-            current_identity = _pairing_identity_from_cloud(current_config.remote_access.vibe_cloud)
+            current_identity = _identity_for(record, current_config)
             if _pairing_identity_fingerprint(current_identity) != record["source_fingerprint"]:
                 return {
                     "ok": False,
@@ -7534,7 +7583,7 @@ def _persist_pairing_impl(
                 "error": "pairing_recovery_unavailable",
                 "detail": f"current pairing config could not be read: {exc}",
             }
-        current_identity = _pairing_identity_from_cloud(current_config.remote_access.vibe_cloud)
+        current_identity = _identity_for(record, current_config)
         target_identity = record["target_identity"]
         current_fingerprint = _pairing_identity_fingerprint(current_identity)
         target_fingerprint = record["target_fingerprint"]
@@ -7548,13 +7597,29 @@ def _persist_pairing_impl(
                 }
             _check_pairing_home()
             try:
+                # Fail before retiring the source binding. A retry may have lost
+                # custody since the redeem.
+                if prepared is not None and (prepared or current_config.remote_access.vibe_cloud.has_sealed_credentials()):
+                    if not all(prepared.get(item.key) for item in REMOTE_FIELDS):
+                        raise ValueError('Cannot publish a partial or downgraded pairing')
                 from vibe.instance_address import cleanup_publication_lock
                 # Try, never wait in reverse lock order: a #4114 worker may
                 # own the lifecycle lock while reconciling an old connector.
                 # The receipt is already sealed; retry publication when it drains.
                 with _connector_lifecycle(timeout=0), cleanup_publication_lock():
                     _check_pairing_home()
-                    if current_identity.get("instance_id"):
+                    if record.get("source_damaged"):
+                        if target_identity["instance_id"] != current_identity["instance_id"]:
+                            return {"ok": False, "error": "local_binding_changed", "status": 409}
+                        from storage import device_registry
+
+                        from vibe.account_session_revoke import pairing_epoch_for_identity
+
+                        # Nobody can compute the name they are filed under any more, and no other binding is here.
+                        device_registry.retire_every_binding(
+                            record["source_fingerprint"], now=int(time.time()), successor=pairing_epoch_for_identity(
+                                target_identity["backend_url"], target_identity["instance_id"], target_identity["instance_secret"]))
+                    elif current_identity.get("instance_id"):
                         from storage import device_registry
                         predecessor = device_binding(current_config)
                         if record.get("source_registry_binding", predecessor) != predecessor:

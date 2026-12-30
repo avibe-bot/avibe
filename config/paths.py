@@ -184,6 +184,20 @@ def get_model_request_artifacts_dir() -> Path:
     return get_state_dir() / "agent_core" / "model-requests"
 
 
+def get_remote_access_key_dir() -> Path:
+    """The key file of the Remote Access credentials, and the last good binding that names them."""
+    return get_state_dir() / "vault" / "remote-access"
+
+
+def get_remote_access_move_path() -> Path:
+    """From when on the plaintext credentials of an upgraded home may move there."""
+    return get_state_dir() / "remote-access-move.json"
+
+
+def get_remote_binding_path() -> Path:
+    return get_remote_access_key_dir() / "binding.json"
+
+
 def get_logs_dir() -> Path:
     return get_vibe_remote_dir() / "logs"
 

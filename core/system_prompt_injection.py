@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 from core.message_context import resolve_context_platform
-from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks, order_prompt_blocks, render_prompt, render_prompt_block
+from core.prompt_registry import FAMILY_SECTIONS, RenderedPromptBlock, join_prompt_blocks, order_prompt_blocks, render_prompt, render_prompt_block
 from modules.im import MessageContext
 
 logger = logging.getLogger(__name__)
@@ -321,19 +321,6 @@ def get_enabled_projects_for_prompt() -> list[dict[str, str]]:
         return []
 
 
-def topics_have_names() -> bool:
-    """Whether a Session can name a topic so that it is a link: the interface shows one wherever this Avibe has topics."""
-    try:
-        from storage import topic_list_setting
-        from storage.db import get_cached_sqlite_engine
-
-        with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            return topic_list_setting.enabled(conn)
-    except Exception as exc:
-        logger.warning("Failed to read whether topics are on for prompt injection: %s", exc)
-        return False
-
-
 def _project_row_text(project: Any) -> str:
     if isinstance(project, dict):
         name = project.get("name") or project.get("display_name") or ""
@@ -429,7 +416,7 @@ def build_system_prompt_blocks(
     model: str = "",
     speaks_by_send: bool = False,
     topics: bool = False,
-    names_topics: bool = False,
+    names_topics: bool = True,
     slip: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
@@ -437,7 +424,7 @@ def build_system_prompt_blocks(
     ``bot`` is the Bot a Vibey Turn runs as (``bot_for_turn``); only then are the Bot sections rendered.
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
     ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
-    ``names_topics``: what a topic is called is among the mentions (``topics_have_names``), for every Session alike.
+    ``names_topics``: what a topic is called is among the mentions, for every Session alike.
     ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
     """
 
@@ -478,8 +465,8 @@ def build_system_prompt_blocks(
     if model:
         from vibe.models_dev_catalog import model_vendor
 
-        if model_vendor(model) == "openai":
-            blocks.append(render_prompt_block("gpt-reporting-prompt"))
+        if section := FAMILY_SECTIONS.get(model_vendor(model) or ""):
+            blocks.append(render_prompt_block(section))
     if bot is not None:
         blocks.extend(_bot_blocks(bot))
     if context is not None and backend != "vibey":

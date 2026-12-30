@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from typing import Optional, Callable, Dict, Any, List, Tuple, Literal, cast
 from dataclasses import dataclass, field
 
@@ -12,6 +13,10 @@ from .connected_account import AccountStatus
 from .download_target import open_download_target
 
 logger = logging.getLogger(__name__)
+
+#: Where a message came in, as its adapter orders it: the channel, the thread the app itself names or none, and the person.
+#: ``MessageContext.thread_id`` is no such name: it is the message's own id where the answer is to open a thread.
+INBOUND_ROOM: ContextVar[Optional[str]] = ContextVar("inbound_room", default=None)
 
 
 class SendRejected(RuntimeError):
@@ -336,12 +341,18 @@ class BaseIMClient(ABC):
     def _is_inline_stop(text: str, thread: bool) -> bool:
         return thread and text.strip().lower() in {"stop", "/stop"}
 
+    @classmethod
+    def is_stop_word(cls, context: MessageContext, text: str) -> bool:
+        """A message that is a Stop, on the text without the mention. The controller asks the same, to keep the next one behind it."""
+        return cls._is_inline_stop((context.platform_specific or {}).get("control_text", text), bool(context.thread_id))
+
     async def _order_inbound(self, scope_key: str, text: str, dispatch: Callable, *args, threaded: bool = True) -> None:
         """Register before identity/room lookups, without changing auth or callback selection.
 
         Each event already has its own task. Keep it responsible for draining its
         Stop; only ordinary messages wait for earlier Stops in the same scope.
         """
+        INBOUND_ROOM.set(scope_key)
         command = self.extract_command_action(text)
         if command == "stop" or self._is_inline_stop(text, threaded):
             await self._spawn_scoped_stop(scope_key, dispatch(*args))
@@ -354,8 +365,7 @@ class BaseIMClient(ABC):
         callback = getattr(self, "on_message_callback", None)
         if not callback:
             return
-        control = (context.platform_specific or {}).get("control_text", text)
-        if self._is_inline_stop(control, bool(context.thread_id)):
+        if self.is_stop_word(context, text):
             await self._run_stop(context, callback, text)
         else:
             await callback(context, text)

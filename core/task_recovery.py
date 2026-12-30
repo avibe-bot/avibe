@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 
+from config.json_time import parse_iso_datetime
 from core.scheduled_restart import scheduled_restart_pending
 from storage.background import resolve_run_at
 from storage.harness_delivery import TASK_IDLE_LIMIT
@@ -81,7 +82,7 @@ class TaskRecovery:
             elif task.schedule_type == 'at' and not task.has_command:
                 try:
                     due = resolve_run_at(task.run_at, task.timezone)
-                    if due > self.baseline and datetime.fromisoformat(task.updated_at) <= due:
+                    if due > self.baseline and parse_iso_datetime(task.updated_at) <= due:
                         active[task.id] = task
                 except (TypeError, ValueError, KeyError):
                     continue  # Leave malformed dates to the scheduler's registration error path.
@@ -150,7 +151,7 @@ class TaskRecovery:
             sid = request.session_id
             occupied, busy, holding = await service._run_runtime_sync(self._load, now, [sid])
             if holding or len(occupied) >= 2 or (
-                sid in busy and now - datetime.fromisoformat(request.created_at) < timedelta(minutes=10)
+                sid in busy and now - parse_iso_datetime(request.created_at) < timedelta(minutes=10)
             ):
                 return None
             if await service._run_runtime_sync(self._slot, sid, request.session_key, request.task_id) in occupied:

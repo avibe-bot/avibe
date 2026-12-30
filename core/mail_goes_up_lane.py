@@ -233,10 +233,13 @@ class GoesUp(Beside):
         piece = Piece(row.letter_id, each["sha256"], place, each["size"])
         address = relay.put_files(key_id, under.places[n], [place])[place]
         if address is not None:
-            data = mail_sources.read(row.source(n), place)
+            try:
+                data = mail_sources.read(row.source(n), place)
+            except MailError as exc:  # By the name that the letter gives it. On the disk it may have one that he has never seen.
+                raise MailError(exc.code, name=each["name"]) from None
             sealed = identity.seal_piece(turn.snapshot, recipient=turn._recipient(under.peer), piece=piece, data=data, config=turn.config)
             del data
-            said = mail_store.put(address, sealed, self._stop(hand))
+            said = mail_store.put(address, sealed, self._stop(hand), mail_store.signs(lambda: self._note(scope, row.uid, moved=mail._now().isoformat())))
             if said.answer != mail_store.Answer.ASK:  # Unknown: the next try begins with the question whether it lies there.
                 why = {
                     mail_store.Answer.TOO_SLOW: ("too_slow", _LONG),
@@ -254,7 +257,7 @@ class GoesUp(Beside):
             if have is None or conn.scalar(select(outbox.c.state).filter_by(**scope, row_id=uid)) != STATE:
                 return  # Ended meanwhile. Why stands there already.
             if arrived:
-                have.update(gone=min(have["gone"] + arrived, sum(each["size"] for each in have["files"])), tries=0, why=None)
+                have.update(gone=min(have["gone"] + arrived, sum(each["size"] for each in have["files"])), tries=0, why=None, moved=mail._now().isoformat())
             store.save(conn, scope, uid, have | said, mail._now() + timedelta(seconds=wait))
 
         self._write(change)

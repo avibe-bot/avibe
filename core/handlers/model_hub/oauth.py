@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal, Optional, Protocol, get_args
 
+from config.json_time import parse_iso_datetime
+
 from .adapter import OAuthFlowState
 from .state_file import write_state_document
 
@@ -178,7 +180,7 @@ class OAuthFlowRegistry:
     def _expired(self, expires_at_iso: str | None) -> bool:
         if expires_at_iso is None:
             return False
-        expires_at = datetime.fromisoformat(expires_at_iso)
+        expires_at = parse_iso_datetime(expires_at_iso)
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
         return expires_at <= self._now()

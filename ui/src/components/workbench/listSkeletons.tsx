@@ -8,7 +8,6 @@ import {
   MobileProjectCardsSkeleton,
   TextLine,
 } from './mobileProjectCardsSkeleton';
-import { SESSION_ROW_INDENT_CLASS } from './sessionRowLayout';
 
 export { MobileProjectCardsSkeleton, TextLine };
 
@@ -20,25 +19,7 @@ export { MobileProjectCardsSkeleton, TextLine };
 const TITLE_WIDTHS = ['w-[72%]', 'w-[52%]', 'w-[64%]', 'w-[44%]', 'w-[58%]'];
 const titleWidth = (index: number) => TITLE_WIDTHS[index % TITLE_WIDTHS.length];
 
-/** Session rows under an expanded project in the desktop sidebar (`SessionRow`). */
-export const SidebarSessionRowsSkeleton = ({ rows }: { rows: number }) => {
-  const { t } = useTranslation();
-  return (
-    <SkeletonShimmer label={t('workbench.sessionsLoading')} className="flex flex-col gap-0.5 rounded-md">
-      {Array.from({ length: rows }, (_, index) => (
-        <div
-          key={index}
-          className={clsx('flex items-center gap-2 border-transparent py-1.5 pr-2.5', SESSION_ROW_INDENT_CLASS)}
-        >
-          <Skeleton className="size-[5px] rounded-full" />
-          <TextLine textClass="flex-1 text-[12px]" barClass={clsx('h-2', titleWidth(index))} />
-        </div>
-      ))}
-    </SkeletonShimmer>
-  );
-};
-
-/** Project rows in the desktop sidebar before the first list arrives (`ProjectRow`'s header). */
+/** Project rows in the desktop sidebar before the first list arrives. */
 export const SidebarProjectRowsSkeleton = ({ rows }: { rows: number }) => {
   const { t } = useTranslation();
   return (
@@ -48,22 +29,6 @@ export const SidebarProjectRowsSkeleton = ({ rows }: { rows: number }) => {
         <div key={index} className="flex h-8 items-center gap-1.5 py-1.5 pl-[13px] pr-2">
           <Skeleton className="size-3.5 rounded-[3px]" />
           <TextLine textClass="flex-1 text-[12px]" barClass={clsx('h-2', titleWidth(index + 1))} />
-        </div>
-      ))}
-    </SkeletonShimmer>
-  );
-};
-
-/** Session rows inside an open project card on the phone's Projects page (`MobileSessionRow`). */
-export const MobileSessionRowsSkeleton = ({ rows }: { rows: number }) => {
-  const { t } = useTranslation();
-  return (
-    <SkeletonShimmer label={t('common.loading')} className="flex flex-col gap-0.5 rounded-lg">
-      {Array.from({ length: rows }, (_, index) => (
-        <div key={index} className="flex items-center gap-2.5 px-3 py-2.5">
-          <Skeleton className="size-1.5 rounded-full" />
-          <TextLine textClass="flex-1 text-[13px]" barClass={clsx('h-2.5', titleWidth(index))} />
-          <TextLine textClass="text-[10.5px]" barClass="h-2 w-7" />
         </div>
       ))}
     </SkeletonShimmer>

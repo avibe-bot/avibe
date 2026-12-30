@@ -18,6 +18,8 @@ from modules.agents.native_sessions.base import build_resume_preview
 from modules.agents.claude_process_reaper import (
     AVIBE_CLAUDE_PROCESS_OWNER_ENV,
     AVIBE_CLAUDE_SESSION_OWNER,
+    claude_commands,
+    end_commands_of_killed_claude,
     get_claude_client_pid,
     get_claude_client_returncode,
     claude_stderr_tail_section,
@@ -58,7 +60,6 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     native_prompt_folder,
     get_enabled_agents_for_prompt,
-    topics_have_names,
 )
 
 from .base import BaseHandler
@@ -2013,7 +2014,6 @@ class SessionHandler(BaseHandler):
             context=context,
             fallback_platform=platform,
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
-            names_topics=topics_have_names(),
             **await native_prompt_folder(working_path, managed_skill_project_base(context)),
             skill_catalog_sink=skill_catalog_sink,
             model=model or "",
@@ -2451,10 +2451,16 @@ class SessionHandler(BaseHandler):
         *,
         reason: str,
     ) -> None:
+        process = get_claude_client_process(client)
+        commands = []
         try:
-            await client.disconnect()
-        except Exception as e:
-            logger.error(f"Error disconnecting Claude session {composite_key}: {e}")
+            commands = await claude_commands(process)
+        finally:  # Whoever cancels the look must not leave the CLI running.
+            try:
+                await client.disconnect()
+            except Exception as e:
+                logger.error(f"Error disconnecting Claude session {composite_key}: {e}")
+        await end_commands_of_killed_claude(process, commands, logger=logger)
         logger.info(
             "Cleaned up Claude session %s reason=%s client_identity=%s",
             composite_key,
