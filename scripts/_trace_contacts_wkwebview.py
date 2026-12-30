@@ -831,6 +831,50 @@ def _seed_inbox_and_long_chat_sqlite(db_path: Path) -> str:
                     i,
                 ),
             )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO agent_sessions (
+                id, scope_id, agent_id, agent_name, agent_backend, agent_variant,
+                model, session_anchor, workdir, native_session_id, title, status,
+                visibility, pinned, agent_status, metadata_json, created_at,
+                updated_at, last_active_at
+            ) VALUES ('ses_working_eyes', NULL, NULL, 'vibey', 'vibey', 'default', 'c-loopback-fixture',
+                      'diag-anchor-ses_working_eyes', NULL, 'native-ses_working_eyes',
+                      '正在工作中的对话（👀 5 分钟页面开销实测）', 'active', 'foreground', 0, 'running', ?, ?, ?, ?)
+            """,
+            (
+                json.dumps({"title_source": "user"}, ensure_ascii=False),
+                now_s,
+                now_s,
+                now_s,
+            ),
+        )
+        we_msgs = [
+            ("msg_we_001", "user", "message", "owner", "user", "请帮我查一下今天的日志并整理要点。", 3),
+            ("msg_we_002", "agent", "result", "vibey", "agent", "好的，我先看一下上下文，稍后给出结果。", 2),
+            ("msg_we_003", "user", "message", "owner", "user", "顺便把异常的时间点也标出来，我看完直接发给伙伴。", 1),
+        ]
+        for idx, (mid, author, mtype, aname, src, txt, mins_ago) in enumerate(we_msgs, start=1):
+            ts = (now - timedelta(minutes=mins_ago)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO messages (
+                    id, scope_id, session_id, platform, author, type,
+                    author_name, source, content_text, content_json, metadata_json,
+                    created_at, updated_at, delivered_at, read_at, context_seq
+                ) VALUES (?, NULL, 'ses_working_eyes', 'avibe', ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?)
+                """,
+                (mid, author, mtype, aname, src, txt, json.dumps({"text": txt}, ensure_ascii=False), ts, ts, ts, ts, idx),
+            )
+        seen_ts = (now - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO runtime_records (
+                id, record_type, record_key, session_anchor, payload_json, created_at, updated_at
+            ) VALUES ('seen:ses_working_eyes', 'seen', 'ses_working_eyes', 'ses_working_eyes', ?, ?, ?)
+            """,
+            (json.dumps({"message_id": "msg_we_003", "at": seen_ts, "read": True}), seen_ts, seen_ts),
+        )
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
@@ -1325,6 +1369,54 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
         active2,
       };
     }
+    if (cmd.action === 'working_eyes_probe') {
+      const durationMs = Math.max(5000, Number(cmd.duration_ms || 300000));
+      await sleep(1500);
+      await nextFrame(); await nextFrame();
+      const getEyesEl = () => document.querySelector('[data-eyes] [data-drawing]');
+      const eyesEl = getEyesEl();
+      const rect = eyesEl ? eyesEl.getBoundingClientRect() : null;
+      const inViewport = Boolean(rect && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight);
+      const workingBubble = Boolean(document.querySelector('[data-working-bubble], [data-working="true"], [data-working=""]'));
+      const animStart = typeof document.getAnimations === 'function' ? document.getAnimations().length : -1;
+      const domStart = document.getElementsByTagName('*').length;
+      let activations = 0;
+      let wasPlaying = Boolean(eyesEl && eyesEl.dataset.playing !== undefined);
+      const mo = new MutationObserver(() => {
+        const el = getEyesEl();
+        const nowPlaying = Boolean(el && el.dataset.playing !== undefined);
+        if (nowPlaying && !wasPlaying) activations += 1;
+        wasPlaying = nowPlaying;
+      });
+      if (eyesEl) {
+        mo.observe(eyesEl, { attributes: true, attributeFilter: ['data-playing'] });
+      } else {
+        mo.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-playing'] });
+      }
+      let animMax = animStart;
+      const t0 = performance.now();
+      while (performance.now() - t0 < durationMs) {
+        await sleep(Math.min(5000, Math.max(200, durationMs - (performance.now() - t0))));
+        if (typeof document.getAnimations === 'function') {
+          animMax = Math.max(animMax, document.getAnimations().length);
+        }
+      }
+      mo.disconnect();
+      const eyesEnd = getEyesEl();
+      return {
+        duration_ms: Math.round(performance.now() - t0),
+        eyes_present_start: Boolean(eyesEl),
+        eyes_present_end: Boolean(eyesEnd),
+        eyes_in_viewport: inViewport,
+        working_bubble_present: workingBubble,
+        playing_activations: activations,
+        animations_start: animStart,
+        animations_max: animMax,
+        animations_end: typeof document.getAnimations === 'function' ? document.getAnimations().length : -1,
+        dom_nodes_start: domStart,
+        dom_nodes_end: document.getElementsByTagName('*').length,
+      };
+    }
     return { error: 'unknown_action:' + cmd.action };
   }
 
@@ -1574,7 +1666,11 @@ async def _avibe_perf_probe_proxy_mw(starlette_request, call_next):
         return _JSONResp({{"ok": True}})
 
     resp = await call_next(starlette_request)
-    if starlette_request.method == "GET" and path == "/api/session" and resp.status_code == 200:
+    if starlette_request.method == "GET" and path in (
+        "/api/session",
+        "/api/sessions/ses_working_eyes/bootstrap",
+        "/api/sessions/ses_working_eyes/turn-state",
+    ) and resp.status_code == 200:
         chunks = []
         async for chunk in resp.body_iterator:
             chunks.append(chunk)
@@ -1582,12 +1678,23 @@ async def _avibe_perf_probe_proxy_mw(starlette_request, call_next):
         try:
             obj = _json.loads(raw.decode("utf-8"))
             if isinstance(obj, dict):
-                obj["letters"] = True
-                exps = obj.get("experiments")
-                if not isinstance(exps, dict):
-                    exps = {{}}
-                exps["topic_list"] = True
-                obj["experiments"] = exps
+                if path == "/api/session":
+                    obj["letters"] = True
+                    exps = obj.get("experiments")
+                    if not isinstance(exps, dict):
+                        exps = {{}}
+                    exps["topic_list"] = True
+                    obj["experiments"] = exps
+                elif path == "/api/sessions/ses_working_eyes/bootstrap":
+                    if isinstance(obj.get("session"), dict):
+                        obj["session"]["agent_status"] = "running"
+                    ts = obj.get("turn_state")
+                    if not isinstance(ts, dict):
+                        ts = {{}}
+                    ts["foreground"] = "running"
+                    obj["turn_state"] = ts
+                elif path == "/api/sessions/ses_working_eyes/turn-state":
+                    obj["foreground"] = "running"
                 raw = _json.dumps(obj).encode("utf-8")
         except Exception:
             pass
@@ -1634,6 +1741,89 @@ def _foreground_and_size_window() -> dict[str, Any]:
     nums = [float(x.strip()) for x in cp.stdout.replace("{", "").replace("}", "").split(",") if x.strip().lstrip("-").isdigit()]
     rect = {"x": nums[0], "y": nums[1], "w": nums[2], "h": nums[3]} if len(nums) >= 4 else {"x": 30.0, "y": 30.0, "w": 1360.0, "h": 700.0}
     return {"rc": cp.returncode, "out": cp.stdout.strip(), "err": cp.stderr.strip()[:200], "rect": rect}
+
+
+def _snapshot_rusage_v4(pids: dict[str, list[int]]) -> dict[str, dict[int, dict[str, int]]]:
+    """Read macOS proc_pid_rusage(RUSAGE_INFO_V4) wakeups, physical footprint, and energy per PID."""
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    rusage = lib.proc_pid_rusage
+    rusage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+    rusage.restype = ctypes.c_int
+    buf_type = ctypes.c_uint64 * 37
+    out: dict[str, dict[int, dict[str, int]]] = {}
+    for role, plist in pids.items():
+        rmap: dict[int, dict[str, int]] = {}
+        for pid in plist:
+            buf = buf_type()
+            if rusage(int(pid), 4, ctypes.byref(buf)) == 0:
+                rmap[int(pid)] = {
+                    "pkg_idle_wkups": int(buf[4]),
+                    "interrupt_wkups": int(buf[5]),
+                    "phys_footprint": int(buf[9]),
+                    "billed_energy": int(buf[34]),
+                }
+        out[role] = rmap
+    return out
+
+
+def _measure_working_eyes_cost(
+    ctrl: DiagControllerServer,
+    *,
+    get_tracked_pids: Any,
+    duration_s: int,
+    label: str,
+) -> dict[str, Any]:
+    ctrl.run_cmd("set_theme", theme="light")
+    ctrl.run_cmd("navigate", url="/chat/ses_working_eyes", selector="chat_auto", settle_ms=3000)
+    time.sleep(3.0)
+    pids_before = get_tracked_pids()
+    cpu_before = base._snapshot_cpu_rss(pids_before)
+    ru_before = _snapshot_rusage_v4(pids_before)
+    t0 = time.monotonic()
+    dom_probe = ctrl.run_cmd(
+        "working_eyes_probe",
+        duration_ms=int(duration_s * 1000),
+        timeout=float(duration_s + 90),
+    )
+    wall_s = max(time.monotonic() - t0, 0.1)
+    pids_after = get_tracked_pids()
+    cpu_after = base._snapshot_cpu_rss(pids_after)
+    ru_after = _snapshot_rusage_v4(pids_after)
+    cpu_diff = base._diff_cpu_rss(cpu_before, cpu_after, wall_s)
+    rusage_diff: dict[str, Any] = {}
+    for role in sorted(set(ru_before) | set(ru_after)):
+        pkg_d = intr_d = energy_d = 0
+        fp_start = fp_end = 0
+        for pid, a in ru_after.get(role, {}).items():
+            fp_end += a["phys_footprint"]
+            b = ru_before.get(role, {}).get(pid)
+            if b:
+                fp_start += b["phys_footprint"]
+                pkg_d += max(0, a["pkg_idle_wkups"] - b["pkg_idle_wkups"])
+                intr_d += max(0, a["interrupt_wkups"] - b["interrupt_wkups"])
+                energy_d += max(0, a["billed_energy"] - b["billed_energy"])
+        rusage_diff[role] = {
+            "pkg_idle_wkups": pkg_d,
+            "pkg_idle_wkups_per_s": round(pkg_d / wall_s, 3),
+            "interrupt_wkups": intr_d,
+            "interrupt_wkups_per_s": round(intr_d / wall_s, 3),
+            "phys_footprint_start_mib": round(fp_start / (1024 * 1024), 2),
+            "phys_footprint_end_mib": round(fp_end / (1024 * 1024), 2),
+            "phys_footprint_delta_mib": round((fp_end - fp_start) / (1024 * 1024), 2),
+            "billed_energy_delta": energy_d,
+        }
+    out = {"label": label, "wall_s": round(wall_s, 2), "dom": dom_probe, "cpu_rss": cpu_diff, "rusage": rusage_diff}
+    wc_cpu = (cpu_diff.get("webcontent") or {}).get("cpu_pct")
+    gpu_cpu = (cpu_diff.get("gpu") or {}).get("cpu_pct")
+    wc_wk = (rusage_diff.get("webcontent") or {}).get("pkg_idle_wkups_per_s")
+    gpu_wk = (rusage_diff.get("gpu") or {}).get("pkg_idle_wkups_per_s")
+    _log(
+        f"[working_eyes_5m {label}] wall={round(wall_s,1)}s eyes={dom_probe.get('eyes_present_start')}/{dom_probe.get('eyes_present_end')} "
+        f"in_vp={dom_probe.get('eyes_in_viewport')} activations={dom_probe.get('playing_activations')} "
+        f"anims={dom_probe.get('animations_start')}->{dom_probe.get('animations_max')}->{dom_probe.get('animations_end')} "
+        f"WC={wc_cpu}%({wc_wk}wk/s) GPU={gpu_cpu}%({gpu_wk}wk/s)"
+    )
+    return out
 
 
 def _measure_page(
@@ -2025,6 +2215,11 @@ def main() -> int:
                 ab_base[bkey] = _measure_page(
                     ctrl, key=f"ab_base_{bkey}", url=burl, selector=bsel, themes=bthemes, wheel_mode=chosen_mode
                 )
+            eyes_seconds = int(os.environ.get("TRACE_EYES_SECONDS", "0") or "0")
+            if eyes_seconds > 0:
+                ab_base["working_eyes_5m"] = _measure_working_eyes_cost(
+                    ctrl, get_tracked_pids=_get_tracked_pids, duration_s=eyes_seconds, label=f"base_{UI_REF[:10]}"
+                )
 
             ab_cand: dict[str, Any] = {}
             if CANDIDATE_UI_SRC_DIR is not None:
@@ -2083,6 +2278,10 @@ def main() -> int:
                 arrow_probe = ctrl.run_cmd("sidebar_arrow_probe", href="/skills")
                 _log(f"[ab_cand_sidebar_arrow_probe] {json.dumps(arrow_probe)}")
                 ab_cand["sidebar_arrow_probe"] = arrow_probe
+                if eyes_seconds > 0:
+                    ab_cand["working_eyes_5m"] = _measure_working_eyes_cost(
+                        ctrl, get_tracked_pids=_get_tracked_pids, duration_s=eyes_seconds, label=f"cand_{CANDIDATE_UI_REF[:10]}"
+                    )
             report["ab_appshell"] = {
                 "baseline_ref": UI_REF,
                 "candidate_ref": CANDIDATE_UI_REF,
