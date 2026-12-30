@@ -16573,14 +16573,23 @@ def _ensure_model_hub_engine_during_prepare(
 ) -> dict:
     """Stage/repair required CPA files without making upgrade success depend on it."""
     from vibe import api
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
 
     try:
-        return api.ensure_model_hub_engine_installed(
+        result = api.ensure_model_hub_engine_installed(
             force=force,
             offline=True if offline else None,
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": str(exc)}
+    if result.get("ok"):
+        try:
+            # An older Avibe that still runs, or one that was stopped, has kept its own engine above. The
+            # installer calls this before it starts the new version, whose engine is to be here by then.
+            EngineRuntimeManager(offline=True if offline else None).fetch_packaged_archive()
+        except Exception:  # noqa: BLE001
+            logger.warning("The engine of this version could not be fetched beforehand", exc_info=True)
+    return result
 
 
 def cmd_restart():

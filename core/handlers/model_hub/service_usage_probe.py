@@ -273,6 +273,8 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
 # How long a start waits for another installation of the engine: a crossing takes well under a second,
 # a first download longer. After that the engine is prepared on demand, as after any other failure.
 _INSTALL_WAITS_S = (0.25, 0.5, 1, 2, 4, 8, 15, 30)
+# From a start that could not fetch the engine to the next attempt; the last one repeats until the net is back.
+_FETCH_WAITS_S = (5, 10, 20, 40, 60, 120, 300)
 
 
 def _resume_cause(error: Exception) -> str:
@@ -280,7 +282,8 @@ def _resume_cause(error: Exception) -> str:
     cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
     reason = getattr(cause, "reason", None) or (cause.args[0] if cause.args else None)
     if type(reason) is str and reason in {
-        "model_hub_engine_install_already_running", "engine_owner_busy", "engine_recovery_waiting_for_idle",
+        "model_hub_engine_install_already_running", "model_hub_engine_archive_download_failed",
+        "engine_owner_busy", "engine_recovery_waiting_for_idle",
         "engine_recovery_pending", "engine_withdrawn", "engine_updating", "previous_engine_alive"}:
         return reason
     code = local_os_errno(cause)
@@ -428,19 +431,38 @@ class _ModelHubUsageAndProbeMixin:
                     continue
                 # Another part of this start holds the installation for a moment. Giving up here
                 # left the engine down until somebody asked for it.
-                if _resume_cause(exc) == "model_hub_engine_install_already_running" and (wait := next(waits, None)):
+                cause = _resume_cause(exc)
+                if cause == "model_hub_engine_install_already_running" and (wait := next(waits, None)):
                     try:
                         await asyncio.wait_for(self._startup_wait_stopped.wait(), timeout=wait)
                     except asyncio.TimeoutError:
-                        continue
-                if (
-                    not self._runtime_resume_stopped
-                    and self._runtime_resume_task is asyncio.current_task()
-                    and self.store.load().enabled
-                ):
+                        if not self._runtime_resume_stopped:
+                            continue
+                if self._runtime_resume_stopped or not self.store.load().enabled:
+                    return  # The service stops, or the Model Hub was switched off meanwhile.
+                if self._runtime_resume_task is asyncio.current_task():
                     self._runtime_resume_failed = True
-                logger.error("Model Hub runtime resume failed; the engine is prepared on demand cause=%s", _resume_cause(exc))
+                    if cause == "model_hub_engine_archive_download_failed":
+                        self._resume_when_the_net_is_back()
+                logger.error("Model Hub runtime resume failed; the engine is prepared on demand cause=%s", cause)
                 return
+
+    def _resume_when_the_net_is_back(self) -> None:
+        """Nobody has to ask for the engine. Whoever does, or repairs it, is not held up by this."""
+
+        def resume() -> None:
+            if self._runtime_resume_failed and not self._runtime_resume_stopped and self._runtime_resume_task.done():
+                self._runtime_resume_task = asyncio.create_task(
+                    self._resume_runtime_intent(),
+                    name="model-hub-runtime-resume",
+                )
+
+        wait = _FETCH_WAITS_S[min(self._runtime_fetch_failures, len(_FETCH_WAITS_S) - 1)]
+        self._runtime_fetch_failures += 1
+        if self._runtime_resume_timer is not None:
+            self._runtime_resume_timer.cancel()
+        self._runtime_resume_timer = asyncio.get_running_loop().call_later(wait, resume)
+        logger.warning("Model Hub engine could not be fetched; trying again in %s s", wait)
 
     async def _ensure_runtime_dependency(
         self,

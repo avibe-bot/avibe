@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import threading
 import time
 
@@ -171,6 +172,72 @@ def test_no_controller_stages_without_selecting_or_writing_legacy_hint(tmp_path,
     assert manager.resolve_binary() == binary
     assert manager.ensure()["changed"] is False
     assert not (manager.runtime_dir / "current.json").exists()
+
+
+def _older_avibe_with_its_engine(root, monkeypatch, *, envelope=None):
+    """What a running older Avibe has: its engine is active. The manager is that of the new package."""
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
+
+    manager = EngineRuntimeManager(runtime_dir=root / "runtime")
+    old, new = fixture_manifest(root / "old", version="v8.0.30"), fixture_manifest(root / "new", version="v8.0.40")
+    first, second = (new, old) if envelope else (old, new)
+    result = manager.stage_manifest(first, envelope=envelope, minimum="3.2.6" if envelope else None)
+    journal = EngineJournal(manager.runtime_dir)
+    journal.save({**journal.load(), "active": result["generation"], "staged": []})
+    monkeypatch.setattr(manager, "bundled_manifest_bytes", lambda: second)
+    return manager, second, journal
+
+
+def test_the_new_engine_is_on_the_disk_before_the_older_avibe_stops(tmp_path, monkeypatch):
+    manager, raw, journal = _older_avibe_with_its_engine(tmp_path, monkeypatch)
+    before, installs = journal.load(), sorted(manager.runtime_dir.glob("versions/*/*/*"))
+    lock = manager._acquire_mutation_lock()  # the older Avibe is at work
+    assert lock is not None
+    try:
+        assert manager.fetch_packaged_archive() == "ready"
+    finally:
+        manager._release_mutation_lock(lock)
+    assert journal.load() == before and sorted(manager.runtime_dir.glob("versions/*/*/*")) == installs
+    assert not list(manager.runtime_dir.glob("downloads/*.tmp"))
+    # The first start of the new version, without a net.
+    shutil.rmtree(tmp_path / "new")
+    assert manager.offline_copy().stage_manifest(raw)["ok"]
+    assert manager.fetch_packaged_archive() == "installed"
+
+
+def test_an_engine_that_arrives_damaged_is_not_kept(tmp_path, monkeypatch):
+    manager, _raw, journal = _older_avibe_with_its_engine(tmp_path, monkeypatch)
+    before = journal.load()
+    archive = next((tmp_path / "new").glob("engine.*"))
+    archive.write_bytes(bytes(archive.stat().st_size))
+    kept = sorted(manager.runtime_dir.glob("downloads/*"))
+    assert manager.fetch_packaged_archive() == "model_hub_engine_archive_checksum_mismatch"
+    assert sorted(manager.runtime_dir.glob("downloads/*")) == kept and journal.load() == before
+
+
+def test_a_newer_engine_from_the_list_needs_no_packaged_one(tmp_path, monkeypatch):
+    manager, _raw, _journal = _older_avibe_with_its_engine(tmp_path, monkeypatch, envelope=b"test-only provenance")
+    kept = sorted(manager.runtime_dir.glob("downloads/*"))
+    assert manager.fetch_packaged_archive() == "newer_engine_runs"
+    assert sorted(manager.runtime_dir.glob("downloads/*")) == kept
+
+
+def test_the_fetch_before_a_restart_is_a_process_with_an_end(tmp_path, monkeypatch):
+    from vibe.model_hub_runtime import installer
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENGINE_OFFLINE", "1")
+    (tmp_path / "vibe").mkdir()  # The restart job runs in the person's own folder, where anything may lie.
+    monkeypatch.chdir(tmp_path)
+    with (tmp_path / "restart.log").open("a+") as log:
+        assert installer.fetch_packaged_engine(60, log) == "done"
+        log.seek(0)
+        assert "engine archive: model_hub_engine_archive_unavailable_offline" in log.read()
+        partial = installer.EngineRuntimeManager().runtime_dir / "downloads" / installer._EngineFetcher.PARTIAL
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(b"half")
+        assert installer.fetch_packaged_engine(0.01, log) == "timed out"
+    assert not partial.exists()
 
 
 def test_required_manifest_ignores_staged_candidate_and_foreign_legacy_hint(tmp_path, monkeypatch):

@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 import psutil
 
@@ -59,6 +59,8 @@ logger = logging.getLogger(__name__)
 _RESTART_LOG_RETENTION = 10
 _SERVICE_LOCK_RELEASE_TIMEOUT_SECONDS = 30.0
 _SERVICE_LOCK_RELEASE_POLL_INTERVAL_SECONDS = 0.025
+# The engine is about 54 MB: enough for a line of 2.5 Mbit/s. On a slower one the new version fetches it.
+_ENGINE_FETCH_LIMIT_SECONDS = 180.0
 # What the desktop launcher stamps on a Runtime it starts. The launch set adds
 # what that Runtime resolves its own tools through; the interpreter's `PYTHON*`
 # settings travel with it too.
@@ -761,6 +763,12 @@ def _run_restart_job(
         if refusal := remote_restart_refusal():
             payload.update(code=refusal['code'], reason=refusal['reason'])
             return fail(refusal['message'], 3, started_at=restart_started_at)
+        if trigger == "upgrade":
+            # The old version answers on while the engine of this one is fetched. Fetched after
+            # the stop, every conversation on the Model Hub would wait for it.
+            fetch_started_at = time.monotonic()
+            write(f"Model Hub engine of this version: {_fetch_packaged_engine(log)}")
+            mark_duration("fetch_engine_seconds", fetch_started_at)
         write(f"relaunching {_carry_desktop_identity()}")
         env_prewarm = _start_runtime_environment_prewarm()
         if env_prewarm is not None:
@@ -990,6 +998,16 @@ def _run_restart_job(
                 write(f"failed to schedule pending follow-up restart: {exc}")
 
         return 0
+
+
+def _fetch_packaged_engine(log: IO[str]) -> str:
+    """Never a reason not to restart: without it the new version fetches the engine itself."""
+    try:
+        from vibe.model_hub_runtime.installer import fetch_packaged_engine
+
+        return fetch_packaged_engine(_ENGINE_FETCH_LIMIT_SECONDS, log)
+    except Exception as exc:  # noqa: BLE001
+        return f"not fetched: {exc}"
 
 
 def remote_restart_refusal() -> dict | None:
