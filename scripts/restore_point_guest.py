@@ -97,7 +97,7 @@ def ends_quietly_when_asked_again(provider):
     scripted = provider.stream
 
     async def stream(request, cancel):
-        if '[Nobody reads the final message.' in str(request.messages[-1]):
+        if 'obody reads the final message.' in str(request.messages[-1]):  # Its words changed in 2026-12.
             yield Done(assistant(''))
             return
         async for event in scripted(request, cancel):

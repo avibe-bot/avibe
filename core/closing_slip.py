@@ -556,7 +556,7 @@ MAIL_ON_A_CARD = (
 #: Without a word: a card or a notice in the room since then, or a to-do of his that the Session struck with a reason.
 SOMETHING_NEW = (
     "SELECT 1 FROM json_each(:types) t CROSS JOIN messages m ON m.session_id = :room AND m.type = t.value AND m.created_at > :since WHERE m.author <> 'user' "
-    "UNION ALL SELECT 1 FROM message_todos d JOIN json_each(:pages) p ON p.value = d.session_id WHERE d.struck_at > :since AND d.struck_by = 'agent' AND d.why <> '' LIMIT 1")
+    "UNION ALL SELECT 1 FROM message_todos d JOIN json_each(:rooms) r ON r.value = d.session_id WHERE d.struck_at > :since AND d.struck_by = 'agent' AND d.why <> '' LIMIT 1")
 
 
 def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length: int | bool) -> bool:
@@ -571,21 +571,20 @@ def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length
     from storage import message_reactions, rooms
     from storage.messages_service import types_with
 
-    message_id = heard["message_id"]
-    if type(length) is int and length == 0 and (
-            message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji")
-            or not heard["im_room"] and conn.execute(sql(SOMETHING_NEW), {
-                "types": json.dumps(types_with("inboxPreview")), "room": heard["room_id"] or heard["session_id"], "since": heard["heard_at"] or "9",
-                "pages": json.dumps([heard["session_id"], *rooms.topic_pages(conn, heard["session_id"])])}).first()):
-        return True
-    if type(length) is not int or length > EMOJI_SAYS_IT:
-        return False
-    came_in, words = conn.execute(sql(
-        "SELECT (SELECT count(*) FROM message_deliveries WHERE turn_id = :turn AND +state = 'accepted'), content_text FROM messages WHERE id = :id"),
-        {"turn": turn_id, "id": message_id}).one()
-    if came_in != 1 or {"?", "？"} & set(words or ""):
-        return False
+    message_id, no_words = heard["message_id"], type(length) is int and length == 0
+    if not no_words:
+        if type(length) is not int or length > EMOJI_SAYS_IT:
+            return False
+        came_in, words = conn.execute(sql(
+            "SELECT (SELECT count(*) FROM message_deliveries WHERE turn_id = :turn AND +state = 'accepted'), content_text FROM messages WHERE id = :id"),
+            {"turn": turn_id, "id": message_id}).one()
+        if came_in != 1 or {"?", "？"} & set(words or ""):
+            return False
     if message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji"):
+        return True
+    if no_words and not heard["im_room"] and conn.execute(sql(SOMETHING_NEW), {
+            "types": json.dumps(types_with("inboxPreview")), "room": heard["room_id"] or heard["session_id"], "since": heard["heard_at"] or "9",
+            "rooms": json.dumps([heard["session_id"], *rooms.topics_of(conn, heard["session_id"])])}).first():
         return True
     bot = bot_handle_for_session_id(heard["session_id"])
     return bool(bot and heard["heard_at"] and heard["heard_on"] == "avibe" and not heard["im_room"]

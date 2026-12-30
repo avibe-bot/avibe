@@ -8,7 +8,8 @@ import json
 import pytest
 
 from core import closing_slip
-from storage import matters, message_deliveries as store, quota_continuations as quota
+from core.speaking_texts import unheard_line
+from storage import matters, message_deliveries as store, message_reactions, quota_continuations as quota
 from storage.background_turn_runs import run_update_event_transaction
 from storage.models import agent_sessions
 from tests.test_partner_topic_talk import _start_topic, create, local_owner, send, talk  # noqa: F401
@@ -21,13 +22,14 @@ from tests.two_rooms import begin, hear, step
 pytestmark = pytest.mark.asyncio
 
 
-def _comes_back(engine, turn):
+def _comes_back(engine, turn, length=40):
     """The command in the line, or None."""
     with engine.begin() as conn:
-        lost = closing_slip.lost(conn, turn, 40)[0]
-        back = closing_slip.bring_back(conn, PERSON, turn, 40)
+        lost = closing_slip.lost(conn, turn, length)[0]
+        back = closing_slip.bring_back(conn, PERSON, turn, length)
     assert (back is not None) is lost
-    return back and back[1].partition('To say this to the user: ')[2].rstrip(']')
+    before, after = unheard_line('HERE').split('vibe send HERE')
+    return back and back[1].removeprefix(before).removesuffix(after)
 
 
 def _his_address(owner, room):
@@ -179,6 +181,32 @@ async def test_a_mail_on_its_card_is_told(talk, here, asked, mail, length, comes
     _writes_a_mail(engine, here, **mail)
     with engine.connect() as conn:
         assert closing_slip.lost(conn, turn, length)[0] is comes
+
+
+@pytest.mark.parametrize('sees, comes', [
+    ('nothing', True), ('an emoji', False), ('a card', False), ('a card of before', True), ('a card elsewhere', True), ('its own step', True),
+    ('his to-do struck with a word', False), ('one he struck himself', True), ('one of somebody else', True), ('a mail', False)])
+async def test_an_end_without_words_is_asked_about_where_he_sees_nothing(talk, here, vibe, sees, comes):  # noqa: F811
+    """Product, 2026-12-30: told means anything he can see. He may have asked a question: there are no words that could say more."""
+    from storage import message_todos, messages_service
+
+    engine, owner, wakes = talk
+    turn, his = await _asked(engine, owner, wakes, here, 'May I?')
+    if sees == 'an emoji':
+        with run_update_event_transaction(engine) as conn:
+            message_reactions.write(conn, here, his['id'], message_reactions.AGENT, {'emoji': '👍'}, '2026-12-30T00:00:00Z')
+    elif 'mail' in sees:
+        _writes_a_mail(engine, here)
+    elif 'card' in sees or 'step' in sees:
+        with run_update_event_transaction(engine) as conn:
+            row = messages_service.append(conn, scope_id=None, session_id=create(owner) if 'elsewhere' in sees else here, platform='avibe', author='system', message_type='assistant' if 'step' in sees else 'notify', text='A card')
+            conn.exec_driver_sql('UPDATE messages SET created_at=? WHERE id=?', ('2020-01-01T00:00:00Z' if 'before' in sees else '9999-12-27T00:00:00Z', row['id']))
+    elif sees != 'nothing':
+        with run_update_event_transaction(engine) as conn:
+            message_todos.put(conn, 'sesk8m4q2p7x' if 'else' in sees else here, 'msg_todo', 0, by=message_reactions.AGENT, line='choose')
+            who = 'owner' if 'himself' in sees else message_reactions.AGENT
+            assert message_todos.strike(conn, 'msg_todo', 0, by=who, why=None if who == 'owner' else 'Done, all nine.')
+    assert _comes_back(engine, turn, 0) == (_his_address(owner, here) if comes else None)
 
 
 async def test_the_look_for_the_card_goes_by_the_partners_mails_since_then(talk):  # noqa: F811
