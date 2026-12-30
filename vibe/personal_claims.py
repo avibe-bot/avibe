@@ -216,7 +216,7 @@ def redirect_origin_allows_auto_accept(origin: str, *, admitted_owner: bool) -> 
 
 class _Flow:
     constrained = False
-    def __init__(self, mode, locale, *, origin="", admitted_owner=False, expected=None, expected_account=None, admit=None, confirm=None, show=None, on_bound=None):
+    def __init__(self, mode, locale, *, origin="", admitted_owner=False, expected=None, expected_account=None, admit=None, begin=None, confirm=None, show=None, on_bound=None):
         self.on_bound = on_bound
         self._home: ClaimHome | None = None
         self.previous_expiry = None
@@ -226,7 +226,7 @@ class _Flow:
         self._declined_upstream = False
         self.mode, self.locale, self.origin = mode, locale, origin
         self.expected, self.confirm, self.show = expected, confirm, show
-        self.expected_account, self.admit = expected_account, admit
+        self.expected_account, self.admit, self.begin = expected_account, admit, begin
         self.lock = threading.Condition()
         self.ready = threading.Event()
         self.view = {"state": "starting"}
@@ -322,6 +322,8 @@ class _Flow:
             self.update("declined")
             return
         self._check_home()
+        if self.begin is not None:
+            self.begin()  # Under the claim's lock and before anything is asked for: one process at a time is here.
         ticket = self.ticket = client.start(source.installation, source.device, self.mode, self.locale, origin=self.origin, state=state)
         self._cleanup_client = client
         self._check_time()
@@ -566,15 +568,15 @@ def _names(named: str, grant: Grant) -> bool:
     return hmac.compare_digest(named.translate(fold).encode(), grant.email.translate(fold).encode())
 
 
-def link_claim(*, show_link: Callable[[str], None], expected_account: str, admit: Callable[[str, Grant], bool],
-               locale="en") -> _Flow:
+def link_claim(*, begin: Callable[[], None], show_link: Callable[[str], None], expected_account: str,
+               admit: Callable[[str, Grant], bool], locale="en") -> _Flow:
     """A link claim whose account was named beforehand; its caller runs it, and may cancel it from another thread.
 
-    ``admit(claim_id, grant)`` is the last word before the account is accepted: anything but True declines.
+    ``begin()`` comes before the first request. ``admit(claim_id, grant)`` is the last word before the account is accepted: anything but True declines.
     """
-    if not text(expected_account, 254) or not callable(show_link) or not callable(admit):
+    if not text(expected_account, 254) or not callable(begin) or not callable(show_link) or not callable(admit):
         raise ClaimError("link_confirmation_required")
-    return _Flow("link", locale, expected_account=expected_account, admit=admit, show=show_link)
+    return _Flow("link", locale, expected_account=expected_account, admit=admit, begin=begin, show=show_link)
 
 
 def binding_from(claim_id: str) -> bool | None:

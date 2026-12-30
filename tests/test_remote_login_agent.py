@@ -261,6 +261,32 @@ def test_a_link_whose_process_died_is_said_to_be_lost(claim_peer, monkeypatch, c
     assert agent.wait() == 1 and "is gone" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("overwritten", [False, True])
+def test_a_link_that_is_still_being_asked_for_can_be_withdrawn(claim_peer, monkeypatch, service, overwritten):
+    """`vibe remote stop` while avibe.bot has not answered the first request yet."""
+    told, asked, ended = [], claim_peer.request, []
+
+    def request(method, path, body, headers):
+        asked(method, path, body, headers)
+        if path == "/api/v1/claims":
+            assert agent._read()["state"] == "asking" and agent.waiting() is None
+            ended.append(agent.end_waiting(seconds=0))
+            if overwritten:  # Our word and the link crossed: whoever still waits for the end says it again.
+                agent._write(**{**agent._read(), "state": "asking"})
+
+    monkeypatch.setattr(claim_peer, "request", request)
+
+    def announce(line):
+        told.append(line)
+        if "url" in line:
+            assert agent.end_waiting(seconds=0) is False
+
+    assert agent._carry(OWNER, announce, tick=0.01) == 1
+
+    assert ended == [False] and claim_peer.decisions == ["decline"] and not _instance()
+    assert ("url" in told[0]) is overwritten and agent._read()["state"] == "ended"
+
+
 def test_a_link_withdrawn_before_the_acceptance_never_binds(claim_peer, monkeypatch, service):
     """The person cancels while the answer of avibe.bot is under way, and before the watcher looks."""
     told = []

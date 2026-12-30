@@ -127,6 +127,10 @@ def _read() -> dict:
     return saved if isinstance(saved, dict) else {}
 
 
+#: What the waiting half writes while it runs: a link is being asked for, waits, was withdrawn, or Avibe is being started.
+_RUNS = ("asking", "waiting", "withdrawn", "starting")
+
+
 def _me() -> dict:
     from vibe import runtime
 
@@ -139,7 +143,7 @@ def _lives(saved: dict) -> bool:
     from vibe import runtime
 
     pid = saved.get("pid")
-    if saved.get("state") not in ("waiting", "withdrawn", "starting") or type(pid) is not int or not runtime.pid_alive(pid):
+    if saved.get("state") not in _RUNS or type(pid) is not int or not runtime.pid_alive(pid):
         return False
     return runtime.process_start_token(pid) == saved.get("born")
 
@@ -165,10 +169,11 @@ def end_waiting(seconds: float = 30) -> bool | None:
     saved = _read()
     if not _lives(saved):
         return None
-    if saved["state"] == "waiting":
-        _write(**{**saved, "state": "withdrawn"})
     until = time.monotonic() + seconds
     while _lives(saved):
+        now = _read()  # Each time: the waiting half may have written its link over our word.
+        if now.get("id") == saved.get("id") and now.get("state") in ("asking", "waiting"):
+            _write(**{**now, "state": "withdrawn"})
         if time.monotonic() >= until:
             return False
         time.sleep(0.2)
@@ -291,7 +296,13 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
 
     mine, told, over = uuid4().hex, threading.Event(), threading.Event()
 
+    def begin() -> None:
+        _write(state="asking", id=mine, account=wanted, **_me())
+
     def show(url: str) -> None:
+        if (now := _read()).get("id") == mine and now.get("state") == "withdrawn":
+            claim.cancel()  # While avibe.bot was asked for it. Nobody is shown this link.
+            return
         _write(state="waiting", id=mine, account=wanted, url=url, expires_at=claim.ticket.expiry, **_me())
         told.set()
         announce({"url": url})
@@ -318,7 +329,7 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
                     pass  # Already accepted: the binding stands, and is told as such.
                 return
 
-    claim = personal_claims.link_claim(show_link=show, expected_account=wanted, admit=admit)
+    claim = personal_claims.link_claim(begin=begin, show_link=show, expected_account=wanted, admit=admit)
     threading.Thread(target=watch, name="remote-login-withdrawn", daemon=True).start()
     try:
         view = claim.run()
@@ -333,7 +344,7 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
                "seconds": seconds if type(seconds) is int and seconds > 0 else 60}
         if not told.is_set():
             announce(end)
-        elif _read().get("id") == mine:
+        if _read().get("id") == mine:
             _write(id=mine, **end)
         return 1
     host, email = view["hostname"], view["account"]["email"]
@@ -359,7 +370,7 @@ def wait() -> int:
     while True:
         saved = _read()
         state = saved.get("state")
-        if state in ("waiting", "withdrawn", "starting"):
+        if state in _RUNS:
             if _lives(saved):
                 time.sleep(1)
                 continue
