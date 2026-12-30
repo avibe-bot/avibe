@@ -127,6 +127,12 @@ export type ComposerAttachment = {
 // concurrency still prevents a large drop from saturating the connection.
 const UPLOAD_CONCURRENCY = 4;
 
+// A finger resting on one of the box's controls selects nothing: iOS otherwise takes the nearest words,
+// those of the message above, and lifts an icon like a picture. Both are inherited, so the controls the
+// caller passes in are covered; the input itself is never inside, for iOS gives no focus to a field
+// whose text cannot be selected.
+const UNSELECTABLE_CONTROLS = 'select-none [-webkit-touch-callout:none]';
+
 // Unique-enough id for an optimistic attachment chip before the server token
 // lands. Date.now() collides within a batch, so the random suffix separates
 // files staged in the same tick.
@@ -2757,7 +2763,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     </>
   );
   const mediaControls = mediaEnabled && (
-    <div className="flex items-end">
+    <div className={cn('flex items-end', UNSELECTABLE_CONTROLS)}>
       {attachControl}
       {voiceControl}
     </div>
@@ -3079,7 +3085,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {workingSweep}
           {holdSurface}
           <div className="flex w-full min-w-0 px-1.5">{inputControl}</div>
-          <div className="flex w-full items-center justify-between gap-2">
+          <div className={cn('flex w-full items-center justify-between gap-2', UNSELECTABLE_CONTROLS)}>
             <div className="flex shrink-0 items-center gap-1">
               {voiceDiscardControl}
               {mediaEnabled && <div className="flex items-end">{attachControl}</div>}
@@ -3106,8 +3112,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {holdSurface}
           {mediaControls}
           {inputControl}
-          {sendControls}
-          {voiceDiscardControl}
+          <div className={cn('contents', UNSELECTABLE_CONTROLS)}>
+            {sendControls}
+            {voiceDiscardControl}
+          </div>
         </div>
       )}
     </div>

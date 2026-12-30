@@ -57,6 +57,20 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
+describe('a finger resting on the controls', () => {
+  // jsdom has no long press; what decides it on iOS is these two inherited properties (the class pins them).
+  const covered = (element: Element) => element.closest('.select-none')?.classList.contains('[-webkit-touch-callout:none]') === true;
+
+  it.each(['stacked', 'inline'] as const)('selects nothing around the %s box, and leaves the input selectable', async (layout) => {
+    renderComposer({ layout, actions: <button type="button">route</button> });
+    const mic = await screen.findByRole('button', { name: en.chat.compose.voice });
+    const controls = [mic, ...[en.chat.compose.attach, en.chat.compose.send, ...(layout === 'stacked' ? ['route'] : [])]
+      .map((name) => screen.getByRole('button', { name }))];
+    for (const control of controls) expect(covered(control)).toBe(true);
+    expect(screen.getByRole('textbox').closest('.select-none')).toBeNull();
+  });
+});
+
 describe('Composer stacked layout', () => {
   it('puts the input on its own row above Attach on the left and the route, Voice and Send on the right', async () => {
     renderComposer({ layout: 'stacked', actions: <button type="button">route</button> });
