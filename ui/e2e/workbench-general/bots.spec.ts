@@ -257,9 +257,9 @@ for (const theme of ['light'] as const) {
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
 
     await bell.click();
-    const sessions = popover.getByRole('switch', { name: '会话消息' });
+    const sessions = popover.getByRole('switch', { name: '话题消息' });
     await expect(sessions).toHaveAttribute('aria-checked', 'false');
-    await expect(popover).toContainText('会话消息照常进收件箱');
+    await expect(popover).toContainText('话题消息照常进收件箱');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-menu-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
     // The click resolves once it is dispatched; the save reaches the route afterwards.
     await sessions.click();
@@ -332,8 +332,8 @@ for (const theme of ['light'] as const) {
     // No rename: the name is not a click-to-edit title, and the menu offers no
     // rename, archive, pin, hide, or fork.
     await expect(header.locator('input')).toHaveCount(0);
-    await header.getByRole('button', { name: 'Session actions' }).first().click();
-    const actions = page.getByRole('group', { name: 'Session actions' });
+    await header.getByRole('button', { name: 'Conversation actions' }).first().click();
+    const actions = page.getByRole('group', { name: 'Conversation actions' });
     await expect(actions.getByRole('button')).toHaveText([
       /^Find in chat(?:Ctrl\+F|⌘F)$/,
       'Edit profile',
@@ -599,8 +599,8 @@ for (const theme of ['light'] as const) {
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-hide-details-on-${theme}.png` });
 
     const header = page.locator('[data-chat-header]');
-    await header.getByRole('button', { name: '会话操作' }).first().click();
-    const toggle = page.getByRole('group', { name: '会话操作' }).getByRole('switch', { name: '隐藏细节' });
+    await header.getByRole('button', { name: '对话操作' }).first().click();
+    const toggle = page.getByRole('group', { name: '对话操作' }).getByRole('switch', { name: '隐藏细节' });
     await toggle.click();
     await expect.poll(() => patches).toEqual([{ hide_details: false }]);
     await expect(toggle).toHaveAttribute('aria-checked', 'false');
@@ -1320,7 +1320,7 @@ test('two open tabs follow a Bot removal and a switch change to the server\'s ba
   const popover = a.getByRole('dialog', { name: '收件箱' });
   await expect(popover).not.toContainText('首席安全官');
   await popover.getByRole('button', { name: '通知设置' }).click();
-  await popover.getByRole('switch', { name: '会话消息' }).click();
+  await popover.getByRole('switch', { name: '话题消息' }).click();
 
   // Both tabs show the number the server gives every reader.
   await expect.poll(() => badgeTotal()).toBe(3);
@@ -1338,9 +1338,9 @@ test('on a phone the Inbox opens with one plain search bar', async ({ page }) =>
   await serveBots(page, 'zh', [MAIN, CSO, PM]);
   await page.setViewportSize({ width: 390, height: 844 });
   await open(page, '/inbox', { lang: 'zh', theme: 'light' });
-  const search = page.locator('main').getByRole('button', { name: '搜索全部会话' });
+  const search = page.locator('main').getByRole('button', { name: '搜索全部对话' });
   await expect(search).toBeVisible();
-  await expect(search).toHaveText('搜索全部会话');
+  await expect(search).toHaveText('搜索全部对话');
   expect(await search.evaluate((node) => {
     const style = getComputedStyle(node);
     return [node.getBoundingClientRect().height, style.borderTopWidth, style.boxShadow];
@@ -1366,7 +1366,7 @@ for (const theme of ['light'] as const) {
     await expect(nav.getByRole('link', { name: '工作台' })).toBeVisible();
     await expect(nav.getByRole('button', { name: '新建', exact: true })).toHaveCount(0);
     await expect(page.locator('main').getByRole('button', { name: '首席安全官，2 条未读', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '在 中文项目 里新建会话' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '在 中文项目 里新建话题' })).toBeVisible();
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-phone-workbench-${theme}.png` });
 
     // The brand header stays the brand (logo and name, as before), 44px tall, with no

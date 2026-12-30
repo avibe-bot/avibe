@@ -17101,10 +17101,13 @@ def sessions_mark_read(session_id: str):
             # Only this Session's badge can change. Count it on the same
             # reader/platform projection, not from UPDATE rowcount (which
             # includes other platforms and non-badge agent messages).
+            from storage.agent_session_rows import is_bot_session as _row_is_bot_session
+
             before_target = messages_service.unread_counts_by_session(
                 conn, platform="avibe", scope_ids=accessible_scope_ids,
                 topics=topics, include_marks=True,
                 hidden_session_ids=hidden_session_ids, only_session=session_id,
+                only_session_is_bot=_row_is_bot_session(conn, session_id),
                 include_visible_bots=authorization_context.can_read_instance,
             )
             if marking and not before_target:

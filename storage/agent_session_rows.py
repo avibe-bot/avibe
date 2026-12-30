@@ -357,7 +357,11 @@ def bot_session_ids(conn: Connection) -> set[str]:
 
 
 def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
-    """Resolve the Bot handle for ``session_id``, supporting both ``ses_<handle>`` and promoted chat ids."""
+    """Resolve the Bot handle for ``session_id``, supporting both ``ses_<handle>`` and promoted chat ids.
+
+    Uses PK lookups only (``agent_sessions.id`` -> ``agents.id``) so ordinary Sessions never scan ``agents``
+    or break on minimal/pre-cut databases that lack the ``agents`` table.
+    """
     from storage.models import agents
 
     text = str(session_id or "")
@@ -365,23 +369,43 @@ def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
         return None
     if text == MAIN_BOT_SESSION_ID:
         return "main"
-    row = conn.execute(
-        select(_bot_handle_column())
-        .select_from(agents)
-        .where(_bot_handle_column().is_not(None), _bot_session_id_column() == text)
-        .order_by(agents.c.archived_at.is_not(None), agents.c.id)
-        .limit(1)
-    ).first()
-    if row and isinstance(row[0], str) and row[0]:
-        return row[0]
     if is_bot_session_id(text):
-        handle = text[len(BOT_SESSION_ID_PREFIX):]
+        return text[len(BOT_SESSION_ID_PREFIX):] or None
+    try:
+        sess = conn.execute(
+            select(
+                agent_sessions.c.agent_id,
+                func.json_extract(
+                    case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}"),
+                    f"$.{MAIN_SESSION_METADATA_KEY}",
+                ),
+            )
+            .where(agent_sessions.c.id == text)
+            .limit(1)
+        ).first()
+        if not sess or sess[1] != BOT_SESSION_METADATA_VALUE or not sess[0]:
+            return None
+        meta_raw = conn.scalar(select(agents.c.metadata_json).where(agents.c.id == sess[0]).limit(1))
+    except OperationalError:
+        return None
+    if not isinstance(meta_raw, str) or not meta_raw:
+        return None
+    try:
+        bot_record = json.loads(meta_raw).get("bot")
+    except (TypeError, ValueError):
+        return None
+    if isinstance(bot_record, dict) and bot_record.get("session_id") == text:
+        handle = str(bot_record.get("handle") or "").strip()
         return handle or None
     return None
 
 
 def bot_session_id_for_handle(conn: Connection, handle: Any) -> str:
-    """Resolve the permanent Session id for ``handle``, falling back to ``ses_<handle>``."""
+    """Resolve the permanent Session id for ``handle``, falling back to ``ses_<handle>``.
+
+    Seeks ``agents`` via the unique ``normalized_name`` index (promoted chats always name their Bot Agent
+    after their handle), avoiding any full scan of ``agents``.
+    """
     from storage.models import agents
 
     text = str(handle or "").strip()
@@ -389,15 +413,23 @@ def bot_session_id_for_handle(conn: Connection, handle: Any) -> str:
         return ""
     if text == "main":
         return MAIN_BOT_SESSION_ID
-    row = conn.execute(
-        select(_bot_session_id_column())
-        .select_from(agents)
-        .where(_bot_handle_column() == text)
-        .order_by(agents.c.archived_at.is_not(None), agents.c.id)
-        .limit(1)
-    ).first()
-    if row and isinstance(row[0], str) and row[0]:
-        return row[0]
+    try:
+        row = conn.execute(
+            select(agents.c.metadata_json, agents.c.archived_at)
+            .where(agents.c.normalized_name == text)
+            .limit(1)
+        ).first()
+    except OperationalError:
+        row = None
+    if row and row[1] is None and isinstance(row[0], str) and row[0]:
+        try:
+            bot_record = json.loads(row[0]).get("bot")
+        except (TypeError, ValueError):
+            bot_record = None
+        if isinstance(bot_record, dict) and bot_record.get("handle") == text:
+            kept = str(bot_record.get("session_id") or "").strip()
+            if kept:
+                return kept
     return f"{BOT_SESSION_ID_PREFIX}{text}"
 
 
@@ -464,10 +496,82 @@ def visible_bot_backends(conn: Connection, agent_ids: set[str]) -> dict[str, str
 
 
 def visible_bot_session_agent_id(conn: Connection, session_id: Any) -> str | None:
+    from storage.models import agents
+
     if not isinstance(session_id, str) or not session_id or is_partner_topic(session_id):
         return None
-    row = conn.execute(_visible_bot_sessions().where(agent_sessions.c.id == session_id)).first()
-    return row.bot_agent_id if row else None
+    try:
+        sess = conn.execute(
+            select(
+                agent_sessions.c.agent_id,
+                agent_sessions.c.scope_id,
+                agent_sessions.c.status,
+                agent_sessions.c.visibility,
+                agent_sessions.c.agent_backend,
+                agent_sessions.c.metadata_json,
+            )
+            .where(agent_sessions.c.id == session_id)
+            .limit(1)
+        ).first()
+    except OperationalError:
+        return None
+    if (
+        sess is None
+        or not sess.agent_id
+        or sess.scope_id is not None
+        or sess.status != "active"
+        or sess.visibility != "foreground"
+        or sess.agent_backend != "vibey"
+    ):
+        return None
+    try:
+        sess_meta = json.loads(sess.metadata_json) if isinstance(sess.metadata_json, str) and sess.metadata_json else {}
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(sess_meta, dict):
+        return None
+    kind = sess_meta.get(MAIN_SESSION_METADATA_KEY)
+    is_main = session_id == MAIN_BOT_SESSION_ID
+    if is_main:
+        if kind != MAIN_SESSION_METADATA_VALUE:
+            return None
+    elif kind != BOT_SESSION_METADATA_VALUE:
+        return None
+    try:
+        ag = conn.execute(
+            select(
+                agents.c.id,
+                agents.c.backend,
+                agents.c.enabled,
+                agents.c.archived_at,
+                agents.c.source,
+                agents.c.metadata_json,
+            )
+            .where(agents.c.id == sess.agent_id)
+            .limit(1)
+        ).first()
+    except OperationalError:
+        return None
+    if ag is None or ag.backend != "vibey" or not ag.enabled or ag.archived_at is not None:
+        return None
+    try:
+        ag_meta = json.loads(ag.metadata_json) if isinstance(ag.metadata_json, str) and ag.metadata_json else {}
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(ag_meta, dict):
+        return None
+    bot_record = ag_meta.get("bot")
+    if not isinstance(bot_record, dict) or bot_record.get("removed_at") is not None:
+        return None
+    handle = bot_record.get("handle")
+    if not isinstance(handle, str) or not handle or handle in SYSTEM_BOT_HANDLES:
+        return None
+    expected_sid = str(bot_record.get("session_id") or "").strip() or f"{BOT_SESSION_ID_PREFIX}{handle}"
+    if expected_sid != session_id:
+        return None
+    if is_main and not (ag.source == "builtin" and ag_meta.get("builtin_bot") == "main"):
+        return None
+    return str(ag.id)
 
 
 def hidden_bot_session_ids(conn: Connection, *, can_read: bool) -> set[str]:
@@ -481,6 +585,7 @@ def is_bot_session(conn: Connection, session_id: Any) -> bool:
 
     A removed Bot's Session still counts: it is kept, hidden, for the Bot to reconnect to. A promoted chat whose Bot
     went back to an ordinary chat drops its ``$.bot.session_id`` binding so it is no longer a Bot Session.
+    Uses PK lookups for non-``ses_`` ids so ordinary Sessions never scan ``agents`` or break on minimal DBs.
     """
 
     from storage.models import agents
@@ -490,12 +595,36 @@ def is_bot_session(conn: Connection, session_id: Any) -> bool:
         return False
     if text == MAIN_BOT_SESSION_ID:
         return True
-    return (
-        conn.execute(
-            select(agents.c.id).where(_bot_handle_column().is_not(None), _bot_session_id_column() == text).limit(1)
+    if is_bot_session_id(text):
+        handle = text[len(BOT_SESSION_ID_PREFIX):]
+        try:
+            return conn.execute(select(agents.c.id).where(_bot_handle_column() == handle).limit(1)).first() is not None
+        except OperationalError:
+            return False
+    try:
+        sess = conn.execute(
+            select(
+                agent_sessions.c.agent_id,
+                func.json_extract(
+                    case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}"),
+                    f"$.{MAIN_SESSION_METADATA_KEY}",
+                ),
+            )
+            .where(agent_sessions.c.id == text)
+            .limit(1)
         ).first()
-        is not None
-    )
+        if not sess or sess[1] != BOT_SESSION_METADATA_VALUE or not sess[0]:
+            return False
+        meta_raw = conn.scalar(select(agents.c.metadata_json).where(agents.c.id == sess[0]).limit(1))
+    except OperationalError:
+        return False
+    if not isinstance(meta_raw, str) or not meta_raw:
+        return False
+    try:
+        bot_record = json.loads(meta_raw).get("bot")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(bot_record, dict) and bool(bot_record.get("handle")) and bot_record.get("session_id") == text
 
 
 def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
@@ -512,14 +641,47 @@ def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
         return False
     if text == MAIN_BOT_SESSION_ID:
         return True
-    return (
-        conn.execute(
-            select(agents.c.id)
-            .where(_bot_handle_column().is_not(None), _bot_session_id_column() == text, agents.c.archived_at.is_(None))
+    if is_bot_session_id(text):
+        handle = text[len(BOT_SESSION_ID_PREFIX):]
+        try:
+            return (
+                conn.execute(
+                    select(agents.c.id)
+                    .where(_bot_handle_column() == handle, agents.c.archived_at.is_(None))
+                    .limit(1)
+                ).first()
+                is not None
+            )
+        except OperationalError:
+            return False
+    try:
+        sess = conn.execute(
+            select(
+                agent_sessions.c.agent_id,
+                func.json_extract(
+                    case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}"),
+                    f"$.{MAIN_SESSION_METADATA_KEY}",
+                ),
+            )
+            .where(agent_sessions.c.id == text)
             .limit(1)
         ).first()
-        is not None
-    )
+        if not sess or sess[1] != BOT_SESSION_METADATA_VALUE or not sess[0]:
+            return False
+        ag = conn.execute(
+            select(agents.c.metadata_json, agents.c.archived_at)
+            .where(agents.c.id == sess[0])
+            .limit(1)
+        ).first()
+    except OperationalError:
+        return False
+    if not ag or ag[1] is not None or not isinstance(ag[0], str) or not ag[0]:
+        return False
+    try:
+        bot_record = json.loads(ag[0]).get("bot")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(bot_record, dict) and bool(bot_record.get("handle")) and bot_record.get("session_id") == text
 
 
 def session_is_runtime_owned(*, session_id: Any, visibility: Any = None) -> bool:

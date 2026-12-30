@@ -494,7 +494,7 @@ class DeviceSessions:
         # disconnect arrived during that reservation. It owns no audio waiter.
         if state["dispatch_pending"]:
             def resolve_sid():
-                with self._engine().connect() as conn:
+                with get_cached_sqlite_engine(read_only=True).connect() as conn:
                     return bot_session_id_for_handle(conn, conversation.binding.bot)
 
             target_sid = await asyncio.to_thread(resolve_sid)
@@ -754,7 +754,7 @@ class DeviceSessions:
 
     def before_terminal(self, session_id):
         """Snapshot a positively online epoch before the terminal write."""
-        with self._engine().connect() as conn:
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
             from storage.agent_session_rows import bot_handle_for_session
 
             handle = bot_handle_for_session(conn, session_id)

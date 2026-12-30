@@ -58,7 +58,6 @@ from storage.agent_session_rows import (
     bot_session_id_for_handle,
     is_bot_session,
     is_bot_session_id,
-    is_partner_topic,
     reserve_write_lock,
     visible_bot_session_agent_id,
     visible_bot_session_ids,
@@ -1043,7 +1042,7 @@ class BotService:
 
         context = require_instance_role(authorization_context, "member")
         sid = str(session_id or "").strip()
-        if not sid or is_partner_topic(sid):
+        if not sid:
             raise BotError("bot_chat_not_eligible", "Only an ordinary chat can become a partner", status=409)
         name = _clean_display_name(display_name, required=True)
 
@@ -1304,6 +1303,29 @@ class BotService:
                 record["removed_at"] = now.isoformat()
                 record.pop("session_id", None)
                 self._write_record(conn, bot.agent, record)
+                # Preserve historical topic/partner turn privacy after the chat returns to a
+                # Viewer-readable Project: mark turns that spoke by send or handled topic input
+                # so private_steps and search filtering continue to hide them independently of
+                # whether the Session is currently a partner.
+                conn.exec_driver_sql(
+                    """UPDATE session_turns
+                       SET terminal_evidence_json = json_set(
+                           CASE WHEN json_valid(terminal_evidence_json)
+                                 AND json_type(terminal_evidence_json) = 'object'
+                                THEN terminal_evidence_json ELSE '{}' END,
+                           '$.partner_private', json('true')
+                       )
+                       WHERE session_id = ?
+                         AND (
+                             json_type(CASE WHEN json_valid(terminal_evidence_json) THEN terminal_evidence_json END, '$.speaks_by_send') = 'true'
+                             OR EXISTS (
+                                 SELECT 1 FROM message_deliveries d
+                                 WHERE d.turn_id = session_turns.id
+                                   AND (d.room_id IS NOT NULL OR d.id LIKE 'topic:%')
+                             )
+                         )""",
+                    (bot.session_id,),
+                )
                 conn.execute(
                     update(agents)
                     .where(agents.c.id == bot.agent.id)

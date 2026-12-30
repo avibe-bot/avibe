@@ -466,10 +466,23 @@ def _marked_trigger(rows):
     from storage.rooms import MAIN_CHATS_SQL
 
     d, t = message_deliveries, session_turns
-    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), and_(
-        rows.c.session_id.op('IN')(literal_column(f'({MAIN_CHATS_SQL})')),
-        select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
-            d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1).correlate(rows).exists())))
+    return and_(
+        rows.c.type.in_((HARNESS_TYPE, 'annotation')),
+        or_(
+            rows.c.session_id.like('top%'),
+            and_(
+                rows.c.session_id.op('IN')(literal_column(f'({MAIN_CHATS_SQL})')),
+                select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
+                    d.c.message_id == rows.c.id,
+                    func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1,
+                ).correlate(rows).exists(),
+            ),
+            select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
+                d.c.message_id == rows.c.id,
+                func.json_extract(t.c.terminal_evidence_json, '$.partner_private') == 1,
+            ).correlate(rows).exists(),
+        ),
+    )
 
 
 def _search_visibility(rows, context):
@@ -2230,7 +2243,11 @@ def _bot_ending_predicate():
                 func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
 
 
-def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...]:
+def unread_message_predicates(
+    only_session: str | None = None,
+    *,
+    only_session_is_bot: bool | None = None,
+) -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
     Do not combine these with SQL OR: SQLite can choose a platform/history walk.
@@ -2242,9 +2259,12 @@ def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...
     if workspace is None:
         return catalog
     if only_session:
+        from storage.agent_session_rows import is_bot_session_id
+
         if only_session == WORKSPACE_NOTICE_SESSION_ID:
             return (*catalog, workspace)
-        return (*catalog, _bot_ending_predicate())
+        is_bot = only_session_is_bot if only_session_is_bot is not None else is_bot_session_id(only_session)
+        return (*catalog, _bot_ending_predicate()) if is_bot else catalog
     return (*catalog, workspace, _bot_ending_predicate())
 
 
@@ -2386,6 +2406,7 @@ def unread_counts_by_session(
     include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
     only_session: str | None = None,
+    only_session_is_bot: bool | None = None,
     session_ids: Iterable[str] | None = None,
     include_marks: bool = False,
     marked_unread: list[str] | None = None,
@@ -2423,7 +2444,7 @@ def unread_counts_by_session(
         query = query.where(messages.c.session_id.not_in(hidden))
     # The branches are disjoint: one statement, and each arm still seeks its own index.
     targeted_lookup = bool(only_session or session_ids is not None)
-    predicates = unread_message_predicates(only_session)
+    predicates = unread_message_predicates(only_session, only_session_is_bot=only_session_is_bot)
     arms = []
     for idx, predicate in enumerate(predicates):
         arm = query.where(predicate)

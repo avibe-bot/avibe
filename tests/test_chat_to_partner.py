@@ -484,3 +484,121 @@ def test_from_chat_http_route_and_viewer_refusal(service, home, tmp_path):
     assert rem_body["ok"] is True
     assert rem_body["returned_chat"]["session_id"] == sid
     assert rem_body["returned_chat"]["scope_id"] == scope_id
+
+
+def test_bot_for_turn_recognizes_promoted_partner_retained_workdir(service, tmp_path):
+    """Codex P1 #1: promoted partner running in its retained Project workdir receives Bot prompt blocks."""
+    from core.system_prompt_injection import bot_for_turn
+    from vibe.authorization import instance_owner_context
+
+    ctx = instance_owner_context()
+    project_dir = tmp_path / "proj_prompt"
+    project_dir.mkdir()
+    other_dir = tmp_path / "somewhere_else"
+    other_dir.mkdir()
+
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj_prompt", "Prompt Proj", str(project_dir))
+        chat = _create_chat(conn, scope_id=scope_id, title="Design partner")
+        sid = chat["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="Designer", authorization_context=ctx)
+
+    resolved = bot_for_turn(service.store, agent_id=bot.agent.id, cwd=str(project_dir))
+    assert resolved is not None
+    assert resolved.handle == bot.handle
+    assert resolved.session_id == sid
+    assert resolved.display_name == "Designer"
+    assert resolved.role == "Design partner"
+
+    # Running the same Agent in an unrelated directory does NOT receive Bot sections.
+    assert bot_for_turn(service.store, agent_id=bot.agent.id, cwd=str(other_dir)) is None
+
+
+def test_historical_partner_turn_privacy_survives_returning_chat_to_project(service, tmp_path):
+    """Codex P1 #2: returning a promoted chat to a Viewer-readable Project keeps private partner turns hidden."""
+    from storage.agent_activity_service import private_steps
+    from storage.models import message_deliveries, session_turns
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    owner = instance_owner_context()
+    viewer = AuthorizationContext(is_remote=True, subject="user_viewer", instance_role="viewer")
+    project_dir = tmp_path / "proj_priv"
+    project_dir.mkdir()
+
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj_priv", "Shared Proj", str(project_dir))
+        chat = _create_chat(conn, scope_id=scope_id, title="Shared topic")
+        sid = chat["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="Advisor", authorization_context=owner)
+
+    # Record a partner-era turn that spoke by send (private topic work).
+    now = "2026-12-30T11:00:00Z"
+    partner_turn_id = "turn_partner_private_1"
+    later_ordinary_turn_id = "turn_ordinary_after_1"
+
+    def _insert_turn(conn, turn_id: str, delivery_id: str, ts: str) -> None:
+        from storage import messages_service
+
+        msg = messages_service.append(
+            conn,
+            scope_id=None,
+            session_id=sid,
+            platform="avibe",
+            author="user",
+            message_type="user",
+            text=f"question {turn_id}",
+        )
+        conn.execute(
+            message_deliveries.insert().values(
+                id=delivery_id,
+                session_id=sid,
+                message_id=msg["id"],
+                state="accepted",
+                priority="p1",
+                snapshot_sha256=f"snap_{turn_id}",
+                dispatch_sha256=f"sha_{turn_id}",
+                turn_id=turn_id,
+                turn_role="initial",
+                turn_position=0,
+                materialized_at=ts,
+                submitted_at=ts,
+                updated_at=ts,
+            )
+        )
+        conn.execute(
+            session_turns.insert().values(
+                id=turn_id,
+                session_id=sid,
+                initial_delivery_id=delivery_id,
+                state="terminal",
+                backend="vibey",
+                start_attempt_id=f"att_{turn_id}",
+                start_receipt_outcome="accepted",
+                dispatch_text="question",
+                dispatch_sha256=f"sha_{turn_id}",
+                terminal_outcome="completed",
+                settled_by="runtime",
+                terminal_evidence_kind="reply",
+                terminal_at=ts,
+                terminal_evidence_json=json.dumps({"speaks_by_send": True}),
+                created_at=ts,
+                updated_at=ts,
+            )
+        )
+
+    with service.engine.begin() as conn:
+        _insert_turn(conn, partner_turn_id, "del_partner_1", now)
+        assert private_steps(conn, sid, viewer, (partner_turn_id,)) is True
+        assert private_steps(conn, sid, owner, (partner_turn_id,)) is False
+
+    # Return the partner back to the Shared Project as an ordinary chat.
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    # Historical partner turn stays hidden from Viewers; a new ordinary turn later is visible.
+    with service.engine.begin() as conn:
+        _insert_turn(conn, later_ordinary_turn_id, "del_ordinary_1", "2026-12-30T12:00:00Z")
+        assert private_steps(conn, sid, viewer, (partner_turn_id,)) is True
+        assert private_steps(conn, sid, owner, (partner_turn_id,)) is False
+        assert private_steps(conn, sid, viewer, (later_ordinary_turn_id,)) is False
