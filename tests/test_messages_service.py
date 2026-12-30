@@ -417,27 +417,6 @@ def test_harness_trigger_source_uses_its_own_assistant_binding(isolated_state):
         engine.dispose()
 
 
-@pytest.mark.parametrize("kind, says", [("his", "asked"), ("ask", "asked"), ("circle", "asked"), ("done", "ended"), ("dropped", "ended"),
-                                        ("nobody_waits", "ended"), ("answered", "ended"), ("reset", "ended"), ("gone", "ended"), (None, None)])
-def test_the_news_of_a_matter_says_what_it_is_and_no_agent_wrote_it(isolated_state, kind, says):
-    from core.handlers.matter_news import ACTOR
-
-    engine = create_sqlite_engine()
-    try:
-        with engine.begin() as conn:
-            scope = _seed_scope(conn)
-            _seed_session(conn, scope, "ses_target")
-            _insert_agent_run(conn, "execMatter", session_id="ses_target", source_kind="callback", source_actor=ACTOR if kind else "ses_gone")
-            if kind:
-                conn.execute(agent_runs.update().values(metadata_json=json.dumps({"matter": {"kind": kind}})))
-            _insert_harness_msg(conn, scope, "ses_target", author_name="agent_run", native_message_id="agent_run:execMatter",
-                                msg_id="msg_agent", created_at="2026-05-30T10:00:00Z")
-            [row] = messages_service.list_session_messages(conn, session_id="ses_target")["messages"]
-            assert row["metadata"].get("matter_says") == says and row.get("source_session_id") is None
-    finally:
-        engine.dispose()
-
-
 def test_agent_run_message_provenance_enrichment(isolated_state):
     # A9a read-side enrichment resolves the SOURCE session per run kind:
     #  - source_kind='agent'    → source_actor is the caller session.
@@ -615,6 +594,44 @@ def test_agent_run_provenance_hides_inaccessible_source_session(isolated_state):
     local_message = next(row for row in local_result["messages"] if row["id"] == "msg_hidden")
     assert local_message["source_session_id"] == "ses_hidden_source"
     assert local_message["source_session_title"] == "Hidden Source"
+
+
+def test_news_of_a_matter_says_whether_it_is_the_agents_own_plan(isolated_state):
+    """With the conversation it is about beside it, or without one; a run whose metadata cannot be read spoils no page."""
+    from core.handlers.matter_news import ACTOR
+
+    engine = create_sqlite_engine()
+    rows = {
+        "plan": {"kind": "answered", "written_at": "2026-12-30T09:59:47+00:00"},
+        "note": {"kind": "his", "waits": [{"name": "colour", "address": "ses_target/3"}]},
+    }
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn)
+        _seed_session(conn, scope_id, "ses_target")
+        _seed_session(conn, scope_id, "ses_worker")
+        _insert_agent_run(conn, "letter", session_id="ses_worker", source_kind="agent", source_actor="ses_target")
+        bodies = {f"{name}{suffix}": json.dumps({"matter": matter}) for name, matter in rows.items() for suffix in ("", "_of_worker")}
+        for name, body in {**bodies, "unreadable": "{not json"}.items():
+            _insert_agent_run(
+                conn, f"exec_{name}", session_id="ses_target", source_kind="callback", source_actor=ACTOR,
+                parent_run_id="letter" if name.endswith("_of_worker") else None,
+            )
+            conn.execute(agent_runs.update().where(agent_runs.c.id == f"exec_{name}").values(metadata_json=body))
+            _insert_harness_msg(
+                conn, scope_id, "ses_target", author_name="agent_run", native_message_id=f"agent_run:exec_{name}",
+                msg_id=f"msg_{name}", created_at="2026-12-30T10:00:00Z",
+            )
+
+    with engine.connect() as conn:
+        result = messages_service.list_session_messages(conn, session_id="ses_target")
+
+    by_id = {row["id"]: row for row in result["messages"]}
+    for name in rows:
+        assert by_id[f"msg_{name}"]["metadata"]["matter"] == name
+        assert "source_session_id" not in by_id[f"msg_{name}"]
+        assert by_id[f"msg_{name}_of_worker"]["metadata"]["matter"] == name
+        assert by_id[f"msg_{name}_of_worker"]["source_session_id"] == "ses_worker"
+    assert by_id["msg_unreadable"]["metadata"]["matter"] == "note"
 
 
 def test_vault_callback_message_provenance_enrichment(isolated_state):

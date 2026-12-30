@@ -2831,7 +2831,7 @@ class CodexAgent(BaseAgent):
             # its exit releases the thread.
             try:
                 await asyncio.wait_for(asyncio.shield(teardown), _THREAD_RELEASE_TIMEOUT_SECONDS)
-            except TimeoutError as exc:
+            except (asyncio.TimeoutError, TimeoutError) as exc:
                 raise CodexThreadReleaseUnavailableError(
                     f"Codex app-server generation {runtime.serial} is still stopping"
                 ) from exc

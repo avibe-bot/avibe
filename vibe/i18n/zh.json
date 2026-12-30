@@ -213,7 +213,9 @@
     },
     "startup": {
       "insufficientSpace": "磁盘空间不够，Avibe 没有启动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
-      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。"
+      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
+      "nativeLeaseUnsafe": "Avibe 无法启动，因为无法安全使用下面的路径。它可能是链接、属于其他用户，或受权限或磁盘问题影响。请保持原样。要查看该路径的情况，请输入：\n{inspect_cmd}",
+      "nativeLeaseUnsafeWindows": "Avibe 无法启动，因为无法安全使用下面的路径。它可能是链接、属于其他用户，或受权限或磁盘问题影响。请保持原样。要查看该路径的情况，请在 PowerShell 中输入：\n{inspect_cmd}"
     },
     "notice": {
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"

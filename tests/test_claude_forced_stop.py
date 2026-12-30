@@ -405,7 +405,7 @@ async def test_resume_proof_is_bounded_without_canceling_the_session_bind(episod
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
 
-        monkeypatch.setattr(claude_agent.asyncio, 'timeout', controllable_timeout)
+        monkeypatch.setattr(claude_agent.async_timeouts, 'timeout', controllable_timeout)
     try:
         await entered.wait()
         if mode == 'read_fault':
