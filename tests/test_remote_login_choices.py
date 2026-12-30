@@ -73,7 +73,7 @@ def test_the_question_says_where_it_belongs_and_who_else_can_open_it(claim_peer,
     assert cli.cmd_remote_login(SimpleNamespace()) == 1
 
     said = capsys.readouterr().out
-    assert "Organization: Example Studio" in said and "can delete\nit. They cannot open it." in said
+    assert "Organization: Example Studio" in said and "can delete\nit. They can open it only if you give access to them or to a group" in said
     assert "Other people already have access" in said and not sent.bodies and not _bound()
 
 
@@ -85,13 +85,28 @@ def test_an_agent_reads_the_organisation_in_the_result(claim_peer, halves, sent,
     assert agent.wait() == 0 and "belongs to the organization Example Studio" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("place", [{"organization": "Studio"}, {"organization": {"name": "a\nb"}}, {"organization": {}}])
+@pytest.mark.parametrize("place", [{"organization": "Studio"}, {"organization": {"name": "a\nb"}}, {"organization": {}},
+                                   {"shared": 1}, {"shared": "true"}, {"shared": {}}])
 def test_a_place_that_cannot_be_shown_is_not_accepted(claim_peer, sent, place):
     claim_peer.outcomes.append((200, {"status": "granted", "account": claim_peer.account, "hostname": claim_peer.hostname, **place}, None))
 
     view = personal_claims.run_link(show_link=lambda _: None, confirm=lambda *_a, **_k: pytest.fail("he was asked"))
 
     assert view["code"] == "invalid_claim_response" and not sent.bodies
+
+
+@pytest.mark.parametrize("more", [{"shared": True}, STUDIO, {"replaces": {"computer": "MacBook Pro"}}])
+def test_a_key_for_more_than_the_question_said_is_not_used(claim_peer, sent, more):
+    """He said yes to an Avibe of his own that nobody else opens. What came with the key is something else."""
+    _chosen(claim_peer)
+    (_, seen, _), (_, key, _) = claim_peer.outcomes
+    for facts in (seen, key):
+        del facts["organization"]
+    key.update(more)
+
+    view = personal_claims.run_link(show_link=lambda _: None, confirm=lambda *_a, **_k: True)
+
+    assert view["code"] == "fresh_claim_required" and not sent.bodies and not _bound()
 
 
 def test_after_a_lost_answer_a_new_link_goes_on_by_itself(claim_peer, terminal, sent, capsys):
