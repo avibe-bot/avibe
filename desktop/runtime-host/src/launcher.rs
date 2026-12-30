@@ -320,6 +320,17 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
         false
     }
 
+    /// Private forward-update preflight. Older launchers do not implement it.
+    fn managed_restart_drain(
+        &self,
+        _operation: &str,
+        _token: &str,
+        _runtime_id: &str,
+        _home: &Path,
+    ) -> crate::update_drain::DrainOutcome {
+        crate::update_drain::DrainOutcome::Unsupported
+    }
+
     /// Stops the Runtime whose identity is `runtime_id`, and nothing else.
     fn stop(&self, _runtime_id: &str) -> CliOutcome {
         CliOutcome::Unrunnable
@@ -867,6 +878,36 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
 
     fn wants_runtime_replaced(&self) -> bool {
         self.wants_runtime_replaced.load(Ordering::SeqCst)
+    }
+
+    fn managed_restart_drain(
+        &self,
+        operation: &str,
+        token: &str,
+        runtime_id: &str,
+        home: &Path,
+    ) -> crate::update_drain::DrainOutcome {
+        let mut command = lifecycle_command(
+            &self.command,
+            &["__desktop-update-drain", operation, token, runtime_id],
+            None,
+        );
+        command.env(AVIBE_HOME_ENV, home);
+        // The Controller caps its grace at 30 seconds. Leave five seconds for
+        // launching Python and the identity-bound IPC response; never stop here.
+        let outcome = crate::update_drain::run_helper(
+            &mut command,
+            if operation == "prepare" {
+                Duration::from_secs(35)
+            } else {
+                Duration::from_secs(2)
+            },
+        );
+        self.log.record(
+            "update.drain",
+            &[("operation", operation.into()), ("outcome", format!("{outcome:?}"))],
+        );
+        outcome
     }
 
     fn stop(&self, runtime_id: &str) -> CliOutcome {
@@ -3391,6 +3432,38 @@ mod tests {
 
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_drain_uses_the_frozen_launcher_and_explicit_owned_home() {
+        let dir = scratch_dir("update-drain");
+        let recording = dir.join("argv");
+        let executable = write_fake_runtime(
+            &dir,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" \"home=$AVIBE_HOME\" \"shell=$AVIBE_DESKTOP_SHELL\" > \"{}\"\n",
+                recording.display()
+            ),
+        );
+        let resolved = identified(executable);
+        assert_eq!(
+            resolved.managed_restart_drain("prepare", "token", "owned", &dir),
+            crate::update_drain::DrainOutcome::Prepared
+        );
+        let recorded = std::fs::read_to_string(&recording).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "__desktop-update-drain",
+                "prepare",
+                "token",
+                "owned",
+                &format!("home={}", dir.display()),
+                "shell=1"
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

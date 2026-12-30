@@ -19997,6 +19997,39 @@ def main():
     return cli_text.run(_main)
 
 
+def _desktop_update_drain(argv: list[str]) -> int:
+    """Private owned-launcher bridge: 0 prepared, 3 refused, 4 unsupported.
+
+    Never expose this operation through the Web or the public command parser.
+    The service verifies its exact IPC identity and Runtime id at dispatch.
+    """
+    try:
+        from uuid import UUID
+
+        from vibe.authorization import current_invocation_authority
+        from vibe.desktop_runtime import DESKTOP_SHELL_ENV, desktop_caller_provenance
+
+        if current_invocation_authority() is not None or _cli_invocation_authority() is not None:
+            return 3
+        if len(argv) != 3 or argv[0] not in {"prepare", "abort"}:
+            return 3
+        operation, token, expected_runtime_id = argv
+        if str(UUID(token)) != token:
+            return 3
+        if os.environ.get(DESKTOP_SHELL_ENV) != "1" or desktop_caller_provenance() != {expected_runtime_id}:
+            return 3
+        from vibe import internal_client
+
+        helper = getattr(internal_client, "managed_restart_drain_sync", None)
+        if helper is None:
+            return 4
+        result = helper(operation, token, expected_runtime_id=expected_runtime_id)
+        return 0 if result is True else 4 if result is None else 3
+    except Exception:
+        # A possibly dispatched operation is not proof of an unsupported peer.
+        return 3
+
+
 def _main():
     """Parse static public arguments before loading the executing command's authority.
 
@@ -20007,6 +20040,8 @@ def _main():
     """
 
     argv = sys.argv[1:]
+    if argv[:1] == ["__desktop-update-drain"]:
+        sys.exit(_desktop_update_drain(argv[1:]))
     if argv[:1] == ["__desktop-claim-pipe"]:
         # An internal child protocol, never an argparse/Harness command. Do not
         # echo extra argv or mask an inherited represented invocation as local.
