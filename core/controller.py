@@ -1596,37 +1596,49 @@ class Controller:
             self.folder_monitor = FolderMonitor(self)
         await self._restore_active_polls(workbench_platforms)
         self._log_startup_phase("restore_active_polls", restore_started_at)
-        recovery_started_at = time.monotonic()
+        session_turns = getattr(self, "session_turns", None)
+        hold_startup_dispatches = getattr(session_turns, "hold_startup_dispatches", None)
+        release_startup_dispatches = getattr(session_turns, "release_startup_dispatches", None)
+        if callable(hold_startup_dispatches):
+            hold_startup_dispatches()
         try:
-            await self._recover_runtime_owners()
-        except Exception:
-            self.request_shutdown("runtime owner recovery failed")
+            recovery_started_at = time.monotonic()
+            try:
+                await self._recover_runtime_owners()
+            except Exception:
+                self.request_shutdown("runtime owner recovery failed")
+                raise
+            self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
+
+            agent_service = getattr(self, "agent_service", None)
+            codex_agent = getattr(agent_service, "agents", {}).get("codex")
+            prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
+            if callable(prepare_codex_hub):
+                try:
+                    await prepare_codex_hub()
+                except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
+                    logger.warning("Codex Hub model catalog preparation failed: %s", exc)
+
+            # --- everything above must have succeeded for the service to be up ---
+            # A no-op in any process that does not hold the service lock, so the
+            # embedded and test paths that run a controller are unaffected.
+            # Recovery releases serve() to bind. Publishing immediately can beat
+            # uvicorn's registration of that socket on this very loop. IPC remains
+            # best effort: failure (or no listener at all) must not veto startup.
+            listener = getattr(self, "_internal_server_task", None)
+            if listener is not None and not listener.done():
+                try:
+                    await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
+                except Exception as exc:
+                    logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                if callable(release_startup_dispatches):
+                    release_startup_dispatches()
+                return
+        except BaseException:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
             raise
-        self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
-
-        agent_service = getattr(self, "agent_service", None)
-        codex_agent = getattr(agent_service, "agents", {}).get("codex")
-        prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
-        if callable(prepare_codex_hub):
-            try:
-                await prepare_codex_hub()
-            except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
-                logger.warning("Codex Hub model catalog preparation failed: %s", exc)
-
-        # --- everything above must have succeeded for the service to be up ---
-        # A no-op in any process that does not hold the service lock, so the
-        # embedded and test paths that run a controller are unaffected.
-        # Recovery releases serve() to bind. Publishing immediately can beat
-        # uvicorn's registration of that socket on this very loop. IPC remains
-        # best effort: failure (or no listener at all) must not veto startup.
-        listener = getattr(self, "_internal_server_task", None)
-        if listener is not None and not listener.done():
-            try:
-                await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
-            except Exception as exc:
-                logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
-        if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
-            return
 
         readiness_started_at = time.monotonic()
         self._publish_readiness_unless_im_runtime_failed()
@@ -1634,6 +1646,11 @@ class Controller:
             self._log_startup_phase("ready", readiness_started_at)
         except Exception:
             logger.exception("Failed to log startup readiness phase")
+        try:
+            if callable(release_startup_dispatches):
+                release_startup_dispatches()
+        except Exception:
+            logger.exception("Failed to release startup recovery dispatches")
         try:
             # Accept, read and reply span multiple loop turns. Leave a probe
             # interval free of optional imports and first-tick work, without
