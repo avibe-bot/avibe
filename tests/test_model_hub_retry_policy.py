@@ -837,6 +837,7 @@ def test_a_message_on_a_new_machine_waits_for_the_engine_however_long_the_net_is
 
         service.adapter.status, service.adapter.ensure_installed = status, ensure_installed
         service.recovery.sleep = sleep
+        service._engine_synced = True  # He added his provider before the engine was here.
         resolved = await service.resolve_with_recovery(
             backend="codex", model_id="shared-model", request={}, recovery_observer=seen.append,
         )

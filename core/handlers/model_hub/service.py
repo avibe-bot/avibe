@@ -1155,6 +1155,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._source_attempt_identities: dict[str, tuple | None] = {}
         self._engine_synced = False
         self._engine_preparation_failed = False
+        self._engine_was_ready = False  # Once in this process. Sources can be synced before any engine is here.
         self._runtime_install_reconcile_lock = asyncio.Lock()
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
@@ -2021,6 +2022,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             repaired = await self._repair_stored_model_ids()
             if already_synced and not repaired:
                 self._engine_preparation_failed = False
+                self._engine_was_ready = True
                 return
             await self._ensure_engine_synced()
         except Exception:
@@ -2029,6 +2031,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if self._engine_preparation_failed:
             self.recovery.notify()  # Requests that wait for the engine go on.
         self._engine_preparation_failed = False
+        self._engine_was_ready = True
 
     async def stop(self) -> None:
         self._startup_wait_stopped.set()
@@ -10467,7 +10470,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """On a new machine the engine is still being fetched. The request waits for it, however long the net is
         away, and says so; a Stop ends it like any other. What else keeps the engine down is the walk's to report."""
 
-        if (await self.adapter.status()).installed_version is not None:
+        status = getattr(self.adapter, "status", None)
+        if not callable(status) or (await status()).installed_version is not None:
             return
         waiting = RecoveryRequest(self.recovery, observer=observer, reason=ENGINE_MISSING)
         waiting.start()
@@ -10499,7 +10503,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if self.recovery.window_seconds == 0 or getattr(kwargs.get("request"), "plain_thread_recovery", False):
             # Single walk for probes and the caller's one final recovery send.
             return await self.resolve(**kwargs)
-        if not self._engine_synced:
+        if not self._engine_was_ready:
             await self._wait_for_the_first_engine(recovery_observer)
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)
         supply_channel = kwargs.get("supply_channel")
