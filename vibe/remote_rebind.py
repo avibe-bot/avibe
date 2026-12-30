@@ -232,6 +232,16 @@ TEXT = {
         "access."
     ),
     "offer_new": "If you cannot do that, this computer can be bound as a new computer instead.",
+    "new_elsewhere": (
+        "If you cannot do that, this computer can be bound as a new computer. This shows\n"
+        "what that costs, and asks first:\n" + COMMAND
+    ),
+    "bound_stopped": (
+        "Stopped before Avibe and its tunnel were started, so the address may not open\n"
+        "yet. Start them with:\n"
+        "  vibe start\n"
+        "  vibe remote start"
+    ),
     "unreachable": (
         "avibe.bot could not be reached, so nothing was bound. Check this computer's\n"
         "network, then run:\n" + LOGIN
@@ -542,10 +552,11 @@ def _say(key: str, **values) -> None:
 
 
 def _interactive() -> bool:
+    from core.caller_context import started_by_avibe
     from vibe.authorization import current_invocation_authority
     from vibe.cli import _cli_invocation_authority
 
-    return (current_invocation_authority() is None and _cli_invocation_authority() is None
+    return (current_invocation_authority() is None and _cli_invocation_authority() is None and not started_by_avibe()
             and sys.stdin.isatty() and sys.stdout.isatty())
 
 
@@ -1106,7 +1117,10 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
             _say("recovery_required")
         elif state in ("bound", "binding_rejected"):
             _say("continue_finished", url=_context().url)
-            return 0
+            if finish is None:
+                return 0
+            print()
+            _say("bound_stopped")
         else:
             _say("link_stopped_after_accept" if accepted else "link_stopped")
         return 1
@@ -1149,6 +1163,9 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
     if not may_offer_reset:
         if code in DAMAGED_CODES:
             _say("link_failed", code=code)
+        elif finish is not None:
+            print()
+            _say("new_elsewhere")
         return 1
     outcome = _offer_reset(ctx, intro=intro, bound=False)
     if outcome == "reset":

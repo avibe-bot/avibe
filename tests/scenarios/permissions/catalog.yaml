@@ -309,7 +309,7 @@ scenarios:
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_authority_lasts_exactly_one_invocation
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_below_floor_command_is_refused_while_a_remote_owner_is_not
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_internal_activation_entry_points_stay_owner_work
-      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_guided_remote_setup_refuses_before_a_pairing_key_is_solicited
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_bare_remote_answers_a_member_but_binds_only_as_owner
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_an_admitted_restart_hands_the_supervisor_no_caller
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_deferred_activation_runs_as_the_installation
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_runtime_owned_process_starts_without_the_caller

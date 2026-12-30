@@ -71,6 +71,25 @@ def _no_link(monkeypatch):
     monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a bind request was started"))
 
 
+#: What Avibe puts on a process it starts for an Agent of this Owner, for a Run and for a command Task.
+CALLERS = {"AVIBE_SESSION_ID": "sesagent12345", "AVIBE_RUN_ID": "run_1", "AVIBE_CALLER_SOURCE": "task"}
+
+
+@pytest.mark.parametrize("name", CALLERS)
+def test_an_agent_with_a_terminal_of_its_own_is_not_the_person(bound_terminal, monkeypatch, capsys, name):
+    monkeypatch.setenv(name, CALLERS[name])
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: pytest.fail("state was read"))
+    _no_link(monkeypatch)
+
+    assert remote_rebind.run() == 1 and remote_rebind.run_reset() == 1
+    for entry in (binding_reset.reset_interactively, binding_reset.unbind_interactively, binding_reset.reset_local_only_interactively):
+        with pytest.raises(personal_claims.ClaimError, match="local_operator_required"):
+            entry(confirm=lambda: pytest.fail("it was asked"))
+
+    assert "It does not run from an Agent" in capsys.readouterr().err
+    assert _instance() == "inst_A" and not bound_terminal.prompts and not bound_terminal.peer.calls
+
+
 @pytest.mark.parametrize("kind", ["stdin", "stdout", "agent"])
 def test_refuses_outside_a_terminal_before_reading_or_changing_anything(bound_terminal, monkeypatch, capsys, kind):
     if kind == "agent":

@@ -622,7 +622,8 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     from vibe import cli, desktop_local_instance, remote_access, runtime
 
     starts = []
-    monkeypatch.setattr(runtime, "service_process_running", lambda: False)
+    monkeypatch.setattr(runtime, "verified_service_running", lambda: bool(starts))
+    monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: bool(starts))
     monkeypatch.setattr(cli, "_start_from_cli", lambda: starts.append(True) or 0)
     monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda _pid: True)  # The connector is a peer.
     monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: pytest.fail("a key was asked for"))

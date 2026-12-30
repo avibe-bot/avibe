@@ -16,14 +16,18 @@ from vibe import authorization, cli, desktop_local_instance as local, personal_c
 
 @pytest.fixture(autouse=True)
 def service(monkeypatch):
-    seen = SimpleNamespace(running=False, starts=0, code=0, tunnel=True)
+    seen = SimpleNamespace(running=False, starts=0, code=0, tunnel=True, older=False)
     read_state = remote_rebind.read_state
 
     def start():
         seen.starts += 1
-        return seen.code
+        if isinstance(seen.code, type):
+            raise seen.code("the port is taken") if seen.code is not KeyboardInterrupt else KeyboardInterrupt()
+        seen.running = seen.code == 0 or seen.running
+        return 0 if seen.code == "still starting" else seen.code
 
-    monkeypatch.setattr(runtime, "service_process_running", lambda: seen.running in (True, "service"))
+    monkeypatch.setattr(cli, "_generation_downgrade_blocks", lambda _command: seen.older)
+    monkeypatch.setattr(runtime, "verified_service_running", lambda: seen.running in (True, "service"))
     monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: seen.running in (True, "ui"))
     monkeypatch.setattr(cli, "_start_from_cli", start)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: (read_state()[0], seen.tunnel, read_state()[2]))
@@ -81,14 +85,57 @@ def test_a_bound_computer_is_left_exactly_as_it_is(bound_terminal, service, monk
     assert _binding() == before and not bound_terminal.prompts and not service.starts
 
 
-@pytest.mark.parametrize("state", ["binding_rejected", "pairing_recovery_required", "resetting", "reset_repair_required", "damaged"])
-def test_every_other_state_is_answered_where_rebind_answers_it(terminal, monkeypatch, state):
-    asked = []
-    monkeypatch.setattr(remote_rebind, "read_state", lambda: (state, False, None))
-    monkeypatch.setattr(remote_rebind, "_from_state", lambda _ctx, *seen: asked.append(seen) or 7)
-    monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a bind request was started"))
+@pytest.mark.parametrize("state", [
+    "binding_rejected", "pairing_recovery_required", "resetting", "reset_repair_required", "damaged", "vault_locked", "config_unreadable"])
+def test_any_other_state_is_only_said(terminal, service, monkeypatch, capsys, state):
+    from vibe import binding_recovery, binding_reset
 
-    assert remote_login.run() == 7 and asked == [(state, False, None)]
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: (state, False, None))
+    for module, name in ((personal_claims, "run_link"), (binding_recovery, "resume_interactively"), (binding_reset, "reset_interactively"),
+                         (binding_reset, "unbind_interactively"), (remote_access, "pair_for_cli")):
+        monkeypatch.setattr(module, name, lambda *_a, **_k: pytest.fail("this command acted"))
+
+    assert remote_login.run() == 1
+
+    out = capsys.readouterr().out
+    assert "changed nothing" in out and out.rstrip().endswith("vibe remote rebind")
+    assert not terminal.prompts and not terminal.peer.calls and not service.starts
+
+
+def test_a_computer_bound_before_is_told_where_it_can_be_bound_as_new(terminal, monkeypatch, capsys):
+    from vibe import binding_reset
+
+    local.ensure_installation_id()
+    before = local._installation_id()
+    monkeypatch.setattr(personal_claims, "run_link", lambda **_: {"state": "error", "code": "paired_installation_loopback_required"})
+    monkeypatch.setattr(binding_reset, "reset_interactively", lambda **_: pytest.fail("a reset was offered"))
+
+    assert remote_login.run() == 1
+
+    assert capsys.readouterr().out.rstrip().endswith("vibe remote rebind")
+    assert not terminal.prompts and local._installation_id() == before
+
+
+def test_stopped_between_the_binding_and_the_start_does_not_sound_finished(terminal, service, monkeypatch, capsys):
+    def interrupted(**_):
+        assert remote_access.pair("key_A", "https://backend.test")["ok"]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(personal_claims, "run_link", interrupted)
+
+    assert remote_login.run() == 1
+
+    out = capsys.readouterr().out
+    assert "This computer is bound" in out and "may not open" in out and "vibe start" in out and not service.starts
+
+
+@pytest.mark.parametrize("name,value", [("AVIBE_SESSION_ID", "sesagent12345"), ("AVIBE_RUN_ID", "run_1"), ("AVIBE_CALLER_SOURCE", "task")])
+def test_an_agent_with_a_terminal_of_its_own_gets_no_link(terminal, monkeypatch, capsys, name, value):
+    monkeypatch.setenv(name, value)
+
+    assert remote_login.run() == 1
+
+    assert "Agent, a Task" in capsys.readouterr().err and not terminal.peer.calls and not terminal.prompts
 
 
 @pytest.mark.parametrize("kind", ["stdin", "stdout", "agent"])
@@ -105,13 +152,16 @@ def test_refuses_outside_a_terminal_before_any_request(terminal, monkeypatch, ca
     assert "Nothing changed." in captured.err and captured.err.rstrip().endswith("vibe remote login")
 
 
-def test_binding_stands_when_avibe_does_not_start(terminal, service, capsys):
-    terminal.answers, service.code = ["y"], 1
+@pytest.mark.parametrize("code", [1, "still starting", RuntimeError, OSError, KeyboardInterrupt, "older"])
+def test_binding_stands_and_nothing_is_called_ready_when_avibe_does_not_run(terminal, service, capsys, code):
+    terminal.answers, service.code, service.older = ["y"], code, code == "older"
 
     assert remote_login.run() == 1
 
     captured = capsys.readouterr()
-    assert _binding()[0] == "inst_A" and "is bound, but Avibe did not start" in captured.err and "vibe start" in captured.err
+    assert _binding()[0] == "inst_A" and "Ready." not in captured.out
+    assert captured.err.rstrip().endswith("vibe start") and "Avibe is not running yet" in captured.err
+    assert service.starts == (0 if code == "older" else 1)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
