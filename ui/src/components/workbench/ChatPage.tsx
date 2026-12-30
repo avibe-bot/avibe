@@ -212,7 +212,9 @@ const emptyRuntimeState = (): SessionRuntimeState => ({
  *  install in place of the optimistic pending send. A 202 delivery ack whose
  *  snapshot was cleared on acceptance can omit `type`, `author`, or `text`;
  *  installing it would pin an empty bubble under the real `id` and cause
- *  subsequent `message.new` and `reconcile` reads to skip it as a duplicate. */
+ *  subsequent `message.new` and `reconcile` reads to skip it as a duplicate.
+ *  Nor is a claimed one complete: it is the send alone, and the Turn may take it together with
+ *  others as one message, or not begin at all. */
 const isCompleteSentRow = (
   candidate: unknown,
   sentText: string,
@@ -222,6 +224,7 @@ const isCompleteSentRow = (
   if (typeof row.id !== 'string' || !row.id) return false;
   if (typeof row.type !== 'string' || !isTranscriptMessage({ type: row.type })) return false;
   if (typeof row.author !== 'string' || !row.author) return false;
+  if (row.state === 'claimed') return false;
   if (sentText.trim().length > 0 && (typeof row.text !== 'string' || !row.text.trim())) {
     return false;
   }
@@ -4389,6 +4392,7 @@ export const ChatPage: React.FC = () => {
         && isTranscriptMessage(body as WorkbenchMessage)
       ) {
         if (historicalWindowRef.current) await reloadLatestMessages();
+        else if (body.state === 'claimed') void reconcile({ force: true });
         else appendMessage(body as WorkbenchMessage);
       }
       void refreshQueue();
@@ -4401,7 +4405,7 @@ export const ChatPage: React.FC = () => {
     } finally {
       if (sid === sessionIdRef.current) void syncTurnStateRef.current?.();
     }
-  }, [sessionId, canSend, api, appendMessage, reloadLatestMessages, refreshQueue, refreshSessionRow, t]);
+  }, [sessionId, canSend, api, appendMessage, reconcile, reloadLatestMessages, refreshQueue, refreshSessionRow, t]);
 
   // A canceled quota continuation: read its notice again through the window read, so the
   // row shows the server's restored notice even if that row's message.updated was missed.

@@ -173,6 +173,12 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, prot
             if mode == "reject":
                 await sock.send(json.dumps({"type": "native.rejected", "disposition": "not_sent", "event_id": event}))
                 return
+            if mode in ("not_begun", "not_begun_after_output"):
+                if mode == "not_begun_after_output":
+                    await sock.send(json.dumps({"type": "native.event", "event_id": event, "event": {
+                        "type": "response.created", "response": {"id": response, "status": "in_progress"}}}))
+                await sock.send(json.dumps({"type": "native.rejected", "disposition": "not_begun", "event_id": event}))
+                return
             if mode == "embedded":
                 await sock.send(
                     json.dumps({"type": "native.event", "event_id": event, "event": {"type": "native.committed"}})
@@ -265,9 +271,9 @@ async def launch(hub, ctx):
     return hop
 
 
-def assert_http_handback(row):
+def assert_http_handback(row, disposition="not_sent"):
     assert set(row) == {"disposition", "require_fresh_grant", "http_handback"}
-    assert row["disposition"] == "not_sent" and row["require_fresh_grant"] is True
+    assert row["disposition"] == disposition and row["require_fresh_grant"] is True
     marker = row["http_handback"]
     assert isinstance(marker, str) and len(marker) == 32 and set(marker) <= set("0123456789abcdef")
     return marker
@@ -577,6 +583,8 @@ async def test_dispatch_two_claimed_turns_keep_one_socket_only_after_verified_co
     [
         ("invalid_ready", "not_sent", 0),
         ("reject", "not_sent", 1),
+        ("not_begun", "not_begun", 1),
+        ("not_begun_after_output", "unknown", 1),
         ("drop", "unknown", 1),
         ("embedded", "unknown", 1),
         ("changed_epoch", "unknown", 1),
@@ -590,8 +598,8 @@ async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
         accept(engine, "turn_evidence")
         result = (await exchange(client, hop))[-1]
         assert result["disposition"] == disposition and "parent" not in result
-        if disposition == "not_sent":
-            assert_http_handback(result)
+        if disposition in ("not_sent", "not_begun"):
+            assert_http_handback(result, disposition)
             assert await exchange(client, hop) == [{"disposition": "not_sent", "require_fresh_grant": True}]
         assert len(hub.frames) == writes and len(hub.sockets) == 1
         assert not hub.service.adapter._engine_admission.leases

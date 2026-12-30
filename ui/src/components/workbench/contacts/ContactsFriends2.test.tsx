@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,6 +8,7 @@ import { ApiContext } from '@/context/apiContextInstance';
 import type { ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { ToastProvider } from '@/context/ToastProvider';
 import i18n from '@/i18n';
 import { createFakeFriendsServer, type FakeQuietLetter } from '@/lib/__fixtures__/friendsServer';
 import { createFakePartnerMailboxServer } from '@/lib/__fixtures__/partnerMailboxServer';
@@ -152,10 +153,12 @@ function renderContacts(options: {
             }}
           >
             <BotsContext.Provider value={botsState}>
-              <Routes>
-                <Route path="/contacts" element={<ContactsPage />} />
-                <Route path="/contacts/:handle" element={<ContactsPage />} />
-              </Routes>
+              <ToastProvider>
+                <Routes>
+                  <Route path="/contacts" element={<ContactsPage />} />
+                  <Route path="/contacts/:handle" element={<ContactsPage />} />
+                </Routes>
+              </ToastProvider>
               <LocationSpy />
             </BotsContext.Provider>
           </InstanceAuthorizationContext.Provider>
@@ -764,14 +767,19 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
 
     friendsServer.queueRefusal('block', { error: 'later' });
     fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
-    expect(await screen.findByRole('alert')).toBeTruthy();
+    const asked = within(await screen.findByRole('dialog'));
+    fireEvent.click(asked.getByRole('checkbox', { name: '同时举报这封信' }));
+    fireEvent.click(asked.getByRole('button', { name: '拉黑并举报' }));
+    expect(await asked.findByRole('alert')).toBeTruthy();
     expect(paper()).toContain('body of st_2');
-    // Two taps before the page draws again: one block, one step back.
+    // Two taps before the page draws again: one block, one report, one step back.
     act(() => {
-      screen.getByRole('button', { name: '拉黑' }).click();
-      screen.getByRole('button', { name: '拉黑' }).click();
+      asked.getByRole('button', { name: '拉黑并举报' }).click();
+      asked.getByRole('button', { name: '拉黑并举报' }).click();
     });
     await waitFor(() => expect(paper()).toBe(''));
+    expect(screen.getByText('已拉黑并举报')).toBeTruthy();
+    expect(apiFetchMock.mock.calls.filter(([path]) => path === '/api/mail/friends/report')).toHaveLength(1);
     expect(screen.getByTestId('location-spy').dataset.path).toBe('/contacts?view=mail&tab=strangers');
     await waitFor(() => expect(document.querySelectorAll('[data-thread]')).toHaveLength(1));
 

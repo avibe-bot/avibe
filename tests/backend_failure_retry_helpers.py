@@ -15,6 +15,7 @@ def seed_failed_notice(
     content=None,
     texts=None,
     evidence=None,
+    claude_resume=None,
 ):
     inputs = [
         deliveries.insert_delivery(
@@ -90,6 +91,7 @@ def seed_failed_notice(
             "backend": backend,
             "turn_id": turn_id,
             "failure_id": f"turn:{turn_id}",
+            **({"claude_resume": {"native": claude_resume}} if claude_resume else {}),
         },
     )
     return notice, deliveries.get_turn(conn, turn_id), inputs

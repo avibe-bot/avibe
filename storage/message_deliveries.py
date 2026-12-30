@@ -955,13 +955,15 @@ def _shown_state(row: Mapping[str, Any]) -> str:
 
 
 def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
-    """It met a Turn that was just ending (``run_closed``), and the next one begins with it. Whatever that one does not
-    take along (``core.session_turns._collect_delivery_segment``), or a hold on the queue lets stand, waits."""
+    """It was meant for a Turn that is over by now, or was just ending when it came (``ending``), and the next one begins
+    with it. Whatever that one does not take along (``core.session_turns._collect_delivery_segment``), or a hold on the
+    queue lets stand, waits."""
     last = last_history_event(row) if row["state"] == "queued" else {}
-    if (last.get("kind"), last.get("outcome"), (last.get("receipt") or {}).get("reason")) != ("steer", "refused", "run_closed"):
+    if last.get("kind") != "steer" or last.get("outcome") not in ("refused", "not_active"):
         return False
     live = active_turn(conn, row["session_id"])
-    if live is not None and live["id"] != last.get("turn_id"):
+    ending = last["outcome"] == "not_active" or (last.get("receipt") or {}).get("reason") in ("run_closed", "runtime_closing")
+    if live is not None and not (ending and live["id"] == last.get("turn_id")):
         return False
     batch: list[dict[str, Any]] = []
     for queued in claimable_fifo_prefix(conn, row["session_id"]):
@@ -1120,7 +1122,7 @@ def public_message_metadata(
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
                                '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
-                               'claude_process_exited', 'quota_notice', 'carry_render', 'header_said', 'answers_words', 'failed_message_words', revision_replies.FACTS, TICKED, _ACCEPTED_MESSAGE_KIND_KEY}
+                               'claude_process_exited', 'claude_resume', 'quota_notice', 'carry_render', 'header_said', 'answers_words', 'failed_message_words', revision_replies.FACTS, TICKED, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
