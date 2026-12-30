@@ -350,7 +350,8 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
 _HEARD = (
     "d.*, m.delivered_at AS heard_at, m.platform AS heard_on, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
     "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number, "
-    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role, m.author AS written_by "
+    "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') AS im_role, m.author AS written_by, m.author_name AS written_as, "
+    "json_extract(m.metadata_json, '$.reaction') IS 1 AS is_emoji "
     "FROM message_deliveries d JOIN messages m ON m.id = d.message_id")
 
 
@@ -795,6 +796,7 @@ def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard
     where all that was asked stood in it: it is that of one administrator, who would read the answer to another, and that one none (gate
     deputy). Else to the main chat. Never to a group: there strangers read."""
     from core.scheduled_tasks_models import parse_session_key
+    from core.show_session_events import SHOW_TRIGGER_KIND
     from storage import rooms
 
     rows = conn.execute(sql(f"SELECT {_HEARD} JOIN session_turns t ON t.id = d.turn_id WHERE d.turn_id IN (SELECT value FROM json_each(:turns)) AND +d.state = 'accepted' "
@@ -802,7 +804,9 @@ def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard
                         {"turns": json.dumps(list(turns))}).mappings().all()
     if topic := next((row for row in rows if rooms.topic_of(row)), None):
         return *_where(conn, session_id, {**topic, "im_room": None}), False
-    asked = [row for row in rows if row["written_by"] == "user" or row["im_role"] == "admin"]
+    # What he writes, a comment on a Show Page too, whose place is the page. An emoji asks nothing.
+    asked = [row for row in rows if row["im_role"] == "admin" or not row["is_emoji"] and (
+        row["written_by"] == "user" or row["written_by"] == "harness" and row["written_as"] in SHOW_TRIGGER_KIND.values())]
     if len({row["im_room"] for row in asked}) == 1 and asked[0]["im_room"] and parse_session_key(asked[0]["im_room"]).is_dm:
         return asked[0]["im_room"], asked[0]["im_number"], True
     return *(_where(conn, session_id, heard) if heard and not heard["im_room"] else (rooms.address_of(session_id), None)), False
