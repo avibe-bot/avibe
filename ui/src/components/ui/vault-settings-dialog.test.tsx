@@ -303,15 +303,28 @@ describe('VaultSettingsDialog passkey section states', () => {
     expect(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink })).toBeTruthy();
   });
 
-  it('renders non-owner member state with owner-only change/reset note and no buttons', async () => {
+  it('renders non-owner member state with Stage-1 gate-off note by default and Stage-2 note when enabled', async () => {
+    vi.unstubAllEnvs();
     api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_MEMBER));
     await renderDialog('zh');
 
     expect(await screen.findByText('已设置 · 保护着 5 个条目')).toBeTruthy();
-    expect(screen.getByText('只有所有者能添加或更换。')).toBeTruthy();
+    expect(screen.getByText(zh.vaults.settings.passkey.noteMemberStage1)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.settings.passkey.noteMember)).toBeNull();
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.reset })).toBeNull();
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.change })).toBeNull();
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.lostLink })).toBeNull();
+
+    cleanup();
+    try {
+      vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+      await renderDialog('en');
+      expect(await screen.findByText('Set up · Protecting 5 items')).toBeTruthy();
+      expect(screen.getByText(en.vaults.settings.passkey.noteMember)).toBeTruthy();
+      expect(screen.queryByText(en.vaults.settings.passkey.noteMemberStage1)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('renders conversion-in-flight state without Reset button and with progress note', async () => {
@@ -561,8 +574,9 @@ describe('VaultSettingsDialog passkey change flow', () => {
     });
   });
 
-  it('hands off Change directly to browser in the desktop app without running WebAuthn in-webview', async () => {
+  it('hands off Change directly to browser in the desktop app (including capable signed macOS Desktop) in Stage 1 without running WebAuthn in-webview', async () => {
     Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_VAULT_PASSKEY__', { configurable: true, value: true });
     api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_PROTECTED));
 
     await renderDialog('zh');
@@ -570,6 +584,35 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     expect(openVaultsInBrowser).toHaveBeenCalledExactlyOnceWith({ kind: 'passkey-change' });
     expect(runPasskeyChangeStep1).not.toHaveBeenCalled();
+    expect(runTwoPasskeysSingleWindowFlow).not.toHaveBeenCalled();
+    expect(screen.queryByText(zh.vaults.settings.passkey.changeDialog.introAction)).toBeNull();
+  });
+
+  it('uses Stage-1 revoke_rollback_pending blocked copy (without add mention) for 1-key Change in EN and ZH', async () => {
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        ...PASSKEY_PROTECTED,
+        can_change: false,
+        change_blocked_reason: 'revoke_rollback_pending',
+      }),
+    );
+
+    await renderDialog('en');
+    const enBtn = (await screen.findByRole('button', {
+      name: en.vaults.settings.passkey.change,
+    })) as HTMLButtonElement;
+    expect(enBtn.disabled).toBe(true);
+    expect(screen.getByText(en.vaults.settings.passkey.changeBlocked.revokeRollbackPendingStage1)).toBeTruthy();
+    expect(screen.queryByText(en.vaults.settings.passkey.changeBlocked.revokeRollbackPending)).toBeNull();
+
+    cleanup();
+    await renderDialog('zh');
+    const zhBtn = (await screen.findByRole('button', {
+      name: zh.vaults.settings.passkey.change,
+    })) as HTMLButtonElement;
+    expect(zhBtn.disabled).toBe(true);
+    expect(screen.getByText(zh.vaults.settings.passkey.changeBlocked.revokeRollbackPendingStage1)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.settings.passkey.changeBlocked.revokeRollbackPending)).toBeNull();
   });
 
   it('clears changing when dialog closes mid-flight so reopening allows retry', async () => {
@@ -848,7 +891,8 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     );
     await renderDialog('zh');
     expect(await screen.findByText('已设置 2 把 · 保护着 5 个条目')).toBeTruthy();
-    expect(screen.getByText('只有所有者能添加或更换。')).toBeTruthy();
+    expect(screen.getByText(zh.vaults.settings.passkey.noteMemberStage1)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.settings.passkey.noteMember)).toBeNull();
     expect(screen.queryByRole('button', { name: '更换' })).toBeNull();
     expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
     expect(screen.queryByRole('button', { name: '通行密钥丢了？' })).toBeNull();

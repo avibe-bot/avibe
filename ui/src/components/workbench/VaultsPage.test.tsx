@@ -1995,6 +1995,64 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
     }
   });
 
+  it('uses Stage-1 drifted banner copy without change advice when gate is off (EN & ZH) and Stage-2 copy when gate is on', async () => {
+    const stdDriftedTwoKeys = {
+      ...singleKeySettings,
+      passkey: {
+        ...singleKeySettings.passkey,
+        key_count: 2,
+        can_add: false,
+        keys: [
+          {
+            id: 'vaf_1',
+            provider_id: 'apple_passwords' as const,
+            created_at: '2026-12-27T00:00:00Z',
+            last_verified_at: '2026-12-27T00:00:00Z',
+            verified_surface_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+            status: 'standard_drifted' as const,
+            drifted_at: '2026-12-29T00:00:00Z',
+          },
+          {
+            id: 'vaf_2',
+            provider_id: '1password' as const,
+            created_at: '2026-12-28T00:00:00Z',
+            last_verified_at: '2026-12-28T00:00:00Z',
+            verified_surface_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+            status: 'ok' as const,
+            drifted_at: null,
+          },
+        ],
+      },
+    };
+    apiRecord.getVaultSettings = vi.fn().mockResolvedValue(stdDriftedTwoKeys);
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    // Gate OFF (default unset): omits "and change it now" and routes to read-only Settings.
+    vi.unstubAllEnvs();
+    const enStage1 = renderPage(remoteOwner);
+    expect(
+      await screen.findByText(/Apple Passwords.*gave a different key and may no longer open Protected\. Try opening with 1Password\./),
+    ).toBeTruthy();
+    expect(screen.queryByText(/and change it now/)).toBeNull();
+    enStage1.unmount();
+
+    // Gate ON (Stage 2): includes "Test with ... and change it now.".
+    try {
+      vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+      const enStage2 = renderPage(remoteOwner);
+      expect(
+        await screen.findByText(/Apple Passwords.*gave a different key and may no longer open Protected\. Test with 1Password and change it now\./),
+      ).toBeTruthy();
+      enStage2.unmount();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('shows exact approved banner to Owner in Stage 2 and persists permanent dismiss via PATCH /api/vault/settings', async () => {
     vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
     const getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);

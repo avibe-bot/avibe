@@ -36,6 +36,7 @@ import type {
 } from '@/context/ApiContext';
 import { canRunDesktopVaultPasskey } from './desktopShell';
 import { isVaultPasskeyFallback, vaultPasskeyHandoff } from './vaultBrowserHandoff';
+import { isTwoPasskeysManagementEnabled } from './vaultTwoPasskeysGate';
 import { vaultErrorMessage } from './vaultErrors';
 import {
   isPasskeyRotateRevokeChosenResult,
@@ -1559,6 +1560,7 @@ export async function runTwoPasskeysSingleWindowFlow(
 export function passkeyChangeBlockedMessage(
   t: TFunction,
   reason: VaultPasskeyChangeBlockedReason | VaultPasskeyAddBlockedReason | null | undefined,
+  twoPasskeysEnabled = isTwoPasskeysManagementEnabled(),
 ): string {
   switch (reason) {
     case 'conversion_in_flight':
@@ -1568,11 +1570,19 @@ export function passkeyChangeBlockedMessage(
     case 'legacy_registration_missing':
       return t('vaults.settings.passkey.changeBlocked.legacyRegistrationMissing');
     case 'revoke_rollback_pending':
-      return t('vaults.settings.passkey.changeBlocked.revokeRollbackPending');
+      return t(
+        twoPasskeysEnabled
+          ? 'vaults.settings.passkey.changeBlocked.revokeRollbackPending'
+          : 'vaults.settings.passkey.changeBlocked.revokeRollbackPendingStage1',
+      );
     case 'max_keys':
       return t('vaults.settings.passkey.changeBlocked.maxKeys');
     case 'not_owner':
-      return t('vaults.settings.passkey.noteMember');
+      return t(
+        twoPasskeysEnabled
+          ? 'vaults.settings.passkey.noteMember'
+          : 'vaults.settings.passkey.noteMemberStage1',
+      );
     case 'no_protected_items':
     case 'factor_unavailable':
     default:

@@ -5,7 +5,8 @@
  * ships 2-copy read/unlock, on-the-spot failover (`preferredCredentialId`), `/passkey/verified` +
  * `/passkey/drifted` reporting, plain stale-tab unlock copy, Manager coarse status, and read-only
  * 2-key Settings display for vaults already upgraded — without exposing `[添加第二把]` creation,
- * per-key `[更换]`, or the one-time single-key backup banner.
+ * per-key `[更换]`, or the one-time single-key backup banner (1-key legacy `[更换]` stays as in
+ * `3.2.14`, routed through the browser on the Desktop App, along with empty-vault `Reset`).
  *
  * Stage 2 (planned for `3.3.1` / `test-app` preview / tests): set
  * `VITE_VAULT_TWO_PASSKEYS_MANAGE=true` at build time to enable `[添加第二把]` creation,
