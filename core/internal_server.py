@@ -1115,7 +1115,7 @@ def create_app(
         if isinstance(health, PlatformCredentialHealth):
             from vibe.system_secrets import controller_health
             payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
-            payload['remote_restart_proof'] = True
+            payload['remote_restart_proof'] = True  # Read by the command line of 3.3.0.
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
@@ -1135,12 +1135,6 @@ def create_app(
             payload["desktop_runtime_id"] = runtime_id
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
-
-    @app.post('/internal/restart/readiness')
-    async def _restart_readiness(request: Request) -> dict:
-        generation = (await _safe_json(request)).get('generation')
-        ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
-        return {'ready': ready}
 
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:

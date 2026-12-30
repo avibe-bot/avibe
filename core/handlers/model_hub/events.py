@@ -67,6 +67,7 @@ EVENT_REASON_AUTHORITY: dict[str, ReasonClass] = {
     "no_enabled_source": "structural",
     "no_eligible_source": "structural",
     "route_unconfigured": "structural",
+    "set_aside": "structural",
     "source_missing": "structural",
     "model_unsupported": "structural",
     "native_cli_unavailable": "structural",

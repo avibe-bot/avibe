@@ -932,14 +932,16 @@ jobs:
           $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:STARTED
           "Windows UIA wall time (including setup): $([math]::Round($elapsed / 60, 2)) minutes" >> $env:GITHUB_STEP_SUMMARY
 
+  # Stable keeps its independent, early Mac attachment. RCs keep the signed
+  # package as a run artifact until the Windows finalizer clears desktop-updater.
   stage-macos:
     needs: [release-backstop, resolve-desktop-release, desktop-packages-macos]
-    if: needs.resolve-desktop-release.outputs.enabled == 'true'
+    if: startsWith(inputs.tag, 'v') && !contains(inputs.tag, 'rc') && needs.resolve-desktop-release.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: write
-    steps:
+    steps: &stage-macos-steps
       # Stage with the frozen source's driver pins. The separate publication gate stays at workflow_sha.
       - &checkout-stage-source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1001,11 +1003,29 @@ jobs:
             --directory desktop-dist --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" \
             --repo "$GITHUB_REPOSITORY" ${args[@]+"${args[@]}"}
 
+  # The other signing branch is skipped. Require success on the selected
+  # protected job, not on UIA: a Windows smoke failure must not strand the Mac.
+  stage-rc-macos:
+    needs: [release-backstop, resolve-desktop-release, desktop-packages-macos, finalize-inner-windows, windows-updater-finalize]
+    if: >-
+      ${{ !cancelled() && startsWith(inputs.tag, 'gh-v') &&
+          needs.release-backstop.result == 'success' && needs.resolve-desktop-release.result == 'success' &&
+          needs.resolve-desktop-release.outputs.enabled == 'true' && needs.desktop-packages-macos.result == 'success' &&
+          ((needs.resolve-desktop-release.outputs.inner_signing == 'true' && needs.finalize-inner-windows.result == 'success') ||
+           (needs.resolve-desktop-release.outputs.inner_signing == 'false' && needs.windows-updater-finalize.result == 'success')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps: *stage-macos-steps
+
   stage-desktop:
-    needs: [release-backstop, resolve-desktop-release, desktop-packages-macos, desktop-packages-windows, certum-windows-sign, windows-updater-finalize, finalize-inner-windows, stage-macos, windows-uia]
+    needs: [release-backstop, resolve-desktop-release, desktop-packages-macos, desktop-packages-windows, certum-windows-sign, windows-updater-finalize, finalize-inner-windows, stage-macos, stage-rc-macos, windows-uia]
     if: >-
       ${{ needs.release-backstop.result == 'success' && !cancelled() &&
-          needs.stage-macos.result == 'success' && needs.windows-uia.result == 'success' &&
+          ((startsWith(inputs.tag, 'v') && needs.stage-macos.result == 'success') ||
+           (startsWith(inputs.tag, 'gh-v') && needs.stage-rc-macos.result == 'success')) &&
+          needs.windows-uia.result == 'success' &&
           needs.resolve-desktop-release.outputs.enabled == 'true' &&
           needs.desktop-packages-macos.result == 'success' &&
           needs.desktop-packages-windows.result == 'success' &&

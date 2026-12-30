@@ -51,6 +51,9 @@ describe("routeChainDraft", () => {
     expect(validateRouteDraft(agent, sources, [], []).valid).toBe(false);
     expect(sameManualOverride(null, { hops: [] })).toBe(true);
     expect(sameManualOverride({ hops: [] }, null)).toBe(true);
+    expect(sameManualOverride({ hops: [], set_aside_source_ids: ['src_future'] }, null)).toBe(false);
+    expect(sameManualOverride(null, { hops: [], set_aside_source_ids: ['src_future'] })).toBe(false);
+    expect(sameManualOverride({ hops: [], set_aside_source_ids: ['src_future'] }, { hops: [], set_aside_source_ids: ['src_future'] })).toBe(true);
     const hops = [{ source_id: 'src_a', model_id: 'model-a' }];
     expect(sameManualOverride({ hops }, { hops, cache_ttl: "1h" })).toBe(false);
     expect(sameManualOverride({ hops, cache_ttl: "1h" }, { hops, cache_ttl: "1h" })).toBe(true);

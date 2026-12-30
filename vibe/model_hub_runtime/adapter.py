@@ -1058,10 +1058,11 @@ def _format_answered(evidence: _ProtocolEvidence) -> bool:
     )
 
 
-# What Auto settles on when the endpoint parses several formats, Chat
-# Completions among them, and its models do not point at a native one: any of
-# them serves, and this is the one the add form starts on.
-_MULTI_FORMAT_PREFERENCE = "openai_chat"
+# What Auto settles on when the endpoint parses several formats and its models do
+# not point at a native one, in this order (owner, 2026-12-25). Responses keeps
+# what Chat Completions has no place for: encrypted thoughts, OpenAI's own tools,
+# a conversation continued with only what is new.
+_MULTI_FORMAT_PREFERENCE = ("openai_responses", "openai_chat")
 
 # The format a model family is native to, which keeps that provider's own
 # features (thinking, caching, Responses tools) that a translation would lose.
@@ -1076,7 +1077,7 @@ def _native_format(answered: Sequence[str], models: Sequence[DiscoveredModel]) -
 
     Only a format the relay itself answered on is named, and only when more than
     half of the listed models belong to its family; mixed or other lists keep
-    Chat Completions.
+    the general preference.
     """
 
     for protocol, family in _NATIVE_FORMAT_FAMILIES:
@@ -1092,15 +1093,17 @@ def _answered_format(
 ) -> str | None:
     """The one format Auto can name from the paths that answered, if any.
 
-    Chat Completions answering is enough on its own: whatever else the endpoint
-    also speaks, that format serves. Any other format is the endpoint's only when
-    it alone answered and every other candidate was ruled out -- a candidate that
-    timed out or answered something unrecognised might be the one it speaks.
+    Either OpenAI format answering is enough on its own: whatever else the
+    endpoint also speaks, that format serves, Responses before Chat Completions.
+    Any other format is the endpoint's only when it alone answered and every other
+    candidate was ruled out -- a candidate that timed out or answered something
+    unrecognised might be the one it speaks.
     """
 
     answered = [protocol for protocol in dict.fromkeys(answering) if protocol not in ruled_out]
-    if _MULTI_FORMAT_PREFERENCE in answered:
-        return _MULTI_FORMAT_PREFERENCE
+    for protocol in _MULTI_FORMAT_PREFERENCE:
+        if protocol in answered:
+            return protocol
     undecided = [protocol for protocol in considered if protocol not in ruled_out and protocol not in answered]
     if len(answered) == 1 and not undecided:
         return answered[0]
@@ -1843,7 +1846,7 @@ class CLIProxyEngineAdapter:
                 try:
                     await asyncio.wait_for(self._lifecycle_stop.wait(), timeout=delay)
                     return
-                except (asyncio.TimeoutError, TimeoutError):
+                except asyncio.TimeoutError:
                     pass
             try:
                 await self.recover_lifecycle()
@@ -1963,7 +1966,7 @@ class CLIProxyEngineAdapter:
                 return False
             try:
                 await asyncio.wait_for(self._engine_admission.idle.wait(), min(1, remaining))
-            except (asyncio.TimeoutError, TimeoutError):
+            except asyncio.TimeoutError:
                 pass
         return True
 
@@ -3798,7 +3801,7 @@ class CLIProxyEngineAdapter:
                 **scheme_options,
             )
             if witness.credential is _ModelsWitness.ACCEPTED:
-                if answered_protocol == _MULTI_FORMAT_PREFERENCE:
+                if answered_protocol in _MULTI_FORMAT_PREFERENCE:
                     answered_protocol = _native_format(
                         [protocol for protocol in answering_protocols if protocol not in ruled_out_protocols],
                         witness.models,

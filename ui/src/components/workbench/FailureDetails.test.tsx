@@ -193,6 +193,21 @@ describe('failed-turn upstream details', () => {
     expect(screen.queryByText('429')).toBeNull();
   });
 
+  it('renders the set_aside reason as not usable in this version', async () => {
+    vi.spyOn(modelsApi, 'getTurnProvenance').mockResolvedValue({
+      ...record,
+      outcome: 'no_candidate',
+      terminal_error: null,
+      failed_attempts: [{ ...record.failed_attempts[0], reason: 'set_aside', http_status: null, upstream_detail: undefined }],
+      model_supply_state: 'interrupted',
+      blockers: [],
+    });
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: '查看详情' }));
+    expect(screen.getByText('当前版本用不了')).toBeTruthy();
+    expect(screen.queryByText('尚未配置路由')).toBeNull();
+  });
+
   it.each([
     new ApiCallError('provenance_unavailable', 'models.provenance.direct_mode'),
     new ApiCallError('provenance_unavailable', 'models.provenance.attribution_ambiguous'),

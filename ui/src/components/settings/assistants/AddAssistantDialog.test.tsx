@@ -464,7 +464,7 @@ describe('AddAssistantDialog', () => {
     fireEvent.click(within(editDialog).getByRole('button', { name: 'Remove assistant' }));
     expect(
       within(editDialog).getByText(
-        "After removing it, you can't start or continue sessions with it. Existing history stays.",
+        "After removing it, you can't start or continue conversations with it. Existing history stays.",
       ),
     ).toBeTruthy();
     expect(within(editDialog).queryByRole('button', { name: 'Save' })).toBeNull();

@@ -22,7 +22,7 @@ from core.caller_context import CallerContext
 from core.control_requests import failure
 from core.handlers.cli_requests import handle_control_request
 from core.speech_route import ENV, shell_call
-from storage import messages_service, topic_list_setting
+from storage import messages_service
 from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
 from tests.test_partner_speech import _call
 from tests.test_partner_topic_talk import create, send, talk  # noqa: F401
@@ -273,7 +273,6 @@ async def test_where_the_user_reads_its_final_message_every_way_of_speaking_says
     mine = create(owner, 'main')
     tid, _, _, call = await _call(talk, marked=False, main=True)
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         if asked != 'a person, before topics were on':
             conn.exec_driver_sql(
                 "INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, post_to, created_at, updated_at, metadata_json) "
@@ -303,8 +302,6 @@ async def test_no_final_message_is_promised_where_only_a_topic_was_heard(talk, v
 
     monkeypatch.setattr(turn_speech, 'snapshot', lambda *_, **__: '{}')
     await _call(talk, marked=False)
-    with talk[0].begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
     assert 'final message' not in await vibe('send', 'main', words='The disk is full.')
 
 

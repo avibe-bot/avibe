@@ -47,6 +47,9 @@ async function memberFixture(page: Page) {
   await page.route('**/api/session', (route) => route.fulfill({ json: editor }));
   await page.route('**/api/projects**', (route) => route.fulfill({ json: { projects, sessions: {} } }));
   await page.route('**/api/workbench/projects-bootstrap**', (route) => route.fulfill({ json: { projects, sessions: {} } }));
+  await page.route('**/api/topic-list**', (route) => route.fulfill({
+    json: { projects, root: { rows: [], total: 0, next: null, unread: 0 }, open: {}, unread_projects: {} },
+  }));
   return denied;
 }
 

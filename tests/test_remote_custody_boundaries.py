@@ -224,37 +224,6 @@ def test_only_enabled_and_recoverable_faults_block_restart(paired, monkeypatch):
     assert supervisor.remote_restart_refusal() is None
 
 
-def test_upgrade_requires_live_service_proof_and_matching_generation(paired, monkeypatch):
-    from vibe import internal_client
-
-    seal(paired)
-    identity = dict(macos_login_session_state='healthy', remote_restart_proof=True)
-    monkeypatch.setattr(supervisor, '_job_generation', lambda *a: 'managed')
-    monkeypatch.setattr(supervisor, 'get_running_vibe_path', lambda: 'launcher')
-    monkeypatch.setattr(supervisor, 'is_desktop_managed_runtime', lambda: False)
-    monkeypatch.setattr(api, 'macos_login_session_state', lambda: 'healthy')
-    monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: True)
-    monkeypatch.setattr(internal_client, 'health_identity_sync', lambda: identity)
-
-    direct = api.avault_system_unseal
-    monkeypatch.setattr(api, 'avault_system_unseal', lambda *a, **kw: (_ for _ in ()).throw(api.AvaultError('fixture')))
-
-    def proof(generation):
-        with monkeypatch.context() as service:
-            service.setattr(api, 'avault_system_unseal', direct)
-            assert not supervisor.handover_ready('wrong')
-            return supervisor.handover_ready(generation)
-
-    monkeypatch.setattr(internal_client, 'restart_ready_sync', proof)
-    assert supervisor.remote_restart_refusal()['ok'] is False
-    assert supervisor.remote_upgrade_refusal('launcher') is None
-    identity['remote_restart_proof'] = False
-    assert supervisor.remote_upgrade_refusal('launcher')['ok'] is False
-    identity['remote_restart_proof'] = True
-    monkeypatch.setattr(internal_client, 'restart_ready_sync', lambda generation: False)
-    assert supervisor.remote_upgrade_refusal('launcher')['ok'] is False
-
-
 @pytest.mark.parametrize('racing', [False, True])
 def test_config_restart_refusal_does_not_mark_restarting(custody, monkeypatch, racing):
     from vibe import runtime, ui_server
@@ -427,6 +396,39 @@ def test_custody_precedes_outer_locks(paired, monkeypatch):
     assert 'prepare' in events
 
 
+def test_cold_unbind_and_recovery_pin_before_reset_and_connector_locks(paired, monkeypatch):
+    from vibe import binding_recovery, binding_unbind
+
+    seal(paired)
+    original = system._unseal
+    opened = []
+
+    def unseal(items):
+        assert not binding_reset.gate.owns_reset_admission() and not config_file_locked()
+        opened.append(True)
+        return original(items)
+
+    @contextmanager
+    def lifecycle(**kwargs):
+        assert binding_reset.gate.owns_reset_admission()
+        system.invalidate_remote_access_cache()  # Only the admission's pins survive.
+        yield
+
+    monkeypatch.setattr(system, '_unseal', unseal)
+    monkeypatch.setattr(binding_reset, '_require_local_terminal', lambda: None)
+    monkeypatch.setattr(remote, '_connector_lifecycle', lifecycle)
+    monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda cfg: None)
+    monkeypatch.setattr(remote, 'stop', lambda cfg: {'ok': True})
+    monkeypatch.setattr(binding_unbind, 'send_original', lambda *a, **kw: 'retry')
+    assert binding_reset.unbind_interactively(confirm=lambda: True)['state'] == 'unbinding'
+    assert len(opened) == 1  # The admission's pins serve seal, stop and resume.
+    system.invalidate_remote_access_cache()
+    monkeypatch.setattr(binding_unbind, 'send_original', lambda *a, **kw: 'invalid_credential')
+    assert binding_recovery.resume_interactively()['state'] == 'not_unbound'
+    assert len(opened) == 2
+    assert not binding_reset.gate.reset_in_progress()
+
+
 def test_locked_reset_repair_surfaces_custody(paired, monkeypatch):
     monkeypatch.setattr(binding_reset, '_read', lambda: dict(schema=1, phase='retire', source='source'))
     monkeypatch.setattr(binding_reset, 'resolve_remote_access', lambda cfg: (None, system.RemoteAccessCredentialStatus('needs_mac_approval')))
@@ -443,24 +445,6 @@ def test_predecessor_health_warns_without_opening_generation(custody, monkeypatc
     monkeypatch.setattr(provider, 'serving_layout', lambda reg: 'predecessor')
     monkeypatch.setattr(provider, 'predecessor_health_absent', lambda reg: absent)
     assert mobile_store.has_synced_health_data() is not absent
-
-
-def test_startup_ignores_inconclusive_probe_and_boolean_timestamp(custody, monkeypatch):
-    import json
-    from vibe import macos_session_diagnostics
-
-    monkeypatch.setattr(system, 'sys', SimpleNamespace(platform='darwin'))
-    monkeypatch.setattr(api, 'macos_login_session_state', lambda: 'healthy')
-    marker = system._headless_path()
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text('{"gui_since":true}')
-    monkeypatch.setattr(macos_session_diagnostics, 'read_console_user', lambda: ('desktop', None))
-    system.record_remote_startup(serving=True)
-    since = json.loads(marker.read_text())['gui_since']
-    assert type(since) in (int, float) and since > 1
-    monkeypatch.setattr(macos_session_diagnostics, 'read_console_user', lambda: (None, 'transient'))
-    system.record_remote_startup(serving=True)
-    assert json.loads(marker.read_text())['gui_since'] == since
 
 
 def test_custom_config_cache_is_separate(paired, tmp_path, monkeypatch):
@@ -480,19 +464,18 @@ def test_remote_migration_failure_does_not_stop_slack(paired, monkeypatch):
     paired.slack.bot_token = 'xoxb-fixture'
     paired.save()
     monkeypatch.setattr(runtime, 'service_credential_migration_ready', lambda: True)
-    monkeypatch.setattr(system, '_automatic_sealing_allowed', lambda: True)
-    monkeypatch.setattr(system, '_migration_preflight', lambda: True)
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
-    original = system.SystemSecretStore.put_and_commit
+    monkeypatch.setattr(system, '_automatic_sealing_allowed', lambda: True)
+    original = system.SystemSecretStore.prepare
     attempts = []
 
-    def commit(store, values, **kw):
+    def prepare(store, values):
         attempts.append(set(values))
         if len(values) == 3:
             raise OSError('transient')
-        return original(store, values, **kw)
+        return original(store, values)
 
-    monkeypatch.setattr(system.SystemSecretStore, 'put_and_commit', commit)
+    monkeypatch.setattr(system.SystemSecretStore, 'prepare', prepare)
     assert system.maintain_config_credentials()
     assert attempts[0] == {item.key for item in system.REMOTE_FIELDS}
     assert V2Config.load().slack.bot_token_ref == SLACK
@@ -951,42 +934,3 @@ def test_remote_access_logout_reports_503_and_clears_cookies_when_custody_locked
         proof_only_resp = proof_only_client.post('/auth/logout', base_url=base_url, json={}, headers=proof_only_headers)
     assert proof_only_resp.status_code == 200
     assert f'{device_proofs.COOKIE}=' not in '\n'.join(proof_only_resp.headers.getlist('Set-Cookie'))
-
-
-@pytest.mark.parametrize('broken_text', ['', '[]', '{"mode": "self_host"'])
-def test_restart_allows_broken_config_while_sealing_is_default_off(tmp_path, monkeypatch, broken_text):
-    from vibe import restart_supervisor as rs
-
-    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
-    paths.ensure_data_dirs()
-    paths.get_config_path().write_text(broken_text, encoding='utf-8')
-    assert system.REMOTE_ACCESS_SEALING_ENABLED is False
-    assert rs.remote_restart_refusal() is None
-    with monkeypatch.context() as patch:
-        patch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
-        refusal = rs.remote_restart_refusal()
-    assert refusal is not None and refusal['reason'] == 'remote_access_config_unavailable'
-
-
-@pytest.mark.parametrize('patch_fn', [
-    lambda d: d.setdefault('ui', {}).__setitem__('setup_port', 'abc'),
-    lambda d: d.setdefault('platforms', {}).__setitem__('enabled', ['slack', 'unknown_platform']),
-])
-def test_restart_allows_one_bad_section_while_sealing_is_default_off(tmp_path, monkeypatch, patch_fn):
-    import json
-    from core.services.settings import load_config_or_default
-    from vibe import restart_supervisor as rs
-
-    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
-    paths.ensure_data_dirs()
-    load_config_or_default().save()
-    cfg_path = paths.get_config_path()
-    payload = json.loads(cfg_path.read_text(encoding='utf-8'))
-    patch_fn(payload)
-    cfg_path.write_text(json.dumps(payload), encoding='utf-8')
-    assert system.REMOTE_ACCESS_SEALING_ENABLED is False
-    assert rs.remote_restart_refusal() is None
-    with monkeypatch.context() as patch:
-        patch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
-        refusal = rs.remote_restart_refusal()
-    assert refusal is not None and refusal['reason'] == 'remote_access_config_unavailable'

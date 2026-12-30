@@ -70,6 +70,35 @@ def test_widened_paths_are_not_private_until_repaired(private_root):
     private_fs.ensure_private_directory(private_root, repair=False)
 
 
+def test_a_copied_path_is_taken_back_once(private_root):
+    """A copy has the access rules of its new place: inherited ones on Windows."""
+    private_root.mkdir()
+    key = private_root / "machine.key"
+    key.write_bytes(b"fixture")
+    widen(key)
+    widen(private_root)
+
+    assert private_fs.take_back(private_root) and private_fs.take_back(key)
+    assert _private(private_root) and _private(key) and key.read_bytes() == b"fixture"
+    if os.name == "nt":  # avault also refuses entries that are inherited, even harmless ones.
+        security = private_fs.windows_security()
+        security.validate_path(private_root, sddl=security.inheritable_sddl)
+        security.validate_path(key)
+    assert not private_fs.take_back(private_root) and not private_fs.take_back(key)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege on Windows")
+def test_a_link_is_never_taken_back(private_root):
+    private_root.mkdir()
+    target = private_root / "elsewhere"
+    target.write_bytes(b"fixture")
+    widen(target)
+    (private_root / "machine.key").symlink_to(target)
+    with pytest.raises(private_fs.PrivatePathError):
+        private_fs.take_back(private_root / "machine.key")
+    assert not _private(target)
+
+
 @windows_only
 def test_windows_private_directory_makes_what_any_process_creates_inside_private(private_root):
     """Windows ignores the umask, so only inheritance can make the engine's files private.

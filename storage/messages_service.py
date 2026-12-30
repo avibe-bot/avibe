@@ -832,8 +832,8 @@ def search_messages(
     effective_limit = min(max(int(limit), 1), 200)
     # Search is narrower than the inbox. Project archive is independent of
     # session archive; legacy scopes without settings remain enabled.
-    from storage import project_access_service, topic_list_setting
-    context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
+    from storage import project_access_service
+    context = authorization_context
     visibility = project_access_service.chat_visibility_sql(context)
     if context and not project_access_service.manages(context) and scope_ids is None:
         visibility &= agent_sessions.c.visibility != 'topic'
@@ -3367,8 +3367,7 @@ def get_inbox_session(
     """Return one session's inbox row (or None if it has no agent ``result`` /
     terminal ``notify`` yet). Used to build realtime ``inbox.session.updated``
     payloads."""
-    from storage import topic_list_setting
-    topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
+    topics = is_partner_topic(session_id)
     options = dict(platform=platform, topics=topics, only_session=session_id, limit=1,
                    authorization_context=authorization_context, include_sentence=include_sentence)
     try:

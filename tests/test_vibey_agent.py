@@ -78,7 +78,6 @@ from modules.agents.vibey.tools import ToolSuite, local_tool_suite
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import ModelHubLaunch
 from modules.im import MessageContext
-from storage import topic_list_setting
 from storage import message_deliveries, messages_service
 from storage.agent_transcript import SQLiteTranscriptStore, resolve_fork_point
 from storage.db import create_sqlite_engine
@@ -3976,7 +3975,6 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
         _insert_session(conn, sid, _SCOPES['avibe'])
         messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id=sid, platform='avibe',
                                 author='agent', message_type='result', text='earlier visible answer')
-        topic_list_setting.update_settings(conn, {'enabled': True})
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(''))] for _ in range(3)], session_id=sid)
     _wire_recovery_metadata(h, engine)
     trigger = 'watch' if watch_steer else 'scheduled'

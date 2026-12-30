@@ -1441,7 +1441,8 @@ async def test_plain_reasoning_is_a_declaration_of_the_official_responses_route(
         hop = await router.resolve_hop("menu-alias", process_scope="vibey:test", turn_id="turn-hop")
         _validate("hop-resolution.schema.json", hop)
         endpoint = selection_from_hop(hop).endpoint
-        assert endpoint.responses_reasoning == (None if relay else "part")
+        # The official endpoint takes the form it declares; a relay gets its own thoughts back as a list.
+        assert endpoint.responses_reasoning == ("parts" if relay else "part")
         request = ModelRequest(endpoint, "system", (UserMessage((TextBlock("hello"),)),), (), 128)
         async with httpx.AsyncClient(trust_env=False) as client:
             adapter = OpenAIResponsesAdapter(client, gateway=True)
