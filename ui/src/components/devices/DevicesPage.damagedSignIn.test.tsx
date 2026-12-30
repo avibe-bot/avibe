@@ -1,0 +1,409 @@
+/** @vitest-environment jsdom */
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const apiCtx = vi.hoisted(() => ({
+  getConfig: vi.fn(),
+  getAuthSession: vi.fn(),
+}));
+const pwaNav = vi.hoisted(() => ({
+  openLinkInNewContext: vi.fn(),
+}));
+
+vi.mock('@/context/ApiContext', () => ({ useApi: () => apiCtx }));
+vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('@/lib/pwaNavigation', () => ({
+  openLinkInNewContext: pwaNav.openLinkInNewContext,
+}));
+
+import { AuthGuard } from '@/App';
+import { AccessBlocked } from '@/components/AccessBlocked';
+import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
+import i18n from '../../i18n';
+import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
+import { DevicesApiError, devicesApi } from './api';
+import { DevicesPage } from './DevicesPage';
+import { said } from './testText';
+import type { Device, RebindState, SignInAttempt } from './types';
+import { rebindFromWire } from './wire';
+
+const HOST = 'max-app.avibe.bot';
+const USER_URL = 'https://avibe.bot/connect/ABCD-1234';
+
+const macbook: Device = {
+  id: 'host',
+  group: 'mine',
+  kind: 'host',
+  name: 'MacBook Pro',
+  client: { kind: 'runtime' },
+  self: true,
+  functions: [{ kind: 'computerUse', status: 'ready' }],
+};
+
+function mountDevices(instanceKind: 'personal' | 'organization' = 'personal') {
+  apiCtx.getConfig.mockResolvedValue({ mode: 'self_host', setup_state: { needs_setup: false } });
+  apiCtx.getAuthSession.mockResolvedValue({
+    remote: false as const,
+    instance_kind: instanceKind,
+    instance_role: 'owner' as const,
+    capabilities: OWNER_INSTANCE_CAPABILITIES,
+    author_id: 'local',
+  });
+  return render(
+    <MemoryRouter initialEntries={['/settings/remote-access']}>
+      <AuthGuard>
+        <Routes>
+          <Route path="/settings/remote-access" element={<DevicesPage />} />
+        </Routes>
+      </AuthGuard>
+    </MemoryRouter>,
+  );
+}
+
+describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
+  const originalExecCommand = document.execCommand;
+  const originalClipboard = navigator.clipboard;
+
+  beforeEach(async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    document.execCommand = vi.fn(() => true);
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+
+    await i18n.changeLanguage('zh');
+    apiCtx.getConfig.mockReset();
+    apiCtx.getAuthSession.mockReset();
+    pwaNav.openLinkInNewContext.mockReset();
+
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue({
+      devices: [macbook],
+      unlinkedHealth: [],
+      signedOut: [],
+      bulk: null,
+      deviceClearAction: null,
+    });
+    vi.spyOn(devicesApi, 'activity').mockResolvedValue({ items: [], nextCursor: null });
+    vi.spyOn(devicesApi, 'address').mockResolvedValue({
+      hostname: HOST,
+      eligible: false,
+      retired: [],
+      healthConnected: false,
+    });
+    vi.spyOn(devicesApi, 'rebindOffered').mockResolvedValue(true);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    cleanup();
+    vi.restoreAllMocks();
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: originalClipboard,
+    });
+    document.execCommand = originalExecCommand;
+  });
+
+  it('parses can_sign_in and active attempt (with user_url) from GET /api/remote-access/rebind', () => {
+    expect(rebindFromWire({
+      binding_state: 'needs_reentry',
+      next_action: 'confirm_as_new',
+      can_sign_in: true,
+      attempt: { claim_id: 'c1', state: 'pending', user_url: USER_URL, expires_at: '2026-12-30T20:00:00Z' },
+    })).toEqual({
+      state: 'damaged',
+      canSignIn: true,
+      attempt: { claimId: 'c1', state: 'pending', userUrl: USER_URL, expiresAt: '2026-12-30T20:00:00Z' },
+    });
+
+    // Ended attempts are ignored even if an older server left one on overview.
+    expect(rebindFromWire({
+      binding_state: 'needs_reentry',
+      next_action: 'confirm_as_new',
+      can_sign_in: true,
+      attempt: { claim_id: 'c0', state: 'declined', code: 'declined' },
+    })).toEqual({
+      state: 'damaged',
+      canSignIn: true,
+    });
+
+    // can_sign_in: false stays on fallback.
+    expect(rebindFromWire({
+      binding_state: 'needs_reentry',
+      next_action: 'confirm_as_new',
+      can_sign_in: false,
+      attempt: null,
+    })).toEqual({
+      state: 'damaged',
+    });
+  });
+
+  it.each([
+    ['personal', zh.devices.reach.held.signInBody],
+    ['organization', zh.devices.reach.held.signInBodyOrganization],
+  ] as const)('renders Product sign-in copy and small clear link for %s computer when can_sign_in is true', async (kind, expectedBody) => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+
+    mountDevices(kind);
+    expect(await screen.findByText('需要重新登录一次')).toBeTruthy();
+    expect(screen.getByText(expectedBody)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '登不上原来的账号？清除绑定，当作一台新电脑' })).toBeTruthy();
+    // Old fallback button is not shown when can_sign_in is true.
+    expect(screen.queryByRole('button', { name: zh.devices.reach.held.damagedAction })).toBeNull();
+  });
+
+  it.each([true, false])('starts sign-in, opens user_url, polls to bound, refreshes session/devices, and shows health_reconnect=%s notice only when true', async (healthReconnect) => {
+    let damaged = true;
+    let running = false;
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running,
+      pid_state: running ? 'cloudflared' : 'none',
+      public_url: `https://${HOST}`,
+      tunnel_quality: running ? {
+        state: 'good',
+        sampled_at: new Date().toISOString(),
+        ha_connections: 4,
+        rtt_ms: { median: 45 },
+        recovery: { state: 'idle' },
+      } : undefined,
+    }) as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'ready' }
+    ));
+
+    const startSpy = vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({
+      claimId: 'claim_1',
+      userUrl: USER_URL,
+      expiresAt: '2026-12-30T20:00:00Z',
+    });
+    const states: SignInAttempt[] = [
+      { claimId: 'claim_1', state: 'waiting', userUrl: USER_URL },
+      { claimId: 'claim_1', state: 'pairing' },
+      { claimId: 'claim_1', state: 'bound', ...(healthReconnect ? { healthReconnect: true } : {}) },
+    ];
+    const pollSpy = vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(async () => {
+      const next = states.shift() ?? { claimId: 'claim_1', state: 'bound' };
+      if (next.state === 'bound') {
+        damaged = false;
+        running = true;
+      }
+      return next;
+    });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+    const sessionCallsBefore = apiCtx.getAuthSession.mock.calls.length;
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+
+    await waitFor(() => expect(startSpy).toHaveBeenCalledWith('zh'));
+    expect(pwaNav.openLinkInNewContext).toHaveBeenCalledWith(USER_URL, 'noopener,noreferrer');
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+
+    // Clicking "Open sign-in page again" opens the same URL again.
+    fireEvent.click(screen.getByRole('button', { name: '重新打开登录页' }));
+    expect(pwaNav.openLinkInNewContext).toHaveBeenCalledTimes(2);
+
+    // Poll 1: waiting (retrying)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    expect(await screen.findByText(zh.devices.reach.retrying)).toBeTruthy();
+
+    // Poll 2: pairing (finishing, no cancel/reopen)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    expect(await screen.findByText('正在完成重新登录…')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '取消' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '重新打开登录页' })).toBeNull();
+
+    // Poll 3: bound -> session & devices re-read, ordinary page back
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    await waitFor(() => expect(pollSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.queryByText('需要重新登录一次')).toBeNull());
+    await waitFor(() => expect(apiCtx.getAuthSession.mock.calls.length).toBeGreaterThan(sessionCallsBefore));
+    expect(screen.getByText(HOST)).toBeTruthy();
+
+    if (healthReconnect) {
+      expect(screen.getByText(said('在 iPhone 上重新连接一次健康，之前的数据都在。'))).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: zh.devices.notice.dismiss }));
+      expect(screen.queryByText(said('在 iPhone 上重新连接一次健康，之前的数据都在。'))).toBeNull();
+    } else {
+      expect(screen.queryByText(said('在 iPhone 上重新连接一次健康，之前的数据都在。'))).toBeNull();
+    }
+  });
+
+  it('rediscovers a running attempt when returning to the page and supports cancel', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
+      state: 'damaged',
+      canSignIn: true,
+      attempt: { claimId: 'claim_resumed', state: 'pending', userUrl: USER_URL },
+    });
+    const cancelSpy = vi.spyOn(devicesApi, 'cancelDamagedSignIn').mockResolvedValue(undefined);
+    let cancelled = false;
+    vi.spyOn(devicesApi, 'damagedSignInState').mockImplementation(async () => (
+      cancelled
+        ? { claimId: 'claim_resumed', state: 'declined', code: 'declined' }
+        : { claimId: 'claim_resumed', state: 'pending', userUrl: USER_URL }
+    ));
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mountDevices('personal');
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新打开登录页' })).toBeTruthy();
+
+    cancelled = true;
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith('claim_resumed'));
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    expect(await screen.findByText(said(zh.devices.claim.problem.declined))).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
+  });
+
+  it('attaches to existing claim_id on 409 claim_in_progress and reads its user_url', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockRejectedValue(
+      new DevicesApiError(409, 'claim_in_progress', { code: 'claim_in_progress', claim_id: 'claim_existing' }),
+    );
+    const readSpy = vi.spyOn(devicesApi, 'damagedSignInState').mockResolvedValue({
+      claimId: 'claim_existing',
+      state: 'pending',
+      userUrl: USER_URL,
+    });
+
+    mountDevices('personal');
+    fireEvent.click(await screen.findByRole('button', { name: '重新登录' }));
+
+    await waitFor(() => expect(readSpy).toHaveBeenCalledWith('claim_existing'));
+    expect(pwaNav.openLinkInNewContext).toHaveBeenCalledWith(USER_URL, 'noopener,noreferrer');
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新打开登录页' })).toBeTruthy();
+  });
+
+  it.each([
+    ['expired', zh.devices.claim.problem.expired],
+    ['declined', zh.devices.claim.problem.declined],
+    ['other_avibe', zh.devices.rebind.signInOtherAvibe],
+    ['control_plane_unreachable', zh.devices.reach.unreachable],
+    ['rate_limited', zh.devices.claim.problem.rateLimitedSoon],
+    ['local_binding_changed', zh.devices.claim.problem.bindingChanged],
+  ] as const)('shows the right refusal sentence for %s and leaves both sign-in and clearing open', async (code, expectedText) => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: `c_${code}`, userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockResolvedValue({
+      claimId: `c_${code}`,
+      state: code === 'declined' || code === 'other_avibe' ? 'declined' : 'error',
+      code,
+    });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    expect(await screen.findByText(said(expectedText))).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '登不上原来的账号？清除绑定，当作一台新电脑' })).toBeTruthy();
+  });
+
+  it('opens clearing confirmation directly from the small link on an organization computer and refreshes /api/session after clearing', async () => {
+    let instanceKind: 'organization' | null = 'organization';
+    let paired = true;
+    let damaged = true;
+    apiCtx.getConfig.mockResolvedValue({ mode: 'self_host', setup_state: { needs_setup: false } });
+    apiCtx.getAuthSession.mockImplementation(async () => ({
+      remote: false as const,
+      instance_kind: instanceKind,
+      instance_role: 'owner' as const,
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+      author_id: 'local',
+    }));
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true, enabled: paired, paired, running: false, pid_state: 'none', public_url: paired ? `https://${HOST}` : '',
+    }) as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockImplementation(async () => damaged);
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async (): Promise<RebindState> => (
+      damaged ? { state: 'damaged', canSignIn: true } : { state: 'unpaired' }
+    ));
+    vi.spyOn(devicesApi, 'previewDamagedReset').mockResolvedValue({
+      confirmationId: 'conf_from_devices',
+      hasSyncedHealthData: false,
+    });
+    vi.spyOn(devicesApi, 'damagedReset').mockImplementation(async () => {
+      instanceKind = null;
+      paired = false;
+      damaged = false;
+      return 'unpaired';
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/settings/remote-access']}>
+        <AuthGuard>
+          <Routes>
+            <Route path="/settings/remote-access" element={<DevicesPage />} />
+          </Routes>
+        </AuthGuard>
+      </MemoryRouter>,
+    );
+
+    const clearLink = await screen.findByRole('button', { name: '登不上原来的账号？清除绑定，当作一台新电脑' });
+    fireEvent.click(clearLink);
+
+    const confirmDialog = await screen.findByRole('dialog');
+    // Organization clearing confirmation uses the personal sentences, grey box included, no administrator text.
+    expect(within(confirmDialog).getByText(said(zh.devices.rebind.asNewLocal.next))).toBeTruthy();
+    expect(within(confirmDialog).queryByText(/管理员|administrator/i)).toBeNull();
+
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: zh.devices.rebind.asNew.localAction }));
+
+    // Organization cleared dialog has ONLY title, first sentence, and Close.
+    const doneDialog = await screen.findByRole('dialog');
+    expect(await within(doneDialog).findByText(zh.devices.rebind.resetDoneTitle)).toBeTruthy();
+    expect(within(doneDialog).getByText(said(zh.devices.rebind.resetDone))).toBeTruthy();
+    expect(within(doneDialog).queryByText(/管理员|administrator/i)).toBeNull();
+    expect(within(doneDialog).queryByText(zh.devices.rebind.nameBack.title)).toBeNull();
+    expect(within(doneDialog).queryByRole('button', { name: zh.devices.rebind.toDevices })).toBeNull();
+
+    fireEvent.click(within(doneDialog).getAllByRole('button', { name: zh.common.close })[0]);
+    expect(await screen.findByRole('button', { name: zh.devices.reach.turnOn })).toBeTruthy();
+  });
+
+  it('says 重新登录 / sign in again on AccessBlocked for remote_access_credentials_corrupt', async () => {
+    const { rerender } = render(<AccessBlocked code="remote_access_credentials_corrupt" />);
+    expect(screen.getByText(zh.accessBlocked.remoteCredentialsCorrupt.hint)).toBeTruthy();
+    expect(zh.accessBlocked.remoteCredentialsCorrupt.hint).toContain('重新登录');
+    expect(zh.accessBlocked.remoteCredentialsCorrupt.hint).not.toContain('重新绑定');
+
+    await i18n.changeLanguage('en');
+    rerender(<AccessBlocked code="remote_access_credentials_corrupt" />);
+    expect(screen.getByText(en.accessBlocked.remoteCredentialsCorrupt.hint)).toBeTruthy();
+    expect(en.accessBlocked.remoteCredentialsCorrupt.hint).toContain('sign in again');
+  });
+});

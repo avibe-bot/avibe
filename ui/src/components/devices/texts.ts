@@ -94,6 +94,8 @@ export function rebindRefusalText(t: TFunction, refusal: RebindRefusal): string 
       return claimProblemText(t, { code: 'rate_limited', seconds: refusal.seconds });
     case 'invalid_return':
       return t('devices.rebind.invalidReturn');
+    case 'other_avibe':
+      return t('devices.rebind.signInOtherAvibe');
     case 'unknown':
       // A code this page does not know, the computer's own refusals among them: it says only what
       // it knows, not that avibe.bot refused or that nothing was bound.
