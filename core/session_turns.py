@@ -15979,8 +15979,10 @@ class SessionTurnManager:
             return False
         current = self._managed_restart
         if current is not None:
-            return (token == current.token and current.desktop_holder == desktop_holder
-                    and current.task is not None and await asyncio.shield(current.task))
+            if token != current.token or current.desktop_holder != desktop_holder or current.task is None:
+                return False
+            drained = await asyncio.shield(current.task)
+            return drained and (desktop_holder is None or self.renew_desktop_update_handoff(token, desktop_holder))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.MANAGED_RESTART_GRACE
         old_admissions = tuple(self._inflight_admissions.values())
@@ -15996,9 +15998,9 @@ class SessionTurnManager:
         )
         try:
             drained = await asyncio.shield(task)
-            if drained and desktop_holder is not None:
-                self.renew_desktop_update_handoff(token, desktop_holder)
-            return drained
+            # Completing grace does not prove that the admitting lease still
+            # exists: a concurrent withdrawal can win before we acknowledge.
+            return drained and (desktop_holder is None or self.renew_desktop_update_handoff(token, desktop_holder))
         except Exception:
             await self.abort_managed_restart(token, desktop_holder=current.desktop_holder)
             raise

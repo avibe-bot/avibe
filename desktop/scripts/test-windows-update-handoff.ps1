@@ -98,6 +98,8 @@ function Start-Process {
             Assert-Worker ($publishedTicket.lease_confirmed -ceq $false) 'lost lease still claimed at launch'
             Assert-Worker ($publishedTicket.instance -ceq 'exact-controller' -and
                 $publishedTicket.runtime_id -ceq 'old-runtime') 'fallback lost generation pin'
+            Assert-Worker ($publishedTicket.runtime_root -ceq $script:ticket.runtime_root -and
+                $publishedTicket.python -ceq $script:ticket.python) 'fallback rewrote exact pointer paths'
         }
         if ($script:mode -eq 'launch-failure') { throw 'fixture launch failure' }
         $script:events.Add('successor')
@@ -178,6 +180,10 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
         target_version = '3.1.2'; target_executable = $script:requestData.executable
         lease_confirmed = ($mode -ne 'identity-only')
         selector = [IO.Path]::GetFileName($script:handoffDir)
+    }
+    if ($mode -eq 'lost-install') {
+        $script:ticket.runtime_root = '\\?\' + $script:ticket.runtime_root
+        $script:ticket.python = '\\?\' + $script:ticket.python
     }
     if ($mode -eq 'wrong-target') { $script:ticket.target_executable = $Next }
     if ($mode -eq 'invalid-lease-flag') { $script:ticket.lease_confirmed = 'false' }

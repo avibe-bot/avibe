@@ -217,7 +217,7 @@ function New-AvibeUpdateHandoff($requestData) {
         throw 'Invalid update handoff directory'
     }
     return @{
-        Directory = $directory; Ticket = $null; Clock = [Diagnostics.Stopwatch]::StartNew()
+        Directory = $directory; Ticket = $null; TicketJson = $null; Clock = [Diagnostics.Stopwatch]::StartNew()
         NextRenew = 0; SuccessorStarted = $false; Acknowledged = $false; Finished = $false
         Disabled = $false; ReleaseAttempted = $false; LeaseUntil = 0; ValidTicket = $false
         Successor = $null; AckUntil = 0
@@ -229,7 +229,8 @@ function Read-AvibeUpdateTicket($handoff, $requestData) {
     $path = Join-Path $handoff.Directory 'ticket.json'
     if (-not [IO.File]::Exists($path)) { return }
     if (-not (Test-AvibeRealFile $path)) { throw 'Invalid update handoff ticket' }
-    $ticket = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    $ticketJson = [IO.File]::ReadAllText($path)
+    $ticket = $ticketJson | ConvertFrom-Json
     if (-not $ticket.PSObject.Properties['lease_confirmed'] -or
         $ticket.lease_confirmed -isnot [bool]) { throw 'Invalid update handoff lease flag' }
     foreach ($name in @('selector', 'token', 'instance', 'runtime_id', 'home', 'python', 'runtime_root',
@@ -252,6 +253,7 @@ function Read-AvibeUpdateTicket($handoff, $requestData) {
         throw 'Update handoff does not match this installation'
     }
     $handoff.Ticket = $ticket
+    $handoff.TicketJson = $ticketJson
     $handoff.ValidTicket = $true
 }
 
@@ -370,7 +372,11 @@ function Disable-AvibeUpdateHandoff($handoff, [string]$reason) {
         $handoff.Ticket.lease_confirmed = $false
         $temporary = Join-Path $handoff.Directory ([Guid]::NewGuid().ToString() + '.tmp')
         try {
-            [IO.File]::WriteAllText($temporary, ($handoff.Ticket | ConvertTo-Json))
+            # Do not republish Win32 path normalizations made for this worker.
+            # The Rust successor checks the exact paths from the Runtime pointer.
+            $identityTicket = $handoff.TicketJson | ConvertFrom-Json
+            $identityTicket.lease_confirmed = $false
+            [IO.File]::WriteAllText($temporary, ($identityTicket | ConvertTo-Json))
             [IO.File]::Replace($temporary, (Join-Path $handoff.Directory 'ticket.json'), "$temporary.previous")
         } catch {
             Write-AvibeHandoffUnconfirmed $handoff 'identity-only ticket publication unavailable'

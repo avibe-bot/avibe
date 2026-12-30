@@ -238,6 +238,22 @@ async def test_desktop_bridge_transfers_over_real_private_ipc(isolated_state, tm
 
 
 @pytest.mark.asyncio
+async def test_released_handoff_is_not_acknowledged_after_grace(monkeypatch):
+    from core.session_turns import SessionTurnManager
+
+    manager = SessionTurnManager()
+    monkeypatch.setattr(manager, "_schedule_delivery_recovery_recheck", lambda **_: None)
+
+    async def drain_completed_while_holder_withdrew(_deadline, _admissions, _handoff):
+        assert await manager.abort_desktop_update_handoff(TOKEN, OLD)
+        return True
+
+    monkeypatch.setattr(manager, "_drain_for_managed_restart", drain_completed_while_holder_withdrew)
+    assert not await manager.prepare_managed_restart(TOKEN, desktop_holder=OLD)
+    assert manager._managed_restart is None
+
+
+@pytest.mark.asyncio
 async def test_desktop_update_transfer_holds_the_same_fence_and_rejects_stale_owners(isolated_state, tmp_path, monkeypatch):
     """MESSAGE-DELIVERY-359: the same live fence spans both installer handoffs."""
     from core.internal_server import create_app
