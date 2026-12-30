@@ -157,6 +157,59 @@ def test_the_saved_binding_follows_the_settings_file(ready):
     assert not saved.exists()
 
 
+@pytest.mark.parametrize('rotation', [False, True])
+def test_a_binding_copy_that_cannot_be_written_takes_nothing_back(ready, monkeypatch, rotation):
+    """The settings file is the commit point: the envelopes it names stay, an older copy does not."""
+    from config import v2_config
+
+    saved, write = paths.get_remote_binding_path(), v2_config.write_atomic
+    if rotation:
+        assert system.maintain_config_credentials() and saved.exists()
+
+    def full(path, data, **kwargs):
+        if path == saved:
+            raise OSError(28, 'No space left on device')
+        write(path, data, **kwargs)
+
+    monkeypatch.setattr(v2_config, 'write_atomic', full)
+    if rotation:
+        remote.rotate_session_secret(_sealed())
+    else:
+        assert system.maintain_config_credentials()
+    config = _sealed()
+    system.invalidate_remote_access_cache()
+    assert system.require_remote_access(config).tunnel_token == 'fixture-tunnel_token'
+    assert not saved.exists()
+    monkeypatch.setattr(v2_config, 'write_atomic', write)
+    config.save()
+    assert saved.exists()
+
+
+def test_the_saved_binding_follows_while_another_section_waits_for_repair(ready):
+    path = paths.get_config_path()
+    assert system.maintain_config_credentials()
+    path.write_text(DAMAGE['another section'](path.read_text(encoding='utf-8')), encoding='utf-8')
+    remote.rotate_session_secret(V2Config.load())
+    cloud = _sealed().remote_access.vibe_cloud
+    saved = json.loads(paths.get_remote_binding_path().read_text())['remote_access']['vibe_cloud']
+    assert saved['session_secret_generation'] == cloud.session_secret_generation
+    assert json.loads(path.read_text())['ui']['setup_port'] == 'abc'
+
+
+@pytest.mark.parametrize('damage', ['section', 'field'])
+def test_a_save_beside_a_damaged_binding_changes_neither_it_nor_its_copy(ready, damage):
+    path = paths.get_config_path()
+    assert system.maintain_config_credentials()
+    copy = paths.get_remote_binding_path().read_bytes()
+    path.write_text(DAMAGE[damage](path.read_text(encoding='utf-8')), encoding='utf-8')
+    damaged = json.loads(path.read_text())['remote_access']
+    config = V2Config.load()
+    config.show_duration = not config.show_duration
+    config.save()
+    assert json.loads(path.read_text())['remote_access'] == damaged
+    assert paths.get_remote_binding_path().read_bytes() == copy
+
+
 def test_the_move_does_not_need_a_login_session(ready, monkeypatch):
     monkeypatch.setattr(system, '_automatic_sealing_allowed', lambda: False)
     assert system.maintain_config_credentials()

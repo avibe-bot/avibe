@@ -1609,23 +1609,33 @@ def _save_binding(path: Path, payload: dict) -> None:
 
     A settings file that can no longer be read then does not take Remote Access
     with it: the way to repair it stays open from another device.
+
+    Never raises. The settings file is already replaced, and a caller that saw a
+    failure here would take back the envelopes it now names. A copy that could
+    not follow is removed: none is better than one that names an older binding.
     """
     target = _saved_binding_path(path)
     if target is None:
         return
     cloud = payload["remote_access"]["vibe_cloud"]
     names = ("tunnel_token", "instance_secret", "session_secret")
-    content = None
-    if all(cloud.get(name + "_ref") and not cloud.get(name) for name in names):
-        content = json.dumps({"schema_version": 1, "remote_access": payload["remote_access"]}, indent=2)
     try:
-        saved = read_snapshot(target, encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        saved = None
-    if content is None:
+        if all(cloud.get(name + "_ref") and not cloud.get(name) for name in names):
+            content = json.dumps({"schema_version": 1, "remote_access": payload["remote_access"]}, indent=2)
+            try:
+                if read_snapshot(target, encoding="utf-8") == content:
+                    return
+            except (OSError, UnicodeDecodeError):
+                pass
+            if target.parent.is_dir():  # avault makes that folder, for its owner only.
+                try:
+                    write_atomic(target, content)
+                    return
+                except OSError:
+                    logger.warning("The saved Remote Access binding could not be written", exc_info=True)
         target.unlink(missing_ok=True)
-    elif content != saved and target.parent.is_dir():  # avault makes that folder, for its owner only.
-        write_atomic(target, content)
+    except OSError:
+        logger.warning("The saved Remote Access binding could not be removed", exc_info=True)
 
 
 def _write_config_payload(path: Path, payload: dict) -> None:
@@ -5483,14 +5493,11 @@ class V2Config:
         self.platforms.validate()
         self.platform = self.platforms.primary
         guard = _active_recovery_guard(self)
-        if guard is None:
-            payload = self._persisted_payload()
-            _write_config_payload(path, payload)
+        payload = (self._persisted_payload() if guard is None
+                   else guard.preserve_stored_regions(path, self._persisted_document()))
+        _write_config_payload(path, payload)
+        if guard is None or not any(region[0] == "remote_access" for region, _ in guard.regions):
             _save_binding(path, payload)
-            return
-        _write_config_payload(
-            path, guard.preserve_stored_regions(path, self._persisted_document())
-        )
 
     def _persisted_document(self) -> dict:
         """The saved form as plain JSON values, detached from this object."""
