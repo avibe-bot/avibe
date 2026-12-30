@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WebPushControl } from './WebPushControl';
 
-const { api, native, page, push, toast } = vi.hoisted(() => ({
+const { api, lockdown, native, page, push, toast } = vi.hoisted(() => ({
   page: { reactivate: new Set<() => void>() },
+  lockdown: { active: false },
   api: {
     getWebPushVapidPublicKey: vi.fn(),
     sendWebPushTest: vi.fn(),
@@ -37,6 +38,7 @@ vi.mock('@/context/InstanceAuthorizationContext', () => ({
 vi.mock('@/context/ToastContext', () => ({ useToast: () => toast }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('@/lib/webPush', () => push);
+vi.mock('@/lib/lockdownMode', () => ({ isLockdownMode: () => lockdown.active }));
 vi.mock('@/lib/native', () => native);
 vi.mock('@/lib/pageActivity', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/pageActivity')>(),
@@ -48,6 +50,7 @@ vi.mock('@/lib/pageActivity', async (importOriginal) => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
+  lockdown.active = false;
   vi.stubGlobal('Notification', { permission: 'granted' });
   native.hasNativeCapability.mockReturnValue(false);
   native.isAndroidNativeShell.mockReturnValue(false);
@@ -353,5 +356,22 @@ describe('WebPushControl', () => {
     await waitFor(() => expect(push.reconcileWebPush).toHaveBeenCalledTimes(2));
     await act(async () => {});
     expect(toast.showToast).not.toHaveBeenCalled();
+  });
+
+  it('shows the Lockdown sentence when unsupported under Lockdown Mode, and keeps the ordinary one otherwise', async () => {
+    push.reconcileWebPush.mockResolvedValue({
+      support: { supported: false, reason: 'unsupported' },
+      status: 'unsupported',
+    });
+
+    const first = render(<WebPushControl />);
+    await screen.findByText('workbench.inbox.notifications.unsupported');
+    expect(screen.queryByText('workbench.inbox.notifications.unsupportedLockdown')).toBeNull();
+    first.unmount();
+
+    lockdown.active = true;
+    render(<WebPushControl />);
+    await screen.findByText('workbench.inbox.notifications.unsupportedLockdown');
+    expect(screen.queryByText('workbench.inbox.notifications.unsupported')).toBeNull();
   });
 });

@@ -1822,7 +1822,7 @@ class VibeyAgent(BaseAgent):
                 flags = run.request.context.platform_specific or {}
                 if (run.kept_prefix or flags.get("vibey_resume")) and not flags.get("speaks_by_send"):
                     await self._show_superseded_prefix(run, event.message_ids)
-                await inputs_went_out(self._engine, run.session_id, event.message_ids, event.at)
+                await inputs_went_out(self._engine, event.message_ids, event.at)
         elif isinstance(event, ToolStarted):
             started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
             run.tool_started[event.tool_call_id] = (time.monotonic(), started_iso)
@@ -1948,6 +1948,10 @@ class VibeyAgent(BaseAgent):
                 from storage.agent_transcript import render_text
 
                 output = replace(output, metadata={**output.metadata, SAID: render_text(final) if final else ''})
+            if run.came_back or context.platform_specific.get('vibey_resume'):  # Only the record knows what came before a restart.
+                from core.closing_slip import CAME_BACK
+
+                output = replace(output, metadata={**output.metadata, CAME_BACK: True})
             return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
                                                   request=request, output=output)
         if final is not None:

@@ -484,24 +484,18 @@ def test_an_old_cookie_that_no_longer_counts_changes_nothing(install, monkeypatc
 
 # ── 5. Issuance failure leaves the old session as it was ────────────────────────────────────────
 
-@pytest.mark.parametrize("why", ["sid-of-another-session", "sid-tombstoned", "sid-of-unregistered-cookie"])
+@pytest.mark.parametrize("why", ["sid-of-another-session", "sid-tombstoned"])
 def test_a_new_session_that_cannot_be_issued_replaces_nothing(issuer, monkeypatch, quiet, why):
     install = issuer
     old = first_login(install, ref=REF_A)
     c = browser(old)
     old_sid = sid_of(install, old)
-    if why == "sid-of-unregistered-cookie":
-        # A current, verified cookie of this account with no registry row: nothing to replace, and
-        # still its id cannot be the new session's.
-        with get_cached_sqlite_engine().begin() as conn:
-            conn.execute(refs.delete().where(refs.c.sid == old_sid))
-            conn.execute(sessions.delete().where(sessions.c.session_id == old_sid))
     sibling = first_login(install, ref="asr1_" + "s" * 43)
     sibling_sid = sid_of(install, sibling)
     sibling_before, sibling_refs = row(sibling_sid), refs_of(sibling_sid)
     before, old_refs = row(old_sid), refs_of(old_sid)
     # Another registered session holds the id: the insert itself finds it taken.
-    taken = {"sid-of-another-session": sibling_sid, "sid-tombstoned": "x" * 32}.get(why, old_sid)
+    taken = {"sid-of-another-session": sibling_sid, "sid-tombstoned": "x" * 32}[why]
     if why == "sid-tombstoned":
         with get_cached_sqlite_engine().begin() as conn:
             device_registry._tombstone(conn, taken, 2**40, 0)

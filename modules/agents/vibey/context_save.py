@@ -22,6 +22,7 @@ from modules.agents.vibey.prompt_snapshot import revision
 from storage import agent_transcript, context_boundary, context_return, context_rewrite, message_deliveries, messages_service
 from storage import restore_points
 from storage.context_versions import PointError, capture, decode, pack, save_activity
+from storage.context_visibility import WORDS_AND_THEIR_CALLS
 from storage.models import messages
 
 
@@ -116,7 +117,12 @@ def _display(conn, sid, doc, altered, layout, now):
                 'SELECT turn_id FROM message_deliveries WHERE message_id=? AND session_id=? AND turn_id IS NOT NULL',
                 (mid, sid),
             ).scalars())
-    display = set(doc['display'])
+    # What it said with a call goes and stays with that call. An edited one has a new row, which the words follow.
+    followed = previous.get('words', {})
+    calls = {word: call for word, call, _ in conn.exec_driver_sql(WORDS_AND_THEIR_CALLS, (sid,))} | followed
+    in_place = {old_id: lead['row_id'] for old_id, lead, _ in layout if lead and old_id in altered}
+    words = {word: in_place.get(call, call) for word, call in calls.items() if call in in_place or word in followed}
+    display = set(doc['display']).difference(word for word, call in calls.items() if call in altered and call not in in_place)
     stamps = {mid: (created, delivered or created) for mid, created, delivered in conn.exec_driver_sql(
         'SELECT id,created_at,delivered_at FROM messages WHERE session_id=?', (sid,),
     ) if mid in display}
@@ -144,7 +150,7 @@ def _display(conn, sid, doc, altered, layout, now):
         stamps[row['id']] = (row['created_at'], row['created_at'])
     doc['display'] = sorted(result, key=lambda mid: (stamps[mid][0], mid))
     doc['rewrite'] = {'turns': sorted(affected), 'order': result, 'positions': positions,
-                      'removed': sorted(set(previous.get('removed', ())) | altered)}
+                      'removed': sorted(set(previous.get('removed', ())) | altered), 'words': words}
     save_activity(conn, sid, doc)
     return rows, home.scope_id
 

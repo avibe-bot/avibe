@@ -50,7 +50,8 @@ const isUserSteering = (row: WorkbenchMessage) => (
   STEERING_STATES.has(String(row.state ?? '')) && (row.source ?? row.author) === 'user'
 );
 
-type PendingSend = { message: WorkbenchMessage; principal: string | null; place: PendingSendPlace };
+/** `answered`: the instance has it, and the row that takes this one's place is on its way. */
+type PendingSend = { message: WorkbenchMessage; principal: string | null; place: PendingSendPlace; answered?: boolean };
 
 const EMPTY_PENDING_SENDS: PendingSend[] = [];
 const EMPTY_MESSAGES: WorkbenchMessage[] = [];
@@ -119,13 +120,12 @@ export function usePendingSends(
   const add = useCallback((message: WorkbenchMessage, place: PendingSendPlace) => {
     setPending((current) => [...current, { message, principal: getLocalSnapshotPrincipal(), place }]);
   }, []);
-  /** Draw a pending send in its now-known place (an undecided send, once the server answered). */
-  const move = useCallback((clientId: string, place: PendingSendPlace) => {
-    setPending((current) => (
-      current.some((entry) => entry.message.id === clientId && entry.place !== place)
-        ? current.map((entry) => (entry.message.id === clientId ? { ...entry, place } : entry))
-        : current
-    ));
+  /** The server has it: drawn in its now-known place until the server's row is here, with the eyes that row has. */
+  const answer = useCallback((clientId: string, place: PendingSendPlace, row: Partial<WorkbenchMessage> | null) => {
+    const { seen_at, seen_waits, seen_read } = row ?? {};
+    setPending((current) => current.map((entry) => (
+      entry.message.id === clientId ? { ...entry, place, answered: true, message: { ...entry.message, seen_at, seen_waits, seen_read } } : entry
+    )));
   }, []);
   const settle = useCallback((clientId: string) => {
     setPending((current) => (
@@ -147,43 +147,27 @@ export function usePendingSends(
     const kept = serverQueue.filter((row) => !inTranscript.has(row.id) && !inTranscript.has(clientMessageIdOf(row) ?? ''));
     return kept.length === serverQueue.length ? serverQueue : kept;
   }, [serverQueue, liveMessages]);
-  // A Bot conversation's user rows being steered in are drawn in the transcript, once: not where
-  // the Message they become (same client id) is already shown.
-  const { messages: withSteering, queue, steeringIds } = useMemo(() => {
-    if (!steeringInTranscript || !liveQueue.some(isUserSteering)) {
-      return { messages: liveMessages, queue: liveQueue, steeringIds: EMPTY_STRING_ARRAY };
-    }
+  // A Bot conversation's user rows being steered in are drawn in the transcript, not in the strip. So are messages the
+  // server holds until it can hand them over: all of them where they were sent, which is where they stay once the partner
+  // has them, and once, not where the Message they become is already shown.
+  const { messages, queue, heldIds } = useMemo(() => {
+    const steering = steeringInTranscript ? liveQueue.filter(isUserSteering) : EMPTY_MESSAGES;
+    const left = steering.length > 0 ? liveQueue.filter((row) => !isUserSteering(row)) : liveQueue;
+    if (waiting.length === 0 && steering.length === 0) return { messages: liveMessages, queue: left, heldIds: EMPTY_STRING_ARRAY };
     const shownIds = new Set<string>();
-    for (const row of liveMessages) shownIds.add(clientMessageIdOf(row) ?? row.id);
-    const steering = liveQueue
-      .filter(isUserSteering)
-      .filter((row) => !shownIds.has(clientMessageIdOf(row) ?? row.id))
-      .map((row) => ({ ...row, type: 'user' }) as WorkbenchMessage);
-    return {
-      messages: steering.length > 0 ? [...liveMessages, ...steering] : liveMessages,
-      queue: liveQueue.filter((row) => !isUserSteering(row)),
-      steeringIds: steering.length > 0 ? steering.map((row) => row.id) : EMPTY_STRING_ARRAY,
-    };
-  }, [steeringInTranscript, liveMessages, liveQueue]);
-  // So are messages the server holds until it can hand them over, with the mark that says so when it lasts.
-  const messages = useMemo(() => {
-    if (waiting.length === 0) return withSteering;
-    const shownIds = new Set<string>();
-    for (const row of withSteering) {
+    for (const row of liveMessages) {
       for (const id of sendIdsOf(row)) shownIds.add(id);
     }
-    const held = waiting.filter((row) => !shownIds.has(row.id) && !shownIds.has(clientMessageIdOf(row) ?? ''));
-    if (held.length === 0) return withSteering;
-    // Where they were sent, which is where they stay once handed over: before anything that came later.
-    const placed = [...withSteering];
+    const held = [...waiting, ...steering].filter((row) => !shownIds.has(row.id) && !shownIds.has(clientMessageIdOf(row) ?? ''));
+    const placed = [...liveMessages];
     for (const row of held) {
       const at = Date.parse(row.created_at);
       let index = placed.length;
       while (index > 0 && Date.parse(placed[index - 1]!.created_at) > at) index -= 1;
       placed.splice(index, 0, { ...row, type: 'user', author: 'user', delivery_pending: true } as WorkbenchMessage);
     }
-    return placed;
-  }, [waiting, withSteering]);
+    return { messages: held.length > 0 ? placed : liveMessages, queue: left, heldIds: held.map((row) => row.id) };
+  }, [steeringInTranscript, liveMessages, liveQueue, waiting]);
   const shown = useMemo(() => {
     if (pending.length === 0) return EMPTY_PENDING_SENDS;
     const confirmed = new Set<string>();
@@ -210,15 +194,13 @@ export function usePendingSends(
     const next = shown.filter((entry) => entry.place === 'undecided').map((entry) => entry.message);
     return next.length === 0 ? EMPTY_MESSAGES : next;
   }, [shown]);
-  // A steer drawn in the transcript is still on its way, so it is drawn as sending too. So is one the next
-  // Turn begins with instead: it looks the same until it is taken.
-  const pendingIds = useMemo(() => {
-    // Of the rows as drawn: once its Message stands there, nothing is on its way any more.
-    const nextTurnIds = messages.filter((row) => row.delivery_pending && row.next_turn === true).map((row) => row.id);
-    return shown.length === 0 && steeringIds.length === 0 && nextTurnIds.length === 0
-      ? EMPTY_STRING_SET
-      : new Set([...shown.map((entry) => entry.message.id), ...steeringIds, ...nextTurnIds]);
-  }, [messages, shown, steeringIds]);
+  const pendingIds = useMemo(() => (
+    shown.length === 0 && heldIds.length === 0 ? EMPTY_STRING_SET : new Set([...shown.map((entry) => entry.message.id), ...heldIds])
+  ), [heldIds, shown]);
+  const sendingIds = useMemo(() => {
+    const sending = shown.filter((entry) => !entry.answered);
+    return sending.length === 0 ? EMPTY_STRING_SET : new Set(sending.map((entry) => entry.message.id));
+  }, [shown]);
 
   return {
     /** The transcript as rendered: the live rows, then the sends still pending there. */
@@ -229,10 +211,12 @@ export function usePendingSends(
     stripRows,
     /** Sends whose place the server has not answered yet, drawn as a neutral sending line. */
     undecidedRows,
-    /** The rendered rows, in either place, that are pending sends. */
+    /** The rendered rows that are no Message yet: pending sends, in either place, and what the server holds for the partner. */
     pendingIds,
+    /** Those of them the server has not answered yet: they alone are drawn as sending. */
+    sendingIds,
     add,
-    move,
+    answer,
     settle,
   };
 }

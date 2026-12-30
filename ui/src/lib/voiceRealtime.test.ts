@@ -391,5 +391,27 @@ describe('voice realtime client protocol', () => {
     accepted.close();
     expect(invalidateAccepted).not.toHaveBeenCalled();
   });
+
+  it('pipelines buffered and live PCM frames immediately after start while ready is still pending', async () => {
+    vi.stubGlobal('WebSocket', { OPEN: 1, CLOSED: 3 });
+    const socket = new FakeSocket();
+    socket.autoReady = false;
+    const session = new VoiceRealtimeSession({
+      before: '',
+      after: '',
+      openSocket: connect(socket),
+    });
+    const started = session.start();
+    expect(session.sendPcm(new Int16Array([1, 2]))).toBe(true);
+    socket.open();
+    await vi.waitFor(() => {
+      expect(socket.sent.map((frame) => JSON.parse(frame).type)).toEqual(['start', 'audio']);
+    });
+    expect(session.sendPcm(new Int16Array([3, 4]))).toBe(true);
+    expect(socket.sent.map((frame) => JSON.parse(frame).type)).toEqual(['start', 'audio', 'audio']);
+    socket.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+    await started;
+    await expect(session.finish()).resolves.toEqual({ text: '最终文本', cleanup: 'success' });
+  });
 });
 
