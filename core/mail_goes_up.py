@@ -76,7 +76,7 @@ def next_state(conn, scope: dict, uid: str, now: datetime) -> str:
     return STATE
 
 
-def gone(conn, scope: dict, uid: str, key_id: str, now: datetime) -> bool:
+def all_there(conn, scope: dict, uid: str, key_id: str, now: datetime) -> bool:
     """avibe.bot has said that all of it lies there. From here on it is a letter like every other, and its day begins."""
     said, stamp = payload(conn, scope, uid), now.isoformat()
     if said is None or conn.execute(outbox.update().filter_by(**scope, row_id=uid, state=STATE).values(state="waiting", queued_at=stamp, waiting_since=stamp)).rowcount != 1:

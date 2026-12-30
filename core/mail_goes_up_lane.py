@@ -182,8 +182,7 @@ class GoesUp(Beside):
             self._piece(hand, scope, row, under, relay, turn, key_id, job)
 
     def _line(self, hand: str):
-        relay, turn = self._relay(stop=self.stops[hand], dial_slots=_dials, takes_files=True)
-        return relay, turn
+        return self._relay(stop=self.stops[hand], dial_slots=_dials, takes_files=True)
 
     def _whole(self, scope, row, under, relay, turn, key_id, *, first: bool) -> None:
         """The store's own list decides: what is missing goes up, and when nothing is, the letter goes."""
@@ -202,7 +201,7 @@ class GoesUp(Beside):
             if not first:
                 raise _Break() from None  # We believed that all of it is there.
             return
-        turn.commit(self._write, lambda conn: store.gone(conn, scope, row.uid, under.peer.key_id, mail._now()))
+        turn.commit(self._write, lambda conn: store.all_there(conn, scope, row.uid, under.peer.key_id, mail._now()))
         self._forget(row.uid, under)
 
     def _piece(self, hand, scope, row, under, relay, turn, key_id, job) -> None:
@@ -221,10 +220,8 @@ class GoesUp(Beside):
                 raise _Break("too_slow", _LONG)
             if said == mail_store.Answer.NOT_NOW:
                 raise _Break("store_refuses")
-            # Whatever else it said, or did not say: avibe.bot looks whether it lies there.
-            relay, _ = self._line(hand)
-            if relay.put_files(key_id, under.places[n], [place])[place] is not None:
-                raise _Break()
+            if said != mail_store.Answer.ASK:
+                raise _Break()  # Nobody knows. The next try begins with the question whether it lies there.
         with self.guard:
             under.hands.discard(job)
         self._note(scope, row.uid, arrived=piece.length)
