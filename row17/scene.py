@@ -66,7 +66,15 @@ def prepare(service, work):
         except RuntimeError:
             pass
         time.sleep(3)
-    source = service.call("models/sources", dict(kind="api_key", vendor="custom", protocol="openai_responses", display_name="Tape", base_url=f"http://127.0.0.1:{PORT}/v1", key="inert-6972-fixture"))["source"]
+    source = None
+    while source is None:  # In its first seconds the engine is started once more; a person would press again.
+        try:
+            source = service.call("models/sources", dict(kind="api_key", vendor="custom", protocol="openai_responses", display_name="Tape", base_url=f"http://127.0.0.1:{PORT}/v1", key="inert-6972-fixture"))["source"]
+        except RuntimeError as error:
+            if "engine_down" not in str(error) or time.monotonic() > end:
+                raise
+            print("    the engine is just starting again; the provider is added once more", flush=True)
+            time.sleep(4)
     have = service.call("models/agents/vibey/models")["agent"].get("catalog_models") or []
     if tape.MODEL not in {each.get("id") for each in have}:
         service.call("models/agents/vibey/models", {"baseline": have, "models": [*have, {"id": tape.MODEL, "origin": "manual"}]}, "PUT")

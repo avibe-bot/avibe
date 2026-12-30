@@ -91,6 +91,10 @@ except (SystemExit, Exception) as error:  # noqa: BLE001
     for path in sorted((avibe_home / "logs").glob("*.log"))[-3:]:
         print(f"--- {path.name}", *path.read_text(errors="replace").splitlines()[-15:], sep="\n", flush=True)
 finally:
+    for path in sorted((avibe_home / "logs").glob("*.log")):  # For the writer of start and stop: why the phone features wait for a restart.
+        for each in path.read_text(errors="replace").splitlines():
+            if "device_storage_start" in each:
+                print(f"DEVICE {path.name}: {each[:400]}", flush=True)
     gate._cleanup_case(WORK, home, [each["manifest"] for each in bundles], env, pids)
     print("RESULT row 17a, Mac: " + ("GREEN" if not bad else f"RED {bad}"), flush=True)
 os._exit(1 if bad else 0)
