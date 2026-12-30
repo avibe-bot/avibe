@@ -612,8 +612,9 @@ describe('DevicesPage · devices', () => {
   });
 
   it.each([
-    [{ replaces: 'MacBook Air', shared: true }, ['这个地址原来在 MacBook Air 上。', '能打开这个地址的其他人，现在能打开这台电脑'], ['现在只有你能打开它', '它属于组织']],
-    [{ organization: 'Example Studio' }, ['它属于组织 Example Studio。', '现在只有你能打开它。'], ['原来在', '其他人']],
+    [{ replaces: 'MacBook Air', shared: true }, ['这个地址原来在 MacBook Air 上。', '能打开这个地址的其他人，现在能打开这台电脑'], ['如果那是另一台电脑', '现在只有你能打开', '属于组织']],
+    [{ replaces: 'MacBook Pro', replacesPerhaps: true }, ['这个地址原来在 MacBook Pro 上。如果那是另一台电脑，它现在不能远程打开了', '现在只有你能打开这个地址。'], ['那台电脑现在不能']],
+    [{ organization: 'Example Studio' }, ['这个 Avibe 属于组织 Example Studio。', '现在只有你能打开这个地址。'], ['原来在', '其他人']],
   ])('back from avibe.bot with more than a new address of one\'s own, says once what came of it: %o', async (more, says, not) => {
     writeClaimMarker({ kind: 'claim', id: 'claim-1', at: Date.now() });
     vi.spyOn(devicesApi, 'claim').mockResolvedValue({ state: 'bound', hostname: host, email: 'max@example.test', ...more } as never);

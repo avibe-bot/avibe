@@ -278,8 +278,8 @@ export function DevicesPage() {
     if (end.state === 'bound' || end.code === 'already_bound') {
       if (end.state === 'bound') {
         setStartedAt(Date.now());
-        const { hostname: host, email, organization, shared, replaces } = end.claim;
-        if (host && email && (organization || shared || replaces)) setClaimDone({ host, email, organization, shared, replaces });
+        const { hostname: host, email, organization, shared, replaces, replacesPerhaps } = end.claim;
+        if (host && email && (organization || shared || replaces)) setClaimDone({ host, email, organization, shared, replaces, replacesPerhaps });
       }
       setClaimIssue(undefined);
     } else {

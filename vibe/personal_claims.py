@@ -539,6 +539,8 @@ class _Flow:
                         self.update("bound", account={"email": grant.email}, hostname=grant.hostname,
                                     **({"organization": grant.organization} if grant.organization else {}),
                                     **({"replaces": grant.replaces} if grant.replaces else {}),
+                                    # The same name on both sides: it may be this very computer that comes back to its address.
+                                    **({"replaces_perhaps": True} if grant.replaces and grant.replaces == source.device else {}),
                                     **({"shared": True} if grant.shared else {}),
                                     **({"health_reconnect": True} if health else {}),
                                     **({"binding_disposition": paired["binding_disposition"]} if self.constrained else {}))

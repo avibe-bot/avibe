@@ -62,7 +62,16 @@ def test_an_address_that_came_from_another_computer_is_named(claim_peer, page, s
         facts.pop("organization")
         facts["replaces"] = {"computer": "MacBook Pro"}
     page.back("&return_token=" + TOKEN)
-    assert page.ends("bound")["replaces"] == "MacBook Pro"
+    view = page.ends("bound")
+    assert view["replaces"] == "MacBook Pro" and "replaces_perhaps" not in view
+
+
+def test_a_computer_of_the_same_name_may_be_this_one(claim_peer, page, sent):
+    _chosen(claim_peer)
+    for _, facts, _ in claim_peer.outcomes:
+        facts["replaces"] = {"computer": claim_peer.calls[0][1]["device_name"]}
+    page.back("&return_token=" + TOKEN)
+    assert page.ends("bound")["replaces_perhaps"] is True
 
 
 def test_a_new_name_comes_the_same_way(claim_peer, page):

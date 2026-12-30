@@ -156,6 +156,7 @@ export type ClaimState = {
   organization?: string;
   shared?: boolean;
   replaces?: string;
+  replacesPerhaps?: boolean;
 };
 const said = (value: unknown) => (typeof value === 'string' && value ? value : undefined);
 const claimState = (body: Record<string, unknown>): ClaimState => ({
@@ -171,6 +172,7 @@ const claimState = (body: Record<string, unknown>): ClaimState => ({
   organization: said(body.organization),
   shared: body.shared === true || undefined,
   replaces: said(body.replaces),
+  replacesPerhaps: body.replaces_perhaps === true || undefined,
 });
 
 export type RenamePreview = {

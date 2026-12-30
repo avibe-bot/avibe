@@ -11,7 +11,7 @@ import type { ClaimDone } from './types';
 export function ClaimDoneDialog({ done, onClose }: { done: ClaimDone; onClose?: () => void }) {
   const { t } = useTranslation();
   const lines = [
-    done.replaces && t('devices.claim.done.replaces', { computer: done.replaces }),
+    done.replaces && t(done.replacesPerhaps ? 'devices.claim.done.replacesPerhaps' : 'devices.claim.done.replaces', { computer: done.replaces }),
     done.shared ? t('devices.claim.done.shared') : t('devices.claim.done.alone'),
     done.organization && t('devices.claim.done.organization', { organization: done.organization }),
   ].filter((line): line is string => Boolean(line));
