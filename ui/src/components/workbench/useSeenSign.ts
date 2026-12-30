@@ -97,17 +97,19 @@ function slide(column: HTMLElement, from: { x: number; y: number }, sign: HTMLEl
 
 /**
  * Which row wears the sign, and its way into the face that appears. `working`: the working bubble stands at the tail.
+ * `atWork`: a Turn runs, whatever shows it.
  * `isLive`: the message came in while the reader looks; what a read brings changes nothing before his eyes.
  * `toTheEnd`: the loaded messages reach the latest one. A window of older ones may lack the answer: no sign there.
  * `later`: as in `seenIn`. `known`: the messages are the instance's own, not what this device kept of them.
  */
-export function useSeenSign({ sessionId, messages, toTheEnd, known = false, later = null, working, isLive, columnRef }: {
+export function useSeenSign({ sessionId, messages, toTheEnd, known = false, later = null, working, atWork = working, isLive, columnRef }: {
   sessionId: string;
   messages: readonly WorkbenchMessage[];
   toTheEnd: boolean;
   known?: boolean;
   later?: string | null;
   working: boolean;
+  atWork?: boolean;
   isLive: (id: string) => boolean;
   columnRef: RefObject<HTMLElement | null>;
 }): { id: string | null; live: boolean } {
@@ -118,8 +120,8 @@ export function useSeenSign({ sessionId, messages, toTheEnd, known = false, late
   const waits = open ? seen!.waits : later !== null;
   const tells = known && toTheEnd;
   useEffect(() => {
-    if (tells) seenChats.shown(sessionId, stands, waits, working);
-  }, [sessionId, tells, stands, waits, working]);
+    if (tells) seenChats.shown(sessionId, stands, waits, atWork);
+  }, [sessionId, tells, stands, waits, atWork]);
   // A working bubble that comes after the message was taken in takes the eyes in, for as long as it stands.
   const [bubble, setBubble] = useState<{ session: string; working: boolean; took: string | null }>({ session: sessionId, working, took: null });
   if (bubble.session !== sessionId || bubble.working !== working) {

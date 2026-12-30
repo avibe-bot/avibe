@@ -1738,7 +1738,7 @@ export const ChatPage: React.FC = () => {
   const sendingRows = useMemo(() => stripRows.filter(isSendingRow), [stripRows]);
   const steerRows = useMemo(() => [...sendingRows, ...unconfirmedRows], [sendingRows, unconfirmedRows]);
   // The eyes are on one message of the chat. When his last one waits in the strip, they are there.
-  const seenInStrip = useMemo(() => stripRows.reduce<string | null>((last, { seen_at: at }) => (at && (!last || at > last) ? at : last), null), [stripRows]);
+  const seenInStrip = useMemo(() => stripRows.reduce<string | null>((last, { seen_at: at, seen_over: over }) => (at && !over && (!last || at > last) ? at : last), null), [stripRows]);
   const [sentRowFollow, setSentRowFollow] = useState(0);
   // Sends the server queued, by client id. Each keeps its pending row until its
   // message is shown elsewhere: in the queue strip (a queue read begun after it
@@ -6716,6 +6716,7 @@ export const ChatPage: React.FC = () => {
             queue={queueRows}
             rows={shownQueueRows}
             pendingIds={pendingRowIds}
+            sendingIds={sendingRowIds}
             onRemove={removeQueued}
             onRecall={recallQueued}
             onSendNow={sendQueueNow}

@@ -207,6 +207,20 @@ async def test_a_backend_that_does_not_tell_when_it_reads(chats, ends, monkeypat
     assert _eyes(engine, topic) == ("second", "over") and topic not in _standing(engine)
 
 
+async def test_a_program_may_have_said_its_first_word_before_it_is_noted_that_it_has_the_message(chats):
+    """MESSAGE-DELIVERY-347: Codex answers the start of its Turn late, and Claude Code reads while it is still written to."""
+    engine, topic = chats  # noqa: F811
+    with engine.begin() as conn:
+        row = wait_here(conn, topic, "first")
+    _claim(engine, [row], "turn_quick", "codex")
+    _says(engine, topic, "Its first word")
+    with engine.begin() as conn:
+        assert store.bind_native_start(conn, "turn_quick", expected_version=store.get_turn(conn, "turn_quick")["version"],
+                                       runtime_key="runtime", runtime_turn_id="turn_quick", native_turn_id="native")
+        store.materialize_start_acceptance(conn, turn_id="turn_quick", evidence={"kind": "accepted"}, handed_at=_now())
+    assert _eyes(engine, topic) == ("first", "taken") and topic not in _standing(engine)
+
+
 def _claim(engine, rows, tid, backend):  # noqa: F811
     with engine.begin() as conn:
         store.claim_start_batch(conn, turn_id=tid, session_id=rows[0]["session_id"], backend=backend, deliveries=rows, dispatch_text=rows[0]["dispatch_text"])
@@ -241,26 +255,64 @@ async def test_two_that_become_one_message_keep_the_eyes_of_the_last(chats):
 
 
 @pytest.mark.parametrize("before, left", [
-    ("waits", ("first", "waits")), ("worked on", ("first", "waits")), ("answered", None), ("over", None), (None, None)])
-async def test_a_message_he_takes_back_gives_the_eyes_to_the_one_before(chats, ends, before, left):
-    """It may still wait, or be what the partner is working on. An answered one gets none, nor does one he sent long ago."""
+    ("waits", "waits"), ("not read yet", "waits"), ("read", "read"), ("read meanwhile", "read"), ("begins a Turn of codex", "taken"),
+    ("answered", None), ("over", None), (None, None)])
+async def test_a_message_he_takes_back_gives_the_eyes_to_the_one_before(chats, ends, monkeypatch, before, left):
+    """MESSAGE-DELIVERY-347: As that one stands: it may wait too, or be what the partner is at, and then his answer takes them. An answered one gets
+    none, nor does one he sent long ago."""
     engine, topic = chats  # noqa: F811
     if before == "waits":
         with engine.begin() as conn:
             wait_here(conn, topic, "first")
     elif before:
-        turn, _ = await _heard(engine, [(topic, "first")])
+        if "codex" in before:
+            monkeypatch.setattr(topics, "start", lambda engine, rows, tid: _claim(engine, rows, tid, "codex"))
+        turn, ids = await _heard(engine, [(topic, "first")])
+        if before in ("read", "answered"):
+            await seen.inputs_went_out(engine, ids, _now())
         if before == "answered":
-            await step(engine, turn, "answers", address=topic, words="Done")
+            _says(engine, topic, "Done")
         if before == "over":
             assert end(engine, turn)
     with engine.begin() as conn:
         wait_here(conn, open_topic(ANA), "in another chat")
         later = wait_here(conn, topic, "second")
+    if before == "read meanwhile":
+        await seen.inputs_went_out(engine, ids, _now())
     assert _eyes(engine, topic) == ("second", "waits")
     with engine.begin() as conn:
         assert store.retire_queued(conn, ANA, later["id"])
-    assert _eyes(engine, topic) == left
+    assert _eyes(engine, topic) == (("first", left) if left else None)
+    if left in ("read", "taken"):
+        assert topic in _standing(engine)
+        _says(engine, topic, "About the first")
+        assert topic not in _standing(engine)
+
+
+def test_of_three_that_wait_he_may_take_back_any(chats):
+    engine, topic = chats  # noqa: F811
+    with engine.begin() as conn:
+        first, second, third = (wait_here(conn, topic, words) for words in ("first", "second", "third"))
+        assert store.retire_queued(conn, ANA, second["id"])
+    assert _eyes(engine, topic) == ("third", "waits")
+    for each, left in ((third, ("first", "waits")), (first, None)):
+        with engine.begin() as conn:
+            assert store.retire_queued(conn, ANA, each["id"])
+        assert _eyes(engine, topic) == left
+
+
+async def test_his_queue_on_the_page_gives_the_eyes_back_on_every_device(chats, management_http, monkeypatch):  # noqa: F811
+    from vibe.sse_broker import broker
+
+    engine, topic = chats
+    _, ids = await _heard(engine, [(topic, "first")])
+    await seen.inputs_went_out(engine, ids, _now())
+    with engine.begin() as conn:
+        later = wait_here(conn, topic, "second")
+    told = []
+    monkeypatch.setattr(broker, "publish", lambda name, row: told.append((name, row.get("text"), row.get("seen_read"))))
+    assert management_http()("DELETE", f"/api/sessions/{topic}/queue/{shown_id(later['id'])}").get_json() == {"removed": True}
+    assert told == [("queue.updated", None, None), ("message.updated", "first", True)]
 
 
 def test_in_a_list_they_stand_an_hour_where_nobody_is_at_work(chats):
@@ -271,7 +323,7 @@ def test_in_a_list_they_stand_an_hour_where_nobody_is_at_work(chats):
         wait_here(conn, topic, "waits")
         assert topic in seen_messages.standing(conn)
         long_ago = messages_service.canonical_message_timestamp((datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat())
-        seen_messages._hold(conn, topic, {**seen_messages._held(conn, topic), "at": long_ago}, long_ago)
+        seen_messages._hold(conn, topic, ANA, {**seen_messages._held(conn, topic), "at": long_ago}, long_ago)
         assert topic not in seen_messages.standing(conn)
         work = wait_here(conn, ANA, "something else")
     topics.start(engine, [work], "turn_other")
@@ -279,17 +331,19 @@ def test_in_a_list_they_stand_an_hour_where_nobody_is_at_work(chats):
 
 
 @pytest.mark.parametrize("given", [{"author": "harness", "source": "harness"}, {"author": "agent", "source": "agent"},
-                                   {"message_type": "agent_initiated"}, {"platform": "slack"}])
+                                   {"message_type": "agent_initiated"}, {"platform": "slack"}, {"id": "msg_x~msg_y"}])
 def test_only_a_message_of_his_on_the_page_has_them(chats, given):
+    """Nor has what holds the place of one while a quota is used up: it carries his words, and nobody sees it."""
     engine, _topic = chats  # noqa: F811
+    given = dict(given)
     with engine.begin() as conn:
-        store.insert_delivery(conn, delivery_id="dlv_x", session_id=ANA, priority="p3", state="queued", dispatch_text="x", snapshot=store.message_snapshot(
+        store.insert_delivery(conn, delivery_id=given.pop("id", "dlv_x"), session_id=ANA, priority="p3", state="queued", dispatch_text="x", snapshot=store.message_snapshot(
             **{**dict(scope_id=None, session_id=ANA, platform="avibe", author="user", source="user", text="x"), **given}))
         assert seen_messages._held(conn, ANA) is None and not seen_messages.standing(conn)
 
 
 def test_the_answer_to_his_send_and_the_queue_say_it(chats, management_http):  # noqa: F811
-    """The page shows them as soon as the instance has the message, and on every device that reads the queue."""
+    """MESSAGE-DELIVERY-347: The page shows them as soon as the instance has the message, and so does every device that reads the queue."""
     _engine, topic = chats
     owner = management_http()
     sent = owner("POST", f"/api/sessions/{topic}/messages", payload={"text": "Here you are"}).get_json()
@@ -306,7 +360,7 @@ def ends(chats, monkeypatch):
     monkeypatch.setattr(seen, "Thread", lambda target, args, **_: SimpleNamespace(start=lambda: target(*args)))
     listening = []
     monkeypatch.setattr(bus, "subscribe_callback", lambda each, subscribe=bus.subscribe_callback: listening.append(subscribe(each)) or listening[-1])
-    seen.listen(chats[0])
+    seen.listen()
 
     def ended(session_id=ANA, turn="turn_room"):
         told = []
@@ -388,6 +442,45 @@ async def test_what_a_stop_puts_back_waits_again_also_when_it_had_been_read(chat
     assert _eyes(engine, topic) == ("one", "read")
 
 
+async def test_a_message_that_is_put_back_after_its_turn_was_called_over_has_the_eyes_again(chats, ends):
+    """The bus can say that a Turn has ended before the store carries what it left."""
+    engine, topic = chats  # noqa: F811
+    turn, [mid] = await _heard(engine, [(topic, "one")])
+    await seen.inputs_went_out(engine, [mid], _now())
+    assert ends(turn=turn) and _eyes(engine, topic) == ("one", "over")
+    with engine.begin() as conn:
+        store.insert_delivery(conn, delivery_id=heard_id(topic, mid) + "~carry", session_id=ANA, priority="p3", state="queued", dispatch_text="one",
+                              snapshot=store.message_snapshot(scope_id=None, session_id=ANA, platform="avibe", author="user", source="user", text="one",
+                                                              message_type="agent_initiated", room_id=topic))
+    assert _eyes(engine, topic) == ("one", "waits")
+
+
+async def test_a_reset_leaves_the_eyes_only_on_what_still_waits(chats, ends):
+    """MESSAGE-DELIVERY-347: What the partner forgets is no longer being worked on, though no Turn has said so."""
+    engine, topic = chats  # noqa: F811
+    turn, ids = await _heard(engine, [(ANA, "main"), (topic, "one")])
+    await seen.inputs_went_out(engine, ids, _now())
+    assert end(engine, turn, outcome="failed", settled_by="recovery")
+    with engine.begin() as conn:
+        waits = open_topic(ANA)
+        wait_here(conn, waits, "waits")
+    seen.turn_over(engine, ANA)
+    assert [_eyes(engine, chat) for chat in (ANA, topic, waits)] == [("main", "over"), ("one", "over"), ("waits", "waits")]
+
+
+def test_a_sign_costs_no_message(chats, caplog):
+    """MESSAGE-DELIVERY-347: The record is damaged. The message is taken all the same, and so is taking it back."""
+    engine, topic = chats  # noqa: F811
+    with engine.begin() as conn:
+        wait_here(conn, topic, "one")
+        conn.exec_driver_sql("UPDATE runtime_records SET payload_json='broken' WHERE id=?", ("seen:" + topic,))
+        row = wait_here(conn, topic, "two")
+        assert store.retire_queued(conn, ANA, row["id"])
+    with engine.connect() as conn:
+        assert [each["text"] for each in store.list_queued(conn, ANA)] == ["one"]
+    assert "where the eyes stand" in caplog.text
+
+
 @pytest.mark.parametrize("kind, event, answers", [
     ("result", None, True), ("output", None, True), ("interim", None, True), ("notify", None, False), ("error", None, False),
     ("notify", "quota_wait", False), *((kind, event, True) for kind in TRANSCRIPT_TYPES for event in spec_for(kind)["agentRenderWhenEvents"])])
@@ -465,12 +558,13 @@ async def test_reading_and_moving_the_pointer_use_keys(chats):
         with engine.begin() as conn:
             seen_messages.said(conn, ["msg_a", "msg_b~carry"])
             # A message that is gone by now gets no sign, and leaves none behind.
-            seen_messages._hold(conn, ANA, {"message_id": "msg_c", "at": now, "over": True}, now)
+            seen_messages._hold(conn, ANA, ANA, {"message_id": "msg_c", "at": now, "over": True}, now)
             assert not seen_messages.went_out(conn, ANA, "msg_a", now)
             waits = wait_here(conn, ANA, "waits")
             assert not seen_messages.went_out(conn, ANA, row["id"], now)
-            seen_messages.taken_back(conn, waits)
             assert ANA in seen_messages.standing(conn) and not seen_messages.turn_over(conn, ANA, None)
+            seen_messages.taken_back(conn, waits)
+            assert ANA not in seen_messages.standing(conn)
             seen_messages.attach(conn, [{"id": "msg_a", "session_id": ANA, "author": "user"}])
     finally:
         event.remove(engine, "before_cursor_execute", note)
@@ -480,3 +574,6 @@ async def test_reading_and_moving_the_pointer_use_keys(chats):
         for statement, parameters in reads:
             plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters))
             assert "SEARCH" in plan and "SCAN" not in plan, (statement, plan)
+            # After every Turn the chats of its Agent alone are looked at.
+            assert ("ix_runtime_records_scope_anchor" in plan) is ("session_anchor = ?" in statement), (statement, plan)
+    assert any("session_anchor = ?" in statement for statement, _ in reads)

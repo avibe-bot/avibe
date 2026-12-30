@@ -1260,11 +1260,14 @@ describe('ChatPage send while the agent is busy', () => {
     const { post, result } = send('do this next');
     const row = queueRowsOf('do this next')[0];
 
-    await act(async () => post.reply.resolve(Response.json(queuedAnswer(post), { status: 201 })));
+    expect(row.className).toContain('opacity-60');
+    await act(async () => post.reply.resolve(Response.json({ ...queuedAnswer(post), ...ARRIVED }, { status: 201 })));
     await act(async () => result);
     expect(queueRowsOf('do this next')).toEqual([row]);
+    // The server has it: pale no more, and the eyes stand, before the queue was read.
+    expect([row.className.includes('opacity-60'), row.querySelector('[data-seen-in-row]') !== null]).toEqual([false, true]);
 
-    await act(async () => queueRead.resolve({ queued: [serverRow(post, 'q1', { type: 'queued', state: 'queued' })] }));
+    await act(async () => queueRead.resolve({ queued: [serverRow(post, 'q1', { type: 'queued', state: 'queued', ...ARRIVED })] }));
     // The same element, now the server's row: no remount, no reorder, one row.
     expect(queueRowsOf('do this next')).toEqual([row]);
     expect(row.getAttribute('aria-busy')).toBe('false');

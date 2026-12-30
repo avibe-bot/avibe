@@ -34,18 +34,20 @@ def _waited(row: dict) -> float:
     return (went - sent).total_seconds()
 
 
-def listen(engine: Engine) -> None:
+def listen() -> None:
     """Every Turn of every backend says on the bus that it has ended, however it ends."""
     from core.inbox_events import bus
+    from storage.db import get_cached_sqlite_engine
 
     def heard(event: str, data: Any) -> None:
         if event == "turn.end" and data.get("session_id"):
-            Thread(target=turn_over, args=(engine, data["session_id"], data.get("turn_id")), name="seen-over", daemon=True).start()
+            Thread(target=turn_over, args=(get_cached_sqlite_engine(), data["session_id"], data.get("turn_id")), name="seen-over", daemon=True).start()
 
     bus.subscribe_callback(heard)
 
 
-def turn_over(engine: Engine, session_id: str, turn_id: str | None) -> None:
+def turn_over(engine: Engine, session_id: str, turn_id: str | None = None) -> None:
+    """``turn_id``: the Turn that has ended. Without one: whatever this Agent is no longer at, for a reset forgets it."""
     from core.inbox_events import bus
 
     try:

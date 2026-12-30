@@ -94,6 +94,11 @@ describe('the chats whose eyes stand', () => {
     expect(stands()).toBe(true);
     seenChats.shown('chat', null, false, false);
     expect(stands()).toBe(false);
+    // Taken in, and no Turn is at it: a crash took it along.
+    seenChats.shown('chat', at(50), false, true);
+    expect(stands()).toBe(true);
+    seenChats.shown('chat', at(50), false, false);
+    expect(stands()).toBe(false);
   });
 
   it('lets no read bring back what is over, and counts an answer that is handed out twice once', () => {

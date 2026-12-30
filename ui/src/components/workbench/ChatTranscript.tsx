@@ -760,7 +760,7 @@ export const Transcript = memo(function Transcript({
   const { forget: forgetWayBack } = quoteJump;
   // The eyes on his last message that the instance has, and their way into the face that answers it.
   const seenSign = useSeenSign({
-    sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, isLive: isLiveMessage, columnRef: contentRef,
+    sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, atWork: working, isLive: isLiveMessage, columnRef: contentRef,
   });
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next

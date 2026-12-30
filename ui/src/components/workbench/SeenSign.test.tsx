@@ -183,15 +183,17 @@ describe('the eyes on the last message of his that the instance has', () => {
 
   it('tells the row of its chat how it stands, once the messages are the instance’s own', () => {
     const listed = () => renderHook(() => useSeenChat('ses_seen')).result.current;
-    const page = open([his('one', 1, 2)], { unreadHydrated: false });
+    const page = open([his('one', 1, 2)], { unreadHydrated: false, working: true });
     expect(listed()).toBe(false);
-    page.show([his('one', 1, 2)], { unreadHydrated: true });
+    page.show([his('one', 1, 2)], { unreadHydrated: true, working: true });
     expect(listed()).toBe(true);
-    page.show([{ ...his('one', 1, 2), reactions: [{ emoji: '👌', by: 'agent' }] }], { unreadHydrated: true });
+    page.show([his('one', 1, 2)], { unreadHydrated: true, working: false }); // Taken in, and nobody is at it.
     expect(listed()).toBe(false);
-    page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, seenLater: new Date().toISOString() });
+    page.show([{ ...his('one', 1, 2), reactions: [{ emoji: '👌', by: 'agent' }] }], { unreadHydrated: true, working: true });
+    expect(listed()).toBe(false);
+    page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, working: true, seenLater: new Date().toISOString() });
     expect(listed()).toBe(true);
-    page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, seenLater: null });
+    page.show([his('one', 1, 2), its('answer', 5)], { unreadHydrated: true, working: true, seenLater: null });
     expect(listed()).toBe(false);
   });
 

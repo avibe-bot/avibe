@@ -54,10 +54,11 @@ export const seenChats = {
       put(chat, at && (waits || timestampOrderTimeMs(at) > (closed.get(chat) ?? 0)) ? at : null, waits);
     }
   },
-  /** How the chat that is open stands, to the end of it. */
+  /** How the chat that is open stands, to the end of it. `working`: a Turn runs. Where none does, nobody is at a message that
+   *  was taken in (a crash took the Turn with it), and one that waits is shown for a while. */
   shown(chat: string, at: string | null, waits: boolean, working: boolean) {
     heard.set(chat, Date.now());
-    put(chat, at && waits && !working && Date.now() - timestampOrderTimeMs(at) > ROW_MS ? null : at, waits);
+    put(chat, at && !working && (!waits || Date.now() - timestampOrderTimeMs(at) > ROW_MS) ? null : at, waits);
   },
   /** A message came, or changed. */
   hear(message: WorkbenchMessage) {

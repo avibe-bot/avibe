@@ -17281,7 +17281,7 @@ def sessions_queue_list(session_id: str):
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
     """Drop a queued message or dismiss an unconfirmed input."""
-    from storage import message_deliveries
+    from storage import message_deliveries, seen_messages
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
     from vibe.sse_broker import broker
@@ -17300,8 +17300,10 @@ def sessions_queue_remove(session_id: str, message_id: str):
             removed = message_deliveries.retire_reserved(conn, row["session_id"], message_id, reason="queue_remove")
         else:
             removed = message_deliveries.retire_queued_with_run(conn, row["session_id"], message_id)
+        eyes = seen_messages.points_at(conn, session_id) if removed else None
     if removed:
         broker.publish("queue.updated", {"session_id": session_id})
+        _publish_updated(engine, session_id, [eyes] if eyes else [])  # They are on the message before it again, as it stands now.
     return jsonify({"removed": bool(removed)})
 
 

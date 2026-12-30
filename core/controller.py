@@ -3019,7 +3019,7 @@ class Controller:
             self._loop_watchdog.start()
             self._schedule_model_hub_snapshot_reconcile()
             self.show_git_checkpoint_service.start()
-            seen.listen(self.session_turns._sqlite_engine())
+            seen.listen()
             # Internal control-IPC ASGI server for the Web UI and the CLI. Lives on
             # the same loop as the IM dispatch path so they share one
             # asyncio scheduler. See core/internal_server.py.

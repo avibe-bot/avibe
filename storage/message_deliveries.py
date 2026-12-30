@@ -1483,7 +1483,8 @@ def insert_delivery(
         empty_topic.mark_non_empty(conn, str(target_room))
     from storage import seen_messages
 
-    seen_messages.arrived(conn, values, snapshot)
+    with seen_messages.aside(conn):
+        seen_messages.arrived(conn, values, snapshot)
     return values
 
 
@@ -1685,7 +1686,8 @@ def cas_delivery(
     if result.rowcount == 1 and values.get("state") == "retired":
         from storage import seen_messages
 
-        seen_messages.taken_back(conn, current)
+        with seen_messages.aside(conn):
+            seen_messages.taken_back(conn, current)
     return get_delivery(conn, delivery_id) if result.rowcount == 1 else None
 
 
@@ -2528,7 +2530,8 @@ def materialize_start_acceptance(
         )
     from storage import seen_messages
 
-    seen_messages.accepted(conn, accepted, message_id, begins=turn["backend"] != "vibey")
+    with seen_messages.aside(conn):
+        seen_messages.accepted(conn, accepted, message_id, began=turn["created_at"] if turn["backend"] != "vibey" else None)
     _speech_accepted(conn, turn, accepted)
     _materialize_browser_custody(conn, turn, accepted)
     if successors:
@@ -2713,7 +2716,8 @@ def materialize_steer_acceptance(
         )
     from storage import seen_messages
 
-    seen_messages.accepted(conn, accepted, message_id, begins=False)
+    with seen_messages.aside(conn):
+        seen_messages.accepted(conn, accepted, message_id)
     _speech_accepted(conn, target_turn, accepted)
     _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":

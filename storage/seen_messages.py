@@ -1,15 +1,18 @@
 """Seen: the eyes on the last message of his in a chat, from the moment this instance has it.
 
 One pointer per chat. It comes with the Delivery, so for every backend, and at first says only that the message waits here
-(``waits``): what the partner says meanwhile answers something else. Once the message was taken in, words answer it. Vibey
+(``waits``): what the partner says meanwhile answers something else. ``earlier`` are his messages ahead of it that are still open,
+newest first, down to the one the partner is at: he may take the later one back. Once the message was taken in, words answer it. Vibey
 knows when a request with it left (``read``). The others have taken in what their Turn began with; what was put into a
 running Turn of theirs may be read late, so it waits until that Turn is over. Then the pointer is over too, and the eyes go.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 
 from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.engine import Connection
@@ -18,9 +21,13 @@ from storage.message_deliveries import active_turn
 from storage.models import message_deliveries, messages, runtime_records
 from storage.rooms import person_of, room_of, shown_id
 
+logger = logging.getLogger(__name__)
 _KEY = "seen:"
 #: What a Stop puts back in the queue goes out as a hidden copy of the message he wrote.
 _COPY = "~carry"
+#: In the id of every input that was made of another: such a copy, and what holds a place while a quota is used up.
+_MADE = "~"
+_EARLIER = 20
 #: How long a row of a list shows the eyes of a message that waits where nobody is at work.
 _LIST_HOURS = 1
 
@@ -59,48 +66,89 @@ def _his(snapshot: Mapping) -> bool:
     return (snapshot.get("platform"), snapshot.get("author"), snapshot.get("type")) == ("avibe", "user", "user")
 
 
+def _entries(pointer: dict | None) -> list[dict]:
+    """His open messages of the chat, the last one first."""
+    if not pointer or pointer.get("over"):
+        return []
+    return [{key: value for key, value in pointer.items() if key != "earlier"}, *pointer.get("earlier", ())]
+
+
+def _pointer(entries: list[dict]) -> dict:
+    """One for each message. What was taken in has all that came before it behind it."""
+    seen, kept = set(), []
+    for each in entries:
+        if each["message_id"] not in seen:
+            seen.add(each["message_id"])
+            kept.append(each)
+            if not each.get("waits"):
+                break
+    return {**kept[0], **({"earlier": kept[1:_EARLIER]} if len(kept) > 1 else {})}
+
+
+@contextmanager
+def aside(conn: Connection):
+    """A sign costs no message: the write it goes along with stands, whatever becomes of it."""
+    from storage.optional_step import StepFailed, optional_step
+
+    try:
+        with optional_step(conn):
+            yield
+    except StepFailed:
+        logger.warning("Could not note where the eyes stand", exc_info=True)
+
+
 def arrived(conn: Connection, delivery: Mapping, snapshot: Mapping) -> None:
-    """This instance has his message now."""
-    if _his(snapshot) and _COPY not in delivery["id"]:
-        now = _now()
-        _hold(conn, room_of(delivery), {"message_id": shown_id(delivery["id"]), "at": now, "waits": True}, now)
-
-
-def accepted(conn: Connection, rows: Sequence[Mapping], message_id: str, *, begins: bool) -> None:
-    """These inputs stand in the chat as one message from now on. ``begins``: a Turn of a backend that does not tell when it
-    reads begins with them, so whatever it says comes after them."""
-    chat = room_of(rows[0])
+    """This instance has his message now, or has again what a Stop put back after its Turn was called over."""
+    chat, now = room_of(delivery), _now()
     pointer = _held(conn, chat)
-    if not pointer or pointer["message_id"] not in _written(conn, [row["id"] for row in rows]):
+    if _COPY in delivery["id"]:
+        if pointer and pointer.get("over") and pointer["message_id"] in _written(conn, [delivery["id"]]) and not _answered(conn, chat, pointer["at"]):
+            _hold(conn, chat, delivery["session_id"], {"message_id": pointer["message_id"], "at": now, "waits": True}, now)
+    elif _his(snapshot) and _MADE not in delivery["id"]:
+        entries = [{"message_id": shown_id(delivery["id"]), "at": now, "waits": True}, *_entries(pointer)]
+        _hold(conn, chat, delivery["session_id"], _pointer(entries), now)
+
+
+def accepted(conn: Connection, rows: Sequence[Mapping], message_id: str, *, began: str | None = None) -> None:
+    """These inputs stand in the chat as one message from now on. ``began``: when the Turn that begins with them did, of a
+    backend that does not tell when it reads. Whatever it says comes after that. When its program had them is noted later,
+    and can be later than its first word."""
+    from storage.messages_service import canonical_message_timestamp
+
+    chat = room_of(rows[0])
+    entries, parts = _entries(_held(conn, chat)), _written(conn, [row["id"] for row in rows])
+    mine = [each for each in entries if each["message_id"] in parts]
+    if not mine:
         return
-    if not any(_COPY in row["id"] for row in rows):
-        pointer["message_id"] = shown_id(message_id)
-    if begins:
-        pointer = {"message_id": pointer["message_id"], "at": max(pointer["at"], _handed(conn, message_id) or "")}
-    _hold(conn, chat, pointer, pointer["at"])
-
-
-def _handed(conn: Connection, message_id: str) -> str | None:
-    return conn.scalar(select(messages.c.delivered_at).where(messages.c.id == message_id))
+    for each in mine:
+        if not any(_COPY in row["id"] for row in rows):
+            each["message_id"] = shown_id(message_id)
+        if began:
+            each["at"] = max(each["at"], canonical_message_timestamp(began))
+            each.pop("waits", None)
+    _hold(conn, chat, rows[0]["session_id"], _pointer(entries), entries[0]["at"])
 
 
 def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
-    """A request left with this message, unless the chat points at a later one. What a Stop put back goes out anew."""
+    """A request left with this message. Whether the eyes are on it. What a Stop put back goes out anew."""
     pointer = _held(conn, chat)
-    if pointer and pointer["message_id"] == message_id:
-        if not pointer.get("waits") and not pointer.get("over"):
+    entries = _entries(pointer)
+    mine = next((each for each in entries if each["message_id"] == message_id), None)
+    if mine:
+        if not mine.pop("waits", None):
             return False
-        at = max(at, pointer["at"])
+        mine.update(at=max(at, mine["at"]), read=True)
     else:
-        if pointer and pointer.get("waits") and not pointer.get("over"):
+        if entries and entries[0].get("waits"):
             return False
         held = pointer["message_id"] if pointer else ""
         places = {row.id: (row.place, row.id) for row in conn.execute(
             select(messages.c.id, _place()).where(messages.c.id.in_([held, message_id])))}
         if message_id not in places or places.get(held, ("",)) > places[message_id]:
             return False
-    _hold(conn, chat, {"message_id": message_id, "at": at, "read": True}, at)
-    return True
+        entries = [{"message_id": message_id, "at": at, "read": True}]
+    _hold(conn, chat, person_of(conn, chat) or chat, _pointer(entries), at)
+    return entries[0]["message_id"] == message_id
 
 
 def turn_over(conn: Connection, session_id: str, turn_id: str | None) -> list[str]:
@@ -108,30 +156,35 @@ def turn_over(conn: Connection, session_id: str, turn_id: str | None) -> list[st
     whose eyes change with it."""
     changed, now = [], _now()
     for chat, pointer in open_for(conn, session_id):
-        last = _last_input(conn, chat, pointer["message_id"])
-        answered = not pointer.get("waits") and _answered(conn, chat, pointer["at"])
-        if last and last.state not in ("accepted", "retired") and not answered:
-            if pointer.get("waits"):
-                continue
-            pointer = {"message_id": pointer["message_id"], "at": now, "waits": True}
-        elif last and last.state == "accepted" and last.turn_id != turn_id and _runs_now(conn, session_id, last.turn_id):
-            continue  # The next one has it already.
-        else:
-            pointer["over"] = True
-        _hold(conn, chat, pointer, now)
-        if not answered:
-            changed.append(pointer["message_id"])
+        entries = _entries(pointer)
+        kept = [after for each in entries if (after := _after(conn, session_id, turn_id, chat, each, now))]
+        if kept == entries:
+            continue
+        head = entries[0]
+        stays = bool(kept) and kept[0]["message_id"] == head["message_id"]
+        _hold(conn, chat, session_id, _pointer(kept) if stays else {**head, "over": True}, now)
+        if (kept[0] != head) if stays else (head.get("waits") or not _answered(conn, chat, head["at"])):
+            changed.append(head["message_id"])
     return changed
 
 
+def _after(conn: Connection, session_id: str, turn_id: str | None, chat: str, entry: dict, now: str) -> dict | None:
+    """How this message of his stands after that Turn, or now; None where it is over."""
+    last = _last_input(conn, chat, entry["message_id"])
+    if last and last.state not in ("accepted", "retired"):
+        if entry.get("waits"):
+            return entry
+        return None if _answered(conn, chat, entry["at"]) else {"message_id": entry["message_id"], "at": now, "waits": True}
+    live = active_turn(conn, session_id)  # The next one may have it already.
+    return entry if last and live and last.state == "accepted" and last.turn_id == live["id"] != turn_id else None
+
+
 def open_for(conn: Connection, session_id: str) -> list[tuple[str, dict]]:
-    """The chats of this Agent in which a message of his is still open."""
-    return [(chat, pointer) for chat, pointer in _open(conn) if (person_of(conn, chat) or chat) == session_id]
-
-
-def _runs_now(conn: Connection, session_id: str, turn_id: str) -> bool:
-    turn = active_turn(conn, session_id)
-    return turn is not None and turn["id"] == turn_id
+    """The chats of this Agent in which a message of his is open. Asked after every Turn, so by the index over the Agent: with
+    ``record_type`` as a term the planner would read the pointers of all chats."""
+    r = runtime_records.c
+    rows = conn.execute(select(r.record_type, r.record_key, r.payload_json).where(r.scope_id.is_(None), r.session_anchor == session_id)).all()
+    return [(row.record_key, pointer) for row in rows if row.record_type == "seen" and not (pointer := json.loads(row.payload_json)).get("over")]
 
 
 def _last_input(conn: Connection, chat: str, message_id: str):
@@ -144,25 +197,27 @@ def _last_input(conn: Connection, chat: str, message_id: str):
 
 
 def taken_back(conn: Connection, delivery: Mapping) -> None:
-    """An input that waited will not go out. The eyes go to his message before it, if that waits too or is being worked on."""
+    """An input that waited will not go out. The eyes go to his message before it, as that one stands."""
     chat = room_of(delivery)
-    pointer = _held(conn, chat)
-    if not pointer or not pointer.get("waits") or pointer["message_id"] not in _written(conn, [delivery["id"]]):
+    entries = _entries(_held(conn, chat))
+    parts = _written(conn, [delivery["id"]]) if entries else ()
+    left = [each for each in entries if not (each.get("waits") and each["message_id"] in parts)]
+    if len(left) == len(entries):
         return
-    d, person = message_deliveries.c, delivery["session_id"]
-    waiting = conn.execute(select(d.id, d.snapshot_json).where(
-        d.session_id == person, func.coalesce(d.room_id, d.session_id) == chat, d.id != delivery["id"],
-        d.state.not_in(("accepted", "retired"))).order_by(d.submitted_at.desc(), d.id.desc()))
-    before = next((row.id for row in waiting if _his(json.loads(row.snapshot_json or "{}")) and _COPY not in row.id), None)
-    if before is None and (turn := active_turn(conn, person)):
-        before = said(conn, list(conn.scalars(select(d.id).where(d.turn_id == turn["id"], d.state == "accepted")))).get(chat)
-        if before and _answered(conn, chat, _handed(conn, before) or ""):
-            before = None
-    if before is None:
-        conn.execute(delete(runtime_records).where(runtime_records.c.id == _KEY + chat))
+    now = _now()
+    if left and left[0] is not entries[0]:
+        head = _after(conn, delivery["session_id"], None, chat, left[0], now)
+        # Nothing has answered it until now, and a later moment is what every page believes.
+        left = [{**head, "at": now}, *left[1:]] if head and (head.get("waits") or not _answered(conn, chat, head["at"])) else []
+    if left:
+        _hold(conn, chat, delivery["session_id"], _pointer(left), now)
     else:
-        now = _now()
-        _hold(conn, chat, {"message_id": shown_id(before), "at": now, "waits": True}, now)
+        conn.execute(delete(runtime_records).where(runtime_records.c.id == _KEY + chat))
+
+
+def points_at(conn: Connection, chat: str) -> str | None:
+    pointer = _held(conn, chat)
+    return pointer and pointer["message_id"]
 
 
 def _open(conn: Connection) -> list[tuple[str, dict]]:
@@ -217,12 +272,13 @@ def _held(conn: Connection, chat: str) -> dict | None:
     return json.loads(saved) if saved else None
 
 
-def _hold(conn: Connection, chat: str, pointer: dict, at: str) -> None:
+def _hold(conn: Connection, chat: str, session_id: str, pointer: dict, at: str) -> None:
+    """``session_anchor``: whose Turn decides about it, for as long as it is open."""
     conn.exec_driver_sql(
-        """INSERT INTO runtime_records(id, record_type, record_key, payload_json, created_at, updated_at)
-           VALUES (?, 'seen', ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+        """INSERT INTO runtime_records(id, record_type, record_key, session_anchor, payload_json, created_at, updated_at)
+           VALUES (?, 'seen', ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET session_anchor=excluded.session_anchor,
            payload_json=excluded.payload_json, updated_at=excluded.updated_at""",
-        (_KEY + chat, chat, json.dumps(pointer), at, at))
+        (_KEY + chat, chat, None if pointer.get("over") else session_id, json.dumps(pointer), at, at))
 
 
 def attach(conn: Connection, rows: Iterable[dict]) -> None:
