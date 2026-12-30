@@ -1417,6 +1417,13 @@ vibe inbox fetch li@acme.example/50414
   everybody else's in `vibe inbox read`, and are deleted after 30 days, but where a
   partner here has written in the same thread; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
+- `vibe send qa@harbor --file video.mov` takes files along, once `--file` for each: up to 100 and
+  2 GB together. The command sums them first, which takes a while for a large one, and keeps a
+  copy of up to 25 MB; larger ones stay where they are and have to stay as they are until they
+  have gone. The letter waits for its files (`Not sent yet` in `vibe outbox`, with how far they
+  are) and leaves when all of them lie, sealed for that Avibe, at avibe.bot. If they are not all
+  there after seven days, it is not sent. Avibe's own data and backups of it are refused. When
+  seven days later nobody has said that a file arrived, `vibe outbox` names it.
 - Where ordinary mail goes out, `vibe send li@acme.example --subject 'The offer' --file offer.pdf`
   sends one. To somebody in the user's contacts it goes at once; to any other address, in
   answer to an automatic mail, and for 30 days after somebody has reported a mail as spam,
@@ -1440,6 +1447,9 @@ vibe inbox fetch li@acme.example/50414
   ADDRESS/NUMBER` brings them: exit 0 when nothing more is on its way, with the
   path of each that is here and a word about each that can no longer be had;
   exit 75 while some are still coming, so the same command goes on waiting.
+- The files of a letter from another Avibe wait there for 7 days at most and come the same way:
+  from your user's other Avibes by themselves, from a contact by themselves up to 500 MB a day,
+  a stranger's only when somebody wants them, and a stranger's program never.
 - `vibe inbox wait [ADDRESS] [--after NUMBER]` waits up to 50 seconds for a letter that is unread
   and at most an hour old, such as a code. Exit 0 and one line for each when
   there is one, a stranger's or one in Junk included, never one of a blocked

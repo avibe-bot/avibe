@@ -48,6 +48,7 @@ _HELP_MAILBOX = _HELP.replace(
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe").replace(
     "  --no-reply        no answer wanted\n",
     "  --from NAME       a letter goes out from this one of your own addresses, not from your default\n"
+    "  --file PATH       a file for another Avibe, up to 100 and 2 GB together; give it once for each\n"
     "  --no-reply        no answer wanted\n",
 )
 
@@ -56,11 +57,11 @@ _HELP_ORDINARY = _HELP_MAILBOX.replace(
 ).replace(
     "qa@harbor (on another Avibe), or product/50414", "qa@harbor (on another Avibe), li@acme.example (ordinary mail), or product/50414",
 ).replace(
-    "  --no-reply        no answer wanted\n",
+    "  --file PATH       a file for another Avibe, up to 100 and 2 GB together; give it once for each\n",
     "  --subject TEXT    what an ordinary mail is about; an answer has one already\n"
-    "  --file PATH       a file for an ordinary mail, up to 10 and 3 MB together; give it once for each.\n"
-    "                    ![words](PATH) in the text shows that picture there\n"
-    "  --no-reply        no answer wanted\n",
+    "  --file PATH       a file that goes along; give it once for each: to another Avibe up to 100 and 2 GB\n"
+    "                    together, by ordinary mail up to 10 and 3 MB.\n"
+    "                    ![words](PATH) in the text of a mail shows that picture there\n",
 )
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
@@ -648,7 +649,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         return _error(outcome_sentence(code, str(base_addr)))
     fixed = {
         "outside_address": "ordinary mail comes in here, but none can be sent yet.",
-        "only_ordinary": "--subject and --file are for ordinary mail; a letter to another Avibe has only its text.",
+        "only_ordinary": "--subject is for ordinary mail; a letter to another Avibe has none. Say in its first line what it is about.",
         "no_subject": "an ordinary mail needs a subject: --subject 'What it is about'.",
         "too_many_waiting": f"{payload.get('limit')} letters and mails of yours already wait for your user to press Send. Let them look at those first.",
         "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
