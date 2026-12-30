@@ -578,7 +578,7 @@ def _he_sees_something(conn: Connection, turn_id: str, heard: Mapping[str, Any] 
 
     session_id, begun = conn.execute(sql("SELECT session_id, created_at FROM session_turns WHERE id = :turn"), {"turn": turn_id}).one()
     since = heard and heard["heard_at"] or begun
-    for message_id in conn.execute(sql("SELECT message_id FROM message_deliveries WHERE turn_id = :turn AND +state = 'accepted' AND message_id IS NOT NULL"), {"turn": turn_id}).scalars():
+    for message_id in conn.execute(sql("SELECT message_id FROM message_deliveries WHERE turn_id = :turn AND +state = 'accepted' AND message_id IS NOT NULL"), {"turn": turn_id}).scalars().all():
         mine = message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT)
         if mine.get("emoji") and (heard and message_id == heard["message_id"] or (mine.get("at") or "") > since):
             return True
