@@ -53,6 +53,6 @@ export function DesktopAccountRowView({ state, onPresent, localUpdater, instance
   // the other instance's own version beside its name (ui/design: update/instance-and-app).
   const version = remote ? instanceVersion : localUpdater;
   return <div data-desktop-account-row className="relative min-w-0">
-    <SidebarStatusRow status={accountTrigger} version={version} />
+    <SidebarStatusRow status={accountTrigger} version={version} versionYields />
   </div>;
 }

@@ -311,3 +311,14 @@ it('keeps the start of a long instance name and the whole path label, and cuts t
   expect(has(screen.getByText('v3.2.6rc12'), 'min-w-0', 'truncate')).toEqual([]);
   expect(version.title).toContain('v3.2.6rc12');
 });
+
+it('cuts this computer\'s own version too, never past the row', async () => {
+  mount();
+  const version = await screen.findByTitle('v3.2.6rc12');
+  // From the text out to the row's slot, every box may shrink: one that may not would push the chip over the border.
+  const slot = version.closest('[data-version-trigger]')!;
+  for (let box: Element = within(version).getByText('v3.2.6rc12'); ; box = box.parentElement!) {
+    expect(box.classList.contains('min-w-0')).toBe(true);
+    if (box === slot) break;
+  }
+});

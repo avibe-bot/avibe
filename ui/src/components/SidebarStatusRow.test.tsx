@@ -256,3 +256,9 @@ describe('database_migrating neutral UI state', () => {
     expect(screen.getAllByText(zh.common.databaseMigrating)).toHaveLength(2);
   });
 });
+
+it('cuts a long status on the Web and keeps the version whole', () => {
+  const { container } = renderRow({ state: 'running' }, 'en');
+  expect(container.querySelector('[data-sidebar-status-row]')!.firstElementChild!.classList.contains('min-w-0')).toBe(true);
+  expect(container.querySelector('[data-version-trigger]')!.classList.contains('shrink-0')).toBe(true);
+});
