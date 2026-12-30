@@ -256,9 +256,9 @@ def heavy_routes(scope: Scope) -> dict[str, str]:
     install_shards = affected((*INSTALL_INPUTS, "vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py"))
     mac_fetch = affected(MAC_FETCH_INPUTS)
     lifecycle = affected((
-        "core/controller.py", "core/managed_runtime.py", "core/internal_server.py", "core/handlers/model_hub/",
+        "core/controller.py", "core/macos_desktop_wake.py", "core/managed_runtime.py", "core/internal_server.py", "core/handlers/model_hub/",
         "vibe/model_hub_runtime/", "vibe/api.py", "vibe/cli.py", "vibe/model_hub_client.py", "config/",
-        "tests/test_model_hub", "tests/model_hub_",
+        "tests/test_macos_desktop_wake.py", "tests/test_model_hub", "tests/model_hub_",
     ))
     return {
         "ui-browser-checks": scope.browser,
