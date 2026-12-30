@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import cache
 import json
 import logging
 import re
@@ -123,6 +124,23 @@ def read(said: str) -> Slip:
     return Slip(joined(slips), "\n".join(part for word in words if (part := word.strip())), broken)
 
 
+@cache
+def _example() -> dict:
+    """The slip the prompt shows. A small model copied it whole, 1 of 65 Turns (Grok 4.6, 2026-12-31): then a Session has "rc36" in
+    hand, on its page too, and nobody ever ends it."""
+    from core.speaking_texts import CLOSING_SLIP
+
+    text = CLOSING_SLIP.format()
+    return _JSON.raw_decode(text, text.index("{"))[0]
+
+
+def _own(part: dict, key: str) -> dict:
+    """Without the example, where all of it stands there word for word. One entry alone can be meant: who really had the test machine
+    ends that with just these words, and somebody waits for it."""
+    example = _example()[key]
+    return {name: said for name, said in part.items() if name not in example} if example.items() <= part.items() else part
+
+
 def _known(value: dict) -> dict:
     """What can be used of it. A broken key takes nothing else with it, nor half an emoji, which nothing can store."""
     value = json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
@@ -130,9 +148,9 @@ def _known(value: dict) -> dict:
     if "doing" in value and value["doing"] is None:
         facts["doing"] = ""  # Nothing in hand any more, as an empty one says.
     elif isinstance(value.get("doing"), dict):
-        facts["matters"] = value["doing"]
+        facts["matters"] = _own(value["doing"], "doing")
     if isinstance(plans := value.get("next") or {}, dict):
-        plans = {" ".join(name.split()): plan for name, plan in plans.items() if name.strip()}
+        plans = _own({" ".join(name.split()): plan for name, plan in plans.items() if name.strip()}, "next")
     else:
         plans = {"next": plans}  # Nothing can be made of it, and the Session is told so: it may sleep on it.
     if plans or value.get("next") == {}:
