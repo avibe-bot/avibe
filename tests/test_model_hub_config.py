@@ -1526,7 +1526,10 @@ def test_model_hub_config_round_trip_and_serializer_completeness(monkeypatch, tm
     loaded = V2Config.load()
     disk_payload = json.loads(Path(tmp_path, "config", "config.json").read_text(encoding="utf-8"))
     api_payload = api.config_to_payload(loaded)
-    expected_root = {field.name for field in fields(ModelHubConfig)}
+    # Downgrade state belongs to the disk reader, never to the released Hub document.
+    expected_root = {field.name for field in fields(ModelHubConfig)} - {
+        "set_aside_sources", "reserved_credential_refs", "set_aside_orders",
+    }
     # The pass proof belongs to the private document-root index, not the released Source row.
     source_fields = {field.name for field in fields(ModelHubSourceConfig)} - {
         "manual_test_identity", "model_states", "subscription_times",
@@ -1556,7 +1559,7 @@ def test_model_hub_config_round_trip_and_serializer_completeness(monkeypatch, tm
         assert serialized_source["models"][0].get("retired", False) is False, label
         assert agent_fields == set(serialized_hub["agents"]["claude"]), label
         assert agent_sources_fields == set(serialized_hub["agents"]["claude"]["sources"]), label
-        assert route_fields - {"cache_ttl"} == set(ModelHubRouteConfig().to_payload()), label
+        assert route_fields - {"cache_ttl", "set_aside_ids"} == set(ModelHubRouteConfig().to_payload()), label
         assert menu_fields == set(serialized_hub["agents"]["opencode"]["menu"]), label
 
     stale_hub_payload = json.loads(json.dumps(api_payload["model_hub"]))
@@ -2353,12 +2356,15 @@ def test_config_reload_recovers_inner_model_hub_invariant_only(
     loaded = V2Config.load(config_path=config_path)
 
     assert loaded.show_duration is True
-    assert loaded.model_hub.to_payload() == _recovery_model_hub_payload()
-    assert loaded.load_warnings and "model_hub" in loaded.load_warnings[0]
     persisted = json.loads(config_path.read_text(encoding="utf-8"))["model_hub"]
     if invalid_invariant == "opencode-identity":
+        assert loaded.model_hub.to_payload() == _recovery_model_hub_payload()
+        assert loaded.load_warnings and "model_hub" in loaded.load_warnings[0]
         assert persisted["agents"]["opencode"]["models"][0]["id"] == ("invalid-opencode-identity")
     else:
+        assert not loaded.load_warnings and loaded.model_hub.enabled
+        assert not loaded.model_hub.sources
+        assert loaded.model_hub.set_aside_sources[0].id == source["id"]
         assert persisted["sources"] == [source]
 
 
@@ -2698,8 +2704,9 @@ def test_config_reload_recovers_non_scalar_model_hub_enums(monkeypatch, tmp_path
     loaded = V2Config.load(config_path=config_path)
 
     assert loaded.show_duration is True
-    assert loaded.model_hub.to_payload() == _recovery_model_hub_payload()
-    assert loaded.load_warnings and "model_hub" in " ".join(loaded.load_warnings)
+    assert not loaded.load_warnings and loaded.model_hub.enabled
+    assert not loaded.model_hub.sources
+    assert loaded.model_hub.set_aside_sources[0].id == source["id"]
 
 
 @pytest.mark.parametrize("malformed_source", ([], {}), ids=("array", "object"))
@@ -2732,10 +2739,11 @@ def test_config_reload_recovers_malformed_reasoning_tier_provenance_only(
     assert loaded.platforms.enabled == ["slack"]
     assert loaded.agents.codex.enabled is True
     assert loaded.agents.codex.cli_path == "/preserved/codex"
-    assert loaded.model_hub.to_payload() == _recovery_model_hub_payload()
-    assert loaded.recovered_sections == ("model_hub",)
+    assert not loaded.load_warnings and loaded.model_hub.enabled
+    assert not loaded.model_hub.sources
+    assert loaded.model_hub.set_aside_sources[0].id == source["id"]
+    assert loaded.recovered_sections == ()
     assert loaded.whole_config_recovery is False
-    assert loaded.load_warnings and "model_hub" in loaded.load_warnings[0]
 
 
 def test_client_config_recovery_projection_redacts_validator_details(monkeypatch, tmp_path):

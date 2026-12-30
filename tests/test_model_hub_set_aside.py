@@ -1,0 +1,209 @@
+"""Read an unfamiliar Source without authorizing it, editing it, or retiring its grant."""
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from config import paths
+from config.v2_config import ModelHubRouteConfig, ModelHubRouteHopConfig, ModelHubSourceConfig, V2Config
+from core.handlers.model_hub.config_store import V2ModelHubConfigStore
+from core.handlers.model_hub.resolver import resolve_model_hub_turn
+from tests.test_model_hub_resolution import _service, _source
+
+
+A, B, C, D = (f"src_{letter * 8}" for letter in "abcd")
+
+
+def _document(ids, hidden, *, route=None, order=None):
+    config = V2Config.default()
+    hub = config.model_hub
+    agent = hub.agents["codex"]
+    model = agent.models[0].id
+    hub.sources = [_source(s, (model,), vendor="openai", credential_ref=f"cred_{s}") for s in ids]
+    agent.sources.order = list(order or ids)
+    agent.routes[model] = ModelHubRouteConfig(tuple(ModelHubRouteHopConfig(s, model) for s in route or ids))
+    config.show_duration = True
+    path = paths.get_config_path()
+    config.save(path)
+    payload = json.loads(path.read_bytes())
+    original = []
+    for source in payload["model_hub"]["sources"]:
+        if source["id"] in hidden:
+            source["display_name"] = "新 Source"
+            if source["id"] == B:
+                source["future"] = {"sources": ["}]", "do-not-publish"]}
+            else:
+                source["billing"] = "future_billing"
+            original.append(source)
+    path.write_bytes(json.dumps(payload, ensure_ascii=False, separators=(", ", " : ")).encode())
+    return path, model, original
+
+
+def _upgrade(path, monkeypatch, original):
+    parse = ModelHubSourceConfig.from_payload
+    accepted = []
+
+    def newer(cls, payload, **kwargs):
+        if "future" in payload or payload.get("billing") == "future_billing":
+            accepted.append(payload)
+            payload = {**payload, "billing": "metered"}
+            payload.pop("future", None)
+        return parse(payload, **kwargs)
+
+    for source in original:
+        assert json.dumps(source, ensure_ascii=False, separators=(", ", " : ")).encode() in path.read_bytes()
+    monkeypatch.setattr(ModelHubSourceConfig, "from_payload", classmethod(newer))
+    # A different file revision simulates the next process's cold read.
+    upgraded = path.with_name("upgraded.json")
+    upgraded.write_bytes(path.read_bytes())
+    loaded = V2Config.load(upgraded, recover=False)
+    assert accepted == original
+    return loaded.model_hub.agents["codex"]
+
+
+@pytest.mark.parametrize("ids,hidden,edit,expected", [
+    ((A, B, D), (B,), False, (A, B, D)),
+    ((A, C, D), (C,), False, (A, C, D)),
+    ((B,), (B,), False, (B,)),
+    ((A, B, C, D), (B, C), False, (A, B, C, D)),
+    ((A, B, C, D), (B, C), True, (D, B, C, A)),
+])
+def test_downgrade_preserves_source_bytes_and_placements(ids, hidden, edit, expected, monkeypatch):
+    path, model, original = _document(ids, hidden)
+    loaded = V2Config.load(path)
+    hub = loaded.model_hub
+    assert hub.enabled and loaded.show_duration and not loaded.load_warnings
+    live = [s for s in ids if s not in hidden]
+    assert [s.id for s in hub.sources] == live
+    assert [(s.id, s.display_name, s.reason) for s in hub.set_aside_sources] == [
+        (s, "新 Source", "set_aside") for s in hidden
+    ]
+    assert "do-not-publish" not in json.dumps(hub.document_fields(private=False))
+    assert hub.effective_source_order("codex") == live
+    resolution = resolve_model_hub_turn(hub, "codex", model)
+    assert [s.id for s in resolution.matching_sources] == live
+    assert resolution.route_origin == "manual"
+    if not live:
+        assert resolution.channel == "unavailable" and resolution.route_reason == "set_aside"
+    with pytest.raises(ValueError):
+        V2Config.from_payload(json.loads(path.read_bytes()))
+    loaded.save(path)
+    store = V2ModelHubConfigStore()
+    edited = V2Config.load(path).model_hub
+    if edit:
+        agent = edited.agents["codex"]
+        agent.sources.order.reverse()
+        agent.routes[model].hops = tuple(reversed(agent.routes[model].hops))
+    store.save(edited)
+    assert store.load().set_aside_sources == hub.set_aside_sources
+    upgraded = _upgrade(path, monkeypatch, original)
+    assert tuple(upgraded.sources.order) == expected
+    assert tuple(h.source_id for h in upgraded.routes[model].hops) == expected
+
+
+@pytest.mark.asyncio
+async def test_only_manual_hop_does_not_fall_through_until_explicit_reset(tmp_path, monkeypatch):
+    path, model, original = _document((A, B), (B,), route=(B,))
+    service, _, _ = _service(tmp_path, V2Config.load(path).model_hub)
+    service.store = V2ModelHubConfigStore()
+    before = service.store.load()
+    assert resolve_model_hub_turn(before, "codex", model).route_reason == "set_aside"
+    chain = service.agent_chain("codex", model)
+    assert chain["current"] is None and chain["route_reason"] == "set_aside"
+    assert chain["manual_override"] == {"hops": [], "set_aside_source_ids": [B]}
+    supply = service._agent_payload(before, before.agents["codex"])
+    assert supply["sources"]["set_aside_sources"] == [{"id": B, "display_name": "新 Source", "reason": "set_aside"}]
+    from tests.test_model_hub_config import _assert_valid
+
+    _assert_valid("agent-chain.schema.json", chain)
+    _assert_valid("agent-supply.schema.json", {**supply, "catalog_models": []})
+    assert "do-not-publish" not in json.dumps(supply)
+    await service.delete_agent_chain("codex", model)
+    assert resolve_model_hub_turn(service.store.load(), "codex", model).source.id == A
+    assert model not in _upgrade(path, monkeypatch, original).routes
+
+
+def test_hidden_order_does_not_choose_other_live_source_after_model_deletion(monkeypatch):
+    path, model, original = _document((A, B), (B,), route=(B,), order=(B,))
+    config = V2Config.load(path)
+    agent = config.model_hub.agents["codex"]
+    agent.routes.pop(model)
+    resolution = resolve_model_hub_turn(config.model_hub, "codex", model)
+    assert resolution.source is None and resolution.route_reason == "set_aside"
+    agent.models = [m for m in agent.models if m.id != model]
+    agent.removed_model_ids.append(model)
+    config.save(path)
+    upgraded = _upgrade(path, monkeypatch, original)
+    assert model not in upgraded.routes and model not in {m.id for m in upgraded.models}
+    assert upgraded.sources.order == [B]
+
+
+def test_startup_migration_and_settings_round_trip_keep_private_entries(monkeypatch):
+    from vibe.api import config_to_payload
+
+    path, model, original = _document((A, B), (B,), route=(B,))
+    doc = json.loads(path.read_bytes())
+    doc["memory"] = {}
+    doc["model_hub_target_health"] = {B: {"identity": "future"}}
+    doc["model_hub"]["hosted_tools"] = {"web_search": {"executor_order": [B, A]}}
+    path.write_bytes(json.dumps(doc, ensure_ascii=False, separators=(", ", " : ")).encode())
+    config = V2Config.load(path, persist_migrations=True, recover=False)
+    assert "memory" not in json.loads(path.read_bytes())
+    assert config.model_hub.hosted_tools["web_search"].executor_order == (A,)
+    settings = V2Config.from_payload(config_to_payload(config, include_internal=True, include_secrets=True))
+    settings.inherit_load_diagnostics(config)
+    settings.save(path)
+    document = json.loads(path.read_bytes())
+    assert document["model_hub_target_health"][B] == {"identity": "future"}
+    assert document["model_hub"]["hosted_tools"]["web_search"]["executor_order"] == [B, A]
+    assert _upgrade(path, monkeypatch, original).routes[model].hops[0].source_id == B
+
+
+@pytest.mark.asyncio
+async def test_empty_projection_unbinds_without_retiring_engine_key(tmp_path, monkeypatch):
+    from vibe.model_hub_runtime.state import EngineStateStore
+
+    engine = EngineStateStore(tmp_path / "engine")
+    ref = engine.store_api_key("fixture-only", vendor="openai", protocol="openai_responses")
+    path, _, _ = _document((B,), (B,))
+    document = json.loads(path.read_bytes())
+    row = document["model_hub"]["sources"][0]
+    row["credential_ref"] = ref
+    row.pop("future")
+    path.write_text(json.dumps(document))
+    service, _, adapter = _service(tmp_path, V2Config.load(path).model_hub)
+    engine.sync_sources(service._bindings(service.store.load()))
+    assert engine.get_source(B).credential_ref == ref
+    row["future"] = True
+    path.write_text(json.dumps(document))
+    service.store = V2ModelHubConfigStore()
+    monkeypatch.setattr(adapter, "sync_sources", AsyncMock(side_effect=engine.sync_sources))
+    monkeypatch.setattr(adapter, "revoke_credential", AsyncMock(side_effect=engine.revoke_credential))
+    await service._ensure_engine_synced()
+    assert engine.list_sources() == []
+    service.revocations.add(B, ref)
+    await service._ensure_engine_synced()
+    assert not service.revocations.list()
+    assert engine.read_api_key(ref) == "fixture-only"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", [
+    "revoke_credential", "revoke_search_credential", "revoke_api_key_credential", "cleanup_orphaned_oauth_material",
+])
+async def test_cleanup_respects_hidden_ownership_even_under_a_different_journal_id(tmp_path, operation):
+    path, _, _ = _document((B,), (B,))
+    service, _, adapter = _service(tmp_path, V2Config.load(path).model_hub)
+    retire = AsyncMock(return_value=True)
+    setattr(adapter, operation, retire)
+    ref = f"cred_{B}"
+    service.revocations.add(A, ref, operation=operation)
+    service.revocations.add(A, "cred_orphan", operation=operation)
+    await service._ensure_engine_synced()
+    assert not service.revocations.list()
+    retire.assert_awaited_once_with("cred_orphan")
+    if operation == "cleanup_orphaned_oauth_material":
+        await service._cleanup_orphaned_hub_material(B, ref)
+    else:
+        assert await service._rollback_credential(B, ref, operation=operation)
+    retire.assert_awaited_once_with("cred_orphan")

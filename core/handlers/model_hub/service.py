@@ -1487,7 +1487,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     @staticmethod
     def _clone_config(config: ModelHubConfig) -> ModelHubConfig:
-        return ModelHubConfig.from_payload(config.to_payload())
+        return config.revalidated()
 
     @staticmethod
     def _replace_source(config: ModelHubConfig, source: ModelHubSourceConfig) -> ModelHubConfig:
@@ -1535,7 +1535,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._latest_manual_test.pop(fence_test, None)
             return self._publish_saved(canonical)
 
-        worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config.to_payload(), expected))
+        worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config, expected))
         try:
             canonical = await asyncio.shield(worker)
         except asyncio.CancelledError as cancelled:
@@ -1579,9 +1579,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise ModelHubError("migration_item_conflict", status=409)
         return pending
 
-    def _persist_config(self, payload: dict, expected: ModelHubConfig | None = None) -> ModelHubConfig:
+    def _persist_config(self, config: ModelHubConfig, expected: ModelHubConfig | None = None) -> ModelHubConfig:
         """``_save_config``'s blocking half, run off the loop: canonicalize and write."""
-        canonical = ModelHubConfig.from_payload(payload)
+        canonical = config.revalidated()
         pending = self._permitted_takeover(canonical)
         reverse = pending is not None and pending["phase"] == "reverting"
         if pending is not None and isinstance(self.store, V2ModelHubConfigStore):
@@ -1629,7 +1629,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         if self._bindings(previous) != self._bindings(updated):
             raise AssertionError("projection-neutral mutation changed engine bindings")
-        return self._publish_saved(self._persist_config(updated.to_payload()))
+        return self._publish_saved(self._persist_config(updated))
 
     async def _save_runtime_config(
         self,
@@ -1766,6 +1766,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 return False
             try:
                 updated = ModelHubConfig.from_payload(google.payload)
+                updated.inherit_set_aside(config)
                 # Reject recovery and takeover conflicts before either store moves.
                 await asyncio.to_thread(self._ensure_config_writable)
                 await asyncio.to_thread(self._permitted_takeover, updated)
@@ -1818,7 +1819,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         has_hub_sources = any(
             source.supply_channel == "hub" for source in config.sources
         )
-        if not bindings and not force_empty and not has_hub_sources:
+        # Empty is an intentional projection on downgrade. sync_sources replaces
+        # bindings, not credential files; never leave a stale last Source bound.
+        if not bindings and not force_empty and not has_hub_sources and not config.set_aside_sources:
             self._engine_preparation_failed = False
             return
         # Reading the catalog copy takes tens of milliseconds; keep it off the loop.
@@ -1841,7 +1844,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         independently of selections, and startup must not start the engine.
         """
 
-        updated = ModelHubConfig.from_payload(updated.to_payload())
+        updated = updated.revalidated()
         previous_bindings = self._bindings(previous)
         updated_bindings = self._bindings(updated)
         # SourceBinding order is the engine-config serialization order. Agent
@@ -1906,7 +1909,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             source.id: source.credential_ref for source in config.sources
         }
         for pending in pending_revocations:
-            if active_credentials.get(pending.source_id) == pending.credential_ref:
+            if (pending.credential_ref in config.reserved_credential_refs
+                    or active_credentials.get(pending.source_id) == pending.credential_ref):
                 try:
                     self.revocations.remove(pending.source_id, pending.credential_ref)
                 except OSError:
@@ -1951,7 +1955,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # callers can gate new custody on the actual unowned postcondition.
         return [
             pending for pending in self.revocations.list()
-            if active_credentials.get(pending.source_id) != pending.credential_ref
+            if pending.credential_ref not in config.reserved_credential_refs
+            and active_credentials.get(pending.source_id) != pending.credential_ref
             and (pending.source_id, pending.credential_ref) not in takeover_credentials
         ]
 
@@ -2511,6 +2516,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # Resolution telemetry is best effort and must never affect routing.
             logger.warning("Failed to persist Model Hub resolution event")
 
+    async def _retire_credential(self, ref: str, revoke: Callable[[str], Awaitable[None]]) -> None:
+        # A source id (including a stale journal id) is not proof of sole ownership.
+        if ref not in (await asyncio.to_thread(self.store.load)).reserved_credential_refs:
+            await revoke(ref)
+
     async def _rollback_credential(
         self,
         source_id: str,
@@ -2518,10 +2528,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         *,
         operation: RevocationOperation | None = None,
     ) -> bool:
-        source = next(
-            (candidate for candidate in self.store.load().sources if candidate.id == source_id),
-            None,
-        )
+        config = self.store.load()
+        if credential_ref in config.reserved_credential_refs:
+            return True
+        source = next((candidate for candidate in config.sources if candidate.id == source_id), None)
         resolved_operation = operation or (
             "revoke_search_credential"
             if source is not None and source.protocol == "search"
@@ -2585,6 +2595,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         source_id: str,
         credential_ref: str,
     ) -> None:
+        if credential_ref in self.store.load().reserved_credential_refs:
+            return
         journaled = False
         try:
             self.revocations.add(
@@ -3564,7 +3576,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
             if old_credential_ref and old_credential_ref != replacement_ref:
                 try:
-                    await self.adapter.revoke_credential(old_credential_ref)
+                    await self._retire_credential(old_credential_ref, self.adapter.revoke_credential)
                 except Exception:
                     pass
                 else:
@@ -4492,7 +4504,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._drop_search_reenable_trial(source.id)
         if old_credential_ref != replacement_ref:
             try:
-                await self.adapter.revoke_search_credential(old_credential_ref)
+                await self._retire_credential(old_credential_ref, self.adapter.revoke_search_credential)
             except Exception:
                 pass
             else:
@@ -4649,7 +4661,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
             if old_credential_ref != replacement_ref:
                 try:
-                    await self.adapter.revoke_api_key_credential(old_credential_ref)
+                    await self._retire_credential(old_credential_ref, self.adapter.revoke_api_key_credential)
                 except Exception:
                     pass
                 else:
@@ -4758,7 +4770,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     raise
 
                 try:
-                    await self.adapter.revoke_credential(old_credential_ref)
+                    await self._retire_credential(old_credential_ref, self.adapter.revoke_credential)
                 except Exception:
                     pass
                 else:
@@ -5266,10 +5278,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             await self.quota.flush_persisted()
             try:
                 if source.credential_ref:
-                    revoke = (
-                        self.adapter.revoke_search_credential(source.credential_ref)
-                        if source.protocol == "search"
-                        else self.adapter.revoke_credential(source.credential_ref)
+                    revoke = self._retire_credential(
+                        source.credential_ref,
+                        self.adapter.revoke_search_credential if source.protocol == "search" else self.adapter.revoke_credential,
                     )
                     await self._engine_call(revoke)
             except ModelHubError:
@@ -5824,6 +5835,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         model_supply = [
             {
                 "model_id": model_id,
+                **({"route_reason": "set_aside"} if model_resolution.route_reason == "set_aside" else {}),
                 "chain_length": len(model_resolution.inspected_hops),
                 "route_origin": model_resolution.route_origin,
                 "has_runnable_hop": bool(model_resolution.candidate_hops),
@@ -5866,6 +5878,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         sources = (
             {
                 "order": config.effective_source_order(agent.backend),
+                **({
+                    "set_aside_sources": [source.to_payload() for source in config.set_aside_sources],
+                    "set_aside_order": list(config.set_aside_orders.get(backend, ())),
+                } if config.set_aside_sources else {}),
                 "eligibility": [
                     {
                         **self._source_eligibility(
@@ -7587,7 +7603,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     raise ModelHubError("backend_model_conflict", status=409)
 
                 def move_selections() -> None:
-                    canonical = ModelHubConfig.from_payload(config.to_payload())
+                    canonical = config.revalidated()
                     self._ensure_config_writable()
                     self._permitted_takeover(canonical)
                     rename_selections(backend, moves, opencode_menu_ids=prior_menu_ids)
