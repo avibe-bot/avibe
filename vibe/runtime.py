@@ -3850,7 +3850,7 @@ def wait_for_desktop_startup_ready(
                     ready = await asyncio.wait_for(
                         observe(client), min(DESKTOP_READY_PROBE_TIMEOUT_SECONDS, remaining),
                     )
-                except (httpx.HTTPError, TimeoutError, OSError):
+                except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError, OSError):
                     ready = False
                 if ready and time.monotonic() < deadline:
                     if owner_pid is not None or service_instance_started(current_pid):

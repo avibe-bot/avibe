@@ -2187,7 +2187,7 @@ class ConsolidatedMessageDispatcher:
                     return False
                 try:
                     event_type, payload = await asyncio.wait_for(queue.get(), timeout=5)
-                except TimeoutError:
+                except (asyncio.TimeoutError, TimeoutError):
                     continue
                 if (
                     event_type != RUNS_UPDATED_EVENT

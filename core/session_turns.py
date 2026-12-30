@@ -36,6 +36,7 @@ from sqlalchemy import and_, bindparam, exists, func, literal, or_, select, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
+from core import async_timeouts
 from core.read_attribution import track_read_op
 from config.json_time import utc_now_iso as _utc_now_iso
 from core.delivery_target import normalize_message_kind
@@ -13948,7 +13949,7 @@ class SessionTurnManager:
             try:
                 if adapter is None:
                     adapter = self.controller.agent_service.get("opencode")
-                async with asyncio.timeout(2):
+                async with async_timeouts.timeout(2):
                     confirmed = bool(await adapter.observe_restart_owner(opencode_owner.waiting(current), stop=True))
             except Exception:
                 confirmed = False
@@ -16984,7 +16985,7 @@ class SessionTurnManager:
         if writer is not None:
             try:
                 await asyncio.wait_for(writer.wait(), self.POINT_WRITER_WAIT_SECONDS)
-            except TimeoutError:
+            except (asyncio.TimeoutError, TimeoutError):
                 return {"ok": False, "session_id": session_id, "code": "session_reset_point_busy"}
             # No retry loop: another writer may already own admission.
             if session_id in self._point_writers:
@@ -17061,12 +17062,12 @@ class SessionTurnManager:
                 if not stopped.get("ok") and stopped.get("code") != "not_in_flight":
                     return failure("session_reset_stop_failed")
             try:
-                async with asyncio.timeout_at(deadline):
+                async with async_timeouts.timeout_at(deadline):
                     if turn is not None:
                         await asyncio.wait({turn.task})  # Wait without propagating Stop or canceling the Turn.
                     if await self._run_off_loop(active) is not None or session_id in self.in_flight:
                         return failure("session_reset_stop_failed")
-            except TimeoutError:
+            except (asyncio.TimeoutError, TimeoutError):
                 return failure("session_reset_stop_failed")
             result = await adapter.reset_conversation(session_id, notice=notice)
             if not result.get("ok"):
