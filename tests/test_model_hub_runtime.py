@@ -51,6 +51,7 @@ from core.handlers.model_hub.classification import (
 from core.handlers.model_hub.errors import ModelDiscoveryError
 from core.handlers.model_hub.events import bounded_diagnostic_detail, redact_untrusted_text
 from core.handlers.model_hub.request import ModelHubRequest
+from core.handlers.model_hub.retry import RETRY_DELAYS
 from core.handlers.model_hub.stream_wire import (
     ProtocolObservation,
     ProtocolUsageReport,
@@ -8780,7 +8781,11 @@ def test_engine_client_reads_the_class_of_a_responses_stream_failure_wherever_it
             "stream disconnected before completion" in outcome.upstream_detail
         )
         decision = classify_outcome(outcome)
-        assert (decision.reason, decision.cooldown_seconds) == ("server_error", 30)
+        # The provider's own server error rests the Source for 30 s; a dropped stream only as a lost connection does.
+        assert (decision.reason, decision.cooldown_seconds, decision.retry_delays, decision.write_health) == (
+            ("server_error", 30, None, True) if failure == "openai-root-error"
+            else ("server_error", 1, RETRY_DELAYS["network"], False)
+        )
         if after_reasoning:
             # Output reached the caller, so the drop is terminal for the Turn.
             assert (decision.action, decision.error_code) == ("surface", "stream_interrupted")

@@ -39,6 +39,7 @@ from core.handlers.model_hub.adapter import (
 from core.anthropic_thread_errors import THREAD_UNSUPPORTED, thread_error_fields
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.classification import (
+    DROPPED_STREAM_CODE,
     UPSTREAM_DIAGNOSTIC_CODES,
     UPSTREAM_MACHINE_ERROR_CODES,
     UPSTREAM_POLICY_CODES,
@@ -2600,6 +2601,8 @@ def _reduce_protocol_observation(
                 observation.error_payload or b"",
                 observation.error_envelope_paths,
             )
+        if DROPPED_STREAM_CODE in observation.error_code_candidates:
+            candidates = (*candidates, DROPPED_STREAM_CODE)
         upstream_detail = (
             bounded_diagnostic_detail(observation.error_message)
             if observation.error_message is not None
@@ -2896,7 +2899,7 @@ _GOOGLE_THINKING_LEVEL_MESSAGE = re.compile(r"Thinking level ([A-Za-z_]{1,32}) i
 # way (``codexStatusErrorClassification``). A fact of the wire that only ``_upstream_rejection`` reads: no routing rule,
 # no diagnostic code that is kept or shown.
 _FOREIGN_HISTORY_CODES = frozenset({"invalid_encrypted_content", "thinking_signature_invalid"})
-_WIRE_ERROR_CODES = UPSTREAM_DIAGNOSTIC_CODES | _FOREIGN_HISTORY_CODES
+_WIRE_ERROR_CODES = UPSTREAM_DIAGNOSTIC_CODES | _FOREIGN_HISTORY_CODES | {DROPPED_STREAM_CODE}
 
 
 def _upstream_rejection(

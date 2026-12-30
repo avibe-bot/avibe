@@ -8510,7 +8510,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             self.recovery.release(source.id, target, settlement_generation)
             return event_reason, False
         settlement_rule = source_settlement_rule(event_reason)
-        if decision.reason == "network" and outcome is not None and outcome.stream_started:
+        if outcome is not None and outcome.stream_started and (
+            decision.reason == "network" or not decision.write_health
+        ):
+            # The Source had just answered. A rest, however short, would also hold every other chat on
+            # it until the next request shows output.
             return event_reason, False
         if (
             decision.reason == "unclassified_error"
