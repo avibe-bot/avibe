@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ErrorBoundary } from '@/components/ui/error-boundary';
 import { lazyPage } from './lazyPage';
 
 // Routed pages and the chat composer's editor load on demand (lazyPage). What
@@ -144,5 +145,33 @@ describe('lazyPage', () => {
 
     expect(screen.getByText('failed')).toBeTruthy();
     expect(attempts).toBe(1);
+  });
+
+  it('fetches a page again at its next opening once the error boundary has shown its failure', async () => {
+    const load = vi.fn(async () => Counter).mockRejectedValueOnce(new Error('offline'));
+    const Page = lazyPage(load);
+    const opening = <ErrorBoundary fallback={() => <p>failed</p>}><Suspense fallback={null}><Page label="page" /></Suspense></ErrorBoundary>;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const first = await mount(opening);
+    expect(screen.getByText('failed')).toBeTruthy();
+    expect(load).toHaveBeenCalledTimes(1);
+    first.unmount();
+    await mount(opening);
+
+    expect(screen.getByRole('button').textContent).toBe('page 0');
+    expect(load).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
+  });
+
+  it('forgets a prefetch that failed, so the first opening fetches the page', async () => {
+    const load = vi.fn(async () => Counter).mockRejectedValueOnce(new Error('offline'));
+    const Page = lazyPage(load);
+    await expect(Page.preload()).rejects.toThrow('offline');
+
+    await mount(<Boundary><Suspense fallback={null}><Page label="page" /></Suspense></Boundary>);
+
+    expect(screen.getByRole('button').textContent).toBe('page 0');
+    expect(load).toHaveBeenCalledTimes(2);
   });
 });

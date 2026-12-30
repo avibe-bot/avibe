@@ -219,16 +219,21 @@ describe('the surfaces\' copy', () => {
   it('recovers when a surface copy fetch fails once and is retried', async () => {
     const key = keyOf('vaults');
     const i18n = await open('zh');
-    const loadSpy = vi.spyOn(i18n, 'loadNamespaces').mockImplementationOnce((_ns, callback) => {
-      callback?.([new Error('transient network blip')], i18n.t);
-      return Promise.resolve(i18n.t);
+    // The real loader fails once: i18next itself never asks for such a namespace again.
+    const backend = (i18n.services.backendConnector as { backend: { read: (...args: unknown[]) => void } }).backend;
+    const read = vi.spyOn(backend, 'read').mockImplementationOnce((_language, _namespace, callback) => {
+      (callback as (error: Error, data: false) => void)(new Error('transient network blip'), false);
     });
 
     const { loadSurfaceCopy } = await import('./surfaceCopy');
     await expect(loadSurfaceCopy('vaults')).rejects.toThrow('transient network blip');
-    loadSpy.mockRestore();
+    read.mockRestore();
 
+    // Retried in the other language, the copy is there in both: also after switching back.
+    await i18n.changeLanguage('en');
     await loadSurfaceCopy('vaults');
+    expect(i18n.t(key as never)).toBe(lookup(en, key));
+    await i18n.changeLanguage('zh');
     expect(i18n.t(key as never)).toBe(lookup(zh, key));
   });
 });
