@@ -37,7 +37,7 @@ CLOSING_SLIP = (
 #: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` where topics are off (v6 ``PURE-PLAIN``).
 T03_SPEAKING_SECTION = (
     "## Speaking\n"
-    "You speak only with `vibe send`, in any room, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, in any room, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -70,7 +70,7 @@ _BY_NAME, _HE_READS_IT = "by name. It stands", "by name, in your user's language
 #: prompt, and its cache. Behind an internal key.
 T03_SESSION_SECTION = (
     "## Speaking\n"
-    "You speak only with `vibe send`, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -85,7 +85,7 @@ T03_TOPICS_SECTION = (
     "## Topics\n"
     "You are one person with one memory, and you talk with the user in topics: rooms, each with a title and its own messages. "
     "`{handle}` is your main topic; a matter that will go on by itself gets its own. What you hear in one, you know in all.\n"
-    "You speak only with `vibe send`, in any topic, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, in any topic, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input names its topic; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -98,10 +98,12 @@ T03_TOPICS_SECTION = (
     "`vibe topic read ADDRESS` reads one back."
 )
 
-#: The one line for words a Session left in its final message although nobody was told (``core.closing_slip``).
-UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: {command}]"
+#: The one line for an end that told a person who asked nothing, with words in the final message or without (``core.closing_slip``).
+#: Codex took "without any tools" for a ban on speaking too, and stayed silent 5 of 5 times, once behind the line of before (2026-12-30).
+UNHEARD_LINE = "[The user has been told nothing since their last message: nobody reads the final message. Say it with {command}; that is no tool use. If there is nothing to say, end again.]"
 #: The same where only an administrator asked, in a room of a chat app: that is not always the user, and others may read it.
-UNHEARD_IN_A_ROOM = "[Nobody reads the final message. To say this where you were asked, for everyone there to read: {command}]"
+UNHEARD_IN_A_ROOM = ("[You have said nothing since in the room where you were asked: nobody reads the final message. To say it there, for everyone in it to read: "
+                     "{command}; that is no tool use. If there is nothing to say, end again.]")
 
 #: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
 #: the memory, and the next Turn is the other way.

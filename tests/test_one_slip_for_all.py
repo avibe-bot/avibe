@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from core import closing_slip
+from core.speaking_texts import unheard_line
 from core.message_output import MessageOutput, stop_output_for, terminal_turn_output
 from storage import matters, message_deliveries as store, turn_speech
 from storage.background_turn_runs import run_update_event_transaction
@@ -33,13 +34,18 @@ def world(chat, tmp_path):  # noqa: F811
     h, ends = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid), []
     h.controller.session_turns.on_terminal_result = lambda _context, *, terminal_evidence, is_error, settled_by, **_: ends.append((terminal_evidence, is_error, settled_by))
 
-    def turn(tid='turn_one', text='What is left?', delivery=None):
+    def turn(tid='turn_one', text='What is left?', delivery=None, told=True):
+        """``told``: he hears something in it, so that its end is about the slip alone."""
         if delivery:
             with chat.engine.begin() as conn:
                 store.claim_start_batch(conn, turn_id=tid, session_id=chat.sid, backend=chat.backend, deliveries=[delivery], dispatch_text=delivery['dispatch_text'])
                 assert accept(conn, tid)
         else:
             begin(chat, text, tid)
+        if told:
+            with chat.engine.begin() as conn:
+                conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
+                                     " VALUES (?, ?, ?, 'room', 'room', 0, '9999-12-27T00:00:00Z', ?)", (f'msg_{tid}', chat.sid, chat.sid, tid))
         context = _context('avibe', chat.sid, turn_id=tid, delivery_id=delivery['id'] if delivery else chat.wakes[-1]['id'])
         with chat.engine.connect() as conn:
             facts = turn_speech.facts(conn, tid)
@@ -92,10 +98,26 @@ async def test_what_it_says_is_kept_and_whoever_waited_is_woken(world):
 
 
 async def test_words_beside_it_come_back_and_the_slip_does_not(world):
-    evidence = await world.ending(world.turn(), f'It is 42.\n{DONE}')
+    evidence = await world.ending(world.turn(told=False), f'It is 42.\n{DONE}')
     assert evidence['last_words'] == len('It is 42.') and world.steps() == ['It is 42.'] and world.woken() == ['free again']
     [line] = world.lines()
-    assert line.startswith('[Nobody reads the final message. To say this to the user: vibe send') and 'doing' not in line
+    assert line.startswith(unheard_line('HERE').partition('HERE')[0]) and 'doing' not in line
+
+
+@pytest.mark.parametrize('told', [False, True])
+@pytest.mark.parametrize('final', ['{}', DONE, '', '<silent></silent>'])
+async def test_who_asked_and_was_told_nothing_is_asked_about_once(world, final, told):
+    """"Without running any tools" was obeyed by Codex with a bare slip, 4 of 5 times, and nobody asked it (2026-12-30)."""
+    await world.ending(world.turn(told=told), final)
+    if told:
+        assert world.lines() == []
+        return
+    [line] = world.lines()
+    assert line.startswith(unheard_line('HERE').partition('HERE')[0])
+    with world.chat.engine.connect() as conn:
+        row = dict(conn.exec_driver_sql("SELECT * FROM message_deliveries WHERE session_id=? AND state='queued'", (world.chat.sid,)).mappings().one())
+    await world.ending(world.turn('turn_two', delivery=row, told=False), '{}')
+    assert world.lines() == []  # Once: it may have had nothing to say.
 
 
 async def test_a_wait_that_nothing_would_end_is_its_next_input_and_once(world):
@@ -111,9 +133,9 @@ async def test_a_wait_that_nothing_would_end_is_its_next_input_and_once(world):
 
 
 async def test_both_come_back_together(world):
-    await world.ending(world.turn(), 'It is 42.\n{"next": {"a": {"after": "nobody/x"},}')
+    await world.ending(world.turn(told=False), 'It is 42.\n{"next": {"a": {"after": "nobody/x"},}')
     [line] = world.lines()
-    assert line.count('\n') == 1 and 'Nobody reads the final message' in line and 'Your last slip was not read' in line
+    assert line.count('\n') == 1 and 'nobody reads the final message' in line and 'Your last slip was not read' in line
     assert world.told() == []
 
 
@@ -165,8 +187,8 @@ async def test_without_the_switch_what_looks_like_one_is_an_answer_but_for_who_w
         await world.ending(world.turn('turn_before', 'Before'), '{"doing": {"quote": "with him"}}')
     with world.chat.engine.begin() as conn:
         turn_speech.set_slip(conn, False)
-    evidence = await world.ending(world.turn('turn_after', 'As JSON, please'), '{"doing": "report"}')
-    assert bool(evidence.get('last_words')) is bool(world.lines()) is (not wrote_one)
+    evidence = await world.ending(world.turn('turn_after', 'As JSON, please', told=False), '{"doing": "report"}')
+    assert bool(evidence.get('last_words')) is bool(world.lines()) is (not wrote_one)  # Without it a bare end says that there is nothing to say.
     assert world.steps() == ([] if wrote_one else ['{"doing": "report"}']) and 'report' not in world.in_hand().values()
 
 
