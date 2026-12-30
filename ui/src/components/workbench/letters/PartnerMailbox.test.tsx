@@ -483,7 +483,7 @@ describe('PartnerMailbox (Cut 1)', () => {
 
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('还没有名字')).toBeTruthy();
-    expect(within(dialog).getByText('这台 Avibe 还没有和 avibe.bot 配对，所以没有名字，别人找不到它。')).toBeTruthy();
+    expect(within(dialog).getByText('这台电脑还没有绑定 avibe.bot 账号，所以这台 Avibe 没有名字，别人找不到它。')).toBeTruthy();
     expect((within(dialog).getByRole('button', { name: '开通' }) as HTMLButtonElement).disabled).toBe(true);
 
     fireEvent.click(within(dialog).getByRole('link', { name: '去绑定' }));
@@ -589,7 +589,7 @@ describe('PartnerMailbox (Cut 1)', () => {
 
   it.each([
     ['allow', '没有开通。在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。', '在运行 Avibe 的 Mac 上点一次允许，钥匙才能存进去。'],
-    ['pair_again', '没有开通。这台 Avibe 要重新和 avibe.bot 配对一次。', '这台 Avibe 要重新和 avibe.bot 配对一次。'],
+    ['pair_again', '没有开通。这台电脑要重新绑定一次 avibe.bot 账号。', '这台电脑要重新绑定一次 avibe.bot 账号。'],
     ['no_key', '没有开通。这台电脑现在拿不到邮箱的钥匙，过一会儿再试一次。', '这台电脑现在拿不到邮箱的钥匙，过一会儿再试一次。'],
     ['later', '没有开通。现在连不上 avibe.bot，过一会儿再试一次。', '现在连不上 avibe.bot，信暂时收不到，也寄不出。'],
   ] as const)('shows an address only when it works, and says what is in the way (%s): before it is registered and after', async (waits, before, after) => {

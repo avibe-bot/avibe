@@ -630,12 +630,12 @@ vibe remote
 终端和文件操作仅允许可信本机调用；如需执行这些操作，请在运行 Avibe 的机器上打开。
 
 **流程：**
-- CLI 会先解释远程访问的作用，不会一上来就要求输入配对码。
+- CLI 会先解释远程访问的作用，不会一上来就要求输入配对密钥。
 - 打开 `https://avibe.bot`，注册或登录，创建新的 remote-access bot，领取自己的个人域名，然后复制一次性 pairing key。
 - 回到 CLI 按 Enter，粘贴 pairing key，Avibe 会自动保存配置并启动托管 tunnel。
 - 启动成功后，CLI 会展示远程访问链接，并给出查看状态、重新启动、停止远程访问的后续命令。打开链接时，请使用同一个 avibe.bot 账号登录。
 
-如果你已经拿到 pairing key，也可以用直接配对命令：
+如果你已经拿到 pairing key，也可以用直接绑定命令：
 
 ```bash
 vibe remote pair vrp_abc123

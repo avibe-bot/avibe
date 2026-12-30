@@ -356,7 +356,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
             "Not sent: the name it was written from is closed, or its receiver is no longer among your user's contacts. "
             "It is not sent again by itself."
         ),
-        Outcome.PAIRING_RESET: "Not sent: this Avibe was unpaired before the letter went out.",
+        Outcome.PAIRING_RESET: "Not sent: this computer was unbound, or bound again, before the letter went out.",
         Outcome.NOT_CONFIRMED: (
             "Not confirmed: the letter to bob@other may have been sent; avibe.bot's answer never came."
         ),

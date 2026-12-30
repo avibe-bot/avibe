@@ -744,7 +744,7 @@ vibe remote
 - starts the guided Avibe Cloud remote-access setup
 - explains what remote access does before asking for a pairing key
 - guides the user to open `https://avibe.bot`, create a remote-access bot, claim a personal domain, and copy the one-time pairing key
-- saves remote-access credentials and starts the secure tunnel after pairing
+- saves remote-access credentials and starts the secure tunnel after binding
 
 Useful follow-up commands:
 
