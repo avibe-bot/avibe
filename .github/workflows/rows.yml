@@ -25,12 +25,11 @@ jobs:
         mend: [""]
         entries: ["60000 4000"]
         include:
-          - {round: 1, what: "waiting v331", mend: "", entries: "0 0"}
-          - {round: 1, what: "matter v331", mend: "", entries: "0 0"}
-          - {round: 1, what: "slips v331", mend: "", entries: "0 0"}
-          - {round: 1, what: "every v331", mend: "", entries: "0 0"}
-          - {round: 1, what: "page v331", mend: "", entries: "0 0"}
-          - {round: 1, what: "closed v331", mend: "", entries: "0 0"}
+          - {round: 2, what: "long v331", mend: "", entries: "60000 4000"}
+          - {round: 3, what: "long v331", mend: "", entries: "60000 4000"}
+          - {round: 1, what: "long rc50", mend: "", entries: "60000 4000"}
+          - {round: 2, what: "long rc50", mend: "", entries: "60000 4000"}
+          - {round: 3, what: "long rc50", mend: "", entries: "60000 4000"}
     name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
     env:
       WHAT: ${{ matrix.what }}
