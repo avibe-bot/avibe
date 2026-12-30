@@ -323,7 +323,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       const normalized = `${parsed.name}@${parsed.avibe}`;
       if (parsed.avibe === selfAvibe) return { result: 'self' };
       const existingFriend = state.friends.find((f) => f.address === normalized);
-      if (existingFriend) {
+      if (existingFriend && existingFriend.state !== 'stopped') {
         return { result: 'known', kind: 'friend', id: existingFriend.id, name: existingFriend.name };
       }
       const existingBlocked = state.blocked.find((b) => b.address === normalized || b.avibe === parsed.avibe);
