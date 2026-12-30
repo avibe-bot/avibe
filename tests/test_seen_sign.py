@@ -12,7 +12,7 @@ from core.agent_core.messages import ToolCallBlock, text
 from core.inbox_events import bus
 from storage import message_deliveries as store, message_reactions, messages_service, seen_messages
 from storage.messages_service import TRANSCRIPT_TYPES, spec_for
-from storage.rooms import person_of, shown_id
+from storage.rooms import heard_id, person_of, shown_id
 from storage.db import get_cached_sqlite_engine
 from tests.agent_core.fakes import FakeTool, ToolResult, assistant
 from tests import test_partner_topic_talk as topics
@@ -170,6 +170,7 @@ async def test_words_about_something_else_leave_the_eyes_of_a_message_that_waits
         second = wait_here(conn, topic, "second")
     await step(engine, turn, "answers", address=topic, words="About the first")
     listed = lambda: topic in _standing(engine)  # noqa: E731
+    await seen.inputs_went_out(engine, [first], _now())  # Once more, as after a restart.
     assert _eyes(engine, topic) == ("second", "waits") and listed()
     assert end(engine, turn)
     ends(turn=turn)
@@ -357,6 +358,34 @@ async def test_the_end_of_a_turn_leaves_alone_what_the_next_one_has(chats, ends,
     ends(turn=later)
     late.pop()()
     assert _eyes(engine, topic) == ("two", "over")
+
+
+@pytest.mark.parametrize("answered", [False, True])
+async def test_what_a_stop_puts_back_waits_again_also_when_it_had_been_read(chats, ends, answered):
+    """MESSAGE-DELIVERY-347: The request had left, and nothing had come of it when he pressed Stop. The message is put back,
+    and is in the system as before. Where the partner had begun to answer, it is over."""
+    engine, topic = chats  # noqa: F811
+    turn, [mid] = await _heard(engine, [(topic, "one")])
+    await seen.inputs_went_out(engine, [mid], _now())
+    if answered:
+        await step(engine, turn, "answers", address=topic, words="Half an")
+    with engine.begin() as conn:  # As a Stop carries it (``carry_accepted_inputs``): a copy that nobody sees.
+        store.insert_delivery(conn, delivery_id=heard_id(topic, mid) + "~carry", session_id=ANA, priority="p3", state="queued", dispatch_text="one",
+                              snapshot=store.message_snapshot(scope_id=None, session_id=ANA, platform="avibe", author="user", source="user", text="one",
+                                                              message_type="agent_initiated", room_id=topic))
+    assert _eyes(engine, topic) == ("one", "read")
+    assert end(engine, turn, outcome="canceled", settled_by="stopped")
+    told = ends(turn=turn)
+    if answered:
+        assert not told and _eyes(engine, topic) == ("one", "over")
+        return
+    assert [(row["text"], row["seen_waits"]) for row in told] == [("one", True)] and _eyes(engine, topic) == ("one", "waits")
+    assert not ends(turn=turn) and topic in _standing(engine)
+    with engine.connect() as conn:
+        copy = store.get_delivery(conn, heard_id(topic, mid) + "~carry")
+    await begin(engine, copy, "turn_later")
+    await seen.inputs_went_out(engine, [copy["id"]], _now())
+    assert _eyes(engine, topic) == ("one", "read")
 
 
 @pytest.mark.parametrize("kind, event, answers", [
