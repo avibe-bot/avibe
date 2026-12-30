@@ -2179,7 +2179,7 @@ class Rc36Row9Harness(Rc35Row6Harness):
                         con = _sq.connect(str(db_path), timeout=5.0)
                         try:
                             rows = con.execute(
-                                "SELECT id, state, payload_json, delivery_history_json FROM message_deliveries WHERE session_id = 'ses_main'"
+                                "SELECT id, state, snapshot_json, delivery_history_json FROM message_deliveries WHERE session_id = 'ses_main'"
                             ).fetchall()
                             total_rows = len(rows)
                             for did, _st, _pl, hist_raw in rows:

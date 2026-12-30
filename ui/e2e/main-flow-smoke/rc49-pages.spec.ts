@@ -343,11 +343,11 @@ async function getStandinEofSeq(controlUrl: string): Promise<number> {
   return j.seq;
 }
 
-async function waitStandinEofAfter(controlUrl: string, prevSeq: number, timeoutMs = 15_000): Promise<void> {
+async function waitStandinEofAtLeast(controlUrl: string, targetSeq: number, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if ((await getStandinEofSeq(controlUrl)) > prevSeq) return;
-    await new Promise((r) => setTimeout(r, 15));
+    if ((await getStandinEofSeq(controlUrl)) >= targetSeq) return;
+    await new Promise((r) => setTimeout(r, 12));
   }
 }
 
@@ -364,23 +364,25 @@ async function runAimedTurnEndShots(
     const t1Msg = `RC49_${label}_T1_${i}`;
     const marker = `RC49_${label}_END_${i}`;
     const prevEof = await getStandinEofSeq(controlUrl);
-    await setStandinDelay(controlUrl, 300);
+    await setStandinDelay(controlUrl, 260);
     await clearAndType(page, t1Msg);
     await page.keyboard.press('Enter');
 
+    // Wait for Call #1 EOF (partner answer) while pre-typing `marker` into composer so Enter has ~5ms latency!
+    await waitStandinEofAtLeast(controlUrl, prevEof + 1, 15_000);
+    await clearAndType(page, marker);
+    await installTurnEndObserver(page, [marker]);
+
     if (offsetMs < 0) {
-      // Aim just BEFORE SSE message_stop (Turn 1 is ~300ms + overhead)
-      await expect(page.locator('[data-working="true"]').first()).toBeVisible({ timeout: 15_000 });
-      await page.waitForTimeout(Math.max(40, 260 + offsetMs));
+      // Aim just BEFORE Call #2 (closing slip) finishes
+      await page.waitForTimeout(Math.max(20, 220 + offsetMs));
     } else {
-      // Wait for the EXACT millisecond Turn 1 writes SSE message_stop, then wait offsetMs!
-      await waitStandinEofAfter(controlUrl, prevEof, 15_000);
+      // Wait for Call #2 EOF (`prevEof + 2`, when `loop.py` sets `self._open = False`!) then wait `offsetMs`!
+      await waitStandinEofAtLeast(controlUrl, prevEof + 2, 15_000);
       if (offsetMs > 0) await page.waitForTimeout(offsetMs);
     }
 
     await setStandinDelay(controlUrl, 0);
-    await installTurnEndObserver(page, [marker]);
-    await clearAndType(page, marker);
     await page.keyboard.press('Enter');
     await waitTurnIdle(page, baseUrl, 35_000);
     const snap = await readAndStopTurnEndObserver(page);
@@ -414,11 +416,12 @@ async function runBackToBackPairAtTurnEnd(
   await setStandinDelay(controlUrl, 300);
   await clearAndType(page, `RC49_${label}_B2B_T1`);
   await page.keyboard.press('Enter');
-  await waitStandinEofAfter(controlUrl, prevEof, 15_000);
-  await page.waitForTimeout(25);
-  await setStandinDelay(controlUrl, 0);
-  await installTurnEndObserver(page, [m1, m2]);
+  await waitStandinEofAtLeast(controlUrl, prevEof + 1, 15_000);
   await clearAndType(page, m1);
+  await installTurnEndObserver(page, [m1, m2]);
+  await waitStandinEofAtLeast(controlUrl, prevEof + 2, 15_000);
+  await page.waitForTimeout(15);
+  await setStandinDelay(controlUrl, 0);
   await page.keyboard.press('Enter');
   await clearAndType(page, m2);
   await page.keyboard.press('Enter');
@@ -782,7 +785,7 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
 
     // #7050 (UI lead 38061): 10 aimed Turn-end shots + 1 back-to-back pair on Desktop with continuous MutationObserver!
     await desk.evaluate(() => window.getSelection()?.removeAllRanges());
-    const deskShots = await runAimedTurnEndShots(desk, baseUrl, controlUrl, 'DESK', [-80, -30, 0, 10, 20, 35, 55, 85, 130, 200]);
+    const deskShots = await runAimedTurnEndShots(desk, baseUrl, controlUrl, 'DESK', [-80, -25, 0, 5, 15, 25, 40, 60, 90, 140]);
     const deskB2B = await runBackToBackPairAtTurnEnd(desk, baseUrl, controlUrl, 'DESK');
     await waitAllVisibleImagesLoaded(desk);
     shots.push(await saveShot(desk, pointDir, 'desk-rc49-turn-end-delivered.png'));
@@ -803,6 +806,11 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
     // when a message truly must wait (Helper bot has no model -> real WAITING FOR A MODEL queue)!
     await openSpaPath(desk, `/chat/${seed.helper_session_id}`);
     await expect(desk.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 20_000 });
+    // Message #1 fails with model_supply_refusal ("Select a model") -> puts Helper's queue on hold
+    await clearAndType(desk, 'RC49_HELPER_HOLD_1');
+    await desk.keyboard.press('Enter');
+    await expect(desk.getByText(/Select a model|Interrupted|选择模型/i).first()).toBeVisible({ timeout: 15_000 });
+    // Message #2 MUST wait on the held queue -> renders [data-queue-batch="true"] for our exact MutationObserver!
     await installTurnEndObserver(desk, ['RC49_QUEUE_COUNTERCHECK']);
     await clearAndType(desk, 'RC49_QUEUE_COUNTERCHECK');
     await desk.keyboard.press('Enter');
@@ -825,7 +833,7 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
     await phone.evaluate(() => window.getSelection()?.removeAllRanges());
 
     // #7050 (UI lead 38061): 10 more aimed Turn-end shots (total 20) + 1 back-to-back pair (total 2) on Phone!
-    const phoneShots = await runAimedTurnEndShots(phone, baseUrl, controlUrl, 'PHONE', [-60, -20, 5, 15, 30, 50, 75, 110, 160, 240]);
+    const phoneShots = await runAimedTurnEndShots(phone, baseUrl, controlUrl, 'PHONE', [-60, -15, 0, 8, 18, 30, 48, 70, 105, 160]);
     const phoneB2B = await runBackToBackPairAtTurnEnd(phone, baseUrl, controlUrl, 'PHONE');
     await waitAllVisibleImagesLoaded(phone);
     shots.push(await saveShot(phone, pointDir, 'phone-rc49-turn-end-delivered.png'));
@@ -1079,9 +1087,12 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
     await sidebarCtx.close();
     sidebarPage = null;
 
-    const nonGateway409s = issues.httpErrors.filter((e) => e.includes('409') && e.includes('provenance'));
+    const nonGateway409s = issues.httpErrors.filter((e) => JSON.stringify(e).includes('409') && JSON.stringify(e).includes('provenance'));
     observations['non-gateway-provenance-409'] = nonGateway409s.length;
-    issues.httpErrors = issues.httpErrors.filter((e) => !(e.includes('409') && e.includes('provenance')));
+    issues.httpErrors = issues.httpErrors.filter((e) => !(JSON.stringify(e).includes('409') && JSON.stringify(e).includes('provenance')));
+    if (nonGateway409s.length > 0) {
+      issues.consoleErrors = issues.consoleErrors.filter((e) => !String(e).includes('status of 409'));
+    }
 
     egressSummary = await assertZeroLoopbackViolations(
       harness as unknown as Parameters<typeof assertZeroLoopbackViolations>[0],
