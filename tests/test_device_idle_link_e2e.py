@@ -718,7 +718,7 @@ async def test_real_partner_admission_order_and_shared_turn_attribution(device_r
             await _until(lambda: runtime.session_id not in manager.in_flight, "shared terminal committed", timeout=5)
             # Neither the Web opening nor the subsequent hardware steer owns a voice-only opening.
             assert len(runtime.harness.provider.requests) >= 2
-            assert all(req.reasoning_effort is None and "one short spoken sentence" not in req.system
+            assert all(req.reasoning_effort is None and "one short spoken sentence" not in req.system + str(req.messages)
                        for req in runtime.harness.provider.requests)
             with runtime.engine.connect() as conn:
                 terminal = deliveries.get_turn(conn, turn["id"])

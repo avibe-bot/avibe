@@ -107,6 +107,50 @@ def user_texts(request):
     return [message.content[0].text for message in request.messages if isinstance(message, UserMessage)]
 
 
+@pytest.mark.parametrize("case", [
+    "lower", "twice", "same", "alias", "web", "continuable", "delta", "overflow",
+    "partial", "tool", "text", "thinking", "refusal", "status", "quota", "terminal",
+])
+async def test_rejected_opening_only_falls_back_before_output_and_only_once(case):
+    from core.agent_core.ai.provider import Refusal
+    from tests.agent_core.fakes import SELECTION
+
+    error = ProviderError("invalid_request", "unsupported reasoning effort", False, status=400)
+    failure = {
+        "continuable": replace(error, continuable=True),
+        "overflow": replace(error, oversized_bytes=500),
+        "partial": replace(error, partial=assistant("part")),
+        "tool": replace(error, partial=assistant("", calls=[ToolCallBlock("tool", "echo")])),
+        "thinking": replace(error, after_thinking=True),
+        "refusal": replace(error, refusal=Refusal("opaque_refused")),
+        "status": replace(error, status=403),
+        "quota": ProviderError("rate_limit", "limited", False, status=429),
+        "terminal": replace(error, pending_input_retry=True),
+    }.get(case, error)
+    start = [TextDelta(0, "already visible")] if case == "text" else []
+    if case == "delta":
+        start = [ThinkingDelta(0, "thinking")]
+    provider = ScriptedProvider([[*start, failure], [error] if case == "twice" else [Done(assistant("ok"))]])
+    endpoint = SELECTION.endpoint if case == "alias" else replace(SELECTION.endpoint, protocol="openai_responses")
+    model = replace(SELECTION, endpoint=endpoint, capabilities=replace(
+        SELECTION.capabilities, supports_reasoning=True, reasoning_efforts=("minimal", "medium"),
+    ))
+    plain = "minimal" if case == "same" else "medium"
+    agent = make_agent(provider, system="ordinary", reasoning_effort=plain)
+    agent.models = FakeModelRouter(provider, (model,))
+    row = input_row("request", "question")
+    if case != "web":
+        row = replace(row, opening_request=lambda req, caps: replace(req, reasoning_effort="minimal", system="spoken"))
+    events = [event async for event in agent.run(row, turn_id="test")]
+    expected = [("ordinary", "medium")] if case == "web" else [("spoken", "minimal")]
+    if case in ("lower", "twice"):
+        expected.append(("ordinary", "medium"))
+    assert [(r.system, r.reasoning_effort) for r in provider.requests] == expected
+    assert all(user_texts(r) == ["question"] for r in provider.requests)
+    assert not agent._refuses_effort
+    assert events[-1].reason == ("completed" if case == "lower" else "error")
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 async def test_opening_is_bound_to_the_sole_input_and_consumed_before_retry(mixed):
     async def drop(request, cancel):

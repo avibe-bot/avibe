@@ -367,11 +367,18 @@ def _spoken_opening(request: ModelRequest, capabilities: ModelCapabilities) -> M
     # Take only a ranked value from the actual hop; provider presets and unknown tiers aren't portable defaults.
     if capabilities.supports_reasoning is not False:
         effort = next((level for level in REASONING_EFFORT_VOCABULARY if level in capabilities.reasoning_efforts), effort)
-    return replace(request, reasoning_effort=effort, system=request.system + (
-        "\n\nFor this voice question, use tools to check relevant records before reporting task or project status. "
+    # A separate host block on the detached question preserves the system, tools and every
+    # previous message byte. Never append instructions to a tool result or invent a user row.
+    if not request.messages or not isinstance(request.messages[-1], UserMessage):
+        return request
+    current = request.messages[-1]
+    hint = text_block(
+        "[Harness: For this voice question, use tools to check relevant records before reporting task or project status. "
         "When possible, send the entire verified answer in one short spoken sentence in the user's language. "
-        "Skip progress chatter; never omit necessary details or guess."
-    ))
+        "Skip progress chatter; never omit necessary details or guess.]"
+    )
+    last = replace(current, content=(*current.content, hint))
+    return replace(request, reasoning_effort=effort, messages=(*request.messages[:-1], last))
 
 
 class VibeyAgent(BaseAgent):

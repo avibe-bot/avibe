@@ -32,12 +32,13 @@ from vibe import voicebox_settings
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")]
 
 
-@pytest.mark.parametrize("question,record,answer,lowest", [
-    ("看我今天的 todo？", "today.md", "今天要把分镜发给小林。", "minimal"),
-    ("视频剪得怎么样了？", "editing.md", "视频粗剪已完成，字幕还没校对。", "none"),
-    ("有没有什么等我的？", "pending.md", "小林在等你确认周五的录音时间。", "low"),
+@pytest.mark.parametrize("question,record,answer,lowest,rejected", [
+    ("看我今天的 todo？", "today.md", "今天要把分镜发给小林。", "minimal", False),
+    ("视频剪得怎么样了？", "editing.md", "视频粗剪已完成，字幕还没校对。", "none", False),
+    ("有没有什么等我的？", "pending.md", "小林在等你确认周五的录音时间。", "low", False),
+    ("看我今天的 todo？", "today.md", "今天要把分镜发给小林。", "minimal", True),
 ])
-async def test_hardware_opening_wire_and_tool_continuation(device_runtime, monkeypatch, question, record, answer, lowest):
+async def test_hardware_opening_wire_and_tool_continuation(device_runtime, monkeypatch, question, record, answer, lowest, rejected):
     """Script the model and speech providers, not admission, read, publication or playback."""
     from tests import test_device_session_e2e as fixture
 
@@ -47,7 +48,8 @@ async def test_hardware_opening_wire_and_tool_continuation(device_runtime, monke
         bots.store.update("main", model="test-model", reasoning_effort="high")
     harness = runtime.harness
     harness.controller.hub_protocol = "openai_responses"
-    harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("high", lowest, "medium"))
+    menu = ("minimal", "low", "medium", "high") if rejected else ("high", lowest, "medium")
+    harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=menu)
     # Use the real adapter for the lookup. Only the command boundary around message.send is fake.
     harness.tools[0] = ReadTool()
     source = runtime.home / record
@@ -65,21 +67,31 @@ async def test_hardware_opening_wire_and_tool_continuation(device_runtime, monke
         return terminal(*args)
 
     payloads = []
+    handle = harness.agent.handle_message
+
+    async def dispatch(request):
+        # The managed controller fixture normally dispatches an unset effort. Give this call an
+        # explicit ordinary setting, distinct from the saved high read by the next tool round.
+        request.vibe_agent_reasoning_effort = "medium"
+        await handle(request)
 
     async def gateway(request):
         assert request.url.path == "/vibey/v1/responses"
         payloads.append(json.loads(request.content))
-        if len(payloads) == 1:
+        if rejected and len(payloads) == 1:
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": "Unsupported reasoning effort"}})
+        attempt = len(payloads) - int(rejected)
+        if attempt == 1:
             times["first_output"] = perf_counter()
             return _call("read", {"path": str(source)})
-        if len(payloads) == 2:
+        if attempt == 2:
             evidence = payloads[-1]["input"][-1]["output"]
             assert evidence == answer
             # Model the tool task outlasting the handoff. The measured total includes this barrier.
             await runtime.release.wait()
             times["answer"] = perf_counter()
             return _call("bash", {"message": evidence})
-        assert len(payloads) == 3
+        assert attempt == 3
         return _stream(
             {"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1"}},
             {"type": "response.output_text.delta", "output_index": 0, "delta": "<silent>Completed.</silent>"},
@@ -87,6 +99,7 @@ async def test_hardware_opening_wire_and_tool_continuation(device_runtime, monke
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway), trust_env=False) as transport:
         with monkeypatch.context() as scoped:
+            scoped.setattr(harness.agent, "handle_message", dispatch)
             scoped.setattr(owner.wakes, "submit", admitted)
             scoped.setattr(owner, "after_terminal", committed)
             scoped.setattr(harness.agent, "_providers", registry_providers(media_loader=None, client=transport))
@@ -104,13 +117,20 @@ async def test_hardware_opening_wire_and_tool_continuation(device_runtime, monke
         ).order_by(messages.c.created_at)).all()
     assert [(r.type, r.content_text) for r in rows] == [("user", question), ("result", answer)]
     assert settled == {rows[-1].id: hashlib.sha256(answer.encode()).hexdigest()}
-    assert [p.get("reasoning", {}).get("effort") for p in payloads] == [lowest, "high", "high"]
+    assert [p.get("reasoning", {}).get("effort") for p in payloads] == [lowest, *(["medium"] if rejected else []), "high", "high"]
     assert all(p["model"] == "test-model" for p in payloads)
     assert question in json.dumps(payloads[0]["input"], ensure_ascii=False)
-    assert ["one short spoken sentence" in json.dumps(p) for p in payloads] == [True, False, False]
-    assert payloads[0]["tools"] == payloads[1]["tools"] == payloads[2]["tools"]
+    assert ["one short spoken sentence" in json.dumps(p) for p in payloads] == [True] + [False] * (len(payloads) - 1)
+    assert payloads[0].get("instructions") == payloads[1].get("instructions")
+    assert payloads[0]["input"][:-1] == payloads[1]["input"][:len(payloads[0]["input"]) - 1]
+    user = payloads[0]["input"][-1]
+    assert user["role"] == "user" and any(question in block["text"] for block in user["content"][:-1])
+    assert "one short spoken sentence" in user["content"][-1]["text"]
+    if rejected:
+        assert payloads[1]["input"][-1] == {**user, "content": user["content"][:-1]}
+    assert all(p["tools"] == payloads[0]["tools"] for p in payloads[1:])
     assert {tool.get("name") for tool in payloads[0]["tools"]} >= {"read", "bash"}
-    assert answer in json.dumps(payloads[1]["input"], ensure_ascii=False)
+    assert answer in json.dumps(payloads[-2]["input"], ensure_ascii=False)
     await _next_web_turn(runtime, question, answer)
 
 
@@ -139,7 +159,7 @@ async def _next_web_turn(runtime, question, answer):
     # This controller double supplies no explicit dispatch effort; Session following reads the Bot's high.
     assert web.reasoning_effort is None and done.reasoning_effort == "high"
     assert "one short spoken sentence" not in web.system + done.system
-    assert "one short spoken sentence" not in str(web.messages)
+    assert "one short spoken sentence" not in str(web.messages + done.messages)
     assert answer in str(web.messages) and question in str(web.messages) and "Web follow-up" in str(web.messages)
 
 
@@ -215,8 +235,9 @@ async def test_complete_while_listening_uses_silent_recovery_without_second_offe
             assert len(_pending_window(runtime)["requests"][rid]["settled"]) == 1
             assert runtime.speech_texts == ["I'll ask Vibey to handle it.", SHORT]
             first, *rest = runtime.harness.provider.requests
-            assert first.reasoning_effort is None and "one short spoken sentence" in first.system
-            assert all("one short spoken sentence" not in req.system for req in rest)
+            assert first.reasoning_effort is None and "one short spoken sentence" in str(first.messages)
+            assert "one short spoken sentence" not in first.system
+            assert all("one short spoken sentence" not in str(req.messages) + req.system for req in rest)
         async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as another:
             await idle_hello(another, 0)
             await no_wire(another)

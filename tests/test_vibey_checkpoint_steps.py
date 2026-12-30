@@ -56,13 +56,52 @@ def mind_edit(tmp_path):
     })
 
 
-async def interrupt(harness, boundary):
+async def interrupt(harness, boundary, *, opening=False):
     await _turn(harness, tokens(23_700))
     request = harness.request(tokens(26_500))
+    if opening:
+        request.vibe_agent_reasoning_effort = request.vibe_agent_inherited_reasoning_effort = "high"
     task = asyncio.create_task(harness.agent.handle_message(request))
     await boundary.stop(harness, request, task)
     assert not any(row.kind == "compaction" for row in await harness.context_rows())
     return request
+
+
+async def test_request_local_effort_does_not_fork_a_saved_checkpoint(engine, session, tmp_path, monkeypatch):
+    from core.agent_core.agent.loop import Agent
+    from modules.agents.vibey.agent import _spoken_opening
+
+    boundary = Barrier()
+    harness = setup_checkpoint(engine, tmp_path, [Done(assistant("", calls=[mind_edit(tmp_path)]))], boundary.stream)
+    harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("low", "high"))
+    original = Agent.run
+    injected = []
+
+    def run(self, row, **kwargs):
+        if injected:
+            row = replace(row, opening_request=_spoken_opening)
+        injected.append(row.message_id)
+        return original(self, row, **kwargs)
+
+    # Drive a real SQLite checkpoint, stopping after its tool result but before its next response.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Agent, "run", run)
+        await interrupt(harness, boundary, opening=True)
+    assert len(injected) == 2
+    interrupted = harness.provider.requests[-1]
+    assert interrupted.reasoning_effort == "high" and "one short spoken sentence" not in str(interrupted.messages)
+    assert await harness.agent._transcript.checkpoint_work(SESSION) is not None
+    harness.new_agent()
+    harness.provider.scripts.extend([[Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    normal = harness.request("later input")
+    normal.vibe_agent_reasoning_effort = normal.vibe_agent_inherited_reasoning_effort = "high"
+    await harness.agent.handle_message(normal)
+    resumed, chat = harness.provider.requests[-2:]
+    assert resumed.messages == interrupted.messages
+    assert resumed.reasoning_effort == chat.reasoning_effort == "high"
+    assert "later input" in str(chat.messages) and "one short spoken sentence" not in str(chat.messages)
+    assert await harness.agent._transcript.checkpoint_work(SESSION) is None
+    assert _texts(harness, "result") == ["noted", "answered"]
 
 
 @pytest.mark.parametrize("repair", [False, True])

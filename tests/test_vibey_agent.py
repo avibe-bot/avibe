@@ -3370,6 +3370,32 @@ _FOLLOWED = {
 }
 
 
+def test_voice_suffix_keeps_the_shared_prefix_and_actual_effort_cache_diagnostics():
+    from dataclasses import replace
+
+    from core.agent_core.ai.provider import ModelCapabilities
+    from core.agent_core.harness.cache_metrics import CacheTracker
+    from core.agent_core.messages import Usage
+    from modules.agents.vibey.agent import _spoken_opening
+    from tests.agent_core.agent.test_cache_metrics import request
+    from tests.agent_core.fakes import assistant, user
+
+    base = replace(request(), reasoning_effort="high")
+    voice = replace(base, messages=(*base.messages, assistant("previous"), user("check status")))
+    rendered = _spoken_opening(voice, ModelCapabilities(supports_reasoning=True, reasoning_efforts=("high", "low")))
+    web = replace(voice, messages=(*voice.messages, assistant("done"), user("next")))
+    assert base.system == rendered.system == web.system
+    assert rendered.tools == web.tools and rendered.messages[:-1] == base.messages + (assistant("previous"),)
+    assert "one short spoken sentence" not in str(web.messages)
+    tracker = CacheTracker()
+    for i, req in enumerate((base, rendered, web)):
+        record = tracker.begin(req, (), now=100+i)
+        if i:
+            assert [item["kind"] for item in record["causes"]] == ["route_changed"]
+            assert record["expected_read"] == 0
+        tracker.finish(record, replace(assistant(), usage=Usage(input_tokens=100)), rows=())
+
+
 @pytest.mark.parametrize("reasoning,menu,expected", [
     (True, ("high", "low", "medium"), "low"),
     (True, ("high", "none", "low"), "none"),
@@ -3383,12 +3409,15 @@ def test_spoken_opening_only_ranks_the_declared_hop(reasoning, menu, expected):
     from modules.agents.vibey.agent import _spoken_opening
     from tests.agent_core.fakes import ENDPOINT
 
-    original = ModelRequest(endpoint=ENDPOINT, system="keep", messages=(), tools=(), max_tokens=2048, reasoning_effort="high")
+    original = ModelRequest(endpoint=ENDPOINT, system="keep", messages=(UserMessage((text("exact"),)),),
+                            tools=(), max_tokens=2048, reasoning_effort="high")
     limits = ModelCapabilities(supports_reasoning=reasoning, reasoning_efforts=menu)
     prepared = _spoken_opening(original, limits)
     assert prepared.reasoning_effort == expected
     assert original.system == "keep" and original.reasoning_effort == "high"
-    assert prepared.system.startswith("keep") and "one short spoken sentence" in prepared.system
+    assert prepared.system == original.system and len(prepared.messages) == len(original.messages) == 1
+    assert prepared.messages[0].content[:-1] == original.messages[0].content == (text("exact"),)
+    assert "one short spoken sentence" in prepared.messages[0].content[-1].text
 
 
 async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, session, tmp_path, published):
