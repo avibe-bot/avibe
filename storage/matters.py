@@ -553,14 +553,29 @@ def user_is_awaited(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> boo
     return bool(_his_to_answer(conn, waits))
 
 
+def _his_words(conn: Connection, wait: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """What the person for whom this wait was written has said since in the room of its message, the oldest first. An emoji is no
+    word. What he says in a topic is remembered under the partner's own id too, and was not said in the main chat. And a member's
+    "yes" is not the owner's, wherever it stands."""
+    from storage.message_deliveries import admitted_authority
+
+    rows = conn.execute(sql(
+        "SELECT h.id, coalesce(h.delivered_at, h.created_at) AS heard_at, coalesce(kept.metadata_json, h.metadata_json) AS metadata_json "
+        "FROM agent_messages a CROSS JOIN messages said ON said.id = a.room_message_id "
+        "CROSS JOIN messages h ON h.session_id = said.session_id AND h.type = 'user' AND h.created_at > said.created_at LEFT JOIN messages kept ON kept.id = :heard || h.id "
+        "WHERE a.number = :n AND h.id NOT LIKE :heard || '%' AND json_extract(h.metadata_json, '$.reaction') IS NOT 1 ORDER BY h.created_at, h.id"),
+        {"n": wait["on_number"], "heard": TOPIC_INPUT}).mappings().all()
+    return [row for row in rows if _same_person(wait["authority_json"], _json(admitted_authority(dict(row))))]
+
+
 def _his_to_answer(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> dict[int, tuple[str, str]]:
     """The messages, by number, that wait for his answer: the room and the row of each. Once he has written in that room after
     the message, it does not count: the wait stands, but he may have said it in plain words, and the Session forgot to drop it.
     Then nobody would ever be told again that it rests."""
+    open_ones = [wait["on_number"] for wait in waits if wait["on_number"] and not _his_words(conn, wait)]
     return {number: (room, row_id) for number, room, row_id in conn.execute(sql(
-        "SELECT n.value, said.session_id, said.id FROM json_each(:numbers) n CROSS JOIN agent_messages a ON a.number = n.value CROSS JOIN messages said ON said.id = a.room_message_id "
-        "WHERE NOT EXISTS (SELECT 1 FROM messages his WHERE his.session_id = said.session_id AND his.type = 'user' AND his.created_at > said.created_at)"),
-        {"numbers": json.dumps([wait["on_number"] for wait in waits if wait["on_number"]])})}
+        "SELECT n.value, said.session_id, said.id FROM json_each(:numbers) n CROSS JOIN agent_messages a ON a.number = n.value CROSS JOIN messages said ON said.id = a.room_message_id"),
+        {"numbers": json.dumps(open_ones)})}
 
 
 def waits_on_the_page(conn: Connection, session_id: str) -> list[dict[str, Any]]:
@@ -579,15 +594,11 @@ def waits_on_the_page(conn: Connection, session_id: str) -> list[dict[str, Any]]
     return found
 
 
-#: Waits for the user's answer that stand although he has written in that room since they were written, and the Turn that took
-#: his words in has ended. Whether it was asked already is what the input that asked says, so a wait written anew counts anew.
-HE_WROTE_SINCE = (
-    "SELECT w.session_id, w.key, w.name, w.address, w.written_at, w.authority_json FROM session_waits w "
-    "CROSS JOIN agent_messages a ON a.number = w.on_number CROSS JOIN messages said ON said.id = a.room_message_id "
-    "CROSS JOIN messages his ON his.id = (SELECT h.id FROM messages h WHERE h.session_id = said.session_id AND h.type = 'user' AND h.created_at > said.created_at "
-    " AND coalesce(h.delivered_at, h.created_at) > w.written_at ORDER BY h.created_at LIMIT 1) "
-    "WHERE w.on_number IS NOT NULL AND w.came_with IS NULL AND w.heard IS NULL AND coalesce(his.delivered_at, his.created_at) <= :rested "
-    "AND NOT EXISTS (SELECT 1 FROM message_deliveries d CROSS JOIN session_turns t ON t.id = d.turn_id WHERE d.message_id IN (his.id, :heard || his.id) AND t.state <> 'terminal') "
+#: Waits for the user's answer that stand, of Sessions that are there, and that were not asked about. Whether one was is what the
+#: input that asked says, so a wait written anew counts anew.
+WAITS_FOR_HIM = (
+    "SELECT w.* FROM session_waits w CROSS JOIN agent_sessions s ON s.id = w.session_id LEFT JOIN agents a ON a.id = s.agent_id "
+    f"WHERE w.on_number IS NOT NULL AND w.came_with IS NULL AND w.heard IS NULL AND {_THERE} "
     "AND NOT EXISTS (SELECT 1 FROM matter_news n CROSS JOIN json_each(n.facts_json, '$.waits') e WHERE n.session_id = w.session_id "
     " AND json_extract(e.value, '$.key') = w.key AND json_extract(e.value, '$.since') = w.written_at) "
     "AND NOT EXISTS (SELECT 1 FROM agent_runs r CROSS JOIN json_each(r.metadata_json, '$.matter.waits') e WHERE r.source_kind = 'callback' AND r.session_id = w.session_id "
@@ -596,7 +607,16 @@ HE_WROTE_SINCE = (
 
 
 def he_wrote_since(conn: Connection, now: datetime) -> list[dict[str, Any]]:
-    return [dict(row) for row in conn.execute(sql(HE_WROTE_SINCE), {"rested": (now - HIS_REST).isoformat()[:19], "heard": TOPIC_INPUT}).mappings()]
+    """Those where he has written since they were, an hour ago or more, and every Turn that took such words in has done its work.
+    One that he stopped, or that failed, is no reason to go on: nobody is asked then."""
+    due, rested = [], (now - HIS_REST).isoformat()[:19]
+    for wait in conn.execute(sql(WAITS_FOR_HIM)).mappings().all():
+        words = [row for row in _his_words(conn, wait) if row["heard_at"] > wait["written_at"]]
+        if words and words[0]["heard_at"] <= rested and all(conn.execute(sql(
+                "SELECT 1 FROM message_deliveries d CROSS JOIN session_turns t ON t.id = d.turn_id WHERE d.message_id IN (:id, :heard || :id) "
+                "AND t.state = 'terminal' AND t.terminal_outcome = 'completed'"), {"id": row["id"], "heard": TOPIC_INPUT}).first() for row in words):
+            due.append(dict(wait))
+    return due
 
 
 def ask_whether_it_came(conn: Connection, session_id: str, now: datetime) -> None:

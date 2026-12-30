@@ -63,8 +63,8 @@ async def test_his_quote_brings_them_and_other_words_do_not(talk, here, turn):  
     assert (await takes(engine, wakes[-1], 'turn_more'))[0] == []
 
 
-@pytest.mark.parametrize('answers', ['with a quote', 'in plain words'])
-async def test_that_it_waits_for_him_stands_on_its_page_until_he_has_written(talk, here, turn, answers):  # noqa: F811
+@pytest.mark.parametrize('answers', ['with a quote', 'in plain words', 'elsewhere', 'a member does'])
+async def test_that_it_waits_for_him_stands_on_its_page_until_he_has_written(talk, here, turn, answers, management_http):  # noqa: F811
     """In plain words the wait itself stands on, and the page would go on saying that it waits for him."""
     engine, owner, _wakes = talk
     row, ref = await _one(talk, here, turn)
@@ -76,13 +76,15 @@ async def test_that_it_waits_for_him_stands_on_its_page_until_he_has_written(tal
 
     [seen] = page_of()
     assert seen.pop('since') and seen == {'name': 'cards', 'message': 'merge it, see', 'answer': {'session_id': here, 'message_id': row['id']}}
-    _say(owner, here, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if answers == 'with a quote' else {}))
+    who, where = management_http('member') if answers == 'a member does' else owner, create(owner) if answers == 'elsewhere' else here
+    _say(who, where, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if answers == 'with a quote' else {}))
     await takes(engine, _wakes[-1], 'turn_yes')
-    assert page_of() == []
+    assert len(page_of()) == (answers in ('elsewhere', 'a member does'))
 
 
-@pytest.mark.parametrize('case', ['forgotten', 'too early', 'he wrote nothing', 'he wrote elsewhere', 'still at it', 'waits anew', 'dropped', 'with a quote'])
-async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, here, turn, case, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('case', ['forgotten', 'forgotten, and a member wrote first', 'too early', 'he wrote nothing', 'he wrote elsewhere', 'a member wrote', 'an emoji', 'still at it', 'still at what he said last',
+                                  'he stopped it', 'it failed', 'waits anew', 'dropped', 'with a quote', 'the partner is away'])
+async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, here, turn, case, monkeypatch, management_http):  # noqa: F811
     from core.agent_input import harness_source
     from core.handlers.matter_news import MatterNews
     from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
@@ -112,18 +114,30 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
             return [(run['prompt'], harness_source({'task_trigger_kind': 'agent_run', 'source_kind': run['source_kind'], 'source_actor': run['source_actor'], **json.loads(run['metadata_json'])}))
                     for run in conn.exec_driver_sql("SELECT * FROM agent_runs WHERE source_actor = 'matter' ORDER BY created_at").mappings()]
 
-    if case != 'he wrote nothing':
+    if 'member' in case:
+        _say(management_http('member'), here, 'Yes, do it', 'theirs')
+        await takes(engine, wakes[-1], 'turn_theirs')
+    if case not in ('he wrote nothing', 'a member wrote'):
         _say(owner, create(owner) if case == 'he wrote elsewhere' else here, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if case == 'with a quote' else {}))
         await takes(engine, wakes[-1], 'turn_yes')
-    if case == 'still at it':
-        with engine.begin() as conn:
-            conn.exec_driver_sql("UPDATE session_turns SET state = 'active', terminal_at = NULL, terminal_outcome = NULL WHERE id = 'turn_yes'")
+    if case == 'still at what he said last':
+        _say(owner, here, 'And this', 'and')
+        await takes(engine, wakes[-1], 'turn_and')
+    ends = {'still at it': ('turn_yes', 'active', None), 'still at what he said last': ('turn_and', 'active', None), 'he stopped it': ('turn_yes', 'terminal', 'canceled'), 'it failed': ('turn_yes', 'terminal', 'failed')}
+    with engine.begin() as conn:
+        if case in ends:
+            tid, state, outcome = ends[case]
+            conn.exec_driver_sql("UPDATE session_turns SET state = ?, terminal_at = CASE WHEN ? = 'active' THEN NULL ELSE terminal_at END, terminal_outcome = ? WHERE id = ?", (state, state, outcome, tid))
+        elif case == 'an emoji':
+            conn.exec_driver_sql("UPDATE messages SET metadata_json = json_set(metadata_json, '$.reaction', json('true')) WHERE type = 'user' AND content_text = 'Yes, do it'")
+        elif case == 'the partner is away':
+            conn.exec_driver_sql("UPDATE agent_sessions SET status = 'archived' WHERE id = ?", (PERSON,))
     if case in ('waits anew', 'dropped'):
         with engine.begin() as conn:
             for name in ('cards', 'voice'):
                 matters.wait(conn, PERSON, name, None if case == 'dropped' else {'after': ref, 'message': 'he only said later'}, datetime.now(timezone.utc))
     later(minutes=59 if case == 'too early' else 61)
-    if case != 'forgotten':
+    if not case.startswith('forgotten'):
         assert await asked() == []
         return
     with engine.begin() as conn:
@@ -141,12 +155,19 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
     assert await asked() == once
 
 
-def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
-    with talk[0].connect() as conn:
-        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + matters.HE_WROTE_SINCE.replace(':rested', "'x'").replace(':heard', "'x'"))]
-    assert not [step for step in plan if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN n') and ' e VIRTUAL TABLE' not in step], plan
-    assert any('ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in step for step in plan), plan
-    assert any('ix_agent_runs_source_session (source_kind=? AND session_id=? AND source_actor=?)' in step for step in plan), plan
+async def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
+    from sqlalchemy import event
+
+    engine, asked = talk[0], []
+    with engine.begin() as conn:
+        event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, parameters, *_: asked.append((statement, parameters)))
+        matters.he_wrote_since(conn, datetime.now(timezone.utc))
+        matters._his_words(conn, {'on_number': 1, 'authority_json': None})
+        plans = [[row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)] for statement, parameters in list(asked)]
+    waiting, words = plans
+    assert not [step for step in waiting + words if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN n') and ' e VIRTUAL TABLE' not in step], plans
+    assert any('ix_agent_runs_source_session (source_kind=? AND session_id=? AND source_actor=?)' in step for step in waiting), waiting
+    assert any('ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in step for step in words), words
 
 
 async def test_his_press_brings_them_once(talk, here, turn):  # noqa: F811
