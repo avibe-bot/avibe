@@ -91,6 +91,19 @@ TurnMode = Literal["direct", "hub"]
 _TURN_MODE_WRITER = OrderedWorker("model-hub-turn-mode")
 
 
+def _replayed_reasoning(source: ModelHubSourceConfig) -> Literal["part", "parts"] | None:
+    """How a Responses key gets its own clear thoughts back: as its vendor declares, a relay as a list.
+
+    A relay passes on what the model behind it said. DeepSeek and GLM return their thoughts
+    as ``reasoning_text`` and can refuse the next step of a tool loop without them. Nothing is
+    sent to a relay that returned none, and never another Source's or model's thoughts.
+    """
+    declared = responses_reasoning_shape(source.vendor, source.base_url)
+    if declared:
+        return declared
+    return "parts" if HopOrigin.classify_source(source.kind, source.vendor, source.base_url) == "relay_key" else None
+
+
 def _log_turn_mode_failure(stamp: Future[None]) -> None:
     if stamp.cancelled():
         return
@@ -1526,7 +1539,7 @@ class ModelHubRuntimeRouter:
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
             developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
             responses_reasoning=(
-                responses_reasoning_shape(source.vendor, source.base_url)
+                _replayed_reasoning(source)
                 if backend == "vibey" and source.kind == "api_key" and source.protocol == "openai_responses" else None
             ),
             supports_images=(

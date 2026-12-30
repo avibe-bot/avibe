@@ -8332,16 +8332,17 @@ _OPENAI = ("gpt-5", "o4-mini", "claude-sonnet-4-5")
     ("speaks", "listed", "stored_key", "listing_gated", "expected_protocol"),
     [
         # A relay speaking every format is named by the family most of its
-        # models are native to; a mixed list keeps the form's Chat default.
-        (_ALL_FORMATS, _MIXED, "relay-live-key", True, "openai_chat"),
+        # models are native to; a mixed list is served on Responses.
+        (_ALL_FORMATS, _MIXED, "relay-live-key", True, "openai_responses"),
         (_ALL_FORMATS, _CLAUDE, "relay-live-key", True, "anthropic"),
         (_ALL_FORMATS, _OPENAI, "relay-live-key", True, "openai_responses"),
         # The native format is named only where the relay answered on it.
-        (("openai_responses", "openai_chat"), _CLAUDE, "relay-live-key", True, "openai_chat"),
+        (("openai_responses", "openai_chat"), _CLAUDE, "relay-live-key", True, "openai_responses"),
+        (("anthropic", "openai_chat"), _MIXED, "relay-live-key", True, "openai_chat"),
         (("openai_chat",), _CLAUDE, "relay-live-key", True, "openai_chat"),
         (("anthropic",), _MIXED, "relay-live-key", True, "anthropic"),
-        # Two formats without Chat Completions name neither.
-        (("anthropic", "openai_responses"), _MIXED, "relay-live-key", True, None),
+        # Responses is enough on its own, as Chat Completions is.
+        (("anthropic", "openai_responses"), _MIXED, "relay-live-key", True, "openai_responses"),
         # A listing published to anyone attests to no key.
         (_ALL_FORMATS, _MIXED, "relay-live-key", False, None),
         (_ALL_FORMATS, _MIXED, "relay-wrong-key", True, None),
