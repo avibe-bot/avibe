@@ -8024,7 +8024,7 @@ def make_session_cookie(
         _SESSION_BROWSER_ID_KEY: secrets.token_urlsafe(24),
         _SESSION_AUTHORIZATION_REFERENCE_KEY: reference,
     }
-    cookie = _encode_session_cookie(cloud.session_secret, payload)
+    cookie = _encode_session_cookie(cloud.signing_secret, payload)
     register_device_session(config, payload, validated_claims, device_headers or {}, fresh=True,
                             account_session_ref=account_session_ref, account_enroll_before=account_enroll_before,
                             previous=previous, owner_signed_out=owner_signed_out)
@@ -8261,8 +8261,8 @@ def parse_session_identity(
     if not cloud.session_secret:
         return None
     payload_text, signature = cookie_value.rsplit(".", 1)
-    expected = _session_signature(cloud.session_secret, payload_text)
-    if not hmac.compare_digest(signature, expected):
+    if not any(hmac.compare_digest(signature, _session_signature(secret, payload_text))
+               for secret in cloud.session_verifiers(time.time())):
         return None
     try:
         payload = json.loads(urllib.parse.unquote(payload_text))
@@ -9152,7 +9152,7 @@ def renew_session_cookie(
     from storage.device_registry import touch
 
     touch(browser_session_id, current, expires_at)
-    return _encode_session_cookie(cloud.session_secret, identity)
+    return _encode_session_cookie(cloud.signing_secret, identity)
 
 
 def parse_session_cookie(config: V2Config, cookie_value: str | None) -> dict[str, Any] | None:
