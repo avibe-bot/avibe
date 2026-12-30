@@ -844,6 +844,39 @@ describe('ChatPage optimistic send', () => {
     expect(inChat()).toHaveLength(0);
   });
 
+  // The queue no longer lists it once the Turn has it, and its Message comes only when the Agent has begun.
+  it.each(['message', 'read'])('keeps such a message in its place until the chat shows it (%s), also on a page that did not send it', async (by) => {
+    await openChat();
+    const queued = message('d1', 'one more thing', { type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [queued] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    const inChat = () => rowsOf('one more thing').filter((row) => row !== null);
+    expect(inChat()).toHaveLength(1);
+    const place = inChat()[0];
+
+    const tail = deferred<unknown>();
+    mocks.api.listSessionMessages.mockReturnValue(tail.promise);
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(inChat()).toEqual([place]);
+
+    const taken = message('d1', 'one more thing', { type: 'user', author: 'user', source: 'user' });
+    if (by === 'message') act(() => mocks.events!.onMessageNew(taken));
+    else await act(async () => tail.resolve({ messages: [message('m1', 'earlier answer'), taken], next_before_id: null }));
+    expect(inChat()).toHaveLength(1);
+  });
+
+  it('lets such a message go when the chat turns out not to have it', async () => {
+    await openChat();
+    const queued = message('d1', 'one more thing', { type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [queued] });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    mocks.api.listSessionMessages.mockResolvedValue({ messages: [message('m1', 'earlier answer')], next_before_id: null });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    await waitFor(() => expect(screen.queryByText('one more thing')).toBeNull());
+  });
+
   it('leaves a Turn alone that started before the answer said that the message waits', async () => {
     await openChat();
     const { post, result } = send('while nobody is there');

@@ -17265,7 +17265,7 @@ def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     rows = message_deliveries.list_queued(conn, queue_of(conn, session_id), include_steering=True)
     visible = [row for row in rows if _queue_item_for_context(conn, session_id, row, context)]
     visible = message_deliveries.public_delivery_payloads(visible, conn, context)
-    attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved"])
+    attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved" or row.get("next_turn")])
     return visible
 
 

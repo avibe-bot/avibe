@@ -1530,6 +1530,14 @@ export const ChatPage: React.FC = () => {
     () => (!historicalWindow && queue.some(isWaitingRow) ? queue.filter(isWaitingRow) : EMPTY_QUEUE_ROWS),
     [historicalWindow, queue],
   );
+  // Those of them a Turn has taken: the queue no longer lists them, and the transcript shows them only once a
+  // read of it begun after that lands (or their Message comes). Until then they stay where they stand.
+  const [takenRows, setTakenRows] = useState<{ row: WorkbenchMessage; afterTranscriptRead: number }[]>([]);
+  const standingRows = useMemo(() => {
+    if (historicalWindow || takenRows.length === 0) return waitingRows;
+    const listed = new Set(queue.map((row) => row.id));
+    return [...waitingRows, ...takenRows.filter(({ row }) => !listed.has(row.id)).map(({ row }) => row)];
+  }, [historicalWindow, queue, takenRows, waitingRows]);
   const [resendingIds, setResendingIds] = useState<ReadonlySet<string>>(() => new Set());
   const resendingRef = useRef(new Set<string>());
   const unconfirmedRows = useMemo(
@@ -1723,7 +1731,7 @@ export const ChatPage: React.FC = () => {
     add: addPendingSend,
     move: movePendingSend,
     settle: settlePendingSend,
-  } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || steerSetting, waiting: waitingRows });
+  } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || steerSetting, waiting: standingRows });
   // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
   // come from the strip's rows, which already leave out what the transcript shows.
   const sendingRows = useMemo(() => stripRows.filter(isSendingRow), [stripRows]);
@@ -1774,6 +1782,11 @@ export const ChatPage: React.FC = () => {
         queuedSendsRef.current.delete(clientId);
         settlePendingSend(clientId);
       }
+      setTakenRows((taken) => (
+        taken.some((entry) => generation > entry.afterTranscriptRead)
+          ? taken.filter((entry) => generation <= entry.afterTranscriptRead)
+          : taken
+      ));
       return true;
     };
   }, [releaseChatSnapshot, settlePendingSend]);
@@ -2196,7 +2209,13 @@ export const ChatPage: React.FC = () => {
       if (sessionId !== sessionIdRef.current) return null; // switched chats mid-fetch
       if (!claimQueueSnapshot()) return null;
       const queued = res.queued ?? [];
+      const taken = queueRowsRef.current.filter((row) => isWaitingRow(row) && !queued.some((item) => item.id === row.id));
       setQueue(queued);
+      if (taken.length > 0) {
+        const afterTranscriptRead = transcriptReadGenerationRef.current;
+        setTakenRows((before) => [...before, ...taken.map((row) => ({ row, afterTranscriptRead }))]);
+        void reconcile({ force: true });
+      }
       // A resent row stays hidden until a read no longer lists it: an older read that lands after its
       // dismissal still does, and must not bring it back.
       for (const id of [...resendingRef.current]) {
@@ -2209,7 +2228,7 @@ export const ChatPage: React.FC = () => {
       /* leave the last-known queue; the next queue.updated refetches */
       return null;
     }
-  }, [api, beginQueueSnapshotRead, capabilities.can_chat, sessionId, showQueuedSends]);
+  }, [api, beginQueueSnapshotRead, capabilities.can_chat, reconcile, sessionId, showQueuedSends]);
 
   // Prepend an older page, keeping the retained window bounded. Paging up only
   // fires while scrolled to the top (not pinned), so the newest overflow goes:
@@ -3107,6 +3126,7 @@ export const ChatPage: React.FC = () => {
     backgroundActivitySigRef.current = backgroundActivitySignature(resetRuntime);
     setRuntimeState(resetRuntime);
     setQueue([]);
+    setTakenRows([]);
     setSendingQueueNow(false);
     const adoptedSession = sessionId && !isPendingTopicId(sessionId) ? peekAdoptedSession(sessionId) : null;
     if (!adoptedSession) {

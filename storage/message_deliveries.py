@@ -411,7 +411,7 @@ def retryable_composer_rejection(event: dict[str, Any]) -> bool:
 
 
 def last_history_event(row: dict[str, Any]) -> dict[str, Any]:
-    events = _history(row['delivery_history_json'])['events']
+    events = _history(row.get('delivery_history_json'))['events']
     return events[-1] if events and isinstance(events[-1], dict) else {}
 
 
@@ -955,16 +955,26 @@ def _shown_state(row: Mapping[str, Any]) -> str:
 
 
 def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
-    """It met a Turn that was just ending (``run_closed``), and the next one begins with it: nothing it has to wait for.
-    A Turn that has begun without it, or a hold on the queue, is."""
+    """It met a Turn that was just ending (``run_closed``), and the next one begins with it. Whatever that one does not
+    take along (``core.session_turns._collect_delivery_segment``), or a hold on the queue lets stand, waits."""
     last = last_history_event(row) if row["state"] == "queued" else {}
     if (last.get("kind"), last.get("outcome"), (last.get("receipt") or {}).get("reason")) != ("steer", "refused", "run_closed"):
         return False
     live = active_turn(conn, row["session_id"])
-    if live is not None:
-        return live["id"] == last.get("turn_id")
-    head = claimable_fifo_head(conn, row["session_id"])
-    return head is not None and not requires_explicit_start_retry(head)
+    if live is not None and live["id"] != last.get("turn_id"):
+        return False
+    head = ordering_head(conn, row["session_id"], automatic=True)
+    if live is not None and head is not None and head["state"] in ("pending_steer", "steering"):
+        return True  # One sent just before it, whose own answer from the ending Turn is still to come.
+    batch: list[dict[str, Any]] = []
+    for queued in claimable_fifo_prefix(conn, row["session_id"]):
+        batch.append(queued)
+        if queued["id"] == row["id"]:
+            alone = len(batch) == 1
+            return not batch[0]["requires_explicit_retry"] and (alone or all(
+                message_merge_identity(item) == message_merge_identity(batch[0]) and not item["native_message_id"] for item in batch
+            ))
+    return False
 
 
 def list_queued(

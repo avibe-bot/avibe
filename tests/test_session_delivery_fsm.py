@@ -4071,7 +4071,7 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, monk
                 row = delivery_store.get_delivery(conn, person.delivery_id)
                 assert delivery_store.starts_next_turn(conn, row)
                 with monkeypatch.context() as held:  # Held until its owner retries it: that is waiting.
-                    held.setattr(delivery_store, "requires_explicit_start_retry", lambda _head: True)
+                    held.setattr(delivery_store, "explicit_start_retry_receipt", lambda _head: {"reason": "model_supply_refusal"})
                     assert not delivery_store.starts_next_turn(conn, row)
             [observation], _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
             assert observation.delivery_id == person.delivery_id
@@ -4083,6 +4083,40 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, monk
     assert (row["state"], row["priority"]) == ("claimed", "p1")
     assert starts == [(first.turn_id, "first"), (row["turn_id"], "please check")]
     assert _row(engine, older.delivery_id)["state"] == "queued"
+
+
+@pytest.mark.parametrize("over", [False, True])
+@pytest.mark.parametrize("rows, begins", [
+    ([("a", {}), ("b", {})], ["a", "b"]),  # Both sent while it ended: one batch.
+    ([("older", None), ("a", {})], []),  # An older input goes first, as a Turn of its own.
+    ([("a", {}), ("other_room", {"room_id": "topk7m2x9qf4c"})], ["a"]),
+    ([("a", {"native_message_id": "im-1"}), ("b", {"native_message_id": "im-2"})], ["a"]),
+])
+def test_only_what_the_next_turn_takes_is_told_to_begin_it(managers, rows, begins, over):
+    """MESSAGE-DELIVERY-339: the page's answer is the batch the next Turn claims, whether or not the last one is over."""
+    from core.session_turns import _collect_delivery_segment
+
+    manager, _, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(manager))
+    with engine.begin() as conn:
+        for index, (key, given) in enumerate(rows):
+            person = given is not None
+            delivery_store.insert_delivery(
+                conn, delivery_id=key, session_id="ses_fsm", priority="p3", state="queued", dispatch_text=key,
+                now=f"2026-12-30T04:22:{index:02d}Z", snapshot=delivery_store.message_snapshot(
+                    scope_id=None, session_id="ses_fsm", platform="avibe", author="user" if person else "harness",
+                    source="user" if person else "harness", message_type="user" if person else "harness", text=key, **(given or {}),
+                ),
+                history_event={"kind": "steer", "outcome": "refused", "turn_id": turn, "receipt": {"reason": "run_closed"}} if person else None,
+            )
+        if over:
+            conn.execute(update(session_turns).where(session_turns.c.id == turn).values(
+                state="terminal", terminal_outcome="completed", terminal_at="2026-12-30T04:22:31Z",
+            ))
+    with engine.connect() as conn:
+        told = [row["id"] for row in delivery_store.list_queued(conn, "ses_fsm", include_steering=True) if row.get("next_turn")]
+        claimed = [row["id"] for row in _collect_delivery_segment(delivery_store.claimable_fifo_prefix(conn, "ses_fsm"))]
+    assert told == begins == [key for key in claimed if key != "older"]
 
 
 @pytest.mark.parametrize("source,person_stop", [("user", True), ("user", False), ("harness", True)])

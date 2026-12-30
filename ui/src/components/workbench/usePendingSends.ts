@@ -202,13 +202,14 @@ export function usePendingSends(
     const next = shown.filter((entry) => entry.place === 'undecided').map((entry) => entry.message);
     return next.length === 0 ? EMPTY_MESSAGES : next;
   }, [shown]);
-  // A steer drawn in the transcript is still on its way, so it is drawn as sending too.
-  const pendingIds = useMemo(
-    () => (shown.length === 0 && steeringIds.length === 0
+  // A steer drawn in the transcript is still on its way, so it is drawn as sending too. So is one the next
+  // Turn begins with instead: it looks the same until it is taken.
+  const pendingIds = useMemo(() => {
+    const nextTurnIds = waiting.filter((row) => row.next_turn === true).map((row) => row.id);
+    return shown.length === 0 && steeringIds.length === 0 && nextTurnIds.length === 0
       ? EMPTY_STRING_SET
-      : new Set([...shown.map((entry) => entry.message.id), ...steeringIds])),
-    [shown, steeringIds],
-  );
+      : new Set([...shown.map((entry) => entry.message.id), ...steeringIds, ...nextTurnIds]);
+  }, [shown, steeringIds, waiting]);
 
   return {
     /** The transcript as rendered: the live rows, then the sends still pending there. */
