@@ -73,6 +73,7 @@ EVIDENCE_DIR = Path(
     )
 )
 PORT = base.PORT
+TRACE_MODE = os.environ.get("TRACE_MODE", "full_matrix").strip().lower()
 
 
 def _iso(minutes_ago: int) -> str:
@@ -173,6 +174,37 @@ class TrackpadWheelSender:
                 self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE, mode=mode)
                 posted += 1
             time.sleep(0.15)
+
+        elif pattern == "move_outside":
+            self._move(_CGPoint(4.0, 4.0))
+            time.sleep(0.08)
+            return {"pattern": pattern, "mode": mode, "events_posted": 0, "target": {"x": 4.0, "y": 4.0}}
+
+        elif pattern == "fast_swipe":
+            # Full-height continuous trackpad gesture: 2 fast swipes down (-44px x 26 + momentum) then 2 back up!
+            for sign in (-1, -1, 1, 1):
+                finger = [sign * d for d in (24, 32, 40, 48, 52, 56, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20)]
+                for idx, d in enumerate(finger):
+                    ph = self.PHASE_BEGAN if idx == 0 else self.PHASE_CHANGED
+                    self._post_tick(pt, d, ph, self.MOM_NONE, mode=mode)
+                    posted += 1
+                    posted_delta_sum += -d
+                    time.sleep(1.0 / 60.0)
+                if mode == "continuous_phased":
+                    self._post_tick(pt, 0, self.PHASE_ENDED, self.MOM_NONE, mode=mode)
+                    posted += 1
+                    time.sleep(1.0 / 60.0)
+                mom = [sign * d for d in (44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4)]
+                for idx, d in enumerate(mom):
+                    mp = self.MOM_BEGIN if idx == 0 else self.MOM_CONTINUE
+                    self._post_tick(pt, d, self.PHASE_NONE, mp, mode=mode)
+                    posted += 1
+                    posted_delta_sum += -d
+                    time.sleep(1.0 / 60.0)
+                if mode == "continuous_phased":
+                    self._post_tick(pt, 0, self.PHASE_NONE, self.MOM_END, mode=mode)
+                    posted += 1
+                time.sleep(0.08)
 
         elif pattern == "steps_momentum":
             # Two realistic trackpad swipes down with small finger steps + smooth momentum decay!
@@ -1020,6 +1052,12 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       st.textContent = '[data-tauri-drag-region] { display: none !important; pointer-events: none !important; }';
     } else if (mode === 'no_blur_sticky') {
       st.textContent = '* { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; } [class*="sticky"] { position: static !important; }';
+    } else if (mode === 'no_transition') {
+      st.textContent = 'main, main * { transition: none !important; animation: none !important; }';
+    } else if (mode === 'no_box_shadow') {
+      st.textContent = 'main, main * { box-shadow: none !important; }';
+    } else if (mode === 'no_hover_pointer') {
+      st.textContent = 'main * { pointer-events: none !important; }';
     }
     document.head.appendChild(st);
   }
@@ -1235,6 +1273,17 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       await nextFrame(); await nextFrame();
       return { page: inspectDom(cmd.selector || 'auto') };
     }
+    if (cmd.action === 'move_cursor') {
+      const target = resolveScrollTarget(cmd.selector || 'auto');
+      const center = screenCenterFor(target);
+      return await postJson('/marker', {
+        event: 'trackpad_run',
+        pattern: cmd.where === 'outside' ? 'move_outside' : 'move_inside',
+        tag: 'cursor_move',
+        mode: 'continuous_phased',
+        vp_center: center,
+      });
+    }
     if (cmd.action === 'trackpad') {
       return await runTrackpadWheel(cmd.selector || 'auto', cmd.pattern || 'steps_momentum', cmd.tag || 'tp', cmd.mode || 'continuous_phased');
     }
@@ -1308,6 +1357,14 @@ class DiagControllerServer(base.ProbeControllerServer):
         chrome_y = max(0.0, self.win_rect["h"] - vp_h)
         sx = self.win_rect["x"] + vp_x
         sy = self.win_rect["y"] + chrome_y + vp_y
+        if pattern == "move_inside":
+            self._tp._move(_CGPoint(sx, sy))
+            time.sleep(0.08)
+            return {"pattern": pattern, "target": {"x": round(sx, 1), "y": round(sy, 1)}}
+        if pattern == "move_outside":
+            self._tp._move(_CGPoint(4.0, 4.0))
+            time.sleep(0.08)
+            return {"pattern": pattern, "target": {"x": 4.0, "y": 4.0}}
         pids0 = self.get_tracked_pids()
         snap0 = base._snapshot_cpu_rss(pids0)
         t0 = time.monotonic()
@@ -1667,6 +1724,20 @@ def main() -> int:
             "chat_light_tp_steps",
             "ablation_vaults_glow_off_tp",
             "ablation_vaults_inner_main_tp",
+            # Causal ablation hot-stall samples (captured DURING the actual 5-30fps stall!)
+            "ca_skills_stock_raf",
+            "ca_skills_stock_fast",
+            "ca_skills_no_transition_raf",
+            "ca_skills_no_box_shadow_raf",
+            "ca_skills_inner_main_scroller_raf",
+            "ca_vaults_stock_raf",
+            "ca_vaults_no_box_shadow_raf",
+            "ca_vaults_inner_main_scroller_raf",
+            "ca_vaults_glow_off_raf",
+            "ca_inbox_stock_raf",
+            "ca_inbox_inner_main_scroller_raf",
+            "ca_contacts_partner_stock_raf",
+            "ca_contacts_partner_inner_main_scroller_raf",
         }
         relaunch_pid_holder: dict[str, int | None] = {"app": None}
 
@@ -1741,41 +1812,110 @@ def main() -> int:
         report["wheel_calibration"] = {"chosen_mode": chosen_mode, "modes": cal}
         _log(f"Calibration selected wheel_mode={chosen_mode}")
 
-        pages_matrix: dict[str, Any] = {}
-        page_specs = [
-            ("agents", "/agents", "auto", ("light", "dark")),
-            ("contacts_partner", "/contacts/product", "auto", ("light", "dark")),
-            ("contacts_mail_list", "/contacts?view=mail&open=thr_001", "auto", ("light", "dark")),
-            ("contacts_mail_thread", "/contacts?view=mail&open=thr_001", "[data-mail-thread-pane]", ("light", "dark")),
-            ("skills", "/skills", "auto", ("light", "dark")),
-            ("vaults", "/vaults", "auto", ("light", "dark")),
-            ("inbox", "/inbox", "auto", ("light", "dark")),
-            ("chat", f"/chat/{long_chat_sid}", "chat_auto", ("light", "dark")),
-        ]
-        for key, url, sel, themes in page_specs:
-            pages_matrix[key] = _measure_page(ctrl, key=key, url=url, selector=sel, themes=themes, wheel_mode=chosen_mode)
-        report["pages"] = pages_matrix
+        if TRACE_MODE == "causal_ablation":
+            # Fast, targeted 6-arm causal proof on the exact 4 pages that stalled + /chat control!
+            causal_targets = [
+                ("skills", "/skills", "dark", "auto"),
+                ("vaults", "/vaults", "dark", "auto"),
+                ("contacts_partner", "/contacts/product", "light", "auto"),
+                ("inbox", "/inbox", "light", "auto"),
+                ("chat", f"/chat/{long_chat_sid}", "light", "chat_auto"),
+            ]
+            causal_arms = (
+                "stock",
+                "cursor_outside",
+                "no_transition",
+                "no_hover_pointer",
+                "no_box_shadow",
+                "inner_main_scroller",
+                "glow_off",
+            )
+            causal_out: dict[str, Any] = {}
+            for pkey, purl, ptheme, psel in causal_targets:
+                ctrl.run_cmd("set_theme", theme=ptheme)
+                nav = ctrl.run_cmd("navigate", url=purl, selector=psel, settle_ms=2200)
+                page_arms: dict[str, Any] = {}
+                arms_for_page = ("stock", "cursor_outside") if pkey == "chat" else causal_arms
+                for arm in arms_for_page:
+                    css_mode = "stock" if arm == "cursor_outside" else arm
+                    ctrl.run_cmd("apply_ablation", mode=css_mode)
+                    if arm == "cursor_outside":
+                        ctrl.run_cmd("move_cursor", where="outside", selector=psel)
+                        fast_tp = None
+                    else:
+                        ctrl.run_cmd("move_cursor", where="inside", selector=psel)
+                        fast_tp = ctrl.run_cmd(
+                            "trackpad",
+                            selector=psel,
+                            pattern="fast_swipe",
+                            mode=chosen_mode,
+                            tag=f"ca_{pkey}_{arm}_fast",
+                        )
+                    raf48 = ctrl.run_cmd(
+                        "scroll_raf",
+                        selector=psel,
+                        duration_ms=2200,
+                        step_px=48,
+                        tag=f"ca_{pkey}_{arm}_raf",
+                    )
+                    raf160 = ctrl.run_cmd(
+                        "scroll_raf",
+                        selector=psel,
+                        duration_ms=1500,
+                        step_px=160,
+                        tag=f"ca_{pkey}_{arm}_raf160",
+                    )
+                    page_arms[arm] = {"fast_trackpad": fast_tp, "raf_48": raf48, "raf_160": raf160}
+                    r48_wc = ((raf48.get("host_metrics") or {}).get("cpu_rss") or {}).get("webcontent", {}).get("cpu_pct")
+                    ftp_s = (
+                        f"fastTP={fast_tp.get('fps')}fps(p95={fast_tp.get('dt_p95_ms')}ms,max={fast_tp.get('dt_max_ms')}ms,wh={fast_tp.get('wheel_events')})"
+                        if fast_tp
+                        else "fastTP=n/a"
+                    )
+                    _log(
+                        f"[CAUSAL {pkey:16s} {ptheme:5s} {arm:20s}] {ftp_s} | "
+                        f"rAF48={raf48.get('fps')}fps(p95={raf48.get('dt_p95_ms')}ms,max={raf48.get('dt_max_ms')}ms,>33={raf48.get('gt_33ms')},WC={r48_wc}%) | "
+                        f"rAF160={raf160.get('fps')}fps(p95={raf160.get('dt_p95_ms')}ms)"
+                    )
+                ctrl.run_cmd("apply_ablation", mode="stock")
+                causal_out[pkey] = {"url": purl, "theme": ptheme, "page": nav.get("page"), "arms": page_arms}
+            report["causal_ablations"] = causal_out
+        else:
+            pages_matrix: dict[str, Any] = {}
+            page_specs = [
+                ("agents", "/agents", "auto", ("light", "dark")),
+                ("contacts_partner", "/contacts/product", "auto", ("light", "dark")),
+                ("contacts_mail_list", "/contacts?view=mail&open=thr_001", "auto", ("light", "dark")),
+                ("contacts_mail_thread", "/contacts?view=mail&open=thr_001", "[data-mail-thread-pane]", ("light", "dark")),
+                ("skills", "/skills", "auto", ("light", "dark")),
+                ("vaults", "/vaults", "auto", ("light", "dark")),
+                ("inbox", "/inbox", "auto", ("light", "dark")),
+                ("chat", f"/chat/{long_chat_sid}", "chat_auto", ("light", "dark")),
+            ]
+            for key, url, sel, themes in page_specs:
+                pages_matrix[key] = _measure_page(ctrl, key=key, url=url, selector=sel, themes=themes, wheel_mode=chosen_mode)
+            report["pages"] = pages_matrix
 
-        # Built-in causal ablations on /vaults (5301px) and /contacts/product (2029px) in Light mode!
-        ablations: dict[str, Any] = {}
-        for ab_key, ab_url in (("vaults", "/vaults"), ("contacts_partner", "/contacts/product")):
-            ctrl.run_cmd("set_theme", theme="light")
-            ctrl.run_cmd("navigate", url=ab_url, settle_ms=2000)
-            ab_res: dict[str, Any] = {}
-            for arm in ("stock", "glow_off", "inner_main_scroller", "no_drag_region", "no_blur_sticky"):
-                ctrl.run_cmd("apply_ablation", mode=arm)
-                tp = ctrl.run_cmd("trackpad", selector="auto", pattern="steps_momentum", mode=chosen_mode, tag=f"ablation_{ab_key}_{arm}_tp")
-                over = ctrl.run_cmd("trackpad", selector="auto", pattern="overscroll_top", mode=chosen_mode, tag=f"ablation_{ab_key}_{arm}_over")
-                ab_res[arm] = {"trackpad_steps_momentum": tp, "trackpad_overscroll_top": over}
-                _log(
-                    f"[ablation {ab_key} {arm}] target={tp.get('resolved_selector')} fps={tp.get('fps')} "
-                    f"p95={tp.get('dt_p95_ms')}ms wh={tp.get('wheel_events')} sc={tp.get('scroll_events')} "
-                    f"eff={tp.get('scroll_efficiency_ratio')} lat={tp.get('wheel_to_first_scroll_ms')}ms "
-                    f"over={over.get('overscroll_top_px')}px"
-                )
-            ctrl.run_cmd("apply_ablation", mode="stock")
-            ablations[ab_key] = ab_res
-        report["ablations"] = ablations
+            # Built-in causal ablations on /vaults (5301px) and /contacts/product (2029px) in Light mode!
+            ablations: dict[str, Any] = {}
+            for ab_key, ab_url in (("vaults", "/vaults"), ("contacts_partner", "/contacts/product")):
+                ctrl.run_cmd("set_theme", theme="light")
+                ctrl.run_cmd("navigate", url=ab_url, settle_ms=2000)
+                ab_res: dict[str, Any] = {}
+                for arm in ("stock", "glow_off", "inner_main_scroller", "no_drag_region", "no_blur_sticky"):
+                    ctrl.run_cmd("apply_ablation", mode=arm)
+                    tp = ctrl.run_cmd("trackpad", selector="auto", pattern="steps_momentum", mode=chosen_mode, tag=f"ablation_{ab_key}_{arm}_tp")
+                    over = ctrl.run_cmd("trackpad", selector="auto", pattern="overscroll_top", mode=chosen_mode, tag=f"ablation_{ab_key}_{arm}_over")
+                    ab_res[arm] = {"trackpad_steps_momentum": tp, "trackpad_overscroll_top": over}
+                    _log(
+                        f"[ablation {ab_key} {arm}] target={tp.get('resolved_selector')} fps={tp.get('fps')} "
+                        f"p95={tp.get('dt_p95_ms')}ms wh={tp.get('wheel_events')} sc={tp.get('scroll_events')} "
+                        f"eff={tp.get('scroll_efficiency_ratio')} lat={tp.get('wheel_to_first_scroll_ms')}ms "
+                        f"over={over.get('overscroll_top_px')}px"
+                    )
+                ctrl.run_cmd("apply_ablation", mode="stock")
+                ablations[ab_key] = ab_res
+            report["ablations"] = ablations
 
         try:
             ctrl.run_cmd("done", timeout=10.0)

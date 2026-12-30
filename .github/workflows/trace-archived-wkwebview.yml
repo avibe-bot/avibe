@@ -93,6 +93,7 @@ jobs:
           TRACE_CANDIDATE_UI_SRC_DIR: ${{ steps.build_ui.outputs.cand_src }}
           TRACE_CANDIDATE_UI_REF: ${{ steps.build_ui.outputs.cand_sha }}
           TRACE_EVIDENCE_DIR: ${{ runner.temp }}/trace-archived-wkwebview
+          TRACE_MODE: causal_ablation
           LC_ALL: C
         run: python3 scripts/_trace_contacts_wkwebview.py
 
