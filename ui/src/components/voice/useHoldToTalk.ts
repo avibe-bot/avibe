@@ -475,6 +475,11 @@ const reportHold = (
         if (metrics.firstPreviewMs !== undefined) {
           event.firstPreviewMs = metrics.firstPreviewMs;
         }
+        if (metrics.tokenMs !== undefined) event.tokenMs = metrics.tokenMs;
+        if (metrics.wsOpenMs !== undefined) event.wsOpenMs = metrics.wsOpenMs;
+        if (metrics.readyMs !== undefined) event.readyMs = metrics.readyMs;
+        if (metrics.realtimeHedged) event.realtimeHedged = true;
+        if (metrics.realtimeError !== undefined) event.realtimeError = metrics.realtimeError;
       }
     }
     emitVoiceTelemetry(event);

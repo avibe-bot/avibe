@@ -566,6 +566,24 @@ def asr_telemetry():
         # the applied hold-start threshold came from.
         "holdSurface": _VOICE_HOLD_SURFACES,
         "holdStartSource": _VOICE_HOLD_START_SOURCES,
+        "realtimeError": {
+            "realtime_timeout",
+            "realtime_closed",
+            "realtime_socket_error",
+            "upstream_timeout",
+            "upstream_finish_timeout",
+            "upstream_buffer_overflow",
+            "upstream_unavailable",
+            "upstream_closed",
+            "client_idle_timeout",
+            "client_start_timeout",
+            "finish_hedged",
+            "liveness_timeout",
+            "queue_overflow",
+            "empty",
+            "cloud_unavailable",
+            "other",
+        },
     }
     outcome = payload.get("outcome")
     if not isinstance(outcome, str) or outcome not in enum_fields["outcome"]:
@@ -616,6 +634,9 @@ def asr_telemetry():
         "stopToInsertionMs",
         "firstPreviewMs",
         "stopToFinalMs",
+        "tokenMs",
+        "wsOpenMs",
+        "readyMs",
         "voicedReadings",
         "micMs",
         "pressMs",
@@ -681,6 +702,11 @@ def asr_telemetry():
         if not isinstance(payload["realtime"], bool):
             return jsonify({"error": "invalid_field", "field": "realtime"}), 400
         sanitized["realtime"] = payload["realtime"]
+
+    if "realtimeHedged" in payload:
+        if not isinstance(payload["realtimeHedged"], bool):
+            return jsonify({"error": "invalid_field", "field": "realtimeHedged"}), 400
+        sanitized["realtimeHedged"] = payload["realtimeHedged"]
 
     if "pageStalled" in payload:
         if not isinstance(payload["pageStalled"], bool):
