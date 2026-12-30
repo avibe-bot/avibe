@@ -98,9 +98,8 @@ def test_a_very_long_message_is_cut_in_no_time_and_dashes_are_no_piece():
     assert read_aloud.pieces("-" * 150 + "a") == ["-" * 30 + "a."]
 
 
-def _config(instance_id, voice=True, joined=True):
-    cloud = SimpleNamespace(instance_id=instance_id, is_runtime_paired=lambda: joined)
-    return SimpleNamespace(audio_asr=SimpleNamespace(enabled=voice), remote_access=SimpleNamespace(vibe_cloud=cloud))
+def _config(instance_id, joined=True):
+    return SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(instance_id=instance_id, is_runtime_paired=lambda: joined)))
 
 
 def test_what_avibe_bot_last_said_is_kept_for_this_instance_alone(tmp_path, monkeypatch):
@@ -108,7 +107,7 @@ def test_what_avibe_bot_last_said_is_kept_for_this_instance_alone(tmp_path, monk
     assert not read_aloud.offers(_config("one"))
     read_aloud.heard("one", True)
     assert read_aloud.offers(_config("one")) and not read_aloud.offers(_config("two")) and not read_aloud.offers(_config(None))
-    assert not read_aloud.offers(_config("one", voice=False)) and not read_aloud.offers(_config("one", joined=False))
+    assert not read_aloud.offers(_config("one", joined=False))
     # The answer to a later report leaves the word out; so does one to another Avibe this home has become since.
     for later in ("one", "two"):
         read_aloud.heard("one", True)
@@ -235,24 +234,17 @@ async def test_nothing_is_read_where_it_is_not_offered_or_not_allowed(talk, here
     assert cloud.asked == []
 
 
-async def test_voice_switched_off_by_the_owner_ends_the_reading_too(talk, here, published, cloud):  # noqa: F811
+async def test_turning_off_the_transcription_of_voice_messages_leaves_it_alone(talk, here, published, cloud):  # noqa: F811
     from core.services import settings
 
     engine, owner, wakes = talk
     said = await _spoken(engine, owner, wakes, here)
-
-    def switch(on):
-        config = settings.load_config()
-        config.audio_asr.enabled = on
-        config.save()
-        return owner("GET", "/api/asr/status").get_json()["read_aloud"]
-
-    assert switch(True) and (await _aloud(owner, here, said["id"])).status_code == 200
-    # Also in the middle of a message: every piece asks again.
-    assert not switch(False)
-    refused = await _aloud(owner, here, said["id"], 1)
-    assert (refused.status_code, refused.get_json()["code"]) == (503, "voice_unavailable")
-    assert len(cloud.asked) == 1
+    config = settings.load_config()
+    config.audio_asr.enabled = False
+    config.save()
+    status = owner("GET", "/api/asr/status").get_json()
+    assert (status["available"], status["read_aloud"]) == (False, True)
+    assert (await _aloud(owner, here, said["id"])).status_code == 200
 
 
 async def test_the_one_answer_to_voice_is_about_both_ways(talk, here, published, cloud, monkeypatch):  # noqa: F811

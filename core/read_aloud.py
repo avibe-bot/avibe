@@ -150,7 +150,6 @@ def _said(instance_id: str | None) -> bool:
 
 
 def offers(config) -> bool:
-    """Whether messages can be read aloud on this Avibe: it is joined to avibe.bot, which has a voice for it, and its owner
-    has not switched voice off. That one switch is about both ways, what is said to it and what it says."""
+    """Whether messages can be read aloud on this Avibe: it is joined to avibe.bot, which has a voice for it."""
     cloud = config.remote_access.vibe_cloud
-    return config.audio_asr.enabled and cloud.is_runtime_paired() and _said(cloud.instance_id)
+    return cloud.is_runtime_paired() and _said(cloud.instance_id)
