@@ -44,7 +44,32 @@ jobs:
           uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" new/*.whl
       - name: Write while it loads
         run: LIMIT=${{ matrix.limit }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/write_while_loading.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" "${{ matrix.line }}"
+  scene-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir base; W=base/avibe_os-3.2.14-py3-none-any.whl
+          curl -fsSLo $W https://github.com/avibe-bot/avibe/releases/download/v3.2.14/avibe_os-3.2.14-py3-none-any.whl
+          echo "60baa8f7961ed1895dee3c61d48244918662c8c653eec2af8142f91c45881718  $W" | sha256sum -c -
+          uv venv -q --python 3.12 "$RUNNER_TEMP/old"; uv pip install -q --python "$RUNNER_TEMP/old/bin/python" $W
+          gh run download 52786542832 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci
+          diag/first-starts/renumber.sh ci new
+          uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" new/*.whl
+          PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" row17/scene_linux.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/old" "$RUNNER_TEMP/new"
   new-machine:
+    if: false  # run 52789436880
     name: A new machine, ${{ matrix.line }}, ${{ matrix.how }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -199,9 +224,36 @@ jobs:
           W="tests/e2e/test_model_hub_engine_wire.py tests/e2e/test_model_hub_mock_upstream.py"
           if [ "${{ matrix.part }}" = wire ]; then T="$W"; else T="tests/e2e $(printf -- '--ignore=%s ' $W)"; fi
           bash scripts/ci_loopback_only.sh python -m pytest -m e2e_model_hub $T -p no:cacheprovider -q -rfE --tb=line --basetemp="$RUNNER_TEMP/e2e"
+  mac-app:
+    if: false
+    name: Mac, the signed App from 3.2.14 (row 17a)
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: master
+          path: m
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          source row17/mac.env
+          python3 row17/end_mac.py "$RUNNER_TEMP/w" "$NEW_TAG" "$MODE"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: shots-mac
+          path: shots-mac
+          if-no-files-found: ignore
+          retention-days: 7
   windows-app:
     if: false  # run 52776799421
-    name: Windows, the signed App of rc1, a rehearsal of row 17a
+    name: Windows, the signed App from 3.2.14 (row 17a)
     runs-on: windows-latest
     timeout-minutes: 45
     steps:

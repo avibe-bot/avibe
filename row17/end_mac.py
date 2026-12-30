@@ -1,0 +1,77 @@
+"""Row 17a, Mac: the signed App from 3.2.14 to the new one over a slow line, and somebody writes meanwhile. end_mac.py WORK NEW_TAG serves|waits
+
+With the hands of the standing gate (scripts/run_macos_desktop_live_gate.py of master, in the folder `m`); hosted Mac only.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent / "m"), str(HERE)]
+from scripts import run_macos_desktop_live_gate as gate  # noqa: E402
+import scene  # noqa: E402
+
+if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+    raise SystemExit("on a hosted Mac only")
+WORK, NEW_TAG, MODE = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+TOKEN = os.environ.pop("GITHUB_TOKEN", None)
+SHOTS = HERE.parent / "shots-mac"
+SHOTS.mkdir(exist_ok=True)
+bad, pids, bundles, downloads = [], set(), [], WORK / "downloads"
+downloads.mkdir(parents=True)
+
+
+def must(ok, what):
+    print(("ok  " if ok else "BAD ") + what, flush=True)
+    if not ok:
+        bad.append(what)
+
+
+def fetch(tag):
+    return gate._extract_signed_app(gate.parse_release_tag(tag), downloads, WORK / "Applications", token=TOKEN, quarantine_mode="approved")
+
+
+def start(tag, bundle):
+    began = time.monotonic()
+    process = gate._launch_and_hydrate(bundle, env, WORK, pids, f"_{tag}")
+    bundles.append(bundle)
+    seen = gate.evaluate_single_runtime(gate._ps_case(WORK), bundle["slot_prefix"], process.pid)
+    pids.update((seen["app"], seen["service"], seen["ui"]))
+    must(True, f"{tag}: signed, opened, its page stands {time.monotonic() - began:.0f} s after its start")
+    return process
+
+
+def look(name):
+    """What stands on the screen; the words themselves come from the service's rows."""
+    subprocess.run(["/usr/sbin/screencapture", "-x", str(SHOTS / f"{name}.png")], timeout=30)
+    return "(picture)"
+
+
+home, avibe_home, env = gate._prepare_env(WORK)
+env = {k: v for k, v in env.items() if k != "VIBE_MODEL_HUB_ENGINE_OFFLINE"}
+env.update(HTTPS_PROXY=scene.line.open_line(), NO_PROXY="127.0.0.1,localhost")
+try:
+    process = start("v3.2.14", fetch("v3.2.14"))
+    service = scene.Service("http://127.0.0.1:5123")
+    chat = scene.prepare(service, WORK)
+    how = gate._quit_via_dialog(process.pid, "Quit and stop Runtime", "first", WORK, process)
+    gate._wait_zero_case_processes(WORK, "first_nothing_left")
+    gate._wait_step(lambda: not gate.intel_smoke.occupied(), 20, "first_port", WORK)
+    must(True, f"3.2.14 quit from its menu, nothing left running ({how})")
+    shutil.rmtree(WORK / "Applications", ignore_errors=True)
+    new = fetch(NEW_TAG)
+    scene.line.RATE[0] = 625_000  # 5 Mbit/s from here on
+    process = start(NEW_TAG, new)
+    (scene.write_on if MODE == "serves" else scene.write_while_loading)(service, chat, must, look)
+    gate._quit_via_dialog(process.pid, "Quit and stop Runtime", "second", WORK, process)
+except (SystemExit, Exception) as error:  # noqa: BLE001
+    must(False, f"the walk did not come to its end: {type(error).__name__} {str(error)[:900]} {str(getattr(error, 'detail', ''))[:900]}")
+    for path in sorted((avibe_home / "logs").glob("*.log"))[-3:]:
+        print(f"--- {path.name}", *path.read_text(errors="replace").splitlines()[-15:], sep="\n", flush=True)
+finally:
+    gate._cleanup_case(WORK, home, [each["manifest"] for each in bundles], env, pids)
+    print("RESULT row 17a, Mac: " + ("GREEN" if not bad else f"RED {bad}"), flush=True)
+os._exit(1 if bad else 0)

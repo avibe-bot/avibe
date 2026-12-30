@@ -29,7 +29,8 @@ try:
         except (SystemExit, Exception) as error:  # noqa: BLE001
             return f"the page could not be read: {type(error).__name__} {str(error)[:120]}"
 
-    scene.write_while_loading(scene.Service(app.origin), chat, must, look)  # noqa: F821
+    serves = os.environ.get("BEFORE_SERVES", "1") == "1"  # noqa: F821
+    (scene.write_on if serves else scene.write_while_loading)(scene.Service(app.origin), chat, must, look)  # noqa: F821
     app.quit()
 except (SystemExit, Exception) as error:  # noqa: BLE001
     must(False, f"the walk did not come to its end: {type(error).__name__} {str(error)[:1500]}")  # noqa: F821

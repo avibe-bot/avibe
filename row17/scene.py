@@ -16,7 +16,7 @@ import line  # noqa: E402
 import tape  # noqa: E402
 
 PORT = 18972
-for n in range(6):
+for n in range(400):
     tape.SCRIPT[f"M-N{n}"] = [("text", f"Answer {n} of the tape.")]
 
 
@@ -134,4 +134,42 @@ def write_while_loading(service, chat, must, look=None, seconds=420):
     must(not others, f"nothing else was said in the chat meanwhile: {others}")
     took = answered(service, chat, 2, 60)
     must(took is not None, f"and the next message after {took} s")
+    print("    through the line:", json.dumps(line.passed[-8:]), flush=True)
+
+
+def write_on(service, chat, must, look=None, seconds=600):
+    """Since avibe-bot/avibe#7189: the engine of the version before answers, the new one takes over. He writes all the while."""
+    began, shown, waits, seen, n = time.monotonic(), {r["id"] for r in service.rows(chat)}, [], [], 0
+    at = lambda: round(time.monotonic() - began, 1)  # noqa: E731
+
+    def engine():
+        try:
+            return service.call("models/runtime/status")["runtime"]["status"].get("running_release")
+        except (OSError, RuntimeError):
+            return None
+
+    after = 0
+    while after < 4 and at() < seconds and n < 390:
+        n += 1
+        sent, took = at(), answered(service, chat, n, 120)
+        waits.append(took)
+        now = engine()
+        if now and (not seen or seen[-1][1] != now):
+            seen.append((at(), now))
+            print(f"  {at():6} s  the engine that runs: {now}", flush=True)
+            after = 0
+        after += len({each for _, each in seen}) > 1
+        if n == 1 or took is None or took > 3:
+            print(f"  {sent:6} s  message {n}: answered after {took} s", flush=True)
+        if look and (n == 1 or after == 1):
+            print(f"  {at():6} s  THE PAGE SAYS: {(look(f'message-{n:03}') or '')[-700:]!r}", flush=True)
+        time.sleep(1.5)
+    said = [r for r in service.rows(chat) if r["id"] not in shown and r["author"] != "user"]
+    texts = [r.get("text") or "" for r in said]
+    missing = [k for k in range(max(1, n - 40), n + 1) if sum(f"Answer {k} of" in t for t in texts) != 1]
+    must(None not in waits, f"{n} messages, every one answered; the first after {waits[0]} s, the longest wait {max(w or 9999 for w in waits)} s")
+    must(waits[0] is not None and waits[0] < 15, "he was answered at once, by the engine of the version before")
+    must(not missing, f"each answered once: {missing or 'yes'}")
+    must(not [t for t in texts if "of the tape" not in t], f"nothing else was said: {[t for t in texts if 'of the tape' not in t]}")
+    must(len(seen) == 2, f"the engines that ran, and since when: {seen}")
     print("    through the line:", json.dumps(line.passed[-8:]), flush=True)
