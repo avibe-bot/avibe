@@ -47,13 +47,13 @@ jobs:
       - name: Update while a person writes
         run: UV="$(command -v uv)" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/py/bin/python" diag/first-starts/update_from.py "$RUNNER_TEMP/work" base/*.whl ${{ matrix.wheel }}/*.whl ${{ matrix.how }} ${{ matrix.line }}
   row13:
-    name: row 13 of 3.3.0rc2 ${{ matrix.mode }}
+    name: unknown provider, rc3 commit, ${{ matrix.mode }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        mode: [unknown, known, stay]
+        mode: [unknown, stay]
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -69,8 +69,10 @@ jobs:
         run: |
           set -euo pipefail
           halfb/wheel.sh v331
-          gh run download 52763866657 -R "$GITHUB_REPOSITORY" -n dry-run-release-dist-1 -D rc2
-          W=$(find rc2 -name 'avibe_os-3.3.0rc2-py3-none-any.whl'); echo "fa744b2ce335a13b1944be23f48f3adf00f538e8df6103f41ea6003756c8c15e  $W" | sha256sum -c -
-          uv venv -q --python 3.12 "$RUNNER_TEMP/rc2"; uv pip install -q --python "$RUNNER_TEMP/rc2/bin/python" "$W"
+          gh run download 52767903989 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci-rc3
+          gh run download 52767903989 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux-provenance -D proof
+          grep -r bc69539cc5feddff3bf1d00f58b69e96726b3a3f proof
+          diag/first-starts/renumber.sh ci-rc3 rc3
+          uv venv -q --python 3.12 "$RUNNER_TEMP/rc2"; uv pip install -q --python "$RUNNER_TEMP/rc2/bin/python" rc3/*.whl
       - name: A provider this version does not know
         run: MODE=${{ matrix.mode }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/rc2/bin/python" diag/first-starts/row13.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/rc2"

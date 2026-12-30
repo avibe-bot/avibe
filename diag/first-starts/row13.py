@@ -74,6 +74,28 @@ def asks(what, chat, n, words):
                 print("     log", line[:330], flush=True)
 
 
+def waiting(chat):
+    q = s.api(f"sessions/{chat}/queue")
+    return q.get("queue") or q.get("messages") or q.get("items") or []
+
+
+def press_send(what, chat, *words):
+    """The refused message waits in the chat ("Waiting for a model"), the later ones behind it. The person presses Send there."""
+    before = waiting(chat)
+    print("     waiting in the chat:", [(r.get("text"), {k: v for k, v in r.items() if "retry" in k or "reason" in k or "hold" in k or "recover" in k}) for r in before][:4], flush=True)
+    if not before:
+        return check(what, False, "nothing waits")
+    s.api(f"sessions/{chat}/queue/{before[0]['id']}/send-now", {})
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        texts = [r.get("text") or "" for r in s.page(chat) if r["author"] != "user"]
+        if all(any(w in t for t in texts) for w in words) and not waiting(chat):
+            break
+        time.sleep(0.5)
+    counts = {w: sum(w in t for t in texts) for w in words}
+    check(what, all(v == 1 for v in counts.values()) and not waiting(chat), {"answers": counts, "still waiting": len(waiting(chat))})
+
+
 def custody(when):
     """Only names and sizes: is what the providers are reached with still there?"""
     files = sorted(f"{p.relative_to(s.home)}:{p.stat().st_size}" for p in s.home.rglob("*") if p.is_file() and "model-hub" in str(p) and "/versions/" not in str(p) and "/downloads/" not in str(p))
@@ -129,8 +151,15 @@ s.until(lambda: s.api("models/runtime/status")["runtime"]["status"].get("health"
 check("the Model Hub is on", hub().get("enabled") is True)
 agents = {a["backend"]: a for a in s.api("models/agents")["agents"]}
 check("the Models page names it again", [x["display_name"] for x in agents["vibey"]["sources"].get("set_aside_sources") or []] == [NAME])
+if MODE == "unknown":
+    press_send("up again, one press on Send and the message rc1 refused is answered, once", known, "Answer 4")
 asks("the chat on the other provider is answered", known, 5, "Answer 5")
-asks("the pinned chat still says so", pinned, 6, "Answer 6" if MODE == "known" else NAME)
+if MODE == "known":
+    asks("the other chat is answered", pinned, 6, "Answer 6")
+else:
+    s.say(pinned, "CASE-M-R6")
+    time.sleep(4)
+    check("a second message in the pinned chat waits behind the first, nothing is lost", len(waiting(pinned)) == 2, [r.get("text") for r in waiting(pinned)])
 fresh = s.new_chat("A chat made after it")
 asks("a new chat on the other provider is answered", fresh, 8, "Answer 8")
 custody("up again")
@@ -141,7 +170,11 @@ next(r for r in whole["model_hub"]["sources"] if r["id"] == b["id"]).pop("a_fiel
 FILE.write_text(json.dumps(whole, ensure_ascii=False, indent=2))
 up(RC2, "a version that can read it")
 s.until(lambda: s.api("models/runtime/status")["runtime"]["status"].get("health") == "ok", 90, "the engine is up")
-asks("the pinned chat is answered by its provider again, nobody set anything", pinned, 7, "Answer 7")
+if MODE == "known":
+    asks("the pinned chat is answered", pinned, 7, "Answer 7")
+else:
+    press_send("its provider is back, nobody set anything: one press on Send and what waited is answered, once", pinned, "Answer 6")
+    asks("and the next message there", pinned, 7, "Answer 7")
 s.stop()
 print("RESULT", "RED: " + "; ".join(red) if red else "GREEN", flush=True)
 os._exit(bool(red))
