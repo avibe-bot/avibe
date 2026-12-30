@@ -416,6 +416,8 @@ def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.
         raise UnprovenMigration("no proven additive operations")
     if any(isinstance(item, ops.CreateTableOp) and item.table_name == "message_search_words" for item in emitted):
         _validate_words_copy_operations(emitted)
+    elif any(isinstance(item, ops.CreateTableOp) and item.table_name == "definition_revisions" for item in emitted):
+        _validate_definition_revisions_operations(emitted)
     else:
         _validate_search_journal_operations(emitted)
     return emitted
@@ -521,6 +523,51 @@ def _validate_words_copy_operations(operations: list[ops.MigrateOperation]) -> N
     if not all(isinstance(item, ops.CreateTableOp) for item in tables) or sorted(item.table_name for item in tables) != [
             "message_search_words", "message_search_words_state"]:
         raise UnprovenMigration("the copy comes with its own state table and nothing else")
+
+
+_DEFINITION_REVISION_TRIGGERS = {
+    "CREATE TRIGGER IF NOT EXISTS definition_revisions_insert AFTER INSERT ON run_definitions "
+    "WHEN new.deleted_at IS NULL AND new.retired_at IS NULL BEGIN "
+    "INSERT INTO definition_revisions (definition_type, revision) VALUES (coalesce(new.definition_type, ''), 1) "
+    "ON CONFLICT(definition_type) DO UPDATE SET revision = revision + 1; END",
+    "CREATE TRIGGER IF NOT EXISTS definition_revisions_update AFTER UPDATE ON run_definitions "
+    "WHEN (old.deleted_at IS NULL AND old.retired_at IS NULL) OR (new.deleted_at IS NULL AND new.retired_at IS NULL) BEGIN "
+    "INSERT INTO definition_revisions (definition_type, revision) VALUES (coalesce(new.definition_type, ''), 1) "
+    "ON CONFLICT(definition_type) DO UPDATE SET revision = revision + 1; "
+    "INSERT INTO definition_revisions (definition_type, revision) "
+    "SELECT coalesce(old.definition_type, ''), 1 WHERE coalesce(old.definition_type, '') IS NOT coalesce(new.definition_type, '') "
+    "ON CONFLICT(definition_type) DO UPDATE SET revision = revision + 1; END",
+    "CREATE TRIGGER IF NOT EXISTS definition_revisions_delete AFTER DELETE ON run_definitions "
+    "WHEN old.deleted_at IS NULL AND old.retired_at IS NULL BEGIN "
+    "INSERT INTO definition_revisions (definition_type, revision) VALUES (coalesce(old.definition_type, ''), 1) "
+    "ON CONFLICT(definition_type) DO UPDATE SET revision = revision + 1; END",
+}
+
+
+def _validate_definition_revisions_operations(operations: list[ops.MigrateOperation]) -> None:
+    """Prove the third permitted trigger bundle: a per-type revision counter on ``run_definitions``.
+
+    Every body upserts a coalesced text key with an integer increment into its new
+    independent table, using only core SQLite syntax so older binaries writing to
+    ``run_definitions`` during rollback cannot fail.
+    """
+    statements = [" ".join(item.sqltext.split()) for item in operations if isinstance(item, ops.ExecuteSQLOp)]
+    if len(statements) != len(_DEFINITION_REVISION_TRIGGERS) or set(statements) != _DEFINITION_REVISION_TRIGGERS:
+        raise UnprovenMigration("only the complete definition-revisions trigger bundle is additive")
+    tables = [item for item in operations if not isinstance(item, ops.ExecuteSQLOp)]
+    if len(tables) != 1 or not isinstance(tables[0], ops.CreateTableOp) or tables[0].table_name != "definition_revisions":
+        raise UnprovenMigration("definition_revisions requires its new independent table and nothing else")
+    columns = {column.name: column for column in tables[0].columns if isinstance(column, sa.Column)}
+    if len(tables[0].columns) != 2 or set(columns) != {"definition_type", "revision"} or not (
+        type(columns["definition_type"].type) is sa.Text
+        and [name for name, column in columns.items() if column.primary_key] == ["definition_type"]
+        and not columns["definition_type"].nullable
+        and columns["definition_type"].server_default is None
+        and type(columns["revision"].type) is sa.Integer
+        and not columns["revision"].nullable
+        and all(_column_safe(column, independent=True) for column in columns.values())
+    ):
+        raise UnprovenMigration("definition_revisions must store (definition_type TEXT PK, revision INTEGER NOT NULL)")
 
 
 def _column_safe(column: object, *, independent: bool) -> bool:

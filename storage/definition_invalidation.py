@@ -37,10 +37,18 @@ class _TrackedCursor(sqlite3.Cursor):
         self.connection._handles.discard(self)
 
 
+_DEFINITION_REVISION_TRIGGERS = frozenset({
+    "definition_revisions_insert",
+    "definition_revisions_update",
+    "definition_revisions_delete",
+})
+
+
 class DefinitionWriter(sqlite3.Connection):
     definition_path: Path | None = None
     _path: Path | None = None
     _definitions = False
+    _unexpected_trigger = False
 
     def observe_definitions(self) -> None:
         # Install only on checkout in a process actually hosting mirrors. No
@@ -55,10 +63,12 @@ class DefinitionWriter(sqlite3.Connection):
         self._handles = weakref.WeakSet()
         owner = weakref.ref(self)
 
-        def authorize(action, table, _column, _database, _source):
+        def authorize(action, table, _column, _database, source):
             if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
                 if table and table.lower() == 'run_definitions':
                     owner()._definitions = True
+                elif source and source not in _DEFINITION_REVISION_TRIGGERS:
+                    owner()._unexpected_trigger = True
             return sqlite3.SQLITE_OK
 
         self._authorize = authorize
@@ -115,17 +125,23 @@ class DefinitionWriter(sqlite3.Connection):
 
     _single_definition: tuple[str, int] | None = None
 
-    def note_definition_write(self, definition_id: str, changes_before: int) -> None:
+    def note_definition_write(self, definition_id: str, changes_before: int, *, expected_changes: int | None = None) -> None:
         # Called only by the single PK upsert in a fresh transaction. Extra
-        # writes (including trigger effects) invalidate this proof at commit.
-        self._single_definition = (definition_id, changes_before + 1)
+        # writes (including unexpected trigger effects) invalidate this proof at commit.
+        if self._unexpected_trigger:
+            self._single_definition = None
+            return
+        target = changes_before + 1 if expected_changes is None else expected_changes
+        self._single_definition = (definition_id, target)
 
     def rollback(self) -> None:
         self._single_definition = None
+        self._unexpected_trigger = False
         super().rollback()
 
     def commit(self) -> None:
         hint, self._single_definition = self._single_definition, None
+        unexpected_trigger, self._unexpected_trigger = self._unexpected_trigger, False
         if not self.in_transaction:
             return super().commit()
         if self._path is None:
@@ -133,7 +149,7 @@ class DefinitionWriter(sqlite3.Connection):
         if self._definitions:
             # Authorization happens at prepare time. Reinstalling the callback
             # expires cached statements, including the next identical UPDATE.
-            if hint is not None and self.total_changes == hint[1]:
+            if hint is not None and not unexpected_trigger and self.total_changes == hint[1]:
                 self._observed_commit(hint[0])
             else:
                 self._commit_transaction()

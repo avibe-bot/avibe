@@ -55,7 +55,7 @@ from core.runtime_work import (
     RuntimeWorkRegistrationToken,
 )
 from core.scheduled_tasks import TaskExecutionRequest, TaskExecutionStore
-from storage.background_definitions import DefinitionReceipt
+from storage.background_definitions import DefinitionReceipt, ResidentRows
 from storage.background import (
     BOT_PAUSE,
     COMMAND_TIMED_OUT_METADATA_KEY,
@@ -410,7 +410,7 @@ class ManagedWatchStore:
         with self._mirror_lock:
             if self._sqlite is not None:
                 with track_read_op("watch_store_reload"):
-                    baseline: list[tuple] = []
+                    baseline = ResidentRows()
                     self._watches = {
                         item["id"]: ManagedWatch.from_dict(item)
                         for item in self._sqlite.list_watches(include_retired=False, enrich=False, resident_rows=baseline)

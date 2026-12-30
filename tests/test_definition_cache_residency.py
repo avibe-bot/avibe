@@ -53,7 +53,7 @@ def test_mirror_skips_unrelated_writes_but_observes_body_only_edits(kind, monkey
             raw.execute("UPDATE state_meta SET value_json = '3' WHERE key = 'unrelated-1'")
         raw.close()
         assert not store.maybe_reload()
-        assert len(reads) == 1  # ambiguous version, raw equality only
+        assert not reads  # external unrelated commit skips full run_definitions scan via definition_revisions
         statement = "UPDATE run_definitions SET name = ? WHERE id = 'paused'"
         for name in ("first", "again"):
             with engine.begin() as conn:
@@ -133,7 +133,9 @@ def test_reload_excludes_retirement_history_without_changing_by_id_or_lists(kind
         assert store.maybe_reload()
         assert len(resident()) == total - retired
         assert {item.id for item in resident()} == {f"{kind}-{i}" for i in range(retired, total)}
-        statement, parameters = statements[0]
+        run_def_statements = [(s, p) for s, p in statements if "FROM run_definitions" in s]
+        assert run_def_statements
+        statement, parameters = run_def_statements[0]
         with db.engine.connect() as conn:
             plan = "\n".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters))
         assert "SEARCH run_definitions USING INDEX ix_run_definitions_resident" in plan

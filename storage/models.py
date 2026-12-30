@@ -1408,6 +1408,14 @@ message_search_words_state = Table(
     Column("ready", Integer, nullable=False, server_default="0"),
 )
 
+# Per-type monotonic counter kept by SQLite triggers on ``run_definitions`` so
+# definition mirrors skip full resident scans on unrelated external commits.
+definition_revisions = Table(
+    "definition_revisions", metadata,
+    Column("definition_type", Text, primary_key=True, nullable=False),
+    Column("revision", Integer, nullable=False, server_default="0"),
+)
+
 messages = Table(
     "messages",
     metadata,
