@@ -23,6 +23,7 @@ from vibe import internal_client
 from vibe import restart_supervisor
 from vibe import runtime
 from vibe.macos_session_diagnostics import CommandResult, MacOSSessionProbe
+from vibe.restart_supervisor import _fetch_packaged_engine  # before conftest replaces it
 
 pytestmark = pytest.mark.reap_processes
 
@@ -842,6 +843,35 @@ def test_restart_job_prepares_show_runtime_after_service_start(monkeypatch, tmp_
         ("run", ["/bin/vibe", "runtime", "prepare", "--strict"]),
     ]
     assert runtime.read_json(runtime.get_restart_status_path())["state"] == "succeeded"
+
+
+@pytest.mark.parametrize("trigger,expected", [
+    ("upgrade", ["fetch", "stop_runtime", "start_runtime"]),
+    ("cli", ["stop_runtime", "start_runtime"]),
+])
+def test_an_update_fetches_its_engine_while_the_old_version_still_answers(monkeypatch, tmp_path, trigger, expected):
+    from vibe.model_hub_runtime import installer
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    calls = []
+
+    def fetch(limit_seconds):
+        calls.append("fetch")
+        raise OSError("disk full")  # Whatever goes wrong with it, the restart goes on.
+
+    monkeypatch.setattr(installer, "fetch_packaged_engine", fetch)
+    monkeypatch.setattr(restart_supervisor, "_fetch_packaged_engine", _fetch_packaged_engine)
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls))
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda start_ui=True, **_kwargs: _fake_start_runtime(calls))
+    monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
+    monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
+
+    assert restart_supervisor._run_restart_job(job_id="jobengine", delay_seconds=0, vibe_path="/bin/vibe", trigger=trigger) == 0
+    assert calls == expected
 
 
 def test_restart_job_schedules_pending_followup_after_success(monkeypatch, tmp_path):

@@ -2006,7 +2006,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     async def _prepare_engine_for_demand(self, *, already_synced: bool = False, wait_for_resume: bool = True) -> None:
         resume = self._runtime_resume_task
-        if wait_for_resume and resume is not None and not resume.done() and self._runtime_resume_authorized:
+        if (wait_for_resume and resume is not None and not resume.done() and self._runtime_resume_authorized
+                and not self._runtime_resume_failed):
             await self._wait_for_startup(resume)
         try:
             await self._ensure_runtime_dependency()

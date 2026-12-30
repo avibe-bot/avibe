@@ -1040,6 +1040,17 @@ def _no_desktop_session_probe(request: pytest.FixtureRequest, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_engine_fetch(monkeypatch):
+    """A restart job for an upgrade downloads the packaged engine (54 MB) in a process no test can reach into."""
+
+    def stub(restart_supervisor) -> None:
+        monkeypatch.setattr(restart_supervisor, "_fetch_packaged_engine", lambda: "stubbed")
+
+    with _stubbed_for_this_test("vibe.restart_supervisor", stub):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _seed_sqlite_state_template(
     request: pytest.FixtureRequest,
     tmp_path: Path,

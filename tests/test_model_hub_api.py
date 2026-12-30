@@ -1516,7 +1516,7 @@ async def test_startup_failure_cause_and_no_wait_after_failure(tmp_path, caplog)
     assert "startup wait" not in caplog.text
 
 
-def _crossed_starts(adapter, crossings):
+def _crossed_starts(adapter, crossings, reason="model_hub_engine_install_already_running"):
     """Another part of the start holds the engine's installation for the first ``crossings`` attempts."""
     from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 
@@ -1526,7 +1526,7 @@ def _crossed_starts(adapter, crossings):
     async def crossed(**kwargs):
         attempts.append(asyncio.get_running_loop().time())
         if len(attempts) <= crossings:
-            raise EngineUnavailableError("secret text", reason="model_hub_engine_install_already_running")
+            raise EngineUnavailableError("secret text", reason=reason)
         return await ensure(**kwargs)
 
     adapter.ensure_installed = crossed
@@ -1570,6 +1570,31 @@ async def test_stop_does_not_sit_out_the_wait_for_an_installation(tmp_path, monk
         await asyncio.sleep(0)
     await asyncio.wait_for(service.stop(), 2)
     assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_start_without_a_net_starts_the_engine_when_the_net_is_back(tmp_path, monkeypatch):
+    """More attempts than there are waits: the last wait repeats, and nobody has to ask for the engine."""
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._FETCH_WAITS_S", (0.01, 0.02))
+    service, _store, adapter = _service(tmp_path, FakeAdapter())
+    attempts = _crossed_starts(adapter, 5, "model_hub_engine_archive_download_failed")
+    await service.recover_runtime_intent()
+    assert await asyncio.wait_for(service._runtime_resume_task, 2) is True
+    assert len(attempts) == 6 and not service._runtime_resume_failed
+
+
+@pytest.mark.asyncio
+async def test_who_asks_while_the_start_waits_for_the_net_tries_at_once(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._FETCH_WAITS_S", (30,))
+    service, _store, adapter = _service(tmp_path, FakeAdapter())
+    attempts = _crossed_starts(adapter, 1, "model_hub_engine_archive_download_failed")
+    await service.recover_runtime_intent()
+    while not service._runtime_resume_failed:
+        await asyncio.sleep(0)
+    await asyncio.wait_for(service._prepare_engine_for_demand(), 2)
+    assert len(attempts) == 2 and not service._runtime_resume_task.done()
+    await asyncio.wait_for(service.stop(), 2)
+    assert len(attempts) == 2
 
 
 def test_runtime_start_syncs_sources_before_starting_once(tmp_path):
