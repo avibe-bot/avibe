@@ -16,8 +16,10 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
+ACTIONS_DIR = ROOT / ".github" / "actions"
 
 EXPECTED_FETCH_SITES: list[tuple[str, str, str]] = [
+    ("actions/device-test-seed/action.yml", "composite", "step[0]"),
     ("ios-direct-interop.yml", "interop", "Require current merged dependency inputs"),
     ("ios-gate.yml", "ios-gate-verdict", "Fetch candidate commit objects for read-only policy verification"),
     ("ios-optional-pr.yml", "prepare", "Resolve and validate only_fixture_test against candidate test-owners.tsv"),
@@ -42,6 +44,11 @@ def _load_workflow(name: str) -> dict[str, Any]:
 
 
 def _get_step(workflow_name: str, job_id: str, step_name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    if workflow_name.startswith("actions/"):
+        doc = yaml.safe_load((ROOT / ".github" / workflow_name).read_text(encoding="utf-8"))
+        runs = doc["runs"]
+        idx = int(step_name.removeprefix("step[").removesuffix("]"))
+        return runs, runs["steps"][idx]
     doc = _load_workflow(workflow_name)
     job = doc["jobs"][job_id]
     matches = [step for step in job["steps"] if step.get("name") == step_name]
@@ -185,7 +192,10 @@ def _site_fixture(
     cat_file_e_rc = 0
     downstream_signal = "git_after_fetch"
 
-    if (workflow_name, job_id, step_name) == (
+    if (workflow_name, job_id, step_name) == ("actions/device-test-seed/action.yml", "composite", "step[0]"):
+        rev_map = {"refs/tags/v3.2.10^{commit}": "d65d94d61e15d8dc06d8971f85c49be150318d04"}
+        expected_argv = ["fetch", "--no-tags", "--depth=1", "origin", "refs/tags/v3.2.10:refs/tags/v3.2.10"]
+    elif (workflow_name, job_id, step_name) == (
         "lint.yml", "sensitive-proof", "Identify a proposed channel manifest (including deletion)"
     ):
         extra_env.update({"GITHUB_SHA": "1111111111111111111111111111111111111111", "EVENT_BASE": ""})
@@ -324,6 +334,15 @@ def test_workflow_git_fetch_inventory_is_complete_and_bash_compatible():
                     if "windows" in runs_on.lower() or "matrix.runner" in runs_on:
                         assert step_shell == "bash", f"{path.name}:{job_id}:{step.get('name')} must set shell: bash"
 
+    for path in sorted(ACTIONS_DIR.glob("*/action.yml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for idx, step in enumerate((doc.get("runs") or {}).get("steps") or []):
+            run = step.get("run")
+            if isinstance(run, str) and GIT_FETCH_LINE_RE.search(run):
+                found.append((f"actions/{path.parent.name}/action.yml", "composite", f"step[{idx}]"))
+                assert "source scripts/" not in run and ". scripts/" not in run
+                assert step.get("shell") == "bash", f"{path}: step[{idx}] must set shell: bash"
+
     assert sorted(found) == sorted(EXPECTED_FETCH_SITES)
 
 
@@ -458,3 +477,29 @@ def test_ios_optional_pr_same_sha_guard_skips_fetch(tmp_path):
     assert [c for c in git_calls if c["subcmd"] == "fetch"] == []
     assert _read_jsonl(sleep_log) == []
     assert len(_read_jsonl(downstream_log)) == 1
+
+
+def test_device_test_seed_pin_mismatch_fails_closed_without_retrying_fetch(tmp_path):
+    _, step = _get_step("actions/device-test-seed/action.yml", "composite", "step[0]")
+    bin_dir, git_log, sleep_log, _, github_output, github_env = _make_harness(
+        tmp_path,
+        fail_codes=[],
+        rev_parse_map={"refs/tags/v3.2.10^{commit}": "0" * 40},
+    )
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "GITHUB_OUTPUT": str(github_output),
+        "GITHUB_ENV": str(github_env),
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    git_calls = _read_jsonl(git_log)
+    assert len([c for c in git_calls if c["subcmd"] == "fetch"]) == 1
+    assert _read_jsonl(sleep_log) == []
