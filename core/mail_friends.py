@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 import json
 import secrets
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from sqlalchemy import and_, case, func, select
@@ -19,11 +20,13 @@ from core import mail, mail_holds, mail_key_notices, mail_lines, mail_names, mai
 from core.mail import MailError
 from core.mail_content import Content, _CONTROL, build_content
 from core.mail_pins import Binding, Peer
-from core.mail_relay import Mark
 from storage.models import (
     mail_addresses as addresses, mail_decisions as decisions, mail_friends as friends, mail_friend_work as work,
     mail_letters as letters, mail_names as names, mail_outbox as outbox,
 )
+
+if TYPE_CHECKING:
+    from core.mail_relay import Mark
 
 LIFETIME = timedelta(days=30)
 _ACTIVE = ("friend", "stopped")
@@ -367,6 +370,8 @@ class Friends:
             return revision(conn, self.binding)
 
     def snapshot(self, expected: Revision) -> set[Mark] | None:
+        from core.mail_relay import Mark
+
         with self.store._connection() as conn:
             if expected != revision(conn, self.binding):
                 return None

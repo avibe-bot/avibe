@@ -13,7 +13,6 @@ from enum import Enum
 from typing import NamedTuple
 
 from core.mail_relay import RelayError, RelayStop, _connection, _interrupt, _reach
-from vibe import remote_access
 
 #: Its own, or one door of ours before it, should the store's name not be reached from somewhere. No other host of ours: every Avibe has its address there.
 _ADDRESS = re.compile(r"https://([0-9a-f]{32}\.r2\.cloudflarestorage\.com|files\.avibe\.bot)(/[A-Za-z0-9._~%/-]+\?[A-Za-z0-9._~%&=+-]+)")
@@ -66,6 +65,8 @@ class _Body:
 
 def _dial(origin: str, deadline: float, handoff):
     """As avibe.bot itself is reached: a proxy gets the name, and wherever the name leads, the certificate decides."""
+    from vibe import remote_access
+
     host, proxy = origin.removeprefix("https://"), remote_access._validated_backend_proxy_url(origin)
     hosts = (host,) if proxy else tuple(map(str, remote_access._resolve_pairing_backend_addresses(host, 443)))
     target = remote_access._ValidatedPairingBackend(base_url=origin, hostname=host, port=443, host_header=host, connect_hosts=hosts, requires_proxy=bool(proxy))
