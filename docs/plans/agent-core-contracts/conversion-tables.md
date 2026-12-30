@@ -512,7 +512,7 @@ credential-free stubs and did not alter the Pi source or Avibe dependencies.
 | `system` | `system`, as a text string, or as one text block carrying the prefix breakpoint (Cache, below) when `cache="default"`. |
 | User text/image | `messages[].role="user"`; text blocks become `text`; images become `image` with a base64 `source`. |
 | Assistant text | `messages[].role="assistant"` with `text` blocks. |
-| Thinking | Same-origin signed thinking becomes `thinking` with `thinking` and `signature`; same-origin redacted thinking becomes `redacted_thinking` with `data`; unsigned thinking becomes text. |
+| Thinking | Same-origin signed thinking becomes `thinking` with `thinking` and `signature`; same-origin redacted thinking becomes `redacted_thinking` with `data`; unsigned thinking becomes text. After all projections and filtering, omit a final run of thinking or redacted thinking from the end of the request, dropping an emptied assistant and checking the newly exposed end. Never change earlier history, stored blocks or refusal decisions. A paused response that would require trimming cannot be continued verbatim and ends interrupted. |
 | Tool call | `tool_use` with `id`, `name`, and parsed `input`. |
 | Tool result | A user message containing `tool_result` with `tool_use_id`, `content`, and `is_error`. |
 | Tools | `tools[]` with `name`, `description`, and `input_schema`; the final tool carries the prefix breakpoint (Cache, below) for `cache="default"`. |

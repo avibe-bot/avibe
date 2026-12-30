@@ -16,7 +16,7 @@ import pytest
 
 from config.paths import get_state_dir
 from core.agent_core.ai.provider import ThreadObservation
-from core.agent_core.messages import UserMessage, TextBlock
+from core.agent_core.messages import AssistantMessage, ThinkingBlock, UserMessage, TextBlock
 from tests.agent_core.ai.test_anthropic_prompt_cache import SUCCESS, _breakpoints, _request
 
 BETA = "message-threads-2026-08-12"
@@ -51,10 +51,15 @@ async def test_explicit_thread_refusal_uses_the_authorized_plain_wire_once(resul
         initial = [e async for e in adapter.stream(req, CancelToken())]
         assert isinstance(initial[-1], Done)
         observation = ThreadObservation(req.thread_observation.session_id)
-        follow = replace(req, messages=(first, initial[-1].message, latest), thread_observation=observation)
+        # A refusal at the end must disappear from both the delta and its full replay, not cost the parent.
+        parent = initial[-1].message
+        refusal = AssistantMessage((ThinkingBlock("", "opaque"),), parent.origin, "refusal")
+        follow = replace(req, messages=(first, parent, latest, refusal), thread_observation=observation)
         events = [e async for e in adapter.stream(follow, CancelToken())]
 
     assert seen[1][0]["thread"]["type"] == "continue"
+    assert all(body["messages"][-1]["role"] == "user" and "latest input" in repr(body["messages"][-1])
+               for body, _ in seen[1:])
     assert len(seen) == (2 if result == "output" else 3)
     if result != "output":
         assert seen[-1][0] == wire_request(follow, follow.messages, gateway=False).body
