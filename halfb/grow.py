@@ -44,7 +44,7 @@ def point():
     said = "The shop has sold awnings all year. Nothing is open."
     asyncio.run(store.append_payload(SID, "compaction", dict(
         version=1, mode="normal", reason="threshold", summary=said, checkpoint=said, state=[], first_kept_seq=first, summarized_to_seq=first - 1, files_read=[], files_read_omitted=False,
-        files_modified=[], files_modified_omitted=False, skills=[], skills_omitted=False, tokens_before=300000, tokens_after_estimate=3000, threshold=900000, kept_inputs=[])))
+        files_modified=[], files_modified_omitted=False, skills=[], skills_omitted=False, tokens_before=300000, tokens_after_estimate=3000, threshold=900000, kept_inputs=[], mind=said, mind_truncated=False, memo=[], skills_carried=[])))
 
 
 c.execute("BEGIN")
@@ -73,6 +73,17 @@ for n in range(turns):
             new["content_json"] = json.dumps(body, ensure_ascii=False)
         put(table, new)
 c.execute("COMMIT")
+if "scatter" in sys.argv[4:]:
+    # As in a file that many chats write to: no two neighbours of this chat lie side by side. The rows stay what they are, only their place changes.
+    c.execute("PRAGMA temp_store=MEMORY")
+    c.execute("BEGIN")
+    c.execute("CREATE TEMP TABLE away AS SELECT * FROM messages WHERE id LIKE 'old%' ORDER BY random()")
+    c.execute("DELETE FROM messages WHERE id LIKE 'old%'")
+    c.execute("INSERT INTO messages SELECT * FROM away")
+    c.execute("COMMIT")
+    c.execute("DROP TABLE away")
+    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    print("the rows of this chat are scattered through the file")
 size = c.execute("SELECT count(*), sum(length(content_json)), avg(length(content_json)) FROM messages WHERE session_id=? AND author='agent' AND context_seq IS NOT NULL", (SID,)).fetchone()
 c.close()
 point()

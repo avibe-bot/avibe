@@ -313,20 +313,25 @@ def long(s):
     s.idle(room)
     s.stop()
     t0 = time.time()
-    print("      " + s.python(str(Path(__file__).parent / "grow.py"), room, str(entries), str(chars)).strip().replace("\n", "\n      "), flush=True)
+    print("      " + s.python(str(Path(__file__).parent / "grow.py"), room, str(entries), str(chars), *(["scatter"] if os.environ.get("COLD") else [])).strip().replace("\n", "\n      "), flush=True)
     print(f"      grown in {time.time() - t0:.0f} s", flush=True)
     s.vibe("start")
     s.ready()
     print("      calm:", calm(s), flush=True)
     turn = s.python("from storage.models import MESSAGE_TURN_ID_SQL; print(MESSAGE_TURN_ID_SQL)").strip()
     for name, plus in (("as it was", ""), ("repaired", "+")):
-        t0 = time.time()
-        list(s.rows(PLAN % (turn, plus)))
         plan = [r["detail"] for r in s.rows("EXPLAIN QUERY PLAN " + PLAN % (turn, plus))]
-        ms = [s.rows((PLAN % (turn, plus)).replace("'ses_x'", "?"), room) and 0 or 0]
         t0 = time.time()
         s.rows((PLAN % (turn, plus)).replace("'ses_x'", "?"), room)
         print(f"      the query {name}: {(time.time() - t0) * 1000:.0f} ms, {plan}", flush=True)
+    if os.environ.get("COLD"):  # As on a machine whose memory is full of other things: what was read from the file does not stay in it.
+        subprocess.Popen(["sudo", "sh", "-c", "while kill -0 %d 2>/dev/null; do echo 1 > /proc/sys/vm/drop_caches; sleep 0.1; done" % os.getpid()])
+        time.sleep(1)
+        for name, plus in (("as it was", ""), ("repaired", "+")):
+            for _ in (1, 2):
+                t0 = time.time()
+                s.rows((PLAN % (turn, plus)).replace("'ses_x'", "?"), room)
+                print(f"      with an empty file cache, the query {name}: {(time.time() - t0) * 1000:.0f} ms", flush=True)
     tape.PACE[0] = 0.1
     took = {"A": [], "B": []}
 
