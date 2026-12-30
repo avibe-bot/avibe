@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_asks, mail_enclosed, mail_friends, mail_goes_up, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_enclosed, mail_failures, mail_friends, mail_goes_up, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
@@ -358,6 +358,7 @@ class PeerMailStore:
             target = (c.row_id == parent.id) & (c.attempted_at.is_not(None) | c.accepted_at.is_not(None))
             conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note").where(
                 limits.c.entry_id.in_(select(outbox.c.letter_id).where(target))))
+            self._files_lie(conn, target)
             mail.outbox_end(conn, target, None, taken=True, attempted_at=None)
 
     def expire_holds(self) -> int:
@@ -924,6 +925,26 @@ class PeerMailStore:
         conn.execute(insert(limits).values(**asdict(self.binding), kind="note", entry_id=letter_id,
                      expires_at=until.isoformat()).on_conflict_do_nothing())
 
+    def _files_lie(self, conn: Connection, target) -> None:
+        """The letter is settled, but whether its files are fetched shows only after their seven days. Until then somebody has to go on asking."""
+        c = outbox.c
+        for letter_id, left in conn.execute(select(c.letter_id, func.coalesce(c.accepted_at, c.attempted_at)).join(letters, letters.c.id == c.row_id).filter_by(
+                **asdict(self.binding)).where(target, letters.c.enclosed.is_not(None), c.stranger.is_not(True))).all():
+            if left:
+                self._keep_collecting(conn, letter_id, datetime.fromisoformat(left) + timedelta(days=8))
+
+    def unfetched(self, letter_id: str, ns: tuple[int, ...]) -> None:
+        """Its partner hears once which files nobody fetched. Nothing ever says that somebody did."""
+        with self.store._connection(write=True, durable=True) as conn:
+            row = conn.execute(select(letters.c.id, letters.c.enclosed).join(outbox, outbox.c.row_id == letters.c.id).where(
+                outbox.c.letter_id == letter_id, *(outbox.c[key] == value for key, value in asdict(self.binding).items()))).first()
+            facts = json.loads(row.enclosed or "{}") if row else {}
+            ns = [n for n in ns if n < len(facts.get("files", ()))]
+            if not ns or "unfetched" in facts:
+                return
+            conn.execute(letters.update().where(letters.c.id == row.id).values(enclosed=json.dumps(facts | dict(unfetched=ns), ensure_ascii=False)))
+            mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id, letters.c.date).where(letters.c.id == row.id), failed_at=mail._now().isoformat())
+
     def _news_deadline(self, conn: Connection, letter_id: str, row) -> datetime | None:
         if not (row.accepted_at or row.attempted_at):
             return None
@@ -972,6 +993,7 @@ class PeerMailStore:
             if not until or mail._now() >= until:
                 return
             conn.execute(limits.delete().filter_by(**scope, kind="note", entry_id=letter_id))
+            self._files_lie(conn, c.letter_id == letter_id)
             mail.outbox_end(conn, c.letter_id == letter_id, None, taken=True, attempted_at=None)
 
     def finish(self, letter_id: str, *, reason: str | None = None) -> None:

@@ -101,7 +101,8 @@ def on_page(conn, row, *, mine: bool) -> tuple[str, dict]:
 
 def way(conn, uid: str) -> dict:
     """`up` alone, for the line of a letter of ours in a list."""
-    return mail_goes_up.standing(conn, uid, sum(file["size"] for file in stored(conn.scalar(select(letters.c.enclosed).where(letters.c.id == uid)))))
+    files = stored(conn.scalar(select(letters.c.enclosed).where(letters.c.id == uid, letters.c.route == "outgoing")))
+    return mail_goes_up.standing(conn, uid, sum(file["size"] for file in files)) if files else {}
 
 
 def stored(enclosed: str | None) -> list[dict]:

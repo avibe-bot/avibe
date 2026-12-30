@@ -302,7 +302,48 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
     return lines
 
 
+#: Why the files of a letter rest just now. All of it passes without anybody's doing.
+_RESTS = {
+    "day_full": "what may go up in one day is used up",
+    "account_full": "as much as your user's account may have at avibe.bot lies there",
+    "receiver_full": "as much as may wait for that Avibe lies at avibe.bot",
+    "store_full": "avibe.bot has no room for files",
+    "too_many_letters": "too many letters with files are on their way at once",
+    "too_slow": "the connection is too slow",
+    "store_refuses": "the store at avibe.bot does not take them now",
+    "store_unknown": "the store at avibe.bot does not take them now",
+}
+
+
+def _going_up(up: dict[str, Any]) -> str:
+    """How far the files of a letter are, why they rest, and until when that may last."""
+    from vibe.mail_cli import _quote_subject
+
+    at, why = f"{100 * up['gone'] // up['size'] if up['size'] else 0}% of {_size(up['size'])}", up.get("why")
+    if why == "no_such_file":
+        said = f"its files stopped at {at}: {_quote_subject(str(up.get('name') or ''))} is not where it was. Once it is back there, or its disk is connected, they go on by themselves."
+    elif why:
+        said = f"its files stopped at {at}{': ' + _RESTS[why] if why in _RESTS else ''}. They go on by themselves, there is nothing to do."
+    else:
+        said = f"its files go up first, {at} so far. Then it goes by itself."
+    return f"Not sent yet: {said}" + (f" If they are not all there by {_local_time(up['until'])}, it is not sent." if up.get("until") else "")
+
+
 def _letter_reason(item: dict[str, Any]) -> str | None:
+    from vibe.mail_cli import _quote_subject
+
+    up, names = item.get("up") or {}, [_quote_subject(str(name)) for name in item.get("unfetched") or ()]
+    if up and not up.get("ended"):
+        return _going_up(up)
+    if names:
+        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+        it = "it" if len(names) == 1 else "them"
+        return f"Nobody fetched {', '.join(names[:5])}{more} within seven days, so avibe.bot has deleted {it}. Send {it} again if they still want {it}."
+    said = _outcome_reason(item)
+    return f"{said} The file: {_quote_subject(str(up['name']))}." if said and up.get("name") else said
+
+
+def _outcome_reason(item: dict[str, Any]) -> str | None:
     reason = item.get("reason")
     if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain", "waiting_for_your_user"} and reason != "complained":
         return None

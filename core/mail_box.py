@@ -503,7 +503,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
                 UNION ALL SELECT value FROM json_each(:unseen)
                 UNION ALL SELECT id FROM mail_letters WHERE from_bot=:sender AND date>:week AND route='outgoing'
             """).bindparams(relay=(now - timedelta(days=21)).isoformat(), week=(now - timedelta(days=7)).isoformat(),
-                            unseen=json.dumps(pending), sender=bot)), o.state != "taken", o.reason.is_distinct_from("taken_back"))
+                            unseen=json.dumps(pending), sender=bot)), (o.state != "taken") | mail_enclosed.unfetched(c), o.reason.is_distinct_from("taken_back"))
     query = query.add_columns(_answered(incoming))
     if incoming:
         query = query.add_columns(c.read_at, c.quiet, c.stranger)
@@ -546,12 +546,15 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
     shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked", "junk")}
     owed.extend(debts[n] for n in shown if n in debts)
     if shown:
-        bodies = select(numbers.c.number, c.body, c.enclosed).join_from(numbers, letters, c.id == numbers.c.row_id)
+        bodies = select(numbers.c.number, c.id, c.body, c.enclosed).join_from(numbers, letters, c.id == numbers.c.row_id)
         if incoming:
             bodies = bodies.where(c.read_at.is_not(None))
-        for n, body, enclosed in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
+        for n, uid, body, enclosed in conn.execute(bodies.where(numbers.c.number.in_(list(shown)))):
             if body := mail_enclosed.beginning(body, enclosed):
                 shown[n]["text"] = next((line.strip()[:80] for line in body.splitlines() if line.strip()), "")
+            if enclosed and not incoming:  # How far its files are and what they wait for, or which of them nobody fetched.
+                facts = json.loads(enclosed)
+                shown[n].update(mail_comes_down.way(conn, uid), **(dict(unfetched=[facts["files"][at]["name"] for at in facts["unfetched"]]) if "unfetched" in facts else {}))
     return _ordered(result)
 
 
@@ -589,7 +592,7 @@ def settle(engine, sid, bot, owed):
                 SELECT o.row_id FROM json_each(?) AS seen
                 JOIN mail_outbox o ON o.row_id=json_extract(seen.value,'$[0]')
                 JOIN mail_numbers n ON n.row_id=o.row_id JOIN mail_letters l ON l.id=o.row_id
-                WHERE l.from_bot=? AND l.route='outgoing' AND o.state='failed'
+                WHERE l.from_bot=? AND l.route='outgoing' AND (o.state='failed' OR json_extract(CASE WHEN json_valid(l.enclosed) THEN l.enclosed END,'$.unfetched') IS NOT NULL)
                   AND o.reason IS json_extract(seen.value,'$[1]') AND n.ended_at IS json_extract(seen.value,'$[2]')
             """, (json.dumps(owed), bot)).scalars().all()
             mail_failures.forget(conn, bot, rows, listed=True)

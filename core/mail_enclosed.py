@@ -109,6 +109,11 @@ def beginning(start: str, enclosed: str | None) -> str:
     return text.rstrip() or ", ".join(name for _, _, name in _LINE.findall(rest))
 
 
+def unfetched(c):
+    """In SQL: a letter of ours with files that nobody fetched in seven days."""
+    return func.json_extract(case((func.json_valid(c.enclosed), c.enclosed)), "$.unfetched").is_not(None)
+
+
 def words(c):
     """The text of a letter without that end, in SQL, for whoever looks for words: a sum is none."""
     at = func.instr(c.body, _HEAD)

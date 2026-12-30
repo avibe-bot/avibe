@@ -118,11 +118,14 @@ def mail_notice_text(count: int, *, outside: int = 0, unproven: int = 0) -> str:
     return text
 
 
-def mail_failure_notice_text(count: int) -> str:
-    """Tell a sending Bot that letters ended without arriving, or may have. Count only: no address, no reason."""
+def mail_failure_notice_text(count: int, unfetched: int = 0) -> str:
+    """Tell a sending Bot that letters ended without arriving, or may have, or that nobody fetched their files. Count only: no address, no reason."""
     noun = "letter" if count == 1 else "letters"
     verb = "was" if count == 1 else "were"
-    return f"{count} {noun} you sent {verb} not delivered, or that is not certain. `vibe outbox` shows which."
+    said = [f"{count} {noun} you sent {verb} not delivered, or that is not certain."] if count else []
+    if unfetched:
+        said.append(f"Files of {unfetched} {'letter' if unfetched == 1 else 'letters'} you sent were fetched by nobody within seven days and are gone.")
+    return " ".join([*said, "`vibe outbox` shows which."])
 
 
 @dataclass(frozen=True)
