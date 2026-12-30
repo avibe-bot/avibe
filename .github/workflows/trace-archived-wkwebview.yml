@@ -50,8 +50,8 @@ jobs:
       - name: Checkout and build baseline + candidate ui/dist
         id: build_ui
         env:
-          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '78ef8c2fd1cc004bea06285432ccd8f32d0a2216' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || 'b8fddf30ec444f17de3fa29cce6623d654f37db7' }}
+          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || 'c50f33c593b6e8bfb7c6ffd94da909741aeee5b4' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || 'none' }}
         run: |
           set -euo pipefail
           git fetch --depth=50 origin "$INPUT_UI_REF" || true
@@ -82,21 +82,19 @@ jobs:
             echo "cand_src=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run real macOS Avibe.app WKWebView scroll & open trace (Baseline + Candidate)
+      - name: Run real macOS Avibe.app WKWebView 7-page trackpad-wheel diagnostic (rc45 + origin/master)
         env:
           GH_TOKEN: ${{ github.token }}
-          TRACE_APP_TAG: ${{ github.event.inputs.app_tag || 'gh-v3.2.15rc40' }}
-          TRACE_PREV_TAG: gh-v3.2.15rc39
-          TRACE_APP_SHA256: ${{ github.event.inputs.app_sha256 || 'd5f5c5b551a01916a9e90854c3f0c067ef638e247828d609f26c6dddb9dc164d' }}
+          TRACE_APP_TAG: ${{ github.event.inputs.app_tag || 'gh-v3.2.15rc45' }}
+          TRACE_PREV_TAG: gh-v3.2.15rc44
+          TRACE_APP_SHA256: ${{ github.event.inputs.app_sha256 || 'b4e7c5a272d562e0d72fc8e1285bb63fe04894215eb5ab71af2c5857e7a5ffd5' }}
           TRACE_UI_SRC_DIR: ${{ runner.temp }}/ui-base
           TRACE_UI_REF: ${{ steps.build_ui.outputs.ui_sha }}
           TRACE_CANDIDATE_UI_SRC_DIR: ${{ steps.build_ui.outputs.cand_src }}
           TRACE_CANDIDATE_UI_REF: ${{ steps.build_ui.outputs.cand_sha }}
-          TRACE_ARCHIVED_COUNT: "400"
-          TRACE_INBOX_COUNT: "200"
           TRACE_EVIDENCE_DIR: ${{ runner.temp }}/trace-archived-wkwebview
           LC_ALL: C
-        run: python3 scripts/_trace_archived_wkwebview.py
+        run: python3 scripts/_trace_contacts_wkwebview.py
 
       - name: Upload trace evidence
         if: always()
