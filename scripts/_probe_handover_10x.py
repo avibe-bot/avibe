@@ -48,6 +48,76 @@ PRE_7003 = os.environ.get("HANDOVER_PRE_7003", "0") == "1"
 VERIFY_CRON_TASK = os.environ.get("HANDOVER_VERIFY_CRON_TASK", "0") == "1"
 WITH_OPENCODE = os.environ.get("ROW3_WITH_OPENCODE", "1") == "1"
 VERIFY_RC2_EXTRAS = os.environ.get("ROW3_VERIFY_RC2_EXTRAS", "0") == "1"
+V2_RUN_ID = os.environ.get("ROW3_V2_RUN_ID", "").strip()
+V2_ARTIFACT_NAME = os.environ.get("ROW3_V2_ARTIFACT_NAME", "").strip()
+ARTIFACT_ONLY = os.environ.get("ROW3_ARTIFACT_ONLY", "0") == "1"
+
+
+def _extract_signed_app_from_artifact(
+    spec: Any,
+    dl_dir: Path,
+    extract_root: Path,
+    *,
+    run_id: str,
+    artifact_name: str,
+    dmg_name: str,
+    expected_sha256: str,
+    token: str | None,
+) -> dict[str, Any]:
+    """Download an unpublished signed macOS DMG from a GitHub Actions run artifact
+    (for #7146 pre-stage Row 7 verification) and verify its SHA-256 + Developer ID +
+    notarization staple using the exact same verifier as published releases."""
+    tag_dir = dl_dir / f"artifact-{spec.tag}-{run_id}"
+    shutil.rmtree(tag_dir, ignore_errors=True)
+    tag_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    if token:
+        env["GH_TOKEN"] = token
+    cp = subprocess.run(
+        [
+            "gh", "run", "download", run_id,
+            "--repo", "avibe-bot/avibe",
+            "--name", artifact_name,
+            "--dir", str(tag_dir),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    if cp.returncode != 0:
+        raise RuntimeError(
+            f"v2_artifact_download_failed:run={run_id}:name={artifact_name}:rc={cp.returncode}:err={cp.stderr[-400:]}"
+        )
+    matches = [p for p in tag_dir.rglob(dmg_name) if p.is_file()]
+    if not matches:
+        found = sorted(str(p.relative_to(tag_dir)) for p in tag_dir.rglob("*") if p.is_file())
+        raise RuntimeError(f"v2_artifact_dmg_missing:{dmg_name}:found={found[:20]}")
+    dmg = matches[0]
+    digest = row3.gate.base.sha256_file(dmg)
+    if expected_sha256 and digest != expected_sha256:
+        raise RuntimeError(f"v2_artifact_sha256_mismatch:got={digest}:exp={expected_sha256}")
+    shutil.rmtree(extract_root, ignore_errors=True)
+    extract_root.mkdir(parents=True, exist_ok=True)
+    ts_hex = f"{int(time.time()):x}"
+    app, binary, manifest = row3.gate.base._verify_extracted_app(
+        dmg, spec.desktop_version, f"0081;{ts_hex};Safari;", extract_root, None
+    )
+    binary_sha = row3.gate.base.sha256_file(binary)
+    rid = str(manifest["archive_sha256"])
+    return {
+        "spec": spec,
+        "dmg": dmg,
+        "dmg_sha256": digest,
+        "app": app,
+        "binary": binary,
+        "binary_sha256": binary_sha,
+        "manifest": manifest,
+        "runtime_id": rid,
+        "slot_prefix": f"{manifest['runtime_version']}/{rid[:16]}",
+        "quarantine_mode": "unapproved",
+    }
 
 
 def _read_handover_json(avibe_home: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -660,7 +730,20 @@ def main() -> int:
     tracker = row3.CaseProcessTracker()
 
     v1_ref = row3.gate._extract_signed_app(v1_spec, dl_dir, case_root / "Applications", token=token)
-    v2_ref = row3.gate._extract_signed_app(v2_spec, dl_dir, case_root / "ref-v2", token=token)
+    if V2_RUN_ID and V2_ARTIFACT_NAME:
+        row3._log(f"[h10x] Downloading V2 ({row3.V2_TAG}) from signing run {V2_RUN_ID} artifact {V2_ARTIFACT_NAME}...")
+        v2_ref = _extract_signed_app_from_artifact(
+            v2_spec,
+            dl_dir,
+            case_root / "ref-v2",
+            run_id=V2_RUN_ID,
+            artifact_name=V2_ARTIFACT_NAME,
+            dmg_name=row3.V2_DMG,
+            expected_sha256=row3.V2_SHA256,
+            token=token,
+        )
+    else:
+        v2_ref = row3.gate._extract_signed_app(v2_spec, dl_dir, case_root / "ref-v2", token=token)
     app_dest = v1_ref["app"]
     if row3.V1_SHA256 and v1_ref["dmg_sha256"] != row3.V1_SHA256:
         raise RuntimeError(f"v1_sha256_mismatch:{v1_ref['dmg_sha256']}")
@@ -762,7 +845,7 @@ def main() -> int:
         }
         log_file = cache_dir / "back.log"
 
-        if not row3._mirror_has_desktop_update(row3.V2_TAG, wait_s=480.0):
+        if not ARTIFACT_ONLY and not row3._mirror_has_desktop_update(row3.V2_TAG, wait_s=480.0):
             raise RuntimeError(f"mirror_missing:{row3.V2_TAG}")
 
         s_v1 = row3.verify_station_processes(
@@ -778,7 +861,8 @@ def main() -> int:
 
         for hop in range(1, HOPS + 1):
             lbl = f"hop{hop}"
-            row3._log(f"[h10x] ===== HOP {hop}/{HOPS}: {row3.V1_LABEL} -> {row3.V2_LABEL} (BUTTON + OpenCode) =====")
+            mode_label = "ARTIFACT back.sh + OpenCode" if ARTIFACT_ONLY else "BUTTON + OpenCode"
+            row3._log(f"[h10x] ===== HOP {hop}/{HOPS}: {row3.V1_LABEL} -> {row3.V2_LABEL} ({mode_label}) =====")
             wl = row3.stage_partner_turn_and_waiting_message(
                 label=lbl, api=api, upstream=upstream, avibe_home=avibe_home, home=home, sender_sid=sender_sid
             )
@@ -809,11 +893,21 @@ def main() -> int:
 
             t_hop0 = time.monotonic()
             mon = row3.PageAwayMonitor(api, expected_pkg_ver=v2_spec.package_version).start()
-            row3.gate._trigger_self_update_install(
-                v1_spec, v2_spec, plan["check_action"], s_v1["app_pid"], status_path, channel_path
-            )
-            offered_status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {}
-            offered_latest = offered_status.get("latest") if isinstance(offered_status, dict) else None
+            if ARTIFACT_ONLY:
+                up_off = log_file.stat().st_size if log_file.is_file() else 0
+                row3._invoke_back_from_agent_shell(
+                    script_path, [row3.V1_LABEL, row3.V2_LABEL], base_invoke_env, old_rt
+                )
+                up_res = row3._wait_terminal(log_file, up_off, f"BACK ON {row3.V2_LABEL} ")
+                if not up_res["ok"]:
+                    raise RuntimeError(f"hop{hop}_artifact_back_sh_up_failed:{up_res['last']}")
+                offered_latest = "artifact_prestage_back_sh"
+            else:
+                row3.gate._trigger_self_update_install(
+                    v1_spec, v2_spec, plan["check_action"], s_v1["app_pid"], status_path, channel_path
+                )
+                offered_status = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {}
+                offered_latest = offered_status.get("latest") if isinstance(offered_status, dict) else None
 
             # Race ready(V2) vs HandoverFailed in bootstrap.log!
             outcome = "timeout"
