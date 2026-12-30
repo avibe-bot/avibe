@@ -1,0 +1,29 @@
+/* The sign that a voice is speaking: four bars that rise and fall, in the row's own ink.
+   It moves also when the phone is silent, so a tap that makes no sound is still answered. Held still under
+   reduced motion. */
+.voice-bars {
+  display: inline-flex;
+  height: 14px;
+  align-items: center;
+  gap: 2px;
+}
+.voice-bars > i {
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background: currentColor;
+  animation: voice-bar 900ms ease-in-out infinite;
+}
+/* Standing still (reduced motion, a picture) the bars are of four heights, so that they read as sound and not
+   as a pause sign. */
+.voice-bars > i:nth-child(1) { transform: scaleY(0.45); animation-delay: -600ms; }
+.voice-bars > i:nth-child(2) { transform: scaleY(1); animation-delay: -150ms; }
+.voice-bars > i:nth-child(3) { transform: scaleY(0.65); animation-delay: -450ms; }
+.voice-bars > i:nth-child(4) { transform: scaleY(0.3); animation-delay: -300ms; }
+@keyframes voice-bar {
+  0%, 100% { transform: scaleY(0.3); }
+  50% { transform: scaleY(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-bars > i { animation: none; }
+}

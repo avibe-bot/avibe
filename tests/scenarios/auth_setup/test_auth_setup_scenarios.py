@@ -7681,6 +7681,95 @@ def test_vault_passkey_change_replaces_live_policy_authority(operation):
         assert flow.status()["revoke_rollback_pending"] is True  # Policy UV never proves the new VMK opened.
 
 
+@pytest.mark.parametrize("resolution", ["resume", "cancel"])
+def test_vault_passkey_deferred_verification_resume_and_cancel(resolution):
+    """AUTH-SETUP-961: staged rotation survives deferred verification to commit or cancel cleanly."""
+    import base64
+    import json
+
+    from storage import vault_policy, vault_service
+    from storage.vault_crypto import Sealed
+    from tests.test_vault_two_passkeys import Custody
+    from vibe import api
+
+    flow = Custody()
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn, name="CONFIRM_KEY", kind="keypair", signer_kind="local", policy={"always_ask": True},
+            sealed=Sealed("synthetic", "nonce", "wrap"), public_meta={"signing_public_key": {
+                "curve": "secp256k1", "public_key": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            }},
+        )
+        vault_service.create_secret(
+            conn, name="STD_ITEM", kind="static", sealed=Sealed("std-ct", "std-nonce", "std-wrap"),
+            protection="standard",
+        )
+    first = (flow.old, flow.old_user["id"])
+    path = "/api/vault/secrets/CONFIRM_KEY/signing-policy"
+    upgrade_challenge_path = "/api/vault/secrets/STD_ITEM/upgrade-protection/challenge"
+    upgrade_payload = {"recipient_public_key": base64.b64encode(b"\x11" * 32).decode()}
+
+    # Steps 1 + 2 complete and persist `/stage`, then verification is deferred (e.g. desktop focus loss).
+    flow.start("add")
+    staged = flow.post("stage", flow.candidate())
+    assert json.loads(staged["staged_new_wrap_meta"]) == flow.replacement
+    deferred_status = flow.status()
+    assert deferred_status["staged_change_state"] is not None
+    assert len(deferred_status["keys"]) == 1
+    assert flow.client.get("/api/vault/vmk").get_json()["wrap_meta"] == json.dumps(flow.base)
+
+    # While deferred, Standard-to-Protected upgrades are fenced by the active staged rotation.
+    blocked_upgrade = flow.post(upgrade_challenge_path, upgrade_payload, 409)
+    assert blocked_upgrade["code"] == "passkey_change_in_flight"
+
+    def lower(context, factor_id, signer, status):
+        credential, handle = signer
+        authorization = credential.assertion_authz(
+            challenge_id=context["challengeId"], factor_id=factor_id, sign_count=6,
+            challenge_b64=base64.b64encode(vault_policy.challenge_bytes(context)).decode(),
+            user_handle=handle,
+        )
+        return flow.post(path, {"context": context, "authorization": authorization}, status)
+
+    if resolution == "resume":
+        # User clicks "Test-open with new passkey" in a separate verification window -> commits cleanly.
+        verify_context = staged["verify_context"]
+        commit_res = flow.post("commit", {**flow.assertion(verify_context, verify=True), "tag2": flow.proof()})
+        assert commit_res["changed"] is True
+        after = flow.status()
+        assert after["staged_change_state"] is None
+        assert len(after["keys"]) == 2
+        assert after["protected_count"] == 1
+        assert json.loads(flow.client.get("/api/vault/vmk").get_json()["wrap_meta"]) == flow.replacement
+        second = (flow.new, flow.handle)
+        for index, signer in enumerate([first, second]):
+            if index:
+                assert flow.client.patch("/api/vault/secrets/CONFIRM_KEY", json={"always_ask": True}, headers=flow.headers).status_code == 200
+            context = flow.post(path + "/challenge", {"always_ask": False})["context"]
+            factors = {f["credentialId"]: f["factorId"] for f in context["factors"]}
+            assert set(factors) == {first[0].credential_id_b64, second[0].credential_id_b64}
+            assert lower(context, factors[signer[0].credential_id_b64], signer, 200)["secret"]["policy"]["always_ask"] is False
+        assert flow.post(upgrade_challenge_path, upgrade_payload, 200)["ok"] is True
+    else:
+        # User cancels or Settings dismisses/unmounts -> scoped /cancel frees slot and preserves Key 1.
+        cancelled = flow.post("cancel", {"rotation_id": flow.rotation_id})
+        assert cancelled["ok"] is True
+        after = flow.status()
+        assert after["staged_change_state"] is None
+        assert len(after["keys"]) == 1
+        assert after["protected_count"] == 1
+        assert json.loads(flow.client.get("/api/vault/vmk").get_json()["wrap_meta"]) == flow.base
+
+        # Original Key 1 still authorizes live policy changes; Key 2 is never accepted.
+        context = flow.post(path + "/challenge", {"always_ask": False})["context"]
+        factors = {f["credentialId"]: f["factorId"] for f in context["factors"]}
+        assert set(factors) == {first[0].credential_id_b64}
+        assert lower(context, factors[first[0].credential_id_b64], first, 200)["secret"]["policy"]["always_ask"] is False
+
+        # Slot is immediately free for Standard-to-Protected upgrades without waiting for 5-minute TTL expiry.
+        assert flow.post(upgrade_challenge_path, upgrade_payload, 200)["ok"] is True
+
+
 def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, tmp_path):
     """AUTH-SETUP-950: only explicit Owner reset forgets setup; replacement proof works.
 

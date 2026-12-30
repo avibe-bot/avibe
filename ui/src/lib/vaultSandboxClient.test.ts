@@ -768,12 +768,15 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     expect(page.handoff()).toBe('fallback');
   });
 
-  // A window this page reserved that the sandbox never loads into ends as a closed window.
-  it('counts a reserved window that closed like a passkey cancel', async () => {
+  // A reserved window that is still open when the sandbox iframe reports `authorization_window_closed`
+  // never paired (never a user cancel): close the lingering popup and switch to the browser on the
+  // 1st occurrence instead of waiting for two stalls.
+  it('closes the lingering popup and moves to the browser on the first open-window pairing timeout', async () => {
     const page = await freshPage('in-app');
-    await page.step('approveRelease', failure('authorization_window_closed'), { authorizationWindow: page.reserveWindow().id });
-    expect(page.handoff()).toBeNull();
-    await page.step('reveal', failure('authorization_window_closed'), { authorizationWindow: page.reserveWindow().id });
+    const reserved = page.reserveWindow();
+    await page.step('approveRelease', failure('authorization_window_closed'), { authorizationWindow: reserved.id });
+    expect(reserved.popup.close).toHaveBeenCalledTimes(1);
+    expect(reserved.popup.closed).toBe(true);
     expect(page.handoff()).toBe('fallback');
   });
 
@@ -1652,4 +1655,78 @@ describe('VaultAuthorizationWindow cold reload via about:blank', () => {
       expect(popup.closed).toBe(true);
     },
   );
+});
+
+describe('VaultSandboxClient slow browser popup navigation', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetVaultSandboxClient();
+  });
+
+  it('allows an ordinary browser popup that takes 12s to leave about:blank and pair to succeed cleanly without closing at 10s', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    stubReleaseFetch();
+
+    let crossOrigin = false;
+    const replace = vi.fn();
+    const popup = {
+      closed: false,
+      location: {
+        replace,
+        get href(): string {
+          if (crossOrigin) throw new DOMException('Blocked cross-origin frame', 'SecurityError');
+          return 'about:blank';
+        },
+      },
+      close: vi.fn(function () {
+        popup.closed = true;
+      }),
+    };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    const instance = Object.create(VaultSandboxClient.prototype) as TestVaultSandboxClient;
+    Object.assign(instance, {
+      iframe,
+      backdrop: null,
+      pending: new Map(),
+      readyPromise: Promise.resolve({}),
+      handshaken: true,
+      modalVisible: false,
+      interactiveRequests: new Set(),
+      surfaceRefreshTimer: null,
+    });
+    const postMessage = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => undefined);
+
+    const authorization = openVaultAuthorizationWindow('passkey_change')!;
+    const settled = vi.fn();
+    const pending = instance.request(
+      'authorizePasskeyRotate',
+      {},
+      { interactive: true, authorizationWindow: authorization.id, timeoutMs: 5 * 60_000 },
+    );
+    pending.then((value) => settled({ value }), (error: unknown) => settled({ error }));
+
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(1));
+    expect(replace).toHaveBeenCalledTimes(1);
+
+    // Popup remains on same-origin about:blank for 12s on a slow connection: must NOT close or reject at 10s.
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(popup.closed).toBe(false);
+    expect(popup.close).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
+
+    // At 12s the popup finally leaves about:blank, pairs cross-origin, and completes the ceremony.
+    crossOrigin = true;
+    const [wire] = postMessage.mock.calls[0];
+    const req = instance.pending.get((wire as { id: string }).id)!;
+    window.clearTimeout(req.timer);
+    req.resolve({ ok: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledWith({ value: { ok: true } });
+
+    authorization.close();
+    iframe.remove();
+  });
 });

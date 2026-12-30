@@ -46,7 +46,7 @@ async def test_managed_controls_keep_local_results_out_of_partner_delivery(
     runtime.release.set()
     spoken, tool_calls = [], []
 
-    async def provider(config, action, value):
+    async def provider(config, action, value, **_):
         if action == "transcribe":
             return {"text": question}
         assert action == "speech"

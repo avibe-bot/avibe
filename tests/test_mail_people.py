@@ -105,6 +105,16 @@ def test_what_nobody_can_prove_does_not_pile_up_behind_a_block(homes, post):  # 
     assert {(r.quiet, r.stranger) for r in _rows(homes, "Two")} == {(None, "outside_waits")} and _wakes(homes, "Two") == []
 
 
+def test_a_letter_of_a_contact_is_not_reported_though_nothing_proves_it(homes, post):  # noqa: F811
+    entry = _two(homes, "add", address="li@acme.example")
+    for _ in range(5):
+        post(proof="no_rule")
+    waits = [row for row in _rows(homes, "Two") if row.stranger]
+    assert waits and all(_two(homes, "report", 409, id=row.id) == {"error": "changed"} for row in waits) and not homes.relay.reports
+    _two(homes, "remove", id=entry["id"])
+    assert _two(homes, "report", id=waits[0].id) == {"reported": True}
+
+
 def test_a_blocked_person_has_no_card_and_nobody_blocks_him_through_a_posing_letter(homes, post):  # noqa: F811
     entry = _two(homes, "add", address="li@acme.example", name="Lee")
     post()

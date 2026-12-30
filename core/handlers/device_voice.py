@@ -229,8 +229,12 @@ def _wav(data: bytes, *, input_audio: bool) -> None:
         raise ValueError("invalid_audio") from exc
 
 
-async def cloud_audio(config, action: str, value: str) -> dict:
-    """Host-only paired-instance proxy. No credentials or upstream bodies escape."""
+async def cloud_audio(config, action: str, value: str, *, voice: str | None = None) -> dict:
+    """Host-only paired-instance proxy. No credentials or upstream bodies escape.
+
+    ``voice`` is whose voice reads ``value`` aloud (``core.bots.bot_voice``); without one, or where the
+    configured model has no such voice, the cloud's configured voice speaks.
+    """
     from core.audio_asr import AudioAsrService
 
     asr = AudioAsrService(config)
@@ -255,14 +259,25 @@ async def cloud_audio(config, action: str, value: str) -> dict:
         if not value.strip() or len(value) > MAX_SPEECH_CHARS:
             raise ValueError("invalid_speech")
         url = runtime.base_url.rstrip("/") + "/v1/audio/speech"
-        kwargs = {"json": {"text": value}}
+        kwargs = {"json": {"text": value, **({"voice": voice} if voice else {})}}
     headers = {
         "X-Vibe-Instance-Id": runtime.instance_id,
         "X-Vibe-Device-Secret": runtime.device_secret,
     }
+    until = time.monotonic() + 60
+
+    async def ask(client, body):
+        left = aiohttp.ClientTimeout(total=max(.001, until - time.monotonic()))
+        return await client.post(url, headers=headers, allow_redirects=False, timeout=left, **body)
+
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as client:
-            async with client.post(url, headers=headers, allow_redirects=False, **kwargs) as response:
+        async with aiohttp.ClientSession() as client:
+            response = await ask(client, kwargs)
+            if response.status == 422 and voice:
+                # A cloud from before the voices refuses the field. Better the cloud's own voice than none.
+                response.close()
+                response = await ask(client, {"json": {"text": value}})
+            async with response:
                 if response.status != 200:
                     raise VoiceUpstreamFailure(response.status)
                 data = bytearray()
@@ -539,7 +554,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             if conversation.unheard_request:
                 payload = {**payload, "outcome": "not_heard"}
         elif action == "speech" and set(args) == {"action", "text"}:
-            payload = await cloud_audio(controller.config, "speech", args["text"])
+            voice = await run_sync(lambda: sessions.voice(launch))
+            payload = await cloud_audio(controller.config, "speech", args["text"], voice=voice)
         elif action == "device_control" and set(args) == {
                 "action", "conversation_id", "request_id", "text", "output"}:
             payload = await sessions.device_control(

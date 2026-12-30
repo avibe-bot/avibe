@@ -224,7 +224,7 @@ async def test_older_result_requires_a_spoken_read_on_idle_link(device_runtime, 
     base_audio = device_voice.cloud_audio
     reading = False
 
-    async def audio(config, action, value):
+    async def audio(config, action, value, **_):
         response = await base_audio(config, action, value)
         return {"text": command} if action == "transcribe" and reading else response
 
@@ -498,7 +498,7 @@ async def test_wake_during_notification_tts_preparation_is_not_delayed_by_provid
     entered, cancelled = asyncio.Event(), asyncio.Event()
     attempts = 0
 
-    async def slow(config, action, value):
+    async def slow(config, action, value, **_):
         nonlocal attempts
         if action == "speech" and value == SHORT:
             attempts += 1
@@ -1019,7 +1019,7 @@ async def test_host_zone_change_is_checked_before_notify_and_after_ready(device_
     actual = device_voice.cloud_audio
     expected = SHORT if recent else NOTICE
 
-    async def held(config, action, value):
+    async def held(config, action, value, **_):
         if action == "speech" and value == expected and point == "prepared":
             preparing.set()
             await release.wait()

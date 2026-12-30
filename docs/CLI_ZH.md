@@ -1081,7 +1081,8 @@ vibe bot remove cso
 - `set` 把一个已启用的现有 Vibey Agent 设为伙伴。它的代号就是 Agent 名称；
   以前当过伙伴的 Agent 会拿回原来的代号、Session 和目录。内置的 `vibey` Agent
   和默认 Agent 不能设为伙伴；伙伴的 Agent 也不能设为默认 Agent。
-- `update` 修改显示名称或 emoji 头像（`--emoji` 配合 `--hue`，或 `--clear-avatar`）。
+- `update` 修改显示名称、emoji 头像（`--emoji` 配合 `--hue`，或 `--clear-avatar`），或语音硬件
+  念它的回答时用的声音（`--voice`；可选的声音见帮助，`default` 回到默认）。
   角色、模型或指令用 `vibe agent update` 修改。
 - `remove` 移出伙伴，保留 Agent、Session 和目录。主伙伴不能移出。
 
@@ -1095,7 +1096,7 @@ vibe bot remove cso
 Turn 之前（他人的修改）和之后（伙伴自己的修改）自动提交，从不压缩历史。
 
 每个命令输出一个 `bot` 对象，包含 `handle`、`display_name`、`avatar`、`role`、
-`agent_name`、`session_id`、`builtin`、`hide_details`、`created_at`、`last_user_message_at`（你最近
+`agent_name`、`session_id`、`builtin`、`hide_details`、`voice`、`created_at`、`last_user_message_at`（你最近
 一次给它发消息的时间，没有则为 `null`）和 `directory`（`list` 输出 `bots`，`remove`
 输出 `bot_removed`）。
 

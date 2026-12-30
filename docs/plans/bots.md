@@ -715,7 +715,7 @@ You are `@<bot:memory>`, the background memory of the user's Bots, above all of 
 
 The roster and avatar reads require instance read access. Bot writes and
 initialization are for who manages the instance, and only their roster adds role, Agent name,
-`hide_details`, `created_at`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
+`hide_details`, `voice`, `created_at`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
 
 All Bot mutations publish one `bots.changed` invalidation after commit,
 from the shared service rather than the Web routes. CLI writers use the existing
@@ -735,7 +735,7 @@ API invalidates immediately.
 | `GET /api/bots` | Visible, active Bots in display order (D13): `handle`, `display_name` (empty means the localized main Bot default), `avatar` (`emoji` with hue, `image` with URL, or mascot), `session_id`, main Bot flag `builtin`; non-owner rows include `agent_status` and never initialize or repair a Bot. |
 | `POST /api/bots` | Create: display name, handle (optional), role, avatar (optional), model (optional). Makes the Vibey Agent, the Bot, its directory, and its Session. Refused with `bot_limit_reached` once eight custom Bots count (D12) |
 | `POST /api/bots/set` | Make an existing Vibey Agent a Bot: Agent name, display name, avatar. Refused the same way (D12) |
-| `PATCH /api/bots/{handle}` | Display name, emoji avatar (custom Bots only), `hide_details` |
+| `PATCH /api/bots/{handle}` | Display name, emoji avatar (custom Bots only), `hide_details`, `voice` (one of `core/bot_voices.py`; `null` goes back to the default) |
 | `DELETE /api/bots/{handle}` | Remove the Bot role (the main Bot refuses) |
 | `PUT /api/bots/{handle}/avatar` | Upload an image (custom Bots only); stored as `avatar.png` in the Bot's directory |
 | `GET /api/bots/{handle}/avatar` | Serve that image |

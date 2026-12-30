@@ -5158,7 +5158,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         with run_update_event_transaction(self.engine) as conn:
             conn.execute(update(agent_runs).where(
                 agent_runs.c.status.in_(_status_query_values("queued") + _status_query_values("running")),
-                agent_runs.c.callback_session_id != "", agent_runs.c.callback_status.is_(None),
+                # ``+``: by the few that are live. Else SQLite takes the index of `callback_status` and reads every Run that never had one.
+                agent_runs.c.callback_session_id != "", literal_column("+agent_runs.callback_status").is_(None),
             ).values(callback_status="pending"))
 
     def mark_callback_pending(

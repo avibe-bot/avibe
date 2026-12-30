@@ -24,6 +24,21 @@ pub struct Instance {
     pub relationship: Relationship,
     pub owner_email: Option<String>,
     pub available: bool,
+    #[serde(default, deserialize_with = "deserialize_instance_version")]
+    pub version: Option<String>,
+}
+
+// The catalog's display-only version must never make an otherwise valid session unreadable.
+// Match the backend's trimmed, 80 UTF-16 code unit, visible-string contract.
+fn deserialize_instance_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    // Rust strings cannot contain surrogate code points (Cs).
+    static UNSAFE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").unwrap());
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(|value| {
+        let value = value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{FEFF}');
+        (!value.is_empty() && value.encode_utf16().count() <= 80 && !UNSAFE.is_match(value)).then(|| value.to_owned())
+    }))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

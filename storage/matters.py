@@ -322,7 +322,7 @@ def by_a_stranger(conn: Connection, turn_id: str) -> bool:
     from storage.message_revisions import work_of
 
     return conn.execute(sql(
-        "SELECT 1 FROM json_each(:turns) t CROSS JOIN message_deliveries d ON d.turn_id = t.value AND d.state = 'accepted' JOIN messages m ON m.id = d.message_id "
+        "SELECT 1 FROM json_each(:turns) t CROSS JOIN message_deliveries d ON d.turn_id = t.value AND +d.state = 'accepted' JOIN messages m ON m.id = d.message_id "
         "JOIN json_each(json_insert(coalesce(json_extract(m.metadata_json, '$.merged_harness_sources'), '[]'), "
         " '$[#]', json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific'))) said "
         "WHERE said.type = 'object' AND json_extract(said.value, '$.im_origin') IS NOT NULL "

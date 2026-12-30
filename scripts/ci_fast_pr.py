@@ -59,6 +59,7 @@ UI_PYTHON_CONTRACT_FILES = frozenset({
     'ui/src/lib/apiClient/domains/settingsApi.ts',
     'ui/src/lib/apiClient/types/botsAgents.ts',
     'ui/src/lib/bootSession.ts',
+    'ui/src/lib/botVoices.ts',
     'ui/src/lib/effortOptions.ts',
     'ui/src/lib/localStore/index.ts',
     'ui/src/lib/platforms.ts',

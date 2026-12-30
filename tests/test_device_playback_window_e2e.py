@@ -38,7 +38,7 @@ async def test_six_hour_old_fast_completion(device_runtime, monkeypatch, path):
     speaking_read = False
     base_audio = device_voice.cloud_audio
 
-    async def audio(config, action, value):
+    async def audio(config, action, value, **_):
         response = await base_audio(config, action, value)
         return {'text': '读一下。'} if speaking_read and action == 'transcribe' else response
 
@@ -87,7 +87,7 @@ async def test_late_quiet_opportunity_stays_badge_only(device_runtime, monkeypat
     use_result(runtime, SHORT)
     base_audio = device_voice.cloud_audio
     if late == 'preparation':
-        async def slow_audio(config, action, value):
+        async def slow_audio(config, action, value, **_):
             response = await base_audio(config, action, value)
             if action == 'speech' and value == SHORT:
                 clock[0] = completed + timedelta(seconds=165, microseconds=1)
@@ -236,7 +236,7 @@ async def test_late_daytime_preparation_replaces_first_offer_with_notice(device_
     use_result(runtime, SHORT)
     base_audio = device_voice.cloud_audio
 
-    async def slow_audio(config, action, value):
+    async def slow_audio(config, action, value, **_):
         response = await base_audio(config, action, value)
         if action == 'speech' and value == SHORT:
             clock[0] = completed + timedelta(seconds=165, microseconds=1)
@@ -266,7 +266,7 @@ async def test_silent_wake_crossing_deadline_during_tts_ends_normally(device_run
     monkeypatch.setattr(runtime.controller.device_sessions, 'after_terminal', lambda *_: None)
     base_audio = device_voice.cloud_audio
 
-    async def slow_audio(config, action, value):
+    async def slow_audio(config, action, value, **_):
         response = await base_audio(config, action, value)
         if action == 'speech' and value == SHORT:
             clock[0] = completed + timedelta(seconds=165, microseconds=1)

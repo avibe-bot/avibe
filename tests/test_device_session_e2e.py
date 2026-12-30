@@ -193,7 +193,7 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
 
     calls, speech_texts = [], []
 
-    async def audio_provider(config, action, value):
+    async def audio_provider(config, action, value, **_):
         from core.handlers.device_voice import _wav
 
         calls.append(action)

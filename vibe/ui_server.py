@@ -6831,10 +6831,10 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
-#: Who may write to whom without being asked, and which letter a partner gets in the user's name: only he himself decides that,
-#: at this computer too.
+#: Who may write to whom without being asked, which letter a partner gets in the user's name, and which one avibe.bot reads: only he
+#: himself decides that, at this computer too.
 _HIS_OWN_HAND = frozenset("/api/mail/" + act for act in (
-    "friends/add", "friends/answer", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over", "sending/decide"))
+    "friends/add", "friends/answer", "friends/own", "friends/unblock", "friends/report", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over", "sending/decide"))
 
 
 def _by_his_own_hand(context, path: str, client, server) -> str:
@@ -6906,6 +6906,7 @@ _MAILBOX_OPENINGS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mailbo
 @app.get("/api/mail/strangers", include_in_schema=False)
 @app.get("/api/mail/strangers/stranger", include_in_schema=False)
 @app.post("/api/mail/friends/block", include_in_schema=False)
+@app.post("/api/mail/friends/report", include_in_schema=False)
 @app.get("/api/mail/friends", include_in_schema=False)
 @app.get("/api/mail/friends/count", include_in_schema=False)
 @app.get("/api/mail/friends/read", include_in_schema=False)
@@ -6956,13 +6957,13 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if path in _HIS_OWN_HAND:
                     road = await asyncio.to_thread(_by_his_own_hand, context, path, starlette_request.scope.get("client"), starlette_request.scope.get("server"))
             if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters", "/api/mail/threads", "/api/mail/sending")):
-                result, status = await asyncio.to_thread(_mail_friends, context, action, data, acts=request.method != "GET")
+                ask = functools.partial(_mail_friends, context, action, data, acts=request.method != "GET")
             else:
                 ask = functools.partial(request_mailbox, _projects_engine, context, action, data, ring=app.mail_ring)
-                if action == "open":
-                    result, status = await asyncio.get_running_loop().run_in_executor(_MAILBOX_OPENINGS, contextvars.copy_context().run, ask)
-                else:
-                    result, status = await asyncio.to_thread(ask)
+            if action in ("open", "report"):
+                result, status = await asyncio.get_running_loop().run_in_executor(_MAILBOX_OPENINGS, contextvars.copy_context().run, ask)
+            else:
+                result, status = await asyncio.to_thread(ask)
             if road and status == 200:
                 # No address: the entry has it, and its number leads there.
                 logger.info("Mail: %s, %s, entry %s", path, road, result.get("id") or data.get("id") or data.get("bot"))

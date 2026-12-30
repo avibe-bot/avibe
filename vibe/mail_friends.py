@@ -35,6 +35,7 @@ _preview_lock = Lock()
 # so cap those separately and never occupy the ring resolver's slot.
 _lookups = BoundedSemaphore(2)
 _dials = BoundedSemaphore(2)
+_reports = BoundedSemaphore(1)
 
 
 def _directory(engine, identity, action, target, credentials, fence):
@@ -171,7 +172,27 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             state = mail_asks.decide(conn, *asked, label=book.label, sends_as=wanted) or mail_sending.decide(conn, *asked, sends_as=renamed)
             return dict(state=state)
 
+    def report():
+        with admitted() as (conn, book, scope, _):
+            settings.validate(action, data)
+            letter = mail_quiet.reported(conn, book, data["id"])
+
+        def fence():
+            with admitted(expected=scope) as (conn, book, _, _):
+                if mail_quiet.reported(conn, book, data["id"]) != letter:
+                    raise MailError("changed")
+
+        if not _reports.acquire(blocking=False):
+            raise MailError("later")
+        try:
+            Relay(scope[0], fence, dial_slots=_dials).report(letter)
+        finally:
+            _reports.release()
+        return dict(reported=True)
+
     def run():
+        if action == "report":
+            return report()
         if action in ("fetch", "seen", "decide"):
             settings.validate(action, data)
             return retry_sqlite_write(dict(fetch=fetch, seen=look, decide=decide)[action])

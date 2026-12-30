@@ -29,9 +29,9 @@ let fallbackReason: 'prf' | 'other' | null = null;
 // Some failures in the app look exactly like a user's cancel. A system refusal before any passkey
 // sheet reaches the sandbox as the same `NotAllowedError` a cancel does, so it reports
 // `passkey_cancelled` (the protected seed-phrase window reports both as `authorization_cancelled`).
-// A reserved window the sandbox never loads into ends at the frame's pairing timeout as
-// `authorization_window_closed`, as a window the user closed does. One such cancel is respected; a
-// second in a row with no passkey step succeeding in between offers the browser rather than loop.
+// One such cancel is respected; a second in a row with no passkey step succeeding in between offers
+// the browser rather than loop. A reserved window that is still open when pairing fails is never a
+// user cancel and switches to the browser on the first occurrence (see `immediateFallback`).
 let cancelsInARow = 0;
 const CANCELS_BEFORE_BROWSER = 2;
 // The failure that moved the page, so only the attempt it ended says so (see `isVaultPasskeyFallback`).
@@ -95,20 +95,29 @@ const notWhereItRuns = (code: string): boolean =>
  * page to the browser hand-off: the window could not be opened, the passkey was not offered, or
  * the ceremony errored. Elsewhere it does nothing. `cancelMayBeFailure`: the client knows this
  * step reports an in-app failure as the cancel it ended with, so that cancel counts like
- * `passkey_cancelled` (see `cancelsInARow`). Returns true when this step caused the handoff.
+ * `passkey_cancelled` (see `cancelsInARow`). `immediateFallback`: the client proved the failure
+ * cannot be a user cancel (for example, a reserved window still sitting open on `authorization_window_closed`),
+ * so it switches to the browser on the first occurrence. Returns true when this step caused the handoff.
  */
-export function recordVaultPasskeyOutcome(error: unknown, cancelMayBeFailure = false): boolean {
+export function recordVaultPasskeyOutcome(
+  error: unknown,
+  cancelMayBeFailure = false,
+  immediateFallback = false,
+): boolean {
   if (!canRunDesktopVaultPasskey() || fallbackReason) return false;
   if (error == null) {
     cancelsInARow = 0;
     return false;
   }
   const code = typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'sandbox_error';
-  if (code === 'passkey_cancelled' || cancelMayBeFailure) {
-    cancelsInARow += 1;
-    if (cancelsInARow < CANCELS_BEFORE_BROWSER) return false;
-  } else if (CANCELLED.has(code) || notWhereItRuns(code)) {
-    return false;
+  if (notWhereItRuns(code)) return false;
+  if (!immediateFallback) {
+    if (code === 'passkey_cancelled' || cancelMayBeFailure) {
+      cancelsInARow += 1;
+      if (cancelsInARow < CANCELS_BEFORE_BROWSER) return false;
+    } else if (CANCELLED.has(code)) {
+      return false;
+    }
   }
   fallbackReason = code === 'passkey_prf_unavailable' ? 'prf' : 'other';
   if (typeof error === 'object') movedBy.add(error);

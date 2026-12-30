@@ -268,7 +268,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     })),
     updateBot: async (
       handle: string,
-      payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean },
+      payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean; voice?: string },
     ): Promise<Bot> => botFromResponse(await botRequest(`/api/bots/${encodeURIComponent(handle)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },

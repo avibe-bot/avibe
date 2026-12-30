@@ -6615,6 +6615,28 @@
       "noBoundRooms": "没有",
       "noChatAppsConnected": "还没有接入聊天应用",
       "readFailed": "暂时读不到"
+    },
+    "voice": {
+      "entry": "声音",
+      "title": "{{partner}}的声音",
+      "default": "默认",
+      "names": {
+        "huan": "龙安欢",
+        "lingxin": "龙安灵心",
+        "fengyue": "龙安风悦",
+        "nanchuan": "许南川"
+      },
+      "words": {
+        "huan": "女声，开朗",
+        "lingxin": "女声，温柔",
+        "fengyue": "女声，平稳自然",
+        "nanchuan": "男声，有磁性"
+      },
+      "where": "接了语音硬件，它回答时用这个声音念。",
+      "whereOff": "这台电脑还没接语音硬件。接上以后，它回答时用这个声音念。",
+      "failed": "试听暂时放不出来，再点一次。",
+      "speaking": "正在念",
+      "unsaved": "没有存上，再点一次。"
     }
   },
   "editor": {
@@ -8041,7 +8063,6 @@
         "reset": "重置",
         "resetBadge": "已重置",
         "addSecond": "添加第二把",
-        "addInBrowser": "在浏览器中添加",
         "statusNone": "还没有设置",
         "statusEmpty": "已设置 · 没有保护档条目",
         "statusProtected_one": "已设置 · 保护着 {{count}} 个条目",
@@ -8122,6 +8143,7 @@
           "verifySubtitle": "新通行密钥已创建。",
           "verifyFactTestOpen": "用新通行密钥试开一次保险库。",
           "verifyFactStillActive": "试开成功才换过去；现在旧通行密钥还在用。",
+          "verifyFactStillActiveAdd": "试开通过后两把同时可用；没通过不会改动现有设置。",
           "verifyAction": "用新通行密钥试开",
           "confirming": "正在确认结果…",
           "confirmingUncertain": "暂时无法确认更换结果。请先保留新旧两个通行密钥，稍后重新确认。",
@@ -8131,6 +8153,7 @@
           "cancel": "取消",
           "openInBrowser": "在浏览器中更换",
           "browserNote": "在浏览器中完成通行密钥更换。",
+          "browserFallbackNote": "这一步没能在桌面端完成，请在浏览器中继续（同一个 Avibe）。",
           "errors": {
             "popupBlocked": "请允许此站点打开弹窗，然后重试。",
             "prfUnavailable": "存在这个位置的通行密钥打不开保护档，没有加到保险库里。请选别的位置再试一次。",

@@ -13,7 +13,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from core import surface_v1 as wire
-from core.bots import bot_from_agent, bot_session_id, voice_target_refusal
+from core.bots import bot_from_agent, bot_session_id, bot_voice, voice_target_refusal
 from core.handlers.device_chat import identifier
 from core.handlers.device_idle import QuietHours, quiet_settings, resolve_quiet_hours
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
@@ -373,6 +373,16 @@ class DeviceSessions:
                     if self._acquisitions.get(key) is acquisition:
                         del self._acquisitions[key]
         return {"conversation_id": conversation.id, "execution_policy": POLICY, "device_control": True}
+
+    def voice(self, launch):
+        """The voice of the partner this listener's open conversation is with; None when none is open."""
+        with self._owners_lock:
+            bot = next((c.binding.bot for c in self.conversations.values()
+                        if c.binding.launch == launch and not c.closed), None)
+        if bot is None:
+            return None
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return bot_voice(conn, bot)
 
     def _conversation(self, cid):
         conversation = self.conversations.get(identifier(cid))

@@ -17511,9 +17511,9 @@ def build_parser(*, account_browser: bool = False):
 
     bot_update_parser = bot_subparsers.add_parser(
         "update",
-        help="Change a Bot's display name or avatar",
+        help="Change a Bot's display name, avatar, or voice",
         description=(
-            "Change a Bot's display name or emoji avatar. Change its role, model, or instructions with "
+            "Change a Bot's display name, emoji avatar, or the voice that reads its answers aloud. Change its role, model, or instructions with "
             "`vibe agent update`. Bots are listed by recent use, so there is no position to set."
         ),
         error_help_command="vibe bot update --help",
@@ -17521,6 +17521,13 @@ def build_parser(*, account_browser: bool = False):
     bot_update_parser.add_argument("handle", help="Bot handle")
     bot_update_parser.add_argument("--name", help="New display name")
     add_avatar_args(bot_update_parser, clear=True)
+    from core.bot_voices import BOT_VOICES
+
+    bot_update_parser.add_argument(
+        "--voice", choices=(*BOT_VOICES, "default"), metavar="VOICE",
+        help="Voice on voice hardware: " + "; ".join(f"{voice} ({words})" for voice, words in BOT_VOICES.items())
+        + "; or 'default'",
+    )
     _add_json_noop(bot_update_parser)
 
     bot_remove_parser = bot_subparsers.add_parser(

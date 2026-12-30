@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -443,6 +445,60 @@ def test_hide_details_is_on_until_turned_off_for_that_bot_alone(service):
     assert service.get_bot("main").hide_details is False
     service.remove_bot("alpha")
     assert service.set_bot("alpha", display_name="Alpha").hide_details is False
+
+
+def test_a_bot_speaks_in_the_default_voice_until_one_is_chosen_for_it_alone(service):
+    from core.bot_voices import BOT_VOICES, DEFAULT_BOT_VOICE
+    from core.bots import BotError
+    from core.vibe_agents import agent_bot_record
+
+    def stored(handle):
+        return agent_bot_record(service.get_bot(handle).agent).get("voice")
+
+    for name in ("Alpha", "Beta"):
+        service.create_bot(display_name=name)
+    assert {bot.handle: bot.voice for bot in service.list_bots()} == dict.fromkeys(("main", "alpha", "beta"), DEFAULT_BOT_VOICE)
+    # Nothing is written for a Bot nobody chose for, so a later default reaches it.
+    assert [stored(handle) for handle in ("main", "alpha", "beta")] == [None, None, None]
+
+    assert service.update_bot("alpha", voice="xunanchuan_v3.1").to_payload()["voice"] == "xunanchuan_v3.1"
+    service.update_bot("alpha", display_name="Alpha Prime")
+    assert (service.get_bot("alpha").voice, service.get_bot("beta").voice) == ("xunanchuan_v3.1", DEFAULT_BOT_VOICE)
+    # Choosing the default is a choice too; only None goes back to never chosen.
+    service.update_bot("beta", voice=DEFAULT_BOT_VOICE)
+    assert stored("beta") == DEFAULT_BOT_VOICE
+    service.update_bot("beta", voice=None)
+    assert stored("beta") is None
+
+    for wrong in ("nobody", "", 7, ["xunanchuan_v3.1"]):
+        with pytest.raises(BotError) as refused:
+            service.update_bot("alpha", voice=wrong)
+        assert refused.value.code == "bot_voice_invalid"
+    assert service.get_bot("alpha").voice == "xunanchuan_v3.1"
+
+    # The main Bot's repair and setting a removed Bot again rebuild the record: the choice stays.
+    service.update_bot("main", voice="longanhuan_v3.1")
+    service.ensure_main_bot()
+    assert service.get_bot("main").voice == "longanhuan_v3.1"
+    service.remove_bot("alpha")
+    assert service.set_bot("alpha", display_name="Alpha").voice == "xunanchuan_v3.1"
+
+    # The page draws its own list: the same voices in the same order, and the same default.
+    page = (Path(__file__).parents[1] / "ui/src/lib/botVoices.ts").read_text(encoding="utf-8")
+    assert re.findall(r"id: '([^']+)'", page) == list(BOT_VOICES)
+    assert re.search(r"DEFAULT_BOT_VOICE = '([^']+)'", page)[1] == DEFAULT_BOT_VOICE
+
+
+def test_a_voice_this_version_does_not_know_is_kept_and_the_default_speaks(service):
+    """Going back to an older version must not lose what a newer one stored."""
+    from core.bot_voices import DEFAULT_BOT_VOICE
+    from core.vibe_agents import agent_bot_record
+
+    bot = service.create_bot(display_name="Alpha")
+    with service.engine.begin() as conn:
+        service._write_record(conn, bot.agent, {**agent_bot_record(bot.agent), "voice": "voice-of-2027"})
+    assert service.update_bot("alpha", hide_details=False).voice == DEFAULT_BOT_VOICE
+    assert agent_bot_record(service.get_bot("alpha").agent)["voice"] == "voice-of-2027"
 
 
 # --- at most eight custom Bots (D12) ---------------------------------------------------------------------------------
