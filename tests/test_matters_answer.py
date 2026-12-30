@@ -151,7 +151,7 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
         assert len(matters.waits(conn, PERSON)) == 2  # They stand: only the Session knows whether that was the answer.
     _say(owner, here, 'And this', 'more')
     await takes(engine, wakes[-1], 'turn_more')
-    monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
+    monkeypatch.setattr(matters, 'HIS_REST', timedelta(seconds=-5))  # No rest at all; the look counts whole seconds.
     assert await asked() == once
     with engine.begin() as conn:
         matters.wait(conn, PERSON, 'voice', {'after': ref, 'message': 'read it out slowly'}, datetime.now(timezone.utc))
