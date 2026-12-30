@@ -8,6 +8,7 @@ from hashlib import sha256
 import os
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import aiohttp
 from aiohttp import web
@@ -156,6 +157,30 @@ async def test_idle_notice_versus_identical_result(cloud, device_runtime, monkey
     ]
 
 
+async def test_generic_idle_notice_survives_rename_without_settling_result(cloud, device_runtime, monkeypatch):
+    runtime = device_runtime
+    cloud.text = "Check the files."
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=15)
+    use_result(runtime, MULTI)
+    with BotService() as bots:
+        bots.update_bot("main", display_name="Dr. Who")
+    async with cloud.connect() as ws:
+        sid = await idle_hello(ws)
+        rid, end = await begin_work(ws, sid, runtime)
+        await await_commit(runtime, clock, completed)
+        await ws.send_json(end)
+        await expect_badge(ws, sid, 1)
+        offer = await expect_notification(ws, sid)
+        assert [request["text"] for request, _ in cloud.requests] == ["I've passed that along.", "Your partner is done."]
+        with BotService() as bots:
+            bots.update_bot("main", display_name="Renamed")
+        await ready(ws, offer)
+        await playback(ws, notify_id=offer["notify_id"])
+        await no_wire(ws)
+        assert not _pending_window(runtime)["requests"][rid]["settled"]
+        assert len(_durable_rows(runtime)[1]) == 1
+
+
 @asynccontextmanager
 async def provider(handler):
     paths.get_state_dir().mkdir(parents=True, exist_ok=True)
@@ -284,15 +309,40 @@ async def test_untrusted_filesystem_is_a_miss_without_touching_the_target(tmp_pa
         assert target.read_bytes() == b"outside"
 
 
+@pytest.mark.parametrize("entry", [".DS_Store", "foreign", "symlink", "hardlink"])
+async def test_only_regular_finder_metadata_is_ignored(tmp_path, entry):
+    root = paths.get_state_dir() / "device-prompt-cache/v1"
+    assert root.is_relative_to(tmp_path)
+    root.parent.mkdir(mode=0o700, parents=True)
+    root.mkdir(mode=0o700)
+    metadata = root / ("other" if entry == "foreign" else ".DS_Store")
+    target = tmp_path / "outside"
+    target.write_bytes(b"metadata")
+    if entry == "symlink":
+        metadata.symlink_to(target)
+    elif entry == "hardlink":
+        os.link(target, metadata)
+    else:
+        metadata.write_bytes(b"metadata")
+        metadata.chmod(0o644 if entry == ".DS_Store" else 0o600)
+    key = "a" * 64
+    await cache.save(key, FIRST, audio())
+    assert metadata.read_bytes() == target.read_bytes() == b"metadata"
+    assert await cache.load(key) == ((FIRST, audio()) if entry == ".DS_Store" else None)
+
+
 async def test_concurrent_writers_keep_both_limits_and_private_records(monkeypatch):
     root = paths.get_state_dir() / "device-prompt-cache/v1"
     paths.get_state_dir().mkdir(parents=True, exist_ok=True)
     wav = audio()
+    root.parent.mkdir(mode=0o700)
+    root.mkdir(mode=0o700)
+    (root / ".DS_Store").write_bytes(b"finder")
     for count_limit, byte_limit in [(4, 1_000_000), (32, 2 * (len(wav) + 99))]:
         monkeypatch.setattr(cache, "MAX_ENTRIES", count_limit)
         monkeypatch.setattr(cache, "MAX_BYTES", byte_limit)
         await asyncio.gather(*(cache.save(f"{i:064x}", FIRST, wav) for i in range(12)))
-        files = list(root.iterdir())
+        files = [item for item in root.iterdir() if item.name != ".DS_Store"]
         assert len(files) == min(count_limit, byte_limit // (len(wav) + 99))
         assert sum(item.stat().st_size for item in files) <= byte_limit
         assert all(item.stat().st_mode & 0o777 == 0o600 for item in files)
@@ -320,6 +370,47 @@ async def test_cancelled_validation_never_plays_the_old_wav():
                 await task
         finally:
             release.set()
+
+
+@pytest.mark.parametrize("kind", ["sessionNotHeard", "sessionHandoffGeneric"])
+async def test_unnamed_prompt_survives_rename_and_reuses_the_same_record(receipt_owner, monkeypatch, kind):
+    h = receipt_owner
+    sent = []
+
+    async def reply(request):
+        sent.append((await request.json(), request.headers.get(HEADER)))
+        if sent[-1][1] == FIRST:
+            return web.Response(status=204, headers={HEADER: FIRST})
+        return web.Response(body=audio(), content_type="audio/wav", headers={HEADER: FIRST})
+
+    async with provider(reply) as runtime:
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: runtime)
+        before = h.counts()
+        with BotService() as bots:
+            bots.update_bot("main", display_name="Dr. First")
+        for name in ("Dr. Who", "Vibey!"):
+            rid = str(uuid4())
+            if kind == "sessionNotHeard":
+                h.conversation.unheard_request = rid
+                await h.answer(rid=rid)
+            else:
+                await h.answer("Check the build.", rid=rid)
+            assert h.conversation.envelope.prompt.kind == kind
+            assert h.conversation.envelope.prompt.name is None
+            result = await h.owner.prompt_speech(h.peer, h.events[0]["prompt_ref"], h.speech[0])
+            assert base64.b64decode(result["audio"]) == audio()
+            with BotService() as bots:
+                bots.update_bot("main", display_name=name)
+            await h.drain()
+            assert h.conversation.envelope is None
+            await h.owner.close(h.peer, h.conversation.id)
+            await h.open()
+        assert sent[0][0] == sent[1][0] and [value for _, value in sent] == [None, FIRST]
+        assert len(list((paths.get_state_dir() / "device-prompt-cache/v1").iterdir())) == 1
+        if kind == "sessionNotHeard":
+            assert h.counts() == before
+        else:
+            assert all(not request["settled"] for request in h.pending_entries.values())
 
 
 async def test_reference_is_owned_by_the_current_envelope_and_display_name(receipt_owner, monkeypatch):

@@ -621,12 +621,13 @@ class DeviceSessions:
         def read():
             with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
                 prompt = envelope.prompt
-                name = " ".join(self._display_name(conn, binding).split())
-                if self._language() != prompt.language or (prompt.name is not None and name != prompt.name):
+                if self._language() != prompt.language:
+                    raise _StalePrompt("speech_withheld")
+                if prompt.name is not None and " ".join(self._display_name(conn, binding).split()) != prompt.name:
                     raise _StalePrompt("speech_withheld")
                 voice = bot_voice(conn, binding.bot)
                 scope = device_prompt_cache.scope(config, runtime)
-                return voice, device_prompt_cache.key_for(binding, prompt, name, envelope.parts[0], voice, scope)
+                return voice, device_prompt_cache.key_for(binding, prompt, envelope.parts[0], voice, scope)
 
         identity = await asyncio.to_thread(read)
         if (conversation.closed or conversation.envelope is not envelope or self.controller.config is not config

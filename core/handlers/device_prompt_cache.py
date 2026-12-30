@@ -40,9 +40,9 @@ def scope(config, runtime):
     return runtime.base_url, runtime.instance_id, getattr(cloud, "instance_secret_generation", None)
 
 
-def key_for(binding, prompt, name, text, voice, current_scope):
+def key_for(binding, prompt, text, voice, current_scope):
     fields = (current_scope, binding.binding_id, binding.generation, binding.bot_agent_id,
-              prompt.kind, prompt.language, name, text, voice)
+              prompt.kind, prompt.language, prompt.name, text, voice)
     return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -108,8 +108,12 @@ def _write(key, validator, wav):
         entries = []
         for name in os.listdir(directory):
             info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600):
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                raise PermissionError("unsafe prompt cache entry")
+            # Finder owns this metadata, not the cache. Never read, evict or rewrite it.
+            if name == ".DS_Store":
+                continue
+            if stat.S_IMODE(info.st_mode) != 0o600:
                 raise PermissionError("unsafe prompt cache entry")
             if name == ".pending":
                 os.unlink(name, dir_fd=directory)

@@ -18,22 +18,26 @@ A reference is valid only for the current
 prepared single-part envelope, verified peer, binding and exact text. A new
 notice replacing a result has its own reference even when the request ID is
 reused. Recheck the local rendering and voice before using prepared audio.
-A changed local identity withdraws the preparation at the existing playback
-checks. Existing playback and receipt gates remain authoritative. There is no
-new first-frame grant for firmware or envelopes that did not have one.
+A rename withdraws a prepared named prompt but does not invalidate an unnamed
+retry cue or generic notice. Voice, language and pairing remain part of every
+prompt's identity and are checked at the existing playback gates. The same
+receipt rules apply, with no new first-frame grant for firmware or envelopes
+that did not have one.
 
 The host stores a bounded set of private files under
 `state/device-prompt-cache/v1`. A key covers the pairing, instance, backend,
-prompt, language, name, exact text and requested voice. The server's opaque
-validator binds the effective voice and configuration. No credentials or user
-input go to disk. Verify the key, record integrity and WAV before sending a
+prompt, language, rendered name (only when spoken), exact text and requested
+voice. The server's opaque validator binds the effective voice and
+configuration. No credentials or user input go to disk. Verify the key, record integrity and WAV before sending a
 validator. Treat broken records or unavailable storage as misses. Binding and
 pairing changes make prior entries ineligible; old files age out under the same
 limits. The directory is owner-only (0700), with 0600 records. Serialize updates
 under the directory lock and atomically replace a single file containing the
 validator, WAV and a key-bound checksum. Reject links, cap storage at 32 files
-and 8 MiB including temporary writes, and evict the oldest writes first. Disk
-work runs off the event loop with a short wait limit.
+and 8 MiB including temporary writes, and evict the oldest writes first. The
+only ignored foreign entry is Finder's regular, single-link, user-owned
+`.DS_Store`; it is never read, counted or removed. Disk work runs off the event
+loop with a short wait limit.
 
 Backend #664 (`877f8af49fdb54dfea0d1c30df39d2e51bbe3a12`): send the usual
 paired POST to `/v1/audio/speech`, optionally with `X-Avibe-Speech-Config`.
