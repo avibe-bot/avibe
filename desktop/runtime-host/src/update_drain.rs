@@ -38,12 +38,22 @@ pub fn take_update_selector(args: &mut Vec<String>) -> Option<String> {
     selector
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerReceipt {
+    pub instance: String,
+    pub owner_pid: u32,
+    pub owner_start_token: String,
+}
+
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Ticket {
     selector: String,
     token: String,
     instance: String,
+    owner_pid: u32,
+    owner_start_token: String,
     runtime_id: String,
     home: PathBuf,
     python: PathBuf,
@@ -63,7 +73,7 @@ pub struct UpdateDrain {
     selector: String,
     token: String,
     holder: String,
-    instance: Option<String>,
+    receipt: Option<ControllerReceipt>,
     lease_confirmed: bool,
     directory: Option<PathBuf>,
     committed: bool,
@@ -82,7 +92,7 @@ impl UpdateDrain {
             selector: operation_id(),
             token: operation_id(),
             holder: operation_id(),
-            instance: None,
+            receipt: None,
             lease_confirmed: false,
             directory: None,
             committed: false,
@@ -90,18 +100,18 @@ impl UpdateDrain {
     }
 
     pub fn prepare(&mut self) {
-        let (outcome, instance) = self
+        let (outcome, receipt) = self
             .launcher
             .managed_restart_drain(&["prepare", &self.token, &self.runtime_id, &self.holder], &self.home);
-        self.instance = instance;
-        self.lease_confirmed = outcome == DrainOutcome::Prepared && self.instance.is_some();
-        if let Some(instance) = &self.instance {
+        self.receipt = receipt;
+        self.lease_confirmed = outcome == DrainOutcome::Prepared && self.receipt.is_some();
+        if let Some(receipt) = &self.receipt {
             if self.lease_confirmed {
                 return;
             }
             // A lost reply might have left the fence armed. Try to withdraw
             // this exact attempt. If the listener is stuck, the lease expires.
-            self.abort_holder(&self.holder, instance);
+            self.abort_holder(&self.holder, &receipt.instance);
         }
     }
 
@@ -124,9 +134,8 @@ impl UpdateDrain {
     }
 
     pub fn publish(&mut self, version: &str, executable: &Path, transfer_to_worker: bool) -> Result<(), String> {
-        let Some(instance) = self.instance.clone() else {
-            return Ok(());
-        };
+        let Some(receipt) = &self.receipt else { return Ok(()) };
+        let instance = &receipt.instance;
         let directory = self.directory.as_ref().ok_or("update handoff not staged")?;
         let (python, runtime_root) = self
             .launcher
@@ -141,6 +150,8 @@ impl UpdateDrain {
             selector: self.selector.clone(),
             token: self.token.clone(),
             instance: instance.clone(),
+            owner_pid: receipt.owner_pid,
+            owner_start_token: receipt.owner_start_token.clone(),
             runtime_id: self.runtime_id.clone(),
             home: self.home.clone(),
             python: python.into(),
@@ -157,16 +168,16 @@ impl UpdateDrain {
         };
         if self.lease_confirmed && transfer_to_worker {
             let result = self.launcher.managed_restart_drain(
-                &["renew", &self.token, &self.runtime_id, &self.holder, &instance, &next],
+                &["renew", &self.token, &self.runtime_id, &self.holder, instance, &next],
                 &self.home,
             );
             if result.0 != DrainOutcome::Prepared {
                 // A lost transfer reply can leave either holder in charge.
                 // Withdraw the original and, on ambiguity, the allocated next holder.
                 if result.0 == DrainOutcome::Unconfirmed {
-                    self.abort_holder(&next, &instance);
+                    self.abort_holder(&next, instance);
                 }
-                self.abort_holder(&self.holder, &instance);
+                self.abort_holder(&self.holder, instance);
                 self.lease_confirmed = false;
                 ticket.lease_confirmed = false;
             } else {
@@ -181,7 +192,7 @@ impl UpdateDrain {
     }
 
     pub fn selector(&self) -> Option<&str> {
-        self.instance.as_ref().map(|_| self.selector.as_str())
+        self.receipt.as_ref().map(|_| self.selector.as_str())
     }
 
     pub fn has_lease(&self) -> bool {
@@ -201,8 +212,8 @@ impl UpdateDrain {
             return false;
         }
         if !acknowledged && self.lease_confirmed {
-            if let Some(instance) = &self.instance {
-                self.abort_holder(&self.holder, instance);
+            if let Some(receipt) = &self.receipt {
+                self.abort_holder(&self.holder, &receipt.instance);
             }
         }
         let _ = crate::private_runtime::remove_path_no_follow(dir);
@@ -211,17 +222,16 @@ impl UpdateDrain {
         true
     }
 
-    pub fn renew(&self) -> bool {
-        self.lease_confirmed
-            && self.instance.as_ref().is_some_and(|instance| {
-                self.launcher
-                    .managed_restart_drain(
-                        &["renew", &self.token, &self.runtime_id, &self.holder, instance],
-                        &self.home,
-                    )
-                    .0
-                    == DrainOutcome::Prepared
-            })
+    pub fn renew(&self) -> DrainOutcome {
+        let Some(receipt) = self.receipt.as_ref().filter(|_| self.lease_confirmed) else {
+            return DrainOutcome::Unsupported;
+        };
+        self.launcher
+            .managed_restart_drain(
+                &["renew", &self.token, &self.runtime_id, &self.holder, &receipt.instance],
+                &self.home,
+            )
+            .0
     }
 }
 
@@ -231,8 +241,8 @@ impl Drop for UpdateDrain {
             return;
         }
         if self.lease_confirmed {
-            if let Some(instance) = &self.instance {
-                self.abort_holder(&self.holder, instance);
+            if let Some(receipt) = &self.receipt {
+                self.abort_holder(&self.holder, &receipt.instance);
             }
         }
         if let Some(dir) = self.directory.as_ref() {
@@ -308,7 +318,11 @@ fn write_ticket(directory: &Path, ticket: &Ticket) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(&mut file, ticket)?;
     file.flush()?;
-    file.persist_noclobber(directory.join(TICKET)).map_err(|e| e.error)?;
+    // Publish only after closing the write handle. A Windows reader may
+    // otherwise see the new name but be unable to open its contents yet.
+    file.into_temp_path()
+        .persist_noclobber(directory.join(TICKET))
+        .map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -318,6 +332,10 @@ fn uuid(value: &str) -> bool {
 
 fn instance_id(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_start_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Ticket {
@@ -355,6 +373,8 @@ impl Ticket {
             || !uuid(&value.token)
             || value.token == selector
             || !instance_id(&value.instance)
+            || value.owner_pid == 0
+            || !valid_start_token(&value.owner_start_token)
             || !uuid(&value.worker_holder)
             || !uuid(&value.successor_holder)
             || value.target_version != version
@@ -484,6 +504,8 @@ impl UpdateSuccessor {
             "token": guard.ticket.token,
             "successor_holder": guard.ticket.successor_holder,
             "instance": guard.ticket.instance,
+            "owner_pid": guard.ticket.owner_pid,
+            "owner_start_token": guard.ticket.owner_start_token,
             "runtime_id": guard.ticket.runtime_id,
             "home": guard.ticket.home,
             "issued_unix": guard.ticket.issued_unix,
@@ -530,9 +552,9 @@ impl Drop for UpdateSuccessor {
     }
 }
 
-pub(crate) fn run_receipt_helper(command: &mut Command, budget: Duration) -> (DrainOutcome, Option<String>) {
-    // A private helper prints at most its instance id; capture in an unnamed
-    // file so a malformed helper cannot fill a pipe while we await its exit.
+pub(crate) fn run_receipt_helper(command: &mut Command, budget: Duration) -> (DrainOutcome, Option<ControllerReceipt>) {
+    // Capture the small private receipt in an unnamed file. A malformed
+    // helper cannot fill a pipe while the launcher awaits its exit.
     let Ok(mut output) = tempfile::tempfile() else {
         return (DrainOutcome::Refused, None);
     };
@@ -541,14 +563,14 @@ pub(crate) fn run_receipt_helper(command: &mut Command, budget: Duration) -> (Dr
     };
     command.stdout(writer);
     let outcome = run_helper(command, budget);
-    let mut receipt = String::new();
-    let instance = output
+    let receipt = output
         .rewind()
         .ok()
-        .and_then(|_| output.take(128).read_to_string(&mut receipt).ok())
-        .filter(|_| instance_id(receipt.trim()))
-        .map(|_| receipt.trim().to_owned());
-    (outcome, instance)
+        .and_then(|_| serde_json::from_reader(output.take(512)).ok())
+        .filter(|receipt: &ControllerReceipt| {
+            instance_id(&receipt.instance) && receipt.owner_pid > 0 && valid_start_token(&receipt.owner_start_token)
+        });
+    (outcome, receipt)
 }
 
 /// No pipes to drain and no unbounded wait. Exit 2 is the older CLI's argparse
@@ -605,14 +627,22 @@ mod tests {
         fn launch(&self, _: bool) -> Result<LaunchedRuntime, LaunchError> {
             panic!("must not restart")
         }
-        fn managed_restart_drain(&self, args: &[&str], home: &std::path::Path) -> (DrainOutcome, Option<String>) {
+        fn managed_restart_drain(
+            &self,
+            args: &[&str],
+            home: &std::path::Path,
+        ) -> (DrainOutcome, Option<ControllerReceipt>) {
             let (op, token, id) = (args[0], args[1], args[2]);
             assert_eq!(id, "owned-runtime");
             assert_eq!(home, std::path::Path::new("/test-owned-home"));
             self.calls.lock().unwrap().push((op.into(), token.into()));
             (
                 self.result,
-                (self.result != DrainOutcome::Unsupported).then(|| "a".repeat(32)),
+                (self.result != DrainOutcome::Unsupported).then(|| ControllerReceipt {
+                    instance: "a".repeat(32),
+                    owner_pid: 101,
+                    owner_start_token: "30.0".to_owned(),
+                }),
             )
         }
     }
@@ -799,6 +829,8 @@ mod tests {
             selector: operation_id(),
             token: operation_id(),
             instance: "e".repeat(32),
+            owner_pid: 101,
+            owner_start_token: "30.0".to_owned(),
             runtime_id: pointer.runtime_id,
             home: app_data.path().join("our home"),
             python,

@@ -13505,14 +13505,20 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
         superseded = "superseded desktop-managed Avibe Runtime"
     fresh_handoff = None
 
-    def confirm_cut() -> None:
+    def confirm_cut(service_targets) -> None:
         nonlocal fresh_handoff
+        pid, start = cut_context.get("owner_pid"), cut_context.get("owner_start_token")
+        owner = (pid, start) if type(pid) is int and pid > 0 and isinstance(start, str) and start else None
+        if not runtime.desktop_update_cut_matches_owner(owner, service_targets):
+            raise _DesktopUpdateOwnerChanged
         try:
             fresh_handoff = _confirm_desktop_update_cut(cut_context, actual_runtime_id)
         except (OSError, TypeError, ValueError):
-            # Discovery/receipt errors cannot veto the ordinary scoped stop.
-            # An observed replacement raises _DesktopUpdateOwnerChanged instead.
+            # IPC errors cannot veto a stop that proved the original process.
             _log_desktop_update_unconfirmed()
+        if not runtime.desktop_update_cut_matches_owner(owner, service_targets):
+            # The optional IPC grace may have waited while the lock changed.
+            raise _DesktopUpdateOwnerChanged
 
     # Health names the Runtime that answered; the stop signals only processes
     # that carry its id. The optional update check runs after selecting those
@@ -13526,7 +13532,7 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     except _DesktopUpdateOwnerChanged:
         # This is an ownership refusal, not a broken update eligible for
         # rollback. In particular, do not retry a stop without the pin.
-        print("Desktop update left a replacement Controller running.", file=sys.stderr)
+        print("Desktop update could not verify the original Controller; it left the service running.", file=sys.stderr)
         return 3
     finally:
         if fresh_handoff is not None and (result is None or result.refusal is not None or result.remaining):
@@ -13596,7 +13602,7 @@ def _parse_desktop_update_cut(receipt: str) -> dict | None:
 
 
 def _confirm_desktop_update_cut(data: dict, runtime_id: str) -> tuple[str, str, str] | None:
-    """A live receipt adds grace; only evidence of a replacement vetoes stop."""
+    """A live receipt adds grace after the cut has verified the process pin."""
     from uuid import uuid4
 
     from vibe.internal_client import DesktopUpdateHandoffStatus as Status
@@ -20154,14 +20160,23 @@ def _desktop_update_drain(argv: list[str]) -> int:
         helper = getattr(internal_client, "desktop_update_handoff_sync", None)
         if helper is None:
             return 4
+        owner = None
+        if operation == "prepare":
+            from vibe import runtime
+
+            owner = runtime.desktop_update_controller_owner(expected_runtime_id)
+            if owner is None:
+                return 5
         result, generation = helper(
             operation, token, runtime_id=expected_runtime_id, holder=holder, instance=instance,
             next_holder=next_holder,
         )
-        if operation == "prepare" and generation is not None:
-            # Return the incarnation even on an ambiguous attempt so the old
-            # shell can withdraw only its own fence. This is not an IPC secret.
-            print(generation)
+        if owner is not None and generation is not None:
+            # The exact process pin is useful even on an ambiguous response.
+            # The launcher can also withdraw a fence that may have been armed.
+            print(json.dumps({"instance": generation, "owner_pid": owner[0], "owner_start_token": owner[1]}))
+            if runtime.desktop_update_controller_owner(expected_runtime_id) != owner:
+                return 5
         return int(result)
     except Exception:
         # A possibly dispatched operation is not proof of an unsupported peer.

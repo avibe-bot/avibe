@@ -7,13 +7,14 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from tests.test_ui_session_stream import isolated_state  # noqa: F401
-from vibe import authorization, cli, desktop_runtime, internal_client
+from vibe import authorization, cli, desktop_runtime, internal_client, runtime
 from vibe.internal_client import DesktopUpdateHandoffStatus as Status
 
 RUNTIME_ID = "a" * 64
@@ -22,6 +23,8 @@ OLD = "da1ca40a-4214-420d-b1d8-58a2d00f1471"
 WORKER = "da1ca40a-4214-420d-b1d8-58a2d00f1472"
 NEW = "da1ca40a-4214-420d-b1d8-58a2d00f1473"
 INSTANCE = "1" * 32
+OWNER = (101, "30.0")
+OWNER_FIELDS = {"owner_pid": OWNER[0], "owner_start_token": OWNER[1]}
 
 
 def args(operation="prepare"):
@@ -30,6 +33,7 @@ def args(operation="prepare"):
 
 @pytest.fixture
 def bridge(monkeypatch):
+    monkeypatch.setattr(runtime, "desktop_update_controller_owner", lambda _: OWNER)
     monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
     monkeypatch.setattr(authorization, "current_invocation_authority", lambda: None)
     monkeypatch.setattr(cli, "_cli_invocation_authority", lambda: None)
@@ -48,6 +52,14 @@ def test_bridge_preserves_exact_operation_token_runtime_and_tristate(bridge, ope
         operation, TOKEN, runtime_id=RUNTIME_ID, holder=OLD,
         instance=None if operation == "prepare" else INSTANCE, next_holder=None,
     )
+
+
+def test_prepare_cannot_claim_grace_if_the_controller_process_changed(bridge, monkeypatch, capsys):
+    owners = Mock(side_effect=[OWNER, (202, "40.0")])
+    monkeypatch.setattr(runtime, "desktop_update_controller_owner", owners)
+    assert cli._desktop_update_drain(args()) == 5
+    assert json.loads(capsys.readouterr().out) == {"instance": INSTANCE, **OWNER_FIELDS}
+    bridge.assert_called_once()
 
 
 @pytest.mark.parametrize("boundary", ["ambient", "represented", "not_shell", "foreign", "missing", "invalid_token", "invalid_op"])
@@ -86,7 +98,9 @@ def test_actual_private_dispatch_never_builds_public_parser_or_runs_activation(b
         cli._main()
     assert exit_info.value.code == 0
     bridge.assert_called_once_with("prepare", TOKEN, runtime_id=RUNTIME_ID, holder=OLD, instance=None, next_holder=None)
-    assert capsys.readouterr() == (f"{INSTANCE}\n", "")
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"instance": INSTANCE, **OWNER_FIELDS}
+    assert captured.err == ""
 
 
 def test_a_lost_lease_requires_fresh_admission_on_the_same_controller(monkeypatch, tmp_path):
@@ -111,16 +125,16 @@ def test_a_lost_lease_requires_fresh_admission_on_the_same_controller(monkeypatc
 
 @pytest.mark.parametrize("mode", ["refused", "no_endpoint", "expired", "identity_only", "probe_error", "replacement"])
 def test_forward_cut_preserves_normal_scoped_stop_unless_controller_was_replaced(mode, monkeypatch, tmp_path, caplog):
-    from vibe import runtime
-
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
     monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", "b" * 64)
     monkeypatch.setenv("AVIBE_DESKTOP_UPDATE_HANDOFF", json.dumps({
         "runtime_id": RUNTIME_ID, "home": str(tmp_path), "token": TOKEN, "lease_confirmed": mode != "identity_only",
         "successor_holder": NEW, "instance": INSTANCE,
-        "issued_unix": int(time.time()) - (901 if mode == "expired" else 0),
+        "issued_unix": int(time.time()) - (901 if mode == "expired" else 0), **OWNER_FIELDS,
     }))
+    monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **_: (True, None))
+    monkeypatch.setattr(runtime, "process_start_token", lambda _: OWNER[1])
     monkeypatch.setattr(internal_client, "health_identity_sync", lambda: {"desktop_runtime_id": RUNTIME_ID})
     def instance():
         if mode == "probe_error":
@@ -133,7 +147,7 @@ def test_forward_cut_preserves_normal_scoped_stop_unless_controller_was_replaced
     signalled = []
 
     def scoped_stop(runtime_id, *, before_signal):
-        before_signal()
+        before_signal([SimpleNamespace(pid=OWNER[0], is_running=lambda: True)])
         signalled.append(runtime_id)
         return runtime.DesktopRuntimeStopResult()
 
@@ -148,11 +162,97 @@ def test_forward_cut_preserves_normal_scoped_stop_unless_controller_was_replaced
         exchange.assert_not_called()
 
 
+@pytest.mark.parametrize("owner", [(202, "40.0"), (101, "40.0"), OWNER])
+def test_unpublished_replacement_is_not_signalled(monkeypatch, tmp_path, owner):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", "b" * 64)
+    monkeypatch.setenv("AVIBE_DESKTOP_UPDATE_HANDOFF", json.dumps({
+        "runtime_id": RUNTIME_ID, "home": str(tmp_path), "token": TOKEN, "lease_confirmed": True,
+        "successor_holder": NEW, "instance": INSTANCE, "issued_unix": int(time.time()), **OWNER_FIELDS,
+    }))
+    monkeypatch.setattr(internal_client, "health_identity_sync", lambda: None)
+    monkeypatch.setattr(internal_client, "desktop_update_controller_instance_sync", lambda: None)
+    monkeypatch.setattr(runtime, "desktop_provenance_refusal", lambda **_: None)
+    # A replacement may enter the scan or take the lock after the scan.
+    # The third case has the old handle but a new lock holder.
+    lock_pid = 202 if owner != (101, "40.0") else 101
+    monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **_: (False, lock_pid))
+    monkeypatch.setattr(runtime, "process_start_token", lambda _: owner[1])
+    process = SimpleNamespace(pid=owner[0], is_running=lambda: True)
+    handle = runtime._ScannedDesktopProcess(process, runtime.DesktopRuntimeProcess(owner[0], "service", "fixture"), False)
+    monkeypatch.setattr(runtime, "_scan_desktop_runtime", lambda *_: [handle])
+    signals = Mock(side_effect=AssertionError("a prepublication replacement must never be signalled"))
+    monkeypatch.setattr(runtime, "_stop_desktop_processes", signals)
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 3
+    signals.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_replacement_holding_a_real_service_lock_before_publication_gets_no_signal(monkeypatch, tmp_path):
+    import subprocess
+    from contextlib import contextmanager
+
+    import psutil
+
+    from tests.hang_guard import until
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", "b" * 64)
+    monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(tmp_path / "no-ipc"))
+    child_env = {
+        **os.environ,
+        "AVIBE_DESKTOP_RUNTIME_ID": RUNTIME_ID,
+        "PYTHONPATH": str(Path(cli.__file__).resolve().parents[1]),
+        "PYTHONSAFEPATH": "1",
+    }
+    script = (
+        "import pathlib, sys, time; from vibe import runtime; "
+        "runtime.acquire_service_instance_lock(); pathlib.Path(sys.argv[1]).touch(); time.sleep(60)"
+    )
+
+    @contextmanager
+    def lock_owner(label):
+        ready = tmp_path / label
+        child = subprocess.Popen([sys.executable, "-c", script, str(ready)], env=child_env)
+        try:
+            yield child, ready
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+    with lock_owner("first") as (child, first):
+        await until(lambda: first.exists() or child.poll() is not None, "first fixture owner")
+        pin = runtime.desktop_update_controller_owner(RUNTIME_ID)
+        assert pin == (child.pid, runtime.process_start_token(child.pid)) and pin[1]
+
+    with lock_owner("replacement") as (child, second):
+        await until(lambda: second.exists() or child.poll() is not None, "replacement fixture owner")
+        assert runtime.desktop_update_controller_owner(RUNTIME_ID)[0] == child.pid
+        assert internal_client.health_identity_sync() is None
+        assert internal_client.desktop_update_controller_instance_sync() is None
+        monkeypatch.setenv("AVIBE_DESKTOP_UPDATE_HANDOFF", json.dumps({
+            "runtime_id": RUNTIME_ID, "home": str(tmp_path), "token": TOKEN, "lease_confirmed": True,
+            "successor_holder": NEW, "instance": INSTANCE, "issued_unix": int(time.time()),
+            "owner_pid": pin[0], "owner_start_token": pin[1],
+        }))
+        # This process holds the real lock but isn't a running Avibe service.
+        # Supply its real handle as a service scan hit and fail on any signal.
+        process = psutil.Process(child.pid)
+        report = runtime.DesktopRuntimeProcess(child.pid, "service", "isolated fixture")
+        monkeypatch.setattr(runtime, "_scan_desktop_runtime", lambda *_: [runtime._ScannedDesktopProcess(process, report, False)])
+        signals = Mock(side_effect=AssertionError("must not signal the fixture replacement"))
+        monkeypatch.setattr(runtime, "_stop_desktop_processes", signals)
+        assert cli._handover_superseded_desktop_runtime(allowed=True) == 3
+        signals.assert_not_called()
+        assert child.poll() is None
+
+
 @pytest.mark.skipif(os.name != "posix", reason="real Unix controller IPC")
 def test_silent_controller_still_allows_a_proven_runtime_to_take_the_ordinary_cut(monkeypatch, capsys):
     from core.control_ipc import PosixUnixSocketHost
-    from vibe import runtime
-
     with tempfile.TemporaryDirectory() as root:
         host = PosixUnixSocketHost(Path(root) / "s")
         bound = host.bind()
@@ -167,11 +267,14 @@ def test_silent_controller_still_allows_a_proven_runtime_to_take_the_ordinary_cu
             monkeypatch.setattr(authorization, "current_invocation_authority", lambda: None)
             monkeypatch.setattr(cli, "_cli_invocation_authority", lambda: None)
             monkeypatch.setattr(desktop_runtime, "desktop_caller_provenance", lambda: frozenset({RUNTIME_ID}))
+            monkeypatch.setattr(runtime, "desktop_update_controller_owner", lambda _: OWNER)
+            monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **_: (True, None))
+            monkeypatch.setattr(runtime, "process_start_token", lambda _: OWNER[1])
             assert cli._desktop_update_drain(args()) == 5
-            assert capsys.readouterr().out == f"{host.instance_id}\n"
+            assert json.loads(capsys.readouterr().out) == {"instance": host.instance_id, **OWNER_FIELDS}
             monkeypatch.setenv("AVIBE_DESKTOP_UPDATE_HANDOFF", json.dumps({
                 "runtime_id": RUNTIME_ID, "home": root, "token": TOKEN, "lease_confirmed": False,
-                "successor_holder": NEW, "instance": host.instance_id, "issued_unix": int(time.time()),
+                "successor_holder": NEW, "instance": host.instance_id, "issued_unix": int(time.time()), **OWNER_FIELDS,
             }))
             signalled = []
 
@@ -180,7 +283,7 @@ def test_silent_controller_still_allows_a_proven_runtime_to_take_the_ordinary_cu
                 return None
 
             def scoped_stop(runtime_id, *, before_signal):
-                before_signal()
+                before_signal([SimpleNamespace(pid=OWNER[0], is_running=lambda: True)])
                 signalled.append(runtime_id)
                 return runtime.DesktopRuntimeStopResult()
 

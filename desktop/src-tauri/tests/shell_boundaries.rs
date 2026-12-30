@@ -1053,7 +1053,7 @@ fn every_main_window_sends_new_browsing_contexts_to_the_system_browser() {
             "{name} must register the new-window handler"
         );
     }
-    let setup = &source[source.find(".setup(|app|").expect("shell setup")..];
+    let setup = &source[source.find(".setup(").expect("shell setup")..];
     assert!(setup.contains("ensure_main_window(app.handle())"));
     assert!(source.contains("build_main_window(app, None, false, None)"));
     let instance_client = shipping_source("src/instance_client.rs");
@@ -1281,7 +1281,7 @@ fn native_lifecycle_controls_never_add_a_webview_permission() {
         let permission = permission.as_str().expect("string permission");
         assert!(!permission.contains("autostart") && !permission.contains("tray") && !permission.contains("dialog"));
     }
-    let setup = &source[source.find(".setup(|app|").expect("shell setup")..];
+    let setup = &source[source.find(".setup(").expect("shell setup")..];
     assert!(
         !setup.contains(".enable()"),
         "login registration is never a startup side effect"
@@ -1353,6 +1353,15 @@ fn every_quit_boundary_reuses_one_bounded_computer_use_cleanup() {
     for launch in ["app.restart()", "spawn_macos_update_successor("] {
         assert!(shutdown < forward_restart.find(launch).expect(launch));
     }
+    let failed_open = forward_restart
+        .find("if let Some(error) = match opened")
+        .expect("open result is observed");
+    assert!(forward_restart[failed_open..].contains("app.restart()"));
+    let watchdog = forward_restart
+        .find("std::process::exit(0)")
+        .expect("old shell exit watchdog");
+    let exit = forward_restart.find("app.exit(0)").expect("old shell exit request");
+    assert!(watchdog < exit);
     assert!(computer_use.contains("_shell_lock: shell_lock"));
     assert!(computer_use.contains("drop(shell_lock);"));
     assert!(computer_use.contains("let _ = reply.send(());"));
@@ -1710,6 +1719,38 @@ fn windows_remote_update_refuses_an_unwritable_install_before_shell_exit() {
         "a privileged install must return requires_host before the shell records restart and exits"
     );
     assert!(windows_installer.contains("return Err(\"requires_host\".into());"));
+}
+
+#[test]
+fn forward_update_claims_a_ticket_only_after_primary_election_and_before_bootstrap() {
+    let shell = shipping_source("src/lib.rs");
+    let run = shell.split("pub fn run() {").nth(1).expect("regular shell startup");
+    let single_instance = run
+        .find("tauri_plugin_single_instance::init")
+        .expect("primary election");
+    let setup = run.find(".setup(move |app|").expect("primary only setup");
+    let claim = run.find("UpdateSuccessor::attach(").expect("forward-only claim");
+    let runtime = run.find("bundled_runtime_host(").expect("runtime discovery");
+    assert!(single_instance < setup && setup < claim && claim < runtime);
+}
+
+#[test]
+fn runtime_startup_cannot_make_the_optional_update_drain_block_installation() {
+    let updater = shipping_source("src/updater.rs");
+    let worker = updater
+        .split("update::install_verified(download, &artifact, KEY, |data|")
+        .nth(1)
+        .unwrap();
+    let optional_drain = worker
+        .find("let mut drain = super::update_install::optional_update_ticket(")
+        .expect("optional Runtime drain");
+    let install = worker
+        .find("super::update_install::install_with_before_exit(")
+        .expect("forward installation");
+    assert!(optional_drain < install);
+    let preparation = &worker[optional_drain..install];
+    assert!(preparation.contains(".host.update_drain(),") && preparation.contains(".flatten();"));
+    assert!(!preparation.contains("?"));
 }
 
 #[test]

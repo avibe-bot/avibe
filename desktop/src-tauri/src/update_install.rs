@@ -252,11 +252,32 @@ pub(crate) fn spawn_macos_update_successor(bundle: &Path, selector: Option<&str>
             OsStr::new(selector),
         ]);
     }
-    spawn_detached_open(Path::new("/usr/bin/open"), &args).map(|mut child| {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    })
+    let child = spawn_detached_open(Path::new("/usr/bin/open"), &args)?;
+    wait_for_forward_open(child, std::time::Duration::from_secs(3))
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_forward_open(mut child: std::process::Child, budget: std::time::Duration) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + budget;
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(std::io::Error::other(format!("open exited with {status}"))),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => break std::io::Error::new(std::io::ErrorKind::TimedOut, "open did not confirm launch"),
+            Err(error) => break error,
+        }
+    };
+    // Keep the old shell's life bounded. If LaunchServices accepted the first
+    // request before the timeout, single-instance election still keeps only
+    // one successor; a losing launch cannot take its ticket.
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Err(result)
 }
 
 /// Caller holds `install_fs_lock()`. Returns the swapped application bundle path
@@ -278,7 +299,7 @@ pub(crate) fn swap_macos_rollback_bundle(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn optional_update_ticket<T>(app: &AppHandle, result: Result<T, String>) -> Option<T> {
+pub(crate) fn optional_update_ticket<T>(app: &AppHandle, result: Result<T, String>) -> Option<T> {
     use tauri::Manager;
     match result {
         Ok(value) => Some(value),
@@ -853,6 +874,25 @@ pub(crate) fn rollback_and_restart(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn forward_open_reports_an_exited_launcher_failure_after_spawn() {
+        use std::{ffi::OsStr, path::Path, time::Duration};
+        let child =
+            super::spawn_detached_open(Path::new("/bin/sh"), &[OsStr::new("-c"), OsStr::new("exit 17")]).unwrap();
+        let error = super::wait_for_forward_open(child, Duration::from_secs(1)).unwrap_err();
+        assert!(error.to_string().contains("17"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn forward_open_falls_back_when_launchservices_never_confirms() {
+        use std::{ffi::OsStr, path::Path, time::Duration};
+        let child = super::spawn_detached_open(Path::new("/bin/sleep"), &[OsStr::new("5")]).unwrap();
+        let error = super::wait_for_forward_open(child, Duration::from_millis(30)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
     use super::*;
     use avibe_runtime_host::update_rollback::{atomic_swap_forward, remove_path_no_follow, SwapFs};
 

@@ -2388,7 +2388,11 @@ fn install_in_generation(
                     }
                     let before_exit_remote = install_remote.clone();
                     let before_exit_app = handle.clone();
-                    let mut drain = handle.state::<super::Shell>().host.update_drain()?;
+                    let mut drain = super::update_install::optional_update_ticket(
+                        &handle,
+                        handle.state::<super::Shell>().host.update_drain(),
+                    )
+                    .flatten();
                     let target = super::update_install::install_with_before_exit(
                         &handle,
                         data,

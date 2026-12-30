@@ -1184,7 +1184,19 @@ pub(crate) fn restart_after_computer_use_shutdown(
         let Some(target) = target else { app.restart() };
         let mut drain = drain;
         release_single_instance_for_restart(&app);
-        if update_install::spawn_macos_update_successor(&target, drain.as_ref().and_then(|d| d.selector())).is_err() {
+        let selector = drain.as_ref().and_then(|d| d.selector()).map(str::to_owned);
+        let opened = tauri::async_runtime::spawn_blocking(move || {
+            update_install::spawn_macos_update_successor(&target, selector.as_deref())
+        })
+        .await;
+        if let Some(error) = match opened {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(error) => Some(error.to_string()),
+        } {
+            if let Some(shell) = app.try_state::<Shell>() {
+                shell.diagnostics.record("update.restart_failed", &[("error", error)]);
+            }
             drop(drain);
             app.restart();
         }
@@ -1196,7 +1208,10 @@ pub(crate) fn restart_after_computer_use_shutdown(
                         if drain.finish_if_successor_signalled() {
                             return;
                         }
-                        let _ = drain.renew();
+                        use avibe_runtime_host::update_drain::DrainOutcome;
+                        if matches!(drain.renew(), DrainOutcome::Refused | DrainOutcome::Unsupported) {
+                            break;
+                        }
                         std::thread::sleep(Duration::from_millis(500));
                     }
                 }
@@ -1206,6 +1221,10 @@ pub(crate) fn restart_after_computer_use_shutdown(
             })
             .await;
         }
+        std::thread::spawn(|| {
+            std::thread::sleep(MACOS_RESTART_EXIT_WATCHDOG);
+            std::process::exit(0);
+        });
         app.exit(0);
     });
 }
@@ -1216,7 +1235,7 @@ pub(crate) fn restart_after_computer_use_shutdown(
 const MACOS_ROLLBACK_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "macos")]
-const MACOS_ROLLBACK_EXIT_WATCHDOG: Duration = Duration::from_secs(3);
+const MACOS_RESTART_EXIT_WATCHDOG: Duration = Duration::from_secs(3);
 
 /// Releases single-instance ownership before spawning the restored app after
 /// rollback. Unregistering `"single-instance"` BEFORE removing the socket
@@ -1281,7 +1300,7 @@ pub(crate) fn restart_after_rollback(app: AppHandle, bundle: std::path::PathBuf)
         }
         app.exit(0);
         std::thread::spawn(|| {
-            std::thread::sleep(MACOS_ROLLBACK_EXIT_WATCHDOG);
+            std::thread::sleep(MACOS_RESTART_EXIT_WATCHDOG);
             std::process::exit(0);
         });
     });
@@ -3762,25 +3781,7 @@ pub fn run() {
         .skip(1)
         .filter_map(|a| a.into_string().ok())
         .collect();
-    let handoff = avibe_runtime_host::update_drain::take_update_selector(&mut startup_args).and_then(|selector| {
-        let target = std::env::current_exe().ok()?;
-        #[cfg(target_os = "windows")]
-        let data = dirs::data_local_dir();
-        #[cfg(target_os = "macos")]
-        let data =
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join("Library/Application Support"));
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let data: Option<std::path::PathBuf> = None;
-        let data = data
-            .filter(|path| path.is_absolute())?
-            .join(&context.config().identifier);
-        avibe_runtime_host::update_drain::UpdateSuccessor::attach(
-            &data,
-            &selector,
-            &context.package_info().version.to_string(),
-            &target,
-        )
-    });
+    let update_selector = avibe_runtime_host::update_drain::take_update_selector(&mut startup_args);
     let start_hidden = login_launch::take_login_launch_at_startup(&context.package_info().name, &startup_args);
     #[cfg(windows)]
     let autostart_plugin = tauri_plugin_autostart::Builder::new()
@@ -3789,7 +3790,6 @@ pub fn run() {
     #[cfg(not(windows))]
     let autostart_plugin = tauri_plugin_autostart::Builder::new().build();
     let builder = tauri::Builder::default()
-        .manage(Mutex::new(handoff))
         .manage(Mutex::new(DeepLinks::default()))
         .manage(show_entry::Entries::default())
         .manage(PendingDesktopUpdateOpen::default())
@@ -3992,7 +3992,21 @@ pub fn run() {
             migration::desktop_migration_start,
             migration::desktop_migration_ack_outcome
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            // Plugins have elected the primary shell. A secondary launch must
+            // exit without claiming the ticket or taking the Controller lease.
+            let handoff = update_selector.and_then(|selector| {
+                if !cfg!(any(target_os = "macos", target_os = "windows")) {
+                    return None;
+                }
+                avibe_runtime_host::update_drain::UpdateSuccessor::attach(
+                    &app.path().app_local_data_dir().ok()?,
+                    &selector,
+                    &app.package_info().version.to_string(),
+                    &std::env::current_exe().ok()?,
+                )
+            });
+            app.manage(Mutex::new(handoff));
             show_entry::refresh_installed(app.handle());
             #[cfg(feature = "bundled-runtime")]
             let bootstrap_log = BootstrapLog::at(app.path().app_local_data_dir()?.join(BOOTSTRAP_LOG_NAME));
@@ -4036,7 +4050,7 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             macos_terminate::install(app.handle());
-            let arguments: Vec<String> = std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).collect();
+            let arguments = startup_args;
             #[cfg(target_os = "macos")]
             let arguments = startup_arguments(arguments, computer_use::take_setup_resume(app.handle()));
             if login_launch::has_interactive_startup_arg(&arguments) {

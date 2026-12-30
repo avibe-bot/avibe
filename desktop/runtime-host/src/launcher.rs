@@ -325,7 +325,10 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
         &self,
         _args: &[&str],
         _home: &Path,
-    ) -> (crate::update_drain::DrainOutcome, Option<String>) {
+    ) -> (
+        crate::update_drain::DrainOutcome,
+        Option<crate::update_drain::ControllerReceipt>,
+    ) {
         (crate::update_drain::DrainOutcome::Unsupported, None)
     }
 
@@ -882,7 +885,14 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         self.wants_runtime_replaced.load(Ordering::SeqCst)
     }
 
-    fn managed_restart_drain(&self, args: &[&str], home: &Path) -> (crate::update_drain::DrainOutcome, Option<String>) {
+    fn managed_restart_drain(
+        &self,
+        args: &[&str],
+        home: &Path,
+    ) -> (
+        crate::update_drain::DrainOutcome,
+        Option<crate::update_drain::ControllerReceipt>,
+    ) {
         let mut command = lifecycle_command(&self.command, &["__desktop-update-drain"], None);
         command.args(args);
         command.env(AVIBE_HOME_ENV, home);
@@ -3455,14 +3465,21 @@ mod tests {
         let executable = write_fake_runtime(
             &dir,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" \"home=$AVIBE_HOME\" \"shell=$AVIBE_DESKTOP_SHELL\" > \"{}\"\nprintf '%s\\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" \"home=$AVIBE_HOME\" \"shell=$AVIBE_DESKTOP_SHELL\" > \"{}\"\nprintf '%s\\n' '{{\"instance\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_pid\":101,\"owner_start_token\":\"30.0\"}}'\n",
                 recording.display()
             ),
         );
         let resolved = identified(executable);
         assert_eq!(
             resolved.managed_restart_drain(&["prepare", "token", "owned", "holder"], &dir),
-            (crate::update_drain::DrainOutcome::Prepared, Some("a".repeat(32)))
+            (
+                crate::update_drain::DrainOutcome::Prepared,
+                Some(crate::update_drain::ControllerReceipt {
+                    instance: "a".repeat(32),
+                    owner_pid: 101,
+                    owner_start_token: "30.0".to_owned(),
+                })
+            )
         );
         let recorded = std::fs::read_to_string(&recording).unwrap();
         assert_eq!(
