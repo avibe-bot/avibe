@@ -139,6 +139,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   serve-on:
+    if: contains(github.event.head_commit.message, '[wheel]')
     name: ${{ matrix.old }} to the candidate, ${{ matrix.line }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -221,7 +222,7 @@ jobs:
           if [ "${{ matrix.part }}" = wire ]; then T="$W"; else T="tests/e2e $(printf -- '--ignore=%s ' $W)"; fi
           bash scripts/ci_loopback_only.sh python -m pytest -m e2e_model_hub $T -p no:cacheprovider -q -rfE --tb=line --basetemp="$RUNNER_TEMP/e2e"
   mac-app:
-    if: false
+    if: contains(github.event.head_commit.message, '[mac-app]')
     name: Mac, the signed App from 3.2.14 (row 17a)
     runs-on: macos-26
     timeout-minutes: 35
@@ -248,7 +249,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   windows-app:
-    if: false  # run 52776799421
+    if: contains(github.event.head_commit.message, '[win-app]')
     name: Windows, the signed App from 3.2.14 (row 17a)
     runs-on: windows-latest
     timeout-minutes: 45
@@ -299,6 +300,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   windows-command:
+    if: contains(github.event.head_commit.message, '[wheel]')
     name: Windows, vibe upgrade from 3.2.14 (row 17b)
     runs-on: windows-latest
     timeout-minutes: 45
