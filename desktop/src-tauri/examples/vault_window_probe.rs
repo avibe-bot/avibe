@@ -811,7 +811,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             let step1_number = step1_shown[0].number;
             if self.focus {
                 self.wait_children("step1-a to be key", |children| children.len() == 1 && children[0].key);
-                self.the_key_windows_document_has_the_keyboard("step1-a");
+                self.the_key_windows_document_has_the_keyboard("step1");
             }
 
             self.eval("probe.windows.step1.location.replace('about:blank')");
@@ -898,7 +898,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 self.wait_children("step3-fresh to be key", |children| {
                     children.len() == 1 && children[0].key
                 });
-                self.the_key_windows_document_has_the_keyboard("step3-fresh");
+                self.the_key_windows_document_has_the_keyboard("step3");
             }
             self.close_child_as_the_user();
             self.wait_children("step3-fresh to close after user close", |children| children.is_empty());
@@ -957,7 +957,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 self.wait_children("step3-immediate to be key", |children| {
                     children.len() == 1 && children[0].key
                 });
-                self.the_key_windows_document_has_the_keyboard("step3-immediate");
+                self.the_key_windows_document_has_the_keyboard("next2");
             }
             let first2_closed = self.opener_sees_closed("first2-closed", "probe.windows.first2", OPENER_SEES_CLOSED_MS);
             assert_eq!(first2_closed["closed"], true, "{first2_closed}");
