@@ -557,9 +557,14 @@ class NativeGateway:
                         terminal.hand_back()
                 else:
                     terminal.hand_back()
-            if disposition["disposition"] == "not_sent":
+            kind = disposition["disposition"]
+            if kind in ("not_sent", "not_begun"):
+                # No answer has begun. Ordinary HTTP sends the full request, and a refusal is classified,
+                # explained and moved to the next Source there, not a second time here.
                 owned.close()
                 disposition = self._offer_http(token, grant, search)
+                if "http_handback" in disposition:
+                    disposition["disposition"] = kind
             if response is None:
                 return _result(disposition)
             await response.write(_line(disposition))
