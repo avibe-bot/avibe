@@ -20,6 +20,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
+import { isBrowserVoiceBlockedByLockdown } from '../voice/voiceLockdown';
 import { dismissSoftKeyboard, isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import {
@@ -1487,7 +1488,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (recordingStartRef.current || voiceSessionsById.has(voiceKey)) return;
     if (!runtimeResult.ok) {
       if (!unmountedRef.current) {
-        showToast(t('chat.compose.voiceStartFailed'), 'error');
+        showToast(t(isBrowserVoiceBlockedByLockdown() ? 'voice.lockdownBlocked' : 'chat.compose.voiceStartFailed'), 'error');
       }
       return;
     }
@@ -1778,9 +1779,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         setRecording(false);
         const permissionDenied = micErrorName(error) === 'NotAllowedError';
         showToast(t(
-          !permissionDenied && stream
-            ? 'chat.compose.voiceStartFailed'
-            : 'chat.compose.voicePermissionFailed',
+          !permissionDenied && isBrowserVoiceBlockedByLockdown()
+            ? 'voice.lockdownBlocked'
+            : !permissionDenied && stream
+              ? 'chat.compose.voiceStartFailed'
+              : 'chat.compose.voicePermissionFailed',
         ), 'error');
       }
     } finally {
@@ -2034,6 +2037,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     context: () => readVoiceContext?.(),
     keep: () => (voiceKeepTarget ? { target: voiceKeepTarget } : null),
     holdSurface: 'composer',
+    isolateLiveState: true,
   });
   const holdBusy = hold.phase !== 'idle';
   const holdPhaseRef = useLatestRef(hold.phase);
@@ -2077,7 +2081,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     : placeholder ?? t('chat.compose.placeholder');
   const holdTarget: VoiceTarget = voiceTarget ?? { name: '', title: t('voice.composer.toHere') };
   const putHeardInDraft = () => {
-    const heard = hold.text.trim();
+    const heard = (hold.liveStore?.getSnapshot().text ?? hold.text).trim();
     if (!heard) return;
     appendToDraft(heard);
     hold.discard();
@@ -2933,8 +2937,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       over={hold.over}
       seconds={hold.seconds}
       level={hold.level}
+      liveStore={hold.liveStore}
       starting={hold.micStarting}
-      canSend={Boolean(hold.text.trim())}
+      canSend={Boolean((hold.liveStore?.getSnapshot().text ?? hold.text).trim())}
       onSendLocked={hold.sendLocked ?? hold.sendInterrupted}
       onOverlayError={hold.discard}
     />

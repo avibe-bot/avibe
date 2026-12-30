@@ -11,6 +11,7 @@ import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { ErrorBoundary } from '../ui/error-boundary';
 import {
   UNDO_CANCEL_WINDOW_MS,
+  type HoldLiveStore,
   type HoldOutcome,
   type HoldOver,
   type HoldSettleFor,
@@ -18,6 +19,7 @@ import {
   type useHoldToTalk,
 } from './useHoldToTalk';
 import { VoiceClose, VoiceHalo, type VoiceTarget } from './VoicePrimitives';
+import { isBrowserVoiceBlockedByLockdown } from './voiceLockdown';
 
 export const LazyComposerHoldActiveCard = preloadableLazy(() =>
   import('./ComposerHoldActiveCard').then((m) => m.ComposerHoldActiveCard),
@@ -39,6 +41,8 @@ export type ComposerHoldView = Pick<
   ReturnType<typeof useHoldToTalk>,
   'phase' | 'interruptReason' | 'text' | 'stash' | 'seconds' | 'progress' | 'outcome' | 'canRetry' | 'sendInterrupted' | 'retry' | 'discard' | 'dismiss'
 > & {
+  /** Live store for isolated high-frequency hold updates (`text`, `stash`, `seconds`, `over`). */
+  liveStore?: HoldLiveStore;
   /** Remaining ms for the CSS-driven press ring animation, or null when static. */
   ringDurationMs?: number | null;
   /** Which target the pointer is over while holding. */
@@ -261,7 +265,7 @@ function HoldNote({
         {note === 'no-sound' && <span className="text-foreground">{t('voice.composer.noSound')}</span>}
         {note === 'mic-busy' && <span className="text-foreground">{t('voice.composer.micBusy')}</span>}
         {note === 'no-device' && <span className="text-foreground">{t('voice.noDevice')}</span>}
-        {note === 'mic-failed' && <span className="text-foreground">{t('voice.micFailed')}</span>}
+        {note === 'mic-failed' && <span className="text-foreground">{t(isBrowserVoiceBlockedByLockdown() ? 'voice.lockdownBlocked' : 'voice.micFailed')}</span>}
         {note === 'asking' && <span className="text-foreground">{t('voice.asking')}</span>}
         {note === 'denied' && (
           <>
@@ -293,6 +297,7 @@ export function ComposerHoldSurface({
   over = 'home',
   seconds = 0,
   level,
+  liveStore,
   starting = false,
   canSend = true,
   onSendLocked,
@@ -308,6 +313,7 @@ export function ComposerHoldSurface({
   over?: HoldOver;
   seconds?: number;
   level?: VoiceLevelSource | null;
+  liveStore?: HoldLiveStore;
   starting?: boolean;
   canSend?: boolean;
   onSendLocked?: () => void;
@@ -354,6 +360,7 @@ export function ComposerHoldSurface({
           over={over}
           seconds={seconds}
           level={level}
+          liveStore={liveStore}
           starting={starting}
           canSend={canSend}
           onSendLocked={onSendLocked}

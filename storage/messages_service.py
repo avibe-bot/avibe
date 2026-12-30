@@ -2346,8 +2346,8 @@ def seen_by_session(
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
-) -> dict[str, str]:
-    """``{session_id: since}`` for the chats of this reader whose eyes stand (``seen_messages.standing``), beside
+) -> dict[str, dict]:
+    """``{session_id: pointer}`` for the chats of this reader whose eyes stand (``seen_messages.standing``), beside
     :func:`unread_counts_by_session` and for the same chats."""
     stand = seen_messages.standing(conn)
     if not stand:

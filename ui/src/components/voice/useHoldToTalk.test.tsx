@@ -13,7 +13,7 @@ import * as voiceRuntimeLoader from '../../lib/voiceRuntimeLoader';
 const { loadVoiceRuntime } = voiceRuntimeLoader;
 import { VoiceTranscriptionError } from '../../lib/voiceTranscription';
 import { MobileBotCenter } from '../MobileChrome';
-import { MOUSE_HOLD_GESTURE, useHoldToTalk, type HoldToTalkOptions } from './useHoldToTalk';
+import { MOUSE_HOLD_GESTURE, useHoldLive, useHoldToTalk, type HoldToTalkOptions } from './useHoldToTalk';
 import { PressRing } from './ComposerHold';
 
 // The hold's whole path (ui/design: mobile/main-bot-voice/*) against a stand-in for the
@@ -5967,5 +5967,98 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
       }
       noteAppVoice({ app_hold: true, mouse_hold_start_ms: undefined });
     }
+  });
+
+  it('isolates live text, stash, clock ticks, and slide targets from host re-renders when isolateLiveState is true', async () => {
+    const send = vi.fn(async () => true);
+    let hostRenders = 0;
+    let overlayRenders = 0;
+    let latestLive = { text: '', stash: '', seconds: 0, over: 'home' as string };
+
+    function OverlayChild({ liveStore }: { liveStore: ReturnType<typeof useHoldToTalk>['liveStore'] }) {
+      const live = useHoldLive(liveStore, { text: '', stash: '', seconds: 0, over: 'home' });
+      useLayoutEffect(() => {
+        overlayRenders += 1;
+        latestLive = live;
+      });
+      return <div data-testid="overlay">{live.text}{live.stash}:{live.seconds}:{live.over}</div>;
+    }
+
+    function IsolatedHost() {
+      const value = useHoldToTalk({
+        send,
+        isolateLiveState: true,
+        bounds: () => new DOMRect(0, 700, 390, 56),
+        arcAnchor: () => new DOMRect(0, 700, 390, 56),
+      });
+      useLayoutEffect(() => {
+        hostRenders += 1;
+        probe.current = value;
+      });
+      const { attachSurface, bind, liveStore } = value;
+      return (
+        <div>
+          <button type="button" data-testid="held" ref={attachSurface} {...bind} />
+          <OverlayChild liveStore={liveStore} />
+        </div>
+      );
+    }
+
+    render(<IsolatedHost />);
+    await act(async () => undefined);
+    const el = screen.getByTestId('held');
+    await holdFor(el, 200);
+
+    // First word transitions listening -> recording (1 coarse phase render), after that host stays still.
+    await act(async () => {
+      pipeline.takes[0].input.onPreviewParts?.({ text: '第一句', stash: '' });
+    });
+    expect(probe.current?.phase).toBe('recording');
+    const hostAfterRecording = hostRenders;
+    const overlayAfterRecording = overlayRenders;
+
+    // 20 rapid preview updates + 3 seconds of clock ticks: literally 0 host re-renders.
+    for (let i = 1; i <= 20; i += 1) {
+      await act(async () => {
+        pipeline.takes[0].input.onPreviewParts?.({ text: `第一句`, stash: `字${i}` });
+      });
+    }
+    await elapse(3_000);
+    expect(hostRenders).toBe(hostAfterRecording);
+    expect(overlayRenders).toBeGreaterThan(overlayAfterRecording + 20);
+    expect(latestLive).toMatchObject({ text: '第一句', stash: '字20', seconds: 3, over: 'home' });
+
+    // Sliding into Lock target (left-up, non-armed) also updates overlay without re-rendering host.
+    const geo = probe.current!.geo!;
+    const lockY = geo.H - geo.t.lock.b;
+    act(() => {
+      fireEvent.pointerMove(el, { pointerId: 1, clientX: geo.t.lock.x, clientY: lockY });
+    });
+    expect(hostRenders).toBe(hostAfterRecording);
+    expect(latestLive.over).toBe('lock');
+    act(() => {
+      fireEvent.pointerMove(el, { pointerId: 1, clientX: 195, clientY: 720 });
+    });
+    expect(hostRenders).toBe(hostAfterRecording);
+    expect(latestLive.over).toBe('home');
+
+    // Metrics from dictation.metrics() are forwarded on dictation_finalized.
+    (pipeline.takes[0] as unknown as { metrics: () => unknown }).metrics = () => ({
+      realtime: true,
+      firstPreviewMs: 420,
+      stopToFinalMs: 680,
+    });
+    up(el, 720);
+    await act(async () => pipeline.takes[0].resolve('第一句完成'));
+    await flush();
+
+    const finalized = telemetry.emit.mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.event === 'dictation_finalized' && event.outcome === 'sent');
+    expect(finalized.at(-1)).toMatchObject({
+      realtime: true,
+      firstPreviewMs: 420,
+      stopToFinalMs: 680,
+    });
   });
 });

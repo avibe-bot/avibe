@@ -4266,6 +4266,20 @@ class VibeCloudRemoteAccessConfig:
     session_secret_generation: Optional[str] = None
     session_secret_masked: Optional[str] = None
 
+    # Only on a resolved copy, never stored: the key that signs sign-ins when it is
+    # not ``session_secret``, and until when ``session_secret`` still verifies one.
+    _session_signing = None
+
+    @property
+    def signing_secret(self) -> str:
+        """Signs and verifies sign-ins. This pairing's devices are filed under ``session_secret``."""
+        return self._session_signing[0] if self._session_signing else self.session_secret
+
+    def session_verifiers(self, now: float) -> tuple[str, ...]:
+        if self._session_signing and now < self._session_signing[1]:
+            return self.signing_secret, self.session_secret
+        return (self.signing_secret,)
+
     def set_path_choice(self, key: str, enabled: bool) -> bool:
         """Record explicit intent even when it matches the default; return whether it changed."""
         marker = {"direct": "direct_choice", "public_relay_trial": "public_relay_choice"}[key]

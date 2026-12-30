@@ -163,6 +163,7 @@ async def _dispatch(manager, sid, action, payload, language):
 
 async def _return_to_point(manager, sid, point_id, *, save_present, language="en"):
     """Called only after the release gate and owner and target checks."""
+    from core import seen
     from core.inbox_events import bus
     from storage.context_return import switch
 
@@ -183,6 +184,7 @@ async def _return_to_point(manager, sid, point_id, *, save_present, language="en
         manager, adapter, sid, lambda: switch(engine, sid, point_id, save_present=save_present, notice=notice), returning=True)
     for event in result.pop("topic_events"):
         bus.publish(*event)
+    await asyncio.to_thread(seen.turn_over, engine, sid)
     return result
 
 

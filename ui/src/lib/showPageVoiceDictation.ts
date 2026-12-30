@@ -1,3 +1,4 @@
+import { CloudUnavailableError } from './avibeFetch';
 import { desktopVoiceLock } from './desktopVoiceLock';
 import {
   adoptedCaptureFactory,
@@ -6,6 +7,7 @@ import {
   nativeCaptureFactory,
 } from './nativeVoiceCapture';
 import type { HoldMiss } from './nativeVoiceHold';
+import { voiceSendAllowed } from './voiceConsent';
 import {
   finalizeVoiceDictation,
   VOICE_SEGMENT_MS,
@@ -45,9 +47,17 @@ type PendingVoiceSegment = VoiceTranscriptionSegment & {
   transcriptionStarted?: boolean;
 };
 
-type VoicePipeline = Pick<VoiceRecordingPipeline, 'abort' | 'finish' | 'start'>;
+type VoicePipeline = Pick<VoiceRecordingPipeline, 'abort' | 'finish' | 'start'> & {
+  enableProgressiveFallback?: (segmentMs?: number) => void;
+};
 type VoiceRealtime = Pick<VoiceRealtimeSession, 'abort' | 'finish' | 'sendPcm' | 'start'>;
 type VoiceQueue = Pick<VoiceTranscriptionQueue, 'enqueue'>;
+
+export type VoiceDictationMetrics = {
+  realtime: boolean;
+  firstPreviewMs?: number;
+  stopToFinalMs?: number;
+};
 
 export type ShowPageVoiceDictationInput = {
   before: string;
@@ -95,9 +105,37 @@ export type ShowPageVoiceDictationInput = {
   holdSurface?: VoiceHoldSurface;
 };
 
-/** Speech heard without one live preview for this long: the realtime path is taken as not
- *  working, and the take goes on over HTTP. */
-const VOICE_LIVE_SILENT_SPEECH_MS = 4_000;
+/** Speech heard after realtime is ready without one live preview for this long: the realtime
+ *  path is taken as stalled, and the take goes on over HTTP. Raised from 4 s to 6 s and gated on
+ *  `realtimeState === 'active'` so slow initial handshakes / p90 first-preview latency (3.3–5.6 s)
+ *  do not prematurely kill healthy realtime streams. */
+export const VOICE_LIVE_SILENT_SPEECH_MS = 6_000;
+
+/** Total speech time tolerated while realtime is still connecting (across initial connect and
+ *  reconnect) before falling back to progressive HTTP so a hanging socket cannot stall a take. */
+export const VOICE_LIVE_CONNECT_SPEECH_MS = 8_000;
+
+/** Maximum PCM retained in memory (12 s at 16 kHz = 120 x 100 ms frames, within the 128-frame
+ *  realtime buffer cap) so one transient early socket drop can reconnect and replay from frame 0
+ *  without losing iOS touch-down audio or duplicating frames. */
+const MAX_REALTIME_REPLAY_SAMPLES = 16_000 * 12;
+const MAX_REALTIME_RECONNECTS = 1;
+
+const RETRYABLE_REALTIME_ERRORS = new Set([
+  'realtime_closed',
+  'realtime_socket_error',
+  'upstream_unavailable',
+  'upstream_closed',
+  'upstream_timeout',
+  'upstream_buffer_overflow',
+  'client_idle_timeout',
+  'client_start_timeout',
+]);
+
+const isRetryableRealtimeError = (error: unknown): boolean => {
+  if (!error || error instanceof CloudUnavailableError) return false;
+  return error instanceof Error && RETRYABLE_REALTIME_ERRORS.has(error.message);
+};
 
 /** A take set aside (`setAside`) is kept when it held speech for at least this long; a shorter
  *  one is taken for a slip, and discarded. */
@@ -158,6 +196,13 @@ export class ShowPageVoiceDictation {
   private pipeline: VoicePipeline | null = null;
   private realtime: VoiceRealtime | null = null;
   private realtimeState: 'connecting' | 'active' | 'failed' = 'connecting';
+  private realtimeGeneration = 0;
+  private realtimeRetries = 0;
+  private connectingSpeechMs = 0;
+  private replayPcm: Int16Array<ArrayBuffer>[] = [];
+  private replaySamples = 0;
+  private replayOverflow = false;
+  private captureState: VoiceCaptureState = 'live';
   private stream: MediaStream | null = null;
   private captureError: unknown;
   /** How much of what the microphone heard was loud enough to be speech. */
@@ -169,8 +214,13 @@ export class ShowPageVoiceDictation {
   /** Part of the take was recorded in a form this browser could not decode: its sound is unknown. */
   private unjudgedAudio = false;
   private startedAt: number | undefined;
+  /** When the first non-empty live preview arrived (`Date.now()`). */
+  private firstPreviewAt: number | undefined;
   /** When capture was asked to end (or ended), for the take's length. */
   private endedAt: number | undefined;
+  /** Finalization timing and path for reliability telemetry (`metrics()`). */
+  private finalizedViaRealtime = false;
+  private stopToFinalMs: number | undefined;
   /** The reader stopped waiting for this take's words (`setAside`): nothing more is transcribed,
    *  and once capture ends the take is kept for the pending voice items or discarded. */
   private setAsideRequested = false;
@@ -283,31 +333,12 @@ export class ShowPageVoiceDictation {
         throw cancelledError();
       }
       this.stream = stream;
-      const realtime = this.dependencies.createRealtime({
-        before: this.input.before,
-        after: this.input.after,
-        context: this.context,
-        signal: this.uploads.signal,
-        onPreview: (preview) => {
-          if (!desktopVoiceLock.current(this.lockToken) || this.abortController.signal.aborted) return;
-          this.speechWithoutPreviewMs = 0;
-          if (`${preview.text}${preview.stash}`.trim()) this.heardWords = true;
-          this.input.onPreview?.(`${preview.text}${preview.stash}`.trim());
-          this.input.onPreviewParts?.(preview);
-        },
-        onError: () => {
-          if (this.abortController.signal.aborted) return;
-          this.realtimeFailed();
-        },
-      });
+      this.realtimeGeneration += 1;
+      const initialGeneration = this.realtimeGeneration;
+      const realtime = this.createRealtimeSession(initialGeneration);
       this.realtime = realtime;
       this.keeper?.begin();
-      void realtime.start().then(() => {
-        if (!this.abortController.signal.aborted && this.realtimeState !== 'failed') this.realtimeState = 'active';
-      }).catch(() => {
-        if (this.abortController.signal.aborted) return;
-        this.realtimeFailed();
-      });
+      this.startRealtimeSession(realtime, initialGeneration);
 
       const notifyAudio = () => {
         if (this.sawAudio || this.abortController.signal.aborted) return;
@@ -340,7 +371,34 @@ export class ShowPageVoiceDictation {
           }
           // What would be transcribed, its flushed tail included, is what the gate judges.
           this.activity.observePcm(samples);
-          if (!this.abortController.signal.aborted && this.realtimeState !== 'failed') realtime.sendPcm(samples);
+          if (!this.abortController.signal.aborted && this.realtimeState !== 'failed') {
+            if (!this.replayOverflow && this.realtimeRetries < MAX_REALTIME_RECONNECTS && !this.shelved && !this.stopped) {
+              if (this.replaySamples + samples.length <= MAX_REALTIME_REPLAY_SAMPLES) {
+                this.replayPcm.push(samples);
+                this.replaySamples += samples.length;
+              } else {
+                this.clearReplayBuffer(true);
+              }
+            }
+            const realtime = this.realtime;
+            if (realtime) {
+              const generation = this.realtimeGeneration;
+              const accepted = realtime.sendPcm(samples);
+              // A full pre-start queue (`sendPcm` returning false without raising an error)
+              // would silently drop mid-take audio if the socket later opened and finished.
+              // Fail over immediately so the full recording transcribes over HTTP with zero loss.
+              if (
+                accepted === false
+                && this.realtimeGeneration === generation
+                && !this.abortController.signal.aborted
+                && !this.stopped
+              ) {
+                this.realtimeGeneration += 1;
+                realtime.abort();
+                this.realtimeFailed();
+              }
+            }
+          }
         },
         onLevel: (rms) => {
           if (this.abortController.signal.aborted) return;
@@ -349,8 +407,10 @@ export class ShowPageVoiceDictation {
         },
         onCaptureState: (state) => {
           if (this.abortController.signal.aborted) return;
+          this.captureState = state;
           // Without Web Audio there is no live PCM: the take's words come over HTTP on release.
           if (state !== 'live' && this.realtimeState !== 'failed') {
+            this.realtimeGeneration += 1;
             this.realtime?.abort();
             this.realtimeFailed();
           }
@@ -359,12 +419,14 @@ export class ShowPageVoiceDictation {
         onError: (error) => {
           if (this.abortController.signal.aborted) return;
           this.captureError = error;
-          realtime.abort();
+          this.realtimeGeneration += 1;
+          this.realtime?.abort();
           this.realtimeFailed();
         },
         onStopped: (reason) => {
           this.stopped = true;
           this.endedAt ??= Date.now();
+          this.clearReplayBuffer(true);
           this.settleBy = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
           this.captureRetries.abort();
           this.releaseCaptureClaim();
@@ -391,6 +453,9 @@ export class ShowPageVoiceDictation {
       const active = await pipeline.start();
       if (!active) return;
       this.startedAt = Date.now();
+      if (this.realtimeState === 'failed' && !this.stopped && !this.shelved && !this.abortController.signal.aborted) {
+        pipeline.enableProgressiveFallback?.();
+      }
       if (!captureClaim.isCurrent()) {
         if (this.abortController.signal.aborted) { pipeline.abort(); return; }
         pipeline.finish();
@@ -423,6 +488,18 @@ export class ShowPageVoiceDictation {
    *  system, silence, or sound; `no_microphone` before it opened. */
   captureClass(): VoiceCaptureClass {
     return this.trace.captureClass();
+  }
+
+  /** Realtime path and timing summary for hold-to-talk reliability telemetry. */
+  metrics(): VoiceDictationMetrics {
+    const firstPreviewMs = this.firstPreviewAt !== undefined && this.startedAt !== undefined
+      ? Math.max(0, this.firstPreviewAt - this.startedAt)
+      : undefined;
+    return {
+      realtime: this.finalizedViaRealtime,
+      ...(firstPreviewMs !== undefined ? { firstPreviewMs } : {}),
+      ...(this.stopToFinalMs !== undefined ? { stopToFinalMs: this.stopToFinalMs } : {}),
+    };
   }
 
   /** The take's words were inserted or sent: its kept copy is deleted. */
@@ -458,6 +535,8 @@ export class ShowPageVoiceDictation {
   shelve(): void {
     if (this.abortController.signal.aborted || this.shelved) return;
     this.shelved = true;
+    this.clearReplayBuffer(true);
+    this.realtimeGeneration += 1;
     this.keeper?.forget();
     this.uploads.abort();
     this.realtime?.abort();
@@ -485,7 +564,9 @@ export class ShowPageVoiceDictation {
   abort(): void {
     if (this.setAsideRequested) return;
     this.keeper?.forget();
+    this.clearReplayBuffer(true);
     if (this.abortController.signal.aborted) return;
+    this.realtimeGeneration += 1;
     this.abortController.abort();
     this.realtime?.abort();
     this.pipeline?.abort();
@@ -525,6 +606,8 @@ export class ShowPageVoiceDictation {
   /** Nothing more is asked of the network for this take, and nothing lands from it. */
   private stopWaiting(): void {
     this.setAsideRequested = true;
+    this.clearReplayBuffer(true);
+    this.realtimeGeneration += 1;
     this.abortController.abort();
     this.realtime?.abort();
     this.reject(cancelledError());
@@ -632,20 +715,127 @@ export class ShowPageVoiceDictation {
     this.keeper?.segment(marker, null);
   }
 
-  /** The realtime path cannot carry this take: what was recorded goes over HTTP instead. */
+  private clearReplayBuffer(overflow = false): void {
+    this.replayPcm = [];
+    this.replaySamples = 0;
+    if (overflow) this.replayOverflow = true;
+  }
+
+  private createRealtimeSession(generation: number): VoiceRealtime {
+    return this.dependencies.createRealtime({
+      before: this.input.before,
+      after: this.input.after,
+      context: this.context,
+      signal: this.uploads.signal,
+      onPreview: (preview) => {
+        if (
+          this.realtimeGeneration !== generation
+          || !desktopVoiceLock.current(this.lockToken)
+          || this.abortController.signal.aborted
+        ) return;
+        this.connectingSpeechMs = 0;
+        this.speechWithoutPreviewMs = 0;
+        const combined = `${preview.text}${preview.stash}`.trim();
+        if (combined) {
+          this.heardWords = true;
+          this.firstPreviewAt ??= Date.now();
+        }
+        this.input.onPreview?.(combined);
+        this.input.onPreviewParts?.(preview);
+      },
+      onError: (error) => {
+        this.handleRealtimeFailure(generation, error);
+      },
+    });
+  }
+
+  private startRealtimeSession(realtime: VoiceRealtime, generation: number): void {
+    void realtime.start().then(() => {
+      if (
+        this.realtimeGeneration === generation
+        && !this.abortController.signal.aborted
+        && this.realtimeState !== 'failed'
+      ) {
+        this.realtimeState = 'active';
+      }
+    }).catch((error: unknown) => {
+      this.handleRealtimeFailure(generation, error);
+    });
+  }
+
+  private handleRealtimeFailure(generation: number, error: unknown): void {
+    if (
+      this.realtimeGeneration !== generation
+      || this.abortController.signal.aborted
+      || this.uploads.signal.aborted
+      || this.shelved
+      || this.setAsideRequested
+    ) return;
+    this.realtimeGeneration += 1;
+    const canReconnect = (
+      !this.stopped
+      && this.captureError === undefined
+      && this.captureState === 'live'
+      && this.realtimeRetries < MAX_REALTIME_RECONNECTS
+      && !this.replayOverflow
+      && isRetryableRealtimeError(error)
+      && voiceSendAllowed()
+    );
+    if (!canReconnect) {
+      this.realtimeFailed();
+      return;
+    }
+    this.realtimeRetries += 1;
+    this.realtimeState = 'connecting';
+    this.speechWithoutPreviewMs = 0;
+    const previousRealtime = this.realtime;
+    const nextGeneration = this.realtimeGeneration;
+    previousRealtime?.abort();
+    const nextRealtime = this.createRealtimeSession(nextGeneration);
+    const replay = this.replayPcm;
+    this.clearReplayBuffer(true);
+    for (const frame of replay) {
+      if (nextRealtime.sendPcm(frame) === false) {
+        this.realtimeGeneration += 1;
+        nextRealtime.abort();
+        this.realtimeFailed();
+        return;
+      }
+    }
+    this.realtime = nextRealtime;
+    this.startRealtimeSession(nextRealtime, nextGeneration);
+  }
+
+  /** The realtime path cannot carry this take: switch capture to shorter progressive WAV
+   *  segments and enqueue what was already recorded over HTTP. */
   private realtimeFailed(): void {
+    if (this.realtimeState === 'failed') return;
+    this.clearReplayBuffer(true);
     this.realtimeState = 'failed';
+    if (!this.stopped && !this.shelved && !this.abortController.signal.aborted) {
+      this.pipeline?.enableProgressiveFallback?.();
+    }
     this.activateHttpFallback();
     this.setLive(false);
   }
 
-  /** Speech that produces no live preview for a while means the realtime path is not working
-   *  (a socket that is open but stalled): the take stops waiting on it. */
+  /** Speech that produces no live preview for a while once realtime is ready — or speech while
+   *  still connecting past the single connect budget — means the socket is stalled: stop waiting
+   *  on it and switch to progressive HTTP fallback. */
   private watchLiveness(rms: number): void {
-    if (this.realtimeState === 'failed' || this.stopped) return;
+    if (this.stopped || this.realtimeState === 'failed') return;
     if (!(rms >= VOICE_SPEECH_RMS)) return;
+    if (this.realtimeState === 'connecting') {
+      this.connectingSpeechMs += VOICE_LEVEL_INTERVAL_MS;
+      if (this.connectingSpeechMs < VOICE_LIVE_CONNECT_SPEECH_MS) return;
+      this.realtimeGeneration += 1;
+      this.realtime?.abort();
+      this.realtimeFailed();
+      return;
+    }
     this.speechWithoutPreviewMs += VOICE_LEVEL_INTERVAL_MS;
     if (this.speechWithoutPreviewMs < VOICE_LIVE_SILENT_SPEECH_MS) return;
+    this.realtimeGeneration += 1;
     this.realtime?.abort();
     this.realtimeFailed();
   }
@@ -670,10 +860,13 @@ export class ShowPageVoiceDictation {
       throw new VoiceTranscriptionError('empty');
     }
     this.ensureFinalSegment();
+    const finalizeStartedAt = this.endedAt ?? Date.now();
     if (this.realtime && this.realtimeState !== 'failed' && this.captureError === undefined) {
       try {
         const result = await this.realtime.finish();
         if (!result.text.trim()) throw new VoiceTranscriptionError('empty');
+        this.finalizedViaRealtime = true;
+        this.stopToFinalMs = Math.max(0, Date.now() - finalizeStartedAt);
         return result.text;
       } catch {
         if (this.abortController.signal.aborted) throw cancelledError();
@@ -683,7 +876,10 @@ export class ShowPageVoiceDictation {
         this.activateHttpFallback();
       }
     }
-    return this.finalizeHttp();
+    const text = await this.finalizeHttp();
+    this.finalizedViaRealtime = false;
+    this.stopToFinalMs = Math.max(0, Date.now() - finalizeStartedAt);
+    return text;
   }
 
   /** Transcribes the kept audio over HTTP. A capture error does not void what was recorded

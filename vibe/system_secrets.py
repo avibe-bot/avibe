@@ -64,6 +64,19 @@ def _error_code(exc: Exception) -> str:
     return 'avault_unavailable'
 
 
+def remote_key_home() -> Path:
+    """avault store of the Remote Access credentials: a key file of their own.
+
+    They never ask the Keychain or a TPM, so a locked or ended login session,
+    or a computer nobody has signed in to, cannot stop Remote Access.
+    """
+    return paths.get_state_dir() / "vault" / "remote-access"
+
+
+def _store_of(key: str) -> dict[str, Path]:
+    return {"home": remote_key_home()} if BY_KEY.get(key) in REMOTE_FIELDS else {}
+
+
 def _unseal(items: list[dict], *, bypass_agent: bool = False) -> list[dict]:
     from vibe import api
 
@@ -73,7 +86,8 @@ def _unseal(items: list[dict], *, bypass_agent: bool = False) -> list[dict]:
         raise RuntimeError('unseal under config lock')
     if not api.avault_supports_system_secrets():
         return [{"key": item["key"], "ok": False, "code": "avault_unavailable"} for item in items]
-    if not bypass_agent and os.name != 'nt':
+    # The resident agent holds this host's default key only.
+    if not bypass_agent and os.name != 'nt' and not any(_store_of(item["key"]) for item in items):
         manager = api._avault_agent_manager()
         try:
             manager.ensure_running()
@@ -90,7 +104,7 @@ def _unseal(items: list[dict], *, bypass_agent: bool = False) -> list[dict]:
     for item in items:
         key = item["key"]
         try:
-            value = api.avault_system_unseal(key, item["envelope"])
+            value = api.avault_system_unseal(key, item["envelope"], **_store_of(key))
             results.append({"key": key, "ok": True, "plaintext_bytes": value})
         except api.AvaultError as exc:
             results.append({"key": key, "ok": False, "code": _error_code(exc)})
@@ -102,8 +116,9 @@ def _verify(key: str, value: bytes) -> dict:
 
     if config_file_locked():
         raise RuntimeError('seal under config lock')
-    envelope = api.avault_system_seal(key, value)
-    if not hmac.compare_digest(value, api.avault_system_unseal(key, envelope)):
+    store = _store_of(key)
+    envelope = api.avault_system_seal(key, value, **store)
+    if not hmac.compare_digest(value, api.avault_system_unseal(key, envelope, **store)):
         raise ValueError("system credential verification failed")
     return envelope
 
@@ -457,9 +472,30 @@ def _remote_key(cloud, config_path=None):
     return os.getpid(), Path(path).absolute(), refs
 
 
+_SESSION_KEY = 'sys.remote.vibe_cloud.default.session_secret'
+_SIGNING = 'session_signing'
+
+
+def _split_session_keys(values: dict) -> None:
+    """A session credential is one secret, or a document with a signing key of its own.
+
+    The document keeps the first secret as the name this pairing's devices are
+    filed under. What this version cannot read is never called damage: that
+    would offer to bind the computer again.
+    """
+    if not (value := values.get(_SESSION_KEY, '')).startswith('{'):
+        return
+    doc = json.loads(value)
+    signing, filing, until = doc['signing_key'], doc['filing_key'], doc['filing_key_verifies_until']
+    if (type(doc['v']) is not int or doc['v'] != 1 or type(until) is not int
+            or not all(isinstance(secret, str) and secret.strip() for secret in (signing, filing))):
+        raise ValueError('unsupported session credential')
+    values[_SESSION_KEY] = filing
+    values[_SIGNING] = signing, until
+
+
 def _open_remote(cloud, key, *, bypass_agent=False):
     from types import SimpleNamespace
-    from vibe import avault_authorization
 
     config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=cloud))
     result = SystemSecretStore(key[1]).resolve(config, fields=REMOTE_FIELDS, bypass_agent=bypass_agent)
@@ -470,12 +506,14 @@ def _open_remote(cloud, key, *, bypass_agent=False):
             result.errors[item.key] = 'corrupt_envelope'
         elif not result.values.get(item.key, '').strip():
             result.errors.setdefault(item.key, 'corrupt_envelope' if item.key in result.values else 'avault_unavailable')
+    try:
+        _split_session_keys(result.values)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        result.errors.setdefault(_SESSION_KEY, 'unsupported_credential')
     if not result.errors:
         return result.values, RemoteAccessCredentialStatus()
     reason = max(result.errors.values(), key=lambda r: CREDENTIAL_PRIORITY.index(_state(r)))
     state = _state(reason)
-    if state == 'needs_mac_approval' and not bypass_agent:
-        avault_authorization.record_authorization_required()
     with _metadata:
         old = _incidents.get(key)
     since = old.since if old and old.state == state else datetime.now(timezone.utc).isoformat()
@@ -540,6 +578,7 @@ def resolve_remote_access(config, *, fresh=False, bypass_agent=False) -> tuple[V
                 setattr(runtime, item.field, values.get(item.key, ''))
                 setattr(runtime, item.field + '_ref', None)
                 setattr(runtime, item.field + '_generation', None)
+        runtime._session_signing = values.get(_SIGNING)
     return runtime, status
 
 

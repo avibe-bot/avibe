@@ -68,7 +68,7 @@ def test_reminder_across_devices(conversation, management_http, monkeypatch):  #
             for unread_only in (True, False):
                 cards = service.list_inbox_sessions(conn, topics=True, unread_only=unread_only)['sessions']
                 assert [c['unread_count'] for c in cards if c['session_id'] == sid] == ([] if unread_only and not n else [n])
-            assert push._badge_count_for_user_key(conn, user_key='local', contexts={}) == n
+            assert push._badge_count_for_user_key(conn, user_key='local', contexts={}, preferences={}) == n
         if room != 'main':
             tree = second('GET', '/api/topic-list').get_json()
             assert tree['root']['unread'] == n

@@ -16832,8 +16832,10 @@ class SessionTurnManager:
             result = await adapter.reset_conversation(session_id, notice=notice)
             if not result.get("ok"):
                 return failure(result["code"])
+            from core import seen
             from core.inbox_events import bus
 
+            await self._run_off_loop(lambda: seen.turn_over(self._sqlite_engine(), session_id))
             message = result["message"]
             lines = result.get("topics", ())
             for line, new in ((message, result["changed"]), *lines):

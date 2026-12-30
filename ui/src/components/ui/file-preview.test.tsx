@@ -70,6 +70,45 @@ describe('FilePreview media', () => {
     expect(container.querySelector('audio')).toBeNull();
     expect(container.textContent).toContain('preview.failed');
   });
+
+  it.each([
+    { name: 'photo.heic', mime: 'image/heic', ext: 'heic' },
+    { name: 'shot.avif', mime: 'image/avif', ext: 'avif' },
+  ])('loads original first for $name, falls back to 1600px converted copy on error, and fails if that errors too', (source) => {
+    const { container } = render(<FilePreview source={{ ...source, url: '/api/media/tok_img' }} />);
+    const img = container.querySelector<HTMLImageElement>('img');
+    expect(img?.getAttribute('src')).toBe('/api/media/tok_img');
+
+    act(() => {
+      img?.dispatchEvent(new Event('error'));
+    });
+    const fallbackImg = container.querySelector<HTMLImageElement>('img');
+    expect(fallbackImg?.getAttribute('src')).toBe('/api/media/tok_img/thumb?w=1600');
+
+    act(() => {
+      fallbackImg?.dispatchEvent(new Event('error'));
+    });
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.textContent).toContain('preview.failed');
+  });
+
+  it('does not request a converted copy for PNG, letter_ tokens, or File Browser URLs on error', () => {
+    for (const source of [
+      { name: 'photo.png', mime: 'image/png', url: '/api/media/tok_png' },
+      { name: 'stranger.heic', mime: 'image/heic', url: '/api/media/letter_01KDHV00000000000000000000_0' },
+      { name: 'local.heic', mime: 'image/heic', url: '/api/files/content?path=%2Ftmp%2Flocal.heic' },
+    ]) {
+      const { container, unmount } = render(<FilePreview source={source} />);
+      const img = container.querySelector<HTMLImageElement>('img');
+      expect(img?.getAttribute('src')).toBe(source.url);
+      act(() => {
+        img?.dispatchEvent(new Event('error'));
+      });
+      expect(container.querySelector('img')).toBeNull();
+      expect(container.textContent).toContain('preview.failed');
+      unmount();
+    }
+  });
 });
 
 describe('FilePreview font size', () => {

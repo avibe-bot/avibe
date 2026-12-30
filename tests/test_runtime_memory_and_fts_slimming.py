@@ -274,9 +274,27 @@ def test_posix_watch_worker_recovery_escalates_past_sigterm_after_supervisor_sig
 
     try:
         deadline = time.monotonic() + 5
-        while not waiter_pid_path.exists() and time.monotonic() < deadline:
+        waiter_pid: int | None = None
+        last_raw: str | None = None
+        while True:
+            try:
+                raw = waiter_pid_path.read_text().strip()
+            except FileNotFoundError:
+                pass
+            else:
+                last_raw = raw
+                if raw.isascii() and raw.isdecimal():
+                    parsed_pid = int(raw)
+                    if parsed_pid > 0:
+                        waiter_pid = parsed_pid
+                        break
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.05)
-        waiter_pid = int(waiter_pid_path.read_text())
+        assert waiter_pid is not None, (
+            f"timed out waiting for valid positive decimal waiter PID in "
+            f"{waiter_pid_path} (last_raw={last_raw!r})"
+        )
         expected = PersistedProcessIdentity(
             pid=supervisor.pid,
             create_time=psutil.Process(supervisor.pid).create_time(),

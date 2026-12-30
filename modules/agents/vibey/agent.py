@@ -1822,7 +1822,7 @@ class VibeyAgent(BaseAgent):
                 flags = run.request.context.platform_specific or {}
                 if (run.kept_prefix or flags.get("vibey_resume")) and not flags.get("speaks_by_send"):
                     await self._show_superseded_prefix(run, event.message_ids)
-                await inputs_went_out(self._engine, run.session_id, event.message_ids, event.at)
+                await inputs_went_out(self._engine, event.message_ids, event.at)
         elif isinstance(event, ToolStarted):
             started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
             run.tool_started[event.tool_call_id] = (time.monotonic(), started_iso)

@@ -6,11 +6,12 @@ import type { WorkbenchMessage } from '../../context/ApiContext';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import { Button } from '../ui/button';
 import { isUnconfirmedRow } from '../../lib/unconfirmedRow';
+import { RowSign } from './topics/RowSign';
 import { transcriptRowKey } from './usePendingSends';
 import { QueuedAttachmentGroup, QueuedAttachmentSheet } from './QueuedAttachments';
 
 // ui/design: chat/queue-unconfirmed — a message the person typed into a running Turn whose
-// delivery Avibe has no receipt for. While that Turn may still take it the row reads as sending, with
+// delivery Avibe has no receipt for. While that Turn may still take it the row has the eyes, for Avibe has it, and
 // nothing to do. Once the Turn has ended and the delivery is still unconfirmed, the row stays until the
 // person acts: Send again sends it as a new message, Remove drops it. Avibe never sends it itself.
 // A message the server held and then refused for certain stands here too, and says that it was not sent.
@@ -90,8 +91,12 @@ const SteerRow: React.FC<{
         </span>
       ) : (
         <span role="status" className={clsx('flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted md:col-start-1 md:text-[11.5px]', attachments.length > 0 ? 'md:row-start-3' : 'md:row-start-2')}>
-          <Loader2 aria-hidden className="size-3 shrink-0 animate-spin" />
-          <span className="min-w-0">{t('chat.pendingSend.sending')}</span>
+          {item.seen_at ? <RowSign count={0} seen /> : (
+            <>
+              <Loader2 aria-hidden className="size-3 shrink-0 animate-spin" />
+              <span className="min-w-0">{t('chat.pendingSend.sending')}</span>
+            </>
+          )}
         </span>
       )}
       {ended && <span className={clsx('flex shrink-0 items-center gap-1 md:col-start-2 md:row-start-1', attachments.length > 0 ? 'md:row-span-3' : 'md:row-span-2')}>

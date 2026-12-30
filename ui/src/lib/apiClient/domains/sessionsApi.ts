@@ -838,7 +838,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         ? getJson<InboxFeedResult>(path, options)
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
       return answer.then((result) => {
-        seenChats.read(result?.seen_by_session, asked, epoch);
+        seenChats.read(result?.seen_by_session, asked, epoch, result?.seen_waiting);
         atHand.take(result?.at_hand, asked, epoch);
         return result;
       });
