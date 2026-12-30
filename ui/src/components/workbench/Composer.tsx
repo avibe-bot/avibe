@@ -21,6 +21,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
+import { isBrowserVoiceBlockedByLockdown } from '../voice/voiceLockdown';
 import { dismissSoftKeyboard, isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import {
@@ -1489,7 +1490,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (recordingStartRef.current || voiceSessionsById.has(voiceKey)) return;
     if (!runtimeResult.ok) {
       if (!unmountedRef.current) {
-        showToast(t('chat.compose.voiceStartFailed'), 'error');
+        showToast(t(isBrowserVoiceBlockedByLockdown() ? 'voice.lockdownBlocked' : 'chat.compose.voiceStartFailed'), 'error');
       }
       return;
     }
@@ -1780,9 +1781,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         setRecording(false);
         const permissionDenied = micErrorName(error) === 'NotAllowedError';
         showToast(t(
-          !permissionDenied && stream
-            ? 'chat.compose.voiceStartFailed'
-            : 'chat.compose.voicePermissionFailed',
+          !permissionDenied && isBrowserVoiceBlockedByLockdown()
+            ? 'voice.lockdownBlocked'
+            : !permissionDenied && stream
+              ? 'chat.compose.voiceStartFailed'
+              : 'chat.compose.voicePermissionFailed',
         ), 'error');
       }
     } finally {

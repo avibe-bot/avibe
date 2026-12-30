@@ -5299,6 +5299,7 @@
       "notifications": {
         "checking": "Checking notifications",
         "unsupported": "This browser can't receive push notifications",
+        "unsupportedLockdown": "Lockdown Mode stops browsers from getting push notifications. Use the Avibe App to get them.",
         "androidUpdateRequired": "Update the Avibe Android app to manage notifications",
         "localOnly": "Notifications unavailable for this account",
         "installFirst": "Add to Home Screen first",
@@ -9640,6 +9641,7 @@
     "micBusy": "The microphone is in use by the system or another app. Hold again once it is free, or tap to type.",
     "noDevice": "No microphone was found. Connect an input device, then hold to try again.",
     "micFailed": "The microphone could not start. Hold to try again, or type instead.",
+    "lockdownBlocked": "Lockdown Mode stops browsers from recording. Use the Avibe App to speak, or type instead.",
     "noSoundNow": "No sound from the microphone",
     "asking": "If a microphone permission prompt appears, allow access, then hold again.",
     "deniedTitle": "The microphone is off",
