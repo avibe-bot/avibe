@@ -42,8 +42,8 @@ Exit 75: nothing yet. In a Watch this goes on by itself:
 example: vibe watch add --message 'The code has come.' -- vibe inbox wait '*@atlas.example'\n"""
 
 _HELP["inbox.fetch"] = """usage: vibe inbox fetch ADDRESS/NUMBER
-Bring the files of a letter here that have not come by themselves: the larger ones of an ordinary mail, or what another
-Avibe has sent along. They wait at avibe.bot, for 6 days and 7 days at most.
+Bring the files of a letter or an ordinary mail here that have not come by themselves. They wait at avibe.bot for some days:
+`vibe inbox read` says until when.
   ADDRESS/NUMBER  the letter, or its NUMBER alone
 Exit 0: nothing more is on its way. It prints the path of each file that is here, and says which cannot be had any more.
 Exit 75: some are still on their way; the same command goes on waiting.
@@ -52,7 +52,7 @@ example: vibe inbox fetch li@acme.example/50414\n"""
 _HELP_MAILBOX = {
     "inbox.list": _HELP["inbox.list"].replace(
         "(Bot, Session id, or pattern with *)", "(Bot, Session id, qa@harbor, or pattern with *)",
-    ).replace("\nexample:", "\n  wait       wait for a letter\n  fetch      bring the larger files of a letter here\nexample:"),
+    ).replace("\nexample:", "\n  wait       wait for a letter\n  fetch      bring the files of a letter here\nexample:"),
     "inbox.read": _HELP["inbox.read"].replace(
         "(product, sesr3l8q5w2n7, or *)", "(product, sesr3l8q5w2n7, qa@harbor, or *)",
     ),

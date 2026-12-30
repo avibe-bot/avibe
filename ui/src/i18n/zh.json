@@ -11117,7 +11117,7 @@
         "end": {
           "fileChanged": "没寄出：{{name}} 在传完之前改过了，要重写一封",
           "fileIsOurs": "没寄出：{{name}} 是 Avibe 自己的数据，不往外寄",
-          "takesNoFiles": "没寄出：对方的 Avibe 要更新以后才能收文件",
+          "takesNoFiles": "没寄出：对方的 Avibe 还没更新，或者 avibe.bot 暂时不收文件",
           "filesFull": "没寄出：给对方的文件太多，放不下",
           "filesMissing": "没寄出：文件没有都传到，要重写一封",
           "notUp": "没寄出：七天没有传完"
