@@ -16,20 +16,14 @@ env:
 jobs:
   rows:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ startsWith(matrix.what, 'pair ') && 80 || 30 }}
     strategy:
       fail-fast: false
       matrix:
         round: [1]
-        what: ["long v331"]
+        what: ["pair rc50"]
         mend: [""]
         entries: ["60000 4000"]
-        include:
-          - {round: 2, what: "long v331", mend: "", entries: "60000 4000"}
-          - {round: 3, what: "long v331", mend: "", entries: "60000 4000"}
-          - {round: 1, what: "long rc50", mend: "", entries: "60000 4000"}
-          - {round: 2, what: "long rc50", mend: "", entries: "60000 4000"}
-          - {round: 3, what: "long rc50", mend: "", entries: "60000 4000"}
     name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
     env:
       WHAT: ${{ matrix.what }}
@@ -44,7 +38,10 @@ jobs:
           version: "0.13.7"
           enable-cache: false
       - run: halfb/wheel.sh "${WHAT#* }"
-      - run: COLD=1 ROUNDS=$([ "${WHAT#* }${MEND}" = rc47 ] && echo 3 || echo 7) ENTRIES="${SIZE% *}" CHARS="${SIZE#* }" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${WHAT#* }/bin/python" halfb/rows.py "${WHAT% *}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/${WHAT#* }"
+      - if: startsWith(matrix.what, 'pair ')
+        run: halfb/wheel.sh v331 && halfb/pair.sh rc50 v331 5
+      - if: ${{ !startsWith(matrix.what, 'pair ') }}
+        run: COLD=1 ROUNDS=$([ "${WHAT#* }${MEND}" = rc47 ] && echo 3 || echo 7) ENTRIES="${SIZE% *}" CHARS="${SIZE#* }" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${WHAT#* }/bin/python" halfb/rows.py "${WHAT% *}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/${WHAT#* }"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
