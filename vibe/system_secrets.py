@@ -28,7 +28,14 @@ from config.v2_config import (
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
 logger = logging.getLogger(__name__)
-REMOTE_ACCESS_SEALING_ENABLED = False
+
+
+def _remote_access_moves_on(platform: str) -> bool:
+    # Windows waits: a damaged binding cannot be cleared there yet.
+    return platform != "win32"
+
+
+REMOTE_ACCESS_SEALING_ENABLED = _remote_access_moves_on(sys.platform)
 REMOTE_FIELDS = tuple(item for item in FIELDS if item.group == 'remote.vibe_cloud')
 ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
 
