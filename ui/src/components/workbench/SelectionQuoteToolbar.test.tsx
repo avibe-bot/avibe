@@ -29,6 +29,8 @@ const defaultBounds = {
 
 let selectionBounds = defaultBounds;
 let selectionLineRects = [defaultBounds];
+// Where the chat is seen, between its header and the composer.
+let chatBounds = defaultBounds;
 let coarsePointer = true;
 const originalInnerHeight = window.innerHeight;
 const originalInnerWidth = window.innerWidth;
@@ -62,15 +64,16 @@ beforeEach(() => {
     configurable: true,
     value: () => selectionLineRects,
   });
-  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
-    defaultBounds as DOMRect,
-  );
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function bounds(this: HTMLElement) {
+    return (this.dataset.testid === 'chat' ? chatBounds : defaultBounds) as DOMRect;
+  });
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
     value: { writeText },
   });
   selectionBounds = defaultBounds;
   selectionLineRects = [defaultBounds];
+  chatBounds = { ...defaultBounds, top: 0, bottom: 844 };
 });
 
 afterEach(() => {
@@ -97,7 +100,7 @@ function mountToolbar() {
   const containerRef = createRef<HTMLDivElement>();
   render(
     <>
-      <div ref={containerRef}>{TEXT}</div>
+      <div ref={containerRef} data-testid="chat">{TEXT}</div>
       <SelectionQuoteToolbar containerRef={containerRef} onQuote={quote} onAskInNew={ask} />
     </>,
   );
@@ -672,6 +675,60 @@ describe('chat selection action gesture lifetime', () => {
     }
   });
 
+  // In the iPhone App the page runs up under the clock (59 px), the header (44) stands below it.
+  describe('in the iPhone App, between the header and the composer', () => {
+    const line = (top: number) => ({ ...defaultBounds, top, bottom: top + 22, left: 40, right: 340, width: 300, height: 22 });
+    const place = (first: number, last: number) => {
+      const lines = [line(first), line(last)];
+      selectionBounds = { ...lines[0], bottom: lines[1].bottom, height: lines[1].bottom - first };
+      selectionLineRects = lines;
+      mountToolbar();
+      return Number.parseFloat(screen.getByRole('toolbar').style.top);
+    };
+    beforeEach(() => {
+      chatBounds = { ...defaultBounds, top: 103, bottom: 730 };
+      const real = window.getComputedStyle.bind(window);
+      vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => (
+        el.getAttribute('role') === 'toolbar' ? { scrollMarginTop: '59px' } as CSSStyleDeclaration : real(el, pseudo)
+      ));
+    });
+
+    it.each([
+      ['begins above the visible chat and ends in it', -900, 480],
+      ['begins in the chat and ends below it', 300, 1_500],
+      ['fills all of it and more', -900, 1_500],
+      ['lies wholly above it', -200, -100],
+      ['lies wholly below it', 900, 1_000],
+    ])('keeps the toolbar in the visible chat when the selection %s', (_name, first, last) => {
+      const top = place(first, last);
+      expect(top).toBeGreaterThanOrEqual(103);
+      expect(top + 36).toBeLessThanOrEqual(730);
+    });
+
+    it('may lie over the header beside a line high in the chat, but never under the clock', () => {
+      expect(place(170, 170)).toBe(170 - 36 - 44 - 8);
+      cleanup();
+      // No room between the clock and the line: below it.
+      expect(place(140, 140)).toBe(140 + 22 + 44 + 8);
+    });
+
+    it('goes over the composer, clear of the words, when they are in view and leave no room beside them', () => {
+      // The keyboard is open: the App makes the page that much shorter.
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 425 });
+      chatBounds = { ...defaultBounds, top: 103, bottom: 340 };
+      const top = place(150, 310);
+      expect(top).toBe(425 - 36 - 8);
+      expect(top).toBeGreaterThanOrEqual(310 + 22 + 44);
+    });
+
+    it('flips below for a mouse too, before it would reach the clock', () => {
+      coarsePointer = false;
+      expect(place(100, 100)).toBe(100 + 22 + 8);
+      cleanup();
+      expect(place(111, 111)).toBe(111 - 36 - 8);
+    });
+  });
+
   // Rects WebKit reports for a one-line selection that starts in bold text
   // ("**v6**：…"): the bold rect sits a fraction of a pixel lower than the
   // regular-text rect after it. Offsets place the line in each viewport half.
@@ -715,6 +772,25 @@ describe('chat selection action gesture lifetime', () => {
     const top = Number.parseFloat(toolbar.getAttribute('style')!.match(/top:\s*([^;]+)/)![1]);
 
     expect(top).toBe(36);
+  });
+
+  it('flips below on a desktop when the words begin behind the header', () => {
+    coarsePointer = false;
+    chatBounds = { ...defaultBounds, top: 96, bottom: 730 };
+    selectionBounds = { ...defaultBounds, top: 88, bottom: 132, height: 44 };
+    selectionLineRects = [{ ...selectionBounds, bottom: 110 }, { ...selectionBounds, top: 110 }];
+    mountToolbar();
+    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(132 + 8);
+  });
+
+  it('stays over the composer on a desktop when there is no room above words that are all in view', () => {
+    coarsePointer = false;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 500 });
+    chatBounds = { ...defaultBounds, top: 40, bottom: 455 };
+    selectionBounds = { ...defaultBounds, top: 50, bottom: 452, height: 402 };
+    selectionLineRects = [{ ...selectionBounds, bottom: 72 }, { ...selectionBounds, top: 430 }];
+    mountToolbar();
+    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(500 - 36 - 8);
   });
 
   it.each([
