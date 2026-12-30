@@ -355,21 +355,6 @@ def _hop(endpoint: ModelEndpoint) -> tuple[Optional[str], str]:
     return endpoint.source_identity, endpoint.model_id
 
 
-def _changed_opening_effort(opening: ModelRequest, ordinary: ModelRequest) -> bool:
-    """The opening policy selects the lowest declared tier. Aliases may send the same value."""
-    effort, previous = opening.reasoning_effort, ordinary.reasoning_effort
-    if effort is None or effort == previous:
-        return False
-    endpoint = opening.endpoint
-
-    def wire(level: str | None) -> str | None:
-        if level is None:
-            return None
-        return sent_effort(endpoint.protocol, endpoint.model_id, level, google_subscription=endpoint.google_subscription)
-
-    return wire(effort) != wire(previous)
-
-
 def _lower_effort(request: ModelRequest, selected: ModelSelection) -> str | None:
     """One supported step down, skipping aliases with identical wire behavior. Never turn thinking off."""
     levels = ("minimal", "low", "medium", "high", "xhigh", "max")
@@ -1525,7 +1510,8 @@ class Agent:
                     # through the existing path, with no opening policy left to apply a second time.
                     retry_opening = (
                         isinstance(terminal, ProviderError) and terminal.kind == "invalid_request" and terminal.status == 400
-                        and prepared is not None and _changed_opening_effort(request, prepared.ordinary)
+                        and prepared is not None and request.reasoning_effort is not None
+                        and request.reasoning_effort != prepared.ordinary.reasoning_effort
                         and not streamed and terminal.partial is None and not terminal.after_thinking and not terminal.continuable
                         and terminal.refusal is None and not terminal.malformed_tool_calls and not terminal.pending_input_retry
                         and not terminal.oversized_bytes and not terminal.silence_exhausted and not is_input_overflow(terminal)

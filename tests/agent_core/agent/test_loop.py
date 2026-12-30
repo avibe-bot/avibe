@@ -108,7 +108,7 @@ def user_texts(request):
 
 
 @pytest.mark.parametrize("case", [
-    "lower", "twice", "same", "alias", "web", "continuable", "delta", "overflow",
+    "lower", "twice", "same", "web", "continuable", "delta", "overflow",
     "partial", "tool", "text", "thinking", "refusal", "status", "quota", "terminal",
 ])
 async def test_rejected_opening_only_falls_back_before_output_and_only_once(case):
@@ -131,8 +131,7 @@ async def test_rejected_opening_only_falls_back_before_output_and_only_once(case
     if case == "delta":
         start = [ThinkingDelta(0, "thinking")]
     provider = ScriptedProvider([[*start, failure], [error] if case == "twice" else [Done(assistant("ok"))]])
-    endpoint = SELECTION.endpoint if case == "alias" else replace(SELECTION.endpoint, protocol="openai_responses")
-    model = replace(SELECTION, endpoint=endpoint, capabilities=replace(
+    model = replace(SELECTION, capabilities=replace(
         SELECTION.capabilities, supports_reasoning=True, reasoning_efforts=("minimal", "medium"),
     ))
     plain = "minimal" if case == "same" else "medium"

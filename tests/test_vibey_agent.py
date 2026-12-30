@@ -3370,6 +3370,79 @@ _FOLLOWED = {
 }
 
 
+@pytest.mark.parametrize("protocol,model,lowest,ordinary", [
+    ("anthropic", "claude-sonnet-4-5", "minimal", "medium"),
+    ("anthropic", "claude-sonnet-4-5", "none", "medium"),
+    ("anthropic", "test-model", "minimal", "medium"),
+    ("anthropic", "test-model", "medium", "medium"),
+    ("anthropic", "test-model", None, "medium"),  # Ordinary Web input.
+    ("anthropic", "claude-opus-4-6", "low", "medium"),
+    ("anthropic", "claude-opus-4-6", "minimal", "low"),
+    ("openai_chat", "gpt-5", "low", "medium"),
+    ("openai_responses", "gpt-5", "minimal", "medium"),
+])
+async def test_spoken_opening_rejection_recomposes_the_ordinary_http_body(protocol, model, lowest, ordinary, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    import httpx
+
+    from core.agent_core.ai.registry import create_adapter
+    from modules.agents.vibey.agent import _spoken_opening
+    from tests.agent_core.agent.test_loop import make_agent
+    from tests.agent_core.ai import test_hosted_replay as replay
+    from tests.agent_core.fakes import SELECTION, FakeModelRouter, input_row
+
+    if protocol == "anthropic":
+        # Isolate the effort trial from the adapter's speculative thread-create → full replay.
+        from core.agent_core.ai.anthropic import threads
+
+        monkeypatch.setattr(threads, "get_state_dir", lambda: tmp_path)
+        (tmp_path / "disable-message-threads").touch()
+    bodies = []
+
+    def send(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": "Unsupported effort"}})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text=replay._sse(protocol, replay._ANSWERED[protocol]))
+
+    endpoint = replace(SELECTION.endpoint, protocol=protocol, model_id=model, token="fixture")
+    route = replace(SELECTION, endpoint=endpoint, capabilities=replace(
+        SELECTION.capabilities, supports_reasoning=True, reasoning_efforts=(ordinary, lowest) if lowest else (ordinary, "minimal"),
+    ))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+        adapter = create_adapter(protocol, client=client)
+        agent = make_agent(adapter, system="shared", reasoning_effort=ordinary, max_tokens=1024)
+        agent.models = FakeModelRouter(adapter, (route,))
+        row = replace(input_row("input", "check status"), opening_request=_spoken_opening if lowest else None)
+        events = [event async for event in agent.run(row, turn_id="turn")]
+    assert not agent._refuses_effort
+    if lowest is None or lowest == ordinary:
+        assert len(bodies) == 1 and events[-1].reason == "error"
+        assert bodies[0]["thinking"] == {"type": "enabled", "budget_tokens": 8192}
+        assert ("one short spoken sentence" in json.dumps(bodies[0])) == (lowest is not None)
+        return
+    assert len(bodies) == 2 and events[-1].reason == "completed"
+    first, retry = bodies
+    assert all("check status" in json.dumps(body) and body["model"] == model for body in bodies)
+    assert "one short spoken sentence" in json.dumps(first) and "one short spoken sentence" not in json.dumps(retry)
+    if protocol == "openai_chat":
+        assert [b["reasoning_effort"] for b in bodies] == [lowest, ordinary]
+    elif protocol == "openai_responses":
+        assert [b["reasoning"]["effort"] for b in bodies] == [lowest, ordinary]
+    elif model == "claude-opus-4-6":
+        assert first["thinking"] == retry["thinking"] == {"type": "adaptive"}
+        assert [b["output_config"]["effort"] for b in bodies] == ["low", ordinary]
+        if ordinary == "low":  # A genuine alias: only the ephemeral hint changes.
+            assert {**first, "messages": retry["messages"]} == retry
+    else:
+        assert all("output_config" not in body for body in bodies)
+        assert first["thinking"] == ({"type": "disabled"} if lowest == "none" else {"type": "enabled", "budget_tokens": 1024})
+        assert retry["thinking"] == {"type": "enabled", "budget_tokens": 8192}
+        assert first["max_tokens"] < retry["max_tokens"] == 9216
+
+
 def test_voice_suffix_keeps_the_shared_prefix_and_actual_effort_cache_diagnostics():
     from dataclasses import replace
 
