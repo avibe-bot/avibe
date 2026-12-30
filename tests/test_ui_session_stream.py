@@ -2487,6 +2487,14 @@ def test_turn_state_forwards_controller_status_recovery(isolated_state, tmp_path
         assert sessions_service.get_session(conn, hearer(session_id))["agent_status"] == "running"
 
 
+def test_only_what_waits_counts_as_undelivered():
+    from vibe.ui_server import _web_pending_input_count
+
+    on_its_way = [{"state": "pending_steer"}, {"state": "steering"}, {"state": "queued", "next_turn": True}]
+    assert _web_pending_input_count([*on_its_way, {"state": "retired", "unconfirmed": True}]) == 0
+    assert _web_pending_input_count([*on_its_way, {"state": "queued"}, {"state": "reconciling_steer"}, {"state": "reserved"}]) == 3
+
+
 @in_every_room
 def test_turn_state_route_preserves_orthogonal_runtime_axes(isolated_state, tmp_path, conversation):
     from vibe.ui_server import app

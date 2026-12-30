@@ -420,6 +420,8 @@ export type WorkbenchMessage = {
   // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
   // `retired`) until the person sends it again or removes it; it holds nothing back.
   unconfirmed?: boolean;
+  /** On a `queued` row: it met a Turn that was just ending, and the next one begins with it. */
+  next_turn?: boolean;
   /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
    *  on his own message: he stopped before the partner had it, and it never goes by itself. */
   unsent?: boolean;

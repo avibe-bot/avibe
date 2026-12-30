@@ -411,7 +411,7 @@ def retryable_composer_rejection(event: dict[str, Any]) -> bool:
 
 
 def last_history_event(row: dict[str, Any]) -> dict[str, Any]:
-    events = _history(row['delivery_history_json'])['events']
+    events = _history(row.get('delivery_history_json'))['events']
     return events[-1] if events and isinstance(events[-1], dict) else {}
 
 
@@ -954,6 +954,26 @@ def _shown_state(row: Mapping[str, Any]) -> str:
     return row["state"]
 
 
+def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
+    """It met a Turn that was just ending (``run_closed``), and the next one begins with it. Whatever that one does not
+    take along (``core.session_turns._collect_delivery_segment``), or a hold on the queue lets stand, waits."""
+    last = last_history_event(row) if row["state"] == "queued" else {}
+    if (last.get("kind"), last.get("outcome"), (last.get("receipt") or {}).get("reason")) != ("steer", "refused", "run_closed"):
+        return False
+    live = active_turn(conn, row["session_id"])
+    if live is not None and live["id"] != last.get("turn_id"):
+        return False
+    batch: list[dict[str, Any]] = []
+    for queued in claimable_fifo_prefix(conn, row["session_id"]):
+        batch.append(queued)
+        if queued["id"] == row["id"]:
+            alone = len(batch) == 1
+            return not batch[0]["requires_explicit_retry"] and (alone or all(
+                message_merge_identity(item) == message_merge_identity(batch[0]) and not item["native_message_id"] for item in batch
+            ))
+    return False
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
@@ -985,7 +1005,9 @@ def list_queued(
         if include_steering and payload is not None and (payload.get("metadata") or {}).get("reaction") is True:
             continue  # An emoji a person put on a message. It stands there, and waits nowhere else.
         if payload is not None:
-            result.append({**payload, "state": _shown_state(row)} if include_steering and row["state"] != "retired" else payload)
+            if include_steering and row["state"] != "retired":
+                payload = {**payload, "state": _shown_state(row), **({"next_turn": True} if starts_next_turn(conn, dict(row)) else {})}
+            result.append(payload)
     return result
 
 
@@ -1114,7 +1136,7 @@ def public_delivery_payload(row: dict[str, Any], conn=None, context=None) -> dic
 
 
 def public_delivery_payloads(rows, conn, context):
-    projected = message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+    projected = message_quotes.project(conn, [_public_delivery(row, conn) for row in rows], context, editable=True)
     if conn is not None and projected:
         from core.mention_resolution import enrich_message_rows_in_conn
 
@@ -1122,13 +1144,14 @@ def public_delivery_payloads(rows, conn, context):
     return projected
 
 
-def _public_delivery(row):
+def _public_delivery(row, conn=None):
     """Return a Delivery payload without server-owned identity metadata, addressed to its room."""
 
     payload = (
         dict(row)
         if "content" in row and "metadata" in row
-        else {**delivery_payload(row), "state": _shown_state(row)}
+        else {**delivery_payload(row), "state": _shown_state(row),
+              **({"next_turn": True} if conn is not None and starts_next_turn(conn, row) else {})}
     )
     if room := payload.pop("room_id", None):
         payload["session_id"] = room

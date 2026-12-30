@@ -17255,7 +17255,8 @@ def _queue_item_for_context(conn, session_id, row, context) -> bool:
 
 
 def _web_pending_input_count(queued: list[dict]) -> int:
-    return sum(not row.get("unconfirmed") for row in queued)
+    """What waits. A message on its way into this Turn, or one the next begins with, does not."""
+    return sum(not (row.get("unconfirmed") or row.get("next_turn") or row["state"] in ("pending_steer", "steering")) for row in queued)
 
 
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
@@ -17265,7 +17266,7 @@ def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     rows = message_deliveries.list_queued(conn, queue_of(conn, session_id), include_steering=True)
     visible = [row for row in rows if _queue_item_for_context(conn, session_id, row, context)]
     visible = message_deliveries.public_delivery_payloads(visible, conn, context)
-    attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved"])
+    attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved" or row.get("next_turn")])
     return visible
 
 

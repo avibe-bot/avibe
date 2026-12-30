@@ -13,9 +13,10 @@ export const isSendingRow = (row: WorkbenchMessage) => (
 );
 
 /** The person's own message that the server holds and has not handed over yet (the part that runs the
- *  Agents is away). It is sent, and goes on by itself: it stands in the chat, not in the queue. */
+ *  Agents is away, or it met a Turn that was just ending and the next begins with it). It is sent, and
+ *  goes on by itself: it stands in the chat, not in the queue. */
 export const isWaitingRow = (row: WorkbenchMessage) => (
-  row.state === 'reserved' && (row.source ?? row.author) === 'user'
+  (row.state === 'reserved' || row.next_turn === true) && (row.source ?? row.author) === 'user'
 );
 
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
