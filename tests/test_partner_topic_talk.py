@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, select, text
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from modules.agents.base import AgentRequest
-from storage import message_deliveries as store, topic_list_setting
+from storage import message_deliveries as store
 from storage.background import run_update_event_transaction
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions, messages, message_deliveries
@@ -23,8 +23,6 @@ from vibe import internal_client
 def talk(partner, management_http, monkeypatch):
     engine = get_cached_sqlite_engine()
     owner = management_http('owner')
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
     wakes = []
 
     async def wake(payload, **kwargs):
@@ -321,7 +319,6 @@ def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
     engine, owner, wakes = talk
     main = 'ses_main'
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         letter = store.insert_delivery(conn, delivery_id='letter', session_id=main, priority='p3', state='queued',
             dispatch_text='letter', snapshot=store.message_snapshot(scope_id=None, session_id=main, platform='avibe',
                 author='harness', source='harness', message_type='harness', text='letter'))

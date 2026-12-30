@@ -22,7 +22,6 @@ import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProject
 import { hasInAppBackEntry } from '@/lib/navigationHistory';
 import { isSettingsEntryPath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { usePartnerTopics } from '@/lib/topicList/usePartnerTopics';
-import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useMinute } from '@/lib/useMinute';
 
@@ -177,7 +176,6 @@ export function ContactsPage({
   const minute = useMinute();
   const now = minute * 60_000;
 
-  const topicsEnabled = useTopicListEnabled();
   const canManage = capabilities.can_manage_instance === true;
   const isOwner = capabilities.is_instance_owner === true; // Letters alone, until they open too.
   const canReadBots = capabilities.can_read_instance === true || canManage;
@@ -990,7 +988,7 @@ export function ContactsPage({
             ? () => openMail({ bot: effectiveHandle }, undefined, { fromPartner: true })
             : undefined
         }
-        newTopicHref={topicsEnabled && capabilities.can_chat ? newTopicPath({ partner: effectiveHandle, projectId: null }) : null}
+        newTopicHref={capabilities.can_chat ? newTopicPath({ partner: effectiveHandle, projectId: null }) : null}
         topics={partnerTopics}
         onSelectDealingFriend={(key) => {
           const { id, name } = readOwnKey(key);

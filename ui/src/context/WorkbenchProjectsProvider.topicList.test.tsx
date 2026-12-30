@@ -9,8 +9,6 @@ import { createApiTransport } from '../lib/apiClient/transport';
 import type { TopicList, TopicPlace, TopicUnread } from '../lib/topicList/types';
 import { useTopicList, useTopicListSearch, type TopicSearchFn } from '../lib/topicList/useTopicList';
 import { useTopicUnread } from '../lib/topicList/useTopicUnread';
-import { EXPERIMENTS_CHANGED_EVENT } from '../lib/experimentsChanged';
-import { ApiError } from './ApiContext';
 import { InstanceAuthorizationProvider } from './InstanceAuthorizationProvider';
 import { useWorkbenchInbox } from './WorkbenchInboxContext';
 import { WorkbenchInboxProvider } from './WorkbenchInboxProvider';
@@ -505,38 +503,6 @@ describe('the list comes back', () => {
     act(() => page.list.toggle('b'));
     await pass(SETTLED);
     expect(ids(page, 'b')).toEqual(['new', 'b002', 'b001']);
-  });
-
-  it('asks for nothing more of a long place once the switch is off', async () => {
-    const { server, page } = await openedPage((put) => { many(put, 500, 'a'); });
-    for (let round = 0; round < 15; round += 1) {
-      act(() => page.list.loadMore('a'));
-      await pass();
-    }
-    server.requests.length = 0;
-    server.server.holding = true;
-    act(() => server.tell((to) => to.onConnected?.()));
-    await pass();
-    act(() => server.requests[0].release());
-    await pass();
-    expect(server.asked()).toHaveLength(2);
-    act(() => page.turn(false));
-    server.server.holding = false;
-    act(() => server.requests[1].release());
-    await pass(SETTLED);
-    expect(server.asked()).toHaveLength(2);
-  });
-
-  it('says that the switch is off when a row is refused for it', async () => {
-    const { server } = await openedPage((put) => { many(put, 12, 'a'); });
-    const heard = vi.fn();
-    window.addEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
-    server.server.failing = new ApiError('off', 409, 'topic_list_disabled');
-    act(server.answer('a001', 60, 'from far down'));
-    await pass(SETTLED);
-    window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
-    expect(server.asked()).toEqual(['row a001']);
-    expect(heard).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a chat that a page brought back, when an older read of it says there is none', async () => {
@@ -1120,53 +1086,8 @@ describe('unread messages are counted once', () => {
   });
 });
 
-describe('the switch', () => {
-  const oldRequests = () => {
-    const api = apiRef.current as Record<string, { mock?: { calls: unknown[] } }>;
-    return ['getWorkbenchProjectsBootstrap', 'listSessions'].map((name) => api[name].mock!.calls.length);
-  };
-
-  it('off asks nothing new and shows nothing of the list', async () => {
-    const server = topicServer({ projects: ['a'] });
-    server.put('r1', { unread: 2 });
-    const page = open(server, { on: false });
-    await pass(SETTLED);
-    act(server.answer('r1', 60, 'words', { unread: 1 }));
-    act(() => { server.unreadEvent(); server.activity('r1', 'created'); server.tell((to) => to.onConnected?.()); });
-    await pass(SETTLED);
-    expect(server.asked()).toEqual([]);
-    expect(page.list.projects).toBeNull();
-    expect(page.unread.all()).toBe(0);
-    expect(oldRequests()[0]).toBeGreaterThan(0);
-  });
-
-  it('turns over in the open page, both ways, with the Projects and what is open in place', async () => {
-    const { page, server } = await openedPage((put) => { many(put, 2, 'a'); }, {
-      more: {
-        getWorkbenchProjectsBootstrap: vi.fn(async (params?: { projectIds?: string[] }) => ({
-          projects: (await topicServer({ projects: ['a', 'b'] }).api.readTopicList([])).projects,
-          sessions: Object.fromEntries((params?.projectIds ?? []).map((id) => [id, {
-            sessions: [sessionOf(topicServer({ projects: [] }).put('old-row', { place: id }))], next_before_id: null,
-          }])),
-        })),
-      },
-    });
-    act(() => page.turn(false));
-    expect(page.tree.projects?.map((project) => project.id)).toEqual(['a', 'b']);
-    expect(page.tree.isExpanded('a')).toBe(true);
-    await pass(SETTLED);
-    expect(page.tree.sessionsOf('a').sessions?.map((row) => row.id)).toEqual(['old-row']);
-    expect(server.asked()).toEqual([]);
-
-    act(() => page.turn(true));
-    expect(page.list.projects?.map((project) => project.id)).toEqual(['a', 'b']);
-    expect(ids(page, 'a')).toBeNull();
-    await pass(SETTLED);
-    expect(ids(page, 'a')).toEqual(['a002', 'a001']);
-    expect(server.asked()).toEqual(['list root:8 a:8']);
-  });
-
-  it('searches through the one list, keeps search identity across list publishes, drops stale answers after a turnover, and announces switch-off', async () => {
+describe('topic search and error handling', () => {
+  it('searches through the one list and keeps search identity across list publishes', async () => {
     const { page, server } = await openedPage((s) => {
       s.put('top2222222222', { title: 'Deploy', place: 'a', pinned: true, at: at(10) });
       s.put('top3333333333', { title: 'Deploy', place: 'b', at: at(30) });
@@ -1184,25 +1105,6 @@ describe('the switch', () => {
       ['top2222222222', 'Deploy'],
       ['top3333333333', 'Deploy'],
     ]);
-
-    // A search still in flight across a switch turnover yields nothing from the old reader.
-    server.server.holding = true;
-    const inflight = page.list.search!({ q: '', limit: 12 });
-    const held = server.requests.pop()!;
-    act(() => page.turn(false));
-    held.release();
-    expect(await inflight).toEqual([]);
-    server.server.holding = false;
-
-    // Turning back on and receiving topic_list_disabled notifies the page.
-    act(() => page.turn(true));
-    await pass(SETTLED);
-    const heard = vi.fn();
-    window.addEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
-    server.server.failing = new ApiError('off', 409, 'topic_list_disabled');
-    await expect(page.list.search!({ q: 'a', limit: 12 })).rejects.toMatchObject({ code: 'topic_list_disabled' });
-    window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
-    expect(heard).toHaveBeenCalledTimes(1);
   });
 
   it('surfaces a 500 on readTopicList in place without raising a corner toast', async () => {

@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from storage import topic_list_setting, turn_speech
+from storage import turn_speech
 from tests import test_closing_slip as scenes
 from tests.test_closing_slip import (  # noqa: F401
     slip, test_a_fault_of_ours_beside_the_line_is_no_failure_of_the_turn, test_a_restart_after_the_work_was_done_ends_the_turn,
@@ -20,7 +20,6 @@ SID = "sesordinary01"
 def an_ordinary_session(engine, speech_partner, monkeypatch):  # noqa: F811
     with engine.begin() as conn:
         _insert_session(conn, SID, _SCOPES["avibe"])
-        topic_list_setting.update_settings(conn, {"enabled": True})
         turn_speech.set_every_session(conn, True)
     monkeypatch.setattr(scenes, "SID", SID)
 

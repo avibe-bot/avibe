@@ -140,7 +140,7 @@ from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AgentRequest, BaseAgent
 from modules.agents.catalog import display_name_for_backend
 from modules.im.base import FileAttachment
-from storage import message_deliveries as delivery_store, topic_list_setting, turn_speech
+from storage import message_deliveries as delivery_store, turn_speech
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.agent_transcript import (
     INPUT_TYPES,
@@ -2782,7 +2782,6 @@ class VibeyAgent(BaseAgent):
             build_system_prompt_blocks,
             get_enabled_agents_for_prompt,
             get_enabled_projects_for_prompt,
-            topics_have_names,
         )
 
         context = request.context
@@ -2794,11 +2793,11 @@ class VibeyAgent(BaseAgent):
                 getattr(self.controller, "vibe_agent_store", None), agent_id=getattr(request, "vibe_agent_id", None),
                 cwd=cwd, resolved_cwd=resolved_cwd, lexical_only=folder_blocks is not None and resolved_cwd is None,
             )
-            topics = slip = False
+            topics = speaks_by_send
+            slip = False
             if speaks_by_send:
                 tid = (context.platform_specific or {}).get("turn_token")
                 with self._engine.connect() as conn:
-                    topics = topic_list_setting.enabled(conn)
                     slip = turn_speech.facts(conn, tid).get("slip") is True if tid else turn_speech.slip_enabled(conn)
             return build_system_prompt_blocks(
                 bot=bot,
@@ -2810,7 +2809,6 @@ class VibeyAgent(BaseAgent):
                 context=context,
                 fallback_platform=context.platform,
                 enabled_agents=get_enabled_agents_for_prompt(self.controller),
-                names_topics=topics_have_names(),
                 projects=get_enabled_projects_for_prompt() if bot is not None else None,
                 skills_cwd=cwd or None,
                 skills_project_base=managed_skill_project_base(context),

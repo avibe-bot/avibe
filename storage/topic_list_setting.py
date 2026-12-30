@@ -1,4 +1,4 @@
-"""Atomic topic-list switch, reversible root placement and its audit records."""
+"""Reversible root placement migration and audit records for retired topic-list switch."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -14,25 +14,11 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.models import agent_sessions
 
 KEY = "experimental.topic-list"
-# Step 1a retired the toggle: Topics are always ON for every instance and role,
-# together with speaking-by-send for every Vibey partner. We keep the state_meta
-# key stamped ``{"enabled": true, "migrated_always_on": true, ...}`` so rolling
-# back to an older version continues reading ``enabled: true`` cleanly.
+# Topics are always ON for every instance and role, together with
+# speaking-by-send for every Vibey partner. We keep the state_meta key stamped
+# ``{"enabled": true, "migrated_always_on": true, ...}`` so older versions and
+# ``storage/message_revisions.py`` continue reading ``generation`` / ``since``.
 _writer = Lock()
-
-
-class InvalidSetting(ValueError):
-    pass
-
-
-def events_enabled(engine: Engine) -> bool:
-    return True
-
-
-def subscribe(engine: Engine) -> None:
-    from storage import empty_topic
-
-    empty_topic.subscribe(engine)
 
 
 def settings(conn: Connection) -> dict:
@@ -45,10 +31,6 @@ def decode(raw: str | None) -> dict:
     except (ValueError, TypeError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def enabled(conn: Connection) -> bool:
-    return True
 
 
 def record_move(conn: Connection, sid: str, old: str | None, new: str | None,
@@ -64,20 +46,18 @@ def record_move(conn: Connection, sid: str, old: str | None, new: str | None,
     )
 
 
-def _relocate(conn, *, turning_on, returned, binding, now):
+def _restore_returned(conn: Connection, *, returned: list, now: str) -> None:
     from storage import topic_list, workbench_sessions_service as sessions
 
-    # The switch keeps a short list of what it put back. The mark on the
-    # Session, cleared by any intervening move, is authoritative. Check both
-    # before moving; never infer a return path from a matching folder or fork.
+    # The retired switch kept a short list of root chats it had returned to a
+    # Project. The mark on the Session, cleared by any intervening move, is
+    # authoritative. Check both before moving back to root.
     c = agent_sessions.c
-    candidates = c.id.in_(returned) if turning_on else c.scope_id.is_(None)
-    rows = conn.execute(select(c.id, c.scope_id, c.metadata_json, c.session_anchor).where(
-        candidates, *topic_list._eligible(conn),
+    rows = conn.execute(select(c.id, c.scope_id, c.metadata_json).where(
+        c.id.in_(returned), *topic_list._eligible(conn),
     )).all()
-    moved = []
     safe = {}
-    for sid, scope, raw, anchor in rows:
+    for sid, scope, raw in rows:
         metadata = sessions._load_metadata(raw)
         mark = metadata.get("topic_root")
         if not isinstance(mark, dict) or mark.get("id") != sid:
@@ -86,33 +66,18 @@ def _relocate(conn, *, turning_on, returned, binding, now):
         if not isinstance(pid, str) or not pid:
             continue
         if pid not in safe:
-            safe[pid] = access.is_active_project(conn, pid) and (turning_on or not topic_list.shared(conn, pid, binding))
-        if not safe[pid]:
+            safe[pid] = access.is_active_project(conn, pid)
+        if not safe[pid] or scope != access.project_scope_id(pid) or mark.get("returned") is not True:
             continue
-        if turning_on:
-            if scope != access.project_scope_id(pid) or mark.get("returned") is not True:
-                continue
-            mark.pop("returned")
-            destination = None
-        else:
-            destination = access.project_scope_id(pid)
-            # Check each slot under the writer lock, not just the initial
-            # snapshot: another returning chat may have claimed it this turn.
-            if conn.exec_driver_sql(
-                "SELECT 1 FROM agent_sessions WHERE scope_id=? AND session_anchor=?", (destination, anchor),
-            ).first():
-                continue
-            mark["returned"] = True
-            moved.append(sid)
+        mark.pop("returned")
         metadata.pop("legacy_scope_key", None)
         conn.execute(agent_sessions.update().where(c.id == sid).values(
-            scope_id=destination, metadata_json=json.dumps(metadata), updated_at=now,
+            scope_id=None, metadata_json=json.dumps(metadata), updated_at=now,
         ))
-        record_move(conn, sid, scope, destination, "switch")
-    return moved
+        record_move(conn, sid, scope, None, "switch")
 
 
-def _migrate_always_on_in_tx(conn: Connection, *, binding=None) -> dict:
+def _migrate_always_on_in_tx(conn: Connection) -> dict:
     data = settings(conn)
     if data.get("migrated_always_on") is True and data.get("enabled") is True and not data.get("returned"):
         return data
@@ -122,7 +87,7 @@ def _migrate_always_on_in_tx(conn: Connection, *, binding=None) -> dict:
         data["generation"], data["since"] = uuid.uuid4().hex, now
     returned = data.pop("returned", [])
     if isinstance(returned, list) and returned:
-        _relocate(conn, turning_on=True, returned=returned, binding=binding, now=now)
+        _restore_returned(conn, returned=returned, now=now)
     data["enabled"] = True
     data["migrated_always_on"] = True
     conn.exec_driver_sql(
@@ -133,7 +98,7 @@ def _migrate_always_on_in_tx(conn: Connection, *, binding=None) -> dict:
     return data
 
 
-def ensure_migrated(engine: Engine, *, binding=None) -> dict:
+def ensure_migrated(engine: Engine) -> dict:
     """Idempotent one-time startup migration: restores returned root chats and stamps always-on state.
 
     Fast-paths with a single read-only query once migrated; safe and re-entrant if interrupted mid-flight.
@@ -143,28 +108,6 @@ def ensure_migrated(engine: Engine, *, binding=None) -> dict:
     if current.get("migrated_always_on") is True and current.get("enabled") is True and not current.get("returned"):
         return current
     with _writer:
-        if binding is None:
-            from vibe.network_position import position_snapshot
-
-            binding = position_snapshot()
         with engine.begin() as conn:
             reserve_write_lock(conn)
-            return _migrate_always_on_in_tx(conn, binding=binding)
-
-
-def apply(engine: Engine, patch: dict) -> dict:
-    if not isinstance(patch, dict) or set(patch) != {"enabled"} or type(patch["enabled"]) is not bool:
-        raise InvalidSetting("invalid_payload")
-    if not patch["enabled"]:
-        raise InvalidSetting("retired")
-    ensure_migrated(engine)
-    return {"enabled": True}
-
-
-def update_settings(conn: Connection, patch: dict, *, binding=None) -> dict:
-    if not isinstance(patch, dict) or set(patch) != {"enabled"} or type(patch["enabled"]) is not bool:
-        raise InvalidSetting("invalid_payload")
-    if not patch["enabled"]:
-        raise InvalidSetting("retired")
-    _migrate_always_on_in_tx(conn, binding=binding)
-    return {"enabled": True}
+            return _migrate_always_on_in_tx(conn)

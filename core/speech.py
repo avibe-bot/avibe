@@ -17,7 +17,7 @@ from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import QuickReplyButton, process_reply, strip_silent_blocks
 from modules.im.one_try import ONE_TRY, OneTry
-from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
+from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms
 from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
 from storage.room_numbers import WORD_TYPES, number_for
 from vibe.i18n import t
@@ -495,8 +495,6 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
                 raise RoomRefused('room_archived', **(put_away_for(conn, reader, [sid]) or [{'address': address}])[0])
             conn.info[SPOKEN].append({'reopened': {'session_id': sid, 'event': 'restored', **{
                 key: back[key] for key in ('scope_id', 'project_id', 'visibility')}}})
-        if not topic_list_setting.enabled(conn) and sid not in rooms.topics_of_turn(conn, turn):
-            raise RoomRefused('room_not_found', address=address)
     parent, answers = _reference(conn, sid, number)
     parsed = _read(text, prepared, quick_replies=quick_replies)
     if todo and 'buttons' in todo:

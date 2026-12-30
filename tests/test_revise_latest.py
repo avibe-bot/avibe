@@ -35,7 +35,8 @@ def _head(engine):
 
 def _put(engine, enabled):
     from storage import topic_list_setting
-    topic_list_setting.apply(engine, {'enabled': enabled})
+    assert enabled is True
+    topic_list_setting.ensure_migrated(engine)
 
 
 def test_one_topic_switch_for_existing_homes_and_new_activations(management_http):
@@ -57,7 +58,6 @@ def test_one_topic_switch_for_existing_homes_and_new_activations(management_http
         assert flags.get('topic_list', False) is True
         assert flags['revise_latest'] is (role != 'viewer')
     with engine.connect() as conn:
-        assert message_revisions.enabled(conn) is True
         assert conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key='experimental.revise-latest'").scalar() == '{"enabled":true}'
         assert topic_list_setting.settings(conn)['future'] == 4
         generation = message_revisions.writer_generation(conn)

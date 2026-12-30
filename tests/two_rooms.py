@@ -27,14 +27,11 @@ from tests.agent_core.fakes import assistant, user
 
 
 def open_topic(person: str, *, title: str = "语音卡片", project_id: str | None = None) -> str:
-    from storage import topic_list_setting
     from storage.agent_session_rows import visible_bot_session_agent_id
     from storage.db import get_cached_sqlite_engine
     from storage.workbench_sessions_service import create_partner_topic
 
     with get_cached_sqlite_engine().begin() as conn:
-        if not topic_list_setting.enabled(conn):
-            topic_list_setting.update_settings(conn, {"enabled": True})
         return create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, person), title=title,
                                     project_id=project_id, opened_from=None, title_source="agent")
 

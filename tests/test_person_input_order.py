@@ -11,7 +11,7 @@ from core.im_input import admit_room_input
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
 from core.services.agent_steering import SteerOutcome, result
 from core.session_turns import DeliveryRequest, _InFlightTerminalize, _PendingNativeStart
-from storage import message_deliveries as store, rooms, topic_list_setting
+from storage import message_deliveries as store, rooms
 from storage.models import agent_sessions, agents
 from storage.workbench_sessions_service import create_partner_topic
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, _row, managers  # noqa: F401
@@ -35,8 +35,6 @@ def room(managers, request):  # noqa: F811
         ))
         if request.param == "main":
             return SID
-        if not topic_list_setting.enabled(conn):
-            topic_list_setting.update_settings(conn, {"enabled": True})
         return create_partner_topic(conn, agent_id="partner", title="Orders", project_id=None, opened_from=None)
 
 

@@ -12,7 +12,7 @@ export interface ChatTopicMoveHostProps {
 }
 
 /**
- * Mounted by ChatPage ONLY when `useTopicListEnabled()` is true and the user
+ * Mounted by ChatPage when the user has write access and the session can be moved.
  * chose "Move to…" from the chat header's ⋯ menu. Keeping `useTopicList()` here
  * ensures zero topic-list activation when the feature switch is off or idle.
  */

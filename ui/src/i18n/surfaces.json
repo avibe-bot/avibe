@@ -2079,7 +2079,6 @@
     "projects.reorderPosition",
     "projects.reorderDropped",
     "projects.reorderCancelled",
-    "workbench.unscopedSessions.title",
     "workbench.projectActions",
     "workbench.projectRename",
     "workbench.projectSettings",
