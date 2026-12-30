@@ -122,7 +122,9 @@ def hosted_content(request: Mapping[str, Any], protocol: str, *, pinned: bool) -
     if protocol == "openai_responses":
         replays, in_flight = _responses_replays(request.get("input"), pinned=pinned)
     elif protocol == "anthropic":
-        replays, in_flight = _anthropic_replays(request.get("messages"), pinned=pinned)
+        replays, in_flight = _anthropic_replays(
+            request.get("messages"), pinned=pinned, native_search=any(tool == "web_search" for tool, _ in calls),
+        )
     elif protocol == "google":
         replays, in_flight = _google_replays(request.get("contents"), pinned=pinned)
     else:
@@ -196,20 +198,73 @@ def _only_tool_results(message: Any) -> bool:
     )
 
 
-def _anthropic_replays(messages: Any, *, pinned: bool) -> tuple[frozenset[str], frozenset[str]]:
+def _deferred_search_start(messages: list[Any], last: int) -> int:
+    """Follow only live mixed searches back across their client results (§4.3–4.4).
+
+    Mirror the compiler's connected exchange on the wire. A result paired in
+    its own response is not a link. On ambiguity keep only the usual live tail.
+    """
+    end = len(messages)
+    fragments: set[str] = set()
+    while end:
+        index = end
+        client_results: set[str] = set()
+        while index and _only_tool_results(messages[index - 1]):
+            index -= 1
+            for block in messages[index]["content"]:
+                call_id = _text(block, "tool_use_id")
+                if not call_id or call_id in client_results:
+                    return last
+                client_results.add(call_id)
+        if not index or _text(messages[index - 1], "role") != "assistant":
+            return last
+        index -= 1
+        content = messages[index].get("content")
+        if not isinstance(content, list):
+            return last
+        clients: set[str] = set()
+        uses: set[str] = set()
+        search_results: set[str] = set()
+        for block in content:
+            kind = _text(block, "type")
+            if kind == "tool_use":
+                ids, key = clients, "id"
+            elif kind == "server_tool_use" and _text(block, "name") == "web_search":
+                ids, key = uses, "id"
+            elif kind == "web_search_tool_result":
+                ids, key = search_results, "tool_use_id"
+            else:
+                continue
+            call_id = _text(block, key)
+            if not call_id or call_id in ids:
+                return last
+            ids.add(call_id)
+        if clients != client_results:
+            return last
+        if fragments and (not clients or uses - search_results != fragments):
+            return last
+        fragments = search_results - uses
+        if not fragments:
+            return index
+        end = index
+    return last
+
+
+def _anthropic_replays(messages: Any, *, pinned: bool, native_search: bool) -> tuple[frozenset[str], frozenset[str]]:
     """The tools of hosted blocks to replay, and of those in the in-flight response."""
 
     if not isinstance(messages, list):
         return frozenset(), frozenset()
-    in_flight: int | None = None
+    in_flight = search_start = len(messages)
     if pinned:
-        # The in-flight response is the last assistant message, when only the
-        # client's tool results (one message per call) follow it.
+        # A pinned continuation ends in an assistant message and optional client results.
         index = len(messages)
         while index and _only_tool_results(messages[index - 1]):
             index -= 1
-        if index and isinstance(messages[index - 1], Mapping) and messages[index - 1].get("role") == "assistant":
+        if index and _text(messages[index - 1], "role") == "assistant":
             in_flight = index - 1
+            if native_search:
+                search_start = _deferred_search_start(messages, in_flight)
     tools: set[str] = set()
     carried: set[str] = set()
     for index, message in enumerate(messages):
@@ -218,7 +273,8 @@ def _anthropic_replays(messages: Any, *, pinned: bool) -> tuple[frozenset[str], 
         content = message.get("content")
         for block in content if isinstance(content, list) else ():
             if (tool := _anthropic_hosted_tool(block)) is not None:
-                (carried if index == in_flight else tools).add(tool)
+                live = index == in_flight or (tool == "web_search" and index >= search_start)
+                (carried if live else tools).add(tool)
     return frozenset(tools), frozenset(carried)
 
 

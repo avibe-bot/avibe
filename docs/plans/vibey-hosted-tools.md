@@ -592,8 +592,11 @@ those results: it would close the still-open server-tool turn and the provider r
 wait until the deferred result has arrived, including after a restart: T3 derives the open barrier from the
 persisted transcript and owning Turn, leaves accepted inputs unconsumed, and restores them to `Agent.resume`'s
 queue before it opens admission. A stopped/settled Turn has no continuation barrier and admits them normally.
-A subsequent internal `pause_turn` preserves the entire linked exchange
-natively without requiring historical replay evidence.
+A subsequent internal `pause_turn` or client tool call continues the entire linked exchange. Both the compiler
+and the Hub keep it native without requiring historical replay evidence. On the pinned wire with native search
+still declared, the Hub follows result-only search IDs back to the previous response's pending uses across
+matching client results. A self-contained use/result pair does not link responses. Unrelated history still
+needs replay permission; an actual pin refusal still triggers the usual handback.
 
 A failed partial and every client-tool result owned by that failed response are omitted together from the effective request history used by in-flight discovery, completion pairing and wire compilation. Their durable rows remain audit facts, and reused client call ids become eligible again only after the next valid assistant response resets that failed-attempt scope. For the same
 Anthropic origin/account's deferred exchange, the partial neither closes the in-flight request nor completes a pair for
