@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { canBeQuoted } from '../../lib/messageQuotes';
 import { useAtHand } from '../../lib/atHand';
-import { BAR_GAP, barRoom } from '../../lib/barRoom';
+import { BAR_GAP, barRoom, barTop } from '../../lib/barRoom';
 import { leavesFrom } from '../../lib/emojiMotion';
 import type { Passage } from '../../lib/letters';
 import { lightLines } from '../../lib/lightUp';
@@ -25,6 +25,8 @@ const EmojiCatalog = lazy(() => import('./bots/BotEmojiCatalog'));
 
 /** So much above and below the finger stays free of the bar: the words he touched can still be read. */
 const FINGER = 56;
+/** A bubble's end no further from the finger than this has the bar outside it, and none of its words are covered. */
+const NEAR = 200;
 /** The press that closed the bar ends in a tap on the same bubble: that one opens nothing. */
 const SAME_TAP_MS = 600;
 const COPIED_MS = 800;
@@ -217,24 +219,27 @@ function MessageBar({ message, bubble, at, scrollRef, words = null, emojisOnly =
   const bar = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = useState(false);
   const name = nameOf({ id: message.id, words });
-  // Above the bubble, but no higher than just over the finger, else the same below, and always between the title bar and
-  // the input box (owner, 2026-12-30). At words: under the end of their last line, so that they stay in sight, and
+  // Above or under the bubble where that end is near the finger, on a longer one just over the finger or under it, and
+  // always between the title bar and the input box (owner, 2026-12-30). At words: under the end of their last line, so that they stay in sight, and
   // above them only where there is no room.
   useLayoutEffect(() => {
     const el = bar.current;
     const chat = scrollRef.current?.getBoundingClientRect();
     if (!el || !chat) return;
-    const { highest, lowest } = barRoom(chat, el.offsetHeight);
     const box = bubble.getBoundingClientRect();
     const lines = words ? passageBoxes(bubble, keyOf(words)) : [];
     const [first, last] = [lines[0], lines[lines.length - 1]];
     // A press by the keyboard or a screen reader may name no point: then the nearest of the bubble in view.
     const y = last ? (first.top + last.bottom) / 2 : Math.max(box.top, chat.top, Math.min(at.y, box.bottom, chat.bottom));
-    const above = (first ? first.top : Math.max(box.top, y - FINGER)) - BAR_GAP - el.offsetHeight;
-    const below = (last ? last.bottom : Math.min(box.bottom, y + FINGER)) + BAR_GAP;
-    const fits = (top: number) => top >= highest && top <= lowest;
-    // Neither side has room (the keyboard is open): the end away from the finger.
-    const top = (last ? [below, above] : [above, below]).find(fits) ?? (y - highest > lowest + el.offsetHeight - y ? highest : lowest);
+    const over = (edge: number) => edge - BAR_GAP - el.offsetHeight;
+    const under = (edge: number) => edge + BAR_GAP;
+    const places = last ? [under(last.bottom), over(first.top)] : [
+      ...(y - box.top <= NEAR ? [over(box.top)] : []),
+      ...(box.bottom - y <= NEAR ? [under(box.bottom)] : []),
+      over(y - FINGER),
+      under(y + FINGER),
+    ];
+    const top = barTop(barRoom(chat, el.offsetHeight), el.offsetHeight, places, y);
     const own = bubble.matches('[data-own-bubble]');
     const x = last ? (own ? first.left : last.right) : Math.max(box.left, Math.min(at.x, box.right));
     el.style.top = `${top}px`;
