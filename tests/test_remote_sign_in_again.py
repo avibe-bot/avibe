@@ -243,6 +243,30 @@ def test_asleep_nothing_offers_it(damaged, monkeypatch):
     _untouched(damaged)
 
 
+def test_who_left_the_page_finds_the_link_again(damaged, monkeypatch):
+    """The claim waits for him while avibe.bot has no answer yet."""
+    import threading
+
+    go_on = threading.Event()
+    monkeypatch.setattr(claims._Flow, "_wait", lambda _flow, _delay, **_how: go_on.wait(5))
+    _grants(damaged.peer)
+    started = claims.sign_in_claims.start("zh")
+    try:
+        attempt = claims.rebind_claims.overview()["attempt"]
+        assert attempt["state"] == "pending" and (attempt["claim_id"], attempt["user_url"]) == (started["claim_id"], started["user_url"])
+        with pytest.raises(claims.ClaimError, match="claim_in_progress") as again:
+            claims.sign_in_claims.start("zh")
+        assert again.value.claim_id == started["claim_id"]
+        assert claims.sign_in_claims.cancel(started["claim_id"])["state"] == "cancelling"
+    finally:
+        go_on.set()
+    until = time.monotonic() + 10
+    while claims.sign_in_claims.state(started["claim_id"])["state"] != "declined":
+        assert time.monotonic() < until
+    assert claims.rebind_claims.overview()["attempt"] is None and "user_url" not in claims.sign_in_claims.state(started["claim_id"])
+    _untouched(damaged)
+
+
 @pytest.mark.asyncio
 async def test_the_page_at_this_computer_starts_it_and_reads_how_it_ends(damaged):
     from vibe import ui_server

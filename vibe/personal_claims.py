@@ -901,10 +901,16 @@ class SignInClaims(RedirectClaims):
                 raise ClaimError(flow.view.get("code", "local_claim_unavailable"), flow.view.get("retry_after_seconds", 0))
             return {"claim_id": flow.ticket.id, "user_url": flow.ticket.url, "expires_at": flow.ticket.expiry}
 
+    def state(self, claim_id):
+        """While he may still open the link, it is said again: he may have left the page or closed the tab."""
+        view = super().state(claim_id)
+        return {**view, "user_url": self._get(claim_id).ticket.url} if view["state"] in ("pending", "waiting") else view
+
     def attempt(self):
         with self._lock:
             flow = self._flow
-        return self.state(flow.ticket.id) if flow and flow.ticket else None
+        view = self.state(flow.ticket.id) if flow and flow.ticket else None
+        return view if view and view["state"] not in ("bound", "error", "declined") else None
 
 
 class RebindClaims(RedirectClaims):
