@@ -159,6 +159,38 @@ async def test_what_a_script_reads_is_no_slip(world, monkeypatch):
     assert evidence['result_text'] == DONE and world.woken() == [] and world.lines() == []
 
 
+@pytest.mark.parametrize('wrote_one', [False, True])
+async def test_without_the_switch_what_looks_like_one_is_an_answer_but_for_who_wrote_them_before(world, wrote_one):
+    if wrote_one:
+        await world.ending(world.turn('turn_before', 'Before'), '{"doing": {"quote": "with him"}}')
+    with world.chat.engine.begin() as conn:
+        turn_speech.set_slip(conn, False)
+    evidence = await world.ending(world.turn('turn_after', 'As JSON, please'), '{"doing": "report"}')
+    assert bool(evidence.get('last_words')) is bool(world.lines()) is (not wrote_one)
+    assert world.steps() == ([] if wrote_one else ['{"doing": "report"}']) and 'report' not in world.in_hand().values()
+
+
+@pytest.mark.parametrize('late', ['another Turn runs', 'it was stopped'])
+@pytest.mark.parametrize('kind', ['result', 'assistant'])
+async def test_what_comes_too_late_ends_nothing(world, monkeypatch, late, kind):
+    context = world.turn()
+    if late == 'it was stopped':
+        with run_update_event_transaction(world.chat.engine) as conn:
+            store.terminalize_turn(conn, 'turn_one', outcome='canceled', settled_by='stopped', evidence_kind='terminal_result', evidence={})
+    else:
+        monkeypatch.setattr(world.h.controller.message_dispatcher, '_is_current_runtime_turn', lambda *_: False)
+    await world.h.controller.emit_agent_message(context, kind, f'Done.\n{DONE}', output=terminal_turn_output() if kind == 'result' else None)
+    assert world.woken() == [] and world.in_hand() == {'machine': 'taken'} and not any('doing' in step for step in world.steps())
+
+
+async def test_a_restart_between_the_slip_and_the_end_loses_no_line(world):
+    """The program hands its last text over a second time: the slip counts once, and the Session still hears that its wait was refused."""
+    context, wrong = world.turn(), '{"doing": {"machine": {"done": "free again"}}, "next": {"a": {"after": "nobody/x", "message": "x"}}}'
+    first = closing_slip.end_of_turn(world.chat.engine, world.chat.sid, 'turn_one', wrong)
+    evidence = await world.ending(context, wrong)
+    assert evidence['in_vain'] == first.in_vain and world.lines() == [first.in_vain] and world.woken() == ['free again'] and world.told() == []
+
+
 @pytest.mark.parametrize('final,shown', [
     ('It is 42.\n{"doing": {"quote": "with him"}}', 'It is 42.'), ('{"doing": {"quote": "with him"}}', 'quote: with him'), ('{"answer": 42}', '{"answer": 42}')])
 async def test_one_written_by_habit_is_not_shown_where_somebody_reads_the_text(world, final, shown):

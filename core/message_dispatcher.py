@@ -3288,7 +3288,7 @@ class ConsolidatedMessageDispatcher:
                 await join(str((context.platform_specific or {}).get('turn_token') or ''))
             of_its_own = output_semantics.metadata.get(LAST_WORDS)  # Words about something in the background, given before this end.
             posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context, of_its_own)
-            last_words = not a_script_reads_it and (len(closing_slip.last_words(text or "", slip=False)) or of_its_own is not None)
+            last_words = not a_script_reads_it and of_its_own is not None
         if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
             marked = speech_end = last_words = slips = False
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
@@ -3303,11 +3303,12 @@ class ConsolidatedMessageDispatcher:
         if speech_end and not is_error and not a_script_reads_it and last_text is not None and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
             ended = await self._end_with_slip(context, last_text, goes_on=not another_program)
             if another_program:
-                text, last_words, in_vain = ended.words, len(ended.words) or last_words is True, ended.in_vain
+                text, last_words, in_vain = ended.words, len(ended.words) or last_words, ended.in_vain
         elif speech_end and slips and another_program and not a_script_reads_it:
             text = closing_slip.read(text or '').prose  # He pressed Stop: nothing of it counts, and nobody is shown half of it.
         elif slips and another_program and not speech_end and '{' in (text or ''):
-            text = await self._without_slip(context, text)
+            # An output that comes too late, of a Turn that another has taken the place of, changes nothing.
+            text = await self._without_slip(context, text) if current_runtime_turn or output_semantics.detached else closing_slip.read(text).prose
             if canonical_type == 'assistant' and not text.strip():
                 return None
         topic_private = not unheard and self._topic_private(context, output_semantics)

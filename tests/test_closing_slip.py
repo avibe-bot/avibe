@@ -156,7 +156,8 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
     (FROM_A_TASK, None, 'Nothing new.', False),
 ])
 async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, published, how, said, final, comes_back, switched_on):  # noqa: F811
-    """With the switch of the slip and without it."""
+    """With the switch of the slip and without it. Then what looks like one is an answer: this Session never wrote any."""
+    comes_back = comes_back or final == SLIP and not switched_on
     with engine.begin() as conn:
         turn_speech.set_slip(conn, switched_on)
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant('I said it is 42.'))]], session_id=SID)
@@ -273,8 +274,9 @@ def test_an_answer_is_never_taken_for_a_slip(engine, session, said):  # noqa: F8
     assert _seen(engine, session, said) == said
 
 
+@pytest.mark.parametrize('where', ['its text', 'its Turn'])
 @pytest.mark.parametrize('how', ['a fork', 'on now'])
-def test_whose_slips_are_a_habit(engine, speech_partner, how):  # noqa: F811
+def test_whose_slips_are_a_habit(engine, speech_partner, how, where):  # noqa: F811
     """A fork has the memory of its source up to where it left it. With the switch on, the first slip of a Session may come
     where its words are read."""
     from tests.test_vibey_agent import SESSION
@@ -284,9 +286,21 @@ def test_whose_slips_are_a_habit(engine, speech_partner, how):  # noqa: F811
         with engine.begin() as conn:
             conn.exec_driver_sql('UPDATE agent_sessions SET metadata_json = ? WHERE id = ?',
                                  (json.dumps({'fork_source_session_id': SID, 'fork_source_context_seq': 5}), SESSION))
-        _wrote_slips(engine, SID, 6)
-        assert _seen(engine, SESSION, SLIP) == SLIP
-        _wrote_slips(engine, SID, 5)
+        for seq, seen in ((6, SLIP), (5, 'read the letter')):
+            if where == 'its Turn':  # Since 3.2.15rc47 the mark stands there, and the Turn began before the fork and ended after it, or not.
+                with engine.begin() as conn:
+                    conn.exec_driver_sql(
+                        "INSERT INTO message_deliveries (id, session_id, priority, state, dispatch_text, snapshot_json, snapshot_sha256, dispatch_sha256, delivery_history_json, version, submitted_at, updated_at) "
+                        "VALUES (?, ?, 'p3', 'retired', 'x', '{}', '', '', '{\"version\":1,\"events\":[]}', 1, 'n', 'n')", (f'd_{seq}', SID))
+                    conn.exec_driver_sql(
+                        "INSERT INTO session_turns (id, session_id, initial_delivery_id, state, backend, runtime_key, start_attempt_id, start_receipt_outcome, dispatch_text, dispatch_sha256, start_receipt_json, "
+                        "terminal_evidence_json, control_receipt_json, version, created_at, updated_at, started_at, terminal_at, terminal_outcome) "
+                        "VALUES (?, ?, ?, 'terminal', 'vibey', 'k', ?, 'accepted', 'x', '', '{}', '{\"closing\": {}}', '{}', 1, 'n', 'n', 'n', 'n', 'completed')", (f'turn_{seq}', SID, f'd_{seq}', f'a_{seq}'))
+                for each in (seq - 4, seq):
+                    _wrote_slips(engine, SID, each, json.dumps({'turn_id': f'turn_{seq}'}))
+            else:
+                _wrote_slips(engine, SID, seq)
+            assert _seen(engine, SESSION, SLIP) == seen
     else:
         with engine.begin() as conn:
             turn_speech.set_slip(conn, True)
@@ -346,7 +360,7 @@ async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, 
         assert harness.controller.im_client.sent[-1].startswith(seen[:20])
 
 
-@pytest.mark.parametrize('final,comes_back', [('{"next": "/page/2"}', True), ('{"doing": "build", "status": "green"}', True), (SLIP, False),
+@pytest.mark.parametrize('final,comes_back', [('{"next": "/page/2"}', True), ('{"doing": "build", "status": "green"}', True), (SLIP, True),
                                                ('{}', False), ('```json\n{}\n```', False), ('{"next": null}', False), ('{"next": {"a": null, "b": null}}', False)])
 async def test_without_the_switch_other_json_is_an_answer(engine, speech_partner, tmp_path, final, comes_back):  # noqa: F811
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant(''))]], session_id=SID)
@@ -354,6 +368,15 @@ async def test_without_the_switch_other_json_is_an_answer(engine, speech_partner
     assert len(harness.provider.requests) == (2 if comes_back else 1)
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT count(*) FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 0
+
+
+async def test_without_the_switch_one_written_by_habit_does_not_come_back(engine, slip, tmp_path):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(SLIP))]] * 2, session_id=SID)
+    for on in (True, False):
+        with engine.begin() as conn:
+            turn_speech.set_slip(conn, on)
+        await harness.agent.handle_message(harness.request('What is it?', **ASKED))
+    assert len(harness.provider.requests) == 2 and _kept(engine) == [{}]
 
 
 async def test_who_was_told_costs_no_writers_lock(engine, speech_partner, tmp_path, monkeypatch):  # noqa: F811

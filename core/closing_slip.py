@@ -253,7 +253,8 @@ def _writes_slips(conn: Connection, session_id: str) -> bool:
     from storage.turn_speech import slip_enabled
 
     return slip_enabled(conn) or any(conn.execute(sql(  # Before 3.2.15rc47 the mark stood on the text.
-        f"SELECT 1 FROM session_turns WHERE session_id = :sid AND json_type(terminal_evidence_json, '$.{TAKEN}') IS NOT NULL UNION ALL "
+        f"SELECT 1 FROM session_turns t WHERE t.session_id = :sid AND json_type(t.terminal_evidence_json, '$.{TAKEN}') IS NOT NULL AND (:until IS NULL OR "
+        f" (SELECT max(m.context_seq) FROM messages m WHERE m.session_id = :sid AND {MESSAGE_TURN_ID_SQL.replace('metadata_json', 'm.metadata_json')} = t.id) <= :until) UNION ALL "
         f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL "
         "AND (:until IS NULL OR context_seq <= :until) LIMIT 1"), {"sid": member, "until": until}).first()
         for member, until in _ancestry(conn, session_id))
@@ -297,6 +298,12 @@ def last_words(said: str, *, slip: bool) -> str:
         return read(said).prose
     habit = by_habit(said)
     return (habit[0] if habit else "" if _SAYS_NOTHING.fullmatch(said) else said).strip()
+
+
+def words_left(conn: Connection, session_id: str, said: str, *, slip: bool) -> str:
+    """The same, asked of the record: of a Session that never wrote a slip what looks like one is an answer."""
+    words = strip_silent_blocks(said).strip()
+    return words if not slip and by_habit(words) and not _writes_slips(conn, session_id) else last_words(said, slip=slip)
 
 
 def reached_nobody(conn: Connection, *turns: str, app_room: str | None = None, since: str | None = None) -> bool:
@@ -496,13 +503,13 @@ SAID = "last_text"
 EMOJI_SAYS_IT = 200
 
 
-def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, Any]:
+def said_at_last(text: str | None, activities: Iterable[Any], *, slip: bool = False) -> dict[str, Any]:
     """For the empty end of a Turn that a program began by itself: in which Turn it had started what this one is about, and,
-    where it wrote something about that, whose Runs it was."""
+    where it wrote something about that, whose Runs it was. ``slip``: it was asked for one, and that is no word."""
     about = list(activities or ())
     runs = sorted({run for activity in about for run in (activity.run_id, *(activity.metadata.get("run_ids") or ())) if run})
     began = next((turn for activity in reversed(about) if (turn := activity.turn_id or activity.metadata.get("began_in"))), None)
-    return {**({"origin_turn": began} if began else {}), **({LAST_WORDS: runs} if last_words(text or "", slip=False) else {})}
+    return {**({"origin_turn": began} if began else {}), **({LAST_WORDS: runs} if (last_words(text or "", slip=True) if slip else strip_silent_blocks(text or "").strip()) else {})}
 
 
 def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
@@ -603,8 +610,10 @@ TAKEN = "closing"
 BESIDE = "beside"
 
 
-def taken(conn: Connection, turn_id: str) -> bool:
-    return TAKEN in _facts(conn, turn_id)
+def _running(conn: Connection, turn_id: str) -> dict[str, Any]:
+    """The facts of a Turn while it runs. Of one that is over nothing is taken any more: he may have stopped it."""
+    row = conn.execute(sql("SELECT state, terminal_evidence_json FROM session_turns WHERE id = :turn"), {"turn": turn_id}).first()
+    return json.loads(row[1] or "{}") if row and row[0] != "terminal" else {}
 
 
 def _mark(conn: Connection, turn_id: str, facts: Mapping[str, Any], *, key: str = TAKEN) -> None:
@@ -629,11 +638,14 @@ def end_of_turn(engine: Engine, session_id: str, turn_id: str, said: str, *, aut
     try:
         last, ended = read(said), Ended(read(strip_silent_blocks(said)).prose)
         with engine.connect() as conn:
-            if _facts(conn, turn_id).get("slip") is not True:
-                return Ended(last_words(said, slip=False))
+            now = _running(conn, turn_id)
+            if now.get("slip") is not True:  # What looks like one is an answer, but for who writes them by habit.
+                return Ended(words_left(conn, session_id, said, slip=False))
+            if TAKEN in now:  # Before a restart. The line is the next input once, whoever ends the Turn.
+                return Ended(ended.words, now[TAKEN].get(IN_VAIN))
             facts, broken = of_turn(conn, session_id, turn_id, last)
             as_ever = not (facts or broken) and bool(said.strip()) and not _SAYS_NOTHING.fullmatch(said)
-            if not (facts or broken or as_ever and not heard_the_news(conn, session_id)) or taken(conn, turn_id):
+            if not (facts or broken or as_ever and not heard_the_news(conn, session_id)):
                 return ended
             goes_on = goes_on or _began_with_the_line(conn, turn_id)
         with engine.begin() as conn:
@@ -669,9 +681,9 @@ def beside_a_step(engine: Engine, session_id: str, turn_id: str, said: str, *, a
     try:
         with engine.begin() as conn:
             reserve_write_lock(conn)
-            kept = _facts(conn, turn_id)
-            if kept.get("slip") is not True:
-                return said
+            kept = _running(conn, turn_id)
+            if kept.get("slip") is not True:  # It came too late: that Turn was stopped, or is over. Nobody is shown it either.
+                return slip.prose
             _mark(conn, turn_id, [*kept.get(BESIDE, ()), {"facts": slip.facts, "broken": slip.broken}], key=BESIDE)
             if "matters" in slip.facts:
                 beside(conn, session_id, turn_id, slip.facts, datetime.now(timezone.utc), authority=authority)
@@ -707,7 +719,7 @@ def take(conn: Connection, session_id: str, turn_id: str, facts: Mapping[str, An
             *(f'Your next "{name}" was not kept: {why}.' for name, why in wrong if not line or isinstance(why, matters.Heard))]
     if facts.get("next"):
         matters.circles(conn, session_id, now)
-    _mark(conn, turn_id, {"told": told} if told else {})
+    _mark(conn, turn_id, {**({"told": told} if told else {}), **({IN_VAIN: line} if line else {})})
     _who(conn, session_id, turn_id, facts, now)
     return line
 

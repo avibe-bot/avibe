@@ -6041,7 +6041,7 @@ class ClaudeAgent(BaseAgent):
                 context,
                 owner=record.request,
                 is_error=record.is_error,
-                last_words=said_at_last(record.text, record.activities),
+                last_words=said_at_last(record.text, record.activities, slip=(context.platform_specific or {}).get("slip") is True),
             )
         self._mark_session_idle_if_runtime_free(composite_key)
         self._signal_activity_output_settled(composite_key)

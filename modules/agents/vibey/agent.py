@@ -1554,8 +1554,9 @@ class VibeyAgent(BaseAgent):
 
         try:
             said = render_text(message)
-            session_id, turn_id, words = run.session_id, run.turn_id, closing_slip.last_words(said, slip=run.slip)
+            session_id, turn_id = run.session_id, run.turn_id
             with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
+                words = closing_slip.words_left(conn, session_id, said, slip=run.slip)
                 gone = bool(words) and closing_slip.lost(conn, turn_id, len(words))[0]
                 plans, unread = closing_slip.waits_of(conn, session_id, turn_id, said) if run.slip else ({}, False)
             if not (gone or plans or unread):
