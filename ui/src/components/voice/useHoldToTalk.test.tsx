@@ -106,7 +106,7 @@ vi.mock('../../lib/showPageVoiceDictation', () => ({
         finish: vi.fn(),
         abort: vi.fn(() => reject(new VoiceTranscriptionError('cancelled'))),
         shelve: vi.fn(),
-        unshelve: vi.fn(async () => 'taken back'),
+        unshelve: vi.fn(() => true),
         canRetry: vi.fn(() => true),
         retry: vi.fn(async () => 'heard again'),
         voiced: vi.fn(() => false),
@@ -4021,13 +4021,13 @@ beforeEach(() => {
     expect(take.unshelve).not.toHaveBeenCalled();
 
     await elapse(4_000);
-    take.unshelve.mockResolvedValue('先说一半，再说一半。');
     act(() => hold.undoCancel());
+    expect(take.unshelve).toHaveBeenCalledTimes(1);
     expect(hold.phase).toBe('settling');
     expect(hold.settleFor).toBe('edit');
     expect(hold.canUndoCancel).toBe(false);
     expect(onEditStart).toHaveBeenCalledTimes(1);
-    await flush();
+    await act(async () => take.resolve('先说一半，再说一半。'));
     await flush();
     expect(onEdit).toHaveBeenCalledExactlyOnceWith('先说一半，再说一半。');
     expect(hold.phase).toBe('idle');
@@ -4039,7 +4039,7 @@ beforeEach(() => {
     const el = await mountArc();
     await slideToCancel(el, '说完了');
     act(() => hold.undoCancel());
-    await flush();
+    await act(async () => pipeline.takes[0].resolve('taken back'));
     await flush();
     expect(hold.phase).toBe('editing');
     expect(hold.editText).toBe('taken back');
@@ -4053,9 +4053,8 @@ beforeEach(() => {
     const onEdit = vi.fn();
     const el = await mountArc({ onEdit });
     await slideToCancel(el, '听到的话');
-    pipeline.takes[0].unshelve.mockRejectedValue(new VoiceTranscriptionError('unavailable'));
     act(() => hold.undoCancel());
-    await flush();
+    await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError('unavailable')));
     await flush();
     expect(onEdit).toHaveBeenCalledExactlyOnceWith('听到的话');
   });
@@ -4091,9 +4090,8 @@ beforeEach(() => {
     const onEdit = vi.fn();
     const el = await mountArc({ onEdit });
     await slideToCancel(el, '说过的');
-    pipeline.takes[0].unshelve.mockRejectedValue(new VoiceTranscriptionError('cancelled'));
+    pipeline.takes[0].unshelve.mockReturnValue(false);
     act(() => hold.undoCancel());
-    await flush();
     await flush();
     expect(hold.phase).toBe('idle');
     expect(onEdit).not.toHaveBeenCalled();

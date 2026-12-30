@@ -114,7 +114,8 @@ describe('ShowPageVoiceDictation keeps its take', () => {
     expect(take.finish).toHaveBeenCalledTimes(1);
     expect(take.realtimeAbort).toHaveBeenCalled();
     // Taken back before the capture wrote its last audio: it waits for that audio.
-    const words = take.dictation.unshelve();
+    expect(take.dictation.unshelve()).toBe(true);
+    const words = take.dictation.done;
     await idle();
     expect(finalize).not.toHaveBeenCalled();
     expect(take.enqueued).toEqual([]);
@@ -129,6 +130,24 @@ describe('ShowPageVoiceDictation keeps its take', () => {
     expect(await readVoiceTakes()).toEqual([]);
   });
 
+  it('stops the uploads of a take whose live recognition had failed once it is shelved', async () => {
+    let signal: AbortSignal | undefined;
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '' }, {
+      getUserMedia: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+      createRealtime: () => ({ start: async () => undefined, sendPcm: () => true, finish: vi.fn(), abort: vi.fn() }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn() }),
+      createQueue: (options) => {
+        signal = options.signal;
+        return { enqueue: async () => undefined };
+      },
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    expect(signal?.aborted).toBe(false);
+    dictation.shelve();
+    expect(signal?.aborted).toBe(true);
+  });
+
   it('throws a shelved take away without sending any of it', async () => {
     setLocalSnapshotPrincipal('local');
     const finalize = vi.fn();
@@ -138,7 +157,7 @@ describe('ShowPageVoiceDictation keeps its take', () => {
     await idle();
     take.dictation.abort();
     await expect(take.dictation.done).rejects.toMatchObject({ code: 'cancelled' });
-    await expect(take.dictation.unshelve()).rejects.toMatchObject({ code: 'cancelled' });
+    expect(take.dictation.unshelve()).toBe(false);
     expect(finalize).not.toHaveBeenCalled();
     expect(take.enqueued).toEqual([]);
   });

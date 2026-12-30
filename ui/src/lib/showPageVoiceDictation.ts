@@ -143,6 +143,8 @@ export class ShowPageVoiceDictation {
   /** Aborted when capture stops: segments sent while recording stop retrying on their own, and
    *  finalization takes them over within its bounded window. */
   private readonly captureRetries = new AbortController();
+  /** Aborted with the take, and when it is shelved: segments sent while recording stop at once. */
+  private readonly uploads = new AbortController();
   /** When the take's automatic attempts end (epoch ms), set when capture stops. */
   private settleBy: number | undefined;
   private readonly dictationId: string;
@@ -218,9 +220,10 @@ export class ShowPageVoiceDictation {
     if (input.pressedAt !== undefined) this.trace.pressed(input.pressedAt);
     this.keeper = input.keep ? new VoiceTakeKeeper(this.dictationId, input.keep) : null;
     this.context = resolveVoiceContext(input.context);
+    this.abortController.signal.addEventListener('abort', () => this.uploads.abort(), { once: true });
     this.queue = this.dependencies.createQueue({
       concurrency: VOICE_TRANSCRIPTION_CONCURRENCY,
-      signal: this.abortController.signal,
+      signal: this.uploads.signal,
       retrySignal: this.captureRetries.signal,
       dictationId: this.dictationId,
       context: this.context,
@@ -449,25 +452,29 @@ export class ShowPageVoiceDictation {
   /**
    * The reader cancelled this take and may take it back for a moment: capture stops and nothing
    * more is sent, but what was recorded waits in this page's memory, and nowhere else, until
-   * `unshelve()` or `abort()`. `done` stays unsettled; the words come from `unshelve()`.
+   * `unshelve()` or `abort()`. `done` settles only then.
    */
   shelve(): void {
     if (this.abortController.signal.aborted || this.shelved) return;
     this.shelved = true;
     this.keeper?.forget();
-    this.captureRetries.abort();
+    this.uploads.abort();
     this.realtime?.abort();
     // Not `realtimeFailed()`: that would send what was recorded over HTTP.
     this.realtimeState = 'failed';
     this.finish();
   }
 
-  /** The reader took a shelved take back: its audio is transcribed now, its last words included. */
-  async unshelve(): Promise<string> {
-    await this.captureOver;
-    if (this.isSilent() || !this.segments.length) throw new VoiceTranscriptionError('empty');
-    this.ensureFinalSegment();
-    return this.retry(this.cleanupContext);
+  /** The reader took a shelved take back: once its last audio is in, all of it is transcribed and
+   *  `done` settles, as for any take. False when it was discarded meanwhile. */
+  unshelve(): boolean {
+    if (!this.shelved || this.abortController.signal.aborted) return false;
+    void this.captureOver.then(() => {
+      if (this.abortController.signal.aborted) return;
+      this.settleBy = Date.now() + VOICE_SETTLE_RETRY_WINDOW_MS;
+      void this.finalize().then((text) => this.resolve(text), (error) => this.reject(error));
+    });
+    return true;
   }
 
   /** Discards the take: capture stops, nothing more is sent, and its kept copy is deleted. A take

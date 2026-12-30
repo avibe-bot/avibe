@@ -2037,11 +2037,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         toPhase('settling');
       });
       latest.current.onEditStart?.();
-      void current.dictation.unshelve().then((words) => settle(current, words), (error: unknown) => {
-        // Discarded meanwhile (App Lock): nothing is left to bring back.
-        if (take.current === current && error instanceof VoiceTranscriptionError && error.code === 'cancelled') end(null);
-        else fail(current, error);
-      });
+      // Its words land as any take's do, once `done` settles. Discarded meanwhile (App Lock):
+      // nothing is left to bring back.
+      if (!current.dictation.unshelve()) end(null);
       return;
     }
 
@@ -2086,7 +2084,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       priorTakes: saved.priorTakes,
       sendMetadata: saved.sendMetadata,
     });
-  }, [attachPendingPrior, end, fail, setFinalizing, setGeo, setSettleFor, settle, startTake, toPhase, updateSeconds, updateStash, updateText]);
+  }, [attachPendingPrior, end, setFinalizing, setGeo, setSettleFor, startTake, toPhase, updateSeconds, updateStash, updateText]);
 
   const settlePendingPrior = useCallback((mode: 'send' | 'edit', newerWords: string): boolean => {
     const pending = pendingPriorRef.current;
