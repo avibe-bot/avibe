@@ -6,6 +6,7 @@ the test's own folder; the host's default avault store is never opened.
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -20,17 +21,19 @@ from vibe import api, restart_supervisor, system_secrets as system
 
 @pytest.fixture
 def sealed(tmp_path, monkeypatch):
-    binary = os.environ.get('AVIBE_TEST_AVAULT_BINARY')
-    if not binary:
+    released = os.environ.get('AVIBE_TEST_AVAULT_BINARY')
+    if not released:
         pytest.skip('requires an explicit released avault; no installed-runtime fallback')
-    assert Path(binary).is_absolute() and Path(binary).is_file()
+    assert Path(released).is_absolute() and Path(released).is_file()
+    # Tests may only run a helper that lies in their own folder.
+    binary = shutil.copy2(released, tmp_path)
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
     # Whatever asks the ordinary store finds a folder that refuses.
     refusing = tmp_path / 'ordinary'
     refusing.write_text('not a folder')
     monkeypatch.setenv('AVAULT_HOME', str(refusing))
-    monkeypatch.setattr(api, '_configured_avault_cli_path', lambda: binary)
-    monkeypatch.setattr(api, '_resolve_avault_cli_path', lambda: binary)
+    monkeypatch.setattr(api, '_configured_avault_cli_path', lambda: str(binary))
+    monkeypatch.setattr(api, '_resolve_avault_cli_path', lambda: str(binary))
     monkeypatch.setattr(api, '_avault_agent_manager', lambda: pytest.fail('asked the resident agent'))
     paths.ensure_data_dirs()
     config = V2Config.default()
