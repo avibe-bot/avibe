@@ -110,7 +110,6 @@ def test_all_status_pages_merge_in_index_order(isolated_state):
         assert page["sessions"][0]["status"] == "imported"
 
 
-@pytest.mark.usefixtures("the_old_way")
 def test_session_list_plan_is_indexed_and_page_bounded(isolated_state):
     """Pin scoped Run seeks and page-only digest/reply reads, not elapsed time."""
 

@@ -3989,7 +3989,6 @@ def test_empty_p0_uses_the_control_slot_without_creating_a_message_delivery(mana
     asyncio.run(run())
 
 
-@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 @pytest.mark.parametrize("person_stop", [True, False])
 async def test_cancel_without_runtime_resumes_only_eligible_input(managers, person_stop):
@@ -4015,7 +4014,6 @@ async def test_cancel_without_runtime_resumes_only_eligible_input(managers, pers
     assert starts == [(first.turn_id, "please check"), (row["turn_id"], "please check")]
 
 
-@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 @pytest.mark.parametrize("order", ["receipt_first", "terminal_first", "recovery", "intervening_fence"])
 async def test_refused_bot_input_starts_before_older_harness_work(managers, monkeypatch, order):
@@ -4884,7 +4882,6 @@ def test_late_t1_terminal_cannot_clear_active_t2(managers) -> None:
     assert still_active is not None and still_active["id"] == t2["id"]
 
 
-@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 async def test_pass_cannot_spend_the_replay_it_saw_born(managers, monkeypatch):
     """MESSAGE-DELIVERY-017: the one automatic replay must actually reach dispatch."""
@@ -6671,7 +6668,6 @@ async def test_a_held_input_does_not_block_a_new_message(managers):
     assert delivery_store.requires_explicit_start_retry(_row(engine, held.delivery_id))
 
 
-@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 async def test_prewrite_batched_retry_budget_is_per_input(managers):
     manager, restarted, engine, _other, starts = managers
@@ -6703,7 +6699,6 @@ async def test_prewrite_batched_retry_budget_is_per_input(managers):
     assert _row(engine, newer.delivery_id)["snapshot_json"] == snapshot
 
 
-@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 @pytest.mark.parametrize("permanent", [False, True])
 @pytest.mark.parametrize(
@@ -7534,7 +7529,6 @@ def test_reserved_attachment_only_submission_requires_a_resolvable_reference(
     assert run["cancel_requested"] == 1
 
 
-@pytest.mark.usefixtures("the_old_way")
 def test_fifo_claim_retires_invalid_attachment_head_and_starts_next(
     managers,
 ) -> None:
@@ -7770,7 +7764,6 @@ def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellati
         assert json.loads(run["metadata_json"])["owed_failure_notice"]["state"] == "pending"
 
 
-@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("run_status", "cancel_requested"),
     [("failed", 0), ("completed", 0), ("canceled", 0), ("queued", 1)],
@@ -11096,7 +11089,6 @@ def test_wechat_outbound_send_uses_hydrated_author_id(managers) -> None:
     assert message_id
 
 
-@pytest.mark.usefixtures("the_old_way")
 def test_persisted_start_does_not_acquire_lifecycle_admission(
     managers,
     monkeypatch,
@@ -11924,7 +11916,6 @@ async def test_a_turn_end_after_its_terminal_write_takes_no_writer(managers) -> 
     assert writers == [], f"a Turn end took SQLite's writer {len(writers)} more time(s) to change nothing"
 
 
-@pytest.mark.usefixtures("the_old_way")
 def test_runtime_recovery_reads_a_starting_turns_owner_off_the_controller_loop(managers, monkeypatch) -> None:
     """#2706: the runtime-work lane's re-entry of a ``starting`` Turn reads its owner off the loop.
 

@@ -540,7 +540,6 @@ async def test_run_and_reset_cannot_claim_person_control(managers, guard):
     assert not manager.deliver.await_args.args[0].person_stop
 
 
-@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("guard", ["start", "control"])
 async def test_stop_requires_accepted_start_and_live_control(managers, guard):
     manager, _, db, _, _ = managers

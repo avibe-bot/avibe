@@ -1150,5 +1150,5 @@ def test_the_internal_door(engine, speech_partner):  # noqa: F811
         answer = _bot_speaking_operation(SimpleNamespace(handle='+slip', value=value), invocation)
         return answer.get('code') or (answer['enabled'], answer['changed'])
 
-    assert door() == (False, False) and door('on') == (True, True) and door('on') == (True, False) and door() == (True, False)
-    assert door('off', caller=SID) == 'partner_caller' and door('off') == (False, True)
+    assert door() == (True, False) and door('off') == (False, True) and door('off') == (False, False) and door() == (False, False)
+    assert door('on', caller=SID) == 'partner_caller' and door('on') == (True, True)
