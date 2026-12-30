@@ -159,10 +159,26 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
             events[-1]["sessionId"] = str(uuid4())
         if case == "missing_link":
             events[-1].pop("uuid")
-    if case in {"tool", "open", "wrong_call"}:
+    if case in {"tool", "open", "wrong_call", "tool_error", "error_wrong_call", "error_then_api_error", "bad_error_flag"}:
         add("assistant", [dict(type="tool_use", id="call")], "tool_use")
         if case != "open":
-            add("user", [dict(type="tool_result", tool_use_id="other" if case == "wrong_call" else "call")])
+            result = dict(type="tool_result", tool_use_id="other" if case in {"wrong_call", "error_wrong_call"} else "call")
+            if case in {"tool_error", "error_wrong_call", "error_then_api_error"}:
+                result.update(is_error=True, content="File not found")
+            if case == "bad_error_flag":
+                result.update(is_error=0)
+            add("user", [result])
+    if case in {"parallel", "split_results", "duplicate_result", "forked_results"}:
+        add("assistant", [dict(type="tool_use", id=k) for k in ("one", "two")], "tool_use")
+        calls = events[-1]["uuid"]
+        results = [dict(type="tool_result", tool_use_id=k) for k in ("two", "one")]
+        if case == "parallel":
+            add("user", results)
+        else:
+            add("user", [results[0]])
+            add("user", [results[0] if case == "duplicate_result" else results[1]])
+            if case == "forked_results":
+                events[-1]["parentUuid"] = calls
     if case == "later":
         add("user", "a different request")
     stop = {"error": "stop_sequence", "partial": None, "abort": "max_tokens"}.get(case, "end_turn")
@@ -174,6 +190,7 @@ def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="fin
             "branch": dict(parentUuid=events[0]["uuid"]),
             "side": dict(isSidechain=True),
             "error": dict(isApiErrorMessage=True),
+            "error_then_api_error": dict(isApiErrorMessage=True),
             "synthetic": dict(error="api_error"),
         }.get(case, {})
     )
@@ -415,13 +432,15 @@ def test_recovered_claude_slip_uses_the_original_turn_marks(isolated_state, tmp_
 
 @pytest.mark.parametrize(
     "case", ["old", "wrong_folder", "tool", "open", "wrong_call", "later", "branch", "side", "synthetic",
-             "attachment", "foreign_attachment", "missing_link", "non_user_anchor", "foreign_system"]
+             "attachment", "foreign_attachment", "missing_link", "non_user_anchor", "foreign_system",
+             "tool_error", "error_wrong_call", "error_then_api_error", "bad_error_flag",
+             "parallel", "split_results", "duplicate_result", "forked_results"]
 )
 def test_claude_final_requires_a_single_closed_primary_chain(isolated_state, tmp_path, monkeypatch, case):
     cut = _accepted_turn(tmp_path, backend="claude")
     claude_history(monkeypatch, tmp_path, cut.engine, cut.session_id, cut.turn_id, case)
     answer = cut.manager._native_final(cut.turn_id)
-    if case in {"tool", "attachment"}:
+    if case in {"tool", "attachment", "tool_error", "parallel", "split_results"}:
         assert answer and answer[2] == "the answer"
     else:
         assert answer is None

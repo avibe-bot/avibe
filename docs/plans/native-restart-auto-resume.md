@@ -41,6 +41,12 @@ Turn so the unconfirmed input can leave the queue after its usual grace
 period, without replaying it. Use the same terminal dispatcher and Run
 handling as Codex, with no model call.
 
+A tool that reported an error still closes its own call. It is not an API
+failure and does not invalidate the answer Claude wrote next. Require one
+matching result per call, including parallel calls. Accept results together
+or on separate links of the same chain, not across a fork. Check a successful
+read, a missing file and two simultaneous reads against real finished files.
+
 Check both service shutdown and loss, the exact outgoing frame, old receipts,
 repeated prompts, a held final and a real error tail. Synthetic fixtures cannot
 prove that an installed CLI preserves the supplied UUID: verify that on the

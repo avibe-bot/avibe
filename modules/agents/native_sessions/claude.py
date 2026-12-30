@@ -97,7 +97,8 @@ def _primary_answer(rows, anchor, session_id, cwd):
             return None
         if kind == "user":
             for part in parts:
-                if part["type"] != "tool_result" or part.get("is_error"):
+                # A failed tool still returned. Only a later clean end_turn proves the answer.
+                if part["type"] != "tool_result" or not isinstance(part.get("is_error", False), bool):
                     return None
                 opened.remove(part["tool_use_id"])
             continue
