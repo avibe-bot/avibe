@@ -874,6 +874,30 @@ describe('「邮件」 in 通讯录', () => {
       expect(where()).toBe(CLOSED);
     });
 
+    it.each([['phone', false], ['window', true]])('leaves the letter he has opened meanwhile open when a slow block is through (%s)', async (_, wide) => {
+      desktop.is = wide;
+      state.pages['box=strangers'] = {
+        threads: [row('s1', { box: 'strangers', reason: 'avibe', who: STRANGER }), row('s2', { box: 'strangers', reason: 'outside', who: BULK })], more: false,
+      };
+      open('/contacts?view=mail&tab=strangers');
+      fireEvent.click(await threadRow('s1'));
+      await element('[data-thread-open="s1"]');
+      fireEvent.click(await screen.findByRole('button', { name: '拉黑' }));
+      await screen.findByRole('dialog');
+      const block = held();
+      state.refuse = [block.response];
+      press('拉黑');
+      await waitFor(() => expect(state.acts).toEqual(['block s1']));
+      systemBack();
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      fireEvent.click(await threadRow('s2'));
+      await element('[data-thread-open="s2"]');
+      await block.give(answer({}));
+      expect(await screen.findByText('已拉黑')).toBeTruthy();
+      expect(where()).toBe(`${CLOSED}&open=s2`);
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+    });
+
     it('asks nothing of a stranger at another Avibe before Contacts are read', async () => {
       const contacts = held();
       state.contacts = contacts.response;
