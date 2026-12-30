@@ -1069,7 +1069,9 @@ def test_restart_job_waits_for_service_lock_release_before_start(monkeypatch, tm
     monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls))
     monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda start_ui=True, **_kwargs: _fake_start_runtime(calls))
 
-    lock_checks = iter([(False, 111), (True, None)])
+    # The first probe checks that unconfirmed handoff still names the old
+    # service; the next two model its lock still held and then released.
+    lock_checks = iter([(False, 111), (False, 111), (True, None)])
 
     def service_instance_lock_available(**kwargs):
         calls.append("lock_available")
@@ -1084,7 +1086,7 @@ def test_restart_job_waits_for_service_lock_release_before_start(monkeypatch, tm
     rc = restart_supervisor._run_restart_job(job_id="joblock", delay_seconds=0, vibe_path="/bin/vibe", trigger="test")
 
     assert rc == 0
-    assert calls == ["stop_runtime", "lock_available", "lock_available", "start_runtime"]
+    assert calls == ["lock_available", "stop_runtime", "lock_available", "lock_available", "start_runtime"]
     assert runtime.read_json(runtime.get_restart_status_path())["state"] == "succeeded"
 
 
@@ -1313,6 +1315,7 @@ def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path, trigger, onli
 @pytest.mark.skipif(os.name != "posix", reason="Unix socket crash residue")
 @pytest.mark.parametrize("owner, stop_fails", [
     ("dead", False), ("listener_gone", False), ("listener_unread", False), ("listener_unread", True),
+    ("replacement", False),
 ])
 def test_restart_job_without_confirmed_handoff(monkeypatch, tmp_path, owner, stop_fails):
     """MESSAGE-DELIVERY-359: a dead or hung controller cannot prevent ordinary restart."""
@@ -1352,6 +1355,8 @@ def test_restart_job_without_confirmed_handoff(monkeypatch, tmp_path, owner, sto
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 222)
     monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
     monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
+    if owner == "replacement":
+        monkeypatch.setattr(runtime, "service_instance_lock_available", lambda: (False, os.getpid()))
     # macOS has a short AF_UNIX path limit. Keep this socket in a test-owned
     # directory separate from pytest's longer AVIBE_HOME path.
     with tempfile.TemporaryDirectory() as root:
@@ -1384,7 +1389,12 @@ def test_restart_job_without_confirmed_handoff(monkeypatch, tmp_path, owner, sto
             bound.listener.close()
 
     status = runtime.read_json(runtime.get_restart_status_path())
-    if not stop_fails:
+    if owner == "replacement":
+        assert rc == 3
+        assert calls == []
+        assert status["error"] == "service owner changed before ordinary restart"
+        assert ipc_calls == [("prepare", False), ("abort", False)]
+    elif not stop_fails:
         assert rc == 0
         assert calls == ["stop_runtime", "start_runtime"]
         assert status["new_pid"] == 222
