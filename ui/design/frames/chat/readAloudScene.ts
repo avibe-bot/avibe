@@ -20,19 +20,11 @@ const messages = [
   agentSays(pick('查好了，明天上海有小雨，十二到十七度，出门带把伞。', 'Yes: light rain in Shanghai tomorrow, twelve to seventeen degrees. Take one with you.'), 2, { id: 'a2', ...says, reactions: [{ emoji: '👍', by: 'user', mine: true }] }),
 ];
 
-/** A minute of nothing: a piece that is still being read when the picture is taken. */
+/** A minute of nothing, frame by frame, as the MP3 a piece is: still being read when the picture is taken. Opened in a real
+ *  browser, the bars move only if its player takes MP3. */
 function minute(): Response {
-  const bytes = new Uint8Array(44 + 60 * 8000).fill(128);
-  const view = new DataView(bytes.buffer);
-  const word = (at: number, text: string) => Array.from(text).forEach((letter, i) => view.setUint8(at + i, letter.charCodeAt(0)));
-  word(0, 'RIFF');
-  view.setUint32(4, bytes.length - 8, true);
-  word(8, 'WAVEfmt ');
-  ([[16, 16, 4], [20, 1, 2], [22, 1, 2], [24, 8000, 4], [28, 8000, 4], [32, 1, 2], [34, 8, 2]] as const)
-    .forEach(([at, value, size]) => (size === 4 ? view.setUint32(at, value, true) : view.setUint16(at, value, true)));
-  word(36, 'data');
-  view.setUint32(40, 60 * 8000, true);
-  return new Response(bytes, { headers: { 'content-type': 'audio/wav', 'X-Aloud-Pieces': '1' } });
+  const frame = atob('//MUxAsAAANIAAAAAFVVVVVVVVVVVVVV');
+  return new Response(Uint8Array.from(frame.repeat(2500), (byte) => byte.charCodeAt(0)), { headers: { 'content-type': 'audio/mpeg', 'X-Aloud-Pieces': '1' } });
 }
 const refused = (status: number, code: string, more = {}) =>
   new Response(JSON.stringify({ code, ...more }), { status, headers: { 'content-type': 'application/json' } });
