@@ -540,7 +540,7 @@ IN_VAIN = "in_vain"
 #: In the metadata of the output that ends a Turn of Vibey: its last text, which that output does not carry. Without it nothing is
 #: read: a refusal of the provider is no text of the Session.
 SAID = "last_text"
-#: Beside it, of a program that draws by itself: links to the pictures of this Turn, with a line above them.
+#: Beside it, of a program that draws by itself: links to the pictures of this Turn, with a line above them. They hang on that text too.
 DRAWN = "drawn"
 #: And: the Session may have been told in this very Turn that the person sees nothing (Vibey, whose Turn goes on for that one step).
 CAME_BACK = "came_back"
@@ -907,10 +907,11 @@ def undrawn(conn: Connection, session_id: str, turn_id: str, said: str, drawn: s
         return None
     waits, heard = lost(conn, turn_id, True)
     if waits:
-        return Unsaid(said or drawn, *_among_fewest(conn, session_id, work_of(conn, turn_id), heard), place=None)
+        return Unsaid(said, *_among_fewest(conn, session_id, work_of(conn, turn_id), heard), place=None)
     if told := [word for word in spoken(conn, turn_id) if word.kind != "session"]:
-        rows = conn.execute(sql("SELECT content_text FROM messages WHERE id IN (SELECT value FROM json_each(:ids))"), {"ids": json.dumps([word.message_id for word in told])})
-        if any(_PICTURE.search(text or "") for text in rows.scalars()):
+        words = conn.execute(sql("SELECT content_text FROM messages WHERE id IN (SELECT value FROM json_each(:ids))"),
+                             {"ids": json.dumps([word.message_id for word in told])}).scalars().all()
+        if any(_PICTURE.search(text or "") for text in words):
             return None
         return Unsaid(drawn, told[-1].ref.rpartition("/")[0], None, told[-1].kind == "app", place=None)
     return None
