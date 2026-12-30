@@ -281,9 +281,11 @@ package starts and its own engine is neither installed nor on the disk, the comm
 engine of the package before serves on, still subject to integrity, quarantine and
 withdrawal. The scheduler fetches the packaged one beside it and activates it (reason
 `package`) in the next moment without a running request, after four minutes at the
-latest by an ordinary drain. The journal keeps the package the serving engine belongs
-to, so the transition stays due over a restart. Code that sends an engine something its
-predecessor refuses asks `predecessor_serves` first. Network, hashes,
+latest by an ordinary drain. The update lock is free while it fetches and waits, and no
+channel update is offered or adopted meanwhile. The journal names the package only once
+its engine is activated, so a takeover that was cut short stays due over a restart; a
+packaged engine that failed here leaves its predecessor serving. Code that sends an
+engine something its predecessor refuses asks `predecessor_serves` first. Network, hashes,
 filesystem work and process waits stay off the controller loop.
 
 Automatic checks run after startup and every **15 minutes ±20% jitter**, with

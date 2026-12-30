@@ -1865,6 +1865,8 @@ class CLIProxyEngineAdapter:
             try:
                 await self.recover_lifecycle()
                 await self._reconcile_engine(explicit=False)
+                if self.predecessor_serves:
+                    await self._succeed_predecessor()
                 delay = random.uniform(720, 1080)
                 if self.lifecycle._status.get("state") == "deferred":
                     delay = 300
@@ -2088,15 +2090,36 @@ class CLIProxyEngineAdapter:
                         await run_owned_in_thread(self.lifecycle.block, "engine_withdrawn")
                     raise
             elif await run_owned_in_thread(self.lifecycle.package_transition_required):
+                if self.predecessor_serves and not explicit:
+                    return  # ``_succeed_predecessor`` does it, without holding this lock for minutes.
                 generation = await run_owned_in_thread(self.lifecycle.stage_package_baseline)
-                if self.predecessor_serves:
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(self._engine_admission.idle.wait(), _ENGINE_QUIET_MOMENT_SECONDS)
                 await self._select_staged(generation, reason="package")
             else:
                 await self._ensure_installed_lifecycle()
             value = await run_owned_in_thread(self.lifecycle.journal.load)
             await run_owned_in_thread(self.lifecycle.project_legacy, value)
+
+    async def _succeed_predecessor(self) -> None:
+        """Fetch the packaged engine and let it take over in a moment in which nobody speaks.
+
+        Fetching and waiting take minutes. Neither holds the update lock: switching the Model Hub off, a
+        repair and a withdrawal all need it, the first of them with the lock of every conversation in hand.
+        """
+        if not await run_owned_in_thread(self.lifecycle.packaged_engine_is_due):
+            return
+        fetched = await run_owned_in_thread(self.supervisor.installer.fetch_packaged_archive)
+        if fetched not in {"ready", "installed"}:
+            raise EngineUnavailableError("models.engine.install_failed", reason=fetched)
+        async with self._engine_update_lock:
+            if not self.predecessor_serves:
+                return
+            generation = await run_owned_in_thread(self.lifecycle.stage_package_baseline)
+            await run_owned_in_thread(self.lifecycle.prepare_candidate, generation)
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._engine_admission.idle.wait(), _ENGINE_QUIET_MOMENT_SECONDS)
+        async with self._engine_update_lock:
+            if self.predecessor_serves and self._withdrawal_deadline is None:
+                await self._select_staged(generation, reason="package")
 
     def engine_release(self) -> str:
         from core.handlers.model_hub.hosted_tools import UNKNOWN_ENGINE_RELEASE

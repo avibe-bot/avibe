@@ -467,14 +467,19 @@ class EngineLifecycle:
             else:
                 # Corrupt/missing C is repair of C, not permission to repin
                 # execution to an older packaged B. Only a genuinely newer
-                # shipped baseline changes this required identity below.
-                # A changed package's required baseline is an owner transition,
-                # independent of whether that baseline happens to be cached.
+                # shipped baseline changes this required identity below: an
+                # owner transition, for which the predecessor serves on while
+                # the baseline has to be fetched, or once it has failed here.
+                # One that only has to be installed takes a second.
                 candidates = [target]
                 if self.package_transition_required(value):
-                    candidates = [bundled]
-                    if bundled is None and not self.manager.packaged_archive_is_here():
-                        self.predecessor, candidates = target.document(), [target]
+                    if (
+                        not self.manager.packaged_archive_is_here() if bundled is None
+                        else self._quarantined(bundled.document(), value)
+                    ):
+                        self.predecessor = target.document()
+                    else:
+                        candidates = [bundled]
         for candidate in candidates:
             if candidate is not None:
                 try:
@@ -482,7 +487,15 @@ class EngineLifecycle:
                     return candidate
                 except Exception:
                     continue
+        self.predecessor = None
         return None
+
+    def packaged_engine_is_due(self, value=None) -> bool:
+        """Whether a predecessor serves only until the packaged engine is here. One that failed is not waited for."""
+        if self.predecessor is None:
+            return False
+        value = (self._load() or self.journal.empty()) if value is None else value
+        return self.manager.bundled_manifest().payload.get("asset_release_tag") not in value["quarantine"]
 
     def _package_of(self, generation: EngineGeneration, value: dict[str, Any]) -> str | None:
         """The package an engine runs for. A predecessor keeps its own, so that the transition stays due."""
@@ -524,8 +537,6 @@ class EngineLifecycle:
                 if value["interrupted"][key] > 1:
                     self._quarantine(candidate, value, "activation_interrupted")
             target = self._recovery_target(selected, value=value)
-            if target is None:
-                self.predecessor = None
             value.update(
                 active=target.document() if target else selected, pending=None, launch=None,
                 previous=selected if target is not None and selected is not None and selected != target.document() else value["previous"],
@@ -568,7 +579,10 @@ class EngineLifecycle:
         if value is None or value["blocked"]:
             raise JournalError("engine_recovery_pending")
         permitted = value["pending"]["candidate"] if value["pending"] else value["active"]
-        if permitted != generation.document() or value["authorized_package"] != self._package_of(generation, value):
+        if permitted != generation.document() or (
+            # An activation has authorized its candidate itself, and signs for the package only when it is done.
+            not value["pending"] and value["authorized_package"] != self._package_of(generation, value)
+        ):
             raise JournalError("engine_start_not_authorized")
         manifest, archive = self._manifest(generation)
         binary = self.manager._verified_manifest_binary(Path(generation.install_dir), manifest, archive)
@@ -831,13 +845,12 @@ class EngineLifecycle:
         return self.status()
 
     def _activate_locked(self, generation: EngineGeneration, *, value, run_intent: bool, reason: str):
-        retained_previous, package_before = value["previous"], value["authorized_package"]
+        retained_previous = value["previous"]
         old = value["previous"] if reason == "confirmation" else value["active"]
         value["pending"] = {
             "id": uuid.uuid4().hex, "old": old, "candidate": generation.document(),
             "run_intent": run_intent, "reason": reason,
         }
-        value["authorized_package"] = self._package_of(generation, value)
         # If this does not return, do not signal the old process.
         self._ready = False
         self._status.update(state="activating", last_result=None, reason=None)
@@ -889,8 +902,6 @@ class EngineLifecycle:
                 if previous is None:
                     raise JournalError("engine_no_rollback_target")
                 self.authorize(previous, value=value)
-                if previous.document() == self.predecessor:
-                    value["authorized_package"] = package_before
                 value["pending"]["candidate"] = previous.document()
                 self._save(value)
                 if run_intent:
@@ -923,6 +934,7 @@ class EngineLifecycle:
             raise failure
         value = self._load()
         value.update(active=generation.document(), previous=retained_previous if reason == "recovery" else old, pending=None,
+                     authorized_package=self._package_of(generation, value),
                      health="confirmed" if run_intent else "preflight_only", blocked=None)
         value["staged"] = [g for g in value["staged"] if g["asset_release_tag"] != generation.asset_release_tag]
         try:
@@ -1015,8 +1027,10 @@ class EngineLifecycle:
 
     def check(self, *, refresh: bool = True, allow_adoption: bool = True, retry: bool = False):
         """Metadata-only operation: no engine start or selected-generation write."""
-        from dataclasses import asdict
+        from dataclasses import asdict, replace
         from datetime import datetime, timezone
+
+        from core.model_hub_engine_channel import ResolutionAction
 
         channel_status = self.channel.refresh() if refresh else None
         value = self._load() or self.journal.empty()
@@ -1028,6 +1042,9 @@ class EngineLifecycle:
             current=current, quarantined=frozenset() if retry else frozenset(value["quarantine"]),
             allow_adoption=allow_adoption,
         )
+        if self.packaged_engine_is_due(value) and decision.action.value not in {"withdraw", "blocked"}:
+            # The packaged engine is on its way by itself: no update to offer, and none to adopt before it.
+            decision = replace(decision, action=ResolutionAction.KEEP, target=None, offered=None)
         # Loop-owned admission checks this volatile flag before taking a fresh
         # lease, including the gap before this worker's completion is delivered.
         self.withdrawn_current = decision.action.value in {"withdraw", "blocked"}

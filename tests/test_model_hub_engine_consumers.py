@@ -146,6 +146,7 @@ async def test_package_transition_is_owner_convergence_not_candidate_or_repair_r
     }}  # process/status protocol fixture; actual staging/channel/owner below
     adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=object(), routine_adoption=lambda: False)
     await adapter._reconcile_engine(explicit=False)
+    await adapter._succeed_predecessor()
     value = owner.journal.load()
     assert value["blocked"] is None and owner._ready
     if package_change:
