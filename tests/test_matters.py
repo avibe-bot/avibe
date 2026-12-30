@@ -618,7 +618,7 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
         conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at) VALUES (332, ?, ?, 'p3', 1, 'n')", (DESIGN, LEAD))
     _, plan = _plan(h, lambda conn: pytest.raises(matters.Heard, matters._target, conn, DESIGN, 'sesA/332'))
     assert 'SEARCH m USING INTEGER PRIMARY KEY' in plan and 'ix_agent_messages_answer (answers=?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
-    _, plan = _plan(h, lambda conn: matters._his_words(conn, {'on_number': 77, 'authority_json': None}))
+    _, plan = _plan(h, lambda conn: list(matters._his_words(conn, {'on_number': 77, 'authority_json': None})))
     assert 'ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in plan and 'SCAN' not in plan.replace('SCALAR', ''), plan
 
 

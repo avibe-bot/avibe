@@ -155,6 +155,28 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
     assert await asked() == once
 
 
+@pytest.mark.parametrize('broken', ['none', 'the shown one', 'the remembered one'])
+async def test_however_much_he_has_written_he_is_compared_once_and_what_cannot_be_read_is_nobodys(talk, here, turn, monkeypatch, broken):  # noqa: F811
+    """A person restored from his snapshot costs a quarter of a millisecond, and part of the look holds the writer's lock."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    for n in range(4):
+        _say(owner, here, f'Word {n}', f'word{n}')
+        await takes(engine, wakes[-1], f'turn_word{n}')
+    compared, real = [], matters._same_person
+    monkeypatch.setattr(matters, '_same_person', lambda *a: compared.append(a) or real(*a))
+    monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
+    now = datetime.now(timezone.utc) + timedelta(seconds=2)
+    with engine.begin() as conn:
+        if broken != 'none':
+            conn.exec_driver_sql("UPDATE messages SET metadata_json = '{' WHERE type = 'user' AND content_text LIKE 'Word %' AND id " + ('NOT LIKE' if broken == 'the shown one' else 'LIKE') + " 'topic:%'")
+        whole = broken == 'none' or broken == 'the remembered one' and here == PERSON  # There is one row alone.
+        assert [wait['name'] for wait in matters.he_wrote_since(conn, now)] == ['cards'] * whole and len(compared) == whole
+        assert matters.he_wrote_since(conn, now, 'sesk8m4q2p7x') == [] and len(compared) == whole  # Another Session: his words are not even read.
+        assert matters.user_is_awaited(conn, matters.waits(conn, PERSON)) is not whole
+
+
 async def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
     from sqlalchemy import event
 
@@ -162,7 +184,7 @@ async def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
     with engine.begin() as conn:
         event.listen(conn, 'before_cursor_execute', lambda _c, _cur, statement, parameters, *_: asked.append((statement, parameters)))
         matters.he_wrote_since(conn, datetime.now(timezone.utc))
-        matters._his_words(conn, {'on_number': 1, 'authority_json': None})
+        list(matters._his_words(conn, {'on_number': 1, 'authority_json': None}))
         plans = [[row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)] for statement, parameters in list(asked)]
     waiting, words = plans
     assert not [step for step in waiting + words if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN n') and ' e VIRTUAL TABLE' not in step], plans
