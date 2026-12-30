@@ -396,6 +396,16 @@ async def test_without_the_switch_one_written_by_habit_does_not_come_back(engine
     assert len(harness.provider.requests) == 3 and _kept(engine) == [{}]  # Asked about in the first alone: there it was a slip.
 
 
+def test_a_steer_can_leave_a_line_for_a_different_end_of_the_same_turn(engine, speech_partner):  # noqa: F811
+    # Nothing has consumed the first line: real work won the race with the closing check.
+    with engine.begin() as conn:
+        row_id, _ = closing_slip.bring_back(conn, SID, 'turn', None, refused='first wait')
+        assert closing_slip.came_back(conn, SID, 'turn') is None
+        assert closing_slip.bring_back(conn, SID, 'turn', None, refused='new wait') == (row_id, 'new wait')
+        assert conn.exec_driver_sql('SELECT id, content_text, context_seq FROM messages WHERE author_name = ?',
+                                    (closing_slip.NET,)).all() == [(row_id, 'new wait', None)]
+
+
 async def test_who_was_told_costs_no_writers_lock(engine, speech_partner, tmp_path, monkeypatch):  # noqa: F811
     """Most Turns end with words behind an answer that has gone out. All the others would wait for each of them."""
     looked = []

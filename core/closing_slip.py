@@ -422,12 +422,16 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
     gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
-    # A process that died before the answer to it was written left one behind.
+    # A crash or an input arriving during the closing check can leave a private row behind.
+    # Reuse its id, but the new end may concern a different question, room or wait.
     left = conn.execute(sql(
         f"SELECT id, content_text FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :net AND context_seq IS NULL LIMIT 1"),
         {"turn": turn_id, "net": NET}).first()
     if left:
-        return left[0], left[1]
+        if left[1] != line:
+            conn.execute(sql("UPDATE messages SET content_text = :line WHERE id = :id AND context_seq IS NULL"),
+                         {"line": line, "id": left[0]})
+        return left[0], line
     row = messages_service.append(
         conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
