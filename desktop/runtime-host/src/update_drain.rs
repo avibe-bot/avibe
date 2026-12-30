@@ -270,12 +270,14 @@ fn private_entry(path: &Path, directory: bool) -> bool {
 }
 
 fn make_private_directory(path: &Path, allow_existing: bool) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     match builder.create(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists && allow_existing && private_entry(path, true) => Ok(()),

@@ -1339,7 +1339,20 @@ fn every_quit_boundary_reuses_one_bounded_computer_use_cleanup() {
     }
     assert!(termination.contains("crate::request_runtime_lifecycle(app, true)"));
     assert!(termination.contains("crate::stop_for_session_end(app)"));
-    assert!(updater.contains("super::restart_after_computer_use_shutdown(app)"));
+    assert!(updater.contains("super::restart_after_computer_use_shutdown(app,"));
+    let forward_restart = shell
+        .split("fn restart_after_computer_use_shutdown(")
+        .nth(1)
+        .expect("forward restart helper")
+        .split("const MACOS_ROLLBACK_SHUTDOWN_LIMIT")
+        .next()
+        .unwrap();
+    let shutdown = forward_restart
+        .find("shutdown_computer_use(&app)")
+        .expect("bounded cleanup");
+    for launch in ["app.restart()", "spawn_macos_update_successor("] {
+        assert!(shutdown < forward_restart.find(launch).expect(launch));
+    }
     assert!(computer_use.contains("_shell_lock: shell_lock"));
     assert!(computer_use.contains("drop(shell_lock);"));
     assert!(computer_use.contains("let _ = reply.send(());"));
@@ -1676,14 +1689,21 @@ fn windows_remote_update_refuses_an_unwritable_install_before_shell_exit() {
     let wait_for_marker = windows_installer
         .find("while !staging.path().join(\"ready\").exists() && !requires_host.exists()")
         .expect("Rust waits for ready or requires-host");
-    let handoff_gate = windows_installer
-        .find("if let Err(error) = before_install()")
-        .expect("fresh handoff gate");
+    let handoff_gate = windows_installer.find("let prepare = ||").expect("fresh handoff gate");
+    let rejected = windows_installer
+        .find("if let Err(error) = prepare()")
+        .expect("cancel rejected handoff");
     let before_exit = windows_installer.find("before_exit();").expect("pre-exit receipt");
-    assert!(wait_for_marker < handoff_gate && handoff_gate < before_exit);
-    let declined_handoff: String = windows_installer[handoff_gate..before_exit]
-        .split_whitespace()
-        .collect();
+    assert!(wait_for_marker < handoff_gate && handoff_gate < rejected && rejected < before_exit);
+    let prepare_handoff = &windows_installer[handoff_gate..rejected];
+    let recheck = prepare_handoff
+        .find("before_install()?")
+        .expect("recheck installation eligibility");
+    let prepare = prepare_handoff
+        .find("attempt.prepare()")
+        .expect("prepare optional handoff");
+    assert!(recheck < prepare);
+    let declined_handoff: String = windows_installer[rejected..before_exit].split_whitespace().collect();
     assert!(declined_handoff.contains("child.kill()") && declined_handoff.contains("child.wait()"));
     assert!(
         wait_for_marker < before_exit,
