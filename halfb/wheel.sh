@@ -14,6 +14,7 @@ case $1 in
   v331) RUN=52740654720 NAME=dry-run-release-dist-1 SUM=c734eb5103d432f5824cb6321b9e27309133a723bffe6e24c7a75e9e647b3f9e LIKE='avibe_os-3.3.0rc1-*.whl' ;;  # the frozen commit 880a8cf0
   v332) RUN=52763866657 NAME=dry-run-release-dist-1 SUM=fa744b2ce335a13b1944be23f48f3adf00f538e8df6103f41ea6003756c8c15e LIKE='avibe_os-3.3.0rc2-*.whl' ;;  # the frozen commit 053b6e50
   v335) RUN=52787073701 NAME=dry-run-release-dist-1 SUM=c4c30fe181d7a2859984e65ca297cd4e6efb878ca5a9531722894b7029c1159a LIKE='avibe_os-3.3.0rc5-*.whl' ;;  # the frozen commit 94e7a9a7
+  v336) RUN=52802870951 NAME=dry-run-release-dist-1 SUM=8cef5683991eb5eb852d4a60d84906dffb278bf4d96794ad94e9e01105c67e9e LIKE='avibe_os-3.3.0rc6-*.whl' ;;  # the frozen commit 833f613f
   old) RUN=52597668648 NAME=dry-run-release-dist-1 SUM=6e3a00716c6dd497ec58ff74ecbfbeca31fb6cb1769125ed2c80e6801b1c1eda LIKE='avibe_os-3.2.15rc44-*.whl' ;;
   src-*) C=${1#src-}; git init -q "$1" && git -C "$1" fetch -q --depth 1 https://github.com/avibe-bot/avibe.git $C && git -C "$1" checkout -q FETCH_HEAD  # a rehearsal before there is a wheel: the commit itself, without its pages
     "$0" v332; cp -r "$RUNNER_TEMP/v332" "$RUNNER_TEMP/$1"; grep -rlI "$RUNNER_TEMP/v332" "$RUNNER_TEMP/$1/bin" "$RUNNER_TEMP/$1/pyvenv.cfg" | xargs sed -i "s#$RUNNER_TEMP/v332#$RUNNER_TEMP/$1#g"

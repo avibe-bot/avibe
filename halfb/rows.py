@@ -949,7 +949,7 @@ def restarts(s, way):
             return since, [first], [first]
         if alone:  # with a word of his waiting a command is moved aside after a few seconds; without one it holds the Turn
             must(not any(f"DONE-{first}" in t for t in told()), f"{name}: it is still at it")
-            return since, [first], [first]
+            return since, [first], [first] if "BUSY" in kind else []
         s.say(room, f"CASE-W-ONE{k} What is the first price?")
         s.say(room, f"CASE-W-TWO{k} And the second?")
         must(not any(f"DONE-{first}" in t for t in told()), f"{name}: it is still at it")
