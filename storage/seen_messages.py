@@ -1,8 +1,8 @@
 """Seen: the eyes on the last message of his in a chat, from the moment this instance has it.
 
 One pointer per chat. It comes with the Delivery, so for every backend, and at first says only that the message waits here
-(``waits``): what the partner says meanwhile answers something else. ``earlier`` are his messages ahead of it that are still open,
-newest first, down to the one the partner is at: he may take the later one back. Once the message was taken in, words answer it. Vibey
+(``waits``): what the partner says meanwhile answers something else. ``earlier`` are his messages ahead of it that wait too,
+newest first, and the last one that does not, as it stands: he may take the later one back. Once the message was taken in, words answer it. Vibey
 knows when a request with it left (``read``). The others have taken in what their Turn began with; what was put into a
 running Turn of theirs may be read late, so it waits until that Turn is over. Then the pointer is over too, and the eyes go.
 """
@@ -67,10 +67,8 @@ def _his(snapshot: Mapping) -> bool:
 
 
 def _entries(pointer: dict | None) -> list[dict]:
-    """His open messages of the chat, the last one first."""
-    if not pointer or pointer.get("over"):
-        return []
-    return [{key: value for key, value in pointer.items() if key != "earlier"}, *pointer.get("earlier", ())]
+    """His messages of the chat that the pointer knows, the last one first."""
+    return [] if not pointer else [{key: value for key, value in pointer.items() if key != "earlier"}, *pointer.get("earlier", ())]
 
 
 def _pointer(entries: list[dict]) -> dict:
@@ -100,13 +98,19 @@ def aside(conn: Connection):
 def arrived(conn: Connection, delivery: Mapping, snapshot: Mapping) -> None:
     """This instance has his message now, or has again what a Stop put back after its Turn was called over."""
     chat, now = room_of(delivery), _now()
-    pointer = _held(conn, chat)
     if _COPY in delivery["id"]:
-        if pointer and pointer.get("over") and pointer["message_id"] in _written(conn, [delivery["id"]]) and not _answered(conn, chat, pointer["at"]):
-            _hold(conn, chat, delivery["session_id"], {"message_id": pointer["message_id"], "at": now, "waits": True}, now)
+        entries, parts = _entries(_held(conn, chat)), _written(conn, [delivery["id"]])
+        back = [each for each in entries if each.get("over") and each["message_id"] in parts and not _answered(conn, chat, each["at"])]
+        if not back:
+            return
+        for each in back:
+            del each["over"]
+            each.update(at=now, waits=True)
     elif _his(snapshot) and _MADE not in delivery["id"]:
-        entries = [{"message_id": shown_id(delivery["id"]), "at": now, "waits": True}, *_entries(pointer)]
-        _hold(conn, chat, delivery["session_id"], _pointer(entries), now)
+        entries = [{"message_id": shown_id(delivery["id"]), "at": now, "waits": True}, *_entries(_held(conn, chat))]
+    else:
+        return
+    _hold(conn, chat, delivery["session_id"], _pointer(entries), now)
 
 
 def accepted(conn: Connection, rows: Sequence[Mapping], message_id: str, *, began: str | None = None) -> None:
@@ -125,7 +129,8 @@ def accepted(conn: Connection, rows: Sequence[Mapping], message_id: str, *, bega
             each["message_id"] = shown_id(message_id)
         if began:
             each["at"] = max(each["at"], canonical_message_timestamp(began))
-            each.pop("waits", None)
+            for state in ("waits", "over"):
+                each.pop(state, None)
     _hold(conn, chat, rows[0]["session_id"], _pointer(entries), entries[0]["at"])
 
 
@@ -135,7 +140,7 @@ def went_out(conn: Connection, chat: str, message_id: str, at: str) -> bool:
     entries = _entries(pointer)
     mine = next((each for each in entries if each["message_id"] == message_id), None)
     if mine:
-        if not mine.pop("waits", None):
+        if not mine.pop("waits", None) and not mine.pop("over", None):
             return False
         mine.update(at=max(at, mine["at"]), read=True)
     else:
@@ -157,26 +162,27 @@ def turn_over(conn: Connection, session_id: str, turn_id: str | None) -> list[st
     changed, now = [], _now()
     for chat, pointer in open_for(conn, session_id):
         entries = _entries(pointer)
-        kept = [after for each in entries if (after := _after(conn, session_id, turn_id, chat, each, now))]
-        if kept == entries:
+        after = [_after(conn, session_id, turn_id, chat, each, now) for each in entries]
+        if after == entries:
             continue
+        _hold(conn, chat, session_id, _pointer(after), now)
         head = entries[0]
-        stays = bool(kept) and kept[0]["message_id"] == head["message_id"]
-        _hold(conn, chat, session_id, _pointer(kept) if stays else {**head, "over": True}, now)
-        if (kept[0] != head) if stays else (head.get("waits") or not _answered(conn, chat, head["at"])):
+        if after[0] != head and not (after[0].get("over") and not head.get("waits") and _answered(conn, chat, head["at"])):
             changed.append(head["message_id"])
     return changed
 
 
-def _after(conn: Connection, session_id: str, turn_id: str | None, chat: str, entry: dict, now: str) -> dict | None:
-    """How this message of his stands after that Turn, or now; None where it is over."""
+def _after(conn: Connection, session_id: str, turn_id: str | None, chat: str, entry: dict, now: str) -> dict:
+    """How this message of his stands after that Turn, or now."""
+    if entry.get("over"):
+        return entry
     last = _last_input(conn, chat, entry["message_id"])
     if last and last.state not in ("accepted", "retired"):
         if entry.get("waits"):
             return entry
-        return None if _answered(conn, chat, entry["at"]) else {"message_id": entry["message_id"], "at": now, "waits": True}
+        return {**entry, "over": True} if _answered(conn, chat, entry["at"]) else {"message_id": entry["message_id"], "at": now, "waits": True}
     live = active_turn(conn, session_id)  # The next one may have it already.
-    return entry if last and live and last.state == "accepted" and last.turn_id == live["id"] != turn_id else None
+    return entry if last and live and last.state == "accepted" and last.turn_id == live["id"] != turn_id else {**entry, "over": True}
 
 
 def open_for(conn: Connection, session_id: str) -> list[tuple[str, dict]]:
@@ -184,7 +190,7 @@ def open_for(conn: Connection, session_id: str) -> list[tuple[str, dict]]:
     ``record_type`` as a term the planner would read the pointers of all chats."""
     r = runtime_records.c
     rows = conn.execute(select(r.record_type, r.record_key, r.payload_json).where(r.scope_id.is_(None), r.session_anchor == session_id)).all()
-    return [(row.record_key, pointer) for row in rows if row.record_type == "seen" and not (pointer := json.loads(row.payload_json)).get("over")]
+    return [(row.record_key, pointer) for row in rows if row.record_type == "seen" and (pointer := _read(row.payload_json)) and not pointer.get("over")]
 
 
 def _last_input(conn: Connection, chat: str, message_id: str):
@@ -207,8 +213,9 @@ def taken_back(conn: Connection, delivery: Mapping) -> None:
     now = _now()
     if left and left[0] is not entries[0]:
         head = _after(conn, delivery["session_id"], None, chat, left[0], now)
-        # Nothing has answered it until now, and a later moment is what every page believes.
-        left = [{**head, "at": now}, *left[1:]] if head and (head.get("waits") or not _answered(conn, chat, head["at"])) else []
+        over = head.get("over") or not head.get("waits") and _answered(conn, chat, head["at"])
+        # A later moment is what every page believes, also that it is over: one may still show it as it stood before.
+        left = [{**head, "at": now, **({"over": True} if over else {})}, *left[1:]]
     if left:
         _hold(conn, chat, delivery["session_id"], _pointer(left), now)
     else:
@@ -222,9 +229,9 @@ def points_at(conn: Connection, chat: str) -> str | None:
 
 def _open(conn: Connection) -> list[tuple[str, dict]]:
     r = runtime_records.c
-    opened = conn.execute(select(r.record_key, r.payload_json).where(
-        r.record_type == "seen", func.json_extract(r.payload_json, "$.over").is_(None))).all()
-    return [(chat, json.loads(raw)) for chat, raw in opened]
+    over = case((func.json_valid(r.payload_json), func.json_extract(r.payload_json, "$.over")))
+    opened = conn.execute(select(r.record_key, r.payload_json).where(r.record_type == "seen", over.is_(None))).all()
+    return [(chat, pointer) for chat, raw in opened if (pointer := _read(raw))]
 
 
 def standing(conn: Connection) -> dict[str, dict]:
@@ -266,10 +273,18 @@ def _answered(conn: Connection, chat: str, at: str) -> bool:
     return conn.scalar(said.limit(1)) is not None
 
 
+def _read(raw: str | None) -> dict | None:
+    """A damaged record is none: it stops no message and no page, and his next message writes it anew."""
+    try:
+        pointer = json.loads(raw or "null")
+        return pointer if isinstance(pointer, dict) and pointer["message_id"] and pointer["at"] else None
+    except (ValueError, KeyError):
+        return None
+
+
 def _held(conn: Connection, chat: str) -> dict | None:
     r = runtime_records.c
-    saved = conn.scalar(select(r.payload_json).where(r.id == _KEY + chat))
-    return json.loads(saved) if saved else None
+    return _read(conn.scalar(select(r.payload_json).where(r.id == _KEY + chat)))
 
 
 def _hold(conn: Connection, chat: str, session_id: str, pointer: dict, at: str) -> None:
@@ -289,7 +304,7 @@ def attach(conn: Connection, rows: Iterable[dict]) -> None:
     if not chats:
         return
     r = runtime_records.c
-    seen = {held["message_id"]: held for held in map(json.loads, conn.scalars(select(r.payload_json).where(r.id.in_(chats))))}
+    seen = {held["message_id"]: held for held in map(_read, conn.scalars(select(r.payload_json).where(r.id.in_(chats)))) if held}
     for row in rows:
         # Inputs that a Turn has claimed together are shown as one before their Message is there.
         parts = (row.get("metadata") or {}).get("merged_delivery_ids") or ()

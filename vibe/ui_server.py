@@ -17305,8 +17305,9 @@ def sessions_queue_remove(session_id: str, message_id: str):
             with seen_messages.aside(conn):
                 eyes = seen_messages.points_at(conn, session_id)
     if removed:
+        # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
+        _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
-        _publish_updated(engine, session_id, [eyes] if eyes else [])  # They are on the message before it again, as it stands now.
     return jsonify({"removed": bool(removed)})
 
 

@@ -261,7 +261,7 @@ async def test_two_that_become_one_message_keep_the_eyes_of_the_last(chats):
 
 @pytest.mark.parametrize("before, left", [
     ("waits", "waits"), ("not read yet", "waits"), ("read", "read"), ("read meanwhile", "read"), ("begins a Turn of codex", "taken"),
-    ("answered", None), ("over", None), (None, None)])
+    ("answered", "over"), ("over", "over"), ("over, and it was told", "over"), (None, None)])
 async def test_a_message_he_takes_back_gives_the_eyes_to_the_one_before(chats, ends, monkeypatch, before, left):
     """MESSAGE-DELIVERY-347: As that one stands: it may wait too, or be what the partner is at, and then his answer takes them. An answered one gets
     none, nor does one he sent long ago."""
@@ -277,8 +277,10 @@ async def test_a_message_he_takes_back_gives_the_eyes_to_the_one_before(chats, e
             await seen.inputs_went_out(engine, ids, _now())
         if before == "answered":
             _says(engine, topic, "Done")
-        if before == "over":
+        if before.startswith("over"):
             assert end(engine, turn)
+        if before.endswith("told"):
+            assert ends(turn=turn)
     with engine.begin() as conn:
         wait_here(conn, open_topic(ANA), "in another chat")
         later = wait_here(conn, topic, "second")
@@ -292,6 +294,23 @@ async def test_a_message_he_takes_back_gives_the_eyes_to_the_one_before(chats, e
         assert topic in _standing(engine)
         _says(engine, topic, "About the first")
         assert topic not in _standing(engine)
+
+
+async def test_a_page_is_told_that_the_one_before_is_over(chats, ends, management_http, monkeypatch):  # noqa: F811
+    """MESSAGE-DELIVERY-347: It was read, and its Turn ended without a word while his second waited. He takes that one back: a
+    page that is open knows the first only as it stood before, and would put the eyes on it for good."""
+    from vibe.sse_broker import broker
+
+    engine, topic = chats
+    turn, ids = await _heard(engine, [(topic, "first")])
+    await seen.inputs_went_out(engine, ids, _now())
+    with engine.begin() as conn:
+        later = wait_here(conn, topic, "second")
+    assert end(engine, turn) and not ends(turn=turn) and _eyes(engine, topic) == ("second", "waits")
+    told = []
+    monkeypatch.setattr(broker, "publish", lambda name, row: told.append((name, row.get("text"), row.get("seen_over"))))
+    management_http()("DELETE", f"/api/sessions/{topic}/queue/{shown_id(later['id'])}")
+    assert told == [("message.updated", "first", True), ("queue.updated", None, None)] and topic not in _standing(engine)
 
 
 def test_of_three_that_wait_he_may_take_back_any(chats):
@@ -319,7 +338,7 @@ async def test_his_queue_on_the_page_gives_the_eyes_back_on_every_device(chats, 
     monkeypatch.setattr(broker, "publish", lambda name, row: told.append((name, row.get("text"), row.get("seen_read"), row.get("seen_at", "") > since)))
     assert management_http()("DELETE", f"/api/sessions/{topic}/queue/{shown_id(later['id'])}").get_json() == {"removed": True}
     # As from now on: a page believes the later moment, and the eyes had been on the second one since.
-    assert told == [("queue.updated", None, None, False), ("message.updated", "first", True, True)]
+    assert told == [("message.updated", "first", True, True), ("queue.updated", None, None, False)]
 
 
 def test_in_a_list_they_stand_an_hour_where_nobody_is_at_work(chats):
@@ -475,18 +494,32 @@ async def test_a_reset_leaves_the_eyes_only_on_what_still_waits(chats, ends):
     assert [_eyes(engine, chat) for chat in (ANA, topic, waits)] == [("main", "over"), ("one", "over"), ("waits", "waits")]
 
 
-def test_a_sign_costs_no_message(chats, management_http, caplog):  # noqa: F811
-    """MESSAGE-DELIVERY-347: The record is damaged. The message is taken all the same, and so is taking it back."""
-    engine, topic = chats  # noqa: F811
+@pytest.mark.parametrize("record", ["broken", "null", "[]", "{}"])
+def test_a_sign_costs_no_message(chats, management_http, record):  # noqa: F811
+    """MESSAGE-DELIVERY-347: A damaged record stops no message, no taking back and no page. The next message writes it anew."""
+    engine, topic = chats
+    owner = management_http()
+
+    def damage():
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE runtime_records SET payload_json=? WHERE record_type='seen'", (record,))
+
     with engine.begin() as conn:
-        wait_here(conn, topic, "one")
-        conn.exec_driver_sql("UPDATE runtime_records SET payload_json='broken' WHERE id=?", ("seen:" + topic,))
-        row = wait_here(conn, topic, "two")
-        assert store.retire_queued(conn, ANA, row["id"])
-        row = wait_here(conn, topic, "three")
-    assert management_http()("DELETE", f"/api/sessions/{topic}/queue/{shown_id(row['id'])}").get_json() == {"removed": True}
+        one = wait_here(conn, topic, "one")
+    damage()
+    assert owner("GET", "/api/inbox").status_code == owner("GET", f"/api/sessions/{topic}/queue").status_code == 200 and not _standing(engine)
+    assert owner("DELETE", f"/api/sessions/{topic}/queue/{shown_id(one['id'])}").get_json() == {"removed": True}
+    assert owner("POST", f"/api/sessions/{topic}/messages", payload={"text": "two"}).get_json()["seen_waits"] is True
+    assert _eyes(engine, topic) == ("two", "waits")
+
+
+def test_whatever_goes_wrong_with_it_the_message_is_taken(chats, monkeypatch, caplog):
+    engine, topic = chats  # noqa: F811
+    monkeypatch.setattr(seen_messages, "_hold", lambda *_: 1 / 0)
+    with engine.begin() as conn:
+        row = wait_here(conn, topic, "one")
     with engine.connect() as conn:
-        assert [each["text"] for each in store.list_queued(conn, ANA)] == ["one"]
+        assert [each["id"] for each in store.list_queued(conn, ANA)] == [row["id"]]
     assert "where the eyes stand" in caplog.text
 
 
