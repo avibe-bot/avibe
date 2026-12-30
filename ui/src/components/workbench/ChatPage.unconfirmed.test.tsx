@@ -109,6 +109,7 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       listed: true,
       bots: mocks.bot ? [mocks.bot] : [],
       botForSession: (id: string | null | undefined) => (mocks.bot && id === mocks.bot.session_id ? mocks.bot : undefined),
+      botForHandle: (handle: string | null | undefined) => (mocks.bot && handle === mocks.bot.handle ? mocks.bot : undefined),
     }),
   };
 });
