@@ -1,13 +1,16 @@
 """A stream that closes without an ending is one lost connection, not a provider outage."""
 
 import asyncio
+import json
 
 from aiohttp import web
 import pytest
 
+from core.handlers.model_hub.classification import classify_outcome
+from core.handlers.model_hub.retry import RETRY_DELAYS
 from tests.test_model_hub_l3 import _source
 from tests.test_model_hub_retry_lifecycle import configured_service, gateway_client, loopback_engine
-from tests.test_model_hub_runtime import _RESPONSES_STREAM_FAILURES
+from tests.test_model_hub_runtime import _RESPONSES_STREAM_FAILURES, _STREAM_OUTPUT, _stream_outcome
 from tests.test_model_hub_streamed_overload import ending, event
 
 
@@ -98,3 +101,80 @@ async def test_a_drop_before_output_waits_like_a_lost_connection(tmp_path, backu
         async with gateway_client(service, "codex", models["codex"]) as (_, client, url, headers):
             assert await ask(client, url, headers) == (200, WHOLE)
     assert clock.delays == ([] if backup else [1, 2, 4])
+
+
+@pytest.mark.parametrize("after_text", [False, True])
+@pytest.mark.parametrize("error", [
+    {"type": "overloaded_error", "code": "request_timeout"},
+    {"type": "server_error", "code": "server_error"},
+    {"type": "timeout_error", "code": "request_timeout"},
+], ids=["overload", "server-error", "timeout-error"])
+async def test_a_verdict_of_the_provider_keeps_its_rest(tmp_path, error, after_text):
+    """MH-RETRY-DROP-001: the engine's code beside another class is no lost connection."""
+    service, clock, models = configured_service(tmp_path)
+    calls = 0
+    refused = event({"type": "response.failed", "response": {"status": "failed", "error": {**error, "message": "x"}}})
+
+    async def respond(_request):
+        nonlocal calls
+        calls += 1
+        return stream((TEXT if after_text else CREATED) + refused if calls == 1 else WHOLE)
+
+    async with loopback_engine(tmp_path, service, respond):
+        async with gateway_client(service, "codex", models["codex"]) as (_, client, url, headers):
+            for _ in range(2 if after_text else 1):
+                last = await ask(client, url, headers)
+            assert last == (200, WHOLE)
+    assert calls == 2 and clock.delays == [30]
+
+
+@pytest.mark.parametrize("status,delay", [(408, 1), (503, 30), (504, 30)])
+async def test_a_refusal_with_the_code_follows_its_status(tmp_path, status, delay):
+    """MH-RETRY-DROP-001: an upstream 408 is a lost connection; a 5xx is the server's own account."""
+    service, clock, models = configured_service(tmp_path)
+    calls = 0
+
+    async def respond(_request):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return stream(WHOLE)
+        return web.json_response(
+            {"error": {"type": "server_error", "code": "request_timeout", "message": "x"}}, status=status)
+
+    async with loopback_engine(tmp_path, service, respond):
+        async with gateway_client(service, "codex", models["codex"]) as (_, client, url, headers):
+            assert await ask(client, url, headers) == (200, WHOLE)
+    assert calls == 2 and clock.delays == [delay]
+
+
+def claude(message, kind="api_error"):
+    return b"event: error\ndata: " + json.dumps(
+        {"type": "error", "error": {"type": kind, "message": message}}).encode() + b"\n\n"
+
+
+def chat(message, code="internal_server_error"):
+    return b"data: " + json.dumps(
+        {"error": {"message": message, "type": "server_error", "code": code}}).encode() + b"\n\n"
+
+
+@pytest.mark.parametrize("after_output", [False, True], ids=["before-output", "after-output"])
+@pytest.mark.parametrize("protocol,frame,dropped", [
+    ("anthropic", claude("unexpected EOF"), True),
+    ("anthropic", claude("http2: client connection lost"), True),
+    ("anthropic", claude("stream error: stream ID 357; INTERNAL_ERROR; received from peer"), True),
+    ("openai_chat", chat("unexpected EOF"), True),
+    ("openai_chat", chat("upstream stream closed before any chunk carried finish_reason"), True),
+    # The provider's own words or class are its verdict.
+    ("anthropic", claude("Internal server error"), False),
+    ("anthropic", claude("unexpected EOF", "overloaded_error"), False),
+    ("anthropic", claude("stream error: stream ID 5; ENHANCE_YOUR_CALM; received from peer"), False),
+    ("openai_chat", chat("unexpected EOF", code="server_error"), False),
+])
+async def test_only_the_engines_own_report_is_a_lost_connection(monkeypatch, protocol, frame, dropped, after_output):
+    """MH-RETRY-DROP-001: Claude and Chat streams, by the engine's class and the transport's own words."""
+    outcome = await _stream_outcome(monkeypatch, protocol, [*([_STREAM_OUTPUT[protocol]] if after_output else []), frame])
+    decision = classify_outcome(outcome)
+    assert (outcome.dropped_stream, outcome.stream_started) == (dropped, after_output)
+    assert (decision.reason, decision.retry_delays, decision.write_health) == (
+        ("server_error", RETRY_DELAYS["network"], False) if dropped else ("server_error", None, True))

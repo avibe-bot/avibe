@@ -39,7 +39,6 @@ from core.handlers.model_hub.adapter import (
 from core.anthropic_thread_errors import THREAD_UNSUPPORTED, thread_error_fields
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.classification import (
-    DROPPED_STREAM_CODE,
     UPSTREAM_DIAGNOSTIC_CODES,
     UPSTREAM_MACHINE_ERROR_CODES,
     UPSTREAM_POLICY_CODES,
@@ -89,6 +88,17 @@ _ENGINE_TRANSPORT_FAILURE = re.compile(
     r"http2: (?:client connection lost|server sent GOAWAY)|server closed idle connection|"
     r"no such host|network is unreachable|proxyconnect|x509: certificate signed by unknown authority"
 )
+# Inside a stream the upstream had accepted, the engine names the loss in its generic class and in Go's words, or
+# these two more. The frame is not retained there, so its class, code and message are the evidence.
+_ENGINE_STREAM_CLASSES = frozenset({(("api_error",), ()), (("server_error",), ("internal_server_error",))})
+_ENGINE_STREAM_LOST = re.compile(
+    _ENGINE_TRANSPORT_FAILURE.pattern
+    + r"|^stream error: stream ID \d+; INTERNAL_ERROR; received from peer$"
+    + r"|^upstream stream closed before any chunk carried finish_reason$"
+)
+# For a Responses stream that closed before its terminal, and for an upstream 408, the engine has a code of its own,
+# always beside the type ``server_error``. It is read here only: no diagnostic code that is kept or shown.
+_DROPPED_STREAM_CODE = "request_timeout"
 # This threshold only selects memory or a temporary file; it never rejects or
 # truncates upstream response bytes.
 _PRELUDE_MEMORY_BYTES = 256 * 1024
@@ -2601,8 +2611,6 @@ def _reduce_protocol_observation(
                 observation.error_payload or b"",
                 observation.error_envelope_paths,
             )
-        if DROPPED_STREAM_CODE in observation.error_code_candidates:
-            candidates = (*candidates, DROPPED_STREAM_CODE)
         upstream_detail = (
             bounded_diagnostic_detail(observation.error_message)
             if observation.error_message is not None
@@ -2673,6 +2681,7 @@ def _reduce_protocol_observation(
             recovery_verified=observation.recovery_verified,
             upstream_detail=upstream_detail,
             thread_error_fields=tuple(thread_fields.items()),
+            dropped_stream=_is_dropped_stream(http_status, observation, candidates),
             rejection=_upstream_rejection(
                 http_status,
                 stream_started,
@@ -2694,6 +2703,23 @@ def _reduce_protocol_observation(
         response_correlation_ids=response_correlation_ids,
         usage=observation.usage,
         recovery_verified=observation.recovery_verified,
+    )
+
+
+def _is_dropped_stream(
+    http_status: int | None, observation: ProtocolObservation, codes: tuple[str, ...],
+) -> bool:
+    """Whether the engine itself reports a lost connection, in one of its own shapes.
+
+    Any other class or status (an overload, a 5xx) is a verdict of its own and keeps its rest.
+    """
+
+    if http_status in (200, 408) and _DROPPED_STREAM_CODE in observation.error_code_candidates:
+        return codes == ("server_error",)
+    return (
+        http_status == 200
+        and (observation.error_type_candidates, observation.error_code_candidates) in _ENGINE_STREAM_CLASSES
+        and _ENGINE_STREAM_LOST.search(observation.error_message or "") is not None
     )
 
 
@@ -2795,6 +2821,7 @@ def _outcome(
     served_tier: ServedTier | None = None,
     local_model_unregistered: bool = False,
     engine_auth_unavailable: bool = False,
+    dropped_stream: bool = False,
 ) -> RawCallOutcome:
     return RawCallOutcome(
         kind=kind,
@@ -2818,6 +2845,7 @@ def _outcome(
         served_tier=served_tier,
         local_model_unregistered=local_model_unregistered,
         engine_auth_unavailable=engine_auth_unavailable,
+        dropped_stream=dropped_stream,
     )
 
 
@@ -2899,7 +2927,7 @@ _GOOGLE_THINKING_LEVEL_MESSAGE = re.compile(r"Thinking level ([A-Za-z_]{1,32}) i
 # way (``codexStatusErrorClassification``). A fact of the wire that only ``_upstream_rejection`` reads: no routing rule,
 # no diagnostic code that is kept or shown.
 _FOREIGN_HISTORY_CODES = frozenset({"invalid_encrypted_content", "thinking_signature_invalid"})
-_WIRE_ERROR_CODES = UPSTREAM_DIAGNOSTIC_CODES | _FOREIGN_HISTORY_CODES | {DROPPED_STREAM_CODE}
+_WIRE_ERROR_CODES = UPSTREAM_DIAGNOSTIC_CODES | _FOREIGN_HISTORY_CODES | {_DROPPED_STREAM_CODE}
 
 
 def _upstream_rejection(

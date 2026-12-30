@@ -381,6 +381,8 @@ async def test_upstream_drop_mid_stream_is_not_a_clean_completion(tmp_path, monk
                        "next_request": {key: following[key] for key in ("status", "seconds", "transport_error")}})
     assert "partial" in observed["raw"]
     assert outcome["provenance_outcome"] != "served", outcome
+    # One lost connection never rests the Source, so the next request goes out at once.
+    assert following["status"] == 200 and following["seconds"] < 10, following
     if protocol == "openai_responses":
         # The in-stream shape of an incomplete Codex Responses stream (the
         # astra-style drop) is what Vibey's retry policy keys on.
@@ -396,8 +398,6 @@ async def test_upstream_drop_mid_stream_is_not_a_clean_completion(tmp_path, monk
             },
             "sequence_number": 3,
         }, terminal
-        # One lost connection never rests the Source, so the next request goes out at once.
-        assert following["status"] == 200 and following["seconds"] < 10, following
 
 
 @pytest.mark.parametrize("ending", ["done_marker", "eof", "finish_then_eof"])
@@ -438,7 +438,7 @@ async def test_chat_stream_terminal_depends_on_finish_reason(tmp_path, monkeypat
         assert "[DONE]" not in tail, tail
         assert any("error" in frame for frame in _json_frames(observed["raw"])), tail
         assert outcome["provenance_outcome"] != "served", outcome
-    assert following["status"] == 200, following
+    assert following["status"] == 200 and following["seconds"] < 10, following
 
 
 @pytest.mark.parametrize(("vendor", "encrypted"), [("custom", _ENCRYPTED), ("xai", _XAI_ENCRYPTED)],
