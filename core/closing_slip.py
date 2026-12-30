@@ -336,14 +336,18 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
     The work of the Turn was done by then, and its final is the answer before that place, also across a restart.
     Whatever comes in later is new work.
     """
-    from storage.agent_transcript import INPUT_TYPES
+    from storage.agent_transcript import INPUT_TYPES, _STOP_WAITING_INPUT
     from storage.messages_service import EXCLUDE_CONTEXT_FACTS_SQL
 
     types = ", ".join(f"'{kind}'" for kind in INPUT_TYPES)
     last = conn.execute(sql(
         f"SELECT context_seq, author, author_name, {MESSAGE_TURN_ID_SQL} FROM messages WHERE session_id = :sid AND context_seq IS NOT NULL "
         f"AND type IN ({types}) AND {EXCLUDE_CONTEXT_FACTS_SQL} ORDER BY context_seq DESC LIMIT 1"), {"sid": session_id}).first()
-    return last[0] if last and tuple(last[1:]) == ("harness", NET, turn_id) else None
+    if not last or tuple(last[1:]) != ("harness", NET, turn_id):
+        return None
+    # A steer already belongs to this Turn at acceptance, even before it has a
+    # context position. Like Stop, don't treat the work as done in that gap.
+    return None if conn.scalar(_STOP_WAITING_INPUT, {"tid": turn_id}) is not None else last[0]
 
 
 #: An input of a Turn with what it says of who wrote it, and where.
@@ -444,8 +448,13 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
     gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
+    # A crash or an input arriving during the closing check can leave a private row behind.
+    # Reuse its id, but the new end may concern a different question, room or wait.
     if left := _left_behind(conn, turn_id):
-        return left[0], left[1]
+        if left[1] != line:
+            conn.execute(sql("UPDATE messages SET content_text = :line WHERE id = :id AND context_seq IS NULL"),
+                         {"line": line, "id": left[0]})
+        return left[0], line
     row = messages_service.append(
         conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
         message_type="harness", text=line, metadata={"turn_id": turn_id}, private_topic=True, read_on_insert=True)
@@ -835,12 +844,17 @@ def _before_and_after_the_line(conn: Connection, session_id: str, turn_id: str, 
     """The words behind the line, None where it broke off before its end; those before it, their place, and the Turn they ended.
     Without a line all is silence."""
     from storage import message_deliveries as store
-    from storage.agent_transcript import last_response
+    from storage.agent_transcript import committed_final, last_response
     from storage.session_delegations import turn_took_person_input
 
     line = came_back(conn, session_id, turn_id)
     if line or _left_behind(conn, turn_id):  # Vibey: the same Turn went on for one step, or was about to.
-        before, last = last_response(conn, session_id, before=line), last_response(conn, session_id)
+        if line:
+            before, last = last_response(conn, session_id, before=line), last_response(conn, session_id)
+        else:
+            # A steer can win while the line is being prepared. Use the restart owner's
+            # test for a final: it rules out both queued and already consumed later inputs.
+            before = last = committed_final(conn, session_id, turn_id)
         if not before or before.turn_id != turn_id:
             return "", "", None, turn_id
         ended = line and last.context_seq > line and not last.has_tool_calls and last.stop_reason == "stop"
