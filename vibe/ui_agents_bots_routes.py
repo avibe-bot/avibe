@@ -197,6 +197,7 @@ def bots_list():
 
     from core.bots import BotService, bot_limit_payload
     from core.vibe_agents import VibeAgentStore
+    from core import binding_notice
     from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions
 
@@ -210,6 +211,7 @@ def bots_list():
                 with BotService(store) as service:
                     try:
                         service.ensure_main_bot(authorization_context=context)
+                        binding_notice.deliver_now()  # Owed since before the main chat existed.
                     except Exception as exc:
                         unavailable = ui_server._main_bot_unavailable_code(exc)
                         if unavailable is None:

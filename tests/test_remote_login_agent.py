@@ -22,6 +22,7 @@ from vibe import cli, personal_claims, remote_access, remote_login, remote_login
 
 OWNER = "actual@fixture.test"
 LINK = "https://avibe.bot/connect/ABCD234567"
+DELIVER_NOW = binding_notice.deliver_now
 
 
 @pytest.fixture(autouse=True)
@@ -187,7 +188,7 @@ def test_a_person_at_this_computer_wins_over_a_waiting_link(halves, terminal, se
     alive = [True]
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: alive[0] if pid == os.getpid() else False)
 
-    def ended(_seconds):  # `end_waiting` polls the process; the waiting half ends once the file is gone.
+    def ended(_seconds):  # `end_waiting` polls the process; the waiting half ends once it is withdrawn.
         halves.finish()
         alive[0] = False
 
@@ -197,9 +198,24 @@ def test_a_person_at_this_computer_wins_over_a_waiting_link(halves, terminal, se
 
     # Its claim was declined at avibe.bot, nothing is bound, and nothing of it is left to find.
     assert halves.codes == [1] and halves.peer.decisions[0] == "decline" and not _instance()
-    assert not agent._path().exists() and not service.starts
+    assert agent.waiting() is None and not service.starts
     capsys.readouterr()
-    assert agent.wait() == 1 and "No link is waiting" in capsys.readouterr().err
+    assert agent.wait() == 1 and "Nothing was bound" in capsys.readouterr().err
+
+
+def test_a_cancel_that_did_not_reach_it_never_sounds_like_one(halves, monkeypatch, capsys):
+    """The account confirmed a moment before: the waiting half finishes, whatever was asked meanwhile."""
+    assert agent.start(OWNER) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == os.getpid())
+    monkeypatch.setattr(agent.time, "sleep", lambda _seconds: None)
+
+    assert agent.end_waiting(seconds=0) is False
+    monkeypatch.setattr(agent, "end_waiting", lambda: False)
+    assert agent.cancel() == 1
+
+    said = capsys.readouterr()
+    assert "may still be bound" in said.err and "Nothing was bound" not in said.out + said.err
 
 
 def test_a_link_whose_process_died_is_said_to_be_lost(claim_peer, monkeypatch, capsys):
@@ -271,6 +287,38 @@ def test_the_waiting_half_is_a_process_of_its_own(pairing_host, monkeypatch):
     assert seen["options"].get("start_new_session") or seen["options"].get("creationflags")
 
 
+@pytest.mark.parametrize("home", ["fresh", "relative"])
+def test_the_waiting_half_finds_the_same_home(tmp_path, monkeypatch, home):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AVIBE_HOME", "relative-avibe" if home == "relative" else str(tmp_path / "relative-avibe"))
+    told = tmp_path / "told.json"
+    real = subprocess.Popen
+    monkeypatch.setattr("vibe.launcher_path.get_running_vibe_path", lambda: "/opt/vibe")
+    code = (f"import json, os; open({str(told)!r}, 'w').write(json.dumps([os.getcwd(), os.environ['AVIBE_HOME']])); "
+            f"print(json.dumps({{'url': {LINK!r}}}))")
+    monkeypatch.setattr(subprocess, "Popen", lambda _command, **options: real([sys.executable, "-c", code], **options))
+    assert not paths.get_state_dir().exists()
+
+    assert agent._spawn(OWNER) == {"url": LINK}
+
+    cwd, handed = json.loads(told.read_text())
+    assert os.path.samefile(cwd, paths.get_state_dir()) and os.path.isabs(handed)
+    assert os.path.samefile(handed, tmp_path / "relative-avibe")
+
+
+def test_the_first_opening_of_the_main_chat_brings_the_notice(pairing_host, monkeypatch):
+    from storage.importer import ensure_sqlite_state
+    from vibe import ui_server
+
+    ensure_sqlite_state()
+    binding_notice.owe(host="fixture.avibe.bot", email=OWNER)
+    monkeypatch.setattr(binding_notice, "deliver_now", DELIVER_NOW)
+
+    answer = ui_server.app.test_client().get("/api/sessions/main")
+
+    assert answer.status_code == 200 and not binding_notice._path().exists()
+
+
 def test_the_notice_stands_once_in_the_main_chat(pairing_host, monkeypatch):
     import asyncio
 
@@ -299,4 +347,4 @@ def test_the_notice_stands_once_in_the_main_chat(pairing_host, monkeypatch):
     with get_cached_sqlite_engine().connect() as conn:
         said = [row for row in conn.execute(select(messages.c.content_text, messages.c.native_message_id)) if (row[1] or "").startswith("binding:")]
     assert len(said) == 1 and OWNER in said[0][0] and "fixture.avibe.bot" in said[0][0] and "解除绑定" in said[0][0]
-    assert post() is False and str(paths.get_state_dir()) in str(binding_notice._path())
+    assert post() is False and DELIVER_NOW() is False

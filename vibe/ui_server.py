@@ -13319,6 +13319,7 @@ def _main_bot_conflict(code: str):
 def sessions_main():
     """Return the main Bot's ``ses_main``, creating it on first use (``docs/plans/bots.md`` D9)."""
 
+    from core import binding_notice
     from core.bots import BotError, BotService
     from core.services import sessions as workbench_sessions_service
     from core.vibe_agents import VibeAgentAccessError
@@ -13334,6 +13335,7 @@ def sessions_main():
     try:
         with BotService() as service:
             service.ensure_main_bot(authorization_context=authorization_context)
+        binding_notice.deliver_now()  # Owed since before this chat existed.
         engine = _projects_engine()
         with engine.connect() as conn:
             session = workbench_sessions_service.get_session(

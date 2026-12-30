@@ -63,6 +63,11 @@ TEXT = {
         "at this computer. Ask the user before you make a new one."
     ),
     "cancelled": "Cancelled. Nothing was bound.",
+    "not_ended": (
+        "The link has not ended yet: the account may have confirmed just before, or avibe.bot does\n"
+        "not answer. This computer may still be bound. To hear how it ended:\n"
+        "  vibe remote login --wait"
+    ),
     "too_late": (
         "Too late to cancel: this computer was bound just before. Tell the user. If he does not\n"
         "want that, he can undo it in Devices, under Connection, or by hand in a terminal on this\n"
@@ -131,16 +136,23 @@ def waiting() -> dict | None:
     return None if over or not runtime.pid_alive(saved["pid"]) else saved
 
 
-def end_waiting(seconds: float = 30) -> bool:
-    """Withdraw a waiting link. A person at this computer, a reset and remote access off win over it."""
+def end_waiting(seconds: float = 30) -> bool | None:
+    """Withdraw a waiting link. A person at this computer, a reset and remote access off win over it.
+
+    True when it has ended, False when it still runs after ``seconds`` (the account may have confirmed
+    just before, or avibe.bot does not answer), None when no link was waiting.
+    """
     from vibe import runtime
 
-    saved = waiting()
-    if saved is None:
-        return False
-    _path().unlink(missing_ok=True)
+    saved = _read()
+    if saved.get("state") not in ("waiting", "withdrawn", "starting") or not runtime.pid_alive(saved.get("pid") or 0):
+        return None
+    if saved["state"] == "waiting":
+        _write(**{**saved, "state": "withdrawn"})
     until = time.monotonic() + seconds
-    while runtime.pid_alive(saved["pid"]) and time.monotonic() < until:
+    while runtime.pid_alive(saved["pid"]):
+        if time.monotonic() >= until:
+            return False
         time.sleep(0.2)
     return True
 
@@ -198,10 +210,15 @@ def _spawn(wanted: str) -> dict:
     launcher = get_running_vibe_path()
     if launcher is None:
         return {"state": ENDED, "code": "local_claim_unavailable"}
+    state = paths.get_state_dir()
+    state.mkdir(parents=True, exist_ok=True)  # A fresh computer has none yet.
+    env = dict(os.environ)
+    if env.get(paths.AVIBE_HOME_ENV):
+        env[paths.AVIBE_HOME_ENV] = str(paths.get_vibe_remote_dir())  # A relative one would move with the directory.
     process = subprocess.Popen(
         [launcher, "remote", "login", "--account", wanted, "--carry"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        close_fds=True, cwd=str(paths.get_state_dir()), **isolated_subprocess_kwargs(console=False),
+        close_fds=True, cwd=str(state), env=env, **isolated_subprocess_kwargs(console=False),
     )
     assert process.stdout is not None
     with process.stdout as pipe:
@@ -239,9 +256,10 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
         told.set()
 
     def watch() -> None:
-        # Withdrawn from outside: the file is gone, or another link stands in it.
+        # Withdrawn from outside, or another link stands in the file, or it is gone.
         while not over.wait(tick):
-            if told.is_set() and _read().get("id") != mine:
+            now = _read() if told.is_set() else {"id": mine}
+            if now.get("id") != mine or now.get("state") == "withdrawn":
                 try:
                     claim.cancel()
                 except personal_claims.ClaimError:
@@ -264,6 +282,7 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
             _write(id=mine, **end)
         return 1
     host, email = view["hostname"], view["account"]["email"]
+    # From here on it is bound, also if it was withdrawn a moment too late.
     _write(state="starting", id=mine, pid=os.getpid())
     from core import binding_notice
 
@@ -286,7 +305,7 @@ def wait() -> int:
     while True:
         saved = _read()
         state, pid = saved.get("state"), saved.get("pid")
-        if state in ("waiting", "starting"):
+        if state in ("waiting", "withdrawn", "starting"):
             if isinstance(pid, int) and runtime.pid_alive(pid):
                 time.sleep(1)
                 continue
@@ -307,7 +326,9 @@ def wait() -> int:
 
 def cancel() -> int:
     ended, now = end_waiting(), remote_rebind.read_state()[0]
-    if now == "bound" and ended:
+    if ended is False and now == "unpaired":
+        return _refuse("not_ended")
+    if now == "bound" and ended is not None:
         return _refuse("too_late")
     if now != "unpaired":
         return _standing() or 0

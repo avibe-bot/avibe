@@ -1,14 +1,17 @@
 """One line in the main chat after an Agent outside Avibe had this computer bound.
 
 Nobody at this computer was asked then, so its owner sees at once to whom it belongs and how to
-undo it. The debt is written before Avibe starts and paid when it runs, by whoever comes first:
-the waiting half of the command or the next start of the service. The message id keeps a crash
-between posting and settling from showing it twice.
+undo it. The debt is written before Avibe starts and paid by whoever comes first: the waiting half
+of the command, a start of the service, or the first opening of the main chat, which on a new
+computer does not exist before. It is not created for this: the main partner takes its model over
+at that moment, and before setup there is none. The message id keeps a crash between posting and
+settling from showing it twice.
 """
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from uuid import uuid4
@@ -76,8 +79,19 @@ async def deliver(translate: Callable[..., str]) -> bool:
 
 
 def deliver_now() -> bool:
+    """For callers without a loop of their own to wait in; costs one look at a file when nothing is owed."""
+    if not _path().exists():
+        return False
     from config.v2_config import V2Config
     from vibe.i18n import t
 
-    language = V2Config.load().language
-    return asyncio.run(deliver(lambda key, **values: t(key, language, **values)))
+    def post() -> bool:
+        language = V2Config.load().language
+        return asyncio.run(deliver(lambda key, **values: t(key, language, **values)))
+
+    try:
+        with ThreadPoolExecutor(1) as aside:  # The caller may stand in a running loop.
+            return aside.submit(post).result()
+    except Exception:
+        logger.warning("Could not post the notice about the new binding", exc_info=True)
+        return False

@@ -15040,7 +15040,8 @@ def cmd_remote_start(args):
 def cmd_remote_stop(args):
     from vibe import remote_access, remote_login_agent
 
-    remote_login_agent.end_waiting()
+    if remote_login_agent.end_waiting() is False:
+        print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
     result = remote_access.stop()
     if getattr(args, "json", False):
         _print_cli_payload("remote_stop", **result)
