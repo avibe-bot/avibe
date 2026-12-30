@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 $newHandoff = ${function:New-AvibeUpdateHandoff}
 $startInstaller = ${function:Start-AvibeUpdateInstaller}
 $invokeReceipt = ${function:Invoke-AvibeDrainReceipt}
+$readUpdateText = ${function:Read-AvibeUpdateText}
 
 function Assert-Worker([bool]$condition, [string]$message) {
     if (-not $condition) { throw "Handoff worker: $message" }
@@ -14,12 +15,33 @@ function Assert-Worker([bool]$condition, [string]$message) {
 
 function New-AvibeUpdateHandoff($requestData) {
     $state = & $newHandoff $requestData
+    if ($null -eq $state) {
+        $script:state = @{ Clock = @{ ElapsedMilliseconds = 0 }; Disabled = $false }
+        return $null
+    }
     $state.Clock = @{ ElapsedMilliseconds = 0 }
     $script:state = $state
     return $state
 }
 
+function Get-AvibeUpdateAppData {
+    $script:appDataReads++
+    return $script:appData
+}
+
+function Read-AvibeUpdateText($Path, $MaxBytes) {
+    if ([IO.Path]::GetFileName($Path) -eq 'ticket.json') { $script:ticketReads++ }
+    if ([IO.Path]::GetFileName($Path) -eq 'current-runtime.json') { $script:pointerReads++ }
+    return (& $readUpdateText $Path $MaxBytes)
+}
+
 function Get-Process { param($Id, $ErrorAction) return $script:shell }
+
+function Wait-Process {
+    param($Id, $ErrorAction)
+    $script:shell.HasExited = $true
+    $script:events.Add('shell-exit')
+}
 
 function Invoke-AvibeDrainReceipt($handoff, $operation, [int]$TimeoutMs = 5000) {
     $script:events.Add($operation)
@@ -32,7 +54,10 @@ function Invoke-AvibeDrainReceipt($handoff, $operation, [int]$TimeoutMs = 5000) 
         $handoff.Clock.ElapsedMilliseconds += $TimeoutMs
         return 5
     }
-    if ($script:mode -in @('lost-install', 'lost-install-failure') -and $null -ne $script:installProcess) { return 3 }
+    if ($script:mode -in @('lost-install', 'lost-install-failure', 'pointer-moves') -and $null -ne $script:installProcess) { return 3 }
+    if ($script:mode -eq 'transient-lock' -and $null -eq $script:installProcess) {
+        Assert-Worker ($handoff.Clock.ElapsedMilliseconds -lt 10000) 'ticket lock exhausted the initial lease'
+    }
     if ($script:mode -in @('timeout-retry', 'timeout-exhausted') -and $null -ne $script:installProcess) {
         if (-not $script:timedOut) {
             $script:timedOut = $true
@@ -71,6 +96,10 @@ function Start-AvibeUpdateInstaller($requestData) {
         SafeToRestore = $false; ExitCode = $null
     }
     [IO.File]::Copy($Next, $script:requestData.executable, $true)
+    if ($script:mode -eq 'pointer-moves') {
+        $script:pointer.runtime_id = 'b' * 64
+        [IO.File]::WriteAllText($script:pointerPath, ($script:pointer | ConvertTo-Json))
+    }
     if ($script:mode -eq 'deadline-install') { $script:state.Clock.ElapsedMilliseconds = 899900 }
     return $script:installWait
 }
@@ -97,9 +126,11 @@ function Start-Process {
         if ($script:state.Disabled) {
             Assert-Worker ($publishedTicket.lease_confirmed -ceq $false) 'lost lease still claimed at launch'
             Assert-Worker ($publishedTicket.instance -ceq 'exact-controller' -and
-                $publishedTicket.runtime_id -ceq 'old-runtime') 'fallback lost generation pin'
+                $publishedTicket.runtime_id -ceq $script:runtimeId) 'fallback lost generation pin'
             Assert-Worker ($publishedTicket.runtime_root -ceq $script:ticket.runtime_root -and
                 $publishedTicket.python -ceq $script:ticket.python) 'fallback rewrote exact pointer paths'
+            Assert-Worker ($publishedTicket.owner_pid -eq 12345 -and
+                $publishedTicket.owner_start_token -ceq 'fixture-process-start-token') 'fallback lost owner process pin'
         }
         if ($script:mode -eq 'launch-failure') { throw 'fixture launch failure' }
         $script:events.Add('successor')
@@ -126,16 +157,28 @@ function Start-Sleep {
             if ($script:mode -ne 'unsupported') {
                 $json = if ($script:mode -eq 'invalid-json') { '{invalid' } else { $script:ticket | ConvertTo-Json }
                 [IO.File]::WriteAllText((Join-Path $script:handoffDir 'ticket.json'), $json)
+                if ($script:mode -in @('transient-lock', 'lock-after-exit', 'persistent-lock')) {
+                    $script:ticketLock = [IO.File]::Open((Join-Path $script:handoffDir 'ticket.json'),
+                        [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                }
                 if ($script:mode -in @('stale-ack', 'stale-finished')) {
                     $marker = if ($script:mode -eq 'stale-ack') { 'ack' } else { 'finished' }
                     [IO.File]::WriteAllText((Join-Path $script:handoffDir $marker), '')
                 }
             }
             $script:published = $true
-        } else {
+        } elseif ($script:mode -ne 'transient-lock' -or $script:state.Clock.ElapsedMilliseconds -ge 6000) {
             $script:shell.HasExited = $true
             $script:events.Add('shell-exit')
         }
+        if ($script:mode -eq 'transient-lock' -and $script:state.Clock.ElapsedMilliseconds -ge 4000 -and
+            $null -ne $script:ticketLock) {
+            $script:ticketLock.Dispose()
+            $script:ticketLock = $null
+        }
+    } elseif ($script:mode -eq 'lock-after-exit' -and $null -ne $script:ticketLock) {
+        $script:ticketLock.Dispose()
+        $script:ticketLock = $null
     } elseif ($null -ne $script:installWait -and -not $script:installWait.Pending.IsCompleted) {
         $script:installerTicks++
         # Parent completion is deliberately earlier than descendant completion.
@@ -159,27 +202,38 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
                     'lost-install', 'lost-install-failure', 'deadline-install', 'ack-missing',
                     'stale-ack', 'stale-finished', 'wrong-target', 'invalid-json', 'refused-before',
                     'unsupported-2', 'unsupported-4', 'first-timeout', 'timeout-retry', 'timeout-exhausted',
-                    'successor-exited', 'marker-and-exit', 'launch-failure', 'identity-only', 'invalid-lease-flag', 'wrong-selector')) {
+                    'successor-exited', 'marker-and-exit', 'launch-failure', 'identity-only', 'invalid-lease-flag', 'wrong-selector',
+                    'transient-lock', 'lock-after-exit', 'persistent-lock', 'peer-no-handoff',
+                    'pointer-id', 'pointer-root', 'pointer-python', 'pointer-raw', 'pointer-schema', 'pointer-type',
+                    'marker-missing', 'marker-directory', 'python-outside', 'runtime-junction', 'pointer-moves')) {
     $script:mode = $mode
     $case = Join-Path $Root "handoff-$mode"
     $directory = Join-Path $case 'installation space 中文'
     $staging = Join-Path $case 'staging'
-    $script:handoffDir = Join-Path $case "private-handoff-$mode"
-    foreach ($path in @($directory, $staging, $script:handoffDir)) {
+    $script:appData = Join-Path $case 'app-local-data'
+    $script:handoffDir = Join-Path (Join-Path $script:appData 'update-handoff') "private-handoff-$mode"
+    $runtimeRoot = Join-Path $case 'runtime'
+    $script:privatePython = Join-Path $runtimeRoot 'python.exe'
+    $script:runtimeId = 'a' * 64
+    foreach ($path in @($directory, $staging, $script:handoffDir, $runtimeRoot)) {
         [IO.Directory]::CreateDirectory($path) | Out-Null
     }
+    [IO.File]::Copy($Old, $script:privatePython)
+    $runtimeMarker = Join-Path $runtimeRoot '.avibe-runtime.json'
+    [IO.File]::WriteAllText($runtimeMarker, '{}')
     $script:requestData = [pscustomobject]@{
         directory = $directory; staging = $staging; executable = (Join-Path $directory 'app.exe')
         installer = $Installer; version = '3.1.2'; pid = 2147483647; handoff = $script:handoffDir
     }
     [IO.File]::Copy($Old, $script:requestData.executable)
     $script:ticket = [pscustomobject]@{
-        token = 'install-token'; instance = 'exact-controller'; runtime_id = 'old-runtime'
-        home = $case; python = $Old; runtime_root = $case
+        token = 'install-token'; instance = 'exact-controller'; runtime_id = $script:runtimeId
+        home = $case; python = $script:privatePython; runtime_root = $runtimeRoot
         worker_holder = 'worker-holder'; successor_holder = 'successor-holder'
         target_version = '3.1.2'; target_executable = $script:requestData.executable
         lease_confirmed = ($mode -ne 'identity-only')
         selector = [IO.Path]::GetFileName($script:handoffDir)
+        owner_pid = 12345; owner_start_token = 'fixture-process-start-token'
     }
     if ($mode -eq 'lost-install') {
         $script:ticket.runtime_root = '\\?\' + $script:ticket.runtime_root
@@ -188,6 +242,36 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
     if ($mode -eq 'wrong-target') { $script:ticket.target_executable = $Next }
     if ($mode -eq 'invalid-lease-flag') { $script:ticket.lease_confirmed = 'false' }
     if ($mode -eq 'wrong-selector') { $script:ticket.selector = 'different-install' }
+    if ($mode -eq 'python-outside') { $script:ticket.python = $Next }
+    if ($mode -eq 'runtime-junction') {
+        $runtimeLink = Join-Path $case 'runtime-link'
+        cmd /c mklink /J "$runtimeLink" "$runtimeRoot" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Fixture Runtime junction creation failed' }
+        $script:ticket.runtime_root = $runtimeLink
+        $script:ticket.python = Join-Path $runtimeLink 'python.exe'
+    }
+    $script:pointer = [pscustomobject]@{
+        schema_version = 1; runtime_version = '3.1.1'; runtime_id = $script:runtimeId
+        runtime_root = $script:ticket.runtime_root; python = $script:ticket.python
+        node = (Join-Path $runtimeRoot 'node.exe'); npm_cli = (Join-Path $runtimeRoot 'npm-cli.js')
+        backends_root = (Join-Path $script:appData 'backends'); updated_at = 'fixture'
+    }
+    if ($mode -eq 'pointer-id') { $script:pointer.runtime_id = 'b' * 64 }
+    if ($mode -eq 'pointer-root') { $script:pointer.runtime_root = $case }
+    if ($mode -eq 'pointer-python') { $script:pointer.python = $Next }
+    if ($mode -eq 'pointer-raw') { $script:pointer.runtime_root = '\\?\' + $script:pointer.runtime_root }
+    if ($mode -eq 'pointer-schema') { $script:pointer.schema_version = 2 }
+    if ($mode -eq 'pointer-type') { $script:pointer.python = 12 }
+    if ($mode -in @('marker-missing', 'marker-directory')) { [IO.File]::Delete($runtimeMarker) }
+    if ($mode -eq 'marker-directory') { [IO.Directory]::CreateDirectory($runtimeMarker) | Out-Null }
+    $script:pointerPath = Join-Path $script:appData 'current-runtime.json'
+    [IO.File]::WriteAllText($script:pointerPath, ($script:pointer | ConvertTo-Json))
+    if ($mode -eq 'pointer-id') {
+        $decoy = ($script:pointer | ConvertTo-Json) | ConvertFrom-Json
+        $decoy.runtime_id = $script:runtimeId
+        [IO.File]::WriteAllText((Join-Path $case 'current-runtime.json'), ($decoy | ConvertTo-Json))
+    }
+    if ($mode -eq 'peer-no-handoff') { $script:requestData.PSObject.Properties.Remove('handoff') }
     $script:events = [Collections.Generic.List[string]]::new()
     $script:shell = [pscustomobject]@{ HasExited = $false }
     $script:installProcess = $null
@@ -199,12 +283,20 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
     $script:retried = $false
     $script:successor = $null
     $script:launchedAt = 0
+    $script:ticketLock = $null
+    $script:ticketReads = 0
+    $script:pointerReads = 0
+    $script:appDataReads = 0
     $failed = $false
-    try { Invoke-AvibeReplacement $script:requestData } catch { $failed = $true }
+    try { Invoke-AvibeReplacement $script:requestData } catch { $failed = $true } finally {
+        if ($null -ne $script:ticketLock) { $script:ticketLock.Dispose() }
+    }
     $expectedFailure = $mode -in @('installer-failure', 'lost-install-failure', 'launch-failure')
     Assert-Worker ($failed -eq $expectedFailure) "unexpected result for $mode"
     Assert-Worker ($script:events.IndexOf('shell-exit') -lt $script:events.IndexOf('install')) 'shell ordering'
-    if ($mode -in @('unsupported', 'invalid-json', 'invalid-lease-flag', 'stale-ack', 'stale-finished', 'wrong-target', 'wrong-selector')) {
+    if ($mode -in @('unsupported', 'invalid-json', 'invalid-lease-flag', 'stale-ack', 'stale-finished', 'wrong-target', 'wrong-selector',
+                    'persistent-lock', 'peer-no-handoff', 'pointer-id', 'pointer-root', 'pointer-python', 'pointer-raw',
+                    'pointer-schema', 'pointer-type', 'marker-missing', 'marker-directory', 'python-outside', 'runtime-junction')) {
         Assert-Worker (-not $script:events.Contains('renew') -and -not $script:events.Contains('abort')) 'unsupported claimed receipt'
         Assert-Worker ($script:events.Contains('plain-launch')) 'unsupported changed launch behavior'
     } elseif ($mode -eq 'identity-only') {
@@ -212,7 +304,8 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
         Assert-Worker ($script:events.Contains('successor') -and -not $script:events.Contains('plain-launch')) 'identity-only pin not delivered'
         Assert-Worker (($script:state.Clock.ElapsedMilliseconds - $script:launchedAt) -eq 0) 'identity-only launch waited for fence'
         Assert-Worker ([IO.File]::Exists((Join-Path $script:handoffDir 'ticket.json'))) 'identity-only ticket removed before child read'
-    } elseif ($mode -in @('success', 'transfer-before-ack', 'finished', 'timeout-retry', 'marker-and-exit')) {
+    } elseif ($mode -in @('success', 'transfer-before-ack', 'finished', 'timeout-retry', 'marker-and-exit',
+                          'transient-lock', 'lock-after-exit')) {
         $marker = if ($mode -eq 'finished') { 'finished' } else { 'ack' }
         Assert-Worker ($script:events.Contains($marker)) 'missing completion marker'
         Assert-Worker (-not [IO.Directory]::Exists($script:handoffDir)) 'completed ticket directory retained'
@@ -258,6 +351,15 @@ foreach ($mode in @('success', 'unsupported', 'transfer-before-ack', 'finished',
     if ($mode -in @('refused-before', 'unsupported-2', 'unsupported-4', 'first-timeout')) {
         Assert-Worker (@($script:events | Where-Object { $_ -eq 'renew' }).Count -eq 1) 'retried without a confirmed lease'
     }
+    if ($mode -eq 'transient-lock') {
+        Assert-Worker ($script:ticketReads -ge 4 -and
+            $script:events.IndexOf('renew') -lt $script:events.IndexOf('shell-exit')) 'transient lock discarded live-shell lease'
+    }
+    if ($mode -eq 'lock-after-exit') { Assert-Worker ($script:ticketReads -ge 3) 'post-exit IO was not retried' }
+    if ($mode -eq 'persistent-lock') { Assert-Worker ($script:state.Clock.ElapsedMilliseconds -le 4000) 'post-exit IO retry unbounded' }
+    if ($mode -eq 'invalid-json') { Assert-Worker ($script:ticketReads -eq 1) 'completed malformed JSON retried' }
+    if ($mode -eq 'peer-no-handoff') { Assert-Worker ($script:appDataReads -eq 0) 'ordinary peer consulted handoff state' }
+    if ($mode -eq 'pointer-moves') { Assert-Worker ($script:pointerReads -eq 1) 'moving pointer changed frozen lease authority' }
     if ($script:state.Disabled) {
         $log = Join-Path $script:handoffDir 'worker.log'
         Assert-Worker ([IO.File]::ReadAllText($log).Contains('drain not confirmed')) 'fallback did not log unconfirmed'
@@ -272,11 +374,11 @@ try {
     $info = New-AvibeDrainStartInfo $script:ticket 'renew'
     Assert-Worker (-not $info.UseShellExecute) 'receipt uses shell execution'
     Assert-Worker (-not $info.EnvironmentVariables.ContainsKey('AVIBE_WORKER_TEST_UNTRUSTED')) 'ambient environment leaked'
-    Assert-Worker ($info.FileName -ceq $Old) 'wrong Python launcher'
-    Assert-Worker ($info.Arguments -ceq '"-I" "-B" "-m" "vibe" "__desktop-update-drain" "renew" "install-token" "old-runtime" "worker-holder" "exact-controller"') 'receipt argv mismatch'
+    Assert-Worker ($info.FileName -ceq $script:privatePython) 'wrong Python launcher'
+    Assert-Worker ($info.Arguments -ceq ('"-I" "-B" "-m" "vibe" "__desktop-update-drain" "renew" "install-token" "old-runtime" "worker-holder" "exact-controller"'.Replace('old-runtime', $script:runtimeId))) 'receipt argv mismatch'
     foreach ($pair in @(
         @('AVIBE_HOME', $script:ticket.home), @('AVIBE_DESKTOP_MANAGED_RUNTIME', '1'),
-        @('AVIBE_DESKTOP_RUNTIME_ID', 'old-runtime'), @('AVIBE_DESKTOP_RUNTIME_ROOT', $script:ticket.runtime_root),
+        @('AVIBE_DESKTOP_RUNTIME_ID', $script:runtimeId), @('AVIBE_DESKTOP_RUNTIME_ROOT', $script:ticket.runtime_root),
         @('AVIBE_DESKTOP_SHELL', '1')
     )) {
         Assert-Worker ($info.EnvironmentVariables[$pair[0]] -ceq $pair[1]) "wrong environment: $($pair[0])"
@@ -325,10 +427,10 @@ public class HandoffReceipt {
     public static int Main(string[] args) {
         if (args.Length != 10 || args[0] != "-I" || args[1] != "-B" ||
             args[2] != "-m" || args[3] != "vibe" || args[4] != "__desktop-update-drain" ||
-            args[6] != "install-token" || args[7] != "old-runtime" || args[9] != "exact-controller") return 10;
+            args[6] != "install-token" || args[7] != new string('a', 64) || args[9] != "exact-controller") return 10;
         if (Environment.GetEnvironmentVariable("AVIBE_DESKTOP_SHELL") != "1" ||
             Environment.GetEnvironmentVariable("AVIBE_DESKTOP_MANAGED_RUNTIME") != "1" ||
-            Environment.GetEnvironmentVariable("AVIBE_DESKTOP_RUNTIME_ID") != "old-runtime") return 11;
+            Environment.GetEnvironmentVariable("AVIBE_DESKTOP_RUNTIME_ID") != new string('a', 64)) return 11;
         if (args[8] == "slow") System.Threading.Thread.Sleep(60000);
         return args[5] == "renew" ? 0 : 2;
     }

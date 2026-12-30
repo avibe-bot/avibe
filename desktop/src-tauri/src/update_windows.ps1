@@ -209,6 +209,11 @@ function Test-AvibeRollbackTree(
 
 # The signed shell creates a fresh private directory per install. Never reuse a
 # ticket or infer ownership from a PID, a public HTTP endpoint, or a missing ack.
+function Get-AvibeUpdateAppData {
+    # Same Windows known folder and bundle identifier as Tauri app_local_data_dir.
+    return Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'bot.avibe.desktop'
+}
+
 function New-AvibeUpdateHandoff($requestData) {
     if (-not $requestData.PSObject.Properties['handoff'] -or
         [string]::IsNullOrEmpty([string]$requestData.handoff)) { return $null }
@@ -216,20 +221,100 @@ function New-AvibeUpdateHandoff($requestData) {
     if (-not [IO.Path]::IsPathRooted($directory) -or -not (Test-AvibeRealDirectory $directory)) {
         throw 'Invalid update handoff directory'
     }
+    $appData = Get-AvibeUpdateAppData
+    $root = Join-Path $appData 'update-handoff'
+    if (-not (Test-AvibeRealDirectory $appData) -or -not (Test-AvibeRealDirectory $root) -or
+        [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($directory)) -ine [IO.Path]::GetFullPath($root)) {
+        throw 'Update handoff is outside the app-local-data directory'
+    }
     return @{
         Directory = $directory; Ticket = $null; TicketJson = $null; Clock = [Diagnostics.Stopwatch]::StartNew()
+        AppData = $appData; TicketReadPending = $false
         NextRenew = 0; SuccessorStarted = $false; Acknowledged = $false; Finished = $false
         Disabled = $false; ReleaseAttempted = $false; LeaseUntil = 0; ValidTicket = $false
         Successor = $null; AckUntil = 0
     }
 }
 
+function Read-AvibeUpdateText([string]$Path, [int]$MaxBytes) {
+    if (-not (Test-AvibeRealFile $Path)) { throw 'Update metadata must be a regular non-reparse file' }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($stream.Length -gt $MaxBytes) { throw 'Update metadata exceeds size limit' }
+        $reader = [IO.StreamReader]::new($stream)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
+function Assert-AvibeUpdatePointer($handoff, $ticket) {
+    # Match Rust's Ticket::read and trampoline pointer usability at acceptance.
+    # Do not derive this path from ticket.home or ticket.runtime_root.
+    $pointer = (Read-AvibeUpdateText (Join-Path $handoff.AppData 'current-runtime.json') 65536) | ConvertFrom-Json
+    if (($pointer.schema_version -isnot [int] -and $pointer.schema_version -isnot [long]) -or
+        $pointer.schema_version -ne 1) { throw 'Invalid Runtime pointer schema' }
+    foreach ($name in @('runtime_version', 'runtime_id', 'runtime_root', 'python', 'node', 'npm_cli', 'backends_root', 'updated_at')) {
+        if ($pointer.$name -isnot [string]) { throw 'Invalid Runtime pointer field' }
+    }
+    if ($pointer.runtime_id -cnotmatch '^[0-9a-f]{64}$' -or
+        [string]::IsNullOrWhiteSpace($pointer.runtime_version) -or $pointer.runtime_version -match '[\r\n"\\]') {
+        throw 'Invalid Runtime pointer identity'
+    }
+    # Compare the original strings, before stripping verbatim prefixes for
+    # Win32 calls. Identity-only fallback must republish those original paths.
+    foreach ($name in @('runtime_id', 'runtime_root', 'python')) {
+        if (-not [string]::Equals($ticket.$name, $pointer.$name, [StringComparison]::Ordinal)) {
+            throw 'Update ticket does not match the current Runtime pointer'
+        }
+    }
+    $paths = @('runtime_root', 'python', 'node', 'npm_cli', 'backends_root')
+    if ($null -ne $pointer.app_bundle_dir) { $paths += 'app_bundle_dir' }
+    foreach ($name in $paths) {
+        if ($pointer.$name -isnot [string] -or $pointer.$name -match '[\x00\r\n"%&|<>^!]') {
+            throw 'Invalid Runtime pointer path'
+        }
+        $path = ConvertFrom-AvibeVerbatimPath $pointer.$name
+        if ($path -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+            throw 'Runtime pointer path must be absolute'
+        }
+    }
+    $runtimeRoot = [IO.Path]::GetFullPath((ConvertFrom-AvibeVerbatimPath $pointer.runtime_root)).TrimEnd('\')
+    $python = [IO.Path]::GetFullPath((ConvertFrom-AvibeVerbatimPath $pointer.python))
+    if (-not (Test-AvibeRealDirectory $runtimeRoot) -or
+        -not (Test-AvibeRealFile (Join-Path $runtimeRoot '.avibe-runtime.json')) -or
+        -not $python.StartsWith($runtimeRoot + '\', [StringComparison]::Ordinal) -or
+        -not (Test-AvibeRealFile $python)) { throw 'Runtime pointer is not usable' }
+    # Reject junctions/symlinks between the trusted root and the launcher too.
+    $parent = [IO.Path]::GetDirectoryName($python)
+    while ($parent -ine $runtimeRoot) {
+        if (-not (Test-AvibeRealDirectory $parent)) { throw 'Runtime launcher traverses a reparse directory' }
+        $parent = [IO.Path]::GetDirectoryName($parent)
+    }
+}
+
 function Read-AvibeUpdateTicket($handoff, $requestData) {
     if ($null -eq $handoff -or $null -ne $handoff.Ticket) { return }
+    $handoff.TicketReadPending = $false
+    try {
+        Read-AvibeUpdateTicketOnce $handoff $requestData
+    } catch {
+        # .NET invocation exceptions wrap IOExceptions on Windows PowerShell.
+        # Only unsuccessful IO is retryable; parsed malformed content is final.
+        $exception = $_.Exception
+        while ($null -ne $exception) {
+            if ($exception -is [IO.IOException] -and $exception -isnot [IO.PathTooLongException]) {
+                $handoff.TicketReadPending = $true
+                return
+            }
+            $exception = $exception.InnerException
+        }
+        throw
+    }
+}
+
+function Read-AvibeUpdateTicketOnce($handoff, $requestData) {
     $path = Join-Path $handoff.Directory 'ticket.json'
     if (-not [IO.File]::Exists($path)) { return }
-    if (-not (Test-AvibeRealFile $path)) { throw 'Invalid update handoff ticket' }
-    $ticketJson = [IO.File]::ReadAllText($path)
+    $ticketJson = Read-AvibeUpdateText $path 16384
     $ticket = $ticketJson | ConvertFrom-Json
     if (-not $ticket.PSObject.Properties['lease_confirmed'] -or
         $ticket.lease_confirmed -isnot [bool]) { throw 'Invalid update handoff lease flag' }
@@ -239,6 +324,9 @@ function Read-AvibeUpdateTicket($handoff, $requestData) {
             $ticket.$name -isnot [string] -or [string]::IsNullOrWhiteSpace($ticket.$name) -or
             $ticket.$name -match '[\x00-\x1f"]') { throw 'Invalid update handoff field' }
     }
+    Assert-AvibeUpdatePointer $handoff $ticket
+    # Freeze this accepted launcher for later IPC; Ready/adoption may republish
+    # the pointer while the worker still needs to release its exact old holder.
     foreach ($name in @('home', 'python', 'runtime_root', 'target_executable')) {
         $ticket.$name = ConvertFrom-AvibeVerbatimPath $ticket.$name
         if (-not [IO.Path]::IsPathRooted($ticket.$name)) { throw 'Update handoff path must be absolute' }
@@ -470,9 +558,15 @@ function Wait-AvibeUpdateSuccessor($handoff, $requestData) {
 }
 
 function Wait-AvibeUpdateProcess($process, $handoff, $requestData) {
+    $exitedAt = $null
     while ($true) {
+        $exited = $null -eq $process -or $process.HasExited
+        if ($exited -and $null -eq $exitedAt -and $null -ne $handoff) {
+            $exitedAt = $handoff.Clock.ElapsedMilliseconds
+        }
         Update-AvibeHandoff $handoff $requestData
-        if ($null -eq $process -or $process.HasExited) { return }
+        if ($exited -and ($null -eq $handoff -or $handoff.Disabled -or -not $handoff.TicketReadPending -or
+            $handoff.Clock.ElapsedMilliseconds -ge $exitedAt + 2000)) { return }
         Start-Sleep -Milliseconds 100
     }
 }
