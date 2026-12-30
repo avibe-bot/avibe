@@ -41,7 +41,7 @@ def read_definition_revision(conn: Connection, kind: str) -> int | None:
         row = conn.exec_driver_sql(_DEFINITION_REVISION_SQL, (kind,)).first()
     except OperationalError:
         return None
-    if row is None or int(row[0] or 0) != 3:
+    if row is None or int(row[0] or 0) != 4:
         return None
     return int(row[1] or 0)
 

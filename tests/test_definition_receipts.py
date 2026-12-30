@@ -262,14 +262,24 @@ def test_migration_0161_upgrade_downgrade_reupgrade_round_trip(tmp_path):
     migrations.run_migrations(db_path, revision="20261230_0161")
     with sqlite3.connect(db_path) as con:
         trgs = {r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'definition_revisions_*'")}
-        assert trgs == {"definition_revisions_insert", "definition_revisions_update", "definition_revisions_delete"}
+        assert trgs == {
+            "definition_revisions_replace",
+            "definition_revisions_insert",
+            "definition_revisions_update",
+            "definition_revisions_delete",
+        }
     command.downgrade(migrations.alembic_config(db_path), "20261229_0160")
     with sqlite3.connect(db_path) as con:
         assert con.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'definition_revisions*'").fetchall() == []
     migrations.run_migrations(db_path, revision="20261230_0161")
     with sqlite3.connect(db_path) as con:
         trgs = {r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'definition_revisions_*'")}
-        assert trgs == {"definition_revisions_insert", "definition_revisions_update", "definition_revisions_delete"}
+        assert trgs == {
+            "definition_revisions_replace",
+            "definition_revisions_insert",
+            "definition_revisions_update",
+            "definition_revisions_delete",
+        }
 
     # Mutating any trigger body or table shape must be rejected by migration_policy.
     source = mig.read_text()

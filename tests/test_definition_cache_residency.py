@@ -320,3 +320,57 @@ def test_partial_key_compare_does_not_advance_revision_past_sibling_edit(monkeyp
     finally:
         store.sqlite_backend.close()
         writer.close()
+
+
+def test_insert_or_replace_invalidates_replaced_resident_kind_under_default_sqlite():
+    """External INSERT OR REPLACE with default recursive_triggers=OFF must bump the replaced kind."""
+    watch_store = ManagedWatchStore()
+    task_store = ScheduledTaskStore()
+    try:
+        watch = watch_store.add_watch(
+            name="W", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        watch_store.load()
+        task_store.load()
+        db_path = watch_store.sqlite_backend.db_path
+        # Case 1: external INSERT OR REPLACE turns a resident watch into a retired row.
+        with sqlite3.connect(db_path) as raw:
+            assert raw.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+            row = dict(zip(
+                [col[0] for col in raw.execute("SELECT * FROM run_definitions WHERE id = ?", (watch.id,)).description],
+                raw.execute("SELECT * FROM run_definitions WHERE id = ?", (watch.id,)).fetchone(),
+            ))
+            row["retired_at"] = "2026-12-30T00:00:05Z"
+            cols = ", ".join(row.keys())
+            placeholders = ", ".join("?" for _ in row)
+            raw.execute(f"INSERT OR REPLACE INTO run_definitions ({cols}) VALUES ({placeholders})", tuple(row.values()))
+        raw.close()
+        assert watch_store.maybe_reload() is True
+        assert watch_store.list_watches() == []
+
+        # Case 2: external INSERT OR REPLACE turns a resident watch into a resident scheduled task.
+        watch2 = watch_store.add_watch(
+            name="W2", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        watch_store.load()
+        task_store.load()
+        with sqlite3.connect(db_path) as raw:
+            row2 = dict(zip(
+                [col[0] for col in raw.execute("SELECT * FROM run_definitions WHERE id = ?", (watch2.id,)).description],
+                raw.execute("SELECT * FROM run_definitions WHERE id = ?", (watch2.id,)).fetchone(),
+            ))
+            row2["definition_type"] = "scheduled"
+            cols = ", ".join(row2.keys())
+            placeholders = ", ".join("?" for _ in row2)
+            raw.execute(f"INSERT OR REPLACE INTO run_definitions ({cols}) VALUES ({placeholders})", tuple(row2.values()))
+        raw.close()
+        assert watch_store.maybe_reload() is True
+        assert watch_store.list_watches() == []
+        assert task_store.maybe_reload() is True
+    finally:
+        watch_store.sqlite_backend.close()
+        task_store.sqlite_backend.close()
