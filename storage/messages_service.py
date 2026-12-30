@@ -2690,8 +2690,20 @@ def session_unread_summary(
 
     # Check this Session once in the masked snapshot. An unrestricted reader
     # can see legacy orphans, but restricted reads require a matching Session.
+    from storage.agent_session_rows import (
+        BOT_SESSION_METADATA_VALUE,
+        MAIN_SESSION_METADATA_KEY,
+        decode_metadata_object,
+        is_bot_session,
+        is_bot_session_id,
+    )
+
     readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots, topics)
-    lookup = select(agent_sessions.c.status, agent_sessions.c.visibility).where(agent_sessions.c.id == session_id)
+    lookup = select(
+        agent_sessions.c.status,
+        agent_sessions.c.visibility,
+        agent_sessions.c.metadata_json,
+    ).where(agent_sessions.c.id == session_id)
     if readable_sessions is not None:
         lookup = lookup.where(readable_sessions)
     session = conn.execute(lookup).one_or_none()
@@ -2700,6 +2712,13 @@ def session_unread_summary(
             return empty
     elif session.status == "archived" or session.visibility not in _visibilities(topics):
         return empty
+
+    only_session_is_bot = is_bot_session_id(session_id) or (
+        session is not None
+        and decode_metadata_object(session.metadata_json).get(MAIN_SESSION_METADATA_KEY)
+        == BOT_SESSION_METADATA_VALUE
+        and is_bot_session(conn, session_id)
+    )
 
     base_filters = [
         messages.c.session_id == session_id,
@@ -2712,7 +2731,7 @@ def session_unread_summary(
     first_key: tuple[str, str] | None = None
     first_id: str | None = None
 
-    for predicate in unread_message_predicates(session_id):
+    for predicate in unread_message_predicates(session_id, only_session_is_bot=only_session_is_bot):
         count = int(
             conn.execute(
                 select(func.count()).select_from(messages).where(*base_filters, predicate)

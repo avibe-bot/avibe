@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Mapping
 
-from sqlalchemy import Connection, and_, case, func, or_, select, update
+from sqlalchemy import Connection, and_, case, func, or_, select, text as sql_text, update
 from sqlalchemy.exc import OperationalError
 
 from config import paths
@@ -335,6 +335,10 @@ def is_bot_session_id(session_id: Any) -> bool:
     return str(session_id or "").startswith(BOT_SESSION_ID_PREFIX)
 
 
+PROMOTED_BOTS_GEN_KEY = "bots.promoted.gen"
+_PROMOTED_GEN_SQL = (
+    f"SELECT value_json FROM state_meta WHERE key = '{PROMOTED_BOTS_GEN_KEY}' LIMIT 1"
+)
 _PROMOTED_BINDINGS_SQL = (
     "SELECT json_extract(metadata_json, '$.bot.session_id'), json_extract(metadata_json, '$.bot.handle') "
     "FROM agents "
@@ -344,11 +348,29 @@ _PROMOTED_BINDINGS_SQL = (
 _PROBE_UNAVAILABLE = object()
 
 
-class _PromotedBotProbe:
-    """Lightweight read-only sqlite3 handle tracking promoted-chat Bot ``session_id -> handle`` via PRAGMA data_version.
+def bump_promoted_bots_gen(conn: Connection) -> None:
+    """Advance the cross-process promoted-Bot generation marker inside the caller's write transaction."""
+    try:
+        conn.execute(
+            sql_text(
+                "INSERT INTO state_meta (key, value_json, updated_at) VALUES (:key, '1', :now) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value_json = CAST(COALESCE(NULLIF(value_json, ''), '0') AS INTEGER) + 1, "
+                "updated_at = excluded.updated_at"
+            ),
+            {"key": PROMOTED_BOTS_GEN_KEY, "now": utc_now_iso()},
+        )
+    except OperationalError:
+        # Minimal unit-test schemas without state_meta stay compatible.
+        pass
 
-    Keeps hot-path checks (``before_request``, activity batching, ``ses_*`` explicit-binding checks) off the
-    SQLAlchemy pool and ``before_cursor_execute`` hooks while guaranteeing cross-process freshness on every commit.
+
+class _PromotedBotProbe:
+    """Lightweight read-only sqlite3 handle tracking promoted-chat Bot ``session_id -> handle``.
+
+    On ``PRAGMA data_version`` advance, does a single primary-key lookup on
+    ``state_meta['bots.promoted.gen']`` and only re-reads ``agents`` when a promotion
+    or demotion actually bumped that marker — never on ordinary message or turn commits.
     """
 
     def __init__(
@@ -357,15 +379,29 @@ class _PromotedBotProbe:
         inode: tuple[int, int],
         raw_conn: sqlite3.Connection,
         version: int,
+        promoted_gen: str | None,
         bindings: dict[str, str],
     ):
         self.path = path
         self.inode = inode
         self.raw_conn = raw_conn
         self.data_version = version
+        self.promoted_gen = promoted_gen
         self.bindings = bindings
         self._lock = Lock()
         self._closed = False
+
+    @staticmethod
+    def _read_gen(raw_conn: sqlite3.Connection) -> tuple[bool, str | None]:
+        try:
+            row = raw_conn.execute(_PROMOTED_GEN_SQL).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return False, None
+            raise
+        if row is None or row[0] is None:
+            return True, None
+        return True, str(row[0])
 
     @classmethod
     def open(cls, path: Path) -> "_PromotedBotProbe | None":
@@ -389,8 +425,9 @@ class _PromotedBotProbe:
                 raw_conn.close()
                 return None
             version = int(ver_row[0])
+            _, promoted_gen = cls._read_gen(raw_conn)
             bindings = cls._read_bindings(raw_conn)
-            return cls(path, inode, raw_conn, version, bindings)
+            return cls(path, inode, raw_conn, version, promoted_gen, bindings)
         except sqlite3.Error:
             try:
                 raw_conn.close()
@@ -430,7 +467,10 @@ class _PromotedBotProbe:
                     return _PROBE_UNAVAILABLE
                 version = int(ver_row[0])
                 if version != self.data_version:
-                    self.bindings = self._read_bindings(self.raw_conn)
+                    has_gen_table, gen = self._read_gen(self.raw_conn)
+                    if not has_gen_table or gen != self.promoted_gen:
+                        self.bindings = self._read_bindings(self.raw_conn)
+                        self.promoted_gen = gen
                     self.data_version = version
                 return self.bindings.get(session_id)
             except (OSError, sqlite3.Error):
@@ -665,23 +705,23 @@ def _explicit_bot_binding(conn: Connection, session_id: str) -> tuple[str, Any] 
 def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
     """Resolve the Bot handle for ``session_id``, supporting both ``ses_<handle>`` and promoted chat ids.
 
-    Checks the cross-process promoted-Bot binding map first (zero SQLAlchemy queries on ``ses_*``)
-    before falling back to the ``ses_<handle>`` prefix, so promoted ``ses_*`` chats return their new
-    handle and ordinary Sessions never scan ``agents`` or break on minimal/pre-cut databases.
+    For ordinary (non-``ses_*``) ids, uses a direct primary-key check on the caller's open connection
+    (no probe or ``agents`` scan). For ``ses_*`` ids, checks the generation-gated promoted map first
+    so promoted ``ses_*`` chats resolve to their new handle while synthetic ``ses_*`` stays zero-SQL.
     """
     text = str(session_id or "")
     if not text or is_partner_topic(text):
         return None
     if text == MAIN_BOT_SESSION_ID:
         return "main"
-    promoted = _lookup_promoted_handle(conn, text)
-    if isinstance(promoted, str):
-        return promoted
-    if promoted is _PROBE_UNAVAILABLE:
-        binding = _explicit_bot_binding(conn, text)
-        if binding is not None:
-            return binding[0]
     if is_bot_session_id(text):
+        promoted = _lookup_promoted_handle(conn, text)
+        if isinstance(promoted, str):
+            return promoted
+        if promoted is _PROBE_UNAVAILABLE:
+            binding = _explicit_bot_binding(conn, text)
+            if binding is not None:
+                return binding[0]
         return text[len(BOT_SESSION_ID_PREFIX):] or None
     binding = _explicit_bot_binding(conn, text)
     return binding[0] if binding is not None else None
@@ -880,12 +920,12 @@ def is_bot_session(conn: Connection, session_id: Any) -> bool:
         return False
     if text == MAIN_BOT_SESSION_ID:
         return True
-    promoted = _lookup_promoted_handle(conn, text)
-    if isinstance(promoted, str):
-        return True
-    if promoted is _PROBE_UNAVAILABLE and _explicit_bot_binding(conn, text) is not None:
-        return True
     if is_bot_session_id(text):
+        promoted = _lookup_promoted_handle(conn, text)
+        if isinstance(promoted, str):
+            return True
+        if promoted is _PROBE_UNAVAILABLE and _explicit_bot_binding(conn, text) is not None:
+            return True
         handle = text[len(BOT_SESSION_ID_PREFIX):]
         try:
             return conn.execute(select(agents.c.id).where(_bot_handle_column() == handle).limit(1)).first() is not None
@@ -908,14 +948,14 @@ def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
         return False
     if text == MAIN_BOT_SESSION_ID:
         return True
-    promoted = _lookup_promoted_handle(conn, text)
-    if isinstance(promoted, str):
-        return True
-    if promoted is _PROBE_UNAVAILABLE:
-        binding = _explicit_bot_binding(conn, text)
-        if binding is not None:
-            return binding[1] is None
     if is_bot_session_id(text):
+        promoted = _lookup_promoted_handle(conn, text)
+        if isinstance(promoted, str):
+            return True
+        if promoted is _PROBE_UNAVAILABLE:
+            binding = _explicit_bot_binding(conn, text)
+            if binding is not None:
+                return binding[1] is None
         handle = text[len(BOT_SESSION_ID_PREFIX):]
         try:
             return (

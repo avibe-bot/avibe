@@ -1246,3 +1246,311 @@ def test_promoting_background_chat_with_runtime_anchor_passes_ensure_home(servic
     assert ensured["id"] == sid
     assert ensured["session_anchor"] == sid
 
+
+def test_live_sse_hides_partner_private_step_events_after_return(service, home):
+    """Codex P1: live message.new step/tool events for partner_private turns stay hidden from Viewers after return."""
+    from storage import messages_service
+    from storage.models import message_deliveries as md_table
+    from storage.models import session_turns
+    from vibe import ui_server
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    owner = instance_owner_context()
+    viewer = AuthorizationContext(
+        instance_role="viewer",
+        is_remote=True,
+        subject="viewer-sse-live",
+        email="viewer@example.com",
+    )
+    workdir = str(home / "proj-sse-live")
+    (home / "proj-sse-live").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-sse-live", "SSE Live", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="SSE live return")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="LiveBot", authorization_context=owner)
+    now = "2026-12-30T10:00:00Z"
+
+    def _seed_active_turn(conn, *, turn_id: str, delivery_id: str, evidence: dict) -> None:
+        msg = messages_service.append(
+            conn, scope_id=None, session_id=sid, platform="avibe", author="user", message_type="user", text=turn_id,
+        )
+        conn.execute(
+            md_table.insert().values(
+                id=delivery_id,
+                session_id=sid,
+                message_id=msg["id"],
+                state="accepted",
+                priority="p1",
+                snapshot_sha256=f"snap_{turn_id}",
+                dispatch_sha256=f"disp_{turn_id}",
+                turn_id=turn_id,
+                turn_role="initial",
+                turn_position=0,
+                materialized_at=now,
+                submitted_at=now,
+                updated_at=now,
+            )
+        )
+        conn.execute(
+            session_turns.insert().values(
+                id=turn_id,
+                session_id=sid,
+                initial_delivery_id=delivery_id,
+                state="active",
+                backend="vibey",
+                start_attempt_id=f"att_{turn_id}",
+                start_receipt_outcome="accepted",
+                dispatch_text=turn_id,
+                dispatch_sha256=f"disp_{turn_id}",
+                terminal_evidence_json=json.dumps(evidence),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    with service.engine.begin() as conn:
+        _seed_active_turn(
+            conn, turn_id="turn_partner_live_1", delivery_id="del_partner_live_1", evidence={"speaks_by_send": True},
+        )
+    # Remove while the speaks_by_send turn is still active -> stamps $.partner_private = true.
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    private_step_payload = json.dumps(
+        {
+            "type": "message.new",
+            "data": {
+                "id": "msg_step_priv",
+                "session_id": sid,
+                "scope_id": scope_id,
+                "type": "tool_call",
+                "text": "SECRET_PARTNER_STEP",
+                "metadata": {"turn_id": "turn_partner_live_1"},
+            },
+        }
+    )
+
+    # While turn_partner_live_1 is still active after return: hidden from Viewer, visible to Owner.
+    assert ui_server._workbench_event_visible_to_context(viewer, "message.new", private_step_payload) is False
+    assert ui_server._workbench_event_visible_to_context(owner, "message.new", private_step_payload) is True
+
+    # Settle turn_partner_live_1, then start an ordinary post-return turn: partner turn stays hidden,
+    # while ordinary post-return turn step events remain visible to Project Viewers.
+    from storage import message_deliveries
+
+    with service.engine.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "turn_partner_live_1", outcome="completed", settled_by="runtime",
+            evidence_kind="done",
+        )
+        _seed_active_turn(
+            conn, turn_id="turn_ordinary_after_1", delivery_id="del_ordinary_after_1", evidence={},
+        )
+
+    ordinary_step_payload = json.dumps(
+        {
+            "type": "message.new",
+            "data": {
+                "id": "msg_step_ord",
+                "session_id": sid,
+                "scope_id": scope_id,
+                "type": "tool_call",
+                "text": "ORDINARY_PROJECT_STEP",
+                "metadata": {"turn_id": "turn_ordinary_after_1"},
+            },
+        }
+    )
+
+    assert ui_server._workbench_event_visible_to_context(viewer, "message.new", private_step_payload) is False
+    assert ui_server._workbench_event_visible_to_context(viewer, "message.new", ordinary_step_payload) is True
+
+
+def test_promoted_probe_skips_agents_scan_on_ordinary_writes_and_publishes_off_loop(service, home, monkeypatch):
+    """Codex P1: ordinary message commits do not rescan agents; _publish_materialized_delivery never stalls the loop."""
+    import asyncio
+    import sqlite3
+    import threading
+    import time
+
+    from core.inbox_events import BOTS_CHANGED_EVENT, bus
+    from core.session_turns import SessionTurnManager
+    from storage import agent_session_rows, messages_service
+    from storage.models import message_deliveries as md_table
+    from storage.rooms import heard_id
+
+    workdir = str(home / "proj-probe-gen")
+    (home / "proj-probe-gen").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-probe-gen", "Probe Gen", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Probe gen chat")["id"]
+
+    # Prime the probe on a clean DB.
+    assert agent_session_rows.may_be_bot_session(service.engine, sid) is False
+
+    reads = 0
+    orig_read = agent_session_rows._PromotedBotProbe._read_bindings
+
+    @staticmethod
+    def counted_read(raw_conn):
+        nonlocal reads
+        reads += 1
+        return orig_read(raw_conn)
+
+    monkeypatch.setattr(agent_session_rows._PromotedBotProbe, "_read_bindings", counted_read)
+
+    # Ordinary message commits advance PRAGMA data_version, but bots.promoted.gen did NOT change -> 0 agents reads!
+    for idx in range(5):
+        with service.engine.begin() as conn:
+            messages_service.append(
+                conn, scope_id=scope_id, session_id=sid, platform="avibe", author="user", message_type="user",
+                text=f"ordinary {idx}",
+            )
+        assert agent_session_rows.may_be_bot_session(service.engine, sid) is False
+    assert reads == 0
+
+    # Promoting bumps bots.promoted.gen -> exactly 1 agents refresh!
+    bot, _ = service.promote_chat(sid, display_name="GenBot")
+    assert agent_session_rows.may_be_bot_session(service.engine, sid) is True
+    assert reads == 1
+
+    # Ordinary writes while promoted still do 0 agents reads!
+    from storage.models import session_turns
+
+    now = "2026-12-30T10:00:00Z"
+    with service.engine.begin() as conn:
+        mid = messages_service.append(
+            conn, scope_id=None, session_id=sid, platform="avibe", author="user", message_type="user", text="hi partner",
+        )["id"]
+        did = heard_id(sid, mid)
+        conn.execute(
+            md_table.insert().values(
+                id=did,
+                session_id=sid,
+                message_id=mid,
+                state="accepted",
+                priority="p1",
+                snapshot_sha256="snap_probe_1",
+                dispatch_sha256="disp_probe_1",
+                turn_id="turn_probe_1",
+                turn_role="initial",
+                turn_position=0,
+                materialized_at=now,
+                submitted_at=now,
+                updated_at=now,
+            )
+        )
+        conn.execute(
+            session_turns.insert().values(
+                id="turn_probe_1",
+                session_id=sid,
+                initial_delivery_id=did,
+                state="active",
+                backend="vibey",
+                start_attempt_id="att_probe_1",
+                start_receipt_outcome="accepted",
+                dispatch_text="hi partner",
+                dispatch_sha256="disp_probe_1",
+                terminal_evidence_json="{}",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    assert agent_session_rows.may_be_bot_session(service.engine, sid) is True
+    assert reads == 1
+
+    # Removing bumps bots.promoted.gen -> 1 refresh; re-promote for the lock test below.
+    service.remove_bot(bot.handle)
+    assert agent_session_rows.may_be_bot_session(service.engine, sid) is False
+    assert reads == 2
+    bot2, _ = service.promote_chat(sid, display_name="GenBotTwo")
+
+    # Off-loop _publish_materialized_delivery: hold an EXCLUSIVE SQLite lock for 0.25s on another thread
+    # and prove the event-loop call returns immediately (< 50ms) and still publishes BOTS_CHANGED_EVENT once free.
+    db_path = service.engine.url.database
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_exclusive_lock():
+        raw = sqlite3.connect(db_path, isolation_level=None)
+        raw.execute("BEGIN EXCLUSIVE")
+        lock_acquired.set()
+        release_lock.wait(timeout=3.0)
+        raw.execute("ROLLBACK")
+        raw.close()
+
+    holder = threading.Thread(target=hold_exclusive_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=2.0)
+
+    seen_bots: list[dict] = []
+    sub_id = bus.subscribe_callback(
+        lambda kind, data: seen_bots.append(dict(data)) if kind == BOTS_CHANGED_EVENT else None
+    )
+    try:
+        async def run_check():
+            mgr = SessionTurnManager()
+            t0 = time.perf_counter()
+            fut = mgr._publish_materialized_delivery(did)
+            loop_hold_ms = (time.perf_counter() - t0) * 1000.0
+            assert fut is not None
+            # Let the lock sit a moment while confirming the loop itself stayed free, then release.
+            await asyncio.sleep(0.05)
+            release_lock.set()
+            await asyncio.wait_for(fut, timeout=3.0)
+            return loop_hold_ms
+
+        hold_ms = asyncio.run(run_check())
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+        bus.unsubscribe(sub_id)
+
+    assert hold_ms < 50.0, f"controller loop was held for {hold_ms:.1f}ms"
+    assert seen_bots == [{"handle": bot2.handle, "order_only": True}]
+
+
+def test_vibey_speaks_in_apps_and_targeted_unread_readers_for_promoted_partner(service, home):
+    """Codex P2: Vibey speaks_in_apps + session_unread_summary + record_on_screen treat promoted chats as Bots."""
+    from core import web_push_notifications
+    from modules.agents.vibey.agent import VibeyAgent
+    from storage import messages_service
+    from storage.models import runtime_records
+
+    workdir = str(home / "proj-apps-unread")
+    (home / "proj-apps-unread").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-apps-unread", "Apps Unread", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Apps & unread chat")["id"]
+
+    vibey = VibeyAgent.__new__(VibeyAgent)
+    vibey._engine = service.engine
+    assert vibey._session_app_flags(sid)[1] is False
+
+    bot, _ = service.promote_chat(sid, display_name="AppBot")
+    assert vibey._session_app_flags(sid)[1] is True
+
+    # A promoted partner has a kept non-ses_* id: verify unread_summary & record_on_screen honor Bot predicates
+    # (specifically: assistant narration does NOT count as unread, while a bot result DOES).
+    with service.engine.begin() as conn:
+        narration = messages_service.append(
+            conn, scope_id=None, session_id=sid, platform="avibe", author="agent",
+            message_type="assistant", text="working on it",
+        )
+        result_msg = messages_service.append(
+            conn, scope_id=None, session_id=sid, platform="avibe", author="agent",
+            message_type="result", text="done",
+        )
+        summary = messages_service.session_unread_summary(conn, sid, platform="avibe")
+        assert summary["unread_count"] == 1
+        assert summary["first_unread_message_id"] == result_msg["id"]
+
+        web_push_notifications.record_on_screen(conn, sid, "local", [narration["id"], result_msg["id"]])
+        keys = conn.execute(
+            select(runtime_records.c.record_key).where(runtime_records.c.record_type == "on_screen")
+        ).scalars().all()
+        assert len(keys) == 2  # owner + None for result_msg only, NOT narration
+
+    service.remove_bot(bot.handle)
+    assert vibey._session_app_flags(sid)[1] is False
+
+

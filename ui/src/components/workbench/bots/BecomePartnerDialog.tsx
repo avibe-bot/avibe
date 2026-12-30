@@ -8,6 +8,8 @@ import { Check, Info, Loader2 } from 'lucide-react';
 import { useBots } from '../../../context/BotsContext';
 import { useToast } from '../../../context/ToastContext';
 import { useWorkbenchProjectsTree } from '../../../context/WorkbenchProjectsContext';
+import { getPermissions, PermissionsApiError } from '@/features/permissions/api';
+import { normalizeAccessRole } from '@/features/permissions/policy';
 import type { BotLimit } from '@/lib/bots';
 import { errorMessage } from '@/lib/errorMessage';
 
@@ -22,6 +24,8 @@ export interface BecomePartnerStage {
   /** The last place was taken a moment ago, elsewhere. */
   refused?: boolean;
   failed?: boolean;
+  /** Whether this Avibe has Viewers who would see the chat's history. */
+  viewers?: boolean;
 }
 
 export const BecomePartnerDialog: React.FC<{
@@ -41,10 +45,51 @@ export const BecomePartnerDialog: React.FC<{
   // Server refused for want of a place while the roster still read as `refusedAt.limit`.
   // Clears automatically once the next roster read arrives with room free (matching BotProfileDialog).
   const [refusedAt, setRefusedAt] = useState<{ limit: BotLimit | null; fallback: BotLimit } | null>(null);
+  const [resolvedViewers, setResolvedViewers] = useState<{
+    sessionId: string;
+    state: 'yes' | 'no' | 'unknown';
+  } | null>(null);
   const limitRef = useRef(limit);
   useEffect(() => {
     limitRef.current = limit;
   }, [limit]);
+
+  const sessionId = session?.id ?? null;
+  const stageViewerState = stage ? (stage.viewers ? 'yes' : 'no') : null;
+  useEffect(() => {
+    if (sessionId === null || stageViewerState !== null) return;
+    let cancelled = false;
+    void getPermissions()
+      .then((response) => {
+        if (cancelled) return;
+        const instance = response.projection?.instance;
+        const entries = response.projection?.access?.entries;
+        if (response.offline || response.source !== 'live' || !instance || !Array.isArray(entries)) {
+          setResolvedViewers({ sessionId, state: 'unknown' });
+          return;
+        }
+        const hasViewers =
+          instance.access_mode === 'public'
+          || entries.some((entry) => normalizeAccessRole(entry.role) === 'viewer');
+        setResolvedViewers({ sessionId, state: hasViewers ? 'yes' : 'no' });
+      })
+      .catch((caught) => {
+        if (cancelled) return;
+        if (caught instanceof PermissionsApiError && caught.code === 'permissions_not_paired') {
+          setResolvedViewers({ sessionId, state: 'no' });
+          return;
+        }
+        setResolvedViewers({ sessionId, state: 'unknown' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, stageViewerState]);
+
+  const viewerState =
+    stageViewerState
+    ?? (sessionId !== null && resolvedViewers?.sessionId === sessionId ? resolvedViewers.state : 'unknown');
+  const showViewerNotice = viewerState !== 'no';
 
   const project = session?.project_id ? projects?.find((each) => each.id === session.project_id)?.display_name ?? null : null;
   const mainName = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
@@ -97,6 +142,9 @@ export const BecomePartnerDialog: React.FC<{
           <DialogTitle className="text-[16px] font-bold">{t('bots.fromChat.title')}</DialogTitle>
           <DialogDescription className="text-[12px] leading-relaxed">
             {project ? t('bots.fromChat.description', { project }) : t('bots.fromChat.descriptionNoProject')}
+            {showViewerNotice && (
+              <span className="mt-1 block">{t('bots.fromChat.viewersNotice')}</span>
+            )}
           </DialogDescription>
         </div>
         <div className="flex flex-col gap-4 px-5 py-4">

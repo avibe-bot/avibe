@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
+import { PermissionsApiError } from '@/features/permissions/api';
+import type { PermissionsResponse } from '@/features/permissions/types';
 import {
   botHandleForSessionId,
   botSessionIdForHandle,
@@ -33,8 +35,16 @@ const mocks = vi.hoisted(() => ({
     getBotRemovalCounts: vi.fn(),
     removeBot: vi.fn(),
   },
+  getPermissions: vi.fn(),
 }));
 
+vi.mock('@/features/permissions/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/features/permissions/api')>();
+  return {
+    ...actual,
+    getPermissions: (...args: unknown[]) => mocks.getPermissions(...args),
+  };
+});
 vi.mock('../../../context/ApiContext', () => ({ useApi: () => mocks.api }));
 vi.mock('../../../context/BotsContext', () => ({ useBots: () => mocks.botsState }));
 vi.mock('../../../context/ToastContext', () => ({ useToast: () => ({ showToast: mocks.showToast }) }));
@@ -52,6 +62,42 @@ async function renderWithI18n(ui: React.ReactElement, lng: 'en' | 'zh' = 'en') {
   return render(<I18nextProvider i18n={i18n}>{ui}</I18nextProvider>);
 }
 
+function permissionsFixture(overrides: {
+  accessMode?: 'allowlist' | 'public';
+  entries?: PermissionsResponse['projection']['access']['entries'];
+  source?: 'live' | 'cache';
+  offline?: boolean;
+} = {}): PermissionsResponse {
+  return {
+    ok: true,
+    source: overrides.source ?? 'live',
+    offline: overrides.offline ?? false,
+    cached_at: null,
+    projection: {
+      schema_version: 1,
+      instance: {
+        id: 'inst_1',
+        access_mode: overrides.accessMode ?? 'allowlist',
+        permission_authority: 'cloud',
+        local_mutation_allowed: true,
+        authorization_revision: 1,
+      },
+      capabilities: [],
+      access: {
+        owner: { email: 'owner@example.com', role: 'owner' },
+        entries: overrides.entries ?? [],
+      },
+      directory: { members: [], groups: [] },
+      projects: [],
+      policy_sync: {
+        status: 'in_sync',
+        projects: { active: 0, error: 0, offline: 0, applying: 0, in_sync: 0 },
+        resources: { active: 0, error: 0, offline: 0, applying: 0, in_sync: 0 },
+      },
+    },
+  };
+}
+
 beforeEach(() => {
   mocks.showToast.mockReset();
   mocks.api.getBotRemovalCounts.mockReset().mockResolvedValue({
@@ -62,6 +108,7 @@ beforeEach(() => {
     topics: 0,
   });
   mocks.api.removeBot.mockReset().mockResolvedValue(undefined);
+  mocks.getPermissions.mockReset().mockResolvedValue(permissionsFixture());
   mocks.botsState.limit = { count: 2, max: 8 };
   notePartnerSessions([]);
 });
@@ -192,6 +239,100 @@ describe('BecomePartnerDialog', () => {
     await waitFor(() =>
       expect(screen.getByRole('alert').textContent).toContain('Only Vibey topics can become Bots.'),
     );
+  });
+
+  it('hides the Viewer notice when live permissions have no Viewers (including managers-only or unpaired)', async () => {
+    mocks.getPermissions.mockResolvedValueOnce(
+      permissionsFixture({
+        entries: [{ kind: 'email', value: 'mgr@example.com', role: 'member' }],
+      }),
+    );
+    const { unmount } = await renderWithI18n(
+      <BecomePartnerDialog session={{ id: 'sesabc1234567', project_id: null }} onOpenChange={vi.fn()} />,
+      'en',
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText('Viewers of this Avibe will see this conversation, including what was said before.'),
+      ).toBeNull(),
+    );
+    unmount();
+
+    mocks.getPermissions.mockRejectedValueOnce(
+      new PermissionsApiError(409, { error: 'permissions_not_paired' }),
+    );
+    await renderWithI18n(
+      <BecomePartnerDialog session={{ id: 'sesabc1234568', project_id: null }} onOpenChange={vi.fn()} />,
+      'zh',
+    );
+    await waitFor(() =>
+      expect(screen.queryByText('这台 Avibe 的查看者会看到这里的对话，包括以前的。')).toBeNull(),
+    );
+  });
+
+  it('shows the exact Viewer notice when this Avibe has a Viewer or public access', async () => {
+    mocks.getPermissions.mockResolvedValueOnce(
+      permissionsFixture({
+        entries: [{ kind: 'email', value: 'viewer@example.com', role: 'viewer' }],
+      }),
+    );
+    const { unmount } = await renderWithI18n(
+      <BecomePartnerDialog session={{ id: 'sesabc1234567', project_id: 'proj_avibe' }} onOpenChange={vi.fn()} />,
+      'zh',
+    );
+    expect(screen.getByText('这台 Avibe 的查看者会看到这里的对话，包括以前的。')).toBeTruthy();
+    // Stay visible once the live response resolves with a Viewer.
+    await waitFor(() => expect(mocks.getPermissions).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('这台 Avibe 的查看者会看到这里的对话，包括以前的。')).toBeTruthy();
+    unmount();
+
+    mocks.getPermissions.mockResolvedValueOnce(permissionsFixture({ accessMode: 'public', entries: [] }));
+    await renderWithI18n(
+      <BecomePartnerDialog session={{ id: 'sesabc1234568', project_id: null }} onOpenChange={vi.fn()} />,
+      'en',
+    );
+    await waitFor(() => expect(mocks.getPermissions).toHaveBeenCalledTimes(2));
+    expect(
+      screen.getByText('Viewers of this Avibe will see this conversation, including what was said before.'),
+    ).toBeTruthy();
+  });
+
+  it('fails closed and shows the Viewer notice while loading, on avibe.bot error, or on offline cache', async () => {
+    // 1. Still loading
+    mocks.getPermissions.mockReturnValueOnce(new Promise<PermissionsResponse>(() => {}));
+    const { unmount: unmountLoading } = await renderWithI18n(
+      <BecomePartnerDialog session={{ id: 'sesabc1234567', project_id: null }} onOpenChange={vi.fn()} />,
+      'en',
+    );
+    expect(
+      screen.getByText('Viewers of this Avibe will see this conversation, including what was said before.'),
+    ).toBeTruthy();
+    unmountLoading();
+
+    // 2. avibe.bot unreachable (503)
+    mocks.getPermissions.mockRejectedValueOnce(
+      new PermissionsApiError(503, { error: 'permissions_unavailable', offline: true }),
+    );
+    const { unmount: unmountErr } = await renderWithI18n(
+      <BecomePartnerDialog session={{ id: 'sesabc1234568', project_id: null }} onOpenChange={vi.fn()} />,
+      'en',
+    );
+    await waitFor(() => expect(mocks.getPermissions).toHaveBeenCalledTimes(2));
+    expect(
+      screen.getByText('Viewers of this Avibe will see this conversation, including what was said before.'),
+    ).toBeTruthy();
+    unmountErr();
+
+    // 3. Stale offline cache (even when cached list has 0 viewers)
+    mocks.getPermissions.mockResolvedValueOnce(
+      permissionsFixture({ source: 'cache', offline: true, entries: [] }),
+    );
+    await renderWithI18n(
+      <BecomePartnerDialog session={{ id: 'sesabc1234569', project_id: null }} onOpenChange={vi.fn()} />,
+      'zh',
+    );
+    await waitFor(() => expect(mocks.getPermissions).toHaveBeenCalledTimes(3));
+    expect(screen.getByText('这台 Avibe 的查看者会看到这里的对话，包括以前的。')).toBeTruthy();
   });
 });
 

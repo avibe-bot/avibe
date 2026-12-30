@@ -56,6 +56,7 @@ from storage.agent_session_rows import (
     MAIN_SESSION_METADATA_KEY,
     SYSTEM_BOT_HANDLES,
     bot_session_id_for_handle,
+    bump_promoted_bots_gen,
     forget_promoted_bot_committed,
     is_bot_session,
     is_bot_session_id,
@@ -1166,6 +1167,7 @@ class BotService:
                 )
             )
             sync_bot_route(conn, sid, agent_id=agent.id)
+            bump_promoted_bots_gen(conn)
             promoted["bot"] = self._require_bot(conn, agent.normalized_name)
 
         for _attempt in range(5):
@@ -1357,6 +1359,7 @@ class BotService:
                     .where(agents.c.id == bot.agent.id)
                     .values(archived_at=now.isoformat(), enabled=False, updated_at=now.isoformat())
                 )
+                bump_promoted_bots_gen(conn)
                 closed = mail_names.close_mailbox(conn, handle, now, removed=True)
             else:
                 record["pause_id"] = f"{bot.agent.id}:{uuid4().hex}"

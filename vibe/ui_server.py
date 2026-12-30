@@ -17588,6 +17588,13 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
                             if data.get("type") not in TRANSCRIPT_TYPES:
                                 return False
                         return event_type in _BOT_CHAT_EVENTS and context.can_read_instance
+                elif step and context is not None and not manages(context):
+                    from storage.agent_activity_service import private_steps
+
+                    metadata = data.get("metadata")
+                    tid = metadata.get("turn_id") if isinstance(metadata, dict) else None
+                    if private_steps(conn, session_id, context, (tid,)):
+                        return False
     if context is None:
         return True
     if event_type == "show.event":

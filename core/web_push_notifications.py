@@ -1790,10 +1790,15 @@ def record_on_screen(conn, session_id: str, owner: str, ids: Any) -> None:
     """A cross-process hint, never a read or a request to send."""
     if not isinstance(ids, list) or not 0 < len(ids) <= 20 or not all(isinstance(i, str) for i in ids):
         return
+    from storage.agent_session_rows import is_bot_session
+
     m, r = messages.c, runtime_records.c
     # Evaluate eligibility in the projection so only the supplied IDs drive the lookup.
     eligible = (m.session_id == session_id) & (m.platform == 'avibe') & or_(
-        *messages_service.unread_message_predicates(session_id))
+        *messages_service.unread_message_predicates(
+            session_id, only_session_is_bot=is_bot_session(conn, session_id)
+        )
+    )
     rows = conn.execute(select(m.id, eligible, func.json_extract(m.content_json, '$.revision')).where(m.id.in_(ids)))
     keys = [_screen_key(session_id, mid, who, revision) for mid, unread, revision in rows if unread for who in (owner, None)]
     if not keys:

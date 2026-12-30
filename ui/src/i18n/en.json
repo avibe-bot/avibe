@@ -6647,6 +6647,7 @@
       "title": "Turn into a Bot",
       "description": "Its conversation and memory are kept; this becomes its main chat. It moves from “{{project}}” to your Bots.",
       "descriptionNoProject": "Its conversation and memory are kept; this becomes its main chat. It appears among your Bots.",
+      "viewersNotice": "Viewers of this Avibe will see this conversation, including what was said before.",
       "later": "Face and role can be changed later.",
       "confirm": "Turn into a Bot",
       "done": "{{name}} is a Bot now",
