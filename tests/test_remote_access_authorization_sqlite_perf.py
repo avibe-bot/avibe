@@ -494,6 +494,68 @@ def test_revoke_browser_session_retries_commit_then_runs_finish_pending_once(
     ) is True
 
 
+def test_revoke_browser_session_rechecks_deadline_after_lock_across_subsecond_boundary(
+    isolated_auth_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import select
+    from storage import device_registry
+    from storage.models import state_meta
+
+    base = int(time.time())
+    clock = {"now": base + 0.9}
+    monkeypatch.setattr(svc.time, "time", lambda: clock["now"])
+    engine = db.get_cached_sqlite_engine()
+    binding, subject, sid = "binding-subsecond", "user-subsecond", "sid-subsecond"
+    device_registry.record_session(
+        binding,
+        {
+            "browser_session_id": sid,
+            "sub": subject,
+            "email": "subsecond@example.com",
+            "auth_time": base,
+            "exp": base + 1,
+        },
+        "owner",
+        {"kind": "browser"},
+        expires_at=base + 3600,
+        now=base,
+        fresh=True,
+    )
+    _force_zero_busy_timeout(engine)
+
+    holder = sqlite3.connect(isolated_auth_db, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+
+    def _cross_boundary_and_release(_delay: float) -> None:
+        clock["now"] = base + 1.1
+        if holder.in_transaction:
+            holder.execute("ROLLBACK")
+
+    monkeypatch.setattr(db.time, "sleep", _cross_boundary_and_release)
+    published: list[str] = []
+    try:
+        deferred = svc.revoke_browser_session(
+            sid,
+            expires_at=base + 3600,
+            now=base,
+            binding=binding,
+            subject=subject,
+            on_revoked=lambda: published.append(sid),
+        )
+    finally:
+        if holder.in_transaction:
+            holder.execute("ROLLBACK")
+        holder.close()
+
+    assert deferred is False
+    assert published == []
+    with engine.connect() as conn:
+        assert conn.scalar(
+            select(state_meta.c.key).where(state_meta.c.key == svc.REVOKED_BROWSER_SESSION_KEY_PREFIX + sid)
+        ) is None
+
+
 def test_all_other_authorization_writers_use_begin_immediate_and_retry_busy(
     isolated_auth_db: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -8451,15 +8451,16 @@ def _validated_authorization_payload(
     claims = _validated_authorization_claims(config, record, binding_gate=gate)
     if claims is None:
         return None
+    record_email = record.get("email")
+    if not isinstance(record_email, str) or not record_email.strip():
+        return None
     payload = {
         key: value
         for key, value in identity.items()
         if key not in _SESSION_AUTHORIZATION_CLAIM_KEYS
         and key not in {"vibe_instance_kind", "claims_issued_at"}
     }
-    record_email = record.get("email")
-    if isinstance(record_email, str) and record_email.strip():
-        payload["email"] = record_email.strip()
+    payload["email"] = record_email.strip()
     payload.update(record["claims"])
     payload["vibe_instance_role"] = claims["vibe_instance_role"]
     reference = record.get("id")
@@ -8504,11 +8505,9 @@ def _fetch_authorization_context(
     )
     subject = str(identity.get("sub") or "").strip()
     record_email = record.get("email") if record is not None else None
-    email = (
-        record_email.strip()
-        if isinstance(record_email, str) and record_email.strip()
-        else str(identity.get("email") or "").strip()
-    )
+    email = record_email.strip() if isinstance(record_email, str) and record_email.strip() else ""
+    if not email:
+        return AuthorizationResolution("unavailable", reason="authorization_context_invalid")
     request_payload: dict[str, Any] = {"sub": subject, "email": email}
     try:
         response = _device_json_request(

@@ -381,6 +381,7 @@ def test_validated_remote_payload_projects_paired_instance_kind(tmp_path):
         },
         {
             "id": "authorization-1",
+            "email": "personal@example.com",
             "claims": {**_organization_claims(config), "vibe_instance_kind": "personal"},
         },
     )
@@ -443,6 +444,7 @@ def test_partial_pairing_cannot_restore_cached_personal_authorization(tmp_path):
         },
         {
             "id": "authorization-1",
+            "email": "personal@example.com",
             "claims": {**_organization_claims(config), "vibe_instance_kind": "organization"},
         },
     )

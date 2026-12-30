@@ -234,6 +234,8 @@ class ShowFence:
                 and result.refreshed
                 and after.record["authorization_state"] == "current"
                 and after.record["id"] == result.payload.get("authorization_ref")
+                and isinstance(after.record.get("email"), str)
+                and bool(after.record["email"].strip())
                 and {
                     **{
                         key: value
@@ -241,11 +243,7 @@ class ShowFence:
                         if key not in remote._SESSION_AUTHORIZATION_CLAIM_KEYS
                         and key not in {"vibe_instance_kind", "claims_issued_at"}
                     },
-                    **(
-                        {"email": after.record["email"].strip()}
-                        if isinstance(after.record.get("email"), str) and after.record["email"].strip()
-                        else {}
-                    ),
+                    "email": after.record["email"].strip(),
                     **after.record["claims"],
                     "authorization_ref": after.record["id"],
                 } == result.payload

@@ -861,10 +861,31 @@ def test_session_register_requires_matching_binding_subject_and_unexpired_row(in
     assert_logout_is_noop(mismatched_subject)
     assert remote_access.parse_session_identity(install, viewer_cookie) is not None
 
+    # Wrong binding on a real live row refuses admission and logout while clock and deadlines are current.
+    clock["now"] = base + 10
+    with get_cached_sqlite_engine().begin() as conn:
+        updated = conn.execute(
+            remote_device_sessions.update()
+            .where(remote_device_sessions.c.session_id == viewer_sid)
+            .values(binding="other-binding")
+        )
+        assert updated.rowcount == 1
+    assert remote_access.parse_session_identity(install, viewer_cookie) is None
+    assert client(viewer_cookie).get("/api/devices", base_url=ORIGIN).status_code == 401
+    assert_logout_is_noop(viewer_cookie)
+    with get_cached_sqlite_engine().begin() as conn:
+        restored = conn.execute(
+            remote_device_sessions.update()
+            .where(remote_device_sessions.c.session_id == viewer_sid)
+            .values(binding=remote_access.device_binding(install))
+        )
+        assert restored.rowcount == 1
+    assert remote_access.parse_session_identity(install, viewer_cookie) is not None
+
     # Advancing past the row's cookie_exp refuses even a freshly signed cookie for the same sid,
     # and logout on the idle-expired row writes no tombstone and publishes no revocation.
     with get_cached_sqlite_engine().connect() as conn:
-        row_cookie_exp, row_expires_at = conn.execute(
+        row_cookie_exp, _row_expires_at = conn.execute(
             select(remote_device_sessions.c.cookie_exp, remote_device_sessions.c.expires_at)
             .where(remote_device_sessions.c.session_id == viewer_sid)
         ).one()
@@ -887,27 +908,16 @@ def test_session_register_requires_matching_binding_subject_and_unexpired_row(in
     # admitted immediately before equality, refused on admission and logout at equality.
     short_cap = base + 11
     with get_cached_sqlite_engine().begin() as conn:
-        conn.execute(
+        capped = conn.execute(
             remote_device_sessions.update()
             .where(remote_device_sessions.c.session_id == viewer_sid)
             .values(cookie_exp=row_cookie_exp, expires_at=short_cap)
         )
+        assert capped.rowcount == 1
     clock["now"] = short_cap - 1
     assert remote_access.parse_session_identity(install, viewer_cookie) is not None
     clock["now"] = short_cap
     assert remote_access.parse_session_identity(install, viewer_cookie) is None
-    assert_logout_is_noop(viewer_cookie)
-
-    # Wrong binding on the row refuses the original cookie even while clock and deadlines are current.
-    clock["now"] = base + 10
-    with get_cached_sqlite_engine().begin() as conn:
-        conn.execute(
-            remote_device_sessions.update()
-            .where(remote_device_sessions.c.session_id == viewer_sid)
-            .values(cookie_exp=row_cookie_exp, expires_at=row_expires_at, binding="other-binding")
-        )
-    assert remote_access.parse_session_identity(install, viewer_cookie) is None
-    assert client(viewer_cookie).get("/api/devices", base_url=ORIGIN).status_code == 401
     assert_logout_is_noop(viewer_cookie)
 
 
@@ -963,6 +973,19 @@ def test_viewer_cookie_extra_claims_and_email_do_not_override_stored_record(inst
     assert session_body["authenticated"] is True
     assert session_body["email"] == "viewer1@test.invalid"
     assert session_body["instance_role"] == "viewer"
+
+    # A stored authorization row without an email never falls back to the cookie's email.
+    from storage.models import remote_access_authorizations
+
+    with get_cached_sqlite_engine().begin() as conn:
+        cleared = conn.execute(
+            remote_access_authorizations.update()
+            .where(remote_access_authorizations.c.id == identity["authorization_ref"])
+            .values(email="")
+        )
+        assert cleared.rowcount == 1
+    missing_email = remote_access.resolve_current_authorization(install, identity)
+    assert missing_email.current is False and missing_email.state == "unavailable"
 
 
 def test_registered_session_without_stored_authorization_record_ignores_inline_claims(install):

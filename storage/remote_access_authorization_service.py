@@ -414,11 +414,10 @@ def revoke_browser_session(
 
     _ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
-    started = time.monotonic()
 
     def _write():
         with _begin_immediate_transaction(engine) as conn:
-            locked_now = now + max(0, int(time.monotonic() - started))
+            locked_now = max(now, int(time.time()))
             pending, revoked = device_registry._revoke_sid_live(
                 conn,
                 session_id,
