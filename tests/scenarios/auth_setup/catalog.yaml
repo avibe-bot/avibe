@@ -658,6 +658,14 @@ scenarios:
     reason: The command as typed, through the real parser, admission, link claim, guarded redemption and publication. A stranger who opened the link first is refused at the terminal; a second run on the bound computer changes nothing. Only avibe.bot, the connector and the service start are peers.
     supporting_tests:
       - tests/test_remote_login_cli.py
+  - id: AUTH-SETUP-963
+    name: An Agent outside Avibe gets a link at once, and only the account it named can bind the computer
+    status: covered
+    kind: authorization
+    layer: contract
+    backend: personal-claims
+    test: tests/test_remote_login_agent.py::test_the_link_comes_at_once_and_the_named_account_binds_without_a_question
+    reason: The command as typed against the issuer peer; the waiting half publishes the binding after the command has returned. Another account is declined and named nowhere, what Avibe started itself is refused before any request, and a person at the computer wins over a waiting link.
   - id: AUTH-SETUP-213
     name: A bound computer publishes the replacement accepted through its constrained browser return
     status: covered

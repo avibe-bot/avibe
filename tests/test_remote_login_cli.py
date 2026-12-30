@@ -135,7 +135,7 @@ def test_an_agent_with_a_terminal_of_its_own_gets_no_link(terminal, monkeypatch,
 
     assert remote_login.run() == 1
 
-    assert "Agent, a Task" in capsys.readouterr().err and not terminal.peer.calls and not terminal.prompts
+    assert "turn on remote access" in capsys.readouterr().err and not terminal.peer.calls and not terminal.prompts
 
 
 @pytest.mark.parametrize("kind", ["stdin", "stdout", "agent"])
@@ -150,6 +150,7 @@ def test_refuses_outside_a_terminal_before_any_request(terminal, monkeypatch, ca
     captured = capsys.readouterr()
     assert not terminal.peer.calls and not terminal.prompts and not captured.out
     assert "Nothing changed." in captured.err and captured.err.rstrip().endswith("vibe remote login")
+    assert ("--account" in captured.err) == (kind != "agent")
 
 
 @pytest.mark.parametrize("code", [1, "still starting", RuntimeError, OSError, KeyboardInterrupt, "older"])

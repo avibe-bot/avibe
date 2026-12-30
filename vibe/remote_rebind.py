@@ -257,6 +257,7 @@ TEXT = {
     "claim_in_progress": (
         "Another request to bind this computer is already open, in Avibe on this\n"
         "computer or in another terminal. Finish or cancel that one first.\n"
+        "A link that an Agent asked for ends with: vibe remote login --cancel\n"
         "Nothing was bound here."
     ),
     "name_taken": (

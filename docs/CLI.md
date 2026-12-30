@@ -795,7 +795,16 @@ apply independently.
 - Avibe then saves the binding, starts the tunnel, and starts Avibe if it is not running. The first time this also downloads the tunnel program.
 - The command shows your address. When you open it, sign in with the same avibe.bot account.
 
-It asks who may own this computer's Avibe, so it runs by hand in a terminal (an SSH session works), not from an Agent, a Task, a script or a pipe.
+It asks who may own this computer's Avibe, so it runs by hand in a terminal (an SSH session works).
+
+An Agent outside Avibe, such as Claude Code in a terminal on a new server, names its user's account instead:
+
+```bash
+vibe remote login --account you@example.com
+vibe remote login --wait
+```
+
+The first command prints the link and returns at once. Only that account can then bind the computer: if another one confirms, nothing is bound. The second waits for it and says how it ended; `--cancel` ends the link. The account can also be given by its id. Afterwards the main chat says to whom the computer belongs and how to undo it. An Agent inside Avibe cannot bind the computer: turn on remote access in Devices, or run the command by hand.
 
 There is no pairing key to copy. If avibe.bot already gave you one, `vibe remote pair <key>` takes it.
 

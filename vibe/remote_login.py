@@ -25,11 +25,12 @@ TEXT = {
         "hand only; an SSH session works."
     ),
     "not_interactive": (
-        "This command asks who may own this computer's Avibe, so it runs by hand only:\n"
-        "in a terminal on this computer; an SSH session works. It does not run from an\n"
-        "Agent, a Task, a script or a pipe. Nothing changed.\n"
-        "Ask the user to run it there:\n" + COMMAND
+        "Without a terminal nobody can be asked who may own this computer's Avibe.\n"
+        "Nothing changed. An Agent names its user's avibe.bot account, which it asks him for:\n"
+        "  vibe remote login --account <email>\n"
+        "A person runs this in a terminal on this computer; an SSH session works:\n" + COMMAND
     ),
+    "link_ended": "An earlier link that was still waiting has been ended.",
     "elsewhere": (
         "This command cannot bind the computer as it stands, and changed nothing. To see\n"
         "what can be done, or to finish what was started:\n"
@@ -51,15 +52,30 @@ TEXT = {
 }
 
 
-def run() -> int:
+def standing() -> int | None:
+    """Say how a computer stands that this command does not bind, and the exit code; None for an unbound one."""
     from vibe import cli, remote_access
-    from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
-    context, (state, tunnel, reason) = remote_rebind._context(), remote_rebind.read_state()
+    state, tunnel, reason = remote_rebind.read_state()
+    if state == "unpaired":
+        return None
     if state == "bound":
-        # Nothing is asked and nothing changes, so whoever may run `vibe remote` may hear this.
         cli._print_remote_already_configured(remote_access.status())
         return 0
+    # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
+    remote_rebind._print_state(state, tunnel, remote_rebind._context(), reason)
+    print()
+    print(TEXT["elsewhere"])
+    return 1
+
+
+def run() -> int:
+    from vibe import cli, remote_login_agent
+    from vibe.authorization import InstanceAuthorizationError, require_instance_role
+
+    if remote_rebind.read_state()[0] == "bound":
+        # Nothing is asked and nothing changes, so whoever may run `vibe remote` may hear this.
+        return standing() or 0
     try:
         require_instance_role(None, "owner")  # Bare `vibe remote` is admitted below the Owner.
     except InstanceAuthorizationError as exc:
@@ -67,15 +83,15 @@ def run() -> int:
             str(exc), code=exc.code, details={"command": "vibe remote login", "minimum_role": exc.minimum_role}))
         return 1
     if not remote_rebind._interactive():
-        print(TEXT["not_interactive"], file=sys.stderr)
+        inside = remote_login_agent._inside_avibe()
+        print(remote_login_agent.TEXT["inside"] if inside else TEXT["not_interactive"], file=sys.stderr)
         return 1
-    if state != "unpaired":
-        # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
-        remote_rebind._print_state(state, tunnel, context, reason)
+    if (code := standing()) is not None:
+        return code
+    if remote_login_agent.end_waiting():
+        print(TEXT["link_ended"])
         print()
-        print(TEXT["elsewhere"])
-        return 1
-    return remote_rebind._link(context, after_reset=False, may_offer_reset=False, finish=_finish)
+    return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish)
 
 
 def _runs() -> bool:
@@ -85,23 +101,34 @@ def _runs() -> bool:
     return runtime.verified_service_running() and runtime.ui_pid_file_points_to_running_ui()
 
 
-def _finish(host: str, email: str) -> int:
-    """The binding stands. Avibe runs before the person is told that his address opens."""
+def start_avibe(**how) -> bool:
+    """Start Avibe unless it runs. Whether it runs afterwards, whatever went wrong in between."""
     from vibe import cli
 
-    if not _runs():
+    if _runs():
+        return True
+    print()
+    print(TEXT["starting"], flush=True)
+    try:
+        return not cli._generation_downgrade_blocks("start") and not cli._start_from_cli(**how) and _runs()
+    except (Exception, KeyboardInterrupt) as exc:
         print()
-        print(TEXT["starting"], flush=True)
-        try:
-            started = not cli._generation_downgrade_blocks("start") and not cli._start_from_cli() and _runs()
-        except (Exception, KeyboardInterrupt) as exc:
-            print()
-            if str(exc):
-                print(exc, file=sys.stderr)
-            started = False
-        if not started:
-            print(TEXT["start_failed"], file=sys.stderr)
-            return 1
+        if str(exc):
+            print(exc, file=sys.stderr)
+        return False
+
+
+def _finish(host: str, email: str) -> int:
+    """The binding stands. Avibe runs before the person is told that his address opens."""
+    return say_standing(host, email, started=start_avibe())
+
+
+def say_standing(host: str, email: str, *, started: bool) -> int:
+    from vibe import cli
+
+    if not started:
+        print(TEXT["start_failed"], file=sys.stderr)
+        return 1
     print()
     if not remote_rebind.read_state()[1]:
         if remote_rebind._remote_access_disabled():

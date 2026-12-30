@@ -14563,6 +14563,8 @@ def _print_remote_status(result: dict) -> None:
         if direct.get("certificate_not_after"):
             print(f"  Direct certificate expiry: {direct['certificate_not_after']}")
         print(f"  Direct transport: {'running' if direct.get('transport_running') else 'stopped'}")
+    if link := result.get("login"):
+        print(f"  Sign-in: a link is waiting until {link['expires_at']}. See: vibe remote login --wait")
     binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
     if binding_line:
         print(f"  Binding: {binding_line}")
@@ -14840,6 +14842,9 @@ def _run_remote_pair(args) -> int:
             print(login_text["no_key"], file=sys.stderr)
             return 1
 
+    from vibe import remote_login_agent
+
+    remote_login_agent.end_waiting()
     json_output = getattr(args, "json", False)
     if not json_output:
         print("Pairing this device with Avibe Cloud remote access...", flush=True)
@@ -14902,8 +14907,14 @@ def cmd_remote_pair(args):
 
 
 def cmd_remote_login(args):
-    from vibe import remote_login
+    from vibe import remote_login, remote_login_agent
 
+    if (named := getattr(args, "account", None)) is not None:
+        return remote_login_agent.carry(named) if args.carry else remote_login_agent.start(named)
+    if getattr(args, "wait", False):
+        return remote_login_agent.wait()
+    if getattr(args, "cancel", False):
+        return remote_login_agent.cancel()
     return remote_login.run()
 
 
@@ -14923,8 +14934,10 @@ def cmd_remote_rebind(args):
 
 
 def cmd_remote_reset(args):
-    from vibe import remote_rebind
+    from vibe import remote_login_agent, remote_rebind
 
+    if remote_rebind._interactive():
+        remote_login_agent.end_waiting()
     return remote_rebind.run_reset()
 
 
@@ -14969,6 +14982,10 @@ def cmd_remote_status(args):
             pass  # Keep the generic reset line.
     if binding_state in _REMOTE_BINDING_STATUS_LINES:
         result["binding_state"] = binding_state
+    from vibe import remote_login_agent
+
+    if link := remote_login_agent.waiting():
+        result["login"] = {"state": "waiting", "expires_at": link["expires_at"]}
     if getattr(args, "json", False):
         _print_cli_payload("remote_status", **result)
     else:
@@ -15021,8 +15038,9 @@ def cmd_remote_start(args):
 
 
 def cmd_remote_stop(args):
-    from vibe import remote_access
+    from vibe import remote_access, remote_login_agent
 
+    remote_login_agent.end_waiting()
     result = remote_access.stop()
     if getattr(args, "json", False):
         _print_cli_payload("remote_stop", **result)
@@ -17051,13 +17069,21 @@ def build_parser(*, account_browser: bool = False):
 
     from vibe.remote_login import TEXT as _login_text
 
-    remote_subparsers.add_parser(
+    remote_login_parser = remote_subparsers.add_parser(
         "login",
         help=_login_text["help"],
         description=_login_text["description"],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe remote login --help",
     )
+    login_way = remote_login_parser.add_mutually_exclusive_group()
+    login_way.add_argument(
+        "--account", metavar="EMAIL",
+        help="For an Agent outside Avibe: print the link and return. Only this avibe.bot account can then bind the computer. Ask the user for it",
+    )
+    login_way.add_argument("--wait", action="store_true", help="Wait for that link and say how it ended")
+    login_way.add_argument("--cancel", action="store_true", help="End the link that is waiting")
+    remote_login_parser.add_argument("--carry", action="store_true", help=argparse.SUPPRESS)
 
     remote_pair_parser = remote_subparsers.add_parser(
         "pair",

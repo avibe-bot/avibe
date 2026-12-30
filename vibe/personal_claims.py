@@ -216,7 +216,7 @@ def redirect_origin_allows_auto_accept(origin: str, *, admitted_owner: bool) -> 
 
 class _Flow:
     constrained = False
-    def __init__(self, mode, locale, *, origin="", admitted_owner=False, expected=None, confirm=None, show=None, on_bound=None):
+    def __init__(self, mode, locale, *, origin="", admitted_owner=False, expected=None, expected_account=None, confirm=None, show=None, on_bound=None):
         self.on_bound = on_bound
         self._home: ClaimHome | None = None
         self.previous_expiry = None
@@ -226,6 +226,7 @@ class _Flow:
         self._declined_upstream = False
         self.mode, self.locale, self.origin = mode, locale, origin
         self.expected, self.confirm, self.show = expected, confirm, show
+        self.expected_account = expected_account
         self.lock = threading.Condition()
         self.ready = threading.Event()
         self.view = {"state": "starting"}
@@ -415,6 +416,10 @@ class _Flow:
                         elif self.expected is not None:
                             approved = self.expected == result.subject
                             mismatch = not approved
+                        elif self.expected_account is not None:
+                            # Compared once. From here on the account's subject is what is accepted.
+                            approved = _names(self.expected_account, result)
+                            mismatch = not approved
                         else:
                             approved = self.mode == "link" and self.confirm is not None and self.confirm(result.email, result.hostname) is True
                         if not approved:
@@ -547,6 +552,21 @@ def recover_pairing(claim_id: str) -> dict:
         if not result.get("ok"):
             return {"state": "error", "code": "pairing_recovery_required" if _journal_for(claim_id) else "fresh_claim_required"}
         return {"state": "bound", "claim_id": claim_id}
+
+
+def _names(named: str, grant: Grant) -> bool:
+    """Whether a named account is the one that confirmed: its id, or its whole address, A to Z in either case."""
+    if "@" not in named:
+        return hmac.compare_digest(named.encode(), grant.subject.encode())
+    fold = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    return hmac.compare_digest(named.translate(fold).encode(), grant.email.translate(fold).encode())
+
+
+def link_claim(*, show_link: Callable[[str], None], expected_account: str, locale="en") -> _Flow:
+    """A link claim whose account was named beforehand; its caller runs it, and may cancel it from another thread."""
+    if not text(expected_account, 254) or not callable(show_link):
+        raise ClaimError("link_confirmation_required")
+    return _Flow("link", locale, expected_account=expected_account, show=show_link)
 
 
 def run_link(*, show_link: Callable[[str], None], expected_subject: str | None = None,

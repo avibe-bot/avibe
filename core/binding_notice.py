@@ -1,0 +1,83 @@
+"""One line in the main chat after an Agent outside Avibe had this computer bound.
+
+Nobody at this computer was asked then, so its owner sees at once to whom it belongs and how to
+undo it. The debt is written before Avibe starts and paid when it runs, by whoever comes first:
+the waiting half of the command or the next start of the service. The message id keeps a crash
+between posting and settling from showing it twice.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import json
+import logging
+from uuid import uuid4
+
+from config import paths
+from config.atomic_io import write_atomic
+
+logger = logging.getLogger(__name__)
+
+
+def _path():
+    return paths.get_state_dir() / "binding-notice.json"
+
+
+def owe(*, host: str, email: str) -> None:
+    write_atomic(_path(), json.dumps({"id": uuid4().hex, "host": host, "email": email}))
+
+
+def _owed() -> dict | None:
+    try:
+        debt = json.loads(_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return debt if isinstance(debt, dict) and all(isinstance(debt.get(k), str) for k in ("id", "host", "email")) else None
+
+
+def _room() -> str | None:
+    """The main partner's chat; before there is one, nothing is posted and the debt stays."""
+    from sqlalchemy import select
+
+    from core.bots import MAIN_BOT_HANDLE, bot_session_id
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import agent_sessions
+
+    room = bot_session_id(MAIN_BOT_HANDLE)
+    with get_cached_sqlite_engine().connect() as conn:
+        return conn.execute(select(agent_sessions.c.id).where(agent_sessions.c.id == room)).scalar_one_or_none()
+
+
+async def deliver(translate: Callable[..., str]) -> bool:
+    """Post the notice that is owed; True when it stands in the chat."""
+    from core.message_mirror import persist_agent_message_async
+    from modules.im.base import MessageContext
+
+    try:
+        debt = await asyncio.to_thread(_owed)
+        room = await asyncio.to_thread(_room) if debt else None
+        if not debt or not room:
+            return False
+        failures: list = []
+        context = MessageContext(user_id="avibe", channel_id=room, platform="avibe", platform_specific={"agent_session_id": room})
+        await persist_agent_message_async(
+            context, "notify", translate("remote_access.boundByAgent", host=debt["host"], email=debt["email"]),
+            native_message_id=f"binding:{debt['id']}", error_sink=failures,
+        )
+        if failures:
+            return False
+        if _owed() == debt:
+            _path().unlink(missing_ok=True)
+        return True
+    except Exception:
+        # Still owed; the next start tries again. No address in the log.
+        logger.warning("Could not post the notice about the new binding", exc_info=True)
+        return False
+
+
+def deliver_now() -> bool:
+    from config.v2_config import V2Config
+    from vibe.i18n import t
+
+    language = V2Config.load().language
+    return asyncio.run(deliver(lambda key, **values: t(key, language, **values)))
