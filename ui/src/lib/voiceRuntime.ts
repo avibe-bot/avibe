@@ -17,6 +17,5 @@ export {
   emptyVoiceStream,
   ensureNativeCapturePermission,
   isNativeHoldGone,
-  nativeCaptureAllowed,
   nativeCaptureFactory,
 } from './nativeVoiceCapture';

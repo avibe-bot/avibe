@@ -12,7 +12,6 @@ import {
   isNativeHoldGone,
   NATIVE_CAPTURE_SAMPLE_RATE,
   NATIVE_HOLD_GONE,
-  nativeCaptureAllowed,
   nativeCaptureEndedError,
   nativeCaptureEndReason,
   NativePcmCapture,
@@ -409,36 +408,36 @@ describe('NativePcmCapture', () => {
   });
 
   it('records through the App only where it can and its microphone is allowed', async () => {
-    expect(await nativeCaptureAllowed()).toBe(true);
-    // The first answer to the microphone question is WebKit's.
+    expect(await ensureNativeCapturePermission()).toBe(true);
+    // Without `voicePermissionRequest`, the first answer to the microphone question is WebKit's.
     permission = 'prompt';
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
     permission = 'denied';
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
     permission = 'granted';
     install({ voice: 1 });
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
     delete (window as { avibeNative?: unknown }).avibeNative;
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
 
     // The instance's off switch: tap and Show Page takes are the page's again.
     install();
     try {
       noteAppVoice({ app_hold: false });
-      expect(await nativeCaptureAllowed()).toBe(false);
+      expect(await ensureNativeCapturePermission()).toBe(false);
     } finally {
       noteAppVoice({ app_hold: true });
     }
-    expect(await nativeCaptureAllowed()).toBe(true);
+    expect(await ensureNativeCapturePermission()).toBe(true);
   });
 
   it('routes Android’s first take to captureStart for the native permission prompt', async () => {
     permission = 'prompt';
     install({ voice: 1, voiceCapture: 1 }, 'android');
-    expect(await nativeCaptureAllowed()).toBe(true);
+    expect(await ensureNativeCapturePermission()).toBe(true);
     expect(call).not.toHaveBeenCalled();
     install({ voice: 1 }, 'android');
-    expect(await nativeCaptureAllowed()).toBe(false);
+    expect(await ensureNativeCapturePermission()).toBe(false);
   });
 
   it('reports a take the App ended on its own as a capture failure, keeping what came', async () => {
@@ -737,9 +736,9 @@ describe('NativePcmCapture', () => {
     window.addEventListener(VOICE_INPUT_FALLBACK_EVENT, fallbacks);
     try {
       // macOS Desktop allows native capture even when TCC is undetermined (prompts in start).
-      expect(await nativeCaptureAllowed()).toBe(true);
+      expect(await ensureNativeCapturePermission()).toBe(true);
       noteAppVoice({ app_hold: false });
-      expect(await nativeCaptureAllowed()).toBe(false);
+      expect(await ensureNativeCapturePermission()).toBe(false);
       noteAppVoice({ app_hold: true });
 
       // Direct start forwards saved deviceUid and announces fallback.

@@ -56,15 +56,6 @@ const LEVEL_SAMPLES = Math.round(NATIVE_CAPTURE_SAMPLE_RATE * VOICE_LEVEL_INTERV
 
 export { appRecordsEveryTake };
 
-/** Whether the App records this take: it records every take here, and its microphone is
- *  allowed. Until the user has answered the microphone question the take is WebKit's, which
- *  asks it. */
-export const nativeCaptureAllowed = async (): Promise<boolean> => {
-  if (!appRecordsEveryTake()) return false;
-  // Android and macOS Desktop prompt during captureStart, where the shell can verify the caller.
-  return isAndroidNativeShell() || hasDesktopNativeVoiceCapture() || (await nativeVoicePermission()) === 'granted';
-};
-
 /** Ensures microphone permission for native capture when the shell advertises
  *  `voicePermissionRequest` (one road on iOS regardless of Lockdown Mode).
  *  Returns `true` when native capture may start, `false` when an older shell
