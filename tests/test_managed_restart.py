@@ -161,6 +161,7 @@ async def test_managed_unknown_start_cannot_launch_from_delivery_recovery(engine
     from core.restart_resume import managed_cut_identity, record_managed_cut
     from tests.test_model_hub_needs_person_launch import _Chat, SessionDeliveryRecoveryHandler
     from tests.test_model_hub_vibey_consumer import _vibey_service
+    from tests.test_vibey_agent import _until
 
     chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [], handles=[]))
     launches = []
@@ -174,11 +175,16 @@ async def test_managed_unknown_start_cannot_launch_from_delivery_recovery(engine
     )
     assert launches == [original.turn_id]
     launches.clear()
-    with engine.begin() as conn:
-        turn = deliveries.get_turn(conn, original.turn_id)
-        turn = deliveries.mark_start_unknown(conn, original.turn_id, expected_version=turn["version"], receipt={})
-        record_managed_cut(conn, turn, {"phase": "pending", "owner": managed_cut_identity(turn), "token": "old"})
     try:
+        # An earlier recovery passed its first check before the hold landed.
+        async with chat.turns._session_launch_lock(SESSION):
+            earlier = asyncio.create_task(chat.turns._start_persisted_turn(original.turn_id))
+            await _until(lambda: bool(chat.turns._dispatching_starts), "the earlier start never reached the launch lock")
+            with engine.begin() as conn:
+                turn = deliveries.get_turn(conn, original.turn_id)
+                turn = deliveries.mark_start_unknown(conn, original.turn_id, expected_version=turn["version"], receipt={})
+                record_managed_cut(conn, turn, {"phase": "pending", "owner": managed_cut_identity(turn), "token": "old"})
+        assert not await earlier and not launches
         await chat.turns.recover_durable_delivery_state(service_restart=True)
         await asyncio.gather(*chat.turns._owner_notices)
         assert any("could not confirm" in row["content_text"] for row in chat.notices())
@@ -194,11 +200,14 @@ async def test_managed_unknown_start_cannot_launch_from_delivery_recovery(engine
         await chat.gateway.close()
 
 
-@pytest.mark.parametrize("failure", ["context", "process", "offline", "second-managed-cut"])
+@pytest.mark.parametrize("failure", ["context", "process", "offline", "offline-legacy", "second-managed-cut"])
 async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engine, session, tmp_path, monkeypatch, failure):
     """MESSAGE-DELIVERY-360: A prepared generation survives a lost launch and transport wait."""
+    import json
+
+    from core import restart_resume
     from core.handlers.model_hub.adapter import RawOutcomeKind
-    from core.restart_resume import managed_cut
+    from core.restart_resume import managed_cut, record_managed_cut
     from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, LiveInvokeHandle, _outcome, _source
     from tests.test_model_hub_needs_person_launch import _Chat
     from tests.test_model_hub_vibey_consumer import _body, _vibey_service
@@ -223,6 +232,16 @@ async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engi
         )
         await asyncio.wait_for(stream.started.wait(), 3)
         await old.turns._join_pending_native_start(original.turn_id)
+        if failure == "process":
+            # One earlier real interruption consumed part of the restart budget.
+            with engine.begin() as conn:
+                turn = deliveries.get_turn(conn, original.turn_id)
+                receipt = json.loads(turn["start_receipt_json"])
+                receipt.update(restart_streak=1, restart_process="older", restart_response_seq=None)
+                assert deliveries.cas_turn(
+                    conn, original.turn_id, expected_version=turn["version"], expected_states=("active",),
+                    values={"start_receipt_json": json.dumps(receipt)},
+                )
         assert await old.turns.prepare_managed_restart("first")
         assert (await old.turns.deliver(
             DeliveryRequest(session_id=SESSION, priority="p3", content="next"), context=old.context(),
@@ -242,7 +261,12 @@ async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engi
             with engine.connect() as conn:
                 assert managed_cut(conn, deliveries.get_turn(conn, original.turn_id))["phase"] == "joined"
             chat = successor()
-        elif failure == "offline":
+        elif failure in {"offline", "offline-legacy"}:
+            if failure == "offline-legacy":
+                # Model the same lost runtime from a prior ordinary restart.
+                with engine.begin() as conn:
+                    turn = deliveries.get_turn(conn, original.turn_id)
+                    record_managed_cut(conn, turn, None)
             chat = successor()
             with monkeypatch.context() as scope:
                 scope.setattr(chat.turns, "_transport_can_deliver", lambda _platform: False)
@@ -250,6 +274,9 @@ async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engi
                 assert not chat.starts and not chat.turns.in_flight and chat.turns._reruns_awaiting_transport
                 # No task is making progress during the grace. A second handoff is immediate.
                 assert await asyncio.wait_for(chat.turns.prepare_managed_restart("offline"), 0.5)
+            with engine.connect() as conn:
+                cut = managed_cut(conn, deliveries.get_turn(conn, original.turn_id))
+                assert cut is None if failure == "offline-legacy" else cut["phase"] == "joined"
             chat = successor()
         else:
             chat = successor()
@@ -280,6 +307,8 @@ async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engi
                 turn = deliveries.get_turn(conn, original.turn_id)
                 assert turn["runtime_turn_id"] is None and managed_cut(conn, turn)["phase"] == "ready"
             if failure == "process":
+                assert deliveries.restart_receipt(turn)["restart_streak"] == 2
+                monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "replacement-process")
                 chat = successor()
         await chat.turns.recover_durable_delivery_state(service_restart=True)
         await chat.settled()

@@ -195,8 +195,16 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         or session["agent_backend"] != "vibey"
         or (stop_requested(conn, turn) and came_back(conn, str(turn["session_id"]), str(turn["id"])) is None)
         or _initial_run_ended(conn, str(turn["id"]))
-        or restart_streak(conn, turn)[0] >= RESTART_RESUME_LIMIT
     ):
+        return "unavailable"
+    cut = managed_cut(conn, turn)
+    if cut and cut.get("phase") == "ready" and managed_cut_allows_resume(turn, cut):
+        # Rotation already charged this restart. Losing a process with no
+        # successor dispatch does not cut another execution.
+        streak = int(deliveries.restart_receipt(turn).get("restart_streak") or 0)
+    else:
+        streak, _ = restart_streak(conn, turn)
+    if streak >= RESTART_RESUME_LIMIT:
         return "unavailable"
     if deliveries.turn_has_unresolved_steer(conn, str(turn["id"])):
         return "wait"

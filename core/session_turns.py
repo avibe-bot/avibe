@@ -7726,7 +7726,6 @@ class SessionTurnManager:
                     latest is None
                     or latest["state"] != "starting"
                     or latest.get("start_attempt_id") != attempt_id
-                    or managed_start_held(conn, latest)
                     or (shared_bot_inputs and latest.get("start_receipt_outcome") != turn.get("start_receipt_outcome"))
                     or not fresh_deliveries
                     or latest.get("initial_delivery_id") != fresh_deliveries[0].get("id")
@@ -7927,6 +7926,14 @@ class SessionTurnManager:
                     return projected.logical_turn_id == turn_id
                 if self._managed_restart is not None:
                     return False
+                if backend == "vibey":
+                    # A handoff may have left a durable hold while this launch
+                    # was awaiting validation or the Session launch lock.
+                    with self._sqlite_engine().connect() as conn:
+                        latest = delivery_store.get_turn(conn, turn_id)
+                        if (latest is None or latest["state"] != "starting" or latest.get("start_attempt_id") != attempt_id
+                                or managed_start_held(conn, latest)):
+                            return False
                 await self._run(
                     str(turn["session_id"]),
                     resolved,
@@ -13727,6 +13734,8 @@ class SessionTurnManager:
             turn = delivery_store.get_turn(conn, turn_id)
             if turn is None or str(turn.get("start_attempt_id") or "") != attempt_id:
                 return "unavailable"
+            if self._start_is_live(str(turn["session_id"]), turn_id, attempt_id):
+                return "rerun"  # Another recovery pass took this Turn during steer reconciliation.
             cut = managed_cut(conn, turn)
             stopping = cut is not None and stop_requested(conn, turn)
             decision = self._restart_resume_coordinator().lost_runtime(conn, turn)
@@ -15803,10 +15812,11 @@ class SessionTurnManager:
         adapter = getattr(service, "agents", {}).get("vibey")
         pause = handoff.released, handoff.changed
         projected_ids: set[str] = set()
-        if isinstance(adapter, VibeyAgent):
-            for session_id, projected in self.in_flight.items():
-                if projected.logical_turn_id and self._context_backend(projected.context) == "vibey":
-                    projected_ids.add(projected.logical_turn_id)
+        for session_id, projected in self.in_flight.items():
+            if (projected.logical_turn_id and not projected.task.done()
+                    and self._context_backend(projected.context) == "vibey"):
+                projected_ids.add(projected.logical_turn_id)
+                if isinstance(adapter, VibeyAgent):
                     adapter.pause_for_managed_restart(session_id, projected.logical_turn_id, pause)
 
         # The pause keeps effects at their existing owners. Put the hold on disk
@@ -15831,7 +15841,9 @@ class SessionTurnManager:
                             )
                             if turn is None:
                                 continue
-                    elif turn["state"] != "active":
+                    elif turn["state"] != "active" or turn["id"] not in projected_ids:
+                        # An ownerless Turn may already be waiting for startup
+                        # recovery or an IM transport. This handoff did not cut it.
                         continue
                     exact = managed_cut_identity(turn)
                     previous = managed_cut(conn, turn)
