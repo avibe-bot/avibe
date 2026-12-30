@@ -298,3 +298,17 @@ def test_the_longest_letter_fits_into_the_call(relay):
     _answers(relay, "files/begin", 200, {"places": [f"{n:032x}" for n in range(100)]})
     assert len(relay.begin_files("k" * 43, relay.server.keys["Two"], relay.number, [2_014_400_000] * 100)) == 100
     assert len(json.dumps([2_014_400_000] * 100)) < 4096
+
+
+def test_a_piece_on_a_slow_line_gives_a_sign_of_life_and_a_sign_breaks_nothing(monkeypatch):
+    now, told = [0.0], []
+    monkeypatch.setattr(mail_store.time, "monotonic", lambda: now[0])
+
+    def tell():
+        told.append(now[0])
+        raise OSError("the disk is full")
+
+    body = mail_store._Body(b"x" * 10 * mail_store._BLOCK, mail_store._Clock(), mail_store.signs(tell))
+    while body.read():
+        now[0] += 25
+    assert told == [75.0, 150.0, 225.0]

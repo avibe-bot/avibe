@@ -61,7 +61,7 @@ class Files:
 
     # The store
 
-    def _get(self, address, length, stop):
+    def _get(self, address, length, stop, moving):
         key = re.fullmatch(rf"https://{re.escape(_HOST)}/files/(\S+)\?get", address).group(1)
         self.gets.append(key)
         said = self.gives.pop(0) if self.gives else None
@@ -70,7 +70,7 @@ class Files:
         data = said or self.lies.get(key)
         return data if data is not None and len(data) == length else Said(Answer.UNKNOWN, "the store says 404")
 
-    def _put(self, address, sealed, stop):
+    def _put(self, address, sealed, stop, moving):
         said = self._answer(address, sealed)
         return Said(said, "" if said == Answer.ASK else f"a stand-in says {said.value}")
 

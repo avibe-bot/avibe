@@ -99,7 +99,7 @@ def want(conn, uid: str, ns: list[int], now: datetime, road: Road = ORDINARY) ->
     have = _wanted(conn, uid, road)
     # Whoever asks does not wait for what went wrong before with these. The others keep their times: `vibe inbox fetch` asks every few seconds.
     kept = {key: {n: value for n, value in (have or {}).get(key, {}).items() if int(n) not in ns} for key in ("tries", "rests")}
-    payload = json.dumps(dict(want=sorted({*ns, *(have or {}).get("want", ())}), **kept))
+    payload = json.dumps(dict(want=sorted({*ns, *(have or {}).get("want", ())}), **kept, **({} if road is ORDINARY else dict(asked=now.isoformat()))))
     if have is None:
         conn.execute(work.insert().values(**road.work, slot=uid, id=str(uuid4()), created_at=now.isoformat(), due_at=now.isoformat(), payload_json=payload))
     else:

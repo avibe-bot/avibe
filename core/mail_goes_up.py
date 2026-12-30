@@ -186,7 +186,7 @@ def programs(conn, uid: str, names) -> list[str]:
 def keep(conn, scope: dict, parcel: Parcel, now: datetime) -> None:
     """In the transaction that writes the letter."""
     files = [dict(asdict(source), name=name) for name, source in zip(parcel.names, parcel.sources)]
-    mail_friends._put(conn, scope, KIND, parcel.uid, dict(files=files, until=(now + TRIED_FOR).isoformat(), gone=0, tries=0, why=None), now, due=now)
+    mail_friends._put(conn, scope, KIND, parcel.uid, dict(files=files, until=(now + TRIED_FOR).isoformat(), gone=0, tries=0, why=None, moved=now.isoformat()), now, due=now)
     mail_friends.changed(conn)
 
 
@@ -205,7 +205,7 @@ def next_state(conn, scope: dict, uid: str, now: datetime) -> str:
     said = payload(conn, scope, uid)
     if said is None:
         return "waiting"
-    save(conn, scope, uid, dict(said, until=(now + TRIED_FOR).isoformat()), now)
+    save(conn, scope, uid, dict(said, until=(now + TRIED_FOR).isoformat(), moved=now.isoformat()), now)
     return STATE
 
 
@@ -236,6 +236,11 @@ def orphans(scope: dict):
 ENDED = frozenset({"file_changed", "file_is_ours", "takes_no_files", "files_full", "files_missing", "not_up"})
 
 
+def still(moved: str | None) -> bool:
+    """Whether nothing has moved for five minutes. Asked where it is shown: without a line, asleep or before a Keychain that asks no lane runs that could say so."""
+    return moved is not None and mail._now() - datetime.fromisoformat(moved) > timedelta(minutes=5)
+
+
 def standing(conn, uid: str, size: int) -> dict:
     """For the page of a letter of ours that names files of so many bytes: how far they are, or why it did not go. Nothing once it has left."""
     row = conn.execute(select(outbox.c.state, outbox.c.reason, work.c.payload_json).select_from(outbox.outerjoin(
@@ -244,5 +249,6 @@ def standing(conn, uid: str, size: int) -> dict:
         return {}
     said = json.loads(row.payload_json or "{}")
     why, ended = said.get("why") or {}, row.state != STATE
-    return dict(up=dict(gone=said.get("gone", 0), size=size, why=row.reason if ended else why.get("word"), name=why.get("name"),
+    word = row.reason if ended else why.get("word") or ("not_now" if still(said.get("moved")) else None)
+    return dict(up=dict(gone=said.get("gone", 0), size=size, why=word, name=why.get("name"),
                         until=None if ended else said.get("until"), **(dict(ended=True) if ended else {})))

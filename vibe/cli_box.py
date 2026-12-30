@@ -265,7 +265,9 @@ _LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no lon
 def _how(file: dict[str, Any]) -> str:
     said = _LATER[file["state"]]
     if file["state"] == "coming" and type(file.get("here")) is int and type(file.get("size")) is int and file["here"] > 0:
-        return f"{said}, {min(99, 100 * file['here'] // max(1, file['size']))}%"
+        said = f"{said}, {min(99, 100 * file['here'] // max(1, file['size']))}%"
+    if file.get("rests") is True:
+        said += "; nothing has come for some minutes, it goes on by itself"
     if file["state"] == "no_room":
         return f"{said}: {_size(file.get('need'))} more have to be free"
     return f"{said}; there was no room for it here in time" if file.get("no_room") is True else said
@@ -312,6 +314,7 @@ _RESTS = {
     "too_slow": "the connection is too slow",
     "store_refuses": "the store at avibe.bot does not take them now",
     "store_unknown": "the store at avibe.bot does not take them now",
+    "not_now": "nothing has gone up for some minutes, without a connection or because another letter's files go first",
 }
 
 

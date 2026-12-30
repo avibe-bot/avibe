@@ -156,11 +156,63 @@ def test_the_partner_reads_how_far_its_files_are_and_what_stops_them(up, shell, 
     assert '\n  Not sent: one of its files was changed before it had gone up. Write it again. The file: "film.mov".\n' in said, said
 
 
+def test_what_does_not_move_says_so_though_no_lane_runs_that_could(up, shell, small):
+    """Without a line the whole exchange stands still, and before a Keychain that asks. Nobody writes a reason then."""
+    letter, homes = up.write(("film.mov", _data(4 * small))), up.homes  # noqa: F811
+    _process(up, 3)
+    seen = lambda: (lambda way: (way["why"], way["gone"]))(_thread(homes, "One", letter.envelope.id)["up"])
+    homes.relay.advance(290)
+    assert seen() == (None, 2 * small)
+    homes.relay.advance(20)
+    assert seen() == ("not_now", 2 * small) and _api(homes, "One", "threads")["threads"][0]["newest"]["up"]["why"] == "not_now"
+    assert "its files stopped at 50% of 391 KB: nothing has gone up for some minutes" in shell("One", "outbox")[1]
+    _process(up, 1)
+    assert seen() == (None, 3 * small)
+
+
+def test_a_file_is_called_as_the_letter_calls_it_and_never_as_the_disk_does(up, small):
+    letter = up.write(("film.mov", _data(4 * small)))
+    with up.homes.services["One"].engine.begin() as conn:  # He put it into the chat, where it lies under a name of ours.
+        said = up.said(letter)
+        said["files"][0]["path"] = str((up.folder / "film.mov").rename(up.folder / "att_01HZX.bin"))
+        conn.execute(models.mail_friend_work.update().filter_by(slot=letter.envelope.id).values(payload_json=json.dumps(said)))
+    _process(up, 2)
+    (up.folder / "att_01HZX.bin").rename(up.folder / "away")
+    up.run()
+    assert up.said(letter)["why"] == dict(word="no_such_file", name="film.mov")
+    (up.folder / "att_01HZX.bin").write_bytes(b"other" * 80_000)
+    up.homes.relay.advance(700)
+    up.run()
+    assert up.state(letter) == "file_changed" and up.said(letter)["why"]["name"] == "film.mov"
+
+
+def test_what_comes_and_does_not_move_says_so_too(down, small):
+    import os
+
+    from vibe import cli_box
+
+    down.write(("film.mov", _data(4 * small)))
+    homes, uid = down.up.homes, _came(down.up)[0].id  # noqa: F811
+    down.run(steps=2)
+    file, = down.states()["later"]
+    assert file["state"] == "coming" and "rests" not in file and file["here"] == 2 * small
+    past = homes.relay.now.timestamp()
+    for path in (down.files / uid, *(down.files / uid).iterdir()):
+        os.utime(path, (past, past))
+    homes.relay.advance(310)
+    file, = down.states()["later"]
+    assert file["rests"] is True and cli_box._how(file) == "on its way, 50%; nothing has come for some minutes, it goes on by itself"
+    assert _thread(homes, "Two", uid)["later"][0]["rests"] is True
+    down.run(steps=1)  # The next piece ends it.
+    file, = down.states()["later"]
+    assert "rests" not in file and file["here"] == 3 * small
+
+
 def test_every_reason_for_a_rest_has_its_words(up, shell, small):
     from core import mail_goes_up_lane as lane
     from vibe import cli_box
 
-    assert cli_box._RESTS.keys() == lane.FULL | {word for word, _ in lane._WHY.values()}
+    assert cli_box._RESTS.keys() == lane.FULL | {word for word, _ in lane._WHY.values()} | {"not_now"}
     up.write(("a.pdf", _data(small)))
     up.no["begin"] = 409, {"error": "receiver_full"}
     up.run()
