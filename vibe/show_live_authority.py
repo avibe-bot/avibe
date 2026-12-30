@@ -234,7 +234,19 @@ class ShowFence:
                 and result.refreshed
                 and after.record["authorization_state"] == "current"
                 and after.record["id"] == result.payload.get("authorization_ref")
-                and {**identity, **after.record["claims"], "authorization_ref": after.record["id"]} == result.payload
+                and isinstance(after.record.get("email"), str)
+                and bool(after.record["email"].strip())
+                and {
+                    **{
+                        key: value
+                        for key, value in identity.items()
+                        if key not in remote._SESSION_AUTHORIZATION_CLAIM_KEYS
+                        and key not in {"vibe_instance_kind", "claims_issued_at"}
+                    },
+                    "email": after.record["email"].strip(),
+                    **after.record["claims"],
+                    "authorization_ref": after.record["id"],
+                } == result.payload
             ):
                 if before.files == after.files:
                     baseline = after
