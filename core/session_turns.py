@@ -8126,17 +8126,18 @@ class SessionTurnManager:
             )
         projected = self.in_flight.get(session_id)
         if projected is not None and projected.logical_turn_id == turn_id:
-            projected.task.add_done_callback(partial(self._after_rerun, session_id))
+            projected.task.add_done_callback(partial(self._after_rerun, session_id, projected))
         return True
 
-    def _after_rerun(self, session_id: str, task: "asyncio.Task[None]") -> None:
+    def _after_rerun(self, session_id: str, runner: Turn, _task: "asyncio.Task[None]") -> None:
         """A rerun may end before its adapter owns the command the restart left running:
         cancelled (a Stop, the backend disabled or refreshed) or failed before dispatch. Vibey's
         T2 then ends that command with a canceled Turn, or hands it to a Watch as a failed run's
         is, rather than leaving it running unowned. After the adapter ran it finds nothing; a
         shutdown leaves the command for the next start's rerun."""
 
-        if getattr(self.controller, "shutdown_requested", False) is True:
+        if (getattr(self.controller, "shutdown_requested", False) is True
+                or (runner.managed_restart_cut and runner.cancel_settled_by != SETTLED_BY_STOPPED)):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -15856,7 +15857,18 @@ class SessionTurnManager:
                         claimed.append(turn)
             return claimed
 
-        def confirm(turn: dict[str, Any]) -> None:
+        def confirm(turn: dict[str, Any]) -> bool:
+            """Retry only a known shell exit whose wrapper or group is still retiring."""
+            group_retiring = False
+
+            def check_shell(job_id, call, exit_code):
+                nonlocal group_retiring
+                completion = adapter.completed_shell_for_restart(job_id, call, exit_code)
+                group_retiring |= completion is None
+                # Inspect the rest of the transcript before waiting on any group.
+                # None still cannot authorize a joined receipt below.
+                return completion is not False
+
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
                 current = delivery_store.get_turn(conn, turn["id"])
@@ -15864,9 +15876,12 @@ class SessionTurnManager:
                 if (current and current["state"] == "active" and managed_cut_identity(current) == exact
                         and managed_cut(conn, current) == {"phase": "pending", "owner": exact, "token": handoff.token}
                         and not stop_requested(conn, current) and transcript_is_safe_to_continue(
-                            conn, current, verify_shell=adapter.completed_shell_for_restart,
+                            conn, current, verify_shell=check_shell,
                         )):
+                    if group_retiring:
+                        return True
                     record_managed_cut(conn, current, {"phase": "joined", "owner": exact, "token": handoff.token})
+            return False
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.MANAGED_RESTART_PROOF_TIMEOUT
@@ -15898,18 +15913,21 @@ class SessionTurnManager:
                     else:
                         still_running.append(turn)
             pending = still_running
+            recheck_groups = False
             for task in tuple(joining):
                 if task.done():
-                    turn = joining.pop(task)
-                    if task.cancelled():
-                        await self._run_off_loop(partial(confirm, turn))
+                    if task.cancelled() and loop.time() < deadline and await self._run_off_loop(partial(confirm, joining[task])):
+                        recheck_groups = True
+                    else:
+                        joining.pop(task)
             remaining = deadline - loop.time()
-            if remaining <= 0 or not (pending or joining):
+            if handoff.released.is_set() or remaining <= 0 or not (pending or joining):
                 break
             try:
-                await asyncio.wait_for(handoff.changed.wait(), remaining)
+                await asyncio.wait_for(handoff.changed.wait(), min(0.025, remaining) if recheck_groups else remaining)
             except asyncio.TimeoutError:
-                break
+                if not recheck_groups:
+                    break
 
     async def release_for_service_shutdown(self) -> int:
         """Settle accepted Run owners and early Stops without draining replacement work.

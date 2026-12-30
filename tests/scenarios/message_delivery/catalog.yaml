@@ -770,5 +770,6 @@ scenarios:
       - tests/test_managed_restart.py::test_managed_cut_never_kills_foreground_shell_and_resumes_after_proved_exit
       - tests/test_managed_restart.py::test_managed_unknown_start_cannot_launch_from_delivery_recovery
       - tests/test_managed_restart.py::test_a_joined_turn_can_retry_until_its_runner_actually_takes_over
+      - tests/test_managed_restart.py::test_managed_cut_leaves_followup_behind_the_open_hosted_search
 next_priority:
   - MESSAGE-DELIVERY-342

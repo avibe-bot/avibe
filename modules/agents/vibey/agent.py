@@ -709,7 +709,13 @@ class VibeyAgent(BaseAgent):
 
     def _service_stopping(self, run: _Run) -> bool:
         """Whether the service is stopping under a run nobody asked to stop."""
-        return not run.stop_requested and getattr(self.controller, "shutdown_requested", False) is True
+        if run.stop_requested:
+            return False
+        if getattr(self.controller, "shutdown_requested", False) is True:
+            return True
+        manager = getattr(self.controller, "session_turns", None)
+        managed_cut = getattr(type(manager), "is_managed_restart_cut", None)
+        return callable(managed_cut) and managed_cut(manager, run.request.context)
 
     def _resume_turn_inputs(self, session_id: str, source_turn_id: Any) -> tuple[int, ...]:
         """Committed inputs of the failed task, including steers across its retry ancestry."""
@@ -816,11 +822,11 @@ class VibeyAgent(BaseAgent):
         run.managed_restart_pause = pause
         return run.agent is not None and run.agent.pause_for_restart(*pause)
 
-    def completed_shell_for_restart(self, job_id: str, call: CallInstance, exit_code: int) -> bool:
+    def completed_shell_for_restart(self, job_id: str, call: CallInstance, exit_code: int) -> bool | None:
         from core.agent_core.tools.jobs import LocalJobHost
 
         jobs = self._tools().jobs
-        return isinstance(jobs, LocalJobHost) and jobs.completed_for_restart(job_id, call, exit_code)
+        return jobs.completed_for_restart(job_id, call, exit_code) if isinstance(jobs, LocalJobHost) else False
 
     async def handle_stop(self, request: AgentRequest) -> bool:
         run = self._stop_target(request)
@@ -2180,7 +2186,8 @@ class VibeyAgent(BaseAgent):
             # The rows stay accepted and unconsumed: the recovery owner admits them (T3)
             # without waiting for the Session's next message.
             logger.exception("Vibey could not admit returned inputs for Session %s", run.session_id)
-            self._schedule_recovery()
+            if not self._service_stopping(run):
+                self._schedule_recovery()
         return tuple(consumed)
 
     # --- resume (recovery.md T2, T3) -------------------------------------------

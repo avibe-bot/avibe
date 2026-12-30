@@ -256,7 +256,17 @@ async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engi
                 turn = deliveries.get_turn(conn, original.turn_id)
                 assert turn["runtime_turn_id"] and managed_cut(conn, turn)["phase"] == "consumed"
             chat.turns.MANAGED_RESTART_GRACE = 0
-            assert await chat.turns.prepare_managed_restart("second")
+            old_recoveries = []
+            adapter = chat.controller.agent_service.agents["vibey"]
+
+            async def settle(_session):
+                old_recoveries.append("settlement")
+
+            with monkeypatch.context() as scope:
+                scope.setattr(adapter, "_schedule_recovery", lambda: old_recoveries.append("scheduled"))
+                scope.setattr(chat.turns, "_settle_vibey_session", settle)
+                assert await chat.turns.prepare_managed_restart("second")
+            assert not old_recoveries
             assert second_stream.cancelled.is_set()
             with engine.connect() as conn:
                 assert managed_cut(conn, deliveries.get_turn(conn, original.turn_id))["phase"] == "joined"
@@ -320,6 +330,59 @@ async def test_a_joined_turn_can_retry_until_its_runner_actually_takes_over(engi
             if handoff := chat.turns._managed_restart:
                 await chat.turns.abort_managed_restart(handoff.token)
             await chat.gateway.close()
+
+
+async def test_managed_cut_leaves_followup_behind_the_open_hosted_search(engine, session, tmp_path, monkeypatch):
+    """MESSAGE-DELIVERY-360: The old runner must not insert a user row into a deferred search exchange."""
+    from core.agent_core.messages import AssistantMessage, HostedAction, HostedNative, HostedRecord, HostedSummary, HostedToolBlock
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from tests.agent_core.ai.test_anthropic_deferred import USE
+    from tests.agent_core.fakes import ORIGIN
+    from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, _outcome, _source
+    from tests.test_model_hub_needs_person_launch import _Chat
+    from tests.test_model_hub_vibey_consumer import _vibey_service
+
+    source = _source("src_deferred", "Model", protocol="openai_chat")
+    stream = BlockingLiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source.id))
+    chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, [source], handles=[stream]))
+    chat.turns.MANAGED_RESTART_GRACE = 0
+    adapter = chat.controller.agent_service.agents["vibey"]
+    try:
+        original = await chat.turns.deliver(
+            DeliveryRequest(session_id=SESSION, priority="p3", content="search"), context=chat.context(),
+        )
+        await asyncio.wait_for(stream.started.wait(), 3)
+        await chat.turns._join_pending_native_start(original.turn_id)
+        # The persisted shape is a native Anthropic search waiting on its next
+        # request. Keep control of that next request at the real model read.
+        exchange = AssistantMessage(
+            (HostedToolBlock(id=USE["id"], tool="web_search", action=HostedAction(type="search", queries=("search",)),
+                             record=HostedRecord(status="pending"),
+                             native=HostedNative(source_id=source.id, payload=(USE,))),),
+            origin=ORIGIN, stop_reason="tool_use", hosted_summary=HostedSummary(),
+        )
+        await SQLiteTranscriptStore(engine).append_response(SESSION, exchange, final=False, turn_id=original.turn_id)
+        assert await adapter._deferred_continuation_open(SESSION)
+        followup = await chat.turns.deliver(
+            DeliveryRequest(session_id=SESSION, priority="p1", content="follow-up"), context=chat.context(),
+        )
+        with engine.connect() as conn:
+            added = deliveries.get_delivery(conn, followup.delivery_id)
+            assert added["state"] == "accepted" and added["turn_id"] == original.turn_id
+        old_recovery = []
+        monkeypatch.setattr(adapter, "_schedule_recovery", lambda: old_recovery.append("scheduled"))
+        assert await chat.turns.prepare_managed_restart("handoff")
+        assert stream.cancelled.is_set()
+        assert await adapter._deferred_continuation_open(SESSION)
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql(
+                "SELECT context_seq FROM messages WHERE id=?", (added["message_id"],),
+            ).scalar_one() is None
+        assert not old_recovery
+    finally:
+        await chat.turns.abort_managed_restart("handoff")
+        await chat.gateway.close()
 
 
 async def test_web_stays_online_and_durable_until_managed_supervisor_handoff(isolated_state, tmp_path, monkeypatch):
@@ -404,15 +467,16 @@ async def test_web_stays_online_and_durable_until_managed_supervisor_handoff(iso
 
 
 @pytest.mark.reap_processes
-@pytest.mark.parametrize('shell_boundary', ['running', 'before-deadline', 'during-join'])
+@pytest.mark.parametrize('shell_boundary', ['running', 'before-deadline', 'during-join', 'group-exiting', 'group-lingers'])
 async def test_managed_cut_never_kills_foreground_shell_and_resumes_after_proved_exit(
-    engine, session, tmp_path, shell_boundary,
+    engine, session, tmp_path, shell_boundary, monkeypatch,
 ):
     """MESSAGE-DELIVERY-360: A real shell's effects happen once, whether it is joined or unconfirmed."""
     import json
     import os
     import shlex
 
+    from core.agent_core.tools import jobs as job_runtime
     from core.handlers.model_hub.adapter import RawOutcomeKind
     from core.restart_resume import managed_cut
     from modules.agents.vibey.tools import local_tool_suite
@@ -444,16 +508,28 @@ async def test_managed_cut_never_kills_foreground_shell_and_resumes_after_proved
     old.controller.agent_service.agents['vibey']._tool_suite = suite
     old.turns.MANAGED_RESTART_GRACE = 0
     new = None
+    probes = []
     try:
         admitted = await old.turns.deliver(DeliveryRequest(session_id=SESSION, priority='p3', content='write once'),
                                           context=old.context())
         await _until(sentinel.exists, 'the original shell never performed its effect')
         (job,) = [path for path in jobs_dir.iterdir() if (path / 'meta.json').is_file()]
         original_task = old.turns.in_flight[SESSION].task
-        if shell_boundary == 'before-deadline':
+        if shell_boundary in {'before-deadline', 'group-exiting', 'group-lingers'}:
             release.touch()
             await asyncio.wait_for(next_model.started.wait(), 5)
             await _until(lambda: suite.jobs.exited_without_group(job.name), 'the wrapper process group did not exit')
+        if shell_boundary in {'group-exiting', 'group-lingers'}:
+            pgid = suite.jobs.meta(job.name)['process']['pgid']
+            group_exists = job_runtime._group_exists
+
+            def pending_exit(probed):
+                if probed != pgid:
+                    return group_exists(probed)
+                probes.append(probed)
+                return shell_boundary == 'group-lingers' or len(probes) <= 2
+
+            monkeypatch.setattr(job_runtime, '_group_exists', pending_exit)
         drain = asyncio.create_task(old.turns.prepare_managed_restart('handoff'))
         if shell_boundary == 'during-join':
             await _until(lambda: old.turns.managed_restart_pause() is not None, 'restart did not enter proof window')
@@ -462,8 +538,15 @@ async def test_managed_cut_never_kills_foreground_shell_and_resumes_after_proved
         shell_completed = shell_boundary != 'running'
         with engine.connect() as conn:
             turn = deliveries.get_turn(conn, admitted.turn_id)
-            assert managed_cut(conn, turn)['phase'] == ('joined' if shell_completed else 'pending')
+            assert managed_cut(conn, turn)['phase'] == (
+                'joined' if shell_completed and shell_boundary != 'group-lingers' else 'pending'
+            )
         assert sentinel.read_text() == 'x'
+        if shell_boundary == 'group-lingers':
+            assert original_task.cancelled() and len(probes) >= 2
+            return
+        if shell_boundary == 'group-exiting':
+            assert len(probes) >= 3
         if not shell_completed:
             assert not original_task.done()
             assert suite.jobs.status(job.name).state == 'running'
