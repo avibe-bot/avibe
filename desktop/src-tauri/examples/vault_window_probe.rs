@@ -404,6 +404,10 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 self.activate();
             }
             self.open_workbench();
+            self.on_main_window("main_window.make_first_responder", |window, webview| {
+                let responder: &objc2_app_kit::NSResponder = webview;
+                window.makeFirstResponder(Some(responder));
+            });
             self.on_main_window("trace.arm", |_, workbench| trace::arm(workbench));
             trace::watch_the_main_thread(self.app.clone());
             self.reserve_and_draw();
@@ -712,6 +716,10 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             );
             assert!(self.on_main_window("main_window.is_visible", |window, _| window.isVisible()));
             self.open_workbench();
+            self.on_main_window("main_window.make_first_responder", |window, webview| {
+                let responder: &objc2_app_kit::NSResponder = webview;
+                window.makeFirstResponder(Some(responder));
+            });
             self.on_main_window("trace.arm", |_, workbench| trace::arm(workbench));
             trace::watch_the_main_thread(self.app.clone());
             self.reserve_and_draw();
@@ -793,6 +801,9 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         /// zero pause in the same JS turn (Case B).
         fn step3_close_and_reopen_replaces_committed_window(&mut self) {
             let sandbox = format!("http://localhost:{}", self.port);
+            if self.focus {
+                self.wait_for_workbench_focus("step1-before-open-focus");
+            }
 
             // Negative proof (existing rule intact): attempting `about:blank` +
             // fragment-only `location.replace` on a committed child does NOT
