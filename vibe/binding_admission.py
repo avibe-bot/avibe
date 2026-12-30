@@ -129,7 +129,7 @@ def _binding_lease(path, desktop):
 
 @contextmanager
 def admitted(kind):
-    if kind not in ('address', 'pairing', 'desktop', 'publication', 'reset'):
+    if kind not in ('address', 'pairing', 'desktop', 'publication', 'reset', 'credential_migration'):
         raise ValueError('invalid operation kind')
     root = paths.get_state_dir()
     key = (os.path.realpath(root), kind)

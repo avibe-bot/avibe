@@ -5378,13 +5378,21 @@ def rotate_session_secret(config: V2Config) -> None:
     from vibe.system_secrets import SystemSecretStore
 
     store = SystemSecretStore()
+    held = config.remote_access.vibe_cloud
+    if not held.has_sealed_credentials():
+        live = V2Config.load().remote_access.vibe_cloud
+        if (live.has_sealed_credentials() and live.instance_id == held.instance_id
+                and resolve_remote_access(live)[0].session_secret == held.session_secret):
+            config.remote_access.vibe_cloud = live  # The move came between the caller's save and now.
     key = 'sys.remote.vibe_cloud.default.session_secret'
     new_secret = secrets.token_urlsafe(32)
-    prepared = store.prepare_live({key: new_secret})
+    # Rotation must not turn an unmigrated binding into a one-field cutover.
+    sealed = config.remote_access.vibe_cloud.has_sealed_credentials()
+    prepared = store.prepare_live({key: new_secret}) if sealed else {}
     with config_file_lock():
         cfg = V2Config.load()
         cloud = cfg.remote_access.vibe_cloud
-        if (cloud.instance_id != config.remote_access.vibe_cloud.instance_id
+        if (cloud.has_sealed_credentials() != sealed or cloud.instance_id != config.remote_access.vibe_cloud.instance_id
                 or cloud.session_secret_generation != config.remote_access.vibe_cloud.session_secret_generation
                 or cloud.session_secret != config.remote_access.vibe_cloud.session_secret):
             raise ValueError('local_binding_changed')
@@ -7586,6 +7594,11 @@ def _persist_pairing_impl(
                 }
             _check_pairing_home()
             try:
+                # Fail before retiring the source binding. A retry may have lost
+                # custody since the redeem.
+                if prepared is not None and (prepared or current_config.remote_access.vibe_cloud.has_sealed_credentials()):
+                    if not all(prepared.get(item.key) for item in REMOTE_FIELDS):
+                        raise ValueError('Cannot publish a partial or downgraded pairing')
                 from vibe.instance_address import cleanup_publication_lock
                 # Try, never wait in reverse lock order: a #4114 worker may
                 # own the lifecycle lock while reconciling an old connector.

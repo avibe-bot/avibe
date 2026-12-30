@@ -291,3 +291,97 @@ def test_migration_0162_upgrade_downgrade_reupgrade_round_trip(tmp_path):
     ):
         assert old in source
         assert classify_migration_source(source.replace(old, new)).permitted == "breaking"
+
+
+def test_read_definition_revision_caches_trigger_check_by_schema_version(tmp_path):
+    """Steady-state checks skip main.sqlite_schema once verified for PRAGMA schema_version,
+    and re-verify immediately whenever DDL (DROP TRIGGER, CREATE INDEX, etc.) bumps it."""
+    from storage import migrations
+    from storage.background_definitions import read_definition_revision
+    from storage.db import create_sqlite_engine
+
+    db_path = tmp_path / "schema_cache.sqlite"
+    migrations.run_migrations(db_path)
+    engine = create_sqlite_engine(db_path)
+    seen_sql: list[str] = []
+
+    def listener(_conn, _cursor, statement, _parameters, _context, _executemany):
+        seen_sql.append(statement)
+
+    try:
+        event.listen(engine, "before_cursor_execute", listener)
+
+        # 1) Cold read verifies sqlite_schema once and caches schema_version.
+        with engine.connect() as conn:
+            rev1 = read_definition_revision(conn, "watch")
+        assert rev1 == 0
+        assert sum("sqlite_schema" in s for s in seen_sql) == 1
+
+        # 2) Warm reads skip sqlite_schema completely (only pragma_schema_version + definition_revisions).
+        seen_sql.clear()
+        for _ in range(5):
+            with engine.connect() as conn:
+                assert read_definition_revision(conn, "watch") == 0
+        assert sum("sqlite_schema" in s for s in seen_sql) == 0
+        assert len(seen_sql) == 5
+
+        # 3) Unrelated DDL bumps schema_version -> re-verifies once, then resumes skipping sqlite_schema.
+        with sqlite3.connect(db_path) as raw:
+            raw.execute("CREATE INDEX IF NOT EXISTS ix_temp_sv_probe ON state_meta(updated_at)")
+        raw.close()
+        seen_sql.clear()
+        with engine.connect() as conn:
+            assert read_definition_revision(conn, "watch") == 0
+        assert sum("sqlite_schema" in s for s in seen_sql) == 1
+        seen_sql.clear()
+        with engine.connect() as conn:
+            assert read_definition_revision(conn, "watch") == 0
+        assert sum("sqlite_schema" in s for s in seen_sql) == 0
+
+        # 4) External DROP TRIGGER bumps schema_version -> invalidates cache immediately and returns None.
+        with sqlite3.connect(db_path) as raw:
+            trigger_sql = raw.execute(
+                "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name='definition_revisions_update'"
+            ).fetchone()[0]
+            raw.execute("DROP TRIGGER definition_revisions_update")
+        raw.close()
+        seen_sql.clear()
+        with engine.connect() as conn:
+            assert read_definition_revision(conn, "watch") is None
+        assert sum("sqlite_schema" in s for s in seen_sql) == 1
+
+        # 5) Restoring the trigger via DDL bumps schema_version -> re-verifies and re-enables fast path.
+        with sqlite3.connect(db_path) as raw:
+            raw.execute(trigger_sql)
+        raw.close()
+        seen_sql.clear()
+        with engine.connect() as conn:
+            assert read_definition_revision(conn, "watch") == 0
+        assert sum("sqlite_schema" in s for s in seen_sql) == 1
+        seen_sql.clear()
+        with engine.connect() as conn:
+            assert read_definition_revision(conn, "watch") == 0
+        assert sum("sqlite_schema" in s for s in seen_sql) == 0
+
+        # 6) cache_schema=False inside a write transaction must not poison the cache on ROLLBACK.
+        with sqlite3.connect(db_path) as raw:
+            raw.execute("DROP TRIGGER definition_revisions_update")
+        raw.close()
+        with engine.connect() as conn:
+            assert read_definition_revision(conn, "watch") is None
+        with engine.connect() as conn:
+            # Explicit BEGIN so pysqlite does not auto-commit the DDL statement.
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            conn.exec_driver_sql(trigger_sql)
+            # Sees 5 triggers inside uncommitted txn, but cache_schema=False must NOT cache this sv.
+            assert read_definition_revision(conn, "watch", cache_schema=False) == 0
+            conn.exec_driver_sql("ROLLBACK")
+        # Confirm the rollback really left only 4 triggers, then bump schema_version via unrelated DDL.
+        with sqlite3.connect(db_path) as raw:
+            raw.execute("DROP INDEX ix_temp_sv_probe")
+        raw.close()
+        with engine.connect() as conn:
+            assert read_definition_revision(conn, "watch") is None
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+        engine.dispose()
