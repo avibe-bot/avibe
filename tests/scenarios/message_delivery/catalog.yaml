@@ -771,5 +771,6 @@ scenarios:
       - tests/test_managed_restart.py::test_managed_unknown_start_cannot_launch_from_delivery_recovery
       - tests/test_managed_restart.py::test_a_joined_turn_can_retry_until_its_runner_actually_takes_over
       - tests/test_managed_restart.py::test_managed_cut_leaves_followup_behind_the_open_hosted_search
+      - tests/test_managed_restart.py::test_second_restart_fences_a_resume_before_it_can_dispatch
 next_priority:
   - MESSAGE-DELIVERY-342

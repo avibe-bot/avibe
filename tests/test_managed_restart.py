@@ -385,6 +385,143 @@ async def test_managed_cut_leaves_followup_behind_the_open_hosted_search(engine,
         await chat.gateway.close()
 
 
+@pytest.mark.parametrize("boundary", [
+    "status", "dispatch-guard", "claim", "claim-timeout", "claim-commit-timeout", "withdraw-refused",
+])
+async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, session, tmp_path, monkeypatch, boundary):
+    """MESSAGE-DELIVERY-360: Drained never precedes a late dispatch or an unconfirmed proof withdrawal."""
+    import threading
+
+    from sqlalchemy import event
+
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from core.restart_resume import managed_cut
+    from tests.test_model_hub_l3 import BlockingLiveInvokeHandle, LiveInvokeHandle, _outcome, _source
+    from tests.test_model_hub_needs_person_launch import _Chat
+    from tests.test_model_hub_vibey_consumer import _body, _vibey_service
+    from tests.test_vibey_agent import _until
+
+    src = _source("src_second_restart", "Model", protocol="openai_chat")
+    outcome = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=src.id)
+    first_stream, forbidden_stream = BlockingLiveInvokeHandle(outcome), BlockingLiveInvokeHandle(outcome)
+    first = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[first_stream]))
+    middle = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[forbidden_stream]))
+    latest = _Chat(engine, tmp_path, _vibey_service(tmp_path, [src], handles=[
+        LiveInvokeHandle(outcome, (_body("openai_chat", True),)),
+        LiveInvokeHandle(outcome, (_body("openai_chat", True),)),
+    ]))
+    first.turns.MANAGED_RESTART_GRACE = middle.turns.MANAGED_RESTART_GRACE = 0
+    timed_out = boundary.endswith("timeout")
+    if timed_out:
+        middle.turns.MANAGED_RESTART_PROOF_TIMEOUT = 0.05
+    entered, release, released_thread = asyncio.Event(), asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    tasks = []
+    old_settlements = []
+    worker = threading.local()
+
+    def block_claim_commit(_conn):
+        if getattr(worker, "claiming", False):
+            loop.call_soon_threadsafe(entered.set)
+            assert released_thread.wait(5), "the test did not release the SQLite commit"
+
+    monkeypatch.setattr(middle.turns, "_settle_model_hub_turn", lambda *args: old_settlements.append(args))
+    try:
+        original = await first.turns.deliver(
+            DeliveryRequest(session_id=SESSION, priority="p3", content="original"), context=first.context(),
+        )
+        await asyncio.wait_for(first_stream.started.wait(), 3)
+        await first.turns._join_pending_native_start(original.turn_id)
+        assert await first.turns.prepare_managed_restart("first")
+        assert (await first.turns.deliver(
+            DeliveryRequest(session_id=SESSION, priority="p3", content="next"), context=first.context(),
+        )).state == "queued"
+
+        if boundary == "status":
+            write = middle.turns._set_agent_status_async
+
+            async def pause_status(session_id, status):
+                if status == "running":
+                    entered.set()
+                    await release.wait()
+                return await write(session_id, status)
+
+            monkeypatch.setattr(middle.turns, "_set_agent_status_async", pause_status)
+        elif boundary == "dispatch-guard":
+            async def pause_guard(*args):
+                entered.set()
+                await release.wait()
+                return False  # Even a guard refusal must not settle on the losing side.
+
+            monkeypatch.setattr(middle.turns, "_run_dispatch_allowed", pause_guard)
+        else:
+            claim = middle.turns._claim_managed_resume
+
+            def pause_claim(*args, **kwargs):
+                if kwargs.get("withdraw"):
+                    return False if boundary == "withdraw-refused" else claim(*args, **kwargs)
+                if boundary == "claim-commit-timeout":
+                    worker.claiming = True
+                    try:
+                        return claim(*args, **kwargs)
+                    finally:
+                        worker.claiming = False
+                claimed = claim(*args, **kwargs)
+                loop.call_soon_threadsafe(entered.set)
+                assert released_thread.wait(5), "the test did not release the SQLite completion"
+                return claimed
+
+            if boundary == "claim-commit-timeout":
+                event.listen(engine, "commit", block_claim_commit)
+            monkeypatch.setattr(middle.turns, "_claim_managed_resume", pause_claim)
+
+        recovery = asyncio.create_task(middle.turns.recover_durable_delivery_state(service_restart=True))
+        tasks.append(recovery)
+        await asyncio.wait_for(entered.wait(), 3)
+        with engine.connect() as conn:
+            cut = managed_cut(conn, deliveries.get_turn(conn, original.turn_id))
+            before_commit = boundary in ("status", "dispatch-guard", "claim-commit-timeout")
+            assert cut["phase"] == ("ready" if before_commit else "consumed")
+            expected = {**cut, "phase": "ready"}
+        draining = asyncio.create_task(middle.turns.prepare_managed_restart("second"))
+        tasks.append(draining)
+        await _until(lambda: middle.turns.managed_restart_pause() is not None, "restart did not reach cutoff")
+        if boundary in ("claim", "withdraw-refused"):
+            assert not draining.done(), "drained lost track of the committed claim"
+            released_thread.set()
+        assert (await asyncio.wait_for(draining, 3)) is (not timed_out and boundary != "withdraw-refused")
+        if boundary == "claim-timeout":
+            # The live supervisor withdraws a refused handoff before the writer
+            # necessarily returns. Only a fresh recovery pass may then dispatch.
+            monkeypatch.setattr(middle.turns, "_transport_can_deliver", lambda _platform: False)
+            assert await middle.turns.abort_managed_restart("second")
+        release.set()
+        released_thread.set()
+        await asyncio.wait_for(recovery, 3)
+        await _until(lambda: not middle.turns.in_flight or forbidden_stream.started.is_set(),
+                     "the interrupted resume did not give back ownership")
+        assert not middle.starts and not forbidden_stream.started.is_set() and not old_settlements
+        with engine.connect() as conn:
+            turn = deliveries.get_turn(conn, original.turn_id)
+            assert turn["state"] == "active"
+            assert managed_cut(conn, turn) == (cut if boundary == "withdraw-refused" else expected)
+        if boundary != "withdraw-refused":
+            await latest.turns.recover_durable_delivery_state(service_restart=True)
+            await latest.settled()
+            assert latest.starts == ["", "next"]
+    finally:
+        release.set()
+        released_thread.set()
+        forbidden_stream.release()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if event.contains(engine, "commit", block_claim_commit):
+            event.remove(engine, "commit", block_claim_commit)
+        for chat in (first, middle, latest):
+            if handoff := chat.turns._managed_restart:
+                await chat.turns.abort_managed_restart(handoff.token)
+            await chat.gateway.close()
+
+
 async def test_web_stays_online_and_durable_until_managed_supervisor_handoff(isolated_state, tmp_path, monkeypatch):
     """MESSAGE-DELIVERY-359: Authenticated private handoff, real Web read/send, durable FIFO."""
     import os
