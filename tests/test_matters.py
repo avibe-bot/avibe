@@ -690,6 +690,22 @@ def test_no_id_stands_on_a_page(written, read):
     assert matters.for_a_person(written) == read
 
 
+@pytest.mark.asyncio
+async def test_on_the_page_it_waits_for_a_matter_by_its_name_and_no_longer_once_it_was_told(h):
+    hold(h, LEAD, {'The Signing d5f682d6': 'x', 'other': 'y'})
+    wait(h, DESIGN, 'upload', 'sesA/the signing d5f682d6', 'compare the sizes')
+    wait(h, DESIGN, 'later', 'sesA/other', 'x', at=NOW + timedelta(minutes=1))
+
+    def page_of():
+        with h.engine.connect() as conn:
+            return [{key: value for key, value in row.items() if key != 'since'} for row in matters.waits_on_the_page(conn, DESIGN)]
+
+    first = {'name': 'upload', 'message': 'compare the sizes', 'on': LEAD, 'of': 'The Signing'}
+    assert page_of() == [{'name': 'later', 'message': 'x', 'on': LEAD, 'of': 'other'}, first]
+    hold(h, LEAD, {'other': {'done': 'z'}})
+    assert page_of() == [first]
+
+
 def test_on_the_page_the_newest_words_come_first(h):
     hold(h, LEAD, {'old': 'waits', 'd5f682d6': 'being signed', 'over': 'x'})
     hold(h, LEAD, {'new': 'just begun', 'over': {'done': 'x'}}, at=NOW + timedelta(minutes=1))

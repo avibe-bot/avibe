@@ -546,13 +546,34 @@ SOMEBODY_WAITS = (
 
 
 def user_is_awaited(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> bool:
-    """Whether one of these waits for an answer of the user that can still come. Once he has written in that room after the message,
-    it does not count: the wait stands, but he may have said it in plain words, and the Session forgot to drop it. Then nobody
-    would ever be told again that it rests."""
-    return conn.execute(sql(
-        "SELECT 1 FROM json_each(:numbers) n CROSS JOIN agent_messages a ON a.number = n.value CROSS JOIN messages said ON said.id = a.room_message_id "
-        "WHERE NOT EXISTS (SELECT 1 FROM messages his WHERE his.session_id = said.session_id AND his.type = 'user' AND his.created_at > said.created_at) LIMIT 1"),
-        {"numbers": json.dumps([wait["on_number"] for wait in waits if wait["on_number"]])}).first() is not None
+    """Whether one of these waits for an answer of the user that can still come."""
+    return bool(_his_to_answer(conn, waits))
+
+
+def _his_to_answer(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> dict[int, tuple[str, str]]:
+    """The messages, by number, that wait for his answer: the room and the row of each. Once he has written in that room after
+    the message, it does not count: the wait stands, but he may have said it in plain words, and the Session forgot to drop it.
+    Then nobody would ever be told again that it rests."""
+    return {number: (room, row_id) for number, room, row_id in conn.execute(sql(
+        "SELECT n.value, said.session_id, said.id FROM json_each(:numbers) n CROSS JOIN agent_messages a ON a.number = n.value CROSS JOIN messages said ON said.id = a.room_message_id "
+        "WHERE NOT EXISTS (SELECT 1 FROM messages his WHERE his.session_id = said.session_id AND his.type = 'user' AND his.created_at > said.created_at)"),
+        {"numbers": json.dumps([wait["on_number"] for wait in waits if wait["on_number"]])})}
+
+
+def waits_on_the_page(conn: Connection, session_id: str) -> list[dict[str, Any]]:
+    """What this Session waits for, the newest first: for which matter (``of``) of whom (``on``), or for his answer to which
+    message (``answer``), and its own message for then."""
+    standing = waits(conn, session_id)[::-1]
+    his, found = _his_to_answer(conn, standing), []
+    for wait in standing:
+        row = {"name": for_a_person(wait["name"]) or wait["name"], "message": for_a_person(wait["message"]), "since": wait["written_at"]}
+        if wait["on_session"]:
+            of = conn.execute(sql("SELECT name FROM session_matters WHERE session_id = :sid AND key = :key"), {"sid": wait["on_session"], "key": wait["on_key"]}).scalar() or wait["on_key"]
+            found.append({**row, "on": wait["on_session"], "of": for_a_person(of) or of})
+        elif wait["on_number"] in his:
+            room, message_id = his[wait["on_number"]]
+            found.append({**row, "answer": {"session_id": room, "message_id": message_id}})
+    return found
 
 
 def makers(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> list[tuple[str, str, bool]]:

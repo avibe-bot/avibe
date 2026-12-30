@@ -61,6 +61,9 @@ export type PartnerCardInterruptModel =
   | { kind: 'written'; text: string; when: string | null }
   | { kind: 'empty' };
 
+/** What it waits for by name: for whom in one line, its own words for then, and the way to the message he has to answer. */
+export type PartnerCardNextRow = { name: string; line: string; message: string; answerHref: string | null };
+
 export type PartnerCardWaitsModel = {
   items: BotCardWait[];
   total: number;
@@ -83,6 +86,7 @@ export type PartnerCardModel = {
   doing: PartnerCardOwnLine | null;
   matters: PartnerCardMattersModel | null;
   interrupt: PartnerCardInterruptModel | null;
+  next: PartnerCardNextRow[];
   waits: PartnerCardWaitsModel | null;
   running: PartnerCardRunningModel | null;
 };
@@ -506,6 +510,20 @@ export function resolvePartnerCardModel({
     };
   }
 
+  const next: PartnerCardNextRow[] = (canReadWaits ? card?.next ?? [] : []).map((wait) => {
+    const who = wait.who?.handle
+      ? botDisplayName({ handle: wait.who.handle, display_name: wait.who.display_name ?? '', builtin: wait.who.handle === 'main' }, mainDefault)
+      : wait.who?.title?.trim() || t('workbench.untitledSession');
+    return {
+      name: normalizeSingleLine(wait.name),
+      line: wait.answer ? t('contacts.card.nextHis') : t('contacts.card.nextOn', { who, matter: wait.of }),
+      message: normalizeMultilinePlainText(wait.message),
+      answerHref: wait.answer
+        ? `/chat/${encodeURIComponent(wait.answer.session_id)}?msg=${encodeURIComponent(wait.answer.message_id)}`
+        : null,
+    };
+  });
+
   let running: PartnerCardRunningModel | null = null;
   if (
     canReadRunning &&
@@ -534,6 +552,7 @@ export function resolvePartnerCardModel({
     matters,
     // Server contract sends `when: null`; section stays hidden until the server supports writing one.
     interrupt: null,
+    next,
     waits,
     running,
   };

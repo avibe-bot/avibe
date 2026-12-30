@@ -4,7 +4,7 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { clsx } from 'clsx';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, Ellipsis, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
+import { ChevronLeft, Ellipsis, Hourglass, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -20,7 +20,7 @@ import type { TopicRowData } from '@/lib/topicList/types';
 import type { PartnerTopicsState } from '@/lib/topicList/usePartnerTopics';
 
 import { ContactAvatar } from './ContactAvatar';
-import type { PartnerCardMatter, PartnerCardMattersModel, PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
+import type { PartnerCardMatter, PartnerCardMattersModel, PartnerCardModel, PartnerCardNextRow, PartnerCardOwnLine } from './contactsModel';
 import {
   CARD_BUTTON,
   CARD_MENU_ITEM,
@@ -127,6 +127,40 @@ function MatterRow({ matter }: { matter: PartnerCardMatter }) {
       <span className="flex w-full min-w-0">{body}</span>
       {open ? <span className="break-words text-scope-body leading-5 text-muted">{matter.line}</span> : null}
     </button>
+  );
+}
+
+/** One thing it waits for by name, as a row of its Tasks and Watches. It opens in place to what the partner wrote to itself for
+ *  then; where it waits for the user, that leads to the message he has to answer. */
+function NextRow({ row, onNavigate }: { row: PartnerCardNextRow; onNavigate?: (href: string) => void }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const Icon = row.answerHref ? MessageSquare : Hourglass;
+  return (
+    <div data-partner-next="" className="transition-colors hover:bg-foreground/[0.03]">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex w-full min-w-0 items-center gap-3 px-3.5 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <Icon aria-hidden="true" className="size-5 shrink-0 text-muted" />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className={clsx('min-w-0 text-sm text-foreground', open ? 'break-words' : 'truncate')}>{row.name}</span>
+          <span className={clsx('min-w-0 text-xs text-muted', open ? 'break-words' : 'truncate')}>{row.line}</span>
+        </span>
+      </button>
+      {open ? (
+        <div className="flex flex-col items-start gap-2 pb-3 pl-[2.875rem] pr-3.5">
+          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">{row.message}</p>
+          {row.answerHref ? (
+            <Button variant="secondary" size="xs" asChild>
+              <ContactsActionLink href={row.answerHref} onNavigate={onNavigate}>{t('contacts.card.nextGo')}</ContactsActionLink>
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -411,14 +445,20 @@ export function PartnerCardView({
 
       {emailSlot ?? null}
 
-      {showWaits && model.waits ? (
+      {showWaits || model.next.length > 0 ? (
         <section className="flex flex-col gap-1.5">
           <PageSectionTitle title={t('contacts.card.waits')} />
           <ContactsGroup>
-            {model.waits.items.map((wait) => (
-              <Fragment key={`${wait.kind}:${wait.id}`}>{renderWaitRow!(wait)}</Fragment>
+            {model.next.map((row) => (
+              <NextRow key={`${model.handle}:${row.name}`} row={row} onNavigate={onNavigate} />
             ))}
-            {model.waits.total > model.waits.items.length ? (
+            {showWaits
+              ? model.waits!.items.map((wait) => (
+                  <Fragment key={`${wait.kind}:${wait.id}`}>{renderWaitRow!(wait)}</Fragment>
+                ))
+              : null}
+            {/* How many stand behind it: the page has the Tasks and Watches, and the rows above are all here. */}
+            {showWaits && model.waits && model.waits.total > model.waits.items.length ? (
               <ContactsMoreRow href={model.waits.allHref} onNavigate={onNavigate}>
                 {t('contacts.card.allWaits', { count: model.waits.total })}
               </ContactsMoreRow>

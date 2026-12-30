@@ -116,6 +116,19 @@ def _add_addresses(conn, card, context):
     card["addresses"] = [dict(address=f"{name}@{label}", writes_from=writer) for name, writer in rows]
 
 
+def _next(conn, sid, bots):
+    """Whom it waits for is named as people know him: a partner, or the title of a Session."""
+    rows = matters.waits_on_the_page(conn, sid)
+    s = agent_sessions.c
+    titles = dict(conn.execute(select(s.id, s.title).where(s.id.in_({row["on"] for row in rows if "on" in row}))).all())
+    partners = {bot.session_id: bot for bot in bots}
+    for row in rows:
+        if other := row.pop("on", None):
+            bot = partners.get(other)
+            row["who"] = {"handle": bot.handle, "display_name": bot.display_name} if bot else {"title": titles.get(other) or ""}
+    return rows
+
+
 def _card(handle, context, agents):
     from storage.background import SQLiteBackgroundTaskStore
     from storage.waits import next_owned_waits
@@ -138,6 +151,7 @@ def _card(handle, context, agents):
                 card["waits"], card["wait_count"] = next_owned_waits(store, conn, bot.session_id, 3)
             finally:
                 store.close()
+            card["next"] = _next(conn, bot.session_id, bots)
     return card
 
 

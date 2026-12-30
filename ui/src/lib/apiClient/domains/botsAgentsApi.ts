@@ -19,6 +19,7 @@ import { createInitialBotsAgentsApi } from './initialCoreApi';
 import type {
   BotCard,
   BotCardAddress,
+  BotCardNext,
   BotCardWait,
   BotCardWaitOwner,
   BotCardWaitRuntime,
@@ -136,6 +137,24 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     };
   };
 
+  const parseBotCardNext = (value: unknown): BotCardNext | null => {
+    const raw = (value ?? {}) as Record<string, unknown>;
+    if (typeof raw.name !== 'string' || !raw.name.trim()) return null;
+    const text = (from: unknown, key: string) => {
+      const found = from && typeof from === 'object' ? (from as Record<string, unknown>)[key] : undefined;
+      return typeof found === 'string' ? found : undefined;
+    };
+    const own = { name: raw.name.trim(), message: text(raw, 'message')?.trim() ?? '' };
+    const [sessionId, messageId] = [text(raw.answer, 'session_id'), text(raw.answer, 'message_id')];
+    if (sessionId && messageId) return { ...own, answer: { session_id: sessionId, message_id: messageId } };
+    if (typeof raw.of !== 'string' || !raw.of) return null;
+    return {
+      ...own,
+      of: raw.of,
+      who: { handle: text(raw.who, 'handle'), display_name: text(raw.who, 'display_name'), title: text(raw.who, 'title') },
+    };
+  };
+
   const parseBotCardAddress = (value: unknown): BotCardAddress | null => {
     if (!value || typeof value !== 'object') return null;
     const raw = value as Record<string, unknown>;
@@ -170,6 +189,9 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     const waits = Array.isArray(raw.waits)
       ? raw.waits.map(parseBotCardWait).filter((item): item is BotCardWait => item !== null)
       : undefined;
+    const next = Array.isArray(raw.next)
+      ? raw.next.map(parseBotCardNext).filter((item): item is BotCardNext => item !== null)
+      : undefined;
     const waitCount =
       typeof raw.wait_count === 'number' && Number.isFinite(raw.wait_count) ? raw.wait_count : undefined;
     const runningCount = 'running_count' in raw
@@ -197,6 +219,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       ...(lastTurnError !== undefined ? { last_turn_error: lastTurnError } : {}),
       ...(rooms !== undefined ? { rooms } : {}),
       ...(waits !== undefined ? { waits } : {}),
+      ...(next ? { next } : {}),
       ...(waitCount !== undefined ? { wait_count: waitCount } : {}),
       ...(runningCount !== undefined ? { running_count: runningCount } : {}),
       ...(directory !== undefined ? { directory } : {}),
