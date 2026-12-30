@@ -149,6 +149,10 @@ export class VoiceRealtimeSession {
       VOICE_REALTIME_PROTOCOL,
       this.options.signal,
     );
+    if (this.aborted) {
+      socket.close(1000, 'aborted');
+      throw asError('realtime_aborted');
+    }
     this.socket = socket;
     let openReject: ((error: unknown) => void) | null = null;
     let readyReject: ((error: unknown) => void) | null = null;
@@ -205,6 +209,7 @@ export class VoiceRealtimeSession {
     try {
       await waitWithTimeout(openPromise, VOICE_REALTIME_HANDSHAKE_TIMEOUT_MS);
       const { reply, userPrevious, vocabulary } = await contextPromise;
+      if (this.aborted) throw asError('realtime_aborted');
       socket.send(JSON.stringify({
         type: 'start',
         before: this.options.before,
@@ -296,6 +301,7 @@ export class VoiceRealtimeSession {
 
   abort(): void {
     this.aborted = true;
+    this.pendingAudio = [];
     this.socket?.close(1000, 'aborted');
     this.rejectFinal(asError('realtime_aborted'));
   }

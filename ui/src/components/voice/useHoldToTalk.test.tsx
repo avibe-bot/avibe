@@ -105,9 +105,12 @@ vi.mock('../../lib/showPageVoiceDictation', () => ({
         }),
         finish: vi.fn(),
         abort: vi.fn(() => reject(new VoiceTranscriptionError('cancelled'))),
+        shelve: vi.fn(),
+        unshelve: vi.fn(() => true),
         canRetry: vi.fn(() => true),
         retry: vi.fn(async () => 'heard again'),
         voiced: vi.fn(() => false),
+        isSilent: vi.fn(() => true),
         id: `take-${pipeline.takes.length + 1}`,
         captureClass: vi.fn(() => 'sound'),
         landed: vi.fn(),
@@ -474,7 +477,7 @@ describe('useHoldToTalk', () => {
     up(el, 410);
     await flush();
 
-    expect(pipeline.takes[0].abort).toHaveBeenCalled();
+    expect(pipeline.takes[0].shelve).toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     expect(hold.outcome).toBe('cancelled');
     // Into the cancel position and back out of it feel different: rigid in, soft out.
@@ -504,7 +507,7 @@ describe('useHoldToTalk', () => {
     await elapse(2_000);
     fireEvent.pointerUp(document.body, { pointerId: 1, clientX: 100, clientY: 350 });
     await flush();
-    expect(pipeline.takes[1].abort).toHaveBeenCalled();
+    expect(pipeline.takes[1].shelve).toHaveBeenCalled();
     expect(send).toHaveBeenCalledTimes(1);
     expect(hold.outcome).toBe('cancelled');
     expect(hold.phase).toBe('idle');
@@ -521,7 +524,7 @@ describe('useHoldToTalk', () => {
     await elapse(2_000);
     fireEvent.pointerUp(document.body, { pointerId: 1, clientX: 100, clientY: 400 });
     await flush();
-    expect(pipeline.takes[0].abort).toHaveBeenCalled();
+    expect(pipeline.takes[0].shelve).toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     expect(hold.outcome).toBe('cancelled');
     // Into the cancel position once, for a move both paths heard: one rigid.
@@ -1778,7 +1781,7 @@ describe('useHoldToTalk', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
     await flush();
-    expect(pipeline.takes[0].abort).toHaveBeenCalled();
+    expect(pipeline.takes[0].shelve).toHaveBeenCalled();
     expect(hold.outcome).toBe('cancelled');
     up(el);
     expect(send).not.toHaveBeenCalled();
@@ -3958,7 +3961,7 @@ beforeEach(() => {
     native.keepAwake.mockClear();
   });
 
-  it('tracks holding over Cancel, Lock, and Edit with hysteresis, and a released slide onto Cancel is not undoable', async () => {
+  it('tracks holding over Cancel, Lock, and Edit with hysteresis, and a release on Cancel sends nothing', async () => {
     const el = await mountArc();
     await startArcHold(el, 'touch');
     await speak('测试一下');
@@ -3983,7 +3986,7 @@ beforeEach(() => {
     expect(hold.over).toBe('edit');
     expect(hold.phase).toBe('recording');
 
-    // Slide onto Cancel (straight up): arms cancel, release cancels with NO undo.
+    // Slide onto Cancel (straight up): arms cancel; words already on the card can be taken back.
     const cancel = pointOf('cancel');
     move(el, cancel.y, cancel.x);
     expect(hold.over).toBe('cancel');
@@ -3991,8 +3994,123 @@ beforeEach(() => {
     fireEvent.pointerUp(el, { pointerId: 1, clientX: cancel.x, clientY: cancel.y });
     expect(hold.phase).toBe('idle');
     expect(hold.outcome).toBe('cancelled');
-    expect(hold.canUndoCancel).toBe(false);
+    expect(hold.canUndoCancel).toBe(true);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  /** Holds, says `words`, and lets go on Cancel after `ms`. */
+  const slideToCancel = async (el: HTMLElement, words: string, ms = 3_000) => {
+    await startArcHold(el, 'touch');
+    if (words) await speak(words);
+    await elapse(ms);
+    const cancel = pointOf('cancel');
+    move(el, cancel.y, cancel.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: cancel.x, clientY: cancel.y });
+  };
+
+  it('takes a slid cancel back into the composer box: nothing is sent, no microphone opens', async () => {
+    const onEdit = vi.fn();
+    const onEditStart = vi.fn();
+    const el = await mountArc({ onEdit, onEditStart });
+    await slideToCancel(el, '先说一半');
+    const [take] = pipeline.takes;
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('cancelled');
+    expect(hold.canUndoCancel).toBe(true);
+    expect(take.shelve).toHaveBeenCalledTimes(1);
+    expect(take.abort).not.toHaveBeenCalled();
+    expect(take.unshelve).not.toHaveBeenCalled();
+
+    await elapse(4_000);
+    act(() => hold.undoCancel());
+    expect(take.unshelve).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('settling');
+    expect(hold.settleFor).toBe('edit');
+    expect(hold.canUndoCancel).toBe(false);
+    expect(onEditStart).toHaveBeenCalledTimes(1);
+    await act(async () => take.resolve('先说一半，再说一半。'));
+    await flush();
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith('先说一半，再说一半。');
+    expect(hold.phase).toBe('idle');
+    expect(send).not.toHaveBeenCalled();
+    expect(pipeline.takes).toHaveLength(1);
+  });
+
+  it('takes a slid cancel back into the edit card on the avatar, to be sent by a tap', async () => {
+    const el = await mountArc();
+    await slideToCancel(el, '说完了');
+    act(() => hold.undoCancel());
+    await act(async () => pipeline.takes[0].resolve('taken back'));
+    await flush();
+    expect(hold.phase).toBe('editing');
+    expect(hold.editText).toBe('taken back');
+    expect(send).not.toHaveBeenCalled();
+    act(() => hold.sendEdited());
+    await flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith('taken back', { input: 'voice' });
+  });
+
+  it('lands the words already heard when a take brought back cannot be transcribed', async () => {
+    const onEdit = vi.fn();
+    const el = await mountArc({ onEdit });
+    await slideToCancel(el, '听到的话');
+    act(() => hold.undoCancel());
+    await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError('unavailable')));
+    await flush();
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith('听到的话');
+  });
+
+  it('offers nothing after silence, throws the take away after 5 s, and at a new press', async () => {
+    const el = await mountArc();
+    await slideToCancel(el, '');
+    expect(hold.outcome).toBe('cancelled');
+    expect(hold.canUndoCancel).toBe(false);
+    expect(pipeline.takes[0].shelve).not.toHaveBeenCalled();
+    expect(pipeline.takes[0].abort).toHaveBeenCalled();
+
+    await slideToCancel(el, '第一句');
+    await elapse(5_000);
+    expect(hold.canUndoCancel).toBe(false);
+    expect(pipeline.takes[1].abort).toHaveBeenCalledTimes(1);
+    act(() => hold.undoCancel());
+    expect(pipeline.takes[1].unshelve).not.toHaveBeenCalled();
+
+    await slideToCancel(el, '第二句');
+    await startArcHold(el, 'touch');
+    expect(pipeline.takes[2].abort).toHaveBeenCalledTimes(1);
+    expect(hold.canUndoCancel).toBe(false);
+    expect(pipeline.takes).toHaveLength(4);
+    await speak('第三句');
+    expect(hold.text).toBe('第三句');
+  });
+
+  it('offers a take with sound but no live words only after a second', async () => {
+    const el = await mountArc();
+    await startArcHold(el, 'touch');
+    pipeline.takes[0].isSilent.mockReturnValue(false);
+    const cancel = pointOf('cancel');
+    await elapse(500);
+    move(el, cancel.y, cancel.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: cancel.x, clientY: cancel.y });
+    expect(hold.canUndoCancel).toBe(false);
+
+    await startArcHold(el, 'touch');
+    pipeline.takes[1].isSilent.mockReturnValue(false);
+    await elapse(1_100);
+    move(el, cancel.y, cancel.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: cancel.x, clientY: cancel.y });
+    expect(hold.canUndoCancel).toBe(true);
+  });
+
+  it('leaves nothing to take back when the app was locked meanwhile', async () => {
+    const onEdit = vi.fn();
+    const el = await mountArc({ onEdit });
+    await slideToCancel(el, '说过的');
+    pipeline.takes[0].unshelve.mockReturnValue(false);
+    act(() => hold.undoCancel());
+    await flush();
+    expect(hold.phase).toBe('idle');
+    expect(onEdit).not.toHaveBeenCalled();
   });
 
   it('locks on release over Lock, keeps screen awake, and sends on tap Send', async () => {

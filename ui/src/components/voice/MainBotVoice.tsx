@@ -28,7 +28,7 @@ export const LazyMainBotHoldActiveOverlay = preloadableLazy(() =>
 // Holding the main Bot in the middle of the phone's tab bar (ui/design: mobile/main-bot-voice/*):
 // the take's card above the 3-target arc (Lock up-left, Cancel straight up, Edit up-right), the
 // in-place editable card when Edit is chosen, and afterwards one toast above the bar (including
-// 「已取消 · 撤销」 for 5 s after cancelling a locked take).
+// 「已取消 · 撤销」 for 5 s after cancelling a take that holds words).
 
 /** What the overlay and the toast draw from a hold: its state and the choices it offers. */
 export type HoldView = Pick<
