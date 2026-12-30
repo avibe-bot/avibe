@@ -246,24 +246,27 @@ def test_desktop_sign_ins_that_describe_themselves_list_as_one_computer(install)
     assert {key: row[key] for key in computer} == computer
 
 
-def test_bulk_fence_covers_unseen_and_racing_legacy_cookie_preserves_caller(install):
+def test_bulk_fence_covers_known_and_racing_renewal_preserves_caller(install):
     caller = login(install, "member", "member")
     known = login(install, "member", "member")
     known_id = remote_access.parse_session_identity(install, known)["browser_session_id"]
-    legacy = _pre_registry_cookie(install, login(install, "member", "member"))
-    in_flight = remote_access.parse_session_identity(install, legacy)
+    racing = login(install, "member", "member")
+    in_flight = remote_access.parse_session_identity(install, racing)
+    unregistered = _pre_registry_cookie(install, login(install, "member", "member"))
+    assert remote_access.parse_session_identity(install, unregistered) is None
     other = login(install, "owner", "owner")
-    assert_local_result(sign_out(client(caller), "sign-out-others"), 1)
+    assert_local_result(sign_out(client(caller), "sign-out-others"), 2)
     raced = remote_access.renew_session_cookie(install, in_flight)
-    for cookie in (legacy, raced, known):
+    for cookie in (unregistered, racing, raced, known):
         assert remote_access.parse_session_identity(install, cookie) is None
-    # The exact, pre-registry SID lookup remains sufficient for previously enrolled sessions.
+    # The exact SID tombstone remains recorded for previously registered sessions.
     with get_cached_sqlite_engine().connect() as conn:
         key = REVOKED_BROWSER_SESSION_KEY_PREFIX + known_id
         assert int(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))) > time.time()
     for cookie in (caller, other, login(install, "member", "member")):
         assert remote_access.parse_session_identity(install, cookie)
     unseen = _pre_registry_cookie(install, login(install, "guest", "viewer"))
+    assert remote_access.parse_session_identity(install, unseen) is None
     install.remote_access.vibe_cloud.instance_secret = "fixture-runtime-credential"
     install.save()
     local = ui_server.app.test_client()
@@ -583,8 +586,12 @@ def test_enabled_push_outlives_cookie_and_only_proven_subject_can_manage_it(inst
         assert count_enabled(conn) == 0
 
 
-def test_legacy_adoption_and_ordinary_requests_are_read_only_after_first_visit(install):
-    cookie = _pre_registry_cookie(install, login(install, "member", "member"))
+def test_ordinary_requests_are_read_only_and_reject_unregistered_cookies(install):
+    unregistered = _pre_registry_cookie(install, login(install, "member", "member"))
+    assert client(unregistered).get("/api/devices", base_url=ORIGIN).status_code == 401
+    assert client(unregistered).get("/api/session", base_url=ORIGIN).get_json()["authenticated"] is False
+
+    cookie = login(install, "member", "member")
     c = client(cookie)
     (row,) = listing(c)["mine"]
     assert row["current"]
@@ -690,3 +697,371 @@ def test_a_receipt_takes_the_role_the_list_showed_when_no_cookie_is_live(install
     assert stopped.status_code == 200
     assert [r["group"] for r in stopped.get_json()["sign_out_results"]] == ["others"]
     assert [r["group"] for r in listing(local, loop)["recent_sign_outs"]] == ["others"]
+
+
+@pytest.mark.parametrize("subject", ["owner", "never-seen"])
+@pytest.mark.parametrize("with_ref", [False, True], ids=["inline-only", "with-ref"])
+def test_unregistered_session_cookie_is_refused_across_all_surfaces(install, monkeypatch, subject, with_ref):
+    """Remote sessions must be recorded in the device register; unrecorded cookies never register themselves."""
+    from storage import device_registry
+    from storage.models import remote_access_authorizations
+    from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded, ShowFence
+    from vibe.sse_broker import broker
+
+    owner_cookie = login(install, "owner", "owner")
+    owner_identity = remote_access.parse_session_identity(install, owner_cookie)
+    assert owner_identity is not None
+    owner_devices_before = listing(client(owner_cookie))["mine"]
+
+    now = int(time.time())
+    cloud = install.remote_access.vibe_cloud
+    unlisted_sid = f"unlisted-{subject}-{int(with_ref)}-" + "a" * 16
+    cookie_payload = {
+        "email": f"{subject}@test.invalid",
+        "sub": subject,
+        "instance_id": cloud.instance_id,
+        "iat": now,
+        "exp": now + 3600,
+        "auth_time": now,
+        "claims_issued_at": now,
+        "browser_session_id": unlisted_sid,
+        **_session_claims(install, role="owner"),
+    }
+    if with_ref:
+        cookie_payload["authorization_ref"] = owner_identity["authorization_ref"]
+    cookie = remote_access._encode_session_cookie(cloud.session_secret, cookie_payload)
+    c = client(cookie)
+
+    for _ in range(10):
+        page = c.get("/show/ses_example/", base_url=ORIGIN, headers={"Accept": "text/html"})
+        assert page.status_code == 302 and page.headers["Location"].startswith("/auth/login")
+
+        api = c.get("/api/devices", base_url=ORIGIN)
+        assert api.status_code == 401 and api.get_json()["error"] == "remote_access_login_required"
+
+        session_view = c.get("/api/session", base_url=ORIGIN)
+        assert session_view.status_code == 200 and session_view.get_json()["authenticated"] is False
+
+        token = c.get("/api/cloud/token", base_url=ORIGIN)
+        assert token.status_code == 401 and token.get_json()["error"] == "remote_access_login_required"
+
+        sse = c.get("/api/events", base_url=ORIGIN)
+        assert sse.status_code == 401
+
+        with pytest.raises(ShowAccessEnded) as ws_ended:
+            InstanceStreamFence.admit(cookie, "alex.avibe.bot")
+        assert ws_ended.value.state == "invalid_identity"
+
+        with pytest.raises(ShowAccessEnded) as show_ended:
+            ShowFence.remote("ses_example", cookie, "alex.avibe.bot")
+        assert show_ended.value.state == "invalid_identity"
+
+    published = []
+    monkeypatch.setattr(broker, "publish", lambda name, data: published.append((name, data)))
+    logout = c.post("/auth/logout", base_url=ORIGIN, json={}, headers=csrf_headers(c, ORIGIN))
+    assert logout.status_code == 200
+    assert published == []
+
+    with get_cached_sqlite_engine().connect() as conn:
+        assert unlisted_sid not in conn.scalars(select(remote_device_sessions.c.session_id)).all()
+        assert conn.scalar(
+            select(state_meta.c.key).where(state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + unlisted_sid)
+        ) is None
+        if subject == "never-seen":
+            assert conn.scalar(
+                select(remote_access_authorizations.c.id).where(remote_access_authorizations.c.subject == subject)
+            ) is None
+
+    assert listing(client(owner_cookie))["mine"] == owner_devices_before
+
+    with pytest.raises(PermissionError, match="session_registration_requires_sign_in"):
+        device_registry.record_session(
+            remote_access.device_binding(install),
+            cookie_payload,
+            "owner",
+            {"kind": "browser"},
+            expires_at=now + 3600,
+            now=now,
+            fresh=False,
+        )
+    with pytest.raises(PermissionError, match="session_registration_requires_sign_in"):
+        remote_access.register_device_session(
+            install,
+            cookie_payload,
+            _session_claims(install, role="owner"),
+            {},
+            fresh=False,
+        )
+
+
+def test_session_register_requires_matching_binding_subject_and_unexpired_row(install, monkeypatch):
+    """A register row authorizes only its own binding, subject, and session id while unexpired."""
+    from tests.test_remote_access_vibe_cloud import _pin_clock
+
+    base = int(time.time())
+    clock = _pin_clock(monkeypatch, base)
+    owner_cookie = login(install, "owner", "owner")
+    owner_ref = remote_access.parse_session_identity(install, owner_cookie)["authorization_ref"]
+    viewer_cookie = login(install, "viewer", "viewer")
+    viewer_identity = remote_access.parse_session_identity(install, viewer_cookie)
+    assert viewer_identity is not None
+    viewer_sid = viewer_identity["browser_session_id"]
+
+    cloud = install.remote_access.vibe_cloud
+    # Reusing a live viewer's session id under a different subject is refused.
+    mismatched_subject = remote_access._encode_session_cookie(cloud.session_secret, {
+        "email": "owner@test.invalid",
+        "sub": "owner",
+        "instance_id": cloud.instance_id,
+        "iat": base,
+        "exp": base + 3600,
+        "auth_time": base,
+        "claims_issued_at": base,
+        "browser_session_id": viewer_sid,
+        "authorization_ref": owner_ref,
+    })
+    assert remote_access.parse_session_identity(install, mismatched_subject) is None
+    assert client(mismatched_subject).get("/api/devices", base_url=ORIGIN).status_code == 401
+
+    # Advancing past the row's cookie_exp refuses even a freshly signed cookie for the same sid.
+    with get_cached_sqlite_engine().connect() as conn:
+        row_cookie_exp, row_expires_at = conn.execute(
+            select(remote_device_sessions.c.cookie_exp, remote_device_sessions.c.expires_at)
+            .where(remote_device_sessions.c.session_id == viewer_sid)
+        ).one()
+    clock["now"] = row_cookie_exp
+    re_dated = remote_access._encode_session_cookie(cloud.session_secret, {
+        "email": "viewer@test.invalid",
+        "sub": "viewer",
+        "instance_id": cloud.instance_id,
+        "iat": row_cookie_exp,
+        "exp": row_cookie_exp + 3600,
+        "auth_time": base,
+        "claims_issued_at": base,
+        "browser_session_id": viewer_sid,
+        "authorization_ref": viewer_identity["authorization_ref"],
+    })
+    assert remote_access.parse_session_identity(install, re_dated) is None
+
+    # Advancing past the row's absolute cap refuses even if cookie_exp were higher.
+    clock["now"] = row_expires_at
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            remote_device_sessions.update()
+            .where(remote_device_sessions.c.session_id == viewer_sid)
+            .values(cookie_exp=row_expires_at + 3600)
+        )
+    assert remote_access.parse_session_identity(install, re_dated) is None
+
+    # Wrong binding on the row refuses the original cookie even while clock is current.
+    clock["now"] = base + 10
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            remote_device_sessions.update()
+            .where(remote_device_sessions.c.session_id == viewer_sid)
+            .values(cookie_exp=row_cookie_exp, binding="other-binding")
+        )
+    assert remote_access.parse_session_identity(install, viewer_cookie) is None
+    assert client(viewer_cookie).get("/api/devices", base_url=ORIGIN).status_code == 401
+
+
+def test_registered_session_without_stored_authorization_record_ignores_inline_claims(install):
+    """Even for a registered session id, inline claims never substitute for a stored authorization record."""
+    from storage.models import remote_access_authorizations
+
+    cookie = login(install, "member", "member")
+    identity = remote_access.parse_session_identity(install, cookie)
+    assert identity is not None
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            remote_access_authorizations.delete().where(
+                remote_access_authorizations.c.subject == "member"
+            )
+        )
+    cloud = install.remote_access.vibe_cloud
+    inline_cookie = remote_access._encode_session_cookie(cloud.session_secret, {
+        "email": "member@test.invalid",
+        "sub": "member",
+        "instance_id": cloud.instance_id,
+        "iat": identity["iat"],
+        "exp": identity["exp"],
+        "auth_time": identity["auth_time"],
+        "claims_issued_at": identity["iat"],
+        "browser_session_id": identity["browser_session_id"],
+        "authorization_ref": identity["authorization_ref"],
+        **_session_claims(install, role="owner"),
+    })
+    assert remote_access.parse_session_cookie(install, inline_cookie) is None
+    assert client(inline_cookie).get("/api/devices", base_url=ORIGIN).status_code == 401
+    with get_cached_sqlite_engine().connect() as conn:
+        assert conn.scalar(
+            select(remote_access_authorizations.c.id).where(remote_access_authorizations.c.subject == "member")
+        ) is None
+
+
+def test_busy_database_refuses_request_without_signing_out_client(install):
+    """A temporarily locked database refuses requests with 503 and leaves the client signed in."""
+    import sqlite3
+    import threading
+    from config import paths
+    from storage import db
+
+    cookie = remote_access.make_session_cookie(
+        install,
+        "owner@test.invalid",
+        "owner",
+        session_claims=_session_claims(install, role="owner"),
+        device_headers={"User-Agent": "AvibeIOS/1.0"},
+    )
+    c = client(cookie)
+    assert c.get("/api/devices", base_url=ORIGIN).status_code == 200
+
+    # Exercise a real SQLite EXCLUSIVE lock blocking readers past busy_timeout.
+    db_path = paths.get_sqlite_state_path()
+    db.dispose_cached_sqlite_engines()
+    with sqlite3.connect(db_path, isolation_level=None) as setup:
+        setup.execute("PRAGMA journal_mode = DELETE")
+    engine = get_cached_sqlite_engine()
+
+    @event.listens_for(engine, "connect")
+    def _short_timeout(dbapi_connection, _record):
+        dbapi_connection.execute("PRAGMA journal_mode = DELETE")
+        dbapi_connection.execute("PRAGMA busy_timeout = 150")
+
+    with engine.connect() as warm:
+        warm.exec_driver_sql("SELECT 1")
+
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_exclusive_lock():
+        holder = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            holder.execute("BEGIN EXCLUSIVE")
+            locked.set()
+            release.wait(timeout=10.0)
+        finally:
+            if holder.in_transaction:
+                holder.execute("ROLLBACK")
+            holder.close()
+
+    thread = threading.Thread(target=hold_exclusive_lock, daemon=True)
+    thread.start()
+    assert locked.wait(timeout=2.0)
+    try:
+        api = c.get("/api/devices", base_url=ORIGIN)
+        assert api.status_code == 503
+        assert api.get_json() == {"ok": False, "error": "remote_access_authorization_unavailable"}
+        assert not any(
+            h.startswith(remote_access.SESSION_COOKIE_NAME + "=")
+            for h in api.headers.getlist("Set-Cookie")
+        )
+
+        session_view = c.get("/api/session", base_url=ORIGIN)
+        assert session_view.status_code == 200
+        body = session_view.get_json()
+        assert body["authenticated"] is True
+        assert body["authorization_state"] == "unavailable"
+        assert not any(
+            h.startswith(remote_access.SESSION_COOKIE_NAME + "=")
+            for h in session_view.headers.getlist("Set-Cookie")
+        )
+
+        token = c.get("/api/cloud/token", base_url=ORIGIN)
+        assert token.status_code == 503
+        assert token.get_json()["error"] == "remote_access_authorization_unavailable"
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+        event.remove(engine, "connect", _short_timeout)
+        db.dispose_cached_sqlite_engines()
+
+    # After the lock clears, the exact same client cookie is still signed in.
+    assert c.get("/api/devices", base_url=ORIGIN).status_code == 200
+    after = c.get("/api/session", base_url=ORIGIN).get_json()
+    assert after["authenticated"] is True and after["authorization_state"] == "current"
+
+
+@pytest.mark.parametrize("instance_kind", ["personal", "organization"])
+def test_cookie_never_outlives_its_register_row_across_renewals(install, monkeypatch, instance_kind):
+    """Across every renewal up to the 90-day cap, the register row lasts at least as long as the cookie."""
+    from tests.test_remote_access_vibe_cloud import _pin_clock
+
+    day = 24 * 60 * 60
+    start = 1_800_000_000
+    clock = _pin_clock(monkeypatch, start)
+    install.remote_access.vibe_cloud.instance_kind = instance_kind
+    install.save()
+    cookie = login(install, "member", "member")
+    sid = remote_access.parse_session_identity(install, cookie)["browser_session_id"]
+
+    # Pre-flag cookies whose row was already recorded stay admitted and renew cleanly.
+    payload = json.loads(urllib.parse.unquote(cookie.rsplit(".", 1)[0]))
+    payload.pop("device_registered", None)
+    without_flag = remote_access._encode_session_cookie(install.remote_access.vibe_cloud.session_secret, payload)
+    assert remote_access.parse_session_identity(install, without_flag) is not None
+
+    cap = start + remote_access.SESSION_ABSOLUTE_TTL_SECONDS
+    while clock["now"] + day + 1 < cap:
+        clock["now"] += day + 1
+        identity = remote_access.parse_session_identity(install, cookie)
+        assert identity is not None
+        if remote_access.session_needs_renewal(identity, now=clock["now"], instance_kind=instance_kind):
+            cookie = remote_access.renew_session_cookie(install, identity)
+            identity = remote_access.parse_session_identity(install, cookie)
+            assert identity is not None
+        with get_cached_sqlite_engine().connect() as conn:
+            row_cookie_exp, row_expires_at = conn.execute(
+                select(remote_device_sessions.c.cookie_exp, remote_device_sessions.c.expires_at)
+                .where(remote_device_sessions.c.session_id == sid)
+            ).one()
+        assert row_cookie_exp >= identity["exp"]
+        assert row_expires_at == cap and row_expires_at >= identity["exp"]
+
+    clock["now"] = cap - 1
+    assert remote_access.parse_session_identity(install, cookie) is not None
+    clock["now"] = cap
+    assert remote_access.parse_session_identity(install, cookie) is None
+
+
+@pytest.mark.parametrize("instance_kind", ["personal", "organization"])
+def test_six_concurrent_page_requests_keep_registered_session_admitted(install, instance_kind):
+    """Six parallel requests from one signed-in page all pass without disturbing the register row."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    cloud = install.remote_access.vibe_cloud
+    cloud.instance_kind = instance_kind
+    cloud.instance_secret = "fixture-runtime-credential"
+    cloud.backend_url = "https://backend.test"
+    install.save()
+    assert remote_access.binding_is_ready(install)
+    remote_access._replace_authorization_revision(install, 41)
+    claims = {
+        **_session_claims(install, role="owner"),
+        "vibe_instance_authorization_revision": 41,
+    }
+    if instance_kind == "organization":
+        claims.update({
+            "vibe_organization_id": "org_test",
+            "vibe_organization_member_id": "mem_owner",
+            "vibe_organization_role": "admin",
+            "vibe_group_ids": [],
+        })
+    cookie = remote_access.make_session_cookie(
+        install,
+        "owner@test.invalid",
+        "owner",
+        session_claims=claims,
+    )
+
+    def fetch(path):
+        response = client(cookie).get(path, base_url=ORIGIN)
+        return response.status_code, response.get_json()
+
+    paths_to_hit = ["/api/session", "/api/devices", "/api/session", "/api/devices", "/api/session", "/api/devices"]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(fetch, paths_to_hit))
+    assert [status for status, _ in results] == [200] * 6
+    for path, (_status, body) in zip(paths_to_hit, results):
+        if path == "/api/session":
+            assert body["authenticated"] is True and body["authorization_state"] == "current"

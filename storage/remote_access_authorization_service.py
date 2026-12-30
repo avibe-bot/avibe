@@ -398,44 +398,66 @@ def mark_matching_revision_checked(
     return retry_sqlite_write(_write)
 
 
-def revoke_browser_session(session_id: str, *, expires_at: int, now: int, logout: bool = False,
-                           proof: tuple[str, str] | None = None) -> bool:
+def revoke_browser_session(
+    session_id: str,
+    *,
+    expires_at: int,
+    now: int,
+    logout: bool = False,
+    proof: tuple[str, str] | None = None,
+    binding: str | None = None,
+    subject: str | None = None,
+    on_revoked: Callable[[], None] | None = None,
+) -> bool:
     """Commit the session tombstone first; return whether scoped Health cleanup is deferred."""
     from storage import device_registry, device_health_registry
+    from storage.models import remote_device_sessions as sessions
 
     _ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
 
     def _write():
         with _begin_immediate_transaction(engine) as conn:
-            pending = device_registry.revoke_sid(conn, session_id, expires_at, now, logout=logout, proof=proof)
+            where = [sessions.c.session_id == session_id]
+            if binding is not None:
+                where.append(sessions.c.binding == binding)
+            if subject is not None:
+                where.append(sessions.c.subject == subject)
+            existed = conn.execute(select(sessions.c.session_id).where(*where)).first() is not None
+            pending = device_registry.revoke_sid(
+                conn, session_id, expires_at, now, logout=logout, proof=proof, binding=binding, subject=subject,
+            )
             device_registry.prune(conn, now)
-            return pending
+            return pending, existed
 
-    pending = retry_sqlite_write(_write)
-    return device_health_registry.finish_pending(engine, pending)
+    pending, existed = retry_sqlite_write(_write)
+    if existed and on_revoked is not None:
+        on_revoked()
+    return bool(device_health_registry.finish_pending(engine, pending))
 
 
-def browser_session_is_revoked(session_id: str, *, now: int, binding: str = "",
-                               subject: str = "", auth_time: int = 0) -> bool:
-    try:
-        with get_cached_sqlite_engine().connect() as conn:
-            return _session_revoked(conn, session_id, now, binding, subject, auth_time, strict=False)
-    except OperationalError as exc:
-        # Fresh storage before bootstrap predates every revocation. A missing
-        # registry table on a populated DB is NOT permission to bypass a fence.
-        if "no such table: state_meta" in str(exc).lower():
-            return False
-        raise
+def browser_session_is_revoked(
+    session_id: str,
+    *,
+    now: int,
+    binding: str,
+    subject: str,
+    auth_time: int,
+) -> bool:
+    with get_cached_sqlite_engine().connect() as conn:
+        return _session_revoked(conn, session_id, now, binding, subject, auth_time, strict=False)
 
 
 def _session_revoked(conn, session_id, now, binding, subject, auth_time, *, strict):
-    from storage.device_registry import fenced
+    """Whether this session is over. Only one in this instance's own register ever began."""
+    from storage.device_registry import fenced, registered
 
+    if not registered(conn, binding, subject, session_id, now):
+        return True
     raw = conn.scalar(select(state_meta.c.value_json).where(
         state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + session_id
     ))
-    if binding and subject and fenced(conn, binding, subject, session_id, auth_time, now):
+    if fenced(conn, binding, subject, session_id, auth_time, now):
         return True
     if raw is None:
         return False
@@ -463,7 +485,7 @@ def live_authority_rows(conn, identity: Mapping[str, Any], now: int):
     if reference:
         record = load_reference_record(reference=reference, instance_id=instance, subject=subject,
                                        now=now, connection=conn)
-    if not reference or (not record and 'vibe_instance_role' in identity):
+    else:
         record = load_scoped_in_transaction(conn, instance_id=instance, subject=subject,
                                             scope_kind='instance', scope_ref=instance)
     return revoked, binding, record

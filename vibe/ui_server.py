@@ -3021,7 +3021,7 @@ def enforce_remote_access_cookie():
         except Exception:
             identity, resolution = None, remote_access.AuthorizationResolution("unavailable")
     else:
-        identity = remote_access.parse_session_identity(config, cookie)
+        identity = remote_access.parse_session_identity(config, cookie, allow_revoked=True)
         resolution = remote_access.resolve_current_authorization(config, identity) if identity else None
     if resolution is not None:
         if resolution.state == "revoked":
@@ -3048,8 +3048,6 @@ def enforce_remote_access_cookie():
         context = context_from_session_payload(payload)
         g.authorization_context = context
         g.remote_session_identity = identity
-        if not identity.get('device_registered'):
-            remote_access.register_device_session(config, identity, payload, request.headers)
         g.remote_session_payload = payload
         g.proof_config = config
         g.remote_authorization_resolution = resolution
@@ -10419,6 +10417,7 @@ def remote_access_login():
     identity = remote_access.parse_session_identity(
         config,
         request.cookies.get(remote_access.SESSION_COOKIE_NAME),
+        allow_revoked=True,
     )
     if identity is not None:
         resolution = remote_access.resolve_current_authorization(
@@ -11770,6 +11769,7 @@ def api_session():
         identity = remote_access.parse_session_identity(
             config,
             request.cookies.get(remote_access.SESSION_COOKIE_NAME),
+            allow_revoked=True,
         )
         if identity is None:
             response = jsonify({"remote": True, "authenticated": False})
@@ -11805,8 +11805,6 @@ def api_session():
                 response = jsonify({"remote": True, "authenticated": False})
             else:
                 payload = resolution.payload
-                if not identity.get('device_registered'):
-                    remote_access.register_device_session(config, identity, payload, request.headers)
                 context = context_from_session_payload(payload)
                 # This route passes no gate; it is the page's routine session check.
                 _note_remote_path_use(identity, owner=context.is_instance_owner)
@@ -11874,8 +11872,9 @@ def api_cloud_token():
     if config is None:
         return jsonify({"error": "cloud_unavailable"}), 503
     cookie_value = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
-    identity = remote_access.parse_session_identity(config, cookie_value)
-    if identity is None:
+    identity = remote_access.parse_session_identity(config, cookie_value, allow_revoked=True)
+    resolution = remote_access.resolve_current_authorization(config, identity) if identity is not None else None
+    if resolution is None or resolution.state == "invalid_identity":
         # Local-origin requests never carry the avibe.bot session cookie, so a
         # missing identity is the expected state there, not an expired remote
         # session. Emitting the login-required signal would trip the frontend's
@@ -11899,7 +11898,6 @@ def api_cloud_token():
                 return jsonify({"error": "cloud_unavailable"}), 503
             return _cloud_token_response(local_result)
         return jsonify({"ok": False, "error": "remote_access_login_required"}), 401
-    resolution = remote_access.resolve_current_authorization(config, identity)
     if resolution.state == "revoked":
         return jsonify({"ok": False, "error": "remote_access_revoked"}), 403
     if resolution.state == "unavailable":
