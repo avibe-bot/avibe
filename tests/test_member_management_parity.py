@@ -364,7 +364,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 his answer to a mail that waits for 「发送」.
     # + 1 his report of a stranger's letter, under the check of the friends.
     # + 1 piece of a partner's message read aloud (Editor, with the same Session ACL as message send).
-    assert len(endpoints) == 544
+    # + 3 Owner-only methods for signing in again with a damaged binding (local operator).
+    assert len(endpoints) == 547
     assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
     assert ("PUT", "/api/settings/experimental/topic-list") not in endpoints
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import math
@@ -117,6 +117,8 @@ class Grant:
     organization: str = ""
     shared: bool = False
     replaces: str = ""  # The computer that this Avibe leaves.
+    # Which Avibe, for a choice of a login only. Compared with the Avibe that the key is for, not with a second saying.
+    instance: str = field(default="", compare=False)
 
     @classmethod
     def parse(cls, data: dict, hostname: str) -> Grant:
@@ -133,7 +135,8 @@ class Grant:
             raise ClaimError("invalid_claim_response")
         # The other computer chose that name itself. One that cannot be shown must not hide that there is one.
         old = (leaves["computer"] if text(leaves.get("computer"), 120) else "another computer") if leaves is not None else ""
-        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", bool(shared), old)
+        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", bool(shared), old,
+                   data["instance_id"] if text(data.get("instance_id"), 120) else "")
 
 
 @dataclass(frozen=True, repr=False)
@@ -326,7 +329,7 @@ class ClaimsClient:
         try:
             instance, pairing = d["instance"], d["pairing"]
             if (status == 200 and d.get("status") == "redeemed" and Grant.parse(d, instance["hostname"]) == approved
-                    and text(instance["id"], 120) and instance["public_url"] == "https://" + approved.hostname
+                    and text(instance["id"], 120) and approved.instance in ("", instance["id"]) and instance["public_url"] == "https://" + approved.hostname
                     and text(pairing["pairing_key"], 512) and _instant(pairing["expires_at"]) <= ticket.deadline):
                 key = pairing["pairing_key"]
                 return Issuance(instance["id"], approved.hostname, key, self._disposition(d, key), pairing.get("plain") is True)

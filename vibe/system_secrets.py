@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import secrets
+import stat
 import sys
 import threading
 import time
@@ -27,7 +28,14 @@ from config.v2_config import (
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
 logger = logging.getLogger(__name__)
-REMOTE_ACCESS_SEALING_ENABLED = False
+
+
+def _remote_access_moves_on(platform: str) -> bool:
+    # Windows waits: a damaged binding cannot be cleared there yet.
+    return platform != "win32"
+
+
+REMOTE_ACCESS_SEALING_ENABLED = _remote_access_moves_on(sys.platform)
 REMOTE_FIELDS = tuple(item for item in FIELDS if item.group == 'remote.vibe_cloud')
 ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
 
@@ -71,6 +79,18 @@ def remote_key_home() -> Path:
     or a computer nobody has signed in to, cannot stop Remote Access.
     """
     return paths.get_remote_access_key_dir()
+
+
+def _drop_unusable_key() -> None:
+    """A key file cut short opens nothing, and avault neither uses nor replaces it."""
+    key = remote_key_home() / "machine.key"
+    try:
+        found = key.lstat()
+        if stat.S_ISREG(found.st_mode) and found.st_size != 32:
+            key.unlink()
+            logger.warning("Removed the damaged Remote Access key file: all its credentials are sealed anew")
+    except FileNotFoundError:
+        pass
 
 
 def _store_of(key: str) -> dict[str, Path]:
@@ -149,6 +169,8 @@ class SystemSecretStore:
         """No lock and no published envelope until every replacement verifies."""
         from config.platform_registry import get_platform_descriptor
 
+        if all(updates.get(item.key) for item in REMOTE_FIELDS) and self.allow_remote_access_sealing:
+            _drop_unusable_key()
         result = {}
         for key, value in updates.items():
             item = BY_KEY[key]
