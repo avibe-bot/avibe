@@ -252,11 +252,10 @@ async function voiceWalk() {
   const built = createHttpServer(async (request, response) => {
     const file = resolve(root, `.${decodeURIComponent(new URL(request.url ?? '/', 'http://built').pathname)}`);
     if (!file.startsWith(root)) return void response.writeHead(403).end();
-    try {
-      response.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(await readFile(file));
-    } catch {
-      response.writeHead(404).end();
-    }
+    // Read first: a file that is not there must answer 404, not break off a begun answer.
+    const body = await readFile(file).catch(() => null);
+    if (body === null) return void response.writeHead(404).end();
+    response.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(body);
   });
   await new Promise((done) => built.listen(0, '127.0.0.1', done));
   const walker = await launchSafeBrowser({ contextOptions: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 } });
