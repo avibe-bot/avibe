@@ -889,28 +889,61 @@ class VibeyAgent(BaseAgent):
         self._startup_recovery_started = True
         explicit = session_id is not None
         candidates_started_at = time.monotonic()
-        candidates = [session_id] if session_id else await asyncio.to_thread(self._recovery_candidates)
+        candidates = [session_id] if session_id else await self._recovery_candidates_async()
         logger.info(
             "Startup phase=vibey_recovery_candidates duration_ms=%d candidates=%d",
             round((time.monotonic() - candidates_started_at) * 1000),
             len(candidates),
         )
         unsettled: list[str] = []
-        for candidate in candidates:
-            async with self._held(candidate, wait=False) as runtime:
-                if runtime is None:
-                    continue
-                try:
-                    if not await self._resume(runtime, defer_continued=not explicit):
+        if len(candidates) <= 1:
+            for candidate in candidates:
+                async with self._held(candidate, wait=False) as runtime:
+                    if runtime is None:
+                        continue
+                    try:
+                        if not await self._resume(runtime, defer_continued=not explicit):
+                            unsettled.append(candidate)
+                    except Exception:
+                        logger.exception("Vibey could not settle Session %s outside a Turn", candidate)
                         unsettled.append(candidate)
-                except Exception:
-                    logger.exception("Vibey could not settle Session %s outside a Turn", candidate)
-                    unsettled.append(candidate)
+        else:
+            limit = asyncio.Semaphore(4)
+
+            async def _recover_one(candidate: str) -> Optional[str]:
+                async with limit:
+                    async with self._held(candidate, wait=False) as runtime:
+                        if runtime is None:
+                            return None
+                        try:
+                            if not await self._resume(runtime, defer_continued=not explicit):
+                                return candidate
+                        except Exception:
+                            logger.exception("Vibey could not settle Session %s outside a Turn", candidate)
+                            return candidate
+                        return None
+
+            results = await asyncio.gather(*(_recover_one(candidate) for candidate in candidates))
+            unsettled = [candidate for candidate in results if candidate is not None]
         logger.info(
             "Startup phase=vibey_recovery_prune duration_ms=0 unsettled=%d deferred=true",
             len(unsettled),
         )
         return unsettled
+
+    async def _recovery_candidates_async(self) -> list[str]:
+        started = time.monotonic()
+        tails, inputs = await asyncio.gather(
+            asyncio.to_thread(self._sessions_with_open_tail),
+            asyncio.to_thread(self._sessions_with_unconsumed_inputs),
+        )
+        logger.info(
+            "Vibey recovery queries parallel_ms=%d open_tails=%d unconsumed_inputs=%d",
+            round((time.monotonic() - started) * 1000),
+            len(tails),
+            len(inputs),
+        )
+        return sorted({*tails, *inputs})
 
     def _recovery_candidates(self) -> list[str]:
         started = time.monotonic()
@@ -2280,7 +2313,20 @@ class VibeyAgent(BaseAgent):
         is not yet settled is left to that Turn's owner.
         """
         session_id = runtime.session_id
-        open_calls = open_tool_calls((await self.store.load_for_run(session_id)).entries)
+        loaded_entries = None
+        open_calls = None
+        if defer_continued:
+            tail_loader = getattr(self.store, "load_tail_open_tool_calls", None)
+            if callable(tail_loader):
+                try:
+                    tail_calls = await tail_loader(session_id)
+                except Exception:
+                    tail_calls = None
+                if tail_calls is not None:
+                    open_calls = tail_calls
+        if open_calls is None:
+            loaded_entries = (await self.store.load_for_run(session_id)).entries
+            open_calls = open_tool_calls(loaded_entries)
         if not open_calls:
             return True
         suite = self._tools()
@@ -2340,6 +2386,45 @@ class VibeyAgent(BaseAgent):
             and any(suite.jobs.status(job_id).state == "running" for job_id in job_ids.values())
         ):
             return None
+        # We are going to commit settled tool_result rows now. If we arrived via
+        # the bounded tail probe, load the full runtime transcript once so
+        # settle_open_calls validates against canonical history (including any
+        # earlier open call) without loading the transcript twice.
+        if loaded_entries is None:
+            loaded_entries = (await self.store.load_for_run(session_id)).entries
+            full_open = open_tool_calls(loaded_entries)
+            if full_open != open_calls:
+                open_calls = full_open
+                if not open_calls:
+                    return True
+                owner_agent, owner_turn, filtered, uses_slot = await asyncio.to_thread(
+                    self._response_owner, open_calls[0][0].row_id,
+                )
+                job_ids, missing = await asyncio.to_thread(evidence)
+                if missing:
+                    if not uses_slot:
+                        for instance in missing:
+                            if instance not in self._legacy_jobs:
+                                self._legacy_jobs[instance] = asyncio.get_running_loop().create_future()
+                            legacy[instance] = self._legacy_jobs[instance]
+                        self._schedule_legacy_jobs()
+                        for instance, lookup in legacy.items():
+                            if not lookup.done() and not wait_for_legacy:
+                                return False
+                            job_id = await asyncio.shield(lookup)
+                            if job_id is not None:
+                                job_ids[instance] = job_id
+                    elif self._startup_recovery_started and not self._post_readiness.is_set():
+                        if not wait_for_legacy:
+                            return False
+                        await self._post_readiness.wait()
+                work = await asyncio.to_thread(self._work_state, owner_turn)
+                if (
+                    defer_continued
+                    and work == "open"
+                    and any(suite.jobs.status(job_id).state == "running" for job_id in job_ids.values())
+                ):
+                    return None
         if work == "stopped" and stop is None:
             # A Stop settled the Turn while its command outlived the run: it ends the command,
             # as it ends a live foreground command, rather than leaving it to a Watch.
@@ -2372,6 +2457,7 @@ class VibeyAgent(BaseAgent):
                 job_ids=job_ids,
                 render_result=render_recovered,
                 wait_running=wait_running,
+                entries=loaded_entries,
             )
         for instance in legacy:
             self._legacy_jobs.pop(instance, None)
