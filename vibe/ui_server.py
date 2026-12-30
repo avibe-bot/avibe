@@ -17281,7 +17281,7 @@ def sessions_queue_list(session_id: str):
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
     """Drop a queued message or dismiss an unconfirmed input."""
-    from storage import message_deliveries
+    from storage import message_deliveries, seen_messages
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
     from vibe.sse_broker import broker
@@ -17300,7 +17300,13 @@ def sessions_queue_remove(session_id: str, message_id: str):
             removed = message_deliveries.retire_reserved(conn, row["session_id"], message_id, reason="queue_remove")
         else:
             removed = message_deliveries.retire_queued_with_run(conn, row["session_id"], message_id)
+        eyes = None
+        if removed:
+            with seen_messages.aside(conn):
+                eyes = seen_messages.points_at(conn, session_id)
     if removed:
+        # The message before it, as it stands now, before the pages read the queue anew: the eyes are on it again, or it is over.
+        _publish_updated(engine, session_id, [eyes] if eyes else [])
         broker.publish("queue.updated", {"session_id": session_id})
     return jsonify({"removed": bool(removed)})
 
@@ -18358,10 +18364,12 @@ def inbox_list():
         span.rows = len(result.get("sessions") or ())
         result["marked_unread"] = marked_unread
         result["unread_by_session"] = per_session
-        result["seen_by_session"] = messages_service.seen_by_session(
+        seen = messages_service.seen_by_session(
             conn, topics=topics, scope_ids=accessible_scope_ids,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
+        result["seen_by_session"] = {chat: pointer["at"] for chat, pointer in seen.items()}
+        result["seen_waiting"] = [chat for chat, pointer in seen.items() if pointer.get("waits")]
         result["at_hand"] = reactions.at_hand(conn, message_reactions.person(context))
         result["unread_total"] = sum(per_session.values())
         result["unread_sessions"] = len(per_session)
