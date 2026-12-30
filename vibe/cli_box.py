@@ -259,7 +259,7 @@ def _files(files: list[dict[str, Any]]) -> list[str]:
 
 _UNDER_WAY = ("coming", "no_room")  # One that waits for room comes by itself once there is some.
 _LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no longer there", "no_room": "no room on this computer",
-          "again": "cannot be opened here any more; ask for it again", "program": "a program from somebody who is not in your user's contacts, so it is not brought here"}
+          "again": "cannot be opened here any more; its sender has to send it again", "program": "a program from somebody who is not in your user's contacts, so it is not brought here"}
 
 
 def _how(file: dict[str, Any]) -> str:
@@ -269,19 +269,19 @@ def _how(file: dict[str, Any]) -> str:
     if file.get("rests") is True:
         said += "; nothing has come for some minutes, it goes on by itself"
     if file["state"] == "no_room":
-        return f"{said}: {_size(file.get('need'))} more have to be free"
+        return f"{said}: {_size(file.get('need'))} more have to be free, then it comes by itself. Tell your user"
     return f"{said}; there was no room for it here in time" if file.get("no_room") is True else said
 
 
 def _later(later: list[dict[str, Any]], until: Any, number: int) -> list[str]:
-    """Files too large for the letter. Whether they come by themselves is not promised: the command is there either way."""
+    """Files that did not come in the letter. Whether they come by themselves is not promised: the command is there either way."""
     from vibe.mail_cli import _quote_subject
 
     if not later:
         return []
-    lines = ["larger files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_how(f)}" for f in later)]
+    lines = ["files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_how(f)}" for f in later)]
     if any(f["state"] in ("waits", "coming", "no_room") for f in later):
-        lines.append(f"`vibe inbox fetch {number}` brings them here, until {_local_time(until)}.")
+        lines.append(f"`vibe inbox fetch {number}` brings what still waits, and waits for what is on its way, until {_local_time(until)}.")
     return lines
 
 
@@ -304,17 +304,17 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
     return lines
 
 
-#: Why the files of a letter rest just now. All of it passes without anybody's doing.
+#: Why the files of a letter rest just now. All of it passes without anybody's doing, but for a Keychain that asks, one of the cases of the last.
 _RESTS = {
     "day_full": "what may go up in one day is used up",
-    "account_full": "as much as your user's account may have at avibe.bot lies there",
-    "receiver_full": "as much as may wait for that Avibe lies at avibe.bot",
+    "account_full": "your user's account has as much waiting at avibe.bot as it may",
+    "receiver_full": "as much already waits at avibe.bot for that Avibe as may",
     "store_full": "avibe.bot has no room for files",
     "too_many_letters": "too many letters with files are on their way at once",
     "too_slow": "the connection is too slow",
     "store_refuses": "the store at avibe.bot does not take them now",
     "store_unknown": "the store at avibe.bot does not take them now",
-    "not_now": "nothing has gone up for some minutes, without a connection or because another letter's files go first",
+    "not_now": "nothing has gone up for some minutes, because there is no connection, or other files go first, or this computer asks your user for something on its screen",
 }
 
 
@@ -322,13 +322,13 @@ def _going_up(up: dict[str, Any]) -> str:
     """How far the files of a letter are, why they rest, and until when that may last."""
     from vibe.mail_cli import _quote_subject
 
-    at, why = f"{100 * up['gone'] // up['size'] if up['size'] else 0}% of {_size(up['size'])}", up.get("why")
+    at, why = f"{min(99, 100 * up['gone'] // up['size']) if up['size'] else 0}% of {_size(up['size'])}", up.get("why")
     if why == "no_such_file":
         said = f"its files stopped at {at}: {_quote_subject(str(up.get('name') or ''))} is not where it was. Once it is back there, or its disk is connected, they go on by themselves."
     elif why:
-        said = f"its files stopped at {at}{': ' + _RESTS[why] if why in _RESTS else ''}. They go on by themselves, there is nothing to do."
+        said = f"its files stopped at {at}{': ' + _RESTS[why] if why in _RESTS else ''}. They go on by themselves{' after that' if why == 'not_now' else ', there is nothing to do'}."
     else:
-        said = f"its files go up first, {at} so far. Then it goes by itself."
+        said = f"its files go to avibe.bot first, {at} so far. Then the letter goes by itself."
     return f"Not sent yet: {said}" + (f" If they are not all there by {_local_time(up['until'])}, it is not sent." if up.get("until") else "")
 
 
@@ -341,7 +341,10 @@ def _letter_reason(item: dict[str, Any]) -> str | None:
     if names:
         more = f" and {len(names) - 5} more" if len(names) > 5 else ""
         it = "it" if len(names) == 1 else "them"
-        return f"Nobody fetched {', '.join(names[:5])}{more} within seven days, so avibe.bot has deleted {it}. Send {it} again if they still want {it}."
+        # What avibe.bot knows is that nobody said "it is here". A line that broke at that very moment is no proof that it is not.
+        lost = (f"avibe.bot has not heard within seven days that {', '.join(names[:5])}{more} arrived, and has deleted {it} there. "
+                f"Ask whether they have {it} before you send {it} again.")
+        return " ".join(filter(None, (_outcome_reason(item), lost)))
     said = _outcome_reason(item)
     return f"{said} The file: {_quote_subject(str(up['name']))}." if said and up.get("name") else said
 
@@ -599,7 +602,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
             if seen and not away:
                 sys.stdout.write("\n".join(_later(seen["later"], seen["until"], _pos(seen["number"]))) + "\n")
             large = not away and sum(f["size"] for f in seen["later"] if f["state"] in _UNDER_WAY) > 50_000_000
-            hint = f" In a Watch this goes on by itself and wakes you: vibe watch add -- vibe inbox fetch {args.address}" if large else ""
+            hint = f" They keep coming without you. To be woken when they are here: vibe watch add -- vibe inbox fetch {args.address}" if large else ""
             sys.stderr.write(f"{away or 'Not all of them yet.'}{hint}\n")
             return 75
         time.sleep(_WAIT_STEP)

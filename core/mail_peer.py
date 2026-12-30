@@ -934,7 +934,7 @@ class PeerMailStore:
                 self._keep_collecting(conn, letter_id, datetime.fromisoformat(left) + timedelta(days=8))
 
     def unfetched(self, letter_id: str, ns: tuple[int, ...]) -> None:
-        """Its partner hears once which files nobody fetched. Nothing ever says that somebody did."""
+        """Its partner hears once which files nobody has said to have. Nothing ever says that somebody did."""
         with self.store._connection(write=True, durable=True) as conn:
             row = conn.execute(select(letters.c.id, letters.c.enclosed).join(outbox, outbox.c.row_id == letters.c.id).where(
                 outbox.c.letter_id == letter_id, *(outbox.c[key] == value for key, value in asdict(self.binding).items()))).first()

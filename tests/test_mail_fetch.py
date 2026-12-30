@@ -319,7 +319,7 @@ def test_the_partner_is_told_and_brings_them(homes, shell, post, large, lane, mo
     row = large(("photo 1.jpg", _data(1500)), sender="x@other.example")
     said = shell("Two", "inbox", "read")[1]
     number = said.split("/")[1].split(",")[0]
-    assert 'larger files that are not here:\n  "photo 1.jpg"  1.5 KB  waits at avibe.bot\n' in said and f"`vibe inbox fetch {number}` brings them here, until " in said
+    assert 'files that are not here:\n  "photo 1.jpg"  1.5 KB  waits at avibe.bot\n' in said and f"`vibe inbox fetch {number}` brings what still waits, and waits for what is on its way, until " in said
     monkeypatch.setattr("vibe.cli_box._WAIT_SECONDS", 0)
     code, said = shell("Two", "inbox", "fetch", number)
     assert code == 75 and "on its way" in said and said.endswith("Not all of them yet.\n")

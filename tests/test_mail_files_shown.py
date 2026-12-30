@@ -18,7 +18,7 @@ from tests.test_mail_strangers import shell as shell
 
 def _nothing_technical(said):
     text = json.dumps(said, ensure_ascii=False)
-    assert "Files sent with this letter" not in text and "up to date fetches" not in text, text[:600]
+    assert "If you can read this line" not in text and "ask for them again" not in text, text[:600]
     return said
 
 
@@ -142,7 +142,7 @@ def _process(up, times):
 def test_the_partner_reads_how_far_its_files_are_and_what_stops_them(up, shell, small):
     up.write(("film.mov", _data(4 * small)))
     code, said = shell("One", "outbox")
-    assert code == 0 and "\n  Not sent yet: its files go up first, 0% of 391 KB so far. Then it goes by itself. If they are not all there by " in said, said
+    assert code == 0 and "\n  Not sent yet: its files go to avibe.bot first, 0% of 391 KB so far. Then the letter goes by itself. If they are not all there by " in said, said
     _process(up, 3)
     assert "50% of 391 KB so far" in shell("One", "outbox")[1]
     (up.folder / "film.mov").rename(up.folder / "elsewhere")
@@ -153,7 +153,7 @@ def test_the_partner_reads_how_far_its_files_are_and_what_stops_them(up, shell, 
     up.homes.relay.advance(700)
     up.run()
     said = shell("One", "outbox")[1]
-    assert '\n  Not sent: one of its files was changed before it had gone up. Write it again. The file: "film.mov".\n' in said, said
+    assert '\n  Not sent: one of its files was changed before it had gone up. Send it again with its files. The file: "film.mov".\n' in said, said
 
 
 def test_what_does_not_move_says_so_though_no_lane_runs_that_could(up, shell, small):
@@ -165,7 +165,8 @@ def test_what_does_not_move_says_so_though_no_lane_runs_that_could(up, shell, sm
     assert seen() == (None, 2 * small)
     homes.relay.advance(20)
     assert seen() == ("not_now", 2 * small) and _api(homes, "One", "threads")["threads"][0]["newest"]["up"]["why"] == "not_now"
-    assert "its files stopped at 50% of 391 KB: nothing has gone up for some minutes" in shell("One", "outbox")[1]
+    said = shell("One", "outbox")[1]
+    assert "its files stopped at 50% of 391 KB: nothing has gone up for some minutes, because" in said and "They go on by themselves after that." in said and "nothing to do" not in said
     _process(up, 1)
     assert seen() == (None, 3 * small)
 
@@ -216,8 +217,16 @@ def test_every_reason_for_a_rest_has_its_words(up, shell, small):
     up.write(("a.pdf", _data(small)))
     up.no["begin"] = 409, {"error": "receiver_full"}
     up.run()
-    assert "its files stopped at 0% of 98 KB: as much as may wait for that Avibe lies at avibe.bot. They go on by themselves, there is nothing to do." in shell("One", "outbox")[1]
+    assert "its files stopped at 0% of 98 KB: as much already waits at avibe.bot for that Avibe as may. They go on by themselves, there is nothing to do." in shell("One", "outbox")[1]
     assert cli_box._going_up(dict(gone=1, size=4, why="of a later version")) == "Not sent yet: its files stopped at 25% of 4 B. They go on by themselves, there is nothing to do."
+    assert ", 99% of 4 B so far" in cli_box._going_up(dict(gone=4, size=4))  # All of it is only there when avibe.bot has said so.
+
+
+def test_a_letter_that_may_not_have_arrived_keeps_that_reason_beside_its_files():
+    from vibe.cli_box import _letter_reason
+
+    said = _letter_reason(dict(letter=True, address="bob@two", state="not_certain", reason="expired", unfetched=["a.pdf"]))
+    assert said.startswith("Not confirmed within 14 days") and said.endswith("Ask whether they have it before you send it again.")
 
 
 def test_what_nobody_fetched_is_told_once_and_by_a_letter_that_has_long_arrived(down, shell, small):
@@ -236,8 +245,8 @@ def test_what_nobody_fetched_is_told_once_and_by_a_letter_that_has_long_arrived(
     with homes.services["One"].engine.connect() as conn:
         assert (mail_failures.count(conn, "alice"), mail_failures.arrived(conn, "alice")) == (1, 1)
     said = shell("One", "outbox")[1]
-    assert "  delivered" in said and '\n  Nobody fetched "film.mov" within seven days, so avibe.bot has deleted it. Send it again if they still want it.\n' in said, said
-    assert shell("One", "outbox")[1] == "Nothing open.\n" and "Nobody fetched" in shell("One", "outbox", "--all")[1]
+    assert "  delivered" in said and '\n  avibe.bot has not heard within seven days that "film.mov" arrived, and has deleted it there. Ask whether they have it before you send it again.\n' in said, said
+    assert shell("One", "outbox")[1] == "Nothing open.\n" and "has not heard" in shell("One", "outbox", "--all")[1]
     homes.relay.advance(2 * 86_400)
     homes.tick("One")
     asked = homes.relay.calls["notes"]
@@ -254,7 +263,7 @@ def test_that_somebody_fetched_them_is_never_told(down, shell, small):
     homes.relay.advance(7 * 86_400 + 600)
     down.up.over = True
     homes.tick("One")
-    assert shell("One", "outbox")[1] == "Nothing open.\n" and "Nobody" not in shell("One", "outbox", "--all")[1]
+    assert shell("One", "outbox")[1] == "Nothing open.\n" and "has not heard" not in shell("One", "outbox", "--all")[1]
 
 
 @pytest.mark.parametrize("files", [[], [100], [-1], [True], [0, 0], ["0"], None])
