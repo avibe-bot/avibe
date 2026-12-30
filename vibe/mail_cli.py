@@ -133,7 +133,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     ),
     "unverified_sender": (
         "Not delivered: the Avibe of {to_addr} could not confirm that the letter comes from this one. "
-        "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
+        "That happens when mail was switched off here, or this computer was bound again or got a new mail key, "
         "after the letter was sent."
     ),
     "key_replaced": (

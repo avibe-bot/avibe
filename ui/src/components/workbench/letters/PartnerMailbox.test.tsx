@@ -486,7 +486,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     expect(within(dialog).getByText('这台 Avibe 还没有和 avibe.bot 配对，所以没有名字，别人找不到它。')).toBeTruthy();
     expect((within(dialog).getByRole('button', { name: '开通' }) as HTMLButtonElement).disabled).toBe(true);
 
-    fireEvent.click(within(dialog).getByRole('link', { name: '去配对' }));
+    fireEvent.click(within(dialog).getByRole('link', { name: '去绑定' }));
     expect(onNavigate).toHaveBeenCalledWith(PAIR_AVIBE_HREF);
 
     // Simulate navigating to Settings overlay (surface inactive), pairing completing, and returning.
@@ -510,8 +510,8 @@ describe('PartnerMailbox (Cut 1)', () => {
     fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
     const pairAgainDlg = await screen.findByRole('dialog');
     expect(within(pairAgainDlg).queryByText('还没有名字')).toBeNull();
-    expect(within(pairAgainDlg).getByText('这台 Avibe 要重新配对一次才能用邮箱。')).toBeTruthy();
-    expect(within(pairAgainDlg).getByRole('link', { name: '去配对' })).toBeTruthy();
+    expect(within(pairAgainDlg).getByText('先重新绑定这台电脑，才能用邮箱。')).toBeTruthy();
+    expect(within(pairAgainDlg).getByRole('link', { name: '去绑定' })).toBeTruthy();
 
     // `not_offered` hides both 「还没有名字」 and the Pair button.
     cleanup();
@@ -523,7 +523,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     const notOfferedDlg = await screen.findByRole('dialog');
     expect(within(notOfferedDlg).queryByText('还没有名字')).toBeNull();
     expect(within(notOfferedDlg).getByText('这台暂时不提供邮箱。')).toBeTruthy();
-    expect(within(notOfferedDlg).queryByRole('link', { name: '去配对' })).toBeNull();
+    expect(within(notOfferedDlg).queryByRole('link', { name: '去绑定' })).toBeNull();
 
     // Not registered in time: the sheet stays, says so and what to do, offers it once more, and nowhere is there an address to take along.
     cleanup();

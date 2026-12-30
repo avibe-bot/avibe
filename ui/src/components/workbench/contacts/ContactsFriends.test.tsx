@@ -1068,7 +1068,7 @@ describe('ContactsPage Friends slice', () => {
     const openBtn = await screen.findByRole('button', { name: '开通邮箱' });
     fireEvent.click(openBtn);
     const dialog = await screen.findByRole('dialog');
-    fireEvent.click(within(dialog).getByRole('link', { name: '去配对' }));
+    fireEvent.click(within(dialog).getByRole('link', { name: '去绑定' }));
     await waitFor(() => {
       const spy = screen.getByTestId('location-spy');
       expect(spy.getAttribute('data-path')).toMatch(/^\/settings/);
@@ -1081,7 +1081,7 @@ describe('ContactsPage Friends slice', () => {
     const openBtnPhone = await screen.findByRole('button', { name: '开通邮箱' });
     fireEvent.click(openBtnPhone);
     const dialogPhone = await screen.findByRole('dialog');
-    fireEvent.click(within(dialogPhone).getByRole('link', { name: '去配对' }));
+    fireEvent.click(within(dialogPhone).getByRole('link', { name: '去绑定' }));
     await waitFor(() => {
       const spy = screen.getByTestId('location-spy');
       expect(spy.getAttribute('data-path')).toMatch(/^\/settings/);
