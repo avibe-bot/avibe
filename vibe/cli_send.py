@@ -288,7 +288,7 @@ def _room_refusal_text(
     if code == "room_background":
         return ROOM_REFUSALS["room_background"].format(address=handle or addr)
     if code == "room_final_is_read":
-        return ROOM_REFUSALS["room_final_is_read"].format(handle=handle or addr)
+        return ROOM_REFUSALS["room_final_is_all" if data.get("background") else code].format(handle=handle or addr)
     if code == "todo_elsewhere":
         return ROOM_REFUSALS["todo_elsewhere"].format(address=name)
     if code == "room_stopped":
