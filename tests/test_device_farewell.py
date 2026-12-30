@@ -9,6 +9,8 @@ import pytest
 from sqlalchemy import select
 
 from core.agent_core.ai.provider import Done
+from core.speaking_texts import asks_for_a_slip
+from storage import turn_speech
 from storage.models import session_turns
 from tests.agent_core.fakes import assistant
 from tests.test_device_host_compatibility import _capture, _drain, _durable_rows, _host_observer, _pair, _pending_window, _wake
@@ -77,20 +79,37 @@ async def test_exact_farewell_ends_without_chat_or_speech(device_runtime, monkey
     assert not _pending_window(runtime).get("requests")
 
 
-@pytest.mark.parametrize("utterance", ["行那你忙吧", "跟他说拜拜", "跟他说拜拜～"])
-async def test_real_partner_silence_has_no_result_to_play(device_runtime, monkeypatch, utterance):
+@pytest.mark.parametrize(("utterance", "speaks", "slip"), [
+    ("行那你忙吧", True, False),
+    ("跟他说拜拜", True, False),
+    ("跟他说拜拜～", True, False),
+    ("行那你忙吧", True, True),
+    ("行那你忙吧", False, False),
+])
+async def test_real_partner_silence_has_no_result_to_play(device_runtime, monkeypatch, utterance, speaks, slip):
     runtime = device_runtime
     transcribe_as(monkeypatch, utterance)
     observed = _host_observer(monkeypatch)
     entered, finish = asyncio.Event(), asyncio.Event()
+    with runtime.engine.begin() as conn:
+        turn_speech.set_slip(conn, slip)
+    if not speaks:
+        # Exercise admission without the send capability; leave Turn execution
+        # and the closing logic alone.
+        monkeypatch.setattr(turn_speech, "_ready", lambda: False)
+
+    final = "{}" if slip else "" if speaks else "<silent>No answer needed.</silent>"
 
     async def answer(request, cancel):
         entered.set()
         await finish.wait()
-        yield Done(assistant("<silent>No answer needed.</silent>"))
+        yield Done(assistant(final))
 
-    runtime.harness.provider.scripts.clear()
-    runtime.harness.provider.scripts.append(answer)
+    provider = runtime.harness.provider
+    provider.scripts.clear()
+    provider.scripts.append(answer)
+    if slip:
+        provider.scripts.append([Done(assistant("{}"))])
     try:
         async with aiohttp.ClientSession(trust_env=False) as client:
             board, base, pin = await _pair(client, voicebox_settings.state_dir())
@@ -117,16 +136,30 @@ async def test_real_partner_silence_has_no_result_to_play(device_runtime, monkey
         finish.set()
     with runtime.engine.connect() as conn:
         turn = conn.execute(select(session_turns).where(session_turns.c.session_id == runtime.session_id)).mappings().one()
+        facts = turn_speech.facts(conn, turn["id"])
+    assert (facts.get("speaks_by_send") is True) is speaks
+    assert (facts.get("slip") is True) is slip
     assert turn["state"] == "terminal" and turn["terminal_outcome"] == "completed"
     rows, deliveries = _durable_rows(runtime)
-    assert [(row["type"], row["content_text"]) for row in rows if row["type"] in {"user", "result"}] == [
+    assert [(row["type"], row["content_text"]) for row in rows if row["type"] in {"user", "result", "error"}] == [
         ("user", utterance),
     ]
-    assert len(deliveries) == len(runtime.harness.provider.requests) == 1
+    assert len(deliveries) == 1 and len(provider.requests) == (2 if slip else 1)
     assert not runtime.speech_receipts and runtime.speech_texts == ["I'll ask Vibey to handle it."]
     assert not _pending_window(runtime)["requests"][rid]["settled"]
     answer_replies = [payload for _, args, _, payload in observed["calls"] if args["action"] == "chat_stream"]
     assert len(answer_replies) == 2 and all(payload["ok"] for payload in answer_replies)
     assert answer_replies[-1]["outcome"] == "silent"
-    rendered = runtime.harness.provider.requests[0].messages[-1].content[-1].text
-    assert rendered.endswith("\n" + utterance) and "<silent>" in rendered
+    first = provider.requests[0]
+    assert asks_for_a_slip(first.system) is slip
+    body = first.messages[-1].content[-1].text
+    assert body.endswith("\n" + utterance)
+    if speaks:
+        assert "If the user is only saying goodbye or needs no reply, send nothing." in body
+        assert "return only an empty closing slip ({})." in body and "<silent>" not in body
+    else:
+        assert "use <silent>reason</silent>." in body
+    if slip:
+        again = provider.requests[1]
+        assert first.messages[-1] in again.messages
+        assert "If there is nothing to say, end again without a word." in again.messages[-1].content[-1].text
