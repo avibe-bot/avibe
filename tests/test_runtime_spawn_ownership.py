@@ -50,6 +50,58 @@ def test_owned_venv_python_uses_real_image_and_keeps_selected_generation(monkeyp
         runtime._owned_python_options(argv, env)
 
 
+@pytest.mark.parametrize('case', [
+    'redirector', 'not-parent', 'different-port', 'different-image', 'reused', 'unreadable', 'unknown-image',
+])
+def test_ui_worker_can_take_over_only_its_own_windows_redirector(tmp_path, monkeypatch, case):
+    """A released updater records the waiting venv launcher, not the UI worker.
+
+    A second direct UI must not displace that record. Ordinary spawn tests
+    bypass the redirector, so never exercise this two-PID handoff.
+    """
+    launcher = tmp_path / 'venv' / 'Scripts' / 'python.exe'
+    base = tmp_path / 'base' / 'python.exe'
+    for image in (launcher, base):
+        image.parent.mkdir(parents=True)
+        image.touch()
+    (launcher.parent.parent / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
+    monkeypatch.setattr(runtime.paths, 'get_runtime_dir', lambda: tmp_path)
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='win32', executable=str(launcher)))
+    command = runtime.ui_server_argv(str(launcher), '127.0.0.1', 5123)
+    worker_command = [str(base), *command[1:]]
+    if case == 'different-port':
+        worker_command[-1] = '5124'
+    parent = SimpleNamespace(
+        pid=1357, cmdline=lambda: command, create_time=lambda: 1.0,
+        _proc=SimpleNamespace(exe=lambda: str(base if case == 'different-image' else launcher)),
+    )
+    worker = SimpleNamespace(
+        pid=os.getpid(), cmdline=lambda: worker_command, create_time=lambda: 3.0,
+        _proc=SimpleNamespace(exe=lambda: str(base)), parent=lambda: None if case == 'not-parent' else parent,
+    )
+    monkeypatch.setattr(runtime.psutil, 'Process', lambda pid=None: parent if pid == parent.pid else worker)
+    monkeypatch.setattr(runtime, 'pid_alive', lambda pid: pid == parent.pid)
+    path = runtime.paths.get_runtime_ui_pid_path()
+    runtime._write_runtime_pid(path, parent.pid)
+    if case == 'reused':
+        parent.create_time = lambda: 2.0
+    def denied():
+        raise runtime.psutil.AccessDenied(parent.pid)
+
+    if case == 'unreadable':
+        parent.cmdline = denied
+    if case == 'unknown-image':
+        parent._proc.exe = denied
+    if case == 'redirector':
+        runtime.register_ui_start()
+        assert runtime.recorded_ui_matches(worker.pid)
+    else:
+        with pytest.raises(RuntimeError, match='refusing duplicate startup'):
+            runtime.register_ui_start()
+        assert runtime._RuntimePidRecord.read(path).start_token == '1.0'
+        assert path.read_text() == str(parent.pid)
+
+
 def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_markers(monkeypatch, tmp_path):
     """The owning spawn boundary applies its policy to the entire child tree."""
     monkeypatch.setattr(process_isolation, "os", SimpleNamespace(name="nt", environ={}))
