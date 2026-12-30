@@ -1551,9 +1551,9 @@ a circle, each of them is idle. A letter that itself answers one of theirs opens
 These forms are old:
 
 - `--bot` and `--session-id`, with `--queue` or `--no-reply`: this is `vibe send` now
-  (`--when next` for `--queue`). Through 3.2.16 the words still arrive, by the same
+  (`--when next` for `--queue`). Through 3.3.1 the words still arrive, by the same
   road; the command to use is printed on standard error, and whoever receives them
-  reads that they came by an old command. From 3.2.17 on they are refused.
+  reads that they came by an old command. From 3.3.2 on they are refused.
 - `--sync` and `--wait-timeout`: refused before anything is sent, with the command to
   use now and exit code 2, since the answer comes as a letter.
 - `--callback`, `--callback-session-id` and `--no-callback`, and `--queue` and
