@@ -1599,6 +1599,35 @@ def config_file_lock(config_path: Optional[Path] = None) -> Iterator[None]:
             yield
 
 
+def _saved_binding_path(path: Path) -> Optional[Path]:
+    """Beside the key that opens it. Only the home's own settings file has one."""
+    return paths.get_remote_binding_path() if path.absolute() == paths.get_config_path().absolute() else None
+
+
+def _save_binding(path: Path, payload: dict) -> None:
+    """Keep the last good ``remote_access`` section, whose credentials are references only.
+
+    A settings file that can no longer be read then does not take Remote Access
+    with it: the way to repair it stays open from another device.
+    """
+    target = _saved_binding_path(path)
+    if target is None:
+        return
+    cloud = payload["remote_access"]["vibe_cloud"]
+    names = ("tunnel_token", "instance_secret", "session_secret")
+    content = None
+    if all(cloud.get(name + "_ref") and not cloud.get(name) for name in names):
+        content = json.dumps({"schema_version": 1, "remote_access": payload["remote_access"]}, indent=2)
+    try:
+        saved = read_snapshot(target, encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        saved = None
+    if content is None:
+        target.unlink(missing_ok=True)
+    elif content != saved and target.parent.is_dir():  # avault makes that folder, for its owner only.
+        write_atomic(target, content)
+
+
 def _write_config_payload(path: Path, payload: dict) -> None:
     content = json.dumps(payload, indent=2)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -4499,6 +4528,7 @@ class NetworkConfigSnapshot(NamedTuple):
     remote_access: _NetworkRemoteAccess
     load_warnings: tuple[str, ...]
     recovery_guard: _RecoveredSectionGuard | None
+    has_saved_binding: bool = False
 
     @property
     def _recovery_guard(self) -> _RecoveredSectionGuard | None:
@@ -4534,7 +4564,7 @@ class NetworkConfigSnapshot(NamedTuple):
                 cloud.instance_secret_generation, cloud.tunnel_token_generation, cloud.session_secret_generation,
                 cloud.cloudflared_path,
             )),
-            config.load_warnings, config._recovery_guard,
+            config.load_warnings, config._recovery_guard, config.has_saved_binding,
         )
 
 
@@ -4618,6 +4648,7 @@ class V2Config:
     load_warnings: ClassVar[tuple[str, ...]] = ()
     recovered_sections: ClassVar[tuple[str, ...]] = ()
     whole_config_recovery: ClassVar[bool] = False
+    has_saved_binding: ClassVar[bool] = False
     # Where section recovery rewrote the stored document, and the write fence
     # built from it by ``load``. Both are non-persisted, like the diagnostics.
     _recovered_regions: ClassVar[tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]] = ()
@@ -4656,6 +4687,28 @@ class V2Config:
         # Nor first-run backend switches: recovery keeps the ones an installation has.
         config.agents = _recovery_agents()
         return config
+
+    @property
+    def remote_binding_unreadable(self) -> bool:
+        """``remote_access`` holds recovery defaults: neither the file nor the last good binding gave it."""
+        return not self.has_saved_binding and (self.whole_config_recovery or any(
+            section.partition(".")[0] == "remote_access" for section in self.recovered_sections))
+
+    def _with_saved_binding(self, path: Path) -> "V2Config":
+        """Remote Access of a file that could not be read, from the last good one."""
+        target = _saved_binding_path(path)
+        if target is None:
+            return self
+        try:
+            saved = json.loads(read_snapshot(target))
+            payload = {**type(self).default()._persisted_document(), "remote_access": saved["remote_access"]}
+            self.remote_access = type(self).from_payload(payload).remote_access
+            self.has_saved_binding = True
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            logger.warning("The saved Remote Access binding could not be read", exc_info=True)
+        return self
 
     @classmethod
     def load(
@@ -4791,7 +4844,7 @@ class V2Config:
             backup = _backup_config_file(path, "invalid-encoding", content=raw_bytes)
             warning = f"Config is not valid UTF-8; using recovery defaults: {exc.reason}"
             logger.error("%s (backup=%s)", warning, backup)
-            config = cls._recovery_default()
+            config = cls._recovery_default()._with_saved_binding(path)
             config.load_warnings = (warning,)
             config.recovered_sections = ()
             config.whole_config_recovery = True
@@ -4805,7 +4858,7 @@ class V2Config:
             backup = _backup_config_file(path, "invalid-json", content=raw_bytes)
             warning = f"Config JSON could not be parsed; using recovery defaults: {exc.msg}"
             logger.error("%s (backup=%s)", warning, backup)
-            config = cls._recovery_default()
+            config = cls._recovery_default()._with_saved_binding(path)
             config.load_warnings = (warning,)
             config.recovered_sections = ()
             config.whole_config_recovery = True
@@ -4817,7 +4870,7 @@ class V2Config:
             backup = _backup_config_file(path, "invalid-root", content=raw_bytes)
             warning = "Config root is not an object; using recovery defaults"
             logger.error("%s (backup=%s)", warning, backup)
-            config = cls._recovery_default()
+            config = cls._recovery_default()._with_saved_binding(path)
             config.load_warnings = (warning,)
             config.recovered_sections = ()
             config.whole_config_recovery = True
@@ -4825,6 +4878,8 @@ class V2Config:
 
         migrated_payload, migrated, migration_warnings = _migrate_config_payload_on_load(payload)
         config = cls._recover_payload(migrated_payload)
+        if config.remote_binding_unreadable:
+            config = config._with_saved_binding(path)
         recovery_warnings = config.load_warnings
         recovered_sections = config.recovered_sections
         whole_config_recovery = config.whole_config_recovery
@@ -5419,6 +5474,7 @@ class V2Config:
         self.load_warnings = loaded.load_warnings
         self.recovered_sections = loaded.recovered_sections
         self.whole_config_recovery = loaded.whole_config_recovery
+        self.has_saved_binding = loaded.has_saved_binding
         self._recovery_guard = loaded._recovery_guard
 
     def _write_locked(self, path: Path) -> None:
@@ -5428,7 +5484,9 @@ class V2Config:
         self.platform = self.platforms.primary
         guard = _active_recovery_guard(self)
         if guard is None:
-            _write_config_payload(path, self._persisted_payload())
+            payload = self._persisted_payload()
+            _write_config_payload(path, payload)
+            _save_binding(path, payload)
             return
         _write_config_payload(
             path, guard.preserve_stored_regions(path, self._persisted_document())

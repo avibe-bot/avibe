@@ -59,9 +59,9 @@ def identities(config):
 
 
 def test_passive_load_and_all_identity_consumers(paired, custody, monkeypatch):
-    store, calls = custody
+    _, calls = custody
+    store = system.SystemSecretStore(allow_remote_access_sealing=False)
     original = identities(paired)
-    assert not store.allow_remote_access_sealing
     assert not store.prepare_live({item.key: 'fixture' for item in system.REMOTE_FIELDS})
     sealed = seal(paired)
     calls.clear()  # Sealing verifies each value once.
@@ -217,30 +217,6 @@ def test_authorization_wakes_both_consumers(paired, monkeypatch):
     assert controller.wait(1) and connector.is_set() and system.resolve_remote_access(config)[1].since is None
 
 
-def test_headless_eligibility_requires_serving_and_thirty_gui_days(paired, monkeypatch):
-    from vibe import macos_session_diagnostics
-    monkeypatch.setattr(system, 'sys', SimpleNamespace(platform='darwin'))
-    monkeypatch.setattr(system, 'time', SimpleNamespace(time=lambda: day * 86400))
-    monkeypatch.setattr(macos_session_diagnostics, 'read_console_user', lambda: (user, None))
-    monkeypatch.setattr(api, 'macos_login_session_state', lambda: login)
-    day, user, login = 0, 'desktop', 'outside_gui_session'
-    system.record_remote_startup(serving=True)
-    assert not system.headless_marker_active()
-    user = 'root'
-    system.record_remote_startup(serving=False)
-    assert not system.headless_marker_active()
-    system.record_remote_startup(serving=True)
-    assert system.headless_marker_active()
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
-    assert system.remote_health({'state': 'ok'})['remote_access_storage'] == 'plain'
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
-    assert system.remote_health({'state': 'ok'})['remote_access_storage'] == 'plain_headless'
-    for day, user in ((1, 'desktop'), (30, 'desktop'), (31, 'root'), (32, 'desktop'), (61, 'desktop'), (62, 'desktop')):
-        login = 'healthy' if user == 'desktop' else 'outside_gui_session'
-        system.record_remote_startup(serving=True)
-        assert system.headless_marker_active() == (day != 62)
-
-
 @pytest.mark.parametrize('state', ['avault_unavailable', 'credential_changed'])
 def test_restart_rechecks_before_stop_even_with_warm_success(paired, monkeypatch, state):
     from vibe import runtime
@@ -266,14 +242,20 @@ def test_restart_opens_the_key_file_from_any_login_session(paired, custody, monk
     assert custody[1] == [[item.key] for item in system.REMOTE_FIELDS]
 
 
-@pytest.mark.parametrize('enabled,suppressed', [(False, False), (True, False), (True, True)])
-def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, enabled, suppressed):
-    if suppressed:
+@pytest.mark.parametrize('source,enabled,suppressed', [
+    ('new', True, False), ('plain', True, False), ('sealed', True, False),
+    ('sealed', True, True), ('sealed', False, False),
+])
+def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, source, enabled, suppressed):
+    if source == 'sealed':
         seal(paired)
-        prepared = {}
-        monkeypatch.setattr(system.SystemSecretStore, 'prepare_live', lambda *a: prepared)
+    elif source == 'new':
+        V2Config.default().save()
+    if suppressed:
+        monkeypatch.setattr(system.SystemSecretStore, 'prepare_live', lambda *a: {})
     from tests.test_remote_access_vibe_cloud import _pair_redeem_response
-    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', enabled)
+    if not enabled:
+        monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
     import ipaddress
     monkeypatch.setattr(remote, '_resolve_pairing_backend_addresses', lambda *a, **kw: (ipaddress.ip_address('93.184.216.34'),))
     monkeypatch.setattr(remote, '_json_request', lambda *a, **kw: _pair_redeem_response())
@@ -282,15 +264,17 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, en
     monkeypatch.setattr(remote, 'status', lambda *a, **kw: {'ok': True, 'running': True, 'paired': True})
     monkeypatch.setattr(remote, '_stop_direct_lifecycle_before_pairing_discard', lambda *a: None)
     result = remote.pair('vrp_test', 'https://backend.test')
+    if enabled and suppressed:
+        assert not result['ok'] and result['pairing']['recoverable']
+        assert remote._pending_pairing_path().exists()
+        assert system.require_remote_access(V2Config.load()).instance_secret == 'fixture-instance_secret'
+        return
     assert result['ok'], result.get('error')
     assert not remote._pending_pairing_path().exists()
     config = V2Config.load()
-    if suppressed:
-        assert prepared == {}
-    sealed = enabled and not suppressed
-    assert config.remote_access.vibe_cloud.has_sealed_credentials() == sealed
+    assert all(bool(getattr(config.remote_access.vibe_cloud, f.field + '_ref')) == enabled for f in system.REMOTE_FIELDS)
     assert system.require_remote_access(config).instance_secret == 'new-instance-secret'
-    assert ('new-instance-secret' in paths.get_config_path().read_text()) != sealed
+    assert ('new-instance-secret' in paths.get_config_path().read_text()) != enabled
 
 
 @pytest.mark.asyncio
@@ -363,11 +347,11 @@ def test_outside_gui_is_never_reentry_and_remote_priority_is_independent(paired,
     assert health['platform_state'] == 'outside_gui_session' and health['platform_affected'] == ['discord']
 
 
-def test_auto_migration_default_off_atomic_and_fenced(paired, monkeypatch):
+def test_auto_migration_release_gate_atomic_and_fenced(paired, monkeypatch):
     from vibe import runtime
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
     monkeypatch.setattr(runtime, 'service_credential_migration_ready', lambda: True)
     monkeypatch.setattr(system, '_automatic_sealing_allowed', lambda: True)
-    monkeypatch.setattr(system, '_migration_preflight', lambda: True)
     assert system.maintain_config_credentials()
     assert not V2Config.load().remote_access.vibe_cloud.has_sealed_credentials()
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)

@@ -1285,7 +1285,8 @@ def save_config(
     from vibe.system_secrets import REMOTE_FIELDS, remote_config_lock
     remote_keys = {item.key for item in REMOTE_FIELDS}
     if _pairing_prepared is not None:
-        if set(secret_edits) != remote_keys or (set(_pairing_prepared) - remote_keys):
+        if set(secret_edits) != remote_keys or (_pairing_prepared and (
+                set(_pairing_prepared) != remote_keys or not all(_pairing_prepared.values()))):
             raise ValueError('invalid pairing credential set')
         prepared = dict(_pairing_prepared)
     else:
@@ -1383,7 +1384,8 @@ def save_config(
             owner = item.owner(config)
             if owner is not None and getattr(owner, item.field + "_ref", None):
                 if key not in prepared:
-                    if key not in remote_keys or generic_remote_access or not remote_keys <= secret_edits.keys():
+                    if (secret_store.allow_remote_access_sealing or key not in remote_keys
+                            or generic_remote_access or not remote_keys <= secret_edits.keys()):
                         raise ValueError('Cannot replace a stored credential without a compatible custody provider')
                     # Re-pairing on the rollback release writes new plaintext
                     # credentials, never the retired pairing's references.
@@ -9593,8 +9595,8 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
 
     current_vibe_path = get_running_vibe_path()
     if auto_restart:
-        from vibe.restart_supervisor import remote_upgrade_refusal
-        if refusal := remote_upgrade_refusal(current_vibe_path):
+        from vibe.restart_supervisor import remote_restart_refusal
+        if refusal := remote_restart_refusal():
             return {**refusal, 'restarting': False, 'output': None, 'activation_notice': None}
     source_build = get_build_identity().kind == "source"
     if target_version is None or source_build:
