@@ -1843,7 +1843,7 @@ class CLIProxyEngineAdapter:
                 try:
                     await asyncio.wait_for(self._lifecycle_stop.wait(), timeout=delay)
                     return
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     pass
             try:
                 await self.recover_lifecycle()
@@ -1963,7 +1963,7 @@ class CLIProxyEngineAdapter:
                 return False
             try:
                 await asyncio.wait_for(self._engine_admission.idle.wait(), min(1, remaining))
-            except TimeoutError:
+            except asyncio.TimeoutError:
                 pass
         return True
 

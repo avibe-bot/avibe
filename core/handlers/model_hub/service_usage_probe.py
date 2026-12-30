@@ -431,7 +431,7 @@ class _ModelHubUsageAndProbeMixin:
                 if _resume_cause(exc) == "model_hub_engine_install_already_running" and (wait := next(waits, None)):
                     try:
                         await asyncio.wait_for(self._startup_wait_stopped.wait(), timeout=wait)
-                    except TimeoutError:
+                    except asyncio.TimeoutError:
                         continue
                 if (
                     not self._runtime_resume_stopped
