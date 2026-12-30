@@ -23,7 +23,7 @@ jobs:
         round: [1]
         what: ["long rc47"]
         mend: ["", "1"]
-        entries: ["60000 4000"]
+        entries: ["60000 4000", "60000 40000"]
     name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
     env:
       WHAT: ${{ matrix.what }}

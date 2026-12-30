@@ -302,7 +302,7 @@ def long(s):
     print("      " + s.python(str(Path(__file__).parent / "grow.py"), room, str(entries), str(chars)).strip().replace("\n", "\n      "), flush=True)
     print(f"      grown in {time.time() - t0:.0f} s", flush=True)
     s.vibe("start")
-    s.until(lambda: s.api("version")["current"] and s.api("models/runtime/status")["runtime"]["status"].get("health") == "ok", 150, "the service answers again")
+    s.ready()
     print("      calm:", calm(s), flush=True)
     turn = s.python("from storage.models import MESSAGE_TURN_ID_SQL; print(MESSAGE_TURN_ID_SQL)").strip()
     for name, plus in (("as it was", ""), ("repaired", "+")):

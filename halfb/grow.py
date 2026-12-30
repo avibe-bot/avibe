@@ -1,4 +1,4 @@
-"""Run by the installed service's own Python, the service stopped: the one real Turn of a chat, cloned until the chat has so many entries, and a condensed point before the last clone.
+"""Run by the installed service's own Python, the service stopped: the one real Turn of a chat, cloned until the chat has so many entries, and a condensed point behind every thousand entries, as a long chat has them.
 
     python grow.py SESSION ENTRIES CHARACTERS      (AVIBE_HOME names the home)
 """
@@ -36,8 +36,24 @@ def put(table, row):
     c.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
 
 
+store, first, points = SQLiteTranscriptStore(create_sqlite_engine(db)), 0, 0
+
+
+def point():
+    """The store writes it itself; it has the next number."""
+    said = "The shop has sold awnings all year. Nothing is open."
+    asyncio.run(store.append_payload(SID, "compaction", dict(
+        version=1, mode="normal", reason="threshold", summary=said, checkpoint=said, state=[], first_kept_seq=first, summarized_to_seq=first - 1, files_read=[], files_read_omitted=False,
+        files_modified=[], files_modified_omitted=False, skills=[], skills_omitted=False, tokens_before=300000, tokens_after_estimate=3000, threshold=900000, kept_inputs=[])))
+
+
 c.execute("BEGIN")
 for n in range(turns):
+    if n and n % max(1, 1000 // len(rows)) == 0:
+        c.execute("COMMIT")
+        point()
+        seq, points = seq + 1, points + 1
+        c.execute("BEGIN")
     tid, first = f"turn_old{n:06d}", seq + 1
     at = (start - timedelta(seconds=30 * (turns - n))).isoformat(timespec="microseconds")
     put("session_turns", {**dict(turn), "id": tid, **{key: at for key in turn.keys() if key.endswith("_at") and turn[key]}, **{key: f"{turn[key]}-{n}" for key in ("initial_delivery_id", "start_attempt_id", "runtime_turn_id", "native_turn_id", "control_attempt_id") if turn[key]}})
@@ -59,9 +75,7 @@ for n in range(turns):
 c.execute("COMMIT")
 size = c.execute("SELECT count(*), sum(length(content_json)), avg(length(content_json)) FROM messages WHERE session_id=? AND author='agent' AND context_seq IS NOT NULL", (SID,)).fetchone()
 c.close()
-point = dict(version=1, mode="normal", reason="threshold", summary="The shop has sold awnings all year. Nothing is open.", checkpoint="The shop has sold awnings all year. Nothing is open.", state=[], first_kept_seq=first, summarized_to_seq=first - 1,
-             files_read=[], files_read_omitted=False, files_modified=[], files_modified_omitted=False, skills=[], skills_omitted=False, tokens_before=300000, tokens_after_estimate=3000, threshold=900000, kept_inputs=[])
-store = SQLiteTranscriptStore(create_sqlite_engine(db))
-asyncio.run(store.append_payload(SID, "compaction", point))
+point()
+seq, points = seq + 1, points + 1
 kept = asyncio.run(store.load_for_run(SID))
-print(f"GROWN: {turns + 1} Turns, {seq} entries; {size[0]} texts of the Agent, {size[2]:.0f} characters each, {size[1] / 1e6:.0f} MB; the database {db.stat().st_size / 1e6:.0f} MB; the model reads the last {len(kept.entries)} entries")
+print(f"GROWN: {turns + 1} Turns, {seq} entries, {points} condensed points; {size[0]} texts of the Agent, {size[2]:.0f} characters each, {size[1] / 1e6:.0f} MB; the database {db.stat().st_size / 1e6:.0f} MB; the model reads the last {len(kept.entries)} entries")

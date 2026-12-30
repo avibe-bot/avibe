@@ -124,7 +124,20 @@ class Service:
             self.vibe("start")
         else:
             self.vibe("restart")
-        self.until(lambda: self.api("version")["current"] and self.api("models/runtime/status")["runtime"]["status"].get("health") == "ok", 150, "the service answers again")
+        self.ready()
+
+    def ready(self):
+        """It answers and its engine is there; the installation of the engine is asked for again where one try has failed."""
+        def there():
+            self.api("version")
+            if self.api("models/runtime/status")["runtime"]["status"].get("health") == "ok":
+                return True
+            try:
+                self.api("models/runtime/install", {})
+            except RuntimeError:
+                pass
+            time.sleep(3)
+        self.until(there, 240, "the service answers again")
 
     def stop(self):
         subprocess.run([f"{self.venv}/bin/vibe", "stop"], env=self.env(), capture_output=True, timeout=120)
