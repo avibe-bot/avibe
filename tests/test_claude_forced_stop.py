@@ -101,7 +101,7 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
         'elif sys.argv[1] not in ("term", "crash"): signal.signal(signal.SIGTERM, lambda *_: sys.exit(int(sys.argv[2])))\n'
         'if sys.argv[1] == "frozen":\n'
         '    import subprocess\n'
-        '    print(subprocess.Popen(["sleep", "8"], start_new_session=True, stdout=subprocess.DEVNULL).pid, flush=True)\n'
+        '    print(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)", os.environ["HOME"]], start_new_session=True, stdout=subprocess.DEVNULL).pid, flush=True)\n'
         '    os.kill(os.getpid(), signal.SIGSTOP)\n'
         'print("ready", flush=True)\n'
         'select.select([r], [], [], 20)', case, case[4:] if case.startswith('code') else '1' if case == 'eof' else '143',

@@ -211,21 +211,100 @@ def test_a_number_that_is_no_longer_our_cli_names_nothing(tmp_path):
     asyncio.run(scene())
 
 
-def test_a_process_older_than_its_parent_is_somebody_elses():
+class Fake:
+    def __init__(self, pid, ppid, born, env="ses-claude"):
+        self.pid, self.info, self.born, self.env, self.signals = pid, {"ppid": ppid}, born, env, []
+
+    def create_time(self):
+        if self.born is None:
+            raise psutil.NoSuchProcess(self.pid)
+        return self.born
+
+    def environ(self):
+        if self.env is None:
+            raise psutil.AccessDenied(self.pid)
+        return {"AVIBE_SESSION_ID": self.env} if self.env else {"HOME": "/h"}
+
+    is_running = lambda self: "KILL" not in self.signals
+    status = lambda self: "running"
+    terminate = lambda self: self.signals.append("TERM")
+    kill = lambda self: self.signals.append("KILL")
+
+
+def _list(monkeypatch, *processes):
+    monkeypatch.setattr(reaper.psutil, "process_iter", lambda _attrs: list(processes))
+
+
+def test_a_process_older_than_its_parent_is_somebody_elses(monkeypatch):
     # Windows keeps the number of a parent that has gone, and gives it out again.
-    class Fake:
-        def __init__(self, pid, ppid, born, under=()):
-            self.pid, self._ppid, self._born, self._under = pid, ppid, born, list(under)
-
-        ppid = lambda self: self._ppid
-        create_time = lambda self: self._born
-        children = lambda self, recursive: self._under
-        environ = lambda self: {"AVIBE_SESSION_ID": "ses-claude"}
-
-    shell, stranger = Fake(20, 10, 5.0), Fake(30, 20, 3.0)
+    cli, shell, stranger = Fake(10, 1, 1.0), Fake(20, 10, 5.0), Fake(30, 20, 3.0)
     strangers_child, own = Fake(40, 30, 6.0), Fake(50, 20, 7.0)
-    cli = Fake(10, 1, 1.0, [shell, stranger, strangers_child, own])
+    _list(monkeypatch, cli, shell, stranger, strangers_child, own)
     assert reaper._commands_under([cli]) == [shell, own]
+
+
+def test_a_command_that_goes_during_the_look_hides_no_other(monkeypatch):
+    cli, gone, other = Fake(10, 1, 1.0), Fake(20, 10, None), Fake(30, 10, 2.0)
+    _list(monkeypatch, cli, gone, other)
+    assert reaper._commands_under([cli]) == [other]
+
+
+def test_a_command_whose_environment_cannot_be_read_is_left_alone(monkeypatch):
+    cli, unread, under_it = Fake(10, 1, 1.0), Fake(20, 10, 2.0, env=None), Fake(30, 20, 3.0)
+    _list(monkeypatch, cli, unread, under_it)
+    assert reaper._commands_under([cli]) == []
+
+
+def test_a_helper_caught_while_it_starts_stays_with_what_it_runs(monkeypatch):
+    # At the first look it still had the shell's environment; now it is Avibe's, and runs another chat's Claude.
+    shell, helper, worker = Fake(20, 10, 2.0), Fake(30, 20, 3.0, env=""), Fake(40, 30, 4.0, env="ses-other")
+    _list(monkeypatch, shell, helper, worker)
+    asyncio.run(reaper.end_commands_of_killed_claude(
+        types.SimpleNamespace(pid=10, returncode=-9), [shell, helper, worker],
+        logger=logging.getLogger(__name__), terminate_timeout=0.1,
+    ))
+    assert (shell.signals, helper.signals, worker.signals) == (["TERM", "KILL"], [], [])
+
+
+def test_nothing_is_signalled_once_nobody_waits(monkeypatch):
+    command = Fake(20, 10, 2.0)
+    monkeypatch.setattr(reaper, "CLAUDE_COMMANDS_READ_SECONDS", 0.1)
+    monkeypatch.setattr(reaper.psutil, "process_iter", lambda _attrs: reaper.time.sleep(0.5) or [])
+
+    async def scene():
+        await reaper.end_commands_of_killed_claude(
+            types.SimpleNamespace(pid=10, returncode=-9), [command],
+            logger=logging.getLogger(__name__), terminate_timeout=0.1,
+        )
+        await asyncio.sleep(1.5)
+
+    asyncio.run(scene())
+    assert command.signals == []
+
+
+@pytest.mark.parametrize(("frozen", "left"), [(True, 0), (False, 1)], ids=["killed", "left by itself"])
+def test_end_decides_on_the_commands_by_how_the_cli_left(tmp_path, monkeypatch, frozen, left):
+    async def run(process):
+        client = _client(process)
+        controller = types.SimpleNamespace(session_turns=None, session_handler=types.SimpleNamespace(
+            claude_sessions={"b:/w": client},
+            _mark_claude_teardown_intentional=lambda _key, c, stopped: setattr(c, "_vibe_intentional_teardown", True),
+        ))
+
+        async def refused(*_args, **_kwargs):
+            return {"ok": False, "error": "stop_failed"}
+
+        monkeypatch.setattr(running_agents, "_stop_active_agent", refused)
+        if frozen:
+            process.send_signal(signal.SIGSTOP)
+        await running_agents._end_active_agent(
+            controller, backend="claude", session_id=None, clicked_session_id=None,
+            composite_key="b:/w", base_session_id="b", base="b", owner_unknown=False,
+        )
+        await asyncio.sleep(0.2)
+        assert len(_commands(tmp_path, process)) == left
+
+    _scene(tmp_path, run, "keeps")
 
 
 def test_end_does_not_signal_the_number_of_a_cli_that_has_gone(monkeypatch):

@@ -1548,6 +1548,11 @@ async def _end_active_agent(
         )
     unconfirmed = stop_result.pop("unconfirmed", None)
     stop_ok = bool(stop_result.get("ok"))
+    claude_left_running = []
+    if claude_process is not None:  # Before the hold is asked: no wait may stand between that and the signal.
+        from modules.agents.claude_process_reaper import claude_commands
+
+        claude_left_running = await claude_commands(claude_process)
     if session_id and hasattr(manager, "end_lost_its_hold") and manager.end_lost_its_hold(session_id):
         return {"ok": False, "error": "stop_failed"}
     # The canonical stop interrupts the turn (and releases its runtime gate via
@@ -1576,7 +1581,6 @@ async def _end_active_agent(
         # client, synchronously after a signal succeeds and before the receiver runs.
         from modules.agents.claude_process_reaper import (
             _reap_pid_set,
-            claude_commands,
             end_commands_of_killed_claude,
         )
 
@@ -1594,14 +1598,8 @@ async def _end_active_agent(
                 marked = True
 
         try:
-            # Its commands stand in groups of their own and would outlive it. Claude
-            # gets its signal first, so that it does not go on when they end.
-            commands = await claude_commands(claude_process)
             if getattr(claude_process, "returncode", None) is None:  # Else its number may be somebody else's.
-                await asyncio.gather(
-                    _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger, on_signal=mark_stop),
-                    end_commands_of_killed_claude(claude_process, commands, logger=logger),
-                )
+                await _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger, on_signal=mark_stop)
             stop_result["process_killed"] = True
             # The reaper returns immediately after KILL, before the SDK observes exit.
             if marked and getattr(process, "returncode", None) is None:
@@ -1611,6 +1609,8 @@ async def _end_active_agent(
         finally:
             if marked and getattr(process, "returncode", None) is None:
                 del client._vibe_intentional_teardown
+            # Only now is it known whether Claude left by itself or had to be killed.
+            await end_commands_of_killed_claude(claude_process, claude_left_running, logger=logger)
     # The receiver can settle the pressed Turn during this wait. Check for
     # a surviving continuation *after* that final await, including a new cut.
     if unconfirmed is True or (unconfirmed and not await _turn_over(manager, session_id, unconfirmed)):
