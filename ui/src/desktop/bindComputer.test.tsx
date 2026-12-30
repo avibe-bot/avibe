@@ -941,6 +941,44 @@ describe('upgrade and retry', () => {
     const known = { ...signedIn, local: { ...signedIn.local, instance_id: 'local-id', runtime_too_old: true } } as DesktopClientState;
     mount({}, known, 'instances');
     await screen.findByRole('heading', { name: en.desktopAccount.instancesTitle });
+    expect(screen.queryByRole('button', { name: copy.upgradeAndRetry })).toBeNull();
     expect(screen.queryByText(copy.needsUpdate)).toBeNull();
+  });
+});
+
+describe('choose in browser (elsewhere)', () => {
+  it('hides the line when native does not offer elsewhere', async () => {
+    mount({ open: { receipt: 'r' }, read: review(NEW('xiaoming')) });
+    await screen.findByText(en.domainField.free);
+    expect(screen.queryByRole('button', { name: copy.elsewhere })).toBeNull();
+  });
+
+  it('shows the line on name and limit steps when native offers elsewhere, and pressing it hands over to open_elsewhere and closes', async () => {
+    for (const screenBody of [
+      NEW('xiaoming', { elsewhere: true }),
+      { state: 'name_holding_limit_reached', prefilled_prefix: 'xiaoming', names: null, elsewhere: true },
+    ]) {
+      const page = mount({ open: { receipt: 'r-1' }, read: review(screenBody), open_elsewhere: null });
+      const button = await screen.findByRole('button', { name: copy.elsewhere });
+      fireEvent.click(button);
+      await waitFor(() => expect(page.leaves()).toEqual(['cancel']));
+      expect(page.actions.filter((a) => a.type === 'open_elsewhere')).toEqual([{ type: 'open_elsewhere', receipt: 'r-1' }]);
+      expect(page.types()).not.toContain('cancel');
+      cleanup();
+    }
+  });
+
+  it('leaves the window untouched when native cannot cancel the claim for open_elsewhere', async () => {
+    const page = mount({
+      open: { receipt: 'r-2' },
+      read: review(NEW('xiaoming', { elsewhere: true })),
+      open_elsewhere: refuse('claim_in_progress'),
+    });
+    const button = await screen.findByRole('button', { name: copy.elsewhere });
+    fireEvent.click(button);
+    await waitFor(() => expect(page.types()).toContain('open_elsewhere'));
+    expect(page.leaves()).toEqual([]);
+    expect(screen.getByRole('button', { name: copy.elsewhere })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

@@ -5,7 +5,7 @@ use avibe_runtime_host::{
     instance_client::{
         account::{Passkeys, SystemBrowser},
         coordinator::{
-            claims::{ClaimAction, ClaimCaller, ClaimDocument, ClaimRequest},
+            claims::{ClaimAction, ClaimCaller, ClaimDocument, ClaimRequest, DeliveredClaim},
             AccountRecoveryRequest, ClientView, Coordinator, ShowAccountSource, ShowDelivery, ShowDeparture,
             ShowEffect, ShowReceipt,
         },
@@ -1679,18 +1679,34 @@ pub(crate) async fn desktop_claim_review(
     }
     // Only an admitted, qualified private reply can carry account-specific
     // errors or retry information. Admission failures carry no such facts.
-    let delivered = reply.deliver().inspect_err(|error| {
+    let delivered = reply.deliver_action().inspect_err(|error| {
         if error.code == avibe_runtime_host::instance_client::machine::TOO_OLD {
             // Published after this command lets go of the presentation locks.
             let coordinator = client.coordinator.clone();
             tauri::async_runtime::spawn(async move { coordinator.note_runtime_too_old() });
         }
     })?;
-    if observe && account_view(&receipt.destination, &client.view.bundle) == Some("claim") {
-        let role = views.account.as_mut().ok_or_else(deny)?;
-        role.sheet_open
-            .observed(generation, receipt.visibility, delivered.as_ref());
-    }
+    let delivered = match delivered {
+        DeliveredClaim::Json(value) => {
+            if observe && account_view(&receipt.destination, &client.view.bundle) == Some("claim") {
+                let role = views.account.as_mut().ok_or_else(deny)?;
+                role.sheet_open.observed(generation, receipt.visibility, value.as_ref());
+            }
+            value
+        }
+        DeliveredClaim::OpenElsewhere(origin) => {
+            drop(state);
+            drop(views);
+            drop(_windows);
+            let url = origin
+                .navigation_url()
+                .join("/settings/remote-access")
+                .expect("fixed settings path on validated origin");
+            tauri_plugin_opener::open_url(url.as_str(), None::<&str>)
+                .map_err(|_| ClientError::new("browser_unavailable"))?;
+            None
+        }
+    };
     Ok(delivered)
 }
 // Native close/replacement/reload revoke synchronously. OS-level Hide/Minimize need

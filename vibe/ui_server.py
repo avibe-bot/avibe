@@ -10062,7 +10062,13 @@ async def desktop_claim_acknowledge(starlette_request: FastAPIRequest):
         if not isinstance(pairs, tuple) or len(pairs) != 1 or pairs[0][0] != "challenge":
             return Response(status_code=400)
         admitted = await asyncio.to_thread(desktop_claim_admission.acknowledge, origin, pairs[0][1])
-        return Response(status_code=204 if admitted else 409)
+        if not admitted:
+            return Response(status_code=409)
+        from vibe import remote_login_release
+
+        # Older Desktop shells ignore unknown response headers on 204; asleep, nothing changes on the wire.
+        reply_headers = {"X-Avibe-Page-Choices": "1"} if remote_login_release.awake() else None
+        return Response(status_code=204, headers=reply_headers)
 
     return await app.dispatch_native_request(starlette_request, handler, parse_json=False)
 

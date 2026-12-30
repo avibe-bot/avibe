@@ -51,10 +51,31 @@ def test_listener_can_ack_once_but_only_live_helper_can_consume(client, pairing_
     assert post(permit.challenge, kind="new").status_code == 400
     res = post(permit.challenge)
     assert res.status_code == 204 and not res.content and res.headers["Cache-Control"] == "no-store"
+    assert "X-Avibe-Page-Choices" not in res.headers
     assert post(permit.challenge).status_code == 409
     assert permit.consume() and not permit.consume()
     assert post(permit.challenge).status_code == 409
     assert not desktop_local_instance._identity_path().exists() and not pairing_host[1]
+
+
+def test_admit_advertises_page_choices_only_when_awake_and_admitted(client, monkeypatch):
+    headers = csrf_headers(client, ORIGIN)
+
+    def post(challenge):
+        return client.post(ROUTE, base_url=ORIGIN, json={"challenge": challenge}, headers=headers)
+
+    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
+    # Refused 409 never advertises choices even while awake.
+    refused = post("c" * 64)
+    assert refused.status_code == 409
+    assert "X-Avibe-Page-Choices" not in refused.headers
+
+    permit = gate.HelperPermit.register(ORIGIN)
+    admitted = post(permit.challenge)
+    assert admitted.status_code == 204 and not admitted.content
+    assert admitted.headers["Cache-Control"] == "no-store"
+    assert admitted.headers["X-Avibe-Page-Choices"] == "1"
+    assert permit.consume()
 
 
 @pytest.mark.parametrize(
