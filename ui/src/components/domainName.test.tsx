@@ -108,8 +108,8 @@ describe('DomainField', () => {
   });
 
   it.each<['en' | 'zh', string]>([
-    ['en', '3 to 46 characters: lowercase letters, digits or hyphens.'],
-    ['zh', '3 到 46 个字符，用小写字母、数字或连字符。'],
+    ['en', 'Others can see this name, so do not use a phone number. 3 to 46 characters: lowercase letters, digits or hyphens.'],
+    ['zh', '别人看得到这个名字，别用手机号。3 到 46 个字符，用小写字母、数字或连字符。'],
   ])('shows the new name rules before typing in %s without announcing an error', (lng, rules) => {
     field(lng, '');
     expect(screen.getByText(rules).hidden).toBe(false);
