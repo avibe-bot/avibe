@@ -362,6 +362,69 @@ async def test_a_fork_loads_its_source_up_to_the_anchor_then_its_own_rows(backen
     assert list(await store.load("child")) == [*inherited, own]
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_a_search_can_gain_its_final_answer_once_before_reload_compaction_and_fork(backend, deferred):
+    from dataclasses import replace
+    from core.agent_core.harness.context import messages_tokens
+    from core.agent_core.harness.projection import context_view, project
+    from core.agent_core.messages import Citation, HostedRecord, HostedSource, HostedSummary, Origin, TextBlock
+    from tests.agent_core.agent.test_context import _dropped_payload
+    from tests.agent_core.ai.test_hosted_transform import _deferred_hosted, _transformed
+
+    origin = Origin("anthropic", "anthropic", "claude-opus-5-5")
+    url = "https://a.test"
+    use = _deferred_hosted("s", completed=False)
+    hit = _deferred_hosted("s", completed=True)
+    payload = hit.native.payload if deferred else use.native.payload + hit.native.payload
+    hit = replace(hit, native=replace(hit.native, payload=payload),
+                  record=HostedRecord(status="completed", sources=(HostedSource(url),)))
+    store = backend.store
+
+    async def step(block, name):
+        response = AssistantMessage((block, ToolCallBlock(name, name, {})), origin, "tool_use", hosted_summary=HostedSummary())
+        await store.append_response(SESSION, response, final=False)
+        await store.append_tool_result(SESSION, ToolResultMessage(name, name, (text("done"),)), details={})
+
+    def answer(quote):
+        return AssistantMessage((TextBlock("answer", citations=(Citation(url, cited_text=quote),)),), origin, "stop")
+
+    def record(messages):
+        [raw] = [b.text for m in _transformed(*messages) for b in m.content
+                 if isinstance(b, TextBlock) and b.text.startswith("[web_search:")]
+        return raw.encode()
+
+    await _started(backend)
+    await store.append_response(SESSION, assistant("before"), final=True)
+    await store.consume_input(SESSION, backend.stored_input(SESSION), user("search"))
+    if deferred:
+        await step(use, "read")
+    await step(hit, "bash")
+    open_chain = project(await store.load(SESSION)).messages
+    before = record(open_chain)
+    assert before.endswith(b"they are not kept here.")
+    more = AssistantMessage((*answer("intermediate").content, ToolCallBlock("next", "read", {})), origin, "tool_use")
+    extended = (*open_chain, more, _result("next", "done"))
+    assert record(extended) == before
+    assert record((*open_chain, user("interrupt"), answer("other"))) == before
+    assert record((*open_chain[:-1], _result("wrong", "body"), answer("other"))) == before
+    await store.append_response(SESSION, answer("12 kg"), final=True)
+    rows = await store.load(SESSION)
+    complete = project(rows).messages
+    after = record(complete)
+    assert after.endswith(b"https://a.test\n   12 kg\nYou read extracts of these pages then; only the passages you cited are kept here.")
+    assert record((*extended, answer("12 kg"))) == after
+    assert record((*complete, answer("other"))) == after
+    assert messages_tokens((*open_chain, answer("a" * 800))) > messages_tokens(complete) + 100
+    assert record(project(await store.load(SESSION)).messages) == after
+    await store.append_payload(SESSION, "compaction", _dropped_payload(context_view(rows), cut=2))
+    assert record(project(await store.load(SESSION)).messages) == after
+    await store.consume_input(SESSION, backend.stored_input(SESSION), user("later"))
+    anchor = await store.append_response(SESSION, answer("other"), final=True)
+    backend.fork("child", SESSION, anchor)
+    for session in (SESSION, "child"):
+        assert record(project(await store.load(session)).messages) == after
+
+
 async def test_a_failure_inside_the_transaction_commits_none_of_the_batch(monkeypatch):
     # SQLite only: a database error after the first row is inserted rolls the whole batch back.
     backend = _SQLite(adapter=False)

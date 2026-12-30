@@ -2311,10 +2311,17 @@ async def test_explicit_search_refusal_survives_restart(engine, session, tmp_pat
     assert len(sent) == 4
     assert replay.RESULT in replay._history_items("anthropic", sent[1])
     assert sent[1].get("thread") == {"type": "create"}  # A speculative send must not consume the reason.
+    assert "v8 released today" not in json.dumps(sent[1])
+    portable = []
     for body in sent[2:]:
-        assert replay.RESULT not in replay._history_items("anthropic", body)
-        assert "https://avibe.bot/r" in json.dumps(body) and "sig-account-a" in json.dumps(body)
+        items = replay._history_items("anthropic", body)
+        assert replay.RESULT not in items
+        [record] = [item for item in items if item["type"] == "tool_result"]
+        portable.append(record["content"][0]["text"].encode())
+        assert "sig-account-a" in json.dumps(body)
         assert body["tools"] == sent[1]["tools"]
+    assert b"https://avibe.bot/r\n   v8 released today\n" in portable[0]
+    assert portable[0] == portable[1]
 
 
 @pytest.mark.parametrize("output", ["text", "thinking", "tool", "complete-tool", "search"])

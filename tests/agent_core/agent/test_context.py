@@ -194,7 +194,9 @@ def test_a_hosted_call_counts_as_the_largest_form_it_can_go_back_in(payload, cou
         native=HostedNative(source_id="src_served00001", payload=(payload,)),
     )
     reply = AssistantMessage((search,), ORIGIN, "stop", hosted_summary=HostedSummary())
-    portable = len("web_search") + len('{"query":"q"}') + len('[web_search: "q"]\n1. https://a.test')
+    portable = len("web_search") + len('{"query":"q"}') + len(
+        '[web_search: "q"]\n1. https://a.test\nYou read extracts of these pages then; they are not kept here.'
+    )
     native = len(json.dumps([payload], separators=(",", ":")))
     assert message_tokens(reply) == math.ceil((portable if counted == "portable" else native) / 4)
     assert (native > portable) is (counted == "native")

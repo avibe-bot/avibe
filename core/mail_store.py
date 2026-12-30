@@ -5,6 +5,7 @@ by the store's own list.
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
 import re
 import threading
@@ -54,11 +55,12 @@ class _Clock:
 class _Body:
     """In small blocks, so that a line which stands still is noticed after a minute and not after fifty."""
 
-    def __init__(self, sealed: bytes, clock: _Clock):
-        self.left, self.clock = memoryview(sealed), clock
+    def __init__(self, sealed: bytes, clock: _Clock, moving):
+        self.left, self.clock, self.moving = memoryview(sealed), clock, moving
 
     def read(self, _size: int = -1) -> memoryview:
         self.clock.look()
+        self.moving()
         block, self.left = self.left[:_BLOCK], self.left[_BLOCK:]
         return block
 
@@ -107,12 +109,27 @@ def _talk(address: str, stop: RelayStop, method: str, more: dict[str, str], act,
         conn.close()
 
 
-def put(address: str, sealed: bytes, stop: RelayStop) -> Said:
+def signs(tell, every: float = 60):
+    """``moving`` for the two below: they call it with each block, and it tells that no more than once in so many seconds. A piece may take fifty minutes on a
+    slow line, and only this tells it from one that hangs. It is a sign and no more: that it could not be given breaks nothing."""
+    last = time.monotonic()
+
+    def moving() -> None:
+        nonlocal last
+        if time.monotonic() - last >= every:
+            last = time.monotonic()
+            with contextlib.suppress(Exception):
+                tell()
+
+    return moving
+
+
+def put(address: str, sealed: bytes, stop: RelayStop, moving=lambda: None) -> Said:
     """One sealed piece, and only where nothing lies yet."""
-    return _talk(address, stop, "PUT", {"Content-Length": str(len(sealed)), "If-None-Match": "*"}, None, _Body(sealed, _Clock()))[0]
+    return _talk(address, stop, "PUT", {"Content-Length": str(len(sealed)), "If-None-Match": "*"}, None, _Body(sealed, _Clock(), moving))[0]
 
 
-def get(address: str, length: int, stop: RelayStop) -> bytes | Said:
+def get(address: str, length: int, stop: RelayStop, moving=lambda: None) -> bytes | Said:
     """One sealed piece of exactly that length. Whether it is the right one only its seal says."""
     clock = _Clock()
 
@@ -120,6 +137,7 @@ def get(address: str, length: int, stop: RelayStop) -> bytes | Said:
         data = bytearray()
         while len(data) <= length:
             clock.look()
+            moving()
             block = response.read1(min(_BLOCK, length + 1 - len(data)))
             if not block:
                 break

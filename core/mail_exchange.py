@@ -32,7 +32,7 @@ from core.mail_stranger_exchange import Hand, StrangerExchange
 from core.mail_exchange_work import binding_tag, read_marker, registered
 from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
 from core.mail_pins import Binding, Peer
-from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
+from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row, Unfetched
 from storage.device_registry import pairing_retired
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from storage.agent_session_rows import reserve_write_lock
@@ -649,6 +649,8 @@ class _Round:
     def _record_note(self, note) -> None:
         if isinstance(note, Returned):
             self.commit(self.store.confirm, note.letter_id, note.receipt)
+        elif isinstance(note, Unfetched):
+            self.commit(self.store.unfetched, note.letter_id, note.files)
         else:
             self.commit(self.store.finish, note.letter_id, reason=note.reason)
 
