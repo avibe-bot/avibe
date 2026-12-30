@@ -1625,13 +1625,15 @@ def _measure_page(
         gpu = (tp_steps.get("host_metrics") or {}).get("cpu_rss", {}).get("gpu", {}).get("cpu_pct")
         app_c = (tp_steps.get("host_metrics") or {}).get("cpu_rss", {}).get("app", {}).get("cpu_pct")
         _log(
-            f"[{key} {theme}] TP steps+mom: fps={tp_steps.get('fps')} p50={tp_steps.get('dt_p50_ms')}ms "
+            f"[{key} {theme}] target={tp_steps.get('resolved_selector')} leak={tp_steps.get('leaked_window_scrolls')} | "
+            f"TP steps+mom: fps={tp_steps.get('fps')} p50={tp_steps.get('dt_p50_ms')}ms "
             f"p95={tp_steps.get('dt_p95_ms')}ms max={tp_steps.get('dt_max_ms')}ms >33={tp_steps.get('gt_33ms')} "
             f"wh={tp_steps.get('wheel_events')} sc={tp_steps.get('scroll_events')} prev={tp_steps.get('default_prevented')} "
             f"eff={tp_steps.get('scroll_efficiency_ratio')} lat={tp_steps.get('wheel_to_first_scroll_ms')}ms "
             f"over={tp_over.get('overscroll_top_px')}px WC={wc}% GPU={gpu}% APP={app_c}% | "
             f"TP rev: fps={tp_rev.get('fps')} sc={tp_rev.get('scroll_events')} maxSeen={tp_rev.get('max_seen_y')} endY={tp_rev.get('end_y')} | "
-            f"rAF48={raf_48.get('fps')}fps(p95={raf_48.get('dt_p95_ms')}ms) rAF160={raf_160.get('fps')}fps(p95={raf_160.get('dt_p95_ms')}ms)"
+            f"rAF48={raf_48.get('fps')}fps(p95={raf_48.get('dt_p95_ms')}ms,max={raf_48.get('dt_max_ms')}ms,>33={raf_48.get('gt_33ms')},WC={((raf_48.get('host_metrics') or {}).get('cpu_rss') or {}).get('webcontent', {}).get('cpu_pct')}%) "
+            f"rAF160={raf_160.get('fps')}fps(p95={raf_160.get('dt_p95_ms')}ms)"
         )
     return res
 
@@ -1738,6 +1740,10 @@ def main() -> int:
             "ca_inbox_inner_main_scroller_raf",
             "ca_contacts_partner_stock_raf",
             "ca_contacts_partner_inner_main_scroller_raf",
+            "ab_base_skills_dark_raf48",
+            "ab_cand_skills_dark_raf48",
+            "ab_base_inbox_light_raf48",
+            "ab_cand_inbox_light_raf48",
         }
         relaunch_pid_holder: dict[str, int | None] = {"app": None}
 
@@ -1957,6 +1963,80 @@ def main() -> int:
                     "baseline": ab_base,
                     "candidate": ab_cand,
                 }
+        elif TRACE_MODE == "appshell_ab":
+            # Same-VM old-vs-new signed macOS Avibe.app proof across /agents, /skills, /vaults, /inbox (Light & Dark)
+            ab_specs = [
+                ("agents", "/agents", "auto", ("light", "dark")),
+                ("skills", "/skills", "auto", ("light", "dark")),
+                ("vaults", "/vaults", "auto", ("light", "dark")),
+                ("inbox", "/inbox", "auto", ("light", "dark")),
+            ]
+            _log(f"Phase 2 (Same-VM Baseline {UI_REF[:10]}): Measuring 4 workbench pages (Light & Dark)...")
+            ab_base: dict[str, Any] = {}
+            for bkey, burl, bsel, bthemes in ab_specs:
+                ab_base[bkey] = _measure_page(
+                    ctrl, key=f"ab_base_{bkey}", url=burl, selector=bsel, themes=bthemes, wheel_mode=chosen_mode
+                )
+
+            ab_cand: dict[str, Any] = {}
+            if CANDIDATE_UI_SRC_DIR is not None:
+                try:
+                    ctrl.run_cmd("done", timeout=10.0)
+                except Exception:
+                    pass
+                base._stop_app_and_runtime(case_root, relaunch_proc.pid, owned_pids)
+                owned_pids.discard(relaunch_proc.pid)
+                base._stop_unmanaged_service(
+                    python_bin=hydrated_python,
+                    src_root=UI_SRC_DIR,
+                    desktop_env=desktop_env,
+                    avibe_home=avibe_home,
+                )
+
+                _log(f"Phase 3 (Same-VM Candidate {CANDIDATE_UI_REF[:10]}): Starting Candidate AppShell PR UI...")
+                _patch_src_tree_for_diag(
+                    src_root=CANDIDATE_UI_SRC_DIR,
+                    probe_port=probe_port,
+                    ui_ref=CANDIDATE_UI_REF,
+                    fixtures_json_path=fixtures_json_path,
+                )
+                base._start_unmanaged_service(
+                    python_bin=hydrated_python,
+                    src_root=CANDIDATE_UI_SRC_DIR,
+                    desktop_env=desktop_env,
+                    api=api,
+                )
+                with ctrl._owner_lock:
+                    ctrl.owner_probe_id = None
+                    ctrl.ready_payload = {}
+                ctrl.ready_event.clear()
+                subprocess.run(["/usr/bin/pkill", "-x", "Safari"], capture_output=True, check=False)
+                relaunch_proc = subprocess.Popen(
+                    [str(app_ref["binary"])],
+                    cwd=case_root,
+                    env=desktop_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                relaunch_pid_holder["app"] = relaunch_proc.pid
+                owned_pids.add(relaunch_proc.pid)
+                if not ctrl.ready_event.wait(timeout=60.0):
+                    raise TraceError("candidate_wkwebview_probe_never_connected")
+                cand_resize = _foreground_and_size_window()
+                ctrl.win_rect = cand_resize["rect"]
+
+                for ckey, curl, csel, cthemes in ab_specs:
+                    ab_cand[ckey] = _measure_page(
+                        ctrl, key=f"ab_cand_{ckey}", url=curl, selector=csel, themes=cthemes, wheel_mode=chosen_mode
+                    )
+            report["ab_appshell"] = {
+                "baseline_ref": UI_REF,
+                "candidate_ref": CANDIDATE_UI_REF,
+                "baseline": ab_base,
+                "candidate": ab_cand,
+            }
         else:
             pages_matrix: dict[str, Any] = {}
             page_specs = [

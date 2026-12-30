@@ -50,8 +50,8 @@ jobs:
       - name: Checkout and build baseline + candidate ui/dist
         id: build_ui
         env:
-          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '1d1700930aada3e193f891003f5a806331386992' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '8659ee418ad7b31b49d7d680014f7aee28199e24' }}
+          INPUT_UI_REF: ${{ github.event.inputs.ui_ref || 'f3f2aa564d48a6931df67e96bb0d3ad6b22c4a1d' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '1c45022c3ebd69053a2b2415e923cf6b07bde23e' }}
         run: |
           set -euo pipefail
           git fetch --depth=50 origin "$INPUT_UI_REF" || true
@@ -63,7 +63,7 @@ jobs:
           ls -la "$RUNNER_TEMP/ui-base/ui/dist/index.html"
 
           if [ -n "$INPUT_CANDIDATE_UI_REF" ] && [ "$INPUT_CANDIDATE_UI_REF" != "none" ]; then
-            git fetch --depth=50 origin "$INPUT_CANDIDATE_UI_REF" || git fetch origin pull/7056/head || true
+            git fetch --depth=50 origin "$INPUT_CANDIDATE_UI_REF" || git fetch origin pull/7167/head || true
             git worktree add --detach "$RUNNER_TEMP/ui-cand" "$INPUT_CANDIDATE_UI_REF"
             CAND_SHA="$(git -C "$RUNNER_TEMP/ui-cand" rev-parse HEAD)"
             echo "cand_sha=$CAND_SHA" >> "$GITHUB_OUTPUT"
@@ -82,18 +82,18 @@ jobs:
             echo "cand_src=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run real macOS Avibe.app WKWebView 7-page trackpad-wheel diagnostic (rc45 + origin/master)
+      - name: Run real macOS Avibe.app WKWebView 4-page AppShell same-VM A/B (3.3.0rc1 + PR #7167)
         env:
           GH_TOKEN: ${{ github.token }}
-          TRACE_APP_TAG: ${{ github.event.inputs.app_tag || 'gh-v3.2.15rc45' }}
-          TRACE_PREV_TAG: gh-v3.2.15rc44
-          TRACE_APP_SHA256: ${{ github.event.inputs.app_sha256 || 'b4e7c5a272d562e0d72fc8e1285bb63fe04894215eb5ab71af2c5857e7a5ffd5' }}
+          TRACE_APP_TAG: ${{ github.event.inputs.app_tag || 'gh-v3.3.0rc1' }}
+          TRACE_PREV_TAG: gh-v3.2.15rc50
+          TRACE_APP_SHA256: ${{ github.event.inputs.app_sha256 || 'ba2e9b5f11d20692badef574d9bd9b1e6ce62ef02853a3931304592148eaa0dd' }}
           TRACE_UI_SRC_DIR: ${{ runner.temp }}/ui-base
           TRACE_UI_REF: ${{ steps.build_ui.outputs.ui_sha }}
           TRACE_CANDIDATE_UI_SRC_DIR: ${{ steps.build_ui.outputs.cand_src }}
           TRACE_CANDIDATE_UI_REF: ${{ steps.build_ui.outputs.cand_sha }}
           TRACE_EVIDENCE_DIR: ${{ runner.temp }}/trace-archived-wkwebview
-          TRACE_MODE: causal_ablation
+          TRACE_MODE: appshell_ab
           LC_ALL: C
         run: python3 scripts/_trace_contacts_wkwebview.py
 
