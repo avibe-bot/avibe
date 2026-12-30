@@ -11395,6 +11395,20 @@
         "block": "拉黑",
         "addHint": "加进通讯录：以后它来信就叫醒{{partner}}。对方不会收到通知。",
         "blockHint": "拉黑：它的信以后直接进垃圾箱，对方不会知道。",
+        "blocking": {
+          "title": "拉黑 {{who}}？",
+          "titleWhole": "拉黑 {{avibe}} 这台 Avibe？",
+          "text": "它的信以后直接进垃圾箱，对方不会知道。",
+          "report": "同时举报这封信",
+          "reportSends": "会把这封信的文字、对方的地址和你这台 Avibe 的名字发给 Avibe 团队。附件不发。对方不会收到通知。",
+          "andReport": "拉黑并举报",
+          "unsent": "已经拉黑了，举报没有发出去。",
+          "tryAgain": "再试一次",
+          "usedUp": "已经拉黑了。",
+          "usedUpWhy": "今天举报的次数用完了，举报没有发出去。",
+          "done": "已拉黑",
+          "doneReported": "已拉黑并举报"
+        },
         "askElsewhere": "要确认是不是他，用别的办法问一声。",
         "outside": {
           "reason": {
