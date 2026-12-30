@@ -18302,6 +18302,7 @@ def inbox_list():
     platform = request.args.get("platform") or "avibe"
     scope_filter = platform if platform != "all" else None
     unread_only = request.args.get("unread_only") in {"1", "true", "yes"}
+    counts_only = request.args.get("counts_only") in {"1", "true", "yes"}
     try:
         limit = int(request.args.get("limit") or 30)
     except (TypeError, ValueError):
@@ -18333,21 +18334,27 @@ def inbox_list():
             include_marks=True, marked_unread=marked_unread,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
-        result = messages_service.list_inbox_sessions(
-            conn,
-            unread_by_session=per_session, topics=topics,
-            platform=scope_filter,
-            unread_only=unread_only,
-            limit=limit,
-            before=before,
-            only_session=only_session,
-            scope_ids=accessible_scope_ids,
-            include_visible_bots=include_visible_bots,
-            hidden_session_ids=hidden_session_ids,
-            category=category,
-            authorization_context=getattr(g, "authorization_context", None),
-            resolve_mentions=True,
-        )
+        if counts_only and only_session is None:
+            # Badge/unread-only callers (Desktop notification shell, push service
+            # worker, non-feed routes) discard ``sessions`` and only read the
+            # pagination-independent unread/badge fields.
+            result = {"sessions": [], "next_cursor": None}
+        else:
+            result = messages_service.list_inbox_sessions(
+                conn,
+                unread_by_session=per_session, topics=topics,
+                platform=scope_filter,
+                unread_only=unread_only,
+                limit=limit,
+                before=before,
+                only_session=only_session,
+                scope_ids=accessible_scope_ids,
+                include_visible_bots=include_visible_bots,
+                hidden_session_ids=hidden_session_ids,
+                category=category,
+                authorization_context=getattr(g, "authorization_context", None),
+                resolve_mentions=True,
+            )
         span.rows = len(result.get("sessions") or ())
         result["marked_unread"] = marked_unread
         result["unread_by_session"] = per_session
