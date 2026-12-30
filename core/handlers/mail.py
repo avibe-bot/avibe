@@ -189,13 +189,15 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lam
         mail_goes_up.unpack(parcel.uid)  # No letter came of it.
     elif parcel:
         size = sum(source.size for source in parcel.sources)
-        fields.update(beside, files=len(parcel.sources), size=size, stay=size > mail_goes_up.COPIED, program=mail_goes_up.program(parcel.names))
+        fields.update(beside, files=len(parcel.sources), size=size, stay=size > mail_goes_up.COPIED)
     if uid:
         try:
             with store._connection(history=True) as conn:
                 bot = mail._sender(conn, sid)
                 receipt = mail.numbered(bot, False).where(mail.letters.c.id == uid)
                 number = conn.scalar(receipt.with_only_columns(mail.mail_numbers.c.number))
+                if parcel:
+                    fields["programs"] = mail_goes_up.programs(conn, uid, parcel.names)
         except (MailError, SQLAlchemyError):
             number = None
         if number is None:

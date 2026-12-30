@@ -38,7 +38,7 @@ def _letters(up):
 
 def test_files_go_with_a_letter_and_the_partner_reads_what_becomes_of_them(send, small):
     code, said = send("report.pdf", "notes.txt", report_pdf=_data(2 * small + 1), notes_txt=b"hello")
-    assert (code, said) == (0, "Kept as bob@two/1. Its 2 files go up first, 200 KB. Then the letter goes by itself.\n")
+    assert (code, said) == (0, "Kept as bob@two/1, not sent yet: its 2 files (195 KB) go to avibe.bot first, then the letter goes by itself. You are told if it does not go.\n")
     (state, _, uid, body), = _letters(send.up)
     text, files = mail_enclosed.apart(body)
     assert state == "files" and text == "Here is **the report**." and [(each.name, each.size) for each in files] == [("report.pdf", 200_001), ("notes.txt", 5)]
@@ -55,14 +55,15 @@ def test_files_go_with_a_letter_and_the_partner_reads_what_becomes_of_them(send,
 def test_large_files_stay_where_they_are_and_he_is_told_to_leave_them(send, small, monkeypatch):
     monkeypatch.setattr(mail_goes_up, "COPIED", 1000)
     code, said = send("film.mov", film_mov=_data(small))
-    assert code == 0 and said == "Kept as bob@two/1. Its file goes up first, 100 KB. Leave it where it is and as it is until the letter is out: `vibe outbox` shows when. Then the letter goes by itself.\n"
+    assert code == 0 and said == ("Kept as bob@two/1, not sent yet: its file (98 KB) goes to avibe.bot first, then the letter goes by itself. You are told if it does not go. "
+                                  "Until then leave the file where it is and do not change it. `vibe outbox` says \"Not sent yet\" for as long as that lasts.\n")
     assert not (send.copies / _letters(send.up)[0].id).exists()
 
 
 @pytest.mark.parametrize("make, says", [
     (dict(files=["missing.pdf"]), 'the file "missing.pdf" cannot be read.'),
-    (dict(files=["a.txt"], can=False), "two cannot take files yet, it has to be updated. Without them the letter goes."),
-    (dict(files=["a.txt"], ready=False), "this Avibe's Vault has to be updated before files can go. Without them the letter goes."),
+    (dict(files=["a.txt"], can=False), "two cannot take files yet, it has to be updated. You can send the letter without them."),
+    (dict(files=["a.txt"], ready=False), "this Avibe's Vault has to be updated before files can go. You can send the letter without them."),
     (dict(files=["a.txt"], text="See [it](/etc/hosts)."), None),
     (dict(files=["a.txt"] * 101), "at most 100 files go with one letter. More of them go as one archive."),
 ])
@@ -93,7 +94,22 @@ def test_a_text_that_ends_like_the_list_is_refused(send, small):
 
 def test_a_program_goes_to_a_contact_and_he_hears_when_it_does_not_arrive(send, small):
     code, said = send("tool.exe", tool_exe=b"MZ")
-    assert code == 0 and '"tool.exe" is a program: if they have not added you to their contacts, they do not get it.' in said
+    assert code == 0 and 'Programs ("tool.exe") arrive only if the user there has you in their contacts; the letter arrives all the same.' in said
+
+
+def test_at_one_of_his_own_avibes_every_program_arrives_so_nothing_is_said(send, small):
+    with send.up.homes.services["One"].engine.begin() as conn:
+        conn.execute(models.mail_friends.update().values(added_by="@own"))
+    code, said = send("tool.exe", tool_exe=b"MZ")
+    assert code == 0 and "not sent yet" in said and "Programs" not in said
+
+
+def test_whoever_reads_json_is_told_as_well_that_nothing_is_sent(send, small):
+    (send.up.folder / "a.txt").write_bytes(b"x")
+    code, said = send.shell("One", "send", "bob@two", "--file", "a.txt", "--json", text="Look.")
+    said = json.loads(said)
+    assert code == 0 and said["outcome"] == "waiting"
+    assert said["note"] == "Kept, not sent yet: its file (1 B) goes to avibe.bot first, then the letter goes by itself. You are told if it does not go."
 
 
 def test_a_stranger_gets_no_program_and_everything_else_after_his_yes(send, small):
@@ -101,9 +117,9 @@ def test_a_stranger_gets_no_program_and_everything_else_after_his_yes(send, smal
         conn.execute(models.mail_friends.delete())
     _open(send.up.homes)
     code, said = send("tool.exe", tool_exe=b"MZ")
-    assert code == 1 and "programs go only to your user's contacts and their own Avibes" in said and _letters(send.up) == []
+    assert code == 1 and "programs go only to your user's contacts and to your user's own Avibes. Send the letter without it." in said and _letters(send.up) == []
     code, said = send("a.txt", a_txt=b"x")
-    assert code == 0 and "receiver, the whole text and the files stand there" in said and "Its file goes up first" in said
+    assert code == 0 and "receiver, the whole text and the files stand there" in said and "Once they press Send, its file (1 B) goes to avibe.bot first, and the letter after it." in said
     send.up.run()
     assert not send.up.asked
     (state, _, uid, _), = _letters(send.up)

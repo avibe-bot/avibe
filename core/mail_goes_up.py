@@ -14,12 +14,12 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from core import mail, mail_enclosed, mail_files, mail_friends, mail_html, mail_paths, mail_sources
+from core import mail, mail_enclosed, mail_files, mail_friends, mail_html, mail_own, mail_paths, mail_sources
 from core.mail import MailError
 from core.mail_sources import Source
 from core.private_fs import ensure_private_directory
 from core.ulid import ulid
-from storage.models import mail_friend_work as work, mail_outbox as outbox
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox as outbox
 
 KIND, STATE = "goes_up", "files"
 OPEN = False  # Asleep, until what goes up can also come down.
@@ -132,6 +132,13 @@ def program(names) -> str | None:
     from core.mail_sending import KINDS
 
     return next((name for name in names if "." in name and name.rpartition(".")[2].lower() in KINDS), None)
+
+
+def programs(conn, uid: str, names) -> list[str]:
+    """Those of a letter's files that arrive only at somebody who has us in Contacts. At one of his own Avibes everything does."""
+    own = conn.scalar(select(friends.c.instance_id).join(outbox, (outbox.c.target_id == friends.c.instance_id) & (outbox.c.local_instance_id == friends.c.local_instance_id)
+                                                & (outbox.c.backend_origin == friends.c.backend_origin)).where(outbox.c.row_id == uid, friends.c.added_by == mail_own.OWN).limit(1))
+    return [] if own else [name for name in names if program([name])]
 
 
 def keep(conn, scope: dict, parcel: Parcel, now: datetime) -> None:

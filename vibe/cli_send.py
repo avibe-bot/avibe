@@ -542,10 +542,6 @@ def _beside(payload: dict[str, Any]) -> str:
     return said + (f" These lines go as they stand, with a path of this computer: {' | '.join(code)}" if code else "")
 
 
-def _bytes(size: int) -> str:
-    return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB" if size >= 1e6 else f"{max(1, round(size / 1e3))} KB"
-
-
 def _files_refusal(code: str, payload: dict[str, Any], avibe: str) -> str | None:
     """Why the files of a letter to another Avibe do not go."""
     from vibe.mail_cli import _quote_subject
@@ -559,22 +555,27 @@ def _files_refusal(code: str, payload: dict[str, Any], avibe: str) -> str | None
         "file_changed": f"{name} was changed while it was read. Send it when nobody writes it any more.",
         "ends_like_files": "the text ends like the list of files that Avibe itself puts under a letter. Change its last lines.",
         "no_room_for_files": f"the names of so many files leave room for only {payload.get('left')} bytes of text. Write less, or send fewer files.",
-        "vault_too_old": "this Avibe's Vault has to be updated before files can go. Without them the letter goes.",
-        "takes_no_files": f"{avibe} cannot take files yet, it has to be updated. Without them the letter goes.",
-        "program_to_stranger": f"{name} is a program, and programs go only to your user's contacts and their own Avibes.",
+        "vault_too_old": "this Avibe's Vault has to be updated before files can go. You can send the letter without them.",
+        "takes_no_files": f"{avibe} cannot take files yet, it has to be updated. You can send the letter without them.",
+        "program_to_stranger": f"{name} is a program, and programs go only to your user's contacts and to your user's own Avibes. Send the letter without it.",
     }.get(code)
 
 
-def _going_up(payload: dict[str, Any], shown: str) -> str:
-    """Of a letter that waits for its files, or whose files wait for his yes."""
+def _going_up(payload: dict[str, Any], *, asks: bool = False) -> str:
+    """Of a letter that waits for its files, or whose files wait for his yes. First that nothing has been sent: a partner that takes this for "sent" says so."""
+    from vibe.cli_box import _size
+
     count, size = payload.get("files"), payload.get("size")
     if type(count) is not int or type(size) is not int:
         return ""
-    said = f" {'Its file goes' if count == 1 else f'Its {count} files go'} up first, {_bytes(size)}."
+    one = count == 1
+    files, it = f"{'its file' if one else f'its {count} files'} ({_size(size)}) {'goes' if one else 'go'} to avibe.bot first", "it" if one else "them"
+    said = f" Once they press Send, {files}, and the letter after {it}." if asks else f", not sent yet: {files}, then the letter goes by itself. You are told if it does not go."
     if payload.get("stay") is True:
-        said += f" Leave {'it' if count == 1 else 'them'} where {'it is' if count == 1 else 'they are'} and as {'it is' if count == 1 else 'they are'} until the letter is out: `vibe outbox` shows when."
-    if payload.get("program"):
-        said += f" {_quote(str(payload['program']))} is a program: if they have not added you to their contacts, they do not get it."
+        said += (f" Until then leave {'the file where it is' if one else 'the files where they are'} and do not change {it}."
+                 " `vibe outbox` says \"Not sent yet\" for as long as that lasts.")
+    if programs := payload.get("programs"):
+        said += f" Programs ({', '.join(_quote(str(name)) for name in programs)}) arrive only if the user there has you in their contacts; the letter arrives all the same."
     return said
 
 
@@ -761,12 +762,13 @@ def _send_letter(args: argparse.Namespace) -> int:
         kind, parts = ("mail", "receiver, subject, the whole text and the files") if payload.get("ordinary") else ("letter", f"receiver{',' if payload.get('files') else ' and'} the whole text{' and the files' if payload.get('files') else ''}")
         line = (f"Your user gets this {kind} on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: {parts} stand there, so do not repeat them. "
                 "Only if they asked in a chat app, say that it waits in Avibe. "
-                f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.{_going_up(payload, shown)}{_beside(payload)}")
+                f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.{_going_up(payload, asks=True)}{_beside(payload)}")
         _success(shown, number, run_id=None, human=line, outcome="waiting_for_your_user", note=line)
         return 0
     if _JSON_OUTPUT.get():
         uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
-        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome, note=_beside(payload).strip() or None)
+        note = f"Kept{_going_up(payload)}{_beside(payload)}" if outcome == "files" else _beside(payload).strip() or None
+        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else "waiting" if outcome == "files" else outcome, note=note)
         return 0
     if payload.get("ordinary") and outcome in ("accepted", "waiting"):
         kept = outcome == "waiting" and not payload.get("attempted_at")
@@ -789,7 +791,7 @@ def _send_letter(args: argparse.Namespace) -> int:
             "This Avibe keeps asking for up to 24 hours; `vibe outbox` shows what becomes of it."
         )
     elif outcome == "files":
-        line = f"Kept as {shown}/{number}{answering}.{_going_up(payload, shown)} Then the letter goes by itself.{_beside(payload)}"
+        line = f"Kept as {shown}/{number}{answering}{_going_up(payload)}{_beside(payload)}"
     elif outcome == "waiting":
         line = f"Kept as {shown}/{number}{answering}: it could not go out yet. This Avibe keeps trying by itself for up to 14 days."
     else:
