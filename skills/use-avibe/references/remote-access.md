@@ -11,7 +11,7 @@ These endpoints drive the managed `avibe.bot` tunnel that exposes the local Web 
   - exchanges the one-time key for an OIDC client, tunnel token, and persists the full `remote_access.vibe_cloud` block; on success Avibe launches the cloudflared tunnel
 - `POST /api/remote-access/start`
   - payload: `{}`
-  - starts the cloudflared tunnel using the persisted pairing config
+  - starts the cloudflared tunnel using the persisted binding config
 - `POST /api/remote-access/stop`
   - payload: `{}`
   - stops the cloudflared tunnel; configuration is preserved so `start` can resume later
@@ -37,7 +37,7 @@ The session cookie is bound to the tunnel session and expires after roughly 24 h
 
 Treat `tunnel_token`, `instance_secret`, `session_secret`, and `client_id` from `remote_access.vibe_cloud` as opaque secrets.
 
-### Pair Avibe Cloud remote access
+### Bind Avibe Cloud remote access
 
 Goal: connect the local Web UI to `avibe.bot` so it is reachable from another device.
 

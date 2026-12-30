@@ -318,7 +318,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
         ),
         Outcome.UNVERIFIED_SENDER: (
             "Not delivered: the Avibe of bob@other could not confirm that the letter comes from this one. "
-            "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
+            "That happens when mail was switched off here, or this computer was bound again or got a new mail key, "
             "after the letter was sent."
         ),
         Outcome.KEY_REPLACED: (
@@ -356,7 +356,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_log_contract():
             "Not sent: the name it was written from is closed, or its receiver is no longer among your user's contacts. "
             "It is not sent again by itself."
         ),
-        Outcome.PAIRING_RESET: "Not sent: this Avibe was unpaired before the letter went out.",
+        Outcome.PAIRING_RESET: "Not sent: this computer was unbound, or bound again, before the letter went out.",
         Outcome.NOT_CONFIRMED: (
             "Not confirmed: the letter to bob@other may have been sent; avibe.bot's answer never came."
         ),

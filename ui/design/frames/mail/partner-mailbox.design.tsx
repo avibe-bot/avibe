@@ -125,7 +125,7 @@ const specs: FrameSpec[] = [
   },
   {
     name: 'open-unpaired',
-    title: '开通：还没有配对',
+    title: '开通：这台电脑还没有绑定',
     width: 390,
     height: 760,
     status: 'shipped',
@@ -136,7 +136,7 @@ const specs: FrameSpec[] = [
   },
   {
     name: 'pair-again',
-    title: '开通：需要重新配对',
+    title: '开通：需要重新绑定',
     width: 390,
     height: 720,
     status: 'shipped',

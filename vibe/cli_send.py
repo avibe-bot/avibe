@@ -614,9 +614,9 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "not_a_friend": f'{shown} is not among your user\'s contacts. `vibe who add {shown} --say "why"` proposes it to them.',
         "too_large": "the text is longer than 32 KiB.",
         "no_text": "there is no text. Give it on standard input or with --text-file.",
-        "not_paired": "this Avibe has to be paired with avibe.bot again first; only your user can do that.",
-        "pair_again": "this Avibe has to be paired with avibe.bot again first; only your user can do that.",
-        "later": "this Avibe's pairing is being changed right now. Try again later.",
+        "not_paired": "this computer has to be bound to avibe.bot again first; only your user can do that.",
+        "pair_again": "this computer has to be bound to avibe.bot again first; only your user can do that.",
+        "later": "this computer's binding is being changed right now. Try again later.",
         "reply_name_closed": (
             f"the letter came to {_shown_addr(payload.get('name') or 'that address')}, "
             "and that is no longer a name of yours. An answer never goes out under another name."
