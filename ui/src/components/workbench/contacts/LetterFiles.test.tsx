@@ -160,6 +160,11 @@ describe('LetterFiles', () => {
     render(<LetterFiles files={[]} later={parseLetterAttachments({ later: [large('a word of a later version')] }).later} letterId="L" />);
     expect(why('gone')).toBe('已经取不到了');
     expect(screen.queryByRole('button')).toBeNull();
+    cleanup();
+    // It goes on by itself, but not for ever: he has to make room before that day.
+    const until = new Date(Date.now() + 5.5 * 86_400_000).toISOString();
+    render(<LetterFiles files={[]} later={parseLetterAttachments({ later: [large('no_room')] }).later} until={until} letterId="L" />);
+    expect(screen.getByText('5 天后就取不到了。')).toBeTruthy();
   });
 
   it('says how far a large file is, and never that all of it is here before it stands there', () => {
