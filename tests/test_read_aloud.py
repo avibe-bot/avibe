@@ -74,6 +74,9 @@ def test_nothing_of_a_message_is_lost_but_the_address_itself():
     # Chinese has no space beside an address.
     assert said("请看https://example.com/a，谢谢你。明天见。") == "请看，谢谢你。明天见。"
     assert said("写给alice@example.com就好，或者看docs.example.com/start。") == "写给就好，或者看。"
+    assert said("See(https://example.com) for details.") == "See() for details."
+    assert said("Visit https://example.com/a,then go on. Look at github.com/avibe-bot/avibe/pull/7186.") == "Visit ,then go on. Look at ."
+    assert said("Node.js/Deno, and/or core/read_aloud.py, @types/node: http://127.0.0.1:5123/x?y=1&z=2!") == "Node.js/Deno, and/or core/read_aloud.py, @types/node: !"
     # A bare name is the subject of its sentence, not a place to go to.
     assert said("avibe.bot 不保存录音，改在 main.py 里。") == "avibe.bot 不保存录音，改在 main.py 里。"
     assert said("It returns List<String> now.\n\nAnd this goes on.") == "It returns List now. And this goes on."
@@ -88,6 +91,10 @@ def test_a_very_long_message_is_cut_in_no_time_and_dashes_are_no_piece():
     began = time.perf_counter()
     words = "这是一句没有句号的很长的话" * 4000
     assert "".join(read_aloud.pieces(words)).rstrip("。") == words and time.perf_counter() - began < 1
+    for run in ("a" * 60_000, "a." * 30_000, "a+" * 30_000, "a:/" * 20_000, "x@" * 30_000):
+        began = time.perf_counter()
+        read_aloud.pieces(f"字{run}")
+        assert time.perf_counter() - began < 1, run[:4]
     assert read_aloud.pieces("-" * 150 + "a") == ["-" * 30 + "a."]
 
 
