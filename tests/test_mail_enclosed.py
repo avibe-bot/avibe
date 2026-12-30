@@ -26,11 +26,11 @@ def test_it_reads_as_a_letter_and_names_each_file():
 
 @pytest.mark.parametrize("change", [lambda s: s + "\n", lambda s: s + " ", lambda s: s + "\n\nBye.", lambda s: s.replace("-- \n", "--\n"), lambda s: s.replace("\n\n-- ", "\n-- "), lambda s: s.replace("- 3145728", "- 03145728"),
                                     lambda s: s.replace("- 3145728", "- -1"), lambda s: s.replace("- 3145728", "-  3145728"), lambda s: s.replace("- 3145728", "* 3145728"), lambda s: s.replace(TWO[0].sha256, TWO[0].sha256[:-1]), lambda s: s.replace(TWO[0].sha256, TWO[0].sha256[:-1] + "B"),
-                                    lambda s: s.replace("report final.pdf", "../report.pdf"), lambda s: s.replace("report final.pdf", ".pdf"), lambda s: s.replace("report final.pdf", "a  b.pdf"), lambda s: s.replace("report final.pdf", "海边 (2).JPG"), lambda s: s.replace("fetches them", "fetches it"),
+                                    lambda s: s.replace("report final.pdf", "../report.pdf"), lambda s: s.replace("report final.pdf", ".pdf"), lambda s: s.replace("report final.pdf", "a  b.pdf"), lambda s: s.replace("report final.pdf", "海边 (2).JPG"), lambda s: s.replace("ask for them", "ask for it"),
                                     lambda s: s.replace("- 3145728", "- 2000000001"), lambda s: s.replace("- 0 ", "- 1999999999 ")], ids=range(18))
 def test_anything_else_is_a_text_like_any_other(change):
-    said = change(e.written("Here they are.", TWO))
-    assert e.apart(said) == (said, [])
+    said = change(whole := e.written("Here they are.", TWO))
+    assert said != whole and e.apart(said) == (said, [])
 
 
 def test_only_the_last_one_counts():
