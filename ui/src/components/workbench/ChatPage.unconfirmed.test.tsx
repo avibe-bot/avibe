@@ -58,7 +58,16 @@ const mocks = vi.hoisted(() => ({
     onConnected: () => void;
   },
   composer: null as ComposerProps | null,
-  bot: null as Bot | null,
+  bot: {
+    handle: 'cso',
+    display_name: 'Security',
+    avatar: null,
+    role: '',
+    agent_name: 'cso',
+    session_id: 'ses_cso',
+    builtin: false,
+    hide_details: false,
+  } as Bot | null,
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
 }));
 
