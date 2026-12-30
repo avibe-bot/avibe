@@ -1768,7 +1768,7 @@ async fn unread_relevant_frame_interrupts_fallback_wait_immediately() {
 #[tokio::test(start_paused = true)]
 async fn bridge_reconnect_and_structural_session_activity_trigger_urgent_refresh() {
     for urgent_frame in [
-        frame("workbench.events.bridge.status", json!({"data": {"connected": true}})),
+        frame("workbench.events.bridge.status", json!({"connected": true})),
         frame("session.activity", json!({"session_id": "s1", "event": "archived"})),
     ] {
         let transport = Arc::new(FakeTransport::default());
