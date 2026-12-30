@@ -426,6 +426,8 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     currentRuntimeRef.current = currentRuntime;
     const runtimeReadRef = React.useRef(runtimeRead);
     runtimeReadRef.current = runtimeRead;
+    const gatewayRunRef = React.useRef(gatewayRun);
+    gatewayRunRef.current = gatewayRun;
 
     const resumeStep = intent.kind === 'resume' ? intent.step : null;
     // The snapshot the step was read from, held for the same reason the callbacks are:
@@ -628,8 +630,15 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
           setGatewayRun({ kind: 'idle' });
         } else if (
           nextRuntime.status.download_progress == null
-          && nextRuntime.status.health === 'not_started'
           && nextRuntime.status.verified
+          && (
+            nextRuntime.status.health === 'not_started'
+            || (
+              nextRuntime.status.health === 'down'
+              && gatewayRunRef.current.kind === 'failed'
+              && gatewayRunRef.current.downloadStopped
+            )
+          )
           && !autoStartAttemptedRef.current
         ) {
           autoStartAttemptedRef.current = true;

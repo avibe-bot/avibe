@@ -30,7 +30,7 @@ const BUSY: ReadonlySet<GatewayPhase> = new Set<GatewayPhase>(['installing', 'st
 
 const BYTES_PER_MB = 1_000_000;
 
-export const formatDownloadProgressMb = (
+const formatDownloadProgressMb = (
   progress: RuntimeDownloadProgress | null | undefined,
 ): { downloaded: number; total: number } | null => {
   if (!progress) return null;
@@ -101,13 +101,12 @@ export const GatewayCard: FC<{
       {...(bad && failedStep ? { 'data-failed-step': failedStep } : {})}
       {...(stoppedDownload ? { 'data-failure-kind': 'download-stopped' } : {})}
     >
-      {/* Announce phase transitions once without re-reading the changing MB count
-          to screen readers on every 2 s progress poll. */}
-      <span className="sr-only" role="status" aria-live="polite">
-        {`${t('onboarding.providers.gatewayName')} ${liveStatusLine}`}
-      </span>
       <span className="setup-gateway-name">{t('onboarding.providers.gatewayName')}</span>
-      <span className="setup-gateway-tagline" {...(bad ? { 'data-tone': 'error' } : {})}>
+      <span
+        className="setup-gateway-tagline"
+        {...(bad ? { 'data-tone': 'error' } : {})}
+        {...(progressMb === null ? { role: 'status', 'aria-live': 'polite' as const } : {})}
+      >
         {busy && (
           <RefreshCw
             className="setup-gateway-spinner motion-safe:animate-spin inline-block align-[-2px] me-1.5"
@@ -116,6 +115,13 @@ export const GatewayCard: FC<{
         )}
         {statusLine}
       </span>
+      {/* While MB progress is ticking, keep polite live announcements on the stable
+          phase sentence without re-reading the changing byte count every 2 s. */}
+      {progressMb !== null && (
+        <span className="sr-only" role="status" aria-live="polite">
+          {liveStatusLine}
+        </span>
+      )}
       {bad && onRetry && (
         <Button
           type="button"

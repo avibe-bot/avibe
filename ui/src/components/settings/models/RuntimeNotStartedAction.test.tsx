@@ -347,4 +347,46 @@ describe('Model Hub runtime pill', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps advancing an explicit /install job to /start even while the document is hidden', async () => {
+    vi.useFakeTimers();
+    const hadDocument = 'document' in globalThis;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const fakeDocument = {
+      get visibilityState(): DocumentVisibilityState { return 'hidden'; },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: fakeDocument });
+    try {
+      const notInstalled: RuntimeDependency = {
+        ...runtime('not_installed'),
+        status: { installed_version: null, verified: false, listening: null, health: 'not_installed', last_check: null },
+      };
+      const installing: RuntimeDependency = {
+        ...runtime('installing'),
+        status: { installed_version: null, verified: false, listening: null, health: 'installing', last_check: null },
+      };
+      const notStarted = runtime('not_started');
+      const ready = runtime('ok');
+      const api = {
+        installRuntime: vi.fn().mockResolvedValue(installing),
+        startRuntime: vi.fn().mockResolvedValue(ready),
+        getRuntimeStatus: vi.fn().mockResolvedValue(notStarted),
+      };
+
+      const pending = resumeInstallAndStartRuntime(api, notInstalled, vi.fn(), 50);
+      await vi.advanceTimersByTimeAsync(100);
+      const result = await pending;
+
+      expect(api.installRuntime).toHaveBeenCalledOnce();
+      expect(api.startRuntime).toHaveBeenCalledOnce();
+      expect(result.failedStep).toBeNull();
+      expect(result.runtime).toEqual(ready);
+    } finally {
+      if (hadDocument) Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: originalDocument });
+      else delete (globalThis as { document?: unknown }).document;
+      vi.useRealTimers();
+    }
+  });
 });

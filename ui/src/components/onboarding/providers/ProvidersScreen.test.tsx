@@ -2153,7 +2153,7 @@ describe('ProvidersScreen — the engine', () => {
     await waitFor(() => expect(gatewayCard().dataset.state).toBe('installing'));
     expect(within(gatewayCard()).getByText('Downloading what the models need… 23 of 54 MB')).toBeTruthy();
     // The polite live region announces only the stable phase sentence without re-reading MB on every poll.
-    expect(within(gatewayCard()).getByRole('status').textContent).toBe('Model Hub Downloading what the models need…');
+    expect(within(gatewayCard()).getByRole('status').textContent).toBe('Downloading what the models need…');
     // Startup is already fetching: do not start a second install beside it.
     expect(modelsApi.installRuntime).not.toHaveBeenCalled();
 
@@ -2258,6 +2258,14 @@ describe('ProvidersScreen — the engine', () => {
           download_progress: { downloaded_bytes: 54_000_000, total_bytes: 54_000_000 },
         },
       });
+      const verifiedBeforeStart = runtimeOf('down', {
+        status: {
+          verified: true,
+          health: 'down',
+          error_reason: 'model_hub_engine_archive_download_failed',
+          download_progress: null,
+        },
+      });
       const ready = runtimeOf('ok', {
         status: {
           verified: true,
@@ -2268,16 +2276,20 @@ describe('ProvidersScreen — the engine', () => {
       });
       const err = new ApiCallError('engine_down', 'down');
       err.reason = 'model_hub_engine_archive_download_failed';
+      const starting = deferred<RuntimeDependency>();
       serve({ runtime: stopped });
-      vi.mocked(modelsApi.startRuntime).mockRejectedValueOnce(err);
+      vi.mocked(modelsApi.startRuntime)
+        .mockRejectedValueOnce(err)
+        .mockReturnValueOnce(starting.promise);
       vi.mocked(modelsApi.getRuntimeStatus)
         .mockResolvedValueOnce(stopped)
         .mockResolvedValueOnce(fetching)
         .mockResolvedValueOnce(unpacking)
+        .mockResolvedValueOnce(verifiedBeforeStart)
         .mockResolvedValue(ready);
 
       const onRuntimeObserved = vi.fn();
-      renderScreen({
+      const { show } = renderScreen({
         runtimeRead: readyRegion(stopped),
         onRuntimeObserved,
       });
@@ -2297,11 +2309,22 @@ describe('ProvidersScreen — the engine', () => {
       expect(gatewayCard().dataset.state).toBe('installing');
       expect(within(gatewayCard()).getByText('Downloading what the models need… 54 of 54 MB')).toBeTruthy();
 
-      // Engine finishes staging and starts (2s progress poll): card turns ready and primary button unlocks.
+      // Binary is now verified while activation/start is still in flight (down + verified + stale reason + null progress):
+      // transitions to Starting Model Hub… without flashing red.
       await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(gatewayCard().dataset.state).toBe('starting');
+      expect(within(gatewayCard()).getByText('Starting Model Hub…')).toBeTruthy();
+      expect(within(gatewayCard()).queryByRole('button', { name: 'Retry' })).toBeNull();
+
+      // Start finishes and shell observes ready: card turns ready and primary button unlocks.
+      await act(async () => {
+        starting.resolve(ready);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await show({ runtimeRead: readyRegion(ready) });
       expect(gatewayCard().dataset.state).toBe('running');
       expect(within(gatewayCard()).queryByRole('button', { name: 'Retry' })).toBeNull();
-      expect(onRuntimeObserved).toHaveBeenLastCalledWith(ready);
       expect(lastAction()).toMatchObject({ labelKey: 'onboarding.providers.actionAdd', disabled: false });
     } finally {
       vi.useRealTimers();

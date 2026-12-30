@@ -46,7 +46,9 @@ export const runtimeDownloadStopped = (
   runtime: RuntimeDependency | null | undefined,
   error?: unknown,
 ): boolean => {
-  if (runtime && (runtimeIsRunning(runtime) || runtimeIsDownloading(runtime))) return false;
+  if (runtime && (runtimeIsRunning(runtime) || runtimeIsDownloading(runtime) || runtime.status.verified)) {
+    return false;
+  }
   return runtime?.status.error_reason === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON
     || errorReasonOf(error) === ENGINE_ARCHIVE_DOWNLOAD_FAILED_REASON;
 };
@@ -140,7 +142,10 @@ export async function installRuntimeUntilSettled(
   if (!runtime) return { runtime: null, failed: true, error: installError };
   onRuntime(runtime);
   while (runtimeIsDownloading(runtime)) {
-    await waitForPoll(intervalMs, intervalMs > 0);
+    // Keep polling an explicit `/install` job (`health === 'installing'`) while
+    // hidden so the caller (including Settings) still starts the engine once
+    // installation settles; pause only passive watches of a server-owned fetch.
+    await waitForPoll(intervalMs, intervalMs > 0 && runtime.status.health !== 'installing');
     runtime = await api.getRuntimeStatus().catch(() => null);
     if (!runtime) return { runtime: null, failed: true };
     onRuntime(runtime);
