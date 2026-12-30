@@ -156,6 +156,8 @@ async def test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back(chats):
     assert (_eyes(engine, ANA), _eyes(engine, topic)) == (("main one", "read"), ("topic two", "waits"))
     await seen.inputs_went_out(engine, ids[2:], _now())
     assert (_eyes(engine, ANA), _eyes(engine, topic)) == (("main one", "read"), ("topic two", "read"))
+    with engine.connect() as conn:  # What came before a message that was read is behind it.
+        assert "earlier" not in seen_messages._held(conn, topic)
     # An older one that goes out once more (a retry after a restart) does not take the eyes back.
     await seen.inputs_went_out(engine, ids[1:2], _now())
     assert _eyes(engine, topic) == ("topic two", "read")
@@ -250,6 +252,8 @@ async def test_two_that_become_one_message_keep_the_eyes_of_the_last(chats):
     with engine.begin() as conn:
         assert topics.accept(conn, "turn_both")
     assert _eyes(engine, ANA) == ("first\nsecond", "waits")
+    with engine.connect() as conn:  # It is one, and stands there once.
+        assert "earlier" not in seen_messages._held(conn, ANA)
     await seen.inputs_went_out(engine, [rows[0]["id"]], _now())
     assert _eyes(engine, ANA) == ("first\nsecond", "read")
 
@@ -309,10 +313,12 @@ async def test_his_queue_on_the_page_gives_the_eyes_back_on_every_device(chats, 
     await seen.inputs_went_out(engine, ids, _now())
     with engine.begin() as conn:
         later = wait_here(conn, topic, "second")
+        since = seen_messages._held(conn, topic)["at"]
     told = []
-    monkeypatch.setattr(broker, "publish", lambda name, row: told.append((name, row.get("text"), row.get("seen_read"))))
+    monkeypatch.setattr(broker, "publish", lambda name, row: told.append((name, row.get("text"), row.get("seen_read"), row.get("seen_at", "") > since)))
     assert management_http()("DELETE", f"/api/sessions/{topic}/queue/{shown_id(later['id'])}").get_json() == {"removed": True}
-    assert told == [("queue.updated", None, None), ("message.updated", "first", True)]
+    # As from now on: a page believes the later moment, and the eyes had been on the second one since.
+    assert told == [("queue.updated", None, None, False), ("message.updated", "first", True, True)]
 
 
 def test_in_a_list_they_stand_an_hour_where_nobody_is_at_work(chats):
