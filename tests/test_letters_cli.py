@@ -769,7 +769,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         '  desk@atlas  your user calls it "Atlas"\n'
         "  lab@nord  proposed, waits for your user\n"
         "  mia@quay  stopped: it has a new key; your user can remove it and add it again\n"
-        "  old@reef  blocked by your user; reef is not told"
+        "  old@reef  blocked by your user, reef is not told; your letter still goes, its answer comes without a notice"
     )
 
     snap["friends"]["can_write"] = False

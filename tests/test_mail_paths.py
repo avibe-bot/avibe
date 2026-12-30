@@ -156,6 +156,9 @@ def test_of_two_files_that_differ_by_a_joiner_the_very_name_is_meant(desk):
 def test_a_title_and_a_missing_file_stand_in_one_refusal(out, desk):
     code, said = out.send('![x](p.png "Our plan")')
     assert code == 1 and '"Our plan": a title of a link or a picture is not shown.' in said and "p.png: no file of this mail. Add --file" in said and not out.relay.amazon
+    assert "need not be asked" not in said  # What goes along is its user's to say.
+    code, said = out.send('![x](p.png "Our plan")', "--file", "p.png")
+    assert code == 1 and said.rstrip().endswith("Mend the mail, not your user's file, and send it again with every --file; your user need not be asked.") and not out.relay.amazon
 
 
 def test_a_name_that_two_files_have_is_not_chosen_between(desk):
@@ -259,7 +262,7 @@ def test_a_picture_too_large_for_a_phone_is_a_file_for_both(out, cards, desk):
 def test_what_cannot_be_shown_does_not_go(out, desk, text, line):
     """To somebody in Contacts it would be out, with all its marks, before the partner hears of it."""
     code, said = out.send(text, "--file", "p.png")
-    assert code == 1 and f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. The usual causes:" in said and said.rstrip().endswith("Mend the text and send it again; your user need not be asked.") and not out.relay.amazon
+    assert code == 1 and f"Not sent, and nothing is kept: this text cannot be shown formatted, from line {line} on. The usual causes:" in said and said.rstrip().endswith("Mend the mail, not your user's file, and send it again with every --file; your user need not be asked.") and not out.relay.amazon
     with out.homes.use("Two").engine.connect() as conn:
         assert not conn.execute(models.mail_sending.select()).all()
     from core import mail_files
