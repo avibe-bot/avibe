@@ -211,6 +211,19 @@ _TEST_PROCESSES = pytest.StashKey[process_reaper.TestProcesses]()
 
 
 @pytest.fixture
+def the_old_way(monkeypatch):
+    """Speaking by ``vibe send`` and the closing slip are switched off, as somebody can do for one version, unless the test switches one on.
+
+    For a test whose stand-in model answers in its last message, and which asks about something else than how a Session speaks. It
+    goes out together with the old way.
+    """
+    from storage import turn_speech
+
+    monkeypatch.setattr(turn_speech, "switched_off", lambda conn, keys: set(keys) - turn_speech.enabled_switches(conn, keys))
+
+
+
+@pytest.fixture
 def package_install_disk_capacity(monkeypatch, tmp_path):
     """Package-install tests model a machine, not the test host's free space."""
     from types import SimpleNamespace

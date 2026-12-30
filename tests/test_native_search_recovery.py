@@ -125,6 +125,7 @@ def test_proxy_candidate_read_uses_the_turns_frozen_enabled_executor_list(enable
     assert not runtime.has_proxied_hosted_candidate("turn", "x_search")
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("platform,language", [("avibe", "en"), ("telegram", "zh")])
 @pytest.mark.parametrize("budget,failures", [("normal", 4), ("elapsed", 3), ("long-call", 2), ("cap", 1)])
 @pytest.mark.usefixtures('historical_parent_graph')
@@ -218,6 +219,7 @@ async def test_exhausted_budget_does_not_reopen_after_a_proxy_failure(
     assert harness.controller.terminals[-1]["is_error"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("native", [False, True])
 async def test_success_ends_failure_episode_before_a_later_overload(
     engine, session, tmp_path, published, continuation_policy, monkeypatch, native,
@@ -296,6 +298,7 @@ async def test_only_one_reserve_per_episode_even_if_a_different_native_tool_then
     assert all(r.endpoint.hosted_tools["x_search"].mode == "native" for r in harness.provider.requests)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("reserve", [False, True])
 async def test_in_place_retry_cannot_restore_native_after_an_early_switch(
     engine, session, tmp_path, published, continuation_policy, monkeypatch, reserve,

@@ -90,6 +90,7 @@ async def test_enabled_payload_and_busy(editor, session, engine, transcript, mon
         assert not restore_points.points(conn, session)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_order_mask_and_round_trip(ready, engine, session, transcript, monkeypatch):
     from storage import room_numbers
 
@@ -484,6 +485,7 @@ async def test_cancellation_holds_writer_until_commit(ready, engine, session, mo
         assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE content_text='once'").scalar() == 1
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, session, transcript):
     from storage import agent_activity_service as activity, agent_events_service
     from tests.test_tool_activity_projection import _mark, _trace

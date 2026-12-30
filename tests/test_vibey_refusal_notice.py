@@ -199,6 +199,7 @@ def test_refusal_notice_copy_and_platform_labels(
     assert refusal_notice_text(notice, lang) == expected
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("outside", [False, True], ids=["own", "other"])
 @pytest.mark.parametrize("language", ["en", "zh"])
 async def test_signed_silent_refusal_on_the_wire_and_next_delivery(
@@ -639,6 +640,7 @@ async def test_own_refusal_changed_request_blank_stop_shows_one_notice_and_retry
     assert [row["text"] for row in refusal_rows_after] == [expected]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_ordinary_session_own_refusal_blank_stop_shows_one_notice_without_repeat(
     engine, session, tmp_path, published, monkeypatch  # noqa: F811
 ) -> None:
@@ -897,6 +899,7 @@ async def test_mixed_further_refusal_terminal_uses_plural_copy_once_in_existing_
     assert "notify" not in topic_rows and "error" not in topic_rows
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("language", ["en", "zh"])
 async def test_tool_result_alone_shows_no_notice_and_falls_back_to_existing_refusal_copy(
     engine, session, tmp_path, published, language: str  # noqa: F811

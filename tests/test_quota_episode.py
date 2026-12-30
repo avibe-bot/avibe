@@ -347,6 +347,7 @@ async def test_empty_attempts_keep_the_work_before_a_failed_question(episode, fa
         await _fail(gate, context, step + 1)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["question", "twice", "empty_trial", "begun", "new_work", "answered", "answered_retry", "asked_again"])
 async def test_joined_question_and_work_after_a_quota_cut(episode, case):
@@ -420,6 +421,7 @@ async def test_partner_quota_note_uses_the_claim_policy(episode, joined):
     assert f'Before the cut it may have begun to write. {expected}\nThe route' in note
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
 async def test_quiet_completion_after_another_answer_consumes_the_wait_without_a_label(episode, tmp_path):
     from core.agent_core.ai.provider import Done

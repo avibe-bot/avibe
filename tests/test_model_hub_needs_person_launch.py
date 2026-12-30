@@ -174,6 +174,7 @@ def _heard(notice):
     return notice["content_text"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("cause", NEEDS_PERSON)
 def test_a_chat_whose_only_provider_needs_the_person_hears_it_once_and_stays_free(chat, cause):
     """MH-VIBEY-013."""

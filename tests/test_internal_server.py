@@ -2262,6 +2262,7 @@ def test_slow_live_show_post_cli_timeout_waits_without_duplicate_submit(
     assert json.loads(capsys.readouterr().out)["event_id"] == event_input["id"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize(
     ("comment", "anchor", "expected_display"),
     [
@@ -2441,6 +2442,7 @@ def test_dispatch_async_defers_show_annotation_and_runs_it_after_active_turn(
     assert linked_message_id == delivered["id"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_startup_recovered_annotation_retries_reserved_dispatch_text(
     monkeypatch,
     tmp_path,
@@ -2561,6 +2563,7 @@ def test_startup_recovered_annotation_retries_reserved_dispatch_text(
     assert transcript[0]["content"]["annotation"]["quote"] == "Quarterly summary"
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_idle_show_p1_admission_starts_before_recovery_drain(
     monkeypatch,
     tmp_path,

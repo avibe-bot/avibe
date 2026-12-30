@@ -722,6 +722,7 @@ async def test_vibey_end_honors_existing_reset_owner(managers, monkeypatch, rese
     assert len(starts) == (0 if reset else 1)
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize('exit_kind', ['timeout', 'cancel', 'error', 'restart', 'send', 'changed'])
 async def test_end_releases_admission_and_send_now_rechecks_the_exact_head(managers, monkeypatch, exit_kind):
     gate, restarted, engine, _, starts = managers

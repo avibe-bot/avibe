@@ -92,6 +92,7 @@ async def test_condensed_bot_activity_roundtrip(engine, monkeypatch):
     assert list(seen) == ['A', 'B', 'returned A', 'returned B']
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_activity_expands_only_current_chat_turns(engine, session, transcript, tmp_path, monkeypatch):
     """The summary, lazy expansion and linked tool aliases used to read different histories."""
     client = ui_server.app.test_client()

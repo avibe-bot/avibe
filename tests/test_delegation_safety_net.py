@@ -1594,6 +1594,7 @@ def test_fast_runs_list_uses_the_read_only_sqlite_fallback_for_turn_results(harn
     assert item["error"] == _private_return("failed")
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
 @pytest.mark.parametrize("surface", ["show-running", "show-terminal-unsettled", "show-carried"])
 def test_cli_active_and_carried_output_uses_accepted_inputs(harness, monkeypatch, capsys, surface, mixed):
@@ -1633,6 +1634,7 @@ def test_cli_active_and_carried_output_uses_accepted_inputs(harness, monkeypatch
         assert "result_text" not in payload
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, monkeypatch, capsys):
     from vibe import cli
 

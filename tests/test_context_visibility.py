@@ -45,6 +45,7 @@ async def test_return_then_dormant_floor_rollback(engine, monkeypatch):
             changes(stage, before, ledger(db))
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_earlier_record_turn_dispatch_and_raw_ledger_share_membership(engine, session, transcript, tmp_path):
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(label))] for label in ('kept', 'abandoned', 'new')])
 
@@ -155,6 +156,7 @@ async def test_tool_results_hydrate_only_visible_context_events(engine, session,
                 sql(engine, statement, allowed)
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_kept_internal_turn_is_an_anchor_not_a_chat_bubble(engine, session, transcript, tmp_path):
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('kept answer'))], [Done(assistant('lost answer'))]])
 
