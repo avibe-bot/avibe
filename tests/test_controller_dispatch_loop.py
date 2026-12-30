@@ -76,7 +76,7 @@ def test_dispatch_im_message_to_controller_loop_backgrounds_untracked_platforms(
         result["finished"] = True
 
     wrapped = Controller._dispatch_im_message_to_controller_loop(controller, callback)
-    context = SimpleNamespace(platform="slack", platform_specific={"platform": "slack"})
+    context = MessageContext("U1", "C1", "slack", "10", platform_specific={"platform": "slack", "control_text": "please stop"})
 
     def _loop_runner() -> None:
         asyncio.set_event_loop(loop)
@@ -86,7 +86,7 @@ def test_dispatch_im_message_to_controller_loop_backgrounds_untracked_platforms(
     loop_thread.start()
 
     async def _invoke() -> None:
-        await asyncio.wait_for(wrapped(context, "hello"), timeout=0.2)
+        await asyncio.wait_for(wrapped(context, "hello"), timeout=0.2)  # A sentence with the word in it is no Stop.
 
     try:
         asyncio.run(_invoke())
