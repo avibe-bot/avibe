@@ -21,6 +21,7 @@ WORK, BASE, NEW, HOW, LINE = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).reso
 RATE = 0 if LINE == "fast" else int(LINE) * 125
 SLOW_HOSTS = ("dl.avibe.bot", "github.com", "githubusercontent.com")
 asked = []
+begin = [None]  # the line is slow from the update on; the installed version has its engine by then
 
 
 class Line(socketserver.BaseRequestHandler):
@@ -31,7 +32,7 @@ class Line(socketserver.BaseRequestHandler):
         while b"\r\n\r\n" not in head:
             head += self.request.recv(4096)
         host, port = head.split()[1].decode().rsplit(":", 1)
-        slow = RATE and host.endswith(SLOW_HOSTS)
+        slow = RATE and begin[0] and host.endswith(SLOW_HOSTS)
         with socket.create_connection((host, int(port)), 30) as far:
             self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
 
@@ -119,7 +120,6 @@ s = kit.start(WORK / "home/.local", WORK)
 made = s.api("projects", {"folder_path": str(WORK / "project"), "display_name": "Update"})
 made = made.get("project", made)
 chat = s.api("sessions", {"project_id": made["id"], "agent_name": "vibey", "model": kit.MODEL, "title": "Update"})["id"]
-begin = [None]
 seen, rows, stop = [], [], threading.Event()
 
 

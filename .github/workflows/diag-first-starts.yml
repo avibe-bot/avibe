@@ -17,9 +17,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        wheel: [before, after]
-        how: [button, command]
-        line: [fast, "5000"]
+        include:
+          - {wheel: before, how: button, line: "5000"}
+          - {wheel: after, how: button, line: "5000"}
+          - {wheel: after, how: command, line: "5000"}
+          - {wheel: after, how: button, line: "1500"}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
