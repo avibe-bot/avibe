@@ -284,7 +284,8 @@ withdrawal. The scheduler fetches the packaged one beside it and activates it (r
 latest by an ordinary drain. The update lock is free while it fetches and waits, and no
 channel update is offered or adopted meanwhile. The journal names the package only once
 its engine is activated, so a takeover that was cut short stays due over a restart; a
-packaged engine that failed here or was withdrawn leaves its predecessor serving. Code that sends an
+packaged engine that failed here or was withdrawn leaves its predecessor serving. A repair
+or a check by hand tries one that failed again. Code that sends an
 engine something its predecessor refuses asks `predecessor_serves` first. Network, hashes,
 filesystem work and process waits stay off the controller loop.
 

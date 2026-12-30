@@ -1023,8 +1023,18 @@ class EngineLifecycle:
         """Explicit owner retry, never fresh-start or selection authority."""
         with self.mutation():
             value = self._load() or self.journal.empty()
-            if value["active"] is None or self.package_transition_required(value):
-                return  # the new package owns its baseline; never retry its stale predecessor
+            if value["active"] is None:
+                return
+            if self.package_transition_required(value):
+                # The new package owns its baseline: its own engine gets the retry, never its stale predecessor.
+                bundled = self._existing_bundled()
+                tag = self.manager.bundled_manifest().payload.get("asset_release_tag")
+                for key in (tag, f"install:{bundled.install_dir}" if bundled else None):
+                    value["quarantine"].pop(key, None)
+                    value["interrupted"].pop(key, None)
+                self._save(value)
+                self._preflight_passed.discard(bundled)
+                return
             generation = EngineGeneration.read(value["active"], self.manager.runtime_dir)
             for key in (generation.asset_release_tag, f"install:{generation.install_dir}"):
                 value["quarantine"].pop(key, None)

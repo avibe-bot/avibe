@@ -7,6 +7,7 @@ survive channel history loss, but must never recreate that history.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -524,6 +525,51 @@ def test_a_new_engine_that_does_not_start_leaves_the_one_before_running(tmp_path
     owner.ensure_running()
     assert supervisor.running["asset_release_tag"] == OLD_ENGINE
     assert owner.predecessor is not None and not owner.packaged_engine_is_due()
+
+
+@pytest.mark.parametrize("why", ["did not start", "was cut twice", "fails again", "is withdrawn"])
+@pytest.mark.parametrize("road", ["repair", "check now"])
+def test_a_person_can_bring_the_packaged_engine_after_it_was_refused(tmp_path, monkeypatch, why, road):
+    import asyncio
+
+    from core.model_hub_engine_channel import Resolution, ResolutionAction
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    supervisor.installer = owner.manager
+    owner.recover()
+    owner.ensure_running()
+    _the_net_is_back(away)
+    generation = owner.stage_package_baseline()
+    if why == "was cut twice":
+        value = owner.journal.load()
+        value["quarantine"][NEW_ENGINE], value["interrupted"][NEW_ENGINE] = "activation_interrupted", 2
+        owner._save(value)
+    else:
+        supervisor.fail_tag = NEW_ENGINE
+        with pytest.raises(EngineUnavailableError):
+            owner.activate(generation, reason="package")
+    supervisor.running = None
+    owner.recover()
+    owner.ensure_running()
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE and owner.predecessor is not None
+
+    supervisor.fail_tag = NEW_ENGINE if why == "fails again" else None
+    if why == "is withdrawn":
+        monkeypatch.setattr(owner.channel, "resolve", lambda *, current, **_kwargs: Resolution(
+            ResolutionAction.BLOCKED if current == NEW_ENGINE else ResolutionAction.KEEP, "engine_withdrawn",
+        ))
+    adapter = _adapter(tmp_path, monkeypatch, supervisor)
+    act = adapter.ensure_installed(force=True) if road == "repair" else adapter._reconcile_engine(explicit=True)
+    refused = why in {"fails again", "is withdrawn"}
+
+    async def pressed():
+        with pytest.raises((EngineUnavailableError, JournalError)) if refused else contextlib.nullcontext():
+            await asyncio.wait_for(act, 20)
+
+    asyncio.run(pressed())
+    assert supervisor.running["asset_release_tag"] == (OLD_ENGINE if refused else NEW_ENGINE)
+    assert owner.journal.load()["blocked"] is None and adapter._engine_admission.reason is None
 
 
 @pytest.mark.parametrize("cut", ["the process ends", "avault does not answer"])
