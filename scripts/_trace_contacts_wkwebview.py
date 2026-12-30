@@ -850,9 +850,9 @@ def _seed_inbox_and_long_chat_sqlite(db_path: Path) -> str:
             ),
         )
         we_msgs = [
-            ("msg_we_001", "user", "message", "owner", "user", "请帮我查一下今天的日志并整理要点。", 3),
+            ("msg_we_001", "user", "user", "owner", "user", "请帮我查一下今天的日志并整理要点。", 3),
             ("msg_we_002", "agent", "result", "vibey", "agent", "好的，我先看一下上下文，稍后给出结果。", 2),
-            ("msg_we_003", "user", "message", "owner", "user", "顺便把异常的时间点也标出来，我看完直接发给伙伴。", 1),
+            ("msg_we_003", "user", "user", "owner", "user", "顺便把异常的时间点也标出来，我看完直接发给伙伴。", 1),
         ]
         for idx, (mid, author, mtype, aname, src, txt, mins_ago) in enumerate(we_msgs, start=1):
             ts = (now - timedelta(minutes=mins_ago)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -1371,28 +1371,44 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
     }
     if (cmd.action === 'working_eyes_probe') {
       const durationMs = Math.max(5000, Number(cmd.duration_ms || 300000));
-      await sleep(1500);
-      await nextFrame(); await nextFrame();
+      // Wait up to 8s for [data-eyes] [data-drawing] to hydrate and settle
+      let eyesEl = null;
+      for (let w = 0; w < 16; w += 1) {
+        await sleep(500);
+        await nextFrame();
+        eyesEl = document.querySelector('[data-eyes] [data-drawing]');
+        if (eyesEl) break;
+      }
       const getEyesEl = () => document.querySelector('[data-eyes] [data-drawing]');
-      const eyesEl = getEyesEl();
+      eyesEl = getEyesEl();
       const rect = eyesEl ? eyesEl.getBoundingClientRect() : null;
       const inViewport = Boolean(rect && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight);
-      const workingBubble = Boolean(document.querySelector('[data-working-bubble], [data-working="true"], [data-working=""]'));
+      const workingBubble = Boolean(document.querySelector('[data-transcript-working], [data-working-bubble], [data-working="true"], [data-working=""]'));
+      const msgIds = Array.from(document.querySelectorAll('[data-message-id]')).map((el) => el.getAttribute('data-message-id'));
       const animStart = typeof document.getAnimations === 'function' ? document.getAnimations().length : -1;
       const domStart = document.getElementsByTagName('*').length;
+      if (!eyesEl || !inViewport) {
+        return {
+          error: !eyesEl ? 'eyes_not_rendered' : 'eyes_out_of_viewport',
+          pathname: location.pathname,
+          message_ids: msgIds,
+          eyes_present_start: Boolean(eyesEl),
+          eyes_in_viewport: inViewport,
+          working_bubble_present: workingBubble,
+          animations_start: animStart,
+          dom_nodes_start: domStart,
+        };
+      }
       let activations = 0;
-      let wasPlaying = Boolean(eyesEl && eyesEl.dataset.playing !== undefined);
+      let wasPlaying = Boolean(eyesEl.dataset.playing !== undefined);
+      if (wasPlaying) activations += 1;
       const mo = new MutationObserver(() => {
         const el = getEyesEl();
         const nowPlaying = Boolean(el && el.dataset.playing !== undefined);
         if (nowPlaying && !wasPlaying) activations += 1;
         wasPlaying = nowPlaying;
       });
-      if (eyesEl) {
-        mo.observe(eyesEl, { attributes: true, attributeFilter: ['data-playing'] });
-      } else {
-        mo.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-playing'] });
-      }
+      mo.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-playing'] });
       let animMax = animStart;
       const t0 = performance.now();
       while (performance.now() - t0 < durationMs) {
@@ -1405,6 +1421,8 @@ def _build_diag_probe_js(probe_base_url: str) -> str:
       const eyesEnd = getEyesEl();
       return {
         duration_ms: Math.round(performance.now() - t0),
+        pathname: location.pathname,
+        message_ids: msgIds,
         eyes_present_start: Boolean(eyesEl),
         eyes_present_end: Boolean(eyesEnd),
         eyes_in_viewport: inViewport,
@@ -2201,15 +2219,15 @@ def main() -> int:
                     "baseline": ab_base,
                     "candidate": ab_cand,
                 }
-        elif TRACE_MODE == "appshell_ab":
+        elif TRACE_MODE in ("appshell_ab", "eyes_only"):
             # Same-VM old-vs-new signed macOS Avibe.app proof across /agents, /skills, /vaults, /inbox (Light & Dark)
-            ab_specs = [
+            ab_specs = [] if TRACE_MODE == "eyes_only" else [
                 ("agents", "/agents", "auto", ("light", "dark")),
                 ("skills", "/skills", "auto", ("light", "dark")),
                 ("vaults", "/vaults", "auto", ("light", "dark")),
                 ("inbox", "/inbox", "auto", ("light", "dark")),
             ]
-            _log(f"Phase 2 (Same-VM Baseline {UI_REF[:10]}): Measuring 4 workbench pages (Light & Dark)...")
+            _log(f"Phase 2 (Same-VM Baseline {UI_REF[:10]}, mode={TRACE_MODE}): Measuring...")
             ab_base: dict[str, Any] = {}
             for bkey, burl, bsel, bthemes in ab_specs:
                 ab_base[bkey] = _measure_page(
@@ -2220,6 +2238,8 @@ def main() -> int:
                 ab_base["working_eyes_5m"] = _measure_working_eyes_cost(
                     ctrl, get_tracked_pids=_get_tracked_pids, duration_s=eyes_seconds, label=f"base_{UI_REF[:10]}"
                 )
+                if ab_base["working_eyes_5m"]["dom"].get("error"):
+                    raise TraceError(f"baseline_working_eyes_failed:{ab_base['working_eyes_5m']['dom']}")
 
             ab_cand: dict[str, Any] = {}
             if CANDIDATE_UI_SRC_DIR is not None:
@@ -2236,7 +2256,7 @@ def main() -> int:
                     avibe_home=avibe_home,
                 )
 
-                _log(f"Phase 3 (Same-VM Candidate {CANDIDATE_UI_REF[:10]}): Starting Candidate AppShell PR UI...")
+                _log(f"Phase 3 (Same-VM Candidate {CANDIDATE_UI_REF[:10]}, mode={TRACE_MODE}): Starting Candidate UI...")
                 _patch_src_tree_for_diag(
                     src_root=CANDIDATE_UI_SRC_DIR,
                     probe_port=probe_port,
@@ -2274,14 +2294,17 @@ def main() -> int:
                     ab_cand[ckey] = _measure_page(
                         ctrl, key=f"ab_cand_{ckey}", url=curl, selector=csel, themes=cthemes, wheel_mode=chosen_mode
                     )
-                ctrl.run_cmd("navigate", url="/agents", selector="auto", settle_ms=1200)
-                arrow_probe = ctrl.run_cmd("sidebar_arrow_probe", href="/skills")
-                _log(f"[ab_cand_sidebar_arrow_probe] {json.dumps(arrow_probe)}")
-                ab_cand["sidebar_arrow_probe"] = arrow_probe
+                if TRACE_MODE != "eyes_only":
+                    ctrl.run_cmd("navigate", url="/agents", selector="auto", settle_ms=1200)
+                    arrow_probe = ctrl.run_cmd("sidebar_arrow_probe", href="/skills")
+                    _log(f"[ab_cand_sidebar_arrow_probe] {json.dumps(arrow_probe)}")
+                    ab_cand["sidebar_arrow_probe"] = arrow_probe
                 if eyes_seconds > 0:
                     ab_cand["working_eyes_5m"] = _measure_working_eyes_cost(
                         ctrl, get_tracked_pids=_get_tracked_pids, duration_s=eyes_seconds, label=f"cand_{CANDIDATE_UI_REF[:10]}"
                     )
+                    if ab_cand["working_eyes_5m"]["dom"].get("error"):
+                        raise TraceError(f"candidate_working_eyes_failed:{ab_cand['working_eyes_5m']['dom']}")
             report["ab_appshell"] = {
                 "baseline_ref": UI_REF,
                 "candidate_ref": CANDIDATE_UI_REF,
