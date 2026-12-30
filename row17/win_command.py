@@ -42,11 +42,14 @@ except Exception as error:  # noqa: BLE001
     print("SMOKE_FAILED", str(error)[:1500], flush=True)
 home = work / "home-primary"
 said = ""
-for path in sorted(home.rglob("*")):
-    if path.is_file() and "restart" in path.name and path.suffix == ".log":
-        lines = [x for x in path.read_text(encoding="utf-8", errors="replace").splitlines() if any(w in x for w in ("ngine", "stopping", "job", "refused"))]
-        said += "\n".join(lines)
-        print(f"--- {path.name}", *lines[-14:], sep="\n", flush=True)
+logs = [p for p in sorted(home.rglob("*")) if p.is_file() and p.suffix in (".log", ".json") and any(w in p.name for w in ("restart", "activat", "upgrade", "handoff"))]
+print("the files of the update:", [str(p.relative_to(home)) for p in logs], flush=True)
+for path in logs:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    said += text
+    print(f"--- {path.name}", *text.splitlines()[-30:], sep="\n", flush=True)
+for path in sorted((home / "logs").glob("vibe*.log")):
+    print(f"--- {path.name}", *[x[:240] for x in path.read_text(encoding="utf-8", errors="replace").splitlines() if "ngine" in x][:14], sep="\n", flush=True)
 left = [f"{p.name[:70]} {p.stat().st_size}" for p in home.glob("runtime/model-hub/engine/downloads/*") if p.is_file()]
 print("the engine's folder:", left, "whole upgrade and restarts:", round(time.monotonic() - begin), "s", flush=True)
 fetched = "engine archive: ready" in said and "Model Hub engine of this version: done" in said and not any(x.split()[0].endswith(".tmp") for x in left)

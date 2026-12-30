@@ -47,11 +47,18 @@ class Service:
         self.call(f"sessions/{chat}/messages", {"text": f"CASE-M-N{n}", "metadata": {"client_message_id": secrets.token_hex(8)}})
 
 
+def health_or_none(service):
+    try:
+        return service.health()
+    except (OSError, RuntimeError):  # It is still coming up.
+        return None
+
+
 def prepare(service, work):
     """On the installed version: a provider, a chat, an answer. Returns the chat."""
     tape.serve(PORT, Path(work) / "replay.jsonl")
     end = time.monotonic() + 240
-    while service.health() != "ok":
+    while health_or_none(service) != "ok":
         if time.monotonic() > end:
             raise SystemExit("the installed version has no engine after 240 s")
         try:
@@ -89,7 +96,7 @@ def write_while_loading(service, chat, must, look=None, seconds=420):
     """The message is written now. Every new row, every change of the state, and what the page shows."""
     begin, shown, last, seen_words, looked = time.monotonic(), {r["id"] for r in service.rows(chat)}, None, [], -99
     at = lambda: round(time.monotonic() - begin, 1)  # noqa: E731
-    first = service.health()
+    first = health_or_none(service)
     print(f"    the engine when he writes: {first}", flush=True)
     service.say(chat, 1)
     done, others = None, []
@@ -102,7 +109,7 @@ def write_while_loading(service, chat, must, look=None, seconds=420):
                     if r["author"] != "user" and "Answer 1 of" not in (r.get("text") or ""):
                         others.append(r.get("text"))
             state = service.call(f"sessions/{chat}/turn-state")
-            now = {"engine": service.health(), **{k: state.get(k) for k in ("foreground", "in_flight", "pending_input_count")}}
+            now = {"engine": health_or_none(service), **{k: state.get(k) for k in ("foreground", "in_flight", "pending_input_count")}}
             if now != last:
                 last = now
                 print(f"  {at():6} s  {json.dumps(now)}", flush=True)
