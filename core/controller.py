@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import itertools
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -58,6 +59,7 @@ from core import seen
 from core.show_git import ShowGitCheckpointService
 from core.update_checker import UpdateChecker
 from core.watches import ManagedWatchService
+from core.macos_desktop_wake import watch_macos_desktop_wake
 from core.web_ui_watchdog import watch_web_ui
 from core.vibe_agents import VibeAgent, VibeAgentStore
 from core.blocking import run_blocking
@@ -594,6 +596,7 @@ class Controller:
         self.vibey_recovery = VibeyRecovery(self)
         self.trace_retention_task: Optional[asyncio.Task] = None
         self.web_ui_watchdog_task: Optional[asyncio.Task] = None
+        self.macos_desktop_wake_task: Optional[asyncio.Task] = None
         self.mcp_discovery_task: Optional[asyncio.Task] = None
         self._trace_retention_executor: Optional[Any] = None
         self._trace_retention_cancel_event: Optional[threading.Event] = None
@@ -1776,6 +1779,17 @@ class Controller:
                 self.web_ui_watchdog_task = asyncio.create_task(watch_web_ui(lambda: self.shutdown_requested))
         except Exception as e:
             logger.error("Failed to start the Web UI watchdog: %s", e, exc_info=True)
+        try:
+            if (
+                sys.platform == "darwin"
+                and await self._startup_owner()
+                and (self.macos_desktop_wake_task is None or self.macos_desktop_wake_task.done())
+            ):
+                self.macos_desktop_wake_task = asyncio.create_task(
+                    watch_macos_desktop_wake(lambda: self.shutdown_requested)
+                )
+        except Exception as e:
+            logger.error("Failed to start the macOS desktop wake watchdog: %s", e, exc_info=True)
         try:
             # Off the readiness path: native MCP handshake must not delay startup.
             task = asyncio.create_task(self.mcp_runtime.submit("discover", {}))
@@ -3953,6 +3967,16 @@ class Controller:
                     pass
             self.web_ui_watchdog_task = None
 
+        async def _cancel_macos_desktop_wake_task() -> None:
+            task = self.macos_desktop_wake_task
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            self.macos_desktop_wake_task = None
+
         async def _cancel_trace_retention_task() -> None:
             cancel_event = getattr(self, "_trace_retention_cancel_event", None)
             if cancel_event is not None:
@@ -4012,6 +4036,7 @@ class Controller:
             ("Vibey model supply seed", _cancel_vibey_model_supply_task, 5),
             ("MCP Hub discovery", _cancel_mcp_discovery_task, 5),
             ("Web UI watchdog task", _cancel_web_ui_watchdog_task, 5),
+            ("macOS desktop wake watchdog task", _cancel_macos_desktop_wake_task, 5),
             # Retention cancellation is cooperative at a delete-batch boundary;
             # wait for that bounded join instead of abandoning the worker after
             # the generic five-second cleanup timeout.

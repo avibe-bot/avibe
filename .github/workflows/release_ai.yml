@@ -910,7 +910,12 @@ jobs:
           # checkout can replace the runner-local annotated ref with its peeled
           # commit. Read the exact origin object through FETCH_HEAD instead,
           # without overwriting any local tag or remote-tracking refs.
-          git fetch --no-tags --refmap= origin "refs/tags/${TAG}"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags --refmap= origin "refs/tags/${TAG}" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           TAG_OBJECT="$(git rev-parse FETCH_HEAD)"
           if [ "$(git rev-parse "${TAG_OBJECT}^{commit}")" != "$SOURCE_SHA" ]; then
             echo "Remote tag no longer matches the release notes source." >&2
@@ -1033,7 +1038,12 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          git fetch --no-tags origin "refs/tags/${TAG}"
+          for _fetch_try in 1 2 3; do
+            _fetch_rc=0
+            GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=45 git fetch --no-tags origin "refs/tags/${TAG}" && break || _fetch_rc=$?
+            [ "$_fetch_try" -lt 3 ] || exit "$_fetch_rc"
+            sleep "$((_fetch_try * 5))"
+          done
           if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]; then
             echo "::error::Release tag changed while waiting for the build." >&2
             exit 1

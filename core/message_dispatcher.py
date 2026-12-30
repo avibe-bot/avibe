@@ -3303,7 +3303,8 @@ class ConsolidatedMessageDispatcher:
         if speech_end and not is_error and not a_script_reads_it and last_text is not None and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
             ended = await self._end_with_slip(context, last_text, goes_on=not another_program)
             if another_program:
-                text, last_words, in_vain = ended.words, len(ended.words) or last_words, ended.in_vain
+                text, in_vain = ended.words, ended.in_vain
+                last_words = len(text) or last_words or (0 if slips else False)  # An end on a bare slip may have told nobody anything.
         elif speech_end and slips and another_program and not a_script_reads_it:
             text = closing_slip.read(text or '').prose  # He pressed Stop: nothing of it counts, and nobody is shown half of it.
         elif slips and another_program and not speech_end and '{' in (text or ''):
@@ -3485,7 +3486,7 @@ class ConsolidatedMessageDispatcher:
                         ),
                         "terminal_error": terminal_error,
                         "settles_run": output_semantics.settles_run,
-                        **({LAST_WORDS: last_words} if last_words else {}),
+                        **({LAST_WORDS: last_words} if last_words is not False else {}),
                         **({closing_slip.IN_VAIN: in_vain} if in_vain else {}),
                         **quota_evidence,
                         "output_provenance": output_semantics.provenance(context),

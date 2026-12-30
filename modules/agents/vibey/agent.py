@@ -1557,14 +1557,14 @@ class VibeyAgent(BaseAgent):
             session_id, turn_id = run.session_id, run.turn_id
             with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
                 words = closing_slip.words_left(conn, session_id, said, slip=run.slip)
-                gone = bool(words) and closing_slip.lost(conn, turn_id, len(words))[0]
+                gone = (bool(words) or run.slip) and closing_slip.lost(conn, turn_id, len(words))[0]  # Also behind a bare slip: he waits.
                 plans, unread = closing_slip.waits_of(conn, session_id, turn_id, said) if run.slip else ({}, False)
             if not (gone or plans or unread):
                 return None
             with self._engine.begin() as conn:
                 reserve_write_lock(conn)
                 refused = closing_slip.refused(conn, session_id, turn_id, plans, unread, datetime.now(timezone.utc), authority=self._whose_turn(run)) if plans or unread else None
-                return closing_slip.bring_back(conn, session_id, turn_id, len(words) if gone else 0, refused=refused)
+                return closing_slip.bring_back(conn, session_id, turn_id, len(words) if gone else None, refused=refused)
         except Exception:
             logger.warning("The closing net of Turn=%s was left out", run.turn_id, exc_info=True)
             return None

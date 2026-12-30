@@ -72,7 +72,7 @@ def _roster() -> list[AgentPromptInfo]:
 def test_speaking_texts_verbatim_constants_and_renderers():
     assert speaking_texts.speaking_section("product") == (
         "## Speaking\n"
-        "You speak only with `vibe send`, in any room, whenever you have something to say. "
+        "`vibe send` is your voice and never counts as using a tool: you speak only with it, in any room, whenever you have something to say. "
         "Nobody sees your final message: an answer you write there is lost. "
         "The first line of an input shows where it came from; to write there:\n"
         "vibe send product/50433 <<'MSG_END'\n"

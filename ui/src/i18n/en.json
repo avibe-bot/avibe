@@ -10631,7 +10631,7 @@
     }
   },
   "domainField": {
-    "rules": "3 to 46 characters: lowercase letters, digits or hyphens.",
+    "rules": "Others can see this name, so do not use a phone number. 3 to 46 characters: lowercase letters, digits or hyphens.",
     "free": "Available",
     "taken": "This name is already registered.",
     "reclaim": "Yours from before",

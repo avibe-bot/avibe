@@ -9,7 +9,7 @@ from tests.test_closing_slip import (  # noqa: F401
     slip, test_a_fault_of_ours_beside_the_line_is_no_failure_of_the_turn, test_a_restart_after_the_work_was_done_ends_the_turn,
     test_a_slip_beside_a_command_is_no_step_and_is_not_lost, test_his_message_beside_the_line_is_new_work,
     test_killed_at_any_write_nothing_is_lost_and_nothing_counts_twice, test_what_becomes_of_that_one_request_is_no_failure,
-    test_words_that_reached_nobody_come_back_once,
+    test_who_asked_and_was_told_nothing_is_asked_about_once,
 )
 from tests.test_vibey_agent import _SCOPES, _insert_session, engine, published, session, speech_partner  # noqa: F401
 

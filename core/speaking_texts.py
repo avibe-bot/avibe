@@ -37,7 +37,7 @@ CLOSING_SLIP = (
 #: Row 3 — replaces the ``## Silent replies`` section in ``base-capabilities-body`` where topics are off (v6 ``PURE-PLAIN``).
 T03_SPEAKING_SECTION = (
     "## Speaking\n"
-    "You speak only with `vibe send`, in any room, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, in any room, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -62,11 +62,15 @@ _TODOS = (
     "`vibe send --done {handle}/50434` strikes your to-do off the list; the user can read why, which you give on stdin."
 )
 
+#: Only a partner has a page that says what it has in hand (Contacts). That its user reads it was not enough: with a memory full of
+#: English names it went on in English in 3 of 6 chats, and in none of 6 where the language was named (trial, 2026-12-30).
+_BY_NAME, _HE_READS_IT = "by name. It stands", "by name, in your user's language; they read this and next on your page. It stands"
+
 #: The same for a Session that is no partner. It never names the Session's own id: thousands of Sessions share this
 #: prompt, and its cache. Behind an internal key.
 T03_SESSION_SECTION = (
     "## Speaking\n"
-    "You speak only with `vibe send`, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input shows where it came from; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -81,7 +85,7 @@ T03_TOPICS_SECTION = (
     "## Topics\n"
     "You are one person with one memory, and you talk with the user in topics: rooms, each with a title and its own messages. "
     "`{handle}` is your main topic; a matter that will go on by itself gets its own. What you hear in one, you know in all.\n"
-    "You speak only with `vibe send`, in any topic, whenever you have something to say. "
+    "`vibe send` is your voice and never counts as using a tool: you speak only with it, in any topic, whenever you have something to say. "
     + _FINAL_IS_LOST +
     "The first line of an input names its topic; to write there:\n"
     "vibe send {handle}/50433 <<'MSG_END'\n"
@@ -94,15 +98,19 @@ T03_TOPICS_SECTION = (
     "`vibe topic read ADDRESS` reads one back."
 )
 
-#: The one line for words a Session left in its final message although nobody was told (``core.closing_slip``).
-UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: {command}]"
+#: The one line for an end that told a person who asked nothing, with words in the final message or without (``core.closing_slip``).
+#: Codex took "without any tools" for a ban on speaking too, and stayed silent 5 of 5 times, once behind the line of before (2026-12-30).
+UNHEARD_LINE = "[The user has been told nothing since their last message: nobody reads the final message. Say it with {command}; that is no tool use. If there is nothing to say, end again.]"
 #: The same where only an administrator asked, in a room of a chat app: that is not always the user, and others may read it.
-UNHEARD_IN_A_ROOM = "[Nobody reads the final message. To say this where you were asked, for everyone there to read: {command}]"
+UNHEARD_IN_A_ROOM = ("[You have said nothing since in the room where you were asked: nobody reads the final message. To say it there, for everyone in it to read: "
+                     "{command}; that is no tool use. If there is nothing to say, end again.]")
 
 #: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
 #: the memory, and the next Turn is the other way.
 FINAL_IS_SEEN = "in this Turn the user sees your final message"
 FINAL_IS_ITS_ANSWER = f"{FINAL_IS_SEEN}, and it is also the answer to this"
+#: To a Session in the background, whose chat nobody has before his eyes.
+FINAL_IS_THE_ANSWER = "in this Turn your final message is the answer to this"
 
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."
@@ -128,7 +136,7 @@ def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = F
     if backend == "claude":
         section = section.replace(_FINAL_IS_LOST, _FINAL_IS_LOST + _CLAUDE_SHOWS_NOTHING)
     if slip:
-        section = section.replace(_FINAL_IS_LOST, "") + "\n" + CLOSING_SLIP
+        section = section.replace(_FINAL_IS_LOST, "") + "\n" + (CLOSING_SLIP if handle is None else CLOSING_SLIP.replace(_BY_NAME, _HE_READS_IT))
     return section.format(handle=str(handle or "sesabc1234567").strip())
 
 

@@ -115,7 +115,8 @@ def _sent(engine, turn_id, *, room):  # noqa: F811
 
 def _is_the_line(text):
     """To the chat of this Session; where his message has a number, to that one."""
-    return re.fullmatch(re.escape(unheard_line(address_of(SID))[:-1]) + r'(/\d+)?\]', text) is not None
+    before, after = unheard_line('HERE').split('HERE')
+    return re.fullmatch(re.escape(before + address_of(SID)) + r'(/\d+)?' + re.escape(after), text) is not None
 
 
 def _kept(engine):  # noqa: F811
@@ -139,9 +140,14 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
 @pytest.mark.parametrize('how,said,final,comes_back', [
     (ASKED, None, 'It is 42.', True),
     (ASKED, None, f'It is 42.\n{SLIP}', True),
-    (ASKED, None, SLIP, False),
-    (ASKED, None, '', False),
-    (ASKED, None, '<silent>He said thanks.</silent>', False),
+    # Codex, 2026-12-30: "without running any tools" was obeyed with a bare slip, and he was told nothing.
+    (ASKED, None, SLIP, True),
+    (ASKED, None, '{}', 'slip'),
+    (ASKED, None, '', 'slip'),
+    (ASKED, None, '<silent>He said thanks.</silent>', 'slip'),
+    (ASKED, 'room', SLIP, False),
+    (ASKED, 'letter', SLIP, True),
+    (FROM_A_TASK, None, SLIP, False),
     (ASKED, 'room', 'Answered.', False),
     # Product, 10:18: he asked, the work went to a Session, and he hears nothing of it.
     (ASKED, 'letter', 'I have asked X, back in an hour.', True),
@@ -155,9 +161,10 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
     (FROM_A_TASK, 'letter', 'Handed on.', False),
     (FROM_A_TASK, None, 'Nothing new.', False),
 ])
-async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, published, how, said, final, comes_back, switched_on):  # noqa: F811
-    """With the switch of the slip and without it. Then what looks like one is an answer: this Session never wrote any."""
-    comes_back = comes_back or final == SLIP and not switched_on
+async def test_who_asked_and_was_told_nothing_is_asked_about_once(engine, slip, tmp_path, published, how, said, final, comes_back, switched_on):  # noqa: F811
+    """With the switch of the slip and without it. Then what looks like one is an answer: this Session never wrote any, and an
+    end without words says that there is nothing to say."""
+    comes_back = comes_back is True or comes_back == 'slip' and switched_on
     with engine.begin() as conn:
         turn_speech.set_slip(conn, switched_on)
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant('I said it is 42.'))]], session_id=SID)
@@ -178,8 +185,8 @@ async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, 
     [terminal] = harness.controller.terminals
     assert not terminal['is_error'] and not harness.rows('result') and not harness.rows('notify') and not harness.rows('error')
     # Neither the words nor the line stand in the chat, on the page or in any event.
-    assert final not in repr(published) or not final
-    assert 'Nobody reads' not in repr(published)
+    assert final in ('', '{}') or final not in repr(published)
+    assert 'nobody reads' not in repr(published)
 
 
 def test_the_look_for_an_answer_on_a_page_goes_by_the_page(engine):  # noqa: F811
@@ -195,6 +202,16 @@ async def test_who_has_not_read_the_words_yet_is_left_alone(engine, slip, tmp_pa
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('Nothing new, so I told nobody.'))]], session_id=SID)
     await harness.agent.handle_message(harness.request('Look', **FROM_A_TASK))
     assert len(harness.provider.requests) == 1
+
+
+@pytest.mark.parametrize('topics', [False, True])
+def test_a_partner_reads_that_its_user_reads_what_it_has_in_hand(topics):
+    """Any other Session has no page that says what it has in hand."""
+    partner, other = (speaking_texts.speaking_section(handle, topics=topics, slip=True) for handle in ('product', None))
+    clause = ", in your user's language; they read this and next on your page"
+    assert partner.count(f'doing: each matter you have in hand, by name{clause}. It stands until') == 1
+    assert clause not in other and 'doing: each matter you have in hand, by name. It stands until' in other
+    assert clause not in speaking_texts.speaking_section('product', topics=topics)
 
 
 @pytest.mark.parametrize('topics', [False, True])
@@ -376,7 +393,7 @@ async def test_without_the_switch_one_written_by_habit_does_not_come_back(engine
         with engine.begin() as conn:
             turn_speech.set_slip(conn, on)
         await harness.agent.handle_message(harness.request('What is it?', **ASKED))
-    assert len(harness.provider.requests) == 2 and _kept(engine) == [{}]
+    assert len(harness.provider.requests) == 3 and _kept(engine) == [{}]  # Asked about in the first alone: there it was a slip.
 
 
 async def test_who_was_told_costs_no_writers_lock(engine, speech_partner, tmp_path, monkeypatch):  # noqa: F811
@@ -957,8 +974,7 @@ async def test_an_administrator_who_asked_in_a_room_is_answered_there(engine, sl
     await harness.agent.handle_message(request)
     assert len(harness.provider.requests) == (1 if replied else 2)
     if not replied:
-        assert _inputs(harness)[-1] == ('[Nobody reads the final message. To say this where you were asked, for everyone there to read: '
-                                        'vibe send telegram::channel::-100123/50433]')
+        assert _inputs(harness)[-1] == unheard_line('telegram::channel::-100123/50433', app_room=True)
 
 
 @pytest.mark.parametrize('role', ['member', 'unbound'])
@@ -990,7 +1006,7 @@ async def test_his_answer_is_never_called_into_a_room_of_others(engine, slip, tm
     first.go.set()
     await asyncio.wait_for(running, 20)
     line = _inputs(harness)[-1]
-    assert line.startswith('[Nobody reads the final message. To say this to the user: vibe send ') and 'telegram' not in line
+    assert line.startswith(unheard_line('HERE').partition('HERE')[0]) and 'telegram' not in line
 
 
 @pytest.mark.parametrize('stopped', [False, True])
@@ -1064,7 +1080,7 @@ async def test_killed_at_any_write_nothing_is_lost_and_nothing_counts_twice(engi
     async def model(request, cancel):
         """What it answers rests only on what it reads, as after a restart."""
         said = [''.join(getattr(block, 'text', '') for block in message.content) if isinstance(message, UserMessage) else None for message in request.messages]
-        after = request.messages[max(n for n, words in enumerate(said) if words is not None and 'Nobody reads' not in words) + 1:]
+        after = request.messages[max(n for n, words in enumerate(said) if words is not None and 'nobody reads' not in words) + 1:]
         if any(isinstance(message, UserMessage) for message in after):
             yield Done(assistant(last))
         elif any(isinstance(message, ToolResultMessage) for message in after):
@@ -1085,6 +1101,8 @@ async def test_killed_at_any_write_nothing_is_lost_and_nothing_counts_twice(engi
     harness = _Harness(engine, tmp_path, 'avibe', [model] * 9, session_id=SID)
     request = harness.request('What is it?', **ASKED)
     tid = _turn(request.context)
+    if not net:
+        _sent(engine, tid, room=True)  # He was told, so nothing comes back.
     event.listen(engine, 'commit', picture)
     await harness.agent.handle_message(request)
     event.remove(engine, 'commit', picture)

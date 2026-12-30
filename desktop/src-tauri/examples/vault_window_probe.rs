@@ -145,6 +145,9 @@ const image = (source) => new Promise((resolve) => {
 addEventListener('message', (event) => {
   if (event.data === 'close') window.close();
   if (event.data === 'focus') report({ case: 'child-focus', focused: document.hasFocus() });
+  if (event.data === 'where') {
+    report({ case: 'child-where', initialName: name, currentHash: location.hash, href: location.href });
+  }
   if (event.data && event.data.type === 'frame-reply') report({ case: 'child-reply', origin: event.origin });
 });
 (async () => {
@@ -401,6 +404,10 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 self.activate();
             }
             self.open_workbench();
+            self.on_main_window("main_window.make_first_responder", |window, webview| {
+                let responder: &objc2_app_kit::NSResponder = webview;
+                window.makeFirstResponder(Some(responder));
+            });
             self.on_main_window("trace.arm", |_, workbench| trace::arm(workbench));
             trace::watch_the_main_thread(self.app.clone());
             self.reserve_and_draw();
@@ -494,6 +501,8 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             });
             self.eval("probe.windows.next.close()");
             self.wait_children("the second window to close", |children| children.is_empty());
+
+            self.step3_close_and_reopen_replaces_committed_window();
 
             // The sandbox iframe opens its own window. The request comes from a
             // message handler, without a user gesture: on macOS WebKit lets
@@ -707,12 +716,18 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             );
             assert!(self.on_main_window("main_window.is_visible", |window, _| window.isVisible()));
             self.open_workbench();
+            self.on_main_window("main_window.make_first_responder", |window, webview| {
+                let responder: &objc2_app_kit::NSResponder = webview;
+                window.makeFirstResponder(Some(responder));
+            });
             self.on_main_window("trace.arm", |_, workbench| trace::arm(workbench));
             trace::watch_the_main_thread(self.app.clone());
             self.reserve_and_draw();
 
             self.eval(&format!("probe.windows.reserved.location.replace('{sandbox}/quiet')"));
             self.never_on_screen("a sandbox window while the app is not active", "reserved", 0);
+
+            self.step3_inactive_refusal_keeps_opener_unfocused();
 
             self.a_redirect_never_shows();
             self.other_requests_keep_their_handler();
@@ -747,6 +762,279 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             assert_eq!(heard["origin"], sandbox, "{heard}");
             let reply = self.report("child-reply");
             assert_eq!(reply["origin"], sandbox, "{reply}");
+        }
+
+        /// After the user closes a sandbox window over an active Workbench,
+        /// focus returns to the main window and its document sees
+        /// `document.hasFocus() === true`.
+        fn wait_for_workbench_focus(&mut self, case: &str) -> u128 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.on_main_window("main_window.is_key", |window, _| window.isKeyWindow()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{case}: focus did not return to the main window"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let started = Instant::now();
+            loop {
+                self.eval(&format!(
+                    "probe.report({{ case: '{case}', focused: document.hasFocus() }})"
+                ));
+                let focus = self.report(case);
+                if focus["focused"] == true {
+                    return started.elapsed().as_millis();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{case}: main window is key, but Workbench document.hasFocus() stayed false: {focus}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        /// A committed sandbox window refuses `about:blank`, so reusing it with
+        /// `about:blank` + a fragment-only `location.replace` mutates the hash
+        /// in place without reloading the document. Starting a fresh step must
+        /// close the committed window and open a fresh `about:blank` child:
+        /// checked both after waiting for `closed === true` (Case A) and with
+        /// zero pause in the same JS turn (Case B).
+        fn step3_close_and_reopen_replaces_committed_window(&mut self) {
+            let sandbox = format!("http://localhost:{}", self.port);
+            if self.focus {
+                self.wait_for_workbench_focus("step1-before-open-focus");
+            }
+
+            // Negative proof (existing rule intact): attempting `about:blank` +
+            // fragment-only `location.replace` on a committed child does NOT
+            // reload the document.
+            self.eval(&format!(
+                r#"(() => {{
+                    const step1 = probe.windows.step1 = window.open('about:blank', '_blank', 'popup,width=520,height=760');
+                    step1.location.replace('{sandbox}/window#case=step1-a');
+                }})()"#
+            ));
+            self.a_window_opened_by_the_workbench_loaded("step1-a");
+            let step1_shown = self.wait_children("step1-a committed sandbox window", |children| {
+                children.len() == 1 && children[0].shown()
+            });
+            assert_eq!(step1_shown[0].url, format!("{sandbox}/window#case=step1-a"));
+            let step1_number = step1_shown[0].number;
+            if self.focus {
+                self.wait_children("step1-a to be key", |children| children.len() == 1 && children[0].key);
+                self.the_key_windows_document_has_the_keyboard("step1");
+            }
+
+            self.eval("probe.windows.step1.location.replace('about:blank')");
+            std::thread::sleep(Duration::from_secs(2));
+            let after_blank = self.children();
+            assert_eq!(after_blank.len(), 1, "{after_blank:?}");
+            assert!(after_blank[0].shown(), "{after_blank:?}");
+            assert_eq!(after_blank[0].number, step1_number, "{after_blank:?}");
+            assert_eq!(after_blank[0].url, format!("{sandbox}/window#case=step1-a"));
+            self.eval(
+                r#"(() => {
+                    const step1 = probe.windows.step1;
+                    let aboutBlank = false;
+                    try { aboutBlank = step1.location.href === 'about:blank'; } catch (_) { aboutBlank = false; }
+                    probe.report({ case: 'step1-after-blank', aboutBlank, closed: step1.closed });
+                })()"#,
+            );
+            let after_blank_js = self.report("step1-after-blank");
+            assert_eq!(after_blank_js["aboutBlank"], false, "{after_blank_js}");
+            assert_eq!(after_blank_js["closed"], false, "{after_blank_js}");
+
+            self.eval(&format!(
+                "probe.windows.step1.location.replace('{sandbox}/window#case=step1-b')"
+            ));
+            let quiet_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < quiet_deadline {
+                let remaining = quiet_deadline.saturating_duration_since(Instant::now());
+                match self.reports.recv_timeout(remaining) {
+                    Ok(report) => {
+                        assert_ne!(
+                            report["case"], "elsewhere",
+                            "a page outside the sandbox loaded: {report}"
+                        );
+                        assert_ne!(
+                            report["case"], "child",
+                            "fragment-only location.replace after refused about:blank unexpectedly reloaded: {report}"
+                        );
+                        self.backlog.push(report);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            assert!(
+                !self.arrived("child"),
+                "fragment-only location.replace after refused about:blank unexpectedly queued a child report"
+            );
+            self.eval("probe.windows.step1.postMessage('where', '*')");
+            let child_where = self.report("child-where");
+            assert_eq!(child_where["initialName"], "step1-a", "{child_where}");
+            assert_eq!(child_where["currentHash"], "#case=step1-b", "{child_where}");
+            let still_step1 = self.children();
+            assert_eq!(still_step1.len(), 1, "{still_step1:?}");
+            assert!(still_step1[0].shown(), "{still_step1:?}");
+            assert_eq!(still_step1[0].number, step1_number, "{still_step1:?}");
+
+            // Positive proof Case A (wait for `step1.closed === true`, then
+            // immediately open a fresh `about:blank` child and navigate it).
+            self.eval("probe.windows.step1.close()");
+            let step1_closed = self.opener_sees_closed(
+                "step1-closed-before-step3",
+                "probe.windows.step1",
+                OPENER_SEES_CLOSED_MS,
+            );
+            assert_eq!(step1_closed["closed"], true, "{step1_closed}");
+            self.eval(&format!(
+                r#"(() => {{
+                    const step3 = probe.windows.step3 = window.open('about:blank', '_blank', 'popup,width=520,height=760');
+                    probe.report({{ case: 'step3-fresh-opened', opened: !!step3 }});
+                    if (step3) step3.location.replace('{sandbox}/window#case=step3-fresh');
+                }})()"#
+            ));
+            let step3_opened = self.report("step3-fresh-opened");
+            assert_eq!(step3_opened["opened"], true, "{step3_opened}");
+            self.a_window_opened_by_the_workbench_loaded("step3-fresh");
+            let step3_shown = self.wait_children("step3-fresh committed sandbox window", |children| {
+                children.len() == 1 && children[0].shown()
+            });
+            assert_eq!(step3_shown[0].url, format!("{sandbox}/window#case=step3-fresh"));
+            assert_ne!(step3_shown[0].number, step1_number, "{step3_shown:?}");
+            assert_requested_size(&step3_shown[0], 520.0, 760.0);
+            assert_no_shell_state(&step3_shown[0]);
+            if self.focus {
+                self.wait_children("step3-fresh to be key", |children| {
+                    children.len() == 1 && children[0].key
+                });
+                self.the_key_windows_document_has_the_keyboard("step3");
+            }
+            self.close_child_as_the_user();
+            self.wait_children("step3-fresh to close after user close", |children| children.is_empty());
+            let step3_closed =
+                self.opener_sees_closed("step3-fresh-closed", "probe.windows.step3", OPENER_SEES_CLOSED_MS);
+            assert_eq!(step3_closed["closed"], true, "{step3_closed}");
+            let focus_back_ms = if self.focus {
+                Some(self.wait_for_workbench_focus("step3-fresh-user-close-focus"))
+            } else {
+                None
+            };
+
+            // Positive proof Case B (close + immediate open with ZERO pause in
+            // the same JS turn).
+            self.eval(&format!(
+                r#"(() => {{
+                    const first2 = probe.windows.first2 = window.open('about:blank', '_blank', 'popup,width=520,height=760');
+                    first2.location.replace('{sandbox}/window#case=step2-b');
+                }})()"#
+            ));
+            self.a_window_opened_by_the_workbench_loaded("step2-b");
+            let first2_shown = self.wait_children("step2-b committed sandbox window", |children| {
+                children.len() == 1 && children[0].shown()
+            });
+            let first2_number = first2_shown[0].number;
+            self.eval(&format!(
+                r#"(() => {{
+                    const first2 = probe.windows.first2;
+                    const beforeClose = first2.closed;
+                    first2.close();
+                    const afterCloseSync = first2.closed;
+                    const next2 = probe.windows.next2 = window.open('about:blank', '_blank', 'popup,width=520,height=760');
+                    const next2Opened = !!next2;
+                    if (next2) next2.location.replace('{sandbox}/window#case=step3-immediate');
+                    probe.report({{
+                        case: 'step3-immediate-start',
+                        beforeClose,
+                        afterCloseSync,
+                        next2Opened,
+                        next2ClosedSync: next2 ? next2.closed : true,
+                    }});
+                }})()"#
+            ));
+            let immediate_start = self.report("step3-immediate-start");
+            assert_eq!(immediate_start["beforeClose"], false, "{immediate_start}");
+            assert_eq!(immediate_start["next2Opened"], true, "{immediate_start}");
+            self.a_window_opened_by_the_workbench_loaded("step3-immediate");
+            let immediate_shown = self.wait_children("step3-immediate committed sandbox window", |children| {
+                children.len() == 1 && children[0].shown()
+            });
+            assert_eq!(immediate_shown[0].url, format!("{sandbox}/window#case=step3-immediate"));
+            assert_ne!(immediate_shown[0].number, first2_number, "{immediate_shown:?}");
+            assert_requested_size(&immediate_shown[0], 520.0, 760.0);
+            assert_no_shell_state(&immediate_shown[0]);
+            if self.focus {
+                self.wait_children("step3-immediate to be key", |children| {
+                    children.len() == 1 && children[0].key
+                });
+                self.the_key_windows_document_has_the_keyboard("next2");
+            }
+            let first2_closed = self.opener_sees_closed("first2-closed", "probe.windows.first2", OPENER_SEES_CLOSED_MS);
+            assert_eq!(first2_closed["closed"], true, "{first2_closed}");
+            self.eval("probe.windows.next2.close()");
+            self.wait_children("step3-immediate to close", |children| children.is_empty());
+
+            println!(
+                "vault window probe: committed child refused about:blank and kept step1-a alive across \
+                 fragment-only step1-b; Case A (wait for step1.closed={} after {} ms -> fresh step3-fresh) \
+                 loaded and returned Workbench document.hasFocus()=true after {:?} ms on user close; Case B \
+                 (same-turn close+open: start={immediate_start}) loaded fresh step3-immediate cleanly",
+                step1_closed["closed"], step1_closed["after"], focus_back_ms
+            );
+        }
+
+        /// While the app is not active, opening a fresh Step-3 window is closed
+        /// by the shell without ever appearing on screen, the opener observes
+        /// `child.closed === true` promptly, and `document.hasFocus()` stays
+        /// `false`, distinguishing an inactive-app refusal from a user closing
+        /// a window over an active Workbench.
+        fn step3_inactive_refusal_keeps_opener_unfocused(&mut self) {
+            let sandbox = format!("http://localhost:{}", self.port);
+            self.eval(&format!(
+                r#"(() => {{
+                    const child = probe.windows.step3Inactive = window.open('about:blank', '_blank', 'popup,width=520,height=760');
+                    const hasFocusBefore = document.hasFocus();
+                    const started = performance.now();
+                    probe.report({{ case: 'step3-inactive-opened', opened: !!child, hasFocusBefore }});
+                    if (!child) return;
+                    child.location.replace('{sandbox}/window#case=step3-inactive');
+                    const poll = setInterval(() => {{
+                        const elapsed = Math.round(performance.now() - started);
+                        if (child.closed || elapsed >= {OPENER_SEES_CLOSED_MS}) {{
+                            clearInterval(poll);
+                            probe.report({{
+                                case: 'step3-inactive-closed',
+                                closed: child.closed,
+                                after: elapsed,
+                                hasFocusAfter: document.hasFocus(),
+                            }});
+                        }}
+                    }}, 25);
+                }})()"#
+            ));
+            let opened = self.report("step3-inactive-opened");
+            assert_eq!(opened["opened"], true, "{opened}");
+            assert_eq!(opened["hasFocusBefore"], false, "{opened}");
+            self.never_on_screen(
+                "a fresh Step-3 sandbox window while the app is not active",
+                "step3Inactive",
+                0,
+            );
+            let closed = self.report("step3-inactive-closed");
+            assert_eq!(closed["closed"], true, "{closed}");
+            assert!(
+                closed["after"]
+                    .as_u64()
+                    .is_some_and(|after| after <= OPENER_SEES_CLOSED_MS),
+                "{closed}"
+            );
+            assert_eq!(closed["hasFocusAfter"], false, "{closed}");
+            println!(
+                "vault window probe: inactive Step-3 reopen refused without showing; opener saw closed={} after \
+                 {} ms with document.hasFocus() before={} after={}",
+                closed["closed"], closed["after"], opened["hasFocusBefore"], closed["hasFocusAfter"]
+            );
         }
 
         /// After the user switches instance the shell shows the Workbench in a

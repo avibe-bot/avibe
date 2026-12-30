@@ -3043,10 +3043,10 @@ def terminalize_turn(
             carried["quota_owner"] = quota_owner
         from core import closing_slip
 
-        if outcome == "completed" and (evidence.get(closing_slip.LAST_WORDS) or evidence.get(closing_slip.IN_VAIN)):
+        if outcome == "completed" and (closing_slip.LAST_WORDS in evidence or evidence.get(closing_slip.IN_VAIN)):
             try:
                 with optional_step(conn):
-                    closing_slip.ask_again(conn, settled, evidence.get(closing_slip.LAST_WORDS) or 0, in_vain=evidence.get(closing_slip.IN_VAIN))
+                    closing_slip.ask_again(conn, settled, evidence.get(closing_slip.LAST_WORDS), in_vain=evidence.get(closing_slip.IN_VAIN))
             except StepFailed:
                 logging.getLogger(__name__).warning("Could not bring back the last words of Turn=%s", turn_id, exc_info=True)
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
