@@ -100,7 +100,7 @@ function MatterRow({ matter }: { matter: PartnerCardMatter }) {
     <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">{matter.when}</span>
   ) : null;
   return (
-    <div data-partner-matter="" className="flex min-h-[3.375rem] min-w-0 items-center px-3 py-2">
+    <div data-partner-matter="" className="flex min-w-0 px-3 py-2">
       <ConversationRowBody
         face={null}
         title={
