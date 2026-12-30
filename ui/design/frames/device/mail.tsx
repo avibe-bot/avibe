@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceTime } from '@/components/devices/format';
-import { recordFrom, recordSeen, type NewDevice } from '@/components/devices/NewDevice';
+import { datedTime, recordFrom, recordSeen, type NewDevice } from '@/components/devices/NewDevice';
 
 export type MailCase = 'asks' | 'signedIn';
 
@@ -46,7 +46,8 @@ export function NewDeviceMail({ kind, device, host, onOpen }: { kind: MailCase; 
   const rows: Array<[string, ReactNode]> = [
     [t('devices.guard.facts.device'), device.name],
     [t('devices.guard.facts.account'), device.account],
-    [t('devices.guard.facts.time'), deviceTime(device.record.at, t, i18n.language, 'stamp')],
+    // A mail is read on another day: the date, never 「今天」.
+    [t('devices.guard.facts.time'), datedTime(t, i18n.language, device.record.at)],
     [t('devices.guard.facts.from'), (
       <>
         {from}
@@ -54,7 +55,8 @@ export function NewDeviceMail({ kind, device, host, onOpen }: { kind: MailCase; 
       </>
     )],
   ];
-  const link = `https://${host}/device/remove`;
+  // What follows the address is the engine's to decide.
+  const link = `https://${host}/…`;
   return (
     <div style={{ background: '#f6f8fb', color: INK, fontFamily: "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif", padding: '32px 12px 28px' }}>
       <div style={{ textAlign: 'center', marginBottom: 22 }}>

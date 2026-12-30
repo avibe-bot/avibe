@@ -526,8 +526,10 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 }
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
-function DeviceDetail({ device, account, member, healthHistory, proposed, actions }: {
+function DeviceDetail({ device, account, member, healthHistory, proposed, guardOn = false, actions }: {
   device: Device; account?: string; member: boolean; healthHistory?: boolean | null; proposed?: ReactNode; actions: DevicesPageActions;
+  /** SCRATCH (a new device): new devices need a yes, so signing in again does not bring this one back by itself. */
+  guardOn?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
@@ -556,6 +558,10 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, action
   }
   const wayOut = device.pushOnly
     ? t('devices.detail.pushOnly')
+    : guardOn
+      ? device.group === 'others'
+        ? device.person ? t('devices.guard.detail.signOutPerson', { person: device.person }) : t('devices.guard.detail.signOutPersonPlain')
+        : account ? t(member ? 'devices.guard.detail.signOutMember' : 'devices.guard.detail.signOutOwn', { account }) : t('devices.guard.detail.signOutPlain')
     : device.group === 'others'
       ? device.person ? t('devices.detail.signOutPerson', { person: device.person }) : t('devices.detail.signOutPersonPlain')
       : account
@@ -1145,7 +1151,7 @@ export function DevicesPageView({
       )}
 
       {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
-      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} guardOn={guard?.on === true} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}

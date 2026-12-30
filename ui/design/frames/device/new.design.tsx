@@ -37,8 +37,8 @@ const HOST = 'max-app.avibe.bot';
 const MINUTE = 60_000;
 const DAY = 24 * 60;
 const ago = (minutes: number) => new Date(DESIGN_NOW - minutes * MINUTE).toISOString();
-/** The lab's steps as instants, a second apart, all of them "now". */
-const step = (n: number) => new Date(DESIGN_NOW - (600 - n) * 1000).toISOString();
+/** The lab's steps as instants, three to a minute; the 600th is "now". A page to hold begins at the 560th. */
+const step = (n: number) => new Date(DESIGN_NOW - (600 - n) * 20_000).toISOString();
 
 const NEW_NAME = 'Safari · iPhone';
 const NEW_FROM = { city: '上海', ip: '203.0.113.24', seen: 'tunnel' as const };
@@ -407,21 +407,22 @@ const hold = (name: string, title: string, size: { width: number; height: number
 const on: Partial<LabState> = { guard: true };
 const waiting: Partial<LabState> = { guard: true, passkey: true, stage: 'waiting', mail: 'asks', cameAt: 600, n: 600 };
 const waitingBare: Partial<LabState> = { ...waiting, passkey: false };
-const letIn: Partial<LabState> = { ...waiting, stage: 'in', wasIn: true, yes: { by: 'device', device: PHONE_NAME }, log: [
-  { n: 598, device: null, event: { kind: 'guardOn', actor: PHONE_NAME } },
-  { n: 600, device: NEW_NAME, deviceId: NEW_ID, event: { kind: 'asked', city: NEW_FROM.city, ip: NEW_FROM.ip } },
-  { n: 601, device: NEW_NAME, deviceId: NEW_ID, event: { kind: 'letIn', actor: PHONE_NAME } },
-], n: 601 };
+const asked = { kind: 'asked' as const, city: NEW_FROM.city, ip: NEW_FROM.ip };
+const letIn: Partial<LabState> = { ...waiting, cameAt: 546, stage: 'in', wasIn: true, yes: { by: 'device', device: PHONE_NAME }, log: [
+  { n: 510, device: null, event: { kind: 'guardOn', actor: PHONE_NAME } },
+  { n: 546, device: NEW_NAME, deviceId: NEW_ID, event: asked },
+  { n: 549, device: NEW_NAME, deviceId: NEW_ID, event: { kind: 'letIn', actor: PHONE_NAME } },
+], n: 549 };
 const keptOut: Partial<LabState> = { ...waiting, stage: 'out', cardAnswer: 'no' };
 const signedIn: Partial<LabState> = { guard: false, stage: 'in', wasIn: true, mail: 'signedIn', cameAt: 600, n: 600 };
-const afterAll: Partial<LabState> = { ...letIn, stage: 'out', linkUsed: true, log: [
+const afterAll: Partial<LabState> = { ...letIn, cameAt: 591, yes: { by: 'passkey' }, log: [
   ...(letIn.log ?? []),
-  { n: 602, device: null, event: { kind: 'signedOut', link: true } },
-  { n: 603, device: NEW_NAME, deviceId: NEW_ID, event: { kind: 'asked', city: NEW_FROM.city, ip: NEW_FROM.ip } },
-  { n: 604, device: NEW_NAME, event: { kind: 'keptOut', actor: PHONE_NAME } },
-  { n: 605, device: NEW_NAME, deviceId: NEW_ID, event: { kind: 'asked', city: NEW_FROM.city, ip: NEW_FROM.ip } },
-  { n: 606, device: NEW_NAME, deviceId: NEW_ID, event: { kind: 'letIn', passkey: true } },
-], n: 606 };
+  { n: 561, device: NEW_NAME, event: { kind: 'signedOut', link: true } },
+  { n: 570, device: NEW_NAME, deviceId: NEW_ID, event: asked },
+  { n: 573, device: NEW_NAME, event: { kind: 'keptOut', actor: PHONE_NAME } },
+  { n: 591, device: NEW_NAME, deviceId: NEW_ID, event: asked },
+  { n: 594, device: NEW_NAME, deviceId: NEW_ID, event: { kind: 'letIn', passkey: true } },
+], n: 594 };
 
 const designFrames = frames([
   // To hold: three panes of one state. The page around them puts them side by side.
@@ -451,7 +452,7 @@ const designFrames = frames([
   shot('card-no-phone', '4 · 手机 · 点了「不是我」：没让它进来，接着该做什么', PHONE, 'known', waiting, { route: '/inbox', click: ['[data-knock-no]'], wait: 300 }),
   shot('list-waiting-phone', '4 · 手机 · 卡收起以后：它在设备列表最上面等着', TALL, 'known', { ...waiting, cardClosed: true }),
   shot('list-waiting-detail-phone', '4 · 手机 · 点开它：同样的四样，同样的两个回答', TALL, 'known', { ...waiting, cardClosed: true }, { click: [ROW(NEW_NAME)] }),
-  shot('list-known-detail-phone', '4 · 手机 · 进来以后点开它：第一次来是哪天、从哪里、谁点的头', TALL, 'known', letIn, { click: [ROW(NEW_NAME)] }),
+  shot('list-known-detail-phone', '4 · 手机 · 进来以后点开它：第一次来是哪天、从哪里、谁点的头；退出它的那句话也跟着变了', TALL, 'known', letIn, { click: [ROW(NEW_NAME)] }),
   shot('activity-phone', '4 · 手机 · 活动：每一步都留着一行，拿掉的那台也在', TALL, 'known', afterAll, { click: ['button:has-text("{t:devices.list.all}")'] }),
   {
     name: 'card-member-desktop', title: '4 · 桌面 · 别人的第一台设备：同一张卡，写着是谁，由所有者回答', ...DESK, status: 'proposed', route: DEVICES, fixtures,

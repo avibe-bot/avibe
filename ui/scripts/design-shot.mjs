@@ -352,20 +352,19 @@ async function newDeviceWalk() {
     await known.screenshot({ path: join(dir, 'nd-8-record.png') });
     await known.keyboard.press('Escape');
   });
-  await part('the passkey', async () => {
-    // He has a passkey now, and the device comes again.
-    await known.evaluate(() => {
-      const key = 'avibe.lab.newDevice.v1';
-      const state = JSON.parse(window.localStorage.getItem(key) ?? '{}');
-      window.localStorage.setItem(key, JSON.stringify({ ...state, passkey: true, stage: 'idle', wasIn: false, cardAnswer: null }));
-    });
-    await Promise.all([known.reload(), fresh.reload()]);
-    await fresh.locator('[data-new-sign-in]').waitFor({ timeout: 40_000 });
-    await known.locator('[data-guard]').waitFor({ timeout: 40_000 });
+  await part('signed out from the list, and the passkey', async () => {
+    // He signs it out in its detail: the sentence there says what coming back takes now.
+    await known.locator('button:has-text("Safari · iPhone")').first().click();
+    seen.wayOutSentence = await known.evaluate(() => document.querySelector('[role="dialog"] p')?.textContent ?? null);
+    await known.locator('[role="dialog"] button:has-text("退出这台设备")').click();
+    await fresh.locator('[data-new-device="idle"]').waitFor({ timeout: 8000 });
+    seen.signedOut = { devices: await names(known), newDevice: (await text(fresh, '[data-new-device]'))?.slice(0, 60) };
+    // He has a passkey now, as the control beside the panes sets it, and the device comes again.
+    await known.evaluate(() => window.__lab.act({ type: 'passkeyOwned', owned: true }));
     await fresh.locator('[data-new-sign-in]').click();
     await fresh.locator('[data-wait-passkey]').click();
     await fresh.locator('[data-passkey-fail]').click();
-    seen.passkeyFailed = await text(fresh, '[role="alert"]');
+    seen.passkeyFailed = await text(fresh, '[data-wait-page] [role="alert"]');
     await fresh.locator('[data-wait-passkey]').click();
     await fresh.locator('[data-passkey-pass]').click();
     await fresh.locator('[data-wait-page]').waitFor({ state: 'detached', timeout: 8000 });
@@ -373,8 +372,14 @@ async function newDeviceWalk() {
     seen.passkeyIn = { cardOnKnown: await count(known, '[data-knock-card]'), devices: await names(known) };
     await known.locator('button:has-text("全部")').first().click();
     await known.waitForTimeout(500);
-    seen.activity = await known.evaluate(() => [...document.querySelectorAll('section .text-\\[12px\\].leading-relaxed')].map((each) => each.textContent).slice(0, 14));
+    seen.activity = await known.evaluate(() => [...document.querySelectorAll('section .flex.items-baseline')].map((each) => each.textContent).slice(0, 16));
     await known.screenshot({ path: join(dir, 'nd-9-activity.png'), fullPage: true });
+  });
+  await part('a pane opened later knows where things stand', async () => {
+    const late = await open('try-known', '[data-guard]');
+    await late.waitForTimeout(600);
+    seen.latePane = { switchOn: await late.locator('[data-guard] [role="switch"]').getAttribute('aria-checked'), devices: await names(late) };
+    await late.close();
   });
   await writeFile(join(dir, 'newdevice.json'), JSON.stringify({ seen, errors }, null, 2));
   await walker.close();

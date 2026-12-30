@@ -42,6 +42,11 @@ export const recordYes = (t: TFunction, record: DeviceRecord): string | null => 
   if (yes.by === 'device') return t('devices.guard.yesBy.device', { device: yes.device });
   return t(yes.by === 'passkey' ? 'devices.guard.yesBy.passkey' : yes.by === 'host' ? 'devices.guard.yesBy.host' : 'devices.guard.yesBy.guardOn');
 };
+/** A time with its date, for what is read on another day than it was written. */
+export const datedTime = (t: TFunction, language: string, iso: string): string => {
+  const parts = timeParts(iso, language);
+  return parts ? t('devices.time.dated', { date: parts.date, time: parts.time }) : iso;
+};
 /** A time that is still to come: today's by its hour, a later day's with its date. */
 export const untilText = (t: TFunction, language: string, iso: string): string => {
   const parts = timeParts(iso, language);
@@ -58,14 +63,19 @@ export const newDeviceLine = (t: TFunction, language: string, device: NewDevice)
 };
 
 /** The record, row by row: the same four wherever a device is asked about. */
-export function RecordFacts({ device, className = '' }: { device: NewDevice; className?: string }) {
+export function RecordFacts({ device, absolute = false, className = '' }: {
+  device: NewDevice;
+  /** Read later than it was written (a mail's page): the day by its date, never 「今天」. */
+  absolute?: boolean;
+  className?: string;
+}) {
   const { t, i18n } = useTranslation();
   const from = recordFrom(t, device.record);
   const seen = recordSeen(t, device.record);
   const rows: Array<[string, ReactNode]> = [
     [t('devices.guard.facts.device'), device.name],
     [t('devices.guard.facts.account'), device.account],
-    [t('devices.guard.facts.time'), deviceTime(device.record.at, t, i18n.language, 'stamp')],
+    [t('devices.guard.facts.time'), absolute ? datedTime(t, i18n.language, device.record.at) : deviceTime(device.record.at, t, i18n.language, 'stamp')],
   ];
   if (from || seen) {
     rows.push([t('devices.guard.facts.from'), (
@@ -146,13 +156,15 @@ export function KnockAnswers({ other = false, busy = false, onAnswer }: { other?
 /** What he reads after 「不是我」: the device is out, and what to do about the account. */
 export function AfterNo({ said }: { said: string }) {
   return (
-    <p className="text-[12px] leading-relaxed text-foreground">
-      {said}{' '}
-      <Trans
-        i18nKey="devices.guard.card.then"
-        components={{ go: <a href={SECURITY_URL} target="_blank" rel="noreferrer" className="font-medium text-cyan-ink underline underline-offset-2" /> }}
-      />
-    </p>
+    <div className="flex flex-col gap-1 text-[12px] leading-relaxed">
+      <p className="font-medium text-foreground">{said}</p>
+      <p className="text-muted">
+        <Trans
+          i18nKey="devices.guard.card.then"
+          components={{ go: <a href={SECURITY_URL} target="_blank" rel="noreferrer" className="whitespace-nowrap font-medium text-cyan-ink underline underline-offset-2" /> }}
+        />
+      </p>
+    </div>
   );
 }
 
@@ -346,12 +358,12 @@ export function StrikePage({ device, host, waiting = false, state = 'ask', onStr
         {over ? (
           <>
             <h1 className="text-xl font-semibold text-foreground">{t(state === 'done' ? 'devices.guard.strike.done' : state === 'used' ? 'devices.guard.strike.used' : 'devices.guard.strike.gone')}</h1>
-            <RecordFacts device={device} className="mt-5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0" />
+            <RecordFacts device={device} absolute className="mt-5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0" />
             {state === 'done' && (
               <p className="mt-5 text-[13px] leading-relaxed text-foreground">
                 <Trans
                   i18nKey="devices.guard.strike.then"
-                  components={{ go: <a href={SECURITY_URL} target="_blank" rel="noreferrer" className="font-medium text-cyan-ink underline underline-offset-2" /> }}
+                  components={{ go: <a href={SECURITY_URL} target="_blank" rel="noreferrer" className="whitespace-nowrap font-medium text-cyan-ink underline underline-offset-2" /> }}
                 />
               </p>
             )}
@@ -360,7 +372,7 @@ export function StrikePage({ device, host, waiting = false, state = 'ask', onStr
           <>
             <h1 className="text-xl font-semibold text-foreground">{t('devices.guard.strike.title')}</h1>
             <p className="mt-2 text-[14px] leading-relaxed text-muted">{t(waiting ? 'devices.guard.strike.leadWaiting' : 'devices.guard.strike.leadIn')}</p>
-            <RecordFacts device={device} className="mt-5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0" />
+            <RecordFacts device={device} absolute className="mt-5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0" />
             {state === 'failed' && <p role="alert" className="mt-3 text-[12px] leading-relaxed text-gold-ink">{t('devices.guard.strike.failed')}</p>}
             <Button variant="destructive" className="mt-6 w-full" disabled={state === 'busy'} data-strike="" onClick={onStrike}>
               {state === 'busy' && <LoaderCircle className="motion-safe:animate-spin" />}

@@ -10750,6 +10750,13 @@
         "on": "“New devices need my yes” turned on",
         "off": "“New devices need my yes” turned off",
         "by": "{{said}} · by {{actor}}"
+      },
+      "detail": {
+        "signOutOwn": "This device is signed out of {{account}} and cannot open your Avibe any more; when it signs in again, it needs your “It's me” once more.",
+        "signOutMember": "This device is signed out of {{account}} and cannot open this Avibe any more; when it signs in again, it needs an “It's me” once more.",
+        "signOutPlain": "This device is signed out and cannot open this Avibe any more; when it signs in again, it needs an “It's me” once more.",
+        "signOutPerson": "Ends this device's access only. {{person}} stays on the access list; when this device signs in again, it needs an “It's me” once more.",
+        "signOutPersonPlain": "Ends this device's access only. They stay on the access list; when this device signs in again, it needs an “It's me” once more."
       }
     }
   },

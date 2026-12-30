@@ -29,7 +29,10 @@ export type LabState = {
   /** Devices of the list he signed out, by id. */
   signedOut: string[];
   log: LogEntry[];
+  /** The step: every recorded thing has its own, and its time in the lab follows from it. */
   n: number;
+  /** How often the state was changed, by any pane: the newer one wins. */
+  rev: number;
 };
 
 export type LabAction =
@@ -48,7 +51,7 @@ export type LabAction =
 export const NEW_ID = 'new-device';
 export const FRESH: LabState = {
   guard: false, justOn: false, passkey: false, stage: 'idle', wasIn: false, yes: null, cameAt: 0,
-  cardClosed: false, cardAnswer: null, mail: null, linkUsed: false, signedOut: [], log: [], n: 0,
+  cardClosed: false, cardAnswer: null, mail: null, linkUsed: false, signedOut: [], log: [], n: 560, rev: 0,
 };
 
 export function reduce(state: LabState, action: LabAction): LabState {
@@ -79,11 +82,11 @@ export function reduce(state: LabState, action: LabAction): LabState {
       return { ...state, n, stage: 'in', wasIn: true, yes: { by: 'passkey' }, cardAnswer: null, log: logged(action.device, { kind: 'letIn', passkey: true }, NEW_ID) };
     case 'strike':
       if (state.stage === 'waiting') return { ...state, n, stage: 'out', linkUsed: true, cardAnswer: null, log: logged(action.device, { kind: 'keptOut', link: true }) };
-      if (state.stage === 'in') return { ...state, n, stage: 'out', linkUsed: true, log: logged(null, { kind: 'signedOut', link: true }) };
+      if (state.stage === 'in') return { ...state, n, stage: 'out', linkUsed: true, log: logged(action.device, { kind: 'signedOut', link: true }) };
       return { ...state, linkUsed: true };
     case 'signOut':
-      if (action.isNew) return state.stage === 'in' ? { ...state, n, stage: 'out', log: logged(null, { kind: 'signedOut', actor: action.actor }) } : state;
-      return { ...state, n, signedOut: [...state.signedOut, action.id], log: logged(null, { kind: 'signedOut', actor: action.actor }) };
+      if (action.isNew) return state.stage === 'in' ? { ...state, n, stage: 'out', log: logged(action.name, { kind: 'signedOut', actor: action.actor }) } : state;
+      return { ...state, n, signedOut: [...state.signedOut, action.id], log: logged(action.name, { kind: 'signedOut', actor: action.actor }) };
     case 'leave':
       return { ...state, stage: 'idle', cardAnswer: null, mail: state.mail };
     case 'closeCard':
@@ -104,47 +107,63 @@ export function useOwnLab(initial: Partial<LabState> = {}): Lab {
 // ----- One state for every pane of the page to hold -----
 
 export const LAB_KEY = 'avibe.lab.newDevice.v1';
+const HELLO = 'hello';
 let shared: LabState = FRESH;
-let read = false;
+let begun = false;
 const listeners = new Set<() => void>();
 const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(LAB_KEY);
 const told = () => listeners.forEach((each) => each());
-function take(raw: string | null) {
+/** The design canvas gives every document a storage of its own, kept in memory, so that a frame's state comes
+ *  from its fixtures alone. The panes of this lab are separate documents of one tab and have to meet: in the
+ *  tab's real session storage, reached past that, which is gone when the tab closes. */
+function meetingPlace(): Storage | null {
   try {
-    shared = raw ? { ...FRESH, ...(JSON.parse(raw) as Partial<LabState>) } : FRESH;
+    return (Object.getOwnPropertyDescriptor(Window.prototype, 'sessionStorage')?.get?.call(window) as Storage | undefined) ?? null;
   } catch {
-    shared = FRESH;
+    return null;
   }
-  told();
+}
+function take(raw: string | null) {
+  if (!raw) return;
+  try {
+    const next = { ...FRESH, ...(JSON.parse(raw) as Partial<LabState>) };
+    if (next.rev < shared.rev) return;
+    shared = next;
+    told();
+  } catch {
+    // What cannot be read changes nothing.
+  }
 }
 function begin() {
-  if (read || typeof window === 'undefined') return;
-  read = true;
-  try {
-    take(window.localStorage.getItem(LAB_KEY));
-  } catch {
-    shared = FRESH;
-  }
-  // Another pane changed it: by the channel where there is one, and by the storage's own notice.
-  channel?.addEventListener('message', (event) => take(typeof event.data === 'string' ? event.data : null));
+  if (begun || typeof window === 'undefined') return;
+  begun = true;
+  take(meetingPlace()?.getItem(LAB_KEY) ?? null);
+  // Another pane changed it, or has just opened and asks where things stand (panes of separate tabs share no
+  // storage, only this channel).
+  channel?.addEventListener('message', (event) => {
+    if (event.data === HELLO) {
+      if (shared.rev > 0) channel.postMessage(JSON.stringify(shared));
+    } else if (typeof event.data === 'string') take(event.data);
+  });
   window.addEventListener('storage', (event) => {
     if (event.key === LAB_KEY) take(event.newValue);
   });
+  channel?.postMessage(HELLO);
 }
 function actShared(action: LabAction) {
-  shared = reduce(shared, action);
+  shared = { ...reduce(shared, action), rev: shared.rev + 1 };
   const raw = JSON.stringify(shared);
   try {
-    window.localStorage.setItem(LAB_KEY, raw);
+    meetingPlace()?.setItem(LAB_KEY, raw);
   } catch {
-    // A browser that keeps nothing: the panes of this one frame still agree.
+    // A browser that keeps nothing: the channel still tells the other panes.
   }
   channel?.postMessage(raw);
   told();
 }
 const subscribe = (listener: () => void) => {
-  begin();
   listeners.add(listener);
+  begin();
   return () => {
     listeners.delete(listener);
   };
@@ -154,3 +173,6 @@ export function useSharedLab(): Lab {
   const state = useSyncExternalStore(subscribe, () => shared, () => FRESH);
   return useMemo(() => ({ state, act: actShared }), [state]);
 }
+
+// For the walk over the built page: what a person would do with the control beside the panes.
+if (typeof window !== 'undefined') (window as unknown as { __lab?: unknown }).__lab = { act: actShared, state: () => shared };
