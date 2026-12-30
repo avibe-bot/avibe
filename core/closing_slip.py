@@ -785,8 +785,9 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     told once that he sees nothing, and it ends with words again: he is shown them. ``said``: this last text.
 
     What he is shown is the text the line was about, the one he would always have read. The later one speaks to the line, as in "I have
-    sent it"; it counts where the first had no words, unless that was its answer (``_was_right_to_be_silent``). An end without words, or on a slip alone, is silence that was chosen. An end
-    that broke off chose nothing.
+    sent it"; it counts where the first is a command that says nothing. An end without words, or on a slip alone, is silence that was chosen,
+    before the line too: what comes behind it then are its reasons (Gemini 4 Neon after a goodbye, 2 of 3; of 16 such ends none was
+    followed by an answer, 2026-12-31), but for a command written as text. An end that broke off chose nothing.
     """
     from storage import message_deliveries as store, turn_speech
     from storage.message_revisions import work_of
@@ -797,7 +798,7 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
     if now.get("speaks_by_send") is not True:
         return None
     again, first, place, origin = _before_and_after_the_line(conn, session_id, turn_id, said, slip=now.get("slip") is True)
-    if again == "" or not (first or again):
+    if again == "" or not first and not _SENDS.fullmatch(again or ""):
         return None
     if origin == turn_id:
         gone, heard = lost(conn, turn_id, len(first))
@@ -811,25 +812,11 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
         about = [turn_id, origin]
     if not gone or not reached_nobody(conn, turn_id, app_room=heard and heard["im_room"]):
         return None
-    if not first and heard and not _SENDS.fullmatch(again or "") and _was_right_to_be_silent(conn, origin, place):
-        return None
     # One Turn can go on with the questions of several (a wait for the quota): of all of them the words may speak.
     turns = {turn: None for one in about for turn in work_of(conn, one)}
     address, number, app = _among_fewest(conn, session_id, turns, heard)
     words = _in_its_command(first, address) or _in_its_command(again or "", address)
     return Unsaid(words, address, number, app, place=place) if words else None
-
-
-def _was_right_to_be_silent(conn: Connection, turn_id: str, before: int | None) -> bool:
-    """A Turn that ended without a word, and in which he asked nothing and nothing was done for him: that was its answer to a
-    goodbye. What stands behind the line then are its reasons (Gemini 4 Neon, 2 of 3; none of 16 such ends was an answer, probe of
-    2026-12-31). Where he asked or something was done, the later words are the only ones he gets. ``before``: the end, in Vibey."""
-    turns = {"turns": json.dumps(_open_question(conn, turn_id)[0]), "before": before}
-    return not conn.execute(sql(
-        "SELECT EXISTS (SELECT 1 FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id IN (SELECT value FROM json_each(:turns)) "
-        " AND +d.state = 'accepted' AND (instr(m.content_text, '?') OR instr(m.content_text, '？'))) "
-        "OR EXISTS (SELECT 1 FROM agent_events WHERE turn_id IN (SELECT value FROM json_each(:turns)) AND event_type IN ('tool_call', 'tool_result') "
-        " AND (:before IS NULL OR context_seq IS NULL OR context_seq < :before))"), turns).scalar()
 
 
 def _in_its_command(words: str, address: str) -> str:

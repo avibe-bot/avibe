@@ -105,29 +105,18 @@ async def test_a_command_it_wrote_as_its_text_is_shown_as_what_it_says(engine, s
     assert buttons == (['再算一遍', '剩料怎么用', '换成别的尺寸'] if seen == GROK else [])
 
 
-async def test_where_the_first_had_no_words_the_later_ones_count(engine, slip, tmp_path):  # noqa: F811
-    assert _shown(await _ends(engine, tmp_path, '{}', 'It is 42.')) == ['It is 42.']
-
-
 #: Word for word what Gemini 4 Neon wrote behind the line, after a goodbye (2026-12-31).
 NOTE = 'User prompt represents an isolated farewell, matching the condition to withhold output.\n{}'
 
 
-@pytest.mark.parametrize('said, works, again, seen', [
-    # Silence was its answer, and it gives its reasons.
-    ('Bye then', False, NOTE, []), ('Bye then', False, 'User prompt represents an isolated farewell.', []), ('Bye then', 'behind the line', NOTE, []),
-    # He asked, or something was done for him: he has no other word of it.
-    ('What is it?', False, NOTE, [NOTE[:-3]]), ('现在几点？', False, 'It is ten.', ['It is ten.']), ('Move it to eight', True, 'It rings at eight.', ['It rings at eight.']),
-    # And this was meant for him.
-    ('Bye then', False, "vibe send main/3 <<'MSG_END'\nBye!\nMSG_END", ['Bye!']),
-])
-async def test_an_end_without_words_is_believed_where_nothing_was_owed(engine, slip, tmp_path, said, works, again, seen):  # noqa: F811
-    ends = [[Done(assistant(each))] for each in ('{}', again)]
-    if works:
-        ends.insert(works == 'behind the line', [Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))])
-    harness = _Harness(engine, tmp_path, 'avibe', ends, session_id=SID)
-    await asyncio.wait_for(harness.agent.handle_message(harness.request(said, **ASKED)), 20)
-    assert _shown(harness) == seen and len(harness.provider.requests) == (3 if works else 2)
+@pytest.mark.parametrize('looks_first', [True, False])
+@pytest.mark.parametrize('again, seen', [(NOTE, []), (NOTE[:-3], []), ('{}', []), ("vibe send main/3 <<'MSG_END'\nBye!\nMSG_END", ['Bye!'])])
+async def test_an_end_without_a_word_is_believed(engine, slip, tmp_path, looks_first, again, seen):  # noqa: F811
+    """Silence was its answer, and what it writes behind the line are its reasons; but not words it wanted to send."""
+    ends = [[Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))]] if looks_first else []
+    harness = _Harness(engine, tmp_path, 'avibe', [*ends, *([Done(assistant(each))] for each in ('{}', again))], session_id=SID)
+    await asyncio.wait_for(harness.agent.handle_message(harness.request('Say bye to him', **ASKED)), 20)
+    assert _shown(harness) == seen and len(harness.provider.requests) == 2 + looks_first
 
 
 @pytest.mark.parametrize('ends', ['server', 'quota_exceeded', 'length', 'a command first'])
@@ -386,7 +375,7 @@ def _on_the_page(world):  # noqa: F811
 
 
 @pytest.mark.parametrize('first, again, seen', [
-    ('It is 42.', 'I have sent it.', ['It is 42.']), (f'It is 42.\n{SLIP}', f'Yes.\n{SLIP}', ['It is 42.']), (SLIP, 'It is 42.', ['It is 42.']),
+    ('It is 42.', 'I have sent it.', ['It is 42.']), (f'It is 42.\n{SLIP}', f'Yes.\n{SLIP}', ['It is 42.']), (SLIP, 'It is 42.', []), ('{}', NOTE, []),
     ('It is 42.', '{}', []), ('It is 42.', '', []), ('It is 42.', '<silent>x</silent>', []),
     ("vibe send OWN/1 <<'MSG_END'\nIt is 42.\nMSG_END", 'I have sent it.', ['It is 42.']),
 ])
@@ -401,20 +390,6 @@ async def test_the_other_programs_too(world, first, again, seen):  # noqa: F811
         with world.chat.engine.connect() as conn:
             [word] = speech.spoken(conn, 'turn_two')
         assert word.answers == his['number']
-
-
-@pytest.mark.parametrize('said, works, seen', [('Bye then', False, []), ('What is left?', False, [NOTE[:-3]]), ('Move it to eight', True, [NOTE[:-3]])])
-async def test_there_too_an_end_without_words_is_believed(world, said, works, seen):  # noqa: F811
-    from storage import agent_events_service
-
-    context = world.turn(text=said, told=False)
-    if works:
-        with world.chat.engine.begin() as conn:
-            agent_events_service.append(conn, scope_id=None, session_id=world.chat.sid, platform='avibe', event_type='tool_call', turn_id='turn_one', backend=world.chat.backend)
-    await world.ending(context, '{}')
-    assert len(world.lines()) == 1
-    await _next_turn(world, NOTE)
-    assert _on_the_page(world) == seen and world.lines() == []
 
 
 @pytest.mark.parametrize('scene', ['told in the second', 'he spoke in the second', 'a task'])
