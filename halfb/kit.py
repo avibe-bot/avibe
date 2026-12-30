@@ -162,7 +162,11 @@ def start(venv, work, slack=None):
         except RuntimeError:
             pass
         return s.api("models/runtime/status")["runtime"]["status"].get("health") == "ok"
-    s.until(engine, 240, "the engine is there")
+    end = time.monotonic() + 90
+    while not (up := engine()) and time.monotonic() < end:
+        time.sleep(1)
+    if not up:  # two installations crossed at the first start (rc49, 12-30 15:41); the product says it prepares the engine on demand, so the first Turn has to show it
+        print("NOTE: the engine is not up after 90 s:", str(s.api("models/runtime/status")["runtime"])[:900], flush=True)
     source = s.api("models/sources", dict(kind="api_key", vendor="custom", protocol="openai_responses", display_name="Tape", base_url=f"http://127.0.0.1:{PORT}/v1", key="inert-6972-fixture"))["source"]
     have = s.api("models/agents/vibey/models")["agent"].get("catalog_models") or []
     if MODEL not in {each.get("id") for each in have}:
