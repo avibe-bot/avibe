@@ -345,7 +345,6 @@ def test_search_include_archived_returns_archived_session(isolated_state):
 
 def test_an_ended_topic_is_always_found(isolated_state):
     """The switch is about archived Sessions. What was said in a topic he ended is found without it."""
-    from storage import topic_list_setting
     from vibe.authorization import instance_owner_context
 
     with create_sqlite_engine().begin() as conn:
@@ -355,7 +354,6 @@ def test_an_ended_topic_is_always_found(isolated_state):
         conn.exec_driver_sql("UPDATE agent_sessions SET visibility='topic' WHERE id='topk7m2x9qf4c'")
         _insert_msg(conn, scope_id, "ses_arch", "user", "deploy there", "2026-06-01T10:01:00Z")
         _insert_msg(conn, scope_id, "topk7m2x9qf4c", "user", "deploy it", "2026-06-01T10:02:00Z")
-        topic_list_setting.update_settings(conn, {"enabled": True})
         for switch, found in ((False, {"topk7m2x9qf4c": True}), (True, {"topk7m2x9qf4c": True, "ses_arch": True})):
             result = messages_service.search_messages(
                 conn, query="deploy", include_archived=switch, authorization_context=instance_owner_context())
@@ -739,7 +737,6 @@ def test_search_messages_includes_partner_for_topics_only(isolated_state):
     """Partner topic search groups carry ``partner``; ordinary chats omit it."""
     import json
 
-    from storage import topic_list_setting
     from vibe.authorization import instance_owner_context
 
     engine = create_sqlite_engine()
@@ -766,7 +763,6 @@ def test_search_messages_includes_partner_for_topics_only(isolated_state):
         )
         _insert_msg(conn, scope_id, "ses_plain", "user", "unique_partner_needle plain", "2026-06-02T10:01:00Z")
         _insert_msg(conn, scope_id, "topk7m2x9qf4c", "user", "unique_partner_needle topic", "2026-06-02T10:02:00Z")
-        topic_list_setting.update_settings(conn, {"enabled": True})
 
     with engine.connect() as conn:
         found = messages_service.search_messages(

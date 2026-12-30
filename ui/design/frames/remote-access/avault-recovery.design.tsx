@@ -156,6 +156,20 @@ const connectionFrames = LANGS.flatMap((lang): FrameSpec[] => [
     fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
     render: settingsPage('remote-access/connection', <ConnectionPageView {...connection} />),
   },
+  {
+    name: `connection-damaged-confirm-sign-in${suffix(lang)}`,
+    title: titled(lang, '清除绑定确认（提供重新登录时）：说明清除后旧地址留在原账号，登录原账号可接回'),
+    width: 1440, height: 900, status: 'shipped', themes: themes(lang), route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView
+        {...connection}
+        rebind={{ state: 'damaged', canSignIn: true }}
+        damagedSignIn={{ phase: 'idle' }}
+        rebindDialog={{ kind: 'asNewLocal', healthConnected: true, damaged: true, canSignIn: true }}
+      />
+    )),
+  },
   ...([false, true] as const).map((synced): FrameSpec => ({
     name: `connection-damaged-confirm${synced ? '-health' : ''}${suffix(lang)}`,
     title: titled(lang, synced

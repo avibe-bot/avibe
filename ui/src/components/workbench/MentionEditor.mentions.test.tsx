@@ -176,48 +176,6 @@ describe('MentionEditor typed mentions', () => {
     });
   });
 
-  it('keeps legacy id fallback for untitled chats when the topic list switch is off', async () => {
-    const ref = createRef<MentionEditorHandle>();
-    const onChange = vi.fn();
-    render(
-      <InstanceAuthorizationContext.Provider value={authValue(false)}>
-        <I18nextProvider i18n={i18n}>
-          <MentionEditor
-            ref={ref}
-            placeholder="Message"
-            onChange={onChange}
-            onSubmit={vi.fn()}
-            onSearchAgents={async () => []}
-            onSearchSessions={async () => [{ session_id: 'seslegacy0001', title: '' }]}
-          />
-        </I18nextProvider>
-      </InstanceAuthorizationContext.Provider>,
-    );
-    const editor = screen.getByLabelText('Message');
-    await waitFor(() => expect(ref.current).not.toBeNull());
-
-    act(() => {
-      ref.current?.focus();
-      fireEvent.focus(editor);
-      ref.current?.setText('#');
-    });
-    const item = await waitFor(() => {
-      const items = Array.from(document.querySelectorAll('[data-mention-picker] [role="menuitem"]'));
-      expect(items).toHaveLength(1);
-      return items[0];
-    });
-    expect(item.textContent).toBe('#seslegacy0001');
-    expect(item.querySelector('span.truncate')?.className).not.toContain('max-w-80');
-    act(() => {
-      fireEvent.click(item);
-    });
-    await waitFor(() => {
-      const [text, references] = onChange.mock.calls.at(-1)!;
-      expect(text).toBe('#<seslegacy0001> ');
-      expect(references).toEqual([{ kind: 'session', session_id: 'seslegacy0001', title: 'seslegacy0001' }]);
-    });
-  });
-
   it('keeps the latest # search results when an earlier server search resolves afterwards', async () => {
     const ref = createRef<MentionEditorHandle>();
     let resolveFirst: ((rows: { session_id: string; title: string }[]) => void) | null = null;

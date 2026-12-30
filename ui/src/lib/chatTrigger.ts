@@ -154,7 +154,17 @@ export function isUnshownInput(message: Partial<Pick<WorkbenchMessage, 'source' 
     && (message.author_name === 'retry' || message.author_name === 'failure_continuation');
 }
 
-// i18n key for a harness chip's leading label. Branches on source presence:
+// What a Session waited for has come, or nobody waits for what it had asked for. The conversation it is
+// about may stand beside it as its source, but did not write it: the words are the plan the Agent made
+// itself, or the system's own.
+export function matterLabelKey(message: TriggerFields): TranslationKey | null {
+  if (message.source !== 'harness') return null;
+  if (message.metadata?.matter === 'plan') return 'chat.source.ownPlan';
+  return message.metadata?.matter === 'note' ? 'chat.source.reminder' : null;
+}
+
+// i18n key for a harness chip's leading label. News of a matter comes first (matterLabelKey); the rest
+// branches on source presence:
 //  - a resolved agent callback (source_session_id set) uses the "From" PREFIX
 //    (chat.source.from) that leads into the source-session link → "From · <title>↗".
 //  - an unresolved one (source deleted, or a pre-enrichment live row) falls back to
@@ -164,6 +174,8 @@ export function isUnshownInput(message: Partial<Pick<WorkbenchMessage, 'source' 
 //  - a Retry the person pressed has none (null): its text ("Retried") stands alone.
 // Pure so the branch is unit-tested alongside chatTriggerLink.
 export function harnessChipLabelKey(message: TriggerFields): TranslationKey | null {
+  const matter = matterLabelKey(message);
+  if (matter) return matter;
   if (message.source === 'harness' && message.source_session_id) return 'chat.source.from';
   if (isVaultCallback(message)) return 'chat.source.vault';
   const kind = message.author_name;

@@ -67,10 +67,9 @@ async def test_local_workbench_passthrough_keeps_exact_bytes_without_worker(monk
 
 @pytest.mark.asyncio
 async def test_local_workbench_keeps_topic_placement_on_activity(monkeypatch, isolated_state):
-    from storage import topic_list_setting, workbench_sessions_service
+    from storage import workbench_sessions_service
 
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         sid = workbench_sessions_service.create_session(conn, scope_id=None, agent_backend="codex")["id"]
     kind = "session.activity"
     payload = json.dumps({"type": kind, "data": {"session_id": sid, "event": "user_message"}})

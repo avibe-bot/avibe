@@ -1,6 +1,5 @@
 """Public display coordinates; never infer a Message version from the current head."""
 from functools import cached_property
-import logging
 
 from storage import message_revisions
 from vibe.authorization import manages
@@ -11,27 +10,15 @@ PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revis
 
 
 class Projection:
-    """One lazy setting read per page, including when a window has three slices."""
+    """Display coordinate filter gated by reader role."""
 
-    def __init__(self, conn, context=None, *, on=False):
+    def __init__(self, conn, context=None):
         self.conn = conn
         self.context = context
-        self.on = on  # The caller has found topics switched on: only the reader's role is asked.
 
     @cached_property
     def enabled(self):
-        if self.conn is None:
-            return False
-        if self.on:
-            return self.context is None or self.context.has_role('member')
-        lost_write = message_revisions.rollback_guard(self.conn)
-        try:
-            return (self.context is None or self.context.has_role('member')) and message_revisions.enabled(self.conn)
-        except Exception:
-            if lost_write():
-                raise
-            logging.getLogger(__name__).warning('Revision display setting unavailable')
-            return False
+        return self.conn is not None and (self.context is None or self.context.has_role('member'))
 
     def take(self, content: dict, sid: str, kind: str) -> dict:
         """Move only display facts out of the decoded body, including when disabled."""
@@ -73,7 +60,7 @@ def mark_seen(conn, sid, items):
     from storage import context_visibility
 
     with message_revisions.optional(conn):
-        if not message_revisions.enabled(conn) or not message_revisions.author_session(conn, sid):
+        if not message_revisions.author_session(conn, sid):
             return
         with context_visibility.scope(conn, sid) as mask:
             visible = ' AND visible_message(session_id,id,context_seq)' if mask else ''

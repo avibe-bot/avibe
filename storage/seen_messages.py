@@ -17,6 +17,7 @@ import logging
 from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.engine import Connection
 
+from config.json_time import parse_iso_datetime
 from storage.message_deliveries import active_turn
 from storage.models import message_deliveries, messages, runtime_records
 from storage.rooms import person_of, room_of, shown_id
@@ -245,7 +246,7 @@ def standing(conn: Connection) -> dict[str, dict]:
     it: beside his message the eyes stay, in a list they would say so for days. Few pointers are open at a time."""
     from storage.message_reactions import AGENT, held
 
-    lately = (datetime.fromisoformat(_now()) - timedelta(hours=_LIST_HOURS)).isoformat()
+    lately = (parse_iso_datetime(_now()) - timedelta(hours=_LIST_HOURS)).isoformat()
 
     def stands(chat: str, pointer: dict) -> bool:
         if pointer.get("waits"):

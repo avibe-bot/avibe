@@ -1216,11 +1216,10 @@ def resolve_input_mentions(
     """Resolve bracketed ``#<id>`` and ``@<mail:address>`` mentions in a person's input.
 
     Enforces the sender's own authority via ``resolve_mentions_in_conn`` and fails
-    closed when the sender is unknown. ``#<id>`` mentions require the topic-list
-    switch; ``@<mail:address>`` names resolve only for the personal instance owner.
+    closed when the sender is unknown. ``@<mail:address>`` names resolve only for
+    the personal instance owner.
     """
     from core.agent_input import MentionedEntry
-    from storage import topic_list_setting
     from storage.workbench_sessions_service import _load_metadata, partner_handles
 
     if not text or authorization_context is None:
@@ -1231,7 +1230,7 @@ def resolve_input_mentions(
         return ()
 
     sids: list[str] = []
-    if has_hash and topic_list_setting.enabled(conn):
+    if has_hash:
         sids, _, _ = extract_mention_candidates(
             text, include_bare_sessions=False, unwrap_mention_code_spans=True
         )

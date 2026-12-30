@@ -268,7 +268,7 @@ test.describe('workbench home geometry', () => {
       // Record failures too; a generic empty API response is not guard proof.
       const inheritedReads = new Set([
         '/api/session', '/api/config', '/api/csrf-token', '/api/projects',
-        '/api/workbench/projects-bootstrap', '/api/sessions', '/api/agents',
+        '/api/workbench/projects-bootstrap', '/api/topic-list', '/api/topic-list/page', '/api/sessions', '/api/agents',
         '/api/inbox', '/api/notifications/preferences', '/api/version', '/api/events',
         // The sidebar's Bots strip reads the Owner's Bots and each Bot Session's
         // running state (docs/plans/bots.md D5); the fixture's one Bot is the main Bot.
@@ -447,8 +447,8 @@ test.describe('phone tab bar under the Apps drawer', () => {
     const nav = page.locator(MOBILE_NAV);
     await nav.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.getByRole('dialog', { name: 'Apps' }).locator('.motion-sheet')).toBeVisible();
-    await nav.getByRole('button', { name: 'New chat', exact: true }).click();
-    const sheet = page.getByRole('dialog', { name: 'New session' });
+    await nav.getByRole('button', { name: 'New topic', exact: true }).click();
+    const sheet = page.getByRole('dialog', { name: 'Who with?' });
     await expect(sheet).toBeVisible();
     await sheet.evaluate((node) => Promise.all(node.getAnimations().map((animation) => animation.finished)));
     // Still mounted under the sheet (the sheet hides the page from assistive tech, so by selector).

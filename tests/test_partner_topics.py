@@ -16,7 +16,7 @@ from core.mention_resolution import resolve_mentions_in_conn
 from core.scheduled_tasks_models import UnresolvableSessionTarget, enqueue_session_callback, resolve_session_id_target
 from core.services import agent_run_target, session_fork, who
 from core.vibe_agents import VibeAgentStore
-from storage import background_turn_runs, message_deliveries, projects_service, restore_points, topic_list_setting
+from storage import background_turn_runs, message_deliveries, projects_service, restore_points
 from storage import workbench_sessions_service as sessions
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_runs, agent_sessions, message_deliveries as deliveries, messages, session_turns
@@ -45,7 +45,6 @@ def _topic(conn, bot, project=None):
 @pytest.fixture
 def topic(partner, tmp_path):
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         project = projects_service.create_project(conn, str(tmp_path))
         return _topic(conn, partner[0], project["id"]), project["id"]
 
@@ -196,7 +195,8 @@ def test_cli_move_emits_placement_not_a_message(topic, monkeypatch):
     events = []
     monkeypatch.setattr(broker, "publish", lambda kind, data: events.append(data))
     db = get_cached_sqlite_engine()
-    topic_list_setting.subscribe(db)
+    from storage import empty_topic
+    empty_topic.subscribe(db)
     with db.begin() as conn:
         previous = sessions.get_session(conn, sid)
         moved = sessions.update_session(conn, sid, scope_id=None)

@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 // 「邮件」: which list the page asks for, what a tap opens, and where Back leads. The views have tests of their own.
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate, type InitialEntry } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,6 +8,7 @@ import { ApiContext } from '@/context/apiContextInstance';
 import type { ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { ToastProvider } from '@/context/ToastProvider';
 import i18n from '@/i18n';
 import type { Bot } from '@/lib/bots';
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
@@ -49,10 +50,10 @@ const friend = {
   with: [{ bot: 'release', name: '发布负责人', letters: 2, last: '2026-12-26T01:00:00Z' }],
 };
 const drafts = { getSessionDraft: vi.fn(), getCachedSessionDraft: vi.fn(), setSessionDraft: vi.fn() };
-const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, blocked: [] as object[], threads: {} as Record<string, object>, seen: [] as string[] };
+const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, blocked: [] as object[], threads: {} as Record<string, object>, seen: [] as string[], acts: [] as string[], refuse: [] as (Response | Promise<Response>)[], contacts: null as Promise<Response> | null };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-function serve(path: string, init?: RequestInit): Response {
+function serve(path: string, init?: RequestInit): Response | Promise<Response> {
   const [route, query = ''] = path.split('?');
   const get = new URLSearchParams(query);
   if (route === '/api/mail/threads') {
@@ -72,7 +73,7 @@ function serve(path: string, init?: RequestInit): Response {
     state.seen.push(JSON.parse(String(init?.body)).id);
     return answer({ ok: true });
   }
-  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], proposals: [], sent: [], blocked: state.blocked });
+  if (route === '/api/mail/friends') return state.contacts ?? answer({ cannot_check: false, friends: [friend], proposals: [], sent: [], blocked: state.blocked });
   if (route === '/api/mail/friends/add') {
     const body = JSON.parse(String(init?.body || '{}')) as { address?: string };
     return answer({
@@ -86,7 +87,11 @@ function serve(path: string, init?: RequestInit): Response {
       },
     });
   }
-  if (route === '/api/mail/friends/block') return answer({ ok: true });
+  if (route === '/api/mail/friends/block' || route === '/api/mail/friends/report') {
+    const name = route.split('/').pop()!;
+    state.acts.push(`${name} ${JSON.parse(String(init?.body)).id}`);
+    return state.refuse.shift() ?? answer(name === 'report' ? { reported: true } : {});
+  }
   if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
   if (route === '/api/mail/strangers') return state.strangers ? answer({ count: 1, senders: [] }) : answer({ available: false, reason: 'not_offered' });
   if (route === '/api/mail/quiet') return answer({ count: 0, senders: [] });
@@ -126,7 +131,9 @@ function open(entry: InitialEntry | InitialEntry[]) {
         <ApiContext.Provider value={api}>
           <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
             <BotsContext.Provider value={bots}>
-              <Routes><Route path="/contacts/:handle?" element={<ContactsPage />} /><Route path="*" element={null} /></Routes>
+              <ToastProvider>
+                <Routes><Route path="/contacts/:handle?" element={<ContactsPage />} /><Route path="*" element={null} /></Routes>
+              </ToastProvider>
               <Where />
             </BotsContext.Provider>
           </InstanceAuthorizationContext.Provider>
@@ -137,7 +144,7 @@ function open(entry: InitialEntry | InitialEntry[]) {
 }
 
 beforeEach(async () => {
-  Object.assign(state, { pages: {}, asked: [], strangers: true, blocked: [], threads: {}, seen: [] });
+  Object.assign(state, { pages: {}, asked: [], strangers: true, blocked: [], threads: {}, seen: [], acts: [], refuse: [], contacts: null });
   desktop.is = false;
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
   sight = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({ top: 10, bottom: 90, height: 80 } as DOMRect);
@@ -690,12 +697,227 @@ describe('「邮件」 in 通讯录', () => {
 
       // Blocking also keeps the user on the letter (no jump away).
       fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
-      await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/mail/friends/block', expect.anything()));
+      fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '拉黑' }));
+      expect(await screen.findByText('已拉黑')).toBeTruthy();
+      expect(state.acts).toEqual(['block s2']);
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s2&from=inbox');
       expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
     } finally {
       window.history.replaceState(prevState, '');
     }
+  });
+
+  describe('blocking a stranger, and reporting the letter', () => {
+    /** Opens a stranger's letter and asks to block its writer. */
+    const ask = async (who: object = STRANGER, reason = 'avibe') => {
+      state.pages['box=strangers'] = { threads: [row('s1', { box: 'strangers', reason, who })], more: false };
+      open('/contacts?view=mail&tab=strangers');
+      fireEvent.click(await threadRow('s1'));
+      await element('[data-thread-open="s1"]');
+      fireEvent.click(await screen.findByRole('button', { name: '拉黑' }));
+      return within(await screen.findByRole('dialog'));
+    };
+    const CLOSED = '/contacts?view=mail&tab=strangers';
+    /** An answer that comes when the test says so. */
+    const held = () => {
+      let give!: (response: Response) => void;
+      const response = new Promise<Response>((resolve) => { give = resolve; });
+      return { response, give: (answered: Response) => act(async () => give(answered)) };
+    };
+    /** The open thread, as the server has it by now. */
+    const byNow = (more: Parameters<typeof row>[1], ...ids: string[]) => {
+      const { people: [who], newest, ...facts } = row('s1', { box: 'strangers', reason: 'avibe', who: STRANGER, blockable: true, ...more });
+      state.threads['s1'] = {
+        ...facts, people: [who], newest, earlier: null, last: ids[ids.length - 1],
+        letters: ids.map((id, n) => ({ ...newest, id, at: `2026-12-26T0${n + 1}:00:00Z`, who, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false })),
+      };
+    };
+    const press = (name: string) => fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name }));
+
+    it('asks first, with nothing ticked, and does nothing when he cancels', async () => {
+      const dialog = await ask();
+      expect(dialog.getByRole('checkbox', { name: '同时举报这封信' }).getAttribute('aria-checked')).toBe('false');
+      press('取消');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(state.acts).toEqual([]);
+      expect(document.querySelector('[data-thread-open="s1"]')).not.toBeNull();
+    });
+
+    it('blocks alone where nothing is ticked, and blocks before it reports where it is', async () => {
+      await ask();
+      press('拉黑');
+      expect(await screen.findByText('已拉黑')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1']);
+      await waitFor(() => expect(where()).toBe(CLOSED));
+      cleanup();
+
+      state.acts = [];
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      press('拉黑并举报');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'report s1']);
+      await waitFor(() => expect(where()).toBe(CLOSED));
+    });
+
+    it('says that only the report did not get through, and then tries only the report again', async () => {
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      // An answer that got lost counts as not sent.
+      state.refuse = [answer({}), answer({ error: 'later' }, 503), new Response('bad gateway', { status: 502 })];
+      press('拉黑并举报');
+      expect(await screen.findByText('已经拉黑了，举报没有发出去。')).toBeTruthy();
+      press('再试一次');
+      await waitFor(() => expect(state.acts).toEqual(['block s1', 'report s1', 'report s1']));
+      await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: '再试一次' })).toHaveProperty('disabled', false));
+      expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s1');
+      press('再试一次');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'report s1', 'report s1', 'report s1']);
+      await waitFor(() => expect(where()).toBe(CLOSED));
+    });
+
+    it('offers no other try once the reports of today are used up', async () => {
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      state.refuse = [answer({}), answer({ error: 'limit', retry_after: 3600 }, 409)];
+      press('拉黑并举报');
+      expect(await screen.findByText('今天举报的次数用完了，举报没有发出去。')).toBeTruthy();
+      expect(screen.getByText('已经拉黑了。')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: '再试一次' })).toBeNull();
+      fireEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: '关闭' })[0]);
+      await waitFor(() => expect(where()).toBe(CLOSED));
+      expect(state.acts).toEqual(['block s1', 'report s1']);
+    });
+
+    it('reports nothing where the block failed, and does not block twice where only its answer was lost', async () => {
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      state.refuse = [answer({ error: 'later' }, 503)];
+      press('拉黑并举报');
+      expect(await screen.findByText('没有拉黑，再试一次。')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1']);
+
+      state.refuse = [new Response('bad gateway', { status: 502 })];
+      byNow({ box: 'junk', reason: 'blocked', blockable: false }, 's1');
+      press('拉黑并举报');
+      // The thread, read again, lies in Junk: he is blocked.
+      await waitFor(() => expect(state.acts).toEqual(['block s1', 'block s1']));
+      await waitFor(() => expect(within(screen.getByRole('dialog')).queryByRole('alert')).toBeNull());
+      await waitFor(() => expect(document.querySelector('[data-thread-act="block"]')).toBeNull());
+      press('拉黑并举报');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'block s1', 'report s1']);
+    });
+
+    it('does what was ticked when he pressed: the box is shut while it runs', async () => {
+      const dialog = await ask();
+      const box = dialog.getByRole('checkbox') as HTMLButtonElement;
+      fireEvent.click(box);
+      const report = held();
+      state.refuse = [answer({}), report.response];
+      press('拉黑并举报');
+      await waitFor(() => expect(state.acts).toEqual(['block s1', 'report s1']));
+      fireEvent.click(box);
+      expect(box.getAttribute('aria-checked')).toBe('true');
+      await report.give(answer({ error: 'later' }, 503));
+      press('再试一次');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'report s1', 'report s1']);
+    });
+
+    it('blocks and reports the letter he was asked about, whatever comes under the open question', async () => {
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      byNow({}, 's1', 's9');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await element('[data-letter="s9"]');
+      press('拉黑并举报');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'report s1']);
+    });
+
+    it('does not take him for blocked because somebody else in the thread is', async () => {
+      await ask();
+      byNow({ box: 'junk', reason: 'blocked', who: { ...STRANGER, address: 'other@elsewhere' }, blockable: false }, 's1');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(document.querySelector('[data-thread-act="block"]')).toBeNull());
+      press('拉黑');
+      await waitFor(() => expect(state.acts).toEqual(['block s1']));
+    });
+
+    it('tells him what did not get through, also when he has left the letter meanwhile', async () => {
+      await ask();
+      const block = held();
+      state.refuse = [block.response];
+      press('拉黑');
+      await waitFor(() => expect(state.acts).toEqual(['block s1']));
+      systemBack();
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      await block.give(answer({ error: 'later' }, 503));
+      expect(await screen.findByText('没有拉黑，再试一次。')).toBeTruthy();
+      cleanup();
+
+      state.acts = [];
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      const report = held();
+      state.refuse = [answer({}), report.response];
+      press('拉黑并举报');
+      await waitFor(() => expect(state.acts).toEqual(['block s1', 'report s1']));
+      systemBack();
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      await report.give(answer({ error: 'later' }, 503));
+      expect(await screen.findByText('已经拉黑了，举报没有发出去。')).toBeTruthy();
+      // He is where he went: nothing takes him another step back.
+      expect(where()).toBe(CLOSED);
+    });
+
+    it.each([['phone', false], ['window', true]])('leaves the letter he has opened meanwhile open when a slow block is through (%s)', async (_, wide) => {
+      desktop.is = wide;
+      state.pages['box=strangers'] = {
+        threads: [row('s1', { box: 'strangers', reason: 'avibe', who: STRANGER }), row('s2', { box: 'strangers', reason: 'outside', who: BULK })], more: false,
+      };
+      open('/contacts?view=mail&tab=strangers');
+      fireEvent.click(await threadRow('s1'));
+      await element('[data-thread-open="s1"]');
+      fireEvent.click(await screen.findByRole('button', { name: '拉黑' }));
+      await screen.findByRole('dialog');
+      const block = held();
+      state.refuse = [block.response];
+      press('拉黑');
+      await waitFor(() => expect(state.acts).toEqual(['block s1']));
+      systemBack();
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      fireEvent.click(await threadRow('s2'));
+      await element('[data-thread-open="s2"]');
+      await block.give(answer({}));
+      expect(await screen.findByText('已拉黑')).toBeTruthy();
+      expect(where()).toBe(`${CLOSED}&open=s2`);
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+    });
+
+    it('asks nothing of a stranger at another Avibe before Contacts are read', async () => {
+      const contacts = held();
+      state.contacts = contacts.response;
+      state.pages['box=strangers'] = { threads: [row('s1', { box: 'strangers', reason: 'avibe', who: { ...STRANGER, address: 'qa@harbor' } })], more: false };
+      open('/contacts?view=mail&tab=strangers&open=s1');
+      await element('[data-thread-open="s1"]');
+      expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
+      await contacts.give(answer({ cannot_check: false, friends: [friend], proposals: [], sent: [], blocked: [] }));
+      fireEvent.click(await screen.findByRole('button', { name: '拉黑' }));
+      expect(within(await screen.findByRole('dialog')).getByText('拉黑 qa@harbor？')).toBeTruthy();
+    });
+
+    it('names what is blocked: the address, or the whole Avibe where nobody else of it stands in Contacts', async () => {
+      expect((await ask({ ...STRANGER, name: '小王' })).getByText('拉黑 acme 这台 Avibe？')).toBeTruthy();
+      cleanup();
+      // wang@harbor is in Contacts and stays.
+      expect((await ask({ ...STRANGER, address: 'qa@harbor' })).getByText('拉黑 qa@harbor？')).toBeTruthy();
+      cleanup();
+      expect((await ask({ ...BULK, name: '小王' }, 'outside')).getByText('拉黑 x@bulk.example？')).toBeTruthy();
+    });
   });
 
   it('keeps an explicitly folded newest letter folded when a newer letter arrives on refresh', async () => {

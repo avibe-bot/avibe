@@ -355,10 +355,10 @@ describe('waitsModel list row formatting', () => {
       { group: 'problem', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
     );
     expect(deleted.owner.deleted).toBe(true);
-    expect(deleted.owner.label).toBe('会话已删除');
+    expect(deleted.owner.label).toBe('对话已删除');
     expect(deleted.owner.linkTo).toBeNull();
     expect(deleted.problem).toBe(true);
-    expect(deleted.subtitle).toBe('已暂停 · 会话已删除');
+    expect(deleted.subtitle).toBe('已暂停 · 对话已删除');
   });
 
   it('mergeWaitsPages appends new rows and deduplicates moved rows in place with newer words', () => {
@@ -550,9 +550,9 @@ describe('waitsModel opened item formatting', () => {
     expect(vm.why?.summary).toBe('最近一次运行失败。连续失败 2 次。最近退出码 1。');
     expect(vm.why?.technicalDetails).toBe('HTTP 503 upstream');
 
-    const boundSession = vm.more.find((f) => f.label === '关联会话');
+    const boundSession = vm.more.find((f) => f.label === '关联对话');
     expect(boundSession).toEqual({
-      label: '关联会话',
+      label: '关联对话',
       value: '发布通道会话',
       linkTo: '/chat/ses_deploy_target',
     });
@@ -652,7 +652,7 @@ describe('waitsModel opened item formatting', () => {
       { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tEn, now: NOW },
     );
     expect(orphanTask.why?.summary).toContain('no longer available');
-    expect(orphanTask.owner.label).toBe('Session deleted');
+    expect(orphanTask.owner.label).toBe('Conversation deleted');
     expect(orphanTask.owner.linkTo).toBeNull();
     expect(orphanTask.resumeBlocked).toBe(true);
     expect(orphanTask.canRunNow).toBe(false);

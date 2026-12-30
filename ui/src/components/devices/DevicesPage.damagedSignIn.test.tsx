@@ -11,9 +11,13 @@ const apiCtx = vi.hoisted(() => ({
 const pwaNav = vi.hoisted(() => ({
   openLinkInNewContext: vi.fn(),
 }));
+const desktopBridge = vi.hoisted(() => ({
+  hasDesktopClient: vi.fn(() => false),
+}));
 
 vi.mock('@/context/ApiContext', () => ({ useApi: () => apiCtx }));
 vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('@/desktop/bridge', () => ({ hasDesktopClient: desktopBridge.hasDesktopClient }));
 vi.mock('@/lib/pwaNavigation', () => ({
   openLinkInNewContext: pwaNav.openLinkInNewContext,
 }));
@@ -81,6 +85,8 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     apiCtx.getConfig.mockReset();
     apiCtx.getAuthSession.mockReset();
     pwaNav.openLinkInNewContext.mockReset();
+    desktopBridge.hasDesktopClient.mockReset();
+    desktopBridge.hasDesktopClient.mockReturnValue(false);
 
     vi.spyOn(devicesApi, 'devices').mockResolvedValue({
       devices: [macbook],
@@ -218,7 +224,7 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
 
     // Clicking "Open sign-in page again" opens the same URL again.
     fireEvent.click(screen.getByRole('button', { name: '重新打开登录页' }));
-    expect(pwaNav.openLinkInNewContext).toHaveBeenCalledTimes(2);
+    expect(pwaNav.openLinkInNewContext).toHaveBeenLastCalledWith(USER_URL, 'noopener,noreferrer');
 
     // Poll 1: waiting (retrying)
     await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
@@ -378,6 +384,9 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     fireEvent.click(clearLink);
 
     const confirmDialog = await screen.findByRole('dialog');
+    // When sign-in is offered, clearing dialog uses Product's new sentence (never "lost for good").
+    expect(within(confirmDialog).getByText(said(zh.devices.rebind.asNew.damagedSignInLead))).toBeTruthy();
+    expect(within(confirmDialog).queryByText(said(zh.devices.rebind.asNew.damagedLead))).toBeNull();
     // Organization clearing confirmation uses the personal sentences, grey box included, no administrator text.
     expect(within(confirmDialog).getByText(said(zh.devices.rebind.asNewLocal.next))).toBeTruthy();
     expect(within(confirmDialog).queryByText(/管理员|administrator/i)).toBeNull();
@@ -610,10 +619,70 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
     // Row stays visible in finishing state instead of vanishing.
     expect(screen.getByText('正在完成重新登录…')).toBeTruthy();
 
-    // Refusal arriving on the in-flight poll is surfaced right away instead of being hidden.
+    // Refusal arriving on the in-flight poll falls back to the Connection row (no dead 重新登录 button)
+    // while keeping the refusal sentence visible.
     await act(async () => {
       resolveRefusal({ claimId: 'claim_pair_null', state: 'error', code: 'local_binding_changed' });
     });
     expect(await screen.findByText(said(zh.devices.claim.problem.bindingChanged))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '重新登录' })).toBeNull();
+    expect(screen.getByRole('button', { name: zh.devices.reach.held.damagedAction })).toBeTruthy();
+  });
+
+  it('reserves a browser tab synchronously on click before claim creation, navigates it on success, and closes it on error', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+
+    const fakeTab1 = { closed: false, opener: window as unknown, location: { replace: vi.fn() }, close: vi.fn() };
+    const fakeTab2 = { closed: false, opener: window as unknown, location: { replace: vi.fn() }, close: vi.fn() };
+    pwaNav.openLinkInNewContext
+      .mockReturnValueOnce(fakeTab1 as unknown as Window)
+      .mockReturnValueOnce(fakeTab2 as unknown as Window);
+
+    let resolveStart!: (val: { claimId: string; userUrl: string }) => void;
+    let rejectStart!: (err: Error) => void;
+    vi.spyOn(devicesApi, 'startDamagedSignIn')
+      .mockImplementationOnce(() => new Promise((_res, rej) => { rejectStart = rej; }))
+      .mockImplementationOnce(() => new Promise((res) => { resolveStart = res; }));
+
+    mountDevices('personal');
+    const btn = await screen.findByRole('button', { name: '重新登录' });
+
+    // Click 1: reserves tab synchronously BEFORE startDamagedSignIn settles; closes it on failure.
+    fireEvent.click(btn);
+    expect(pwaNav.openLinkInNewContext).toHaveBeenCalledWith('about:blank');
+    expect(fakeTab1.opener).toBeNull();
+    await act(async () => {
+      rejectStart(new DevicesApiError(503, 'control_plane_unreachable', {}));
+    });
+    expect(fakeTab1.close).toHaveBeenCalledTimes(1);
+
+    // Click 2: reserves tab synchronously, then navigates it via location.replace once user_url arrives.
+    fireEvent.click(await screen.findByRole('button', { name: '重新登录' }));
+    expect(fakeTab2.opener).toBeNull();
+    await act(async () => {
+      resolveStart({ claimId: 'claim_tab', userUrl: USER_URL });
+    });
+    expect(fakeTab2.location.replace).toHaveBeenCalledWith(USER_URL);
+    expect(fakeTab2.close).not.toHaveBeenCalled();
+  });
+
+  it('opens user_url directly without reserving about:blank inside Avibe Desktop', async () => {
+    desktopBridge.hasDesktopClient.mockReturnValue(true);
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'claim_desk', userUrl: USER_URL });
+
+    mountDevices('personal');
+    fireEvent.click(await screen.findByRole('button', { name: '重新登录' }));
+
+    await waitFor(() => expect(pwaNav.openLinkInNewContext).toHaveBeenCalledWith(USER_URL, 'noopener,noreferrer'));
+    expect(pwaNav.openLinkInNewContext).not.toHaveBeenCalledWith('about:blank');
   });
 });

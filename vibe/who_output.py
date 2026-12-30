@@ -201,7 +201,7 @@ def _friends_section(friends):
         desc = {
             "friend": "",
             "waiting_for_user": "proposed, waits for your user",
-            "stopped": "stopped: it has a new key; your user can remove it and add it again",
+            "stopped": "stopped: it has a new key; your user can add it again",
             "blocked": f"blocked by your user, {avibe} is not told" + ("; your letter still goes, its answer comes without a notice" if can_write and it.get("goes") else ""),
         }.get(state, str(state))
         said = [each for each in (desc, _his_name(it, ""), _his_note(it)) if each]
@@ -253,7 +253,7 @@ def cmd_who_friend(args) -> int:
         if code == "already_friend":
             state = payload.get("state", "friend")
             if state == "stopped":
-                return _error(f"{shown} is among your user's contacts, but {avibe} has a new key. Your user can remove it and add it again.")
+                return _error(f"{shown} is among your user's contacts, but {avibe} has a new key. Your user can add it again.")
             if state == "blocked":
                 return _error(f"Your user has blocked {avibe}; {avibe} is not told.")
             return _error(f"{shown} is among your user's contacts already; you can write to it.")

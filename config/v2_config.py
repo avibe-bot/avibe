@@ -34,6 +34,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from config import paths
 from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
+from config.json_time import parse_iso_datetime
 from config.model_hub_archive import SetAsideSource, SourceArchive
 from config.model_hub_snapshot import ModelHubSnapshotNode
 from config.platform_registry import (
@@ -1743,7 +1744,7 @@ def is_model_hub_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
     return source.get(MODEL_HUB_ENABLED_ENV, "1").strip().lower() in {"1", "true", "yes", "on"}
 
 
-HubSupplyBlock = Literal["hub_disabled", "gateway_off", "no_source"]
+HubSupplyBlock = Literal["hub_disabled", "gateway_off", "no_source", "set_aside"]
 
 
 def hub_supply_block(backend: str, hub: Optional["ModelHubConfig"]) -> Optional[HubSupplyBlock]:
@@ -1751,8 +1752,9 @@ def hub_supply_block(backend: str, hub: Optional["ModelHubConfig"]) -> Optional[
 
     A backend without its own CLI gets every model through the Hub, so the operator's
     Model Hub switch (``VIBE_MODEL_HUB_ENABLED``) leaves it none, and so does a Hub with no
-    source that may supply it. Any backend the Hub supplies has none while the user has
-    turned the gateway off in Models. Without a Hub config only the switch can be read.
+    source that may supply it (or only set-aside sources from another version). Any backend
+    the Hub supplies has none while the user has turned the gateway off in Models. Without
+    a Hub config only the switch can be read.
     """
 
     if backend not in MODEL_HUB_BACKENDS:
@@ -1766,7 +1768,7 @@ def hub_supply_block(backend: str, hub: Optional["ModelHubConfig"]) -> Optional[
     if backend not in NATIVE_CLI_BACKENDS and not any(
         hub.source_eligible_for_backend(source, backend) for source in hub.sources
     ):
-        return "no_source"
+        return "set_aside" if hub.set_aside_sources else "no_source"
     return None
 
 
@@ -2612,7 +2614,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
                 value = raw.get(key)
                 if isinstance(value, str):
                     try:
-                        instant = datetime.fromisoformat(value)
+                        instant = parse_iso_datetime(value)
                     except ValueError:
                         continue
                     if instant.tzinfo is not None:

@@ -43,6 +43,13 @@ const project = {
   default_agent: null,
 };
 
+const topicListOf = (projects: unknown[]) => ({
+  projects,
+  root: { rows: [], total: 0, next: null, unread: 0 },
+  open: {},
+  unread_projects: {},
+});
+
 const route = (over: Partial<ProjectDefaultAgent> = {}): ProjectDefaultAgent => ({
   agent_backend: null,
   agent_id: 'agt_claude',
@@ -63,7 +70,7 @@ const conflict = () =>
 type UpdateCall = { projectId: string; payload: Record<string, unknown> };
 
 type FakeApi = {
-  getWorkbenchProjectsBootstrap?: (params?: { cache?: boolean }) => Promise<unknown>;
+  readTopicList?: () => Promise<unknown>;
   updateProject?: (projectId: string, payload: Record<string, unknown>) => Promise<unknown>;
   connectWorkbenchEvents: (handlers: WorkbenchEventHandlers) => () => void;
 };
@@ -137,7 +144,7 @@ describe('project default Agent route', () => {
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({ projects: [project], sessions: {} }),
+      readTopicList: vi.fn().mockResolvedValue(topicListOf([project])),
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -196,7 +203,7 @@ describe('project default Agent route', () => {
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({ projects: [project], sessions: {} }),
+      readTopicList: vi.fn().mockResolvedValue(topicListOf([project])),
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -245,7 +252,7 @@ describe('project default Agent route', () => {
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({ projects: [project], sessions: {} }),
+      readTopicList: vi.fn().mockResolvedValue(topicListOf([project])),
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -277,14 +284,14 @@ describe('project default Agent route', () => {
   it('reverts a partly committed burst to what the server took, not to where the burst started', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const stuck = deferred<unknown>();
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [{ ...project, default_agent: route() }], sessions: {} })
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([{ ...project, default_agent: route() }]))
       // Left unanswered on purpose: the local revert is the only thing acting.
       .mockReturnValueOnce(stuck.promise);
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -335,13 +342,13 @@ describe('project default Agent route', () => {
 
   it('sends the pick waiting behind a rejected write, because a project route stands on its own', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [project], sessions: {} })
-      .mockResolvedValueOnce({ projects: [project], sessions: {} });
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([project]))
+      .mockResolvedValueOnce(topicListOf([project]));
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -370,7 +377,7 @@ describe('project default Agent route', () => {
     expect(calls).toHaveLength(2);
     expect(calls[1].payload).toMatchObject({ expected_agent_id: null, model: 'opus' });
     // The burst is still going, so nothing has been rolled back and nothing re-read.
-    expect(getWorkbenchProjectsBootstrap).toHaveBeenCalledTimes(1);
+    expect(readTopicList).toHaveBeenCalledTimes(1);
     expect(tree()!.isSavingDefaultAgent(project.id)).toBe(true);
 
     await act(async () => {
@@ -380,7 +387,7 @@ describe('project default Agent route', () => {
 
     // It landed, so the burst ends committed: the cache shows what the server took
     // and there is nothing to revert to.
-    expect(getWorkbenchProjectsBootstrap).toHaveBeenCalledTimes(1);
+    expect(readTopicList).toHaveBeenCalledTimes(1);
     expect(tree()!.projects?.[0].default_agent).toMatchObject({ agent_backend: 'claude', model: 'opus' });
     expect(tree()!.isSavingDefaultAgent(project.id)).toBe(false);
   });
@@ -391,13 +398,13 @@ describe('project default Agent route', () => {
     // Another surface moved the route since our last read — which is what makes our
     // token stale, and what only a re-read can report.
     const moved = { ...project, default_agent: route({ agent_id: 'agt_codex', agent_name: 'codex', agent_variant: 'codex' }) };
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [stored], sessions: {} })
-      .mockResolvedValueOnce({ projects: [moved], sessions: {} });
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([stored]))
+      .mockResolvedValueOnce(topicListOf([moved]));
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -426,7 +433,7 @@ describe('project default Agent route', () => {
     // adopt the conflict's current agent and retry: that would overwrite whoever
     // moved the route with a pick made before the user could know about it.
     expect(calls).toHaveLength(1);
-    expect(getWorkbenchProjectsBootstrap).toHaveBeenNthCalledWith(2, { cache: false });
+    expect(readTopicList).toHaveBeenCalledTimes(2);
     expect(tree()!.projects?.[0].default_agent).toEqual(moved.default_agent);
     expect(tree()!.isSavingDefaultAgent(project.id)).toBe(false);
   });
@@ -435,13 +442,13 @@ describe('project default Agent route', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const stored = { ...project, default_agent: route() };
     const moved = { ...project, default_agent: route({ agent_id: 'agt_codex', agent_name: 'codex', agent_variant: 'codex' }) };
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [stored], sessions: {} })
-      .mockResolvedValueOnce({ projects: [moved], sessions: {} });
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([stored]))
+      .mockResolvedValueOnce(topicListOf([moved]));
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -482,7 +489,7 @@ describe('project default Agent route', () => {
     });
     await settle();
     // Committed on the send that ended the burst, and no second rollback read.
-    expect(getWorkbenchProjectsBootstrap).toHaveBeenCalledTimes(2);
+    expect(readTopicList).toHaveBeenCalledTimes(2);
     expect(tree()!.projects?.[0].default_agent).toMatchObject({ agent_backend: 'codex', model: 'haiku' });
     expect(tree()!.isSavingDefaultAgent(project.id)).toBe(false);
   });
@@ -491,17 +498,17 @@ describe('project default Agent route', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const stored = { ...project, default_agent: route() };
     const moved = { ...project, default_agent: route({ agent_id: 'agt_codex', agent_name: 'codex', agent_variant: 'codex' }) };
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [stored], sessions: {} })
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([stored]))
       // The read that would answer the conflict fails, so nothing has replaced the
       // confirmation the server contradicted. This is the state that separates the
       // rule from the writer's admission of a WAITING patch: the burst is over.
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ projects: [moved], sessions: {} });
+      .mockResolvedValueOnce(topicListOf([moved]));
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -546,13 +553,13 @@ describe('project default Agent route', () => {
 
   it('reverts the whole burst when the pick that stood alone is refused too', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [project], sessions: {} })
-      .mockResolvedValueOnce({ projects: [project], sessions: {} });
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([project]))
+      .mockResolvedValueOnce(topicListOf([project]));
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -582,7 +589,7 @@ describe('project default Agent route', () => {
     // settles ONCE, on the outcome of the send that ended it, and reverts to the
     // last route the server confirmed — which is still no route at all.
     expect(tree()!.projects?.[0].default_agent).toBeNull();
-    expect(getWorkbenchProjectsBootstrap).toHaveBeenNthCalledWith(2, { cache: false });
+    expect(readTopicList).toHaveBeenCalledTimes(2);
     expect(tree()!.isSavingDefaultAgent(project.id)).toBe(false);
 
     // And the extra request has not poisoned the next pick's token.
@@ -597,7 +604,7 @@ describe('project default Agent route', () => {
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({ projects: [project], sessions: {} }),
+      readTopicList: vi.fn().mockResolvedValue(topicListOf([project])),
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -646,13 +653,13 @@ describe('project default Agent route', () => {
       ...project,
       default_agent: route({ agent_id: 'agt_codex', agent_name: 'codex', agent_variant: 'codex' }),
     };
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [project], sessions: {} })
-      .mockResolvedValueOnce({ projects: [serverTruth], sessions: {} });
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([project]))
+      .mockResolvedValueOnce(topicListOf([serverTruth]));
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -672,7 +679,7 @@ describe('project default Agent route', () => {
 
     // The pick lived only in this cache, so the rollback is a re-read — which
     // here reveals the route another surface had set meanwhile.
-    expect(getWorkbenchProjectsBootstrap).toHaveBeenNthCalledWith(2, { cache: false });
+    expect(readTopicList).toHaveBeenCalledTimes(2);
     expect(tree()!.projects?.[0].default_agent).toEqual(serverTruth.default_agent);
     expect(tree()!.isSavingDefaultAgent(project.id)).toBe(false);
 
@@ -688,15 +695,15 @@ describe('project default Agent route', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const other = { ...project, id: 'proj_b', scope_id: 'scope_b', display_name: 'Project B' };
     const otherSaved = { ...other, default_agent: route({ model: 'sonnet' }) };
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [project, other], sessions: {} })
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([project, other]))
       // The rollback re-read is a whole-tree read: by then the server HAS taken
       // Project B's write, so its row comes back with B's route, not the pre-pick one.
-      .mockResolvedValueOnce({ projects: [{ ...project, default_agent: null }, otherSaved], sessions: {} });
+      .mockResolvedValueOnce(topicListOf([{ ...project, default_agent: null }, otherSaved]));
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -719,7 +726,7 @@ describe('project default Agent route', () => {
     await settle();
     // B settles on its own: no rollback read, and no waiting on A.
     expect(tree()!.isSavingDefaultAgent(other.id)).toBe(false);
-    expect(getWorkbenchProjectsBootstrap).toHaveBeenCalledTimes(1);
+    expect(readTopicList).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       gates[0].reject(new Error('boom'));
@@ -751,10 +758,7 @@ describe('project default Agent route', () => {
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
-        projects: [{ ...project, default_agent: route() }],
-        sessions: {},
-      }),
+      readTopicList: vi.fn().mockResolvedValue(topicListOf([{ ...project, default_agent: route() }])),
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -781,14 +785,14 @@ describe('project default Agent route', () => {
   it('keeps a projects read that was already in flight from undoing the pick', async () => {
     const stale = deferred<unknown>();
     const neverSettles = deferred<unknown>();
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [project], sessions: {} })
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([project]))
       .mockReturnValueOnce(stale.promise)
       .mockReturnValueOnce(neverSettles.promise);
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -803,7 +807,7 @@ describe('project default Agent route', () => {
     });
 
     await act(async () => {
-      stale.resolve({ projects: [project], sessions: {} });
+      stale.resolve(topicListOf([project]));
       await stale.promise;
     });
 
@@ -813,17 +817,14 @@ describe('project default Agent route', () => {
 
   it('keeps a read that starts after the pick from undoing it, while still installing the rest of that snapshot', async () => {
     const later = deferred<unknown>();
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [project], sessions: {} })
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([project]))
       .mockReturnValueOnce(later.promise)
-      .mockResolvedValueOnce({
-        projects: [{ ...project, default_agent: route({ model: 'opus' }) }],
-        sessions: {},
-      });
+      .mockResolvedValueOnce(topicListOf([{ ...project, default_agent: route({ model: 'opus' }) }]));
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -840,10 +841,7 @@ describe('project default Agent route', () => {
       void tree()!.refreshProjects();
     });
     await act(async () => {
-      later.resolve({
-        projects: [{ ...project, display_name: 'Renamed elsewhere', default_agent: null }],
-        sessions: {},
-      });
+      later.resolve(topicListOf([{ ...project, display_name: 'Renamed elsewhere', default_agent: null }]));
       await later.promise;
     });
     await settle();
@@ -874,13 +872,13 @@ describe('project default Agent route', () => {
   it('reverts a rejected burst to the route it replaced, without waiting for a re-read', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const stuck = deferred<unknown>();
-    const getWorkbenchProjectsBootstrap = vi.fn()
-      .mockResolvedValueOnce({ projects: [{ ...project, default_agent: route() }], sessions: {} })
+    const readTopicList = vi.fn()
+      .mockResolvedValueOnce(topicListOf([{ ...project, default_agent: route() }]))
       .mockReturnValueOnce(stuck.promise);
     const calls: UpdateCall[] = [];
     const gates: Deferred<unknown>[] = [];
     apiRef.current = {
-      getWorkbenchProjectsBootstrap,
+      readTopicList,
       updateProject: gatedUpdateProject(calls, gates),
       connectWorkbenchEvents: connectWorkbenchEvents(),
     };
@@ -907,7 +905,7 @@ describe('project default Agent route', () => {
     expect(tree()!.isSavingDefaultAgent(project.id)).toBe(false);
     // Still asked, unawaited: a compare-and-set conflict means someone else moved
     // the route, and only a read can say to what.
-    expect(getWorkbenchProjectsBootstrap).toHaveBeenNthCalledWith(2, { cache: false });
+    expect(readTopicList).toHaveBeenCalledTimes(2);
 
     // The revert restores what the server CONFIRMED, so the next pick's token is
     // coherent with it even though that read has not answered.

@@ -41,7 +41,7 @@ export function OwnBookScene({ question }: { question?: OwnQuestionKind }) {
   const own: OwnListRowModel[] = [
     { key: 'own:ow_mini:main', title: pick('实验室伙伴', 'Lab Helper'), avibe: 'harbor-mini', line: pick('和歪比来往 · 3 小时前', 'Writes with Vibey · 3 hours ago') },
     { key: 'own:ow_mini:qa', title: 'qa', avibe: 'harbor-mini', line: pick('还没有来往', 'No letters yet') },
-    { key: 'own:ow_air:main', title: pick('随身伙伴', 'Pocket Helper'), avibe: 'studio-air', line: pick('它换了钥匙，信停了', 'It has another key, letters stopped'), tone: 'warning' },
+    { key: 'own:ow_air:main', title: pick('随身伙伴', 'Pocket Helper'), avibe: 'studio-air', line: pick('它换了钥匙，写给它的信停了', 'Its key changed; letters to it have stopped'), tone: 'warning' },
   ];
   const friends: FriendListRowModel[] = [
     { id: 'fr_harbor', title: pick('Harbor 的 QA', 'Harbor QA'), mono: false, aside: 'harbor', line: pick('和发布负责人来往 · 5 分钟前', 'Writes with Release lead · 5 minutes ago'), tone: 'default' },

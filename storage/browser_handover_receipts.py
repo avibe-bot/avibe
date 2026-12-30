@@ -1,13 +1,14 @@
 """Transfer browser custody at the durable accepted-input boundary."""
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import timezone
 from heapq import merge
 from itertools import chain, groupby
 import time
 
 from sqlalchemy import inspect, select
 
+from config.json_time import parse_iso_datetime
 from core import device_channel_release
 from storage import browser_handover_grants as grants, device_channel_registry as registry, message_deliveries as deliveries
 from storage.models import agent_sessions, browser_account_links, message_deliveries
@@ -18,7 +19,7 @@ def qualifying_reply(db, row, *, started_at, account_subject, owner_subject, ins
     if not isinstance(timestamp, str):
         return False
     try:
-        submitted = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        submitted = parse_iso_datetime(timestamp)
     except ValueError:
         return False
     if submitted.tzinfo is None or submitted < started_at:
@@ -109,7 +110,7 @@ def _second_rows(db, candidates, rows):
 
 def _first_wait_receipt(db, grant, owner):
     """Use the existing session/state/time index, including already-ended Turns."""
-    start = datetime.fromisoformat(grant["wait_started_at"])
+    start = parse_iso_datetime(grant["wait_started_at"])
     candidates = _wait_candidates(grant["session_id"], start)
     with (
         db.execute(candidates) as result,
@@ -157,8 +158,8 @@ def _settle_wait(db, grant, owner, turn):
                 and not stop_requested(db, target)):
             # Exact restart proof is the same exception used by settle_turn.
             # Advance the wait before considering a subsequent accepted reply.
-            cutoff = datetime.fromisoformat(target["terminal_at"].replace("Z", "+00:00"))
-            if cutoff > datetime.fromisoformat(grant["wait_started_at"]) and grants.transfer(db, grant, target["id"]):
+            cutoff = parse_iso_datetime(target["terminal_at"])
+            if cutoff > parse_iso_datetime(grant["wait_started_at"]) and grants.transfer(db, grant, target["id"]):
                 transferred = grants.find(db, hold_id=grant["id"])
                 if grants.change(db, transferred, wait_started_at=target["terminal_at"]):
                     grant = grants.find(db, hold_id=grant["id"])

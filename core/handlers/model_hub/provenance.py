@@ -22,6 +22,7 @@ from typing import Any, Callable, Final, Iterable, Literal, Mapping, Optional
 from core.read_attribution import count_logical, track_read_op
 from core.agent_core.ai.errors import redact_provider_text
 from config.json_time import utc_now_iso as _utc_now_iso
+from config.model_hub_archive import SetAsideSource
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig
 from modules.agents.catalog import display_name_for_backend
 from core.os_errors import format_os_errno
@@ -359,6 +360,15 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
         copy_keys=(("interrupted", "modelHub.launch.route_unconfigured"),),
         holds_input=True,
     ),
+    "turn.no_candidate.set_aside": TurnOutcomeRenderingRule(
+        outcome="no_candidate",
+        discriminator="route_set_aside",
+        copy_keys=(
+            ("interrupted", "modelHub.launch.route_set_aside"),
+            ("interrupted_many", "modelHub.launch.route_set_aside_many"),
+        ),
+        holds_input=True,
+    ),
     "turn.no_candidate.unlisted": TurnOutcomeRenderingRule(
         outcome="no_candidate",
         discriminator="model_unlisted",
@@ -562,6 +572,8 @@ def _turn_outcome_variant(
     ):
         return "waiting_without_retry"
     blockers = projection.supply_facts.blockers if projection.supply_facts is not None else ()
+    if "interrupted_many" in copy_keys and len(blockers) > 1:
+        return "interrupted_many"
     if "unreadable" in copy_keys and {blocker.reason for blocker in blockers} == {"credential_unreadable"}:
         return "unreadable"
     if (
@@ -692,6 +704,8 @@ def no_candidate_decision(
     an id is the list's answer rather than a Route the user can configure.
     """
 
+    if getattr(resolution, "route_reason", None) == "set_aside":
+        return "turn.no_candidate.set_aside"
     if not resolution.route_unconfigured:
         return "turn.no_candidate.blocked"
     requested = resolution.requested_model
@@ -776,6 +790,7 @@ def supply_interruption_reason(
     structural_reason = resolution.structural_blocker_reason
     if structural_reason in {
         "route_unconfigured",
+        "set_aside",
         "source_missing",
         "model_unsupported",
         "native_cli_unavailable",
@@ -817,6 +832,23 @@ def supply_blocker_reason(inspection: ExactHopInspection) -> str | None:
     return reason if reason in EVENT_REASON_AUTHORITY else None
 
 
+def _set_aside_route_sources(
+    config: ModelHubConfig,
+    resolution: ModelHubTurnResolution,
+) -> tuple[SetAsideSource, ...]:
+    """The set-aside Sources that left this route without live hops, in route order."""
+
+    by_id = {source.id: source for source in config.set_aside_sources if source.id}
+    manual_override = getattr(resolution, "manual_override", None)
+    if manual_override is not None and manual_override.set_aside_ids:
+        ids = tuple(dict.fromkeys(manual_override.set_aside_ids))
+    elif config.set_aside_orders.get(resolution.backend):
+        ids = tuple(dict.fromkeys(config.set_aside_orders[resolution.backend]))
+    else:
+        return tuple(config.set_aside_sources)
+    return tuple(by_id.get(source_id, SetAsideSource(id=source_id, display_name=None)) for source_id in ids)
+
+
 def turn_supply_facts(
     config: ModelHubConfig,
     resolution: ModelHubTurnResolution,
@@ -833,6 +865,15 @@ def turn_supply_facts(
         if hop.temporary_blocker and not hop.runnable
     )
     blockers: list[TurnSupplyBlocker] = []
+    if getattr(resolution, "route_reason", None) == "set_aside":
+        for entry in _set_aside_route_sources(config, resolution):
+            # No live detail page exists for a set-aside Source, so source_id stays empty.
+            blockers.append(
+                TurnSupplyBlocker(
+                    source=(entry.display_name or "").strip(),
+                    reason="set_aside",
+                )
+            )
     for inspection in resolution.inspected_hops:
         if inspection.runnable:
             continue
@@ -975,6 +1016,10 @@ def render_turn_outcome_copy(
         if copy.key == "modelHub.launch.credential_unreadable":
             params["source"] = i18n_t("modelHub.blockerJoiner", language).join(dict.fromkeys(blocker.source for blocker in blockers))
             params["detail"] = i18n_t("modelHub.errors.credential_storage_unreadable", language)
+        elif copy.key in {"modelHub.launch.route_set_aside", "modelHub.launch.route_set_aside_many"}:
+            unnamed = i18n_t("modelHub.unnamedProvider", language)
+            names = [blocker.source or unnamed for blocker in blockers if isinstance(blocker, TurnSupplyBlocker)] or [unnamed]
+            params["source"] = i18n_t("modelHub.hostedTools.listSeparator", language).join(names)
     if params.get("backend"):
         params["backend"] = display_name_for_backend(params["backend"])
     text = i18n_t(copy.key, language, **params)
@@ -3405,7 +3450,9 @@ class TurnCorrelationRegistry:
             )
             if decision.action == "fallback" and decision.reason is not None:
                 if decision.reason == "model_unavailable" and "upstream_error_code" not in detail:
-                    observed = next((code for code in machine_error_codes(outcome) if code in MODEL_UNAVAILABLE_CODES), None)
+                    codes = machine_error_codes(outcome)
+                    observed = next((code for code in codes if code in MODEL_UNAVAILABLE_CODES), None) or next(
+                        (code for code in codes if code in UPSTREAM_MACHINE_ERROR_CODES), None)
                     if observed:
                         detail["upstream_error_code"] = observed
                 trace.failed_attempts.append(

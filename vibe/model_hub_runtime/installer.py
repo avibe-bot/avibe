@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.resources as package_resources
 import json
@@ -7,13 +8,14 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import threading
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import IO, Any, Callable
 
 from config import paths
 from core import managed_runtime
@@ -408,6 +410,37 @@ class EngineRuntimeManager(ManagedRuntimeManager):
         elif result.get("ok"):
             raise JournalError("engine_stage_not_recorded")
         return result
+
+    def packaged_archive_is_here(self) -> bool:
+        """Whether this package's own engine can be installed without a net."""
+        fetcher = _EngineFetcher(runtime_dir=self.runtime_dir, offline=True, raw=self.bundled_manifest_bytes())
+        manifest = fetcher._load_manifest(allow_network=False)
+        archive = fetcher._manifest_archive_for_platform(manifest) if manifest else None
+        return archive is not None and fetcher._resolve_manifest_archive(archive) is not None
+
+    def fetch_packaged_archive(self) -> str:
+        """Put the archive of this package's own engine on the disk while an older Avibe still runs.
+
+        The first start then installs it without a net. What is installed and what is selected stays with
+        the running service, and its installer lock stays free: its conversations need it.
+        """
+        from core.model_hub_engine_manifest import release_revision
+
+        if not self.lifecycle_enabled:
+            return "manifest_override"
+        fetcher = _EngineFetcher(runtime_dir=self.runtime_dir, offline=self.offline, raw=self.bundled_manifest_bytes())
+        manifest = fetcher._load_manifest(allow_network=False)
+        archive = fetcher._manifest_archive_for_platform(manifest) if manifest else None
+        if manifest is None or archive is None:
+            return fetcher._install_reason or "engine_manifest_invalid"
+        if self._existing_bundled_install(manifest, archive) is not None:
+            return "installed"
+        active = self.required_generation()
+        if active is not None and active.origin == "channel" and (
+            release_revision(active.asset_release_tag) >= release_revision(manifest.payload.get("asset_release_tag"))
+        ):
+            return "newer_engine_runs"
+        return "ready" if fetcher._resolve_manifest_archive(archive) else str(fetcher._install_reason)
 
     def _current_install_dir(self, versions_dir: Path) -> Path | None:
         if not self.lifecycle_enabled:
@@ -988,6 +1021,26 @@ class EngineRuntimeManager(ManagedRuntimeManager):
         return f"v{match.group(1).lstrip('v')}"
 
 
+def fetch_packaged_engine(limit_seconds: float, log: IO[str]) -> str:
+    """``fetch_packaged_archive`` in a process of its own, which ends with the limit. What it says goes to ``log``."""
+    from vibe import runtime
+
+    code = "from vibe.model_hub_runtime.installer import EngineRuntimeManager as E; print('engine archive:', E().fetch_packaged_archive())"
+    command = [sys.executable, "-c", code]
+    try:
+        # A file, not a pipe: on Windows a pipe that somebody still holds would keep the caller past the limit.
+        done = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=limit_seconds,
+            cwd=Path(__file__).resolve().parents[2],  # This very package, not a `vibe` that lies in the caller's folder.
+            **runtime._owned_python_options(command, runtime.independent_process_env(None)), **isolated_subprocess_kwargs(console=False),
+        )
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            (paths.get_runtime_dir() / "model-hub" / "engine" / "downloads" / _EngineFetcher.PARTIAL).unlink()
+        return "timed out"
+    return "done" if done.returncode == 0 else f"failed with {done.returncode}"
+
+
 class _EngineStager(EngineRuntimeManager):
     """An immutable exact-manifest byte installer; it has no selection authority."""
 
@@ -1023,3 +1076,13 @@ class _EngineStager(EngineRuntimeManager):
     def _current_install_dir(self, versions_dir: Path) -> Path | None:
         # A legacy pointer must never introduce a staging or retention root.
         return None
+
+
+class _EngineFetcher(_EngineStager):
+    """Fetches beside the installer of a running service, so its partial file has a name of its own."""
+
+    PARTIAL = "packaged-engine.tmp"
+
+    def _archive_download_paths(self, archive: ManagedRuntimeArchive) -> tuple[Path, Path]:
+        cached, _partial = super()._archive_download_paths(archive)
+        return cached, cached.with_name(self.PARTIAL)

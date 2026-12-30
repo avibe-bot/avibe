@@ -148,6 +148,10 @@ def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = Fal
     stamp = _now().isoformat() if reason is not None else None
     if reason is not None:
         affected = affected.join(mail_numbers, mail_numbers.c.row_id == letters.c.id)
+    else:
+        from core.mail_enclosed import unfetched
+
+        affected = affected.where(~unfetched(letters.c))  # That it arrived after all says nothing of its files: that nobody fetched them is still to be told.
     mail_failures.reconcile(conn, affected, failed_at=stamp)
     state = "failed" if reason is not None else "taken" if taken else "accepted"
     # The seven days restart on a change of visible outcome, not on a refinement

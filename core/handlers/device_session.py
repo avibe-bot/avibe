@@ -12,8 +12,10 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from core import async_timeouts
 from core import surface_v1 as wire
 from core.bots import bot_from_agent, bot_session_id, bot_voice, voice_target_refusal
+from core.device_farewell import is_quiet_handoff
 from core.handlers.device_chat import identifier
 from core.handlers.device_idle import QuietHours, quiet_settings, resolve_quiet_hours
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
@@ -566,7 +568,7 @@ class DeviceSessions:
         explicit_recovery = words in {"read the previous result", "read it", "读一下之前的结果", "读一下"}
         if not text.strip() or explicit_recovery:
             remaining = None if deadline is None else max(0, deadline + 4 - time.time() - REPLY_MARGIN_SECONDS)
-            async with asyncio.timeout(remaining):
+            async with async_timeouts.timeout(remaining):
                 return await self.recover(peer, conversation, rid, emit, explicit=explicit_recovery)
         reply = direct_reply(words)
         if reply is None:
@@ -580,6 +582,9 @@ class DeviceSessions:
                 return {"request_id": rid, "outcome": "silent"}
             if state["state"] == "retired" or state["completed"]:
                 reply = self._copy("sessionNotFinished")
+            elif is_quiet_handoff(text):
+                # The original words are already admitted; only omit the acknowledgment.
+                return {"request_id": rid, "outcome": "silent"}
             else:
                 name = " ".join(conversation.display_name.split())
                 reply = self._copy("sessionHandoff", name=name)

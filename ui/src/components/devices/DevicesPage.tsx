@@ -526,18 +526,19 @@ export function DevicesPage() {
     if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
     const organization = instanceKind === 'organization';
-    // Keep showing the sign-in row while a sign-in claim is running (or surfacing its refusal),
-    // even if a concurrent overview refresh returns next_action: null during pairing.
-    const showDamagedSignIn = damaged && (
-      damagedCanSignIn || damagedSignIn.view.phase !== 'idle' || Boolean(damagedSignIn.view.refusal)
-    );
+    // Show the sign-in row only while sign-in is offered or a claim is actively running. If the
+    // overview stops offering sign-in after a refusal, fall back to the Connection row with the
+    // refusal sentence kept — never leave a ready-looking sign-in button that does nothing.
+    const showDamagedSignIn = damaged && (damagedCanSignIn || damagedSignIn.view.phase !== 'idle');
     const damagedSignInProp = showDamagedSignIn
       ? (damagedResetBusy ? { ...damagedSignIn.view, clearing: true } : damagedSignIn.view)
       : undefined;
+    const fallbackRefusal = damaged && !showDamagedSignIn ? damagedSignIn.view.refusal : undefined;
     const damagedFlags = damaged
       ? {
         damaged: true,
         ...(damagedOverviewMode === 'pending' && !showDamagedSignIn ? { damagedActionReady: false } : {}),
+        ...(fallbackRefusal ? { damagedRefusal: fallbackRefusal } : {}),
         ...(organization ? { organization: true } : {}),
         ...(damagedSignInProp ? { damagedSignIn: damagedSignInProp } : {}),
       }
@@ -894,6 +895,7 @@ export function DevicesPage() {
           healthConnected: answer.hasSyncedHealthData,
           hasOpenMailbox,
           damaged: true,
+          canSignIn: true,
         });
       } catch (error) {
         if (alive.current && damagedResetAbort.current === controller) {

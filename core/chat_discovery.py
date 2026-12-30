@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterator
 from sqlalchemy import Connection, Engine, and_, func, select
 
 from config import paths
-from config.json_time import json_dumps as _json_dumps, utc_now_iso as _utc_now_iso
+from config.json_time import parse_iso_datetime, json_dumps as _json_dumps, utc_now_iso as _utc_now_iso
 from storage.db import create_sqlite_engine, sqlite_engine_scope
 from storage.migrations import guard_source_checkout_default_state_migration, run_migrations
 from storage.models import (
@@ -1139,7 +1139,7 @@ def _seconds_since(value: str | None) -> float:
     if not value:
         return float("inf")
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = parse_iso_datetime(value)
     except ValueError:
         return float("inf")
     if parsed.tzinfo is None:

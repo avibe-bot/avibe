@@ -8,13 +8,10 @@ import type { SourceStatePresentation } from '../components/settings/models/sour
 import { FilesApiError, fileBrowserErrorMessage } from '../lib/filesApi';
 import { platformText } from '../lib/platforms';
 import { desktopEn as en, desktopZh as zh } from './desktop';
-import { setTopicListCopyEnabled, type TOPIC_LIST_ONLY_KEYS } from './topicList';
-import type { TopicListOnlyKey } from './i18next';
-import topicListEn from './topicList/en.json';
-import topicListZh from './topicList/zh.json';
 import type { TranslationKey, TranslationPrefix } from './types';
 import type { ResourceTextPaths, TranslationPaths } from './resourceTypes';
-import type baseEn from './en.json';
+import baseEn from './en.json';
+import baseZh from './zh.json';
 import type accountEn from './desktop/en.json';
 
 // Compiled by typecheck:tests, not executed. These are real consuming prop/data
@@ -67,12 +64,9 @@ function compilerContract(t: TFunction, key: TranslationKey) {
   const moveProjectArchived: string = t('errors.move_project_archived');
   const moveFailed: string = t('errors.move_failed');
   const moveRefused: string = t('errors.move_refused');
-  // Pin TopicListOnlyKey against TOPIC_LIST_ONLY_KEYS in both directions.
-  const onlyKeyFromConst: TopicListOnlyKey = '' as (typeof TOPIC_LIST_ONLY_KEYS)[number];
-  const onlyKeyFromType: (typeof TOPIC_LIST_ONLY_KEYS)[number] = '' as TopicListOnlyKey;
   return [
     proxy, app, state, text, title, plural, fallback, parent, child, method,
-    moveNotInList, moveProjectArchived, moveFailed, moveRefused, onlyKeyFromConst, onlyKeyFromType,
+    moveNotInList, moveProjectArchived, moveFailed, moveRefused,
   ];
 }
 void compilerContract;
@@ -162,31 +156,81 @@ describe('resource type representation and dynamic boundaries', () => {
     expect(platformText(instance.t, 'slack', 'title', 'common')).toBe('common');
   });
 
-  it.each(['en', 'zh'] as const)('overlays topicList copy without copying unchanged strings in %s', async (lng) => {
-    const instance = translator(lng);
-    const shipped = lng === 'en' ? en : zh;
-    const overlay = lng === 'en' ? topicListEn : topicListZh;
+  it('clears 会话 and Session across every non-deferred Web UI key in both zh and en except ALLOWED_SESSION_WORDING', async () => {
+    const OUT_OF_SCOPE_PREFIXES = ['settings.experimental.', 'desktopBootstrap.', 'browserExtensionPopup.'];
+    const ALLOWED_SESSION_WORDING: Record<string, string> = {
+      'workbench.sessionArchive': 'an ordinary Session',
+      'workbench.archiveSession.permanent.title': 'an ordinary Session',
+      'workbench.archiveSession.permanent.body': 'an ordinary Session',
+      'workbench.archiveSession.permanent.noReclaim': 'an ordinary Session',
+      'errors.session_archived': 'an ordinary Session',
+      'chat.archived.sendBlocked': 'an ordinary Session',
+      'chat.archived.editBlockedReversible': 'an ordinary Session',
+      'workbench.search.includeArchived': 'archived Sessions; ended topics are always found',
+      'settings.shortcuts.builtIn.archiveConversation': 'one chord for both',
+      'errors.stale_login_session': 'macOS login session',
+      'errors.outside_gui_session': 'macOS desktop GUI session',
+      'workbench.home.computerUse.sessionLockedDetail': 'OS remote/locked desktop session',
+      'workbench.home.computerUse.sessionMismatchDetail': 'Windows desktop session',
+      'platform.credentialHealth.approvalFailed.no_gui_session': 'macOS desktop GUI session',
+      'platform.credentialHealth.approvalFailed.stale_login_session': 'macOS login session',
+      'vaults.avaultAuthorization.failed.no_gui_session': 'macOS desktop GUI session',
+      'settings.dependencies.items.tmux.detail': 'Web Terminal / tmux session',
+      'settings.models.migration.errors.nativeBusy': 'external terminal sessions',
+      'apps.terminal.persistent': 'terminal persistent session',
+      'apps.terminal.disabled': 'terminal / auth session',
+      'apps.terminal.status.closed': 'terminal session closed',
+      'errors.remote_access_session_secret_missing': 'remote-access auth session secret',
+      'permissions.states.deniedBody': 'authenticated Avibe browser session',
+      'settings.backends.claudeInfoHint': 'cached Claude Code CLI session',
+      'settings.backends.testFailureSessionCreate': 'OpenCode test session',
+      'onboarding.connection.claudeManagedAuth': 'Claude Code auth session',
+      'telegramConfig.step4Title': 'Telegram default session behavior',
+      'telegramConfig.forumAutoTopicHint': 'Telegram forum session container',
+      'channelList.telegramChat': 'Telegram chat/session label',
+      'channelList.telegramDiscoveryTitle': 'Telegram discovered sessions',
+      'channelList.telegramDiscoveryStats': 'Telegram discovery stats',
+      'channelList.telegramDiscoveryEmptyTitle': 'Telegram empty discovery state',
+      'channelList.newSessionHint': 'IM /new command session hint',
+      'summary.tipStartCommandDesc': 'IM /start command tip',
+      'contacts.card.runningSessions': 'partner card running Agent sessions row',
+      'summary.tipThread': 'IM Thread = session tip',
+      'summary.tipThreadDesc': 'IM Thread = session description',
+      'showPages.detail.session': 'technical Session ID label',
+      'chat.missingSessionId': 'URL session id parameter error',
+    };
+    const flattenLeaves = (node: Record<string, unknown>, prefix = ''): [string, string][] =>
+      Object.entries(node).flatMap(([key, value]) => {
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          return flattenLeaves(value as Record<string, unknown>, path);
+        }
+        return typeof value === 'string' ? [[path, value]] : [];
+      });
 
-    // Switch off: shipped words stand untouched and switch-only error keys are absent.
-    expect(instance.t('workbench.nav.newChat')).toBe(shipped.workbench.nav.newChat);
-    expect(instance.exists('errors.not_in_list')).toBe(false);
+    const unexpected: string[] = [];
+    const matchedAllowed = new Set<string>();
+    for (const [lng, base] of [
+      ['zh', baseZh as Record<string, unknown>],
+      ['en', baseEn as Record<string, unknown>],
+    ] as const) {
+      const instance = createInstance();
+      await instance.init({ lng, fallbackLng: false, resources: { [lng]: { translation: base } } });
+      for (const [key] of flattenLeaves(base)) {
+        if (OUT_OF_SCOPE_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+        const resolved = instance.t(key, {
+          count: key.endsWith('_one') ? 1 : 2,
+          defaultValue: '',
+          interpolation: { skipOnVariables: true },
+        });
+        const withoutPlaceholders = resolved.replace(/\{\{[^}]+\}\}/g, '');
+        if (!withoutPlaceholders.includes('会话') && !/\b[Ss]essions?\b/.test(withoutPlaceholders)) continue;
+        if (key in ALLOWED_SESSION_WORDING) matchedAllowed.add(key);
+        else unexpected.push(`${lng}:${key} => ${resolved}`);
+      }
+    }
 
-    // Switch on: overridden strings and switch-only move errors resolve, unchanged keys fall back.
-    await setTopicListCopyEnabled(true, instance);
-    expect(instance.t('workbench.nav.newChat')).toBe(overlay.workbench.nav.newChat);
-    expect(instance.t('vaults.approval.thisSessionOnly')).toBe(overlay.vaults.approval.thisSessionOnly);
-    expect(instance.t('errors.not_in_list')).toBe(overlay.errors.not_in_list);
-    expect(instance.t('errors.move_project_archived')).toBe(overlay.errors.move_project_archived);
-    expect(instance.t('errors.move_failed')).toBe(overlay.errors.move_failed);
-    expect(instance.t('errors.move_refused')).toBe(overlay.errors.move_refused);
-    expect(instance.t('common.save')).toBe(shipped.common.save);
-    expect(instance.t('vaults.hd.wallet.lastSigned', { when: 'now', session: 'alpha' })).toBe(
-      lng === 'en' ? 'Last signed now · “alpha”' : '最近签名：now · 对话「alpha」',
-    );
-
-    // Switch back off: full return to shipped copy.
-    await setTopicListCopyEnabled(false, instance);
-    expect(instance.t('workbench.nav.newChat')).toBe(shipped.workbench.nav.newChat);
-    expect(instance.exists('errors.not_in_list')).toBe(false);
+    expect(unexpected).toEqual([]);
+    expect([...matchedAllowed].sort()).toEqual(Object.keys(ALLOWED_SESSION_WORDING).sort());
   });
 });
