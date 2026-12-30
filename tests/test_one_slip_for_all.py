@@ -131,18 +131,22 @@ async def test_what_stands_beside_its_work_counts_at_once_and_is_no_step(world):
     assert world.told() == []
 
 
+@pytest.mark.parametrize('said_last', [DONE, '{"doing": {"machine": {"done": "fr', ''], ids=['whole', 'half', 'nothing'])
 @pytest.mark.parametrize('how', ['stopped', 'failed'])
-async def test_of_a_turn_that_was_cut_nothing_is_taken_and_nothing_half_is_shown(world, how):
+async def test_of_a_turn_that_was_cut_nothing_is_taken_and_nothing_half_is_shown(world, how, said_last):
+    """Not what its last text says, whole or half, nor what it had said before of what it would wait for: the work was not done."""
     context = world.turn()
-    await world.h.controller.emit_agent_message(context, 'assistant', 'I look.\n{"doing": {"machine": {"do')
+    await world.h.controller.emit_agent_message(context, 'assistant', 'I look.\n{"next": {"b": {"after": "sesk8m4q2p7x/cards", "message": "go"}}}')
+    await world.h.controller.emit_agent_message(context, 'assistant', 'I look on.\n{"doing": {"machine": {"do')
     output = stop_output_for(None) if how == 'stopped' else terminal_turn_output()
-    await world.ending(context, '' if how == 'stopped' else '{"doing": {"machine": {"done": "fr', output=output, is_error=how == 'failed', level='silent')
-    assert world.woken() == [] and world.in_hand() == {'machine': 'taken'} and world.steps() == ['I look.'] and world.lines() == []
+    await world.ending(context, said_last, output=output, is_error=how == 'failed', level='silent')
+    assert world.woken() == [] and world.in_hand() == {'machine': 'taken'} and world.lines() == [] and world.told() == []
+    assert world.steps() == ['I look.', 'I look on.'] and world.look('SELECT 1 FROM session_waits WHERE session_id=?', world.chat.sid) == []
 
 
 async def test_who_ends_as_ever_is_told_once(world):
     for n, told in enumerate(([closing_slip.NEWS], [])):
-        await world.ending(world.turn(f'turn_{n}', delivery=None if n == 0 else None, text=f'Question {n}'), '<silent>Noted.</silent>')
+        await world.ending(world.turn(f'turn_{n}', f'Question {n}'), '<silent>Noted.</silent>')
         assert world.told() == told
         with world.chat.engine.begin() as conn:
             closing_slip.told_with(conn, world.chat.sid, f'msg_{n}')
