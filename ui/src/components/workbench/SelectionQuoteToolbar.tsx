@@ -686,7 +686,8 @@ export const SelectionQuoteToolbar: React.FC<{
     }
     dismiss();
   };
-  const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';
+  // Closer together on the narrowest phones, where four actions with English words would not all fit.
+  const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium max-[400px]:gap-1 max-[400px]:px-2';
 
   return createPortal(
     <div
@@ -733,7 +734,7 @@ export const SelectionQuoteToolbar: React.FC<{
       )}
       {ask && (
         <>
-          {quote && <span className="h-5 w-px bg-border" />}
+          {quote && <span className="h-5 w-px shrink-0 bg-border" />}
           <Button
             variant="ghost"
             className={itemClass}
@@ -747,7 +748,7 @@ export const SelectionQuoteToolbar: React.FC<{
           </Button>
         </>
       )}
-      {(quote || ask) && <span className="h-5 w-px bg-border" />}
+      {(quote || ask) && <span className="h-5 w-px shrink-0 bg-border" />}
       <Button
         variant="ghost"
         className={itemClass}
@@ -761,7 +762,7 @@ export const SelectionQuoteToolbar: React.FC<{
       </Button>
       {sel.whole && (
         <>
-          <span className="h-5 w-px bg-border" />
+          <span className="h-5 w-px shrink-0 bg-border" />
           <Button
             variant="ghost"
             className={itemClass}
@@ -793,7 +794,7 @@ export const SelectionQuoteToolbar: React.FC<{
                 <TodoActionIcon crossed={Boolean(todoAlready)} />
                 {todoAlready ? t('todo.cross') : t('todo.add')}
               </Button>
-              <span className="h-5 w-px bg-border" />
+              <span className="h-5 w-px shrink-0 bg-border" />
             </>
           ) : null}
           <Button

@@ -2385,7 +2385,7 @@ html[data-dragging] * {
   }
   .voice-press-ring-fill {
     animation: none !important;
-    stroke-dashoffset: 0 !important;
+    stroke-dashoffset: var(--voice-press-ring-gap, 0) !important;
   }
 }
 .bot-strip-scroller {
