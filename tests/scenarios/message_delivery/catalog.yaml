@@ -752,5 +752,21 @@ scenarios:
     kind: behavior
     layer: contract
     test: tests/test_person_input_order.py::test_lookup_finishes_out_of_order
+  - id: MESSAGE-DELIVERY-359
+    name: During managed restart grace, Web reads and sends succeed and new messages stay in FIFO until the successor service takes over
+    status: covered
+    kind: concurrency
+    layer: contract
+    test:
+      - tests/test_managed_restart.py::test_web_stays_online_and_durable_until_managed_supervisor_handoff
+      - tests/test_restart_supervisor.py::test_restart_job_service_scope_keeps_ui
+  - id: MESSAGE-DELIVERY-360
+    name: A managed restart continues the exact Vibey Turn after a proved safe cut and keeps uncertain effects blocked until Stop
+    status: covered
+    kind: recovery
+    layer: contract
+    test:
+      - tests/test_managed_restart.py::test_managed_cut_reuses_the_turn_only_with_join_and_effect_evidence
+      - tests/test_managed_restart.py::test_managed_cut_never_kills_foreground_shell_and_resumes_after_proved_exit
 next_priority:
   - MESSAGE-DELIVERY-342

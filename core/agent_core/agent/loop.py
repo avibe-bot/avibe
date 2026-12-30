@@ -523,6 +523,9 @@ class Agent:
         self._running = False
         self._open = False
         self._consumer_closed = False
+        self._restart_pause: tuple[asyncio.Event, asyncio.Event] | None = None
+        self._reading_model = False
+        self._parked_at_model = False
         self._ctx = RunContext(session_id, "", CancelToken())
         self._scope = RunScope(self._ctx.cancel)
         self._outcome = OutcomeOwner()
@@ -865,6 +868,36 @@ class Agent:
         # End is a directive; its owning stage selects the outcome only after
         # the required state and step commits have succeeded.
         return result
+
+    def pause_for_restart(self, released: asyncio.Event, changed: asyncio.Event) -> bool:
+        """Close admission; only the model read or its parked entry can be cut."""
+        self._restart_pause = released, changed
+        return self._reading_model or self._parked_at_model
+
+    async def _wait_for_restart_release(self, *, at_model: bool = False) -> None:
+        pause = self._restart_pause
+        if pause is not None and not pause[0].is_set():
+            self._parked_at_model = at_model
+            if at_model:
+                pause[1].set()
+            try:
+                # A person's Stop can always cancel the park via the ordinary RunScope.
+                await self._scope.call(pause[0].wait)
+            finally:
+                self._parked_at_model = False
+
+    async def _model_events(self, events: AsyncIterator[Any]) -> AsyncIterator[Any]:
+        while True:
+            self._reading_model = True
+            if self._restart_pause is not None:
+                self._restart_pause[1].set()
+            try:
+                event = await anext(events)
+            except StopAsyncIteration:
+                return
+            finally:
+                self._reading_model = False
+            yield event
 
     async def _consume(self, input: AgentInput) -> None:
         validate_message_append(self._rows, session_id=self.session_id, kind="input", message=input.message)
@@ -1354,6 +1387,7 @@ class Agent:
 
                 if pending_inputs:
                     request = replace(request, on_upload=uploaded)
+                await self._wait_for_restart_release(at_model=True)
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False
@@ -1362,7 +1396,7 @@ class Agent:
                 model_stream_opened()
                 try:
                     async with aclosing(self._scope.iter_stream(stream)) as events:
-                        async for event in events:
+                        async for event in self._model_events(events):
                             # Every Done accepts the request, even a quiet tick or a silent refusal. Only a
                             # provider error without partial output leaves the trial unconfirmed.
                             if (ladder.drop is not None or ladder.edits) and (
@@ -2268,6 +2302,8 @@ class Agent:
         )
         async def execute():
             from core.speech_route import ENV, shell_call
+
+            await self._wait_for_restart_release()
 
             ctx.env.pop(ENV, None)
             to_user = getattr(self, '_speaks_by_send', False)

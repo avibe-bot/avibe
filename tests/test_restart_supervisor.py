@@ -1251,23 +1251,43 @@ def test_schedule_restart_service_scope_adds_flag(monkeypatch, tmp_path):
     assert "--scope" not in commands[-1]
 
 
-def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path):
-    """scope='service' restarts only the service: the UI is neither stopped nor
-    started, so its recorded pid is preserved across the restart."""
+@pytest.mark.parametrize("trigger, online_grace", [("web-ui", 30.0), ("upgrade", 0.0)])
+def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path, trigger, online_grace):
+    """MESSAGE-DELIVERY-359: the grace is online; the stop-to-ready interval is unchanged."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     paths.ensure_data_dirs()
     paths.get_runtime_pid_path().write_text("111", encoding="utf-8")
     calls = []
     captured: dict[str, bool] = {}
+    elapsed, online = 0.0, True
+    boundaries = []
+
+    def drain(operation, token, *, expected_pid):
+        nonlocal elapsed
+        assert operation == "prepare" and token == "jobsvc" and expected_pid == 111 and online
+        elapsed += 30.0
+        return True
 
     def stub_stop(stop_ui=True, **_kwargs):
+        nonlocal elapsed, online
         captured["stop_ui"] = stop_ui
+        assert online
+        boundaries.append(elapsed)  # Last old-service observation.
+        online = False
+        elapsed += 0.5
         return _fake_stop_runtime(calls)
 
     def stub_start(start_ui=True, **_kwargs):
+        nonlocal elapsed, online
         captured["start_ui"] = start_ui
+        assert not online
+        elapsed += 0.75
+        online = True
+        boundaries.append(elapsed)  # First successor observation.
         return _fake_start_runtime(calls)
 
+    monkeypatch.setattr(restart_supervisor, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: elapsed}))
+    monkeypatch.setattr(internal_client, "managed_restart_drain_sync", drain)
     monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", stub_stop)
     monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", stub_start)
     monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
@@ -1276,10 +1296,11 @@ def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
 
     rc = restart_supervisor._run_restart_job(
-        job_id="jobsvc", delay_seconds=0, vibe_path="/bin/vibe", trigger="web-ui", scope="service"
+        job_id="jobsvc", delay_seconds=0, vibe_path="/bin/vibe", trigger=trigger, scope="service"
     )
 
     assert rc == 0
+    assert boundaries == [online_grace, online_grace + 1.25]
     # The UI was deliberately left running on both the stop and start sides.
     assert captured == {"stop_ui": False, "start_ui": False}
     status = runtime.read_json(runtime.get_restart_status_path())

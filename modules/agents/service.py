@@ -588,6 +588,13 @@ class AgentService:
             await agent.handle_message(request)
             await self._flush_pending_session_bind(request.context)
         except asyncio.CancelledError:
+            manager = getattr(self.controller, "session_turns", None)
+            managed_cut = getattr(type(manager), "is_managed_restart_cut", None)
+            if callable(managed_cut) and managed_cut(manager, request.context):
+                # The exact runner is joining for a managed handoff. A synthetic
+                # terminal tidy would settle its otherwise resumable durable Turn.
+                self.release_runtime_turn(request.context)
+                raise
             # Shutdown / SIGTERM / supersede cancels the turn mid-flight. Without a
             # terminal emit the concise status bubble stays stuck on its last
             # action. Best effort: SCHEDULE (don't await) a silent terminal result

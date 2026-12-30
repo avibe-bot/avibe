@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import secrets
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
@@ -201,3 +201,67 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
     if deliveries.turn_has_unresolved_steer(conn, str(turn["id"])):
         return "wait"
     return "rerun"
+
+
+MANAGED_CUT = "managed_restart_cut"
+
+
+def managed_cut(conn: Connection, turn: dict[str, Any]) -> dict[str, Any] | None:
+    checkpoint = get_in_connection(conn, str(turn["id"]))
+    cut = (checkpoint or {}).get(MANAGED_CUT)
+    return cut if isinstance(cut, dict) else None
+
+
+def managed_cut_identity(turn: dict[str, Any]) -> list[Any]:
+    return [turn.get(key) for key in ("start_attempt_id", "runtime_key", "runtime_turn_id", "native_turn_id")]
+
+
+def record_managed_cut(conn: Connection, turn: dict[str, Any], cut: dict[str, Any] | None) -> None:
+    upsert_in_connection(conn, {
+        "turn_id": turn["id"], "session_id": turn["session_id"], "backend": "vibey", MANAGED_CUT: cut,
+    })
+
+
+def managed_cut_allows_resume(turn: dict[str, Any], cut: dict[str, Any]) -> bool:
+    return cut.get("phase") == "joined" and cut.get("owner") == managed_cut_identity(turn)
+
+
+def transcript_is_safe_to_continue(
+    conn: Connection, turn: dict[str, Any], *, verify_shell: Callable[..., bool] | None = None,
+) -> bool:
+    """Only committed outcomes, including actual exits with no surviving owned job.
+
+    The old owner verifies shell identity and group disappearance before writing
+    its joined receipt. Recovery rechecks the transcript, not old or reused PIDs.
+    An ordinary Watch handoff, synthetic result, or an open call is not proof.
+    """
+    from core.agent_core.agent.recovery import RECOVERED
+    from core.agent_core.harness.projection import open_tool_calls
+    from core.agent_core.messages import AssistantMessage, ToolResultMessage
+    from core.agent_core.tools.base import CallInstance
+
+    rows = agent_transcript.turn_context_entries(conn, str(turn["session_id"]), str(turn["id"]))
+    if open_tool_calls(rows):
+        return False
+    calls: dict[str, CallInstance] = {}
+    for row in rows:
+        if isinstance(row.message, AssistantMessage):
+            calls.update({call.id: CallInstance(row.session_id, row.row_id, row.context_seq, call.id)
+                          for call in row.message.tool_calls})
+        if row.kind != "tool_result":
+            continue
+        result = row.message
+        details = row.payload.get("details", {})
+        if not isinstance(result, ToolResultMessage) or not isinstance(details, dict) or details.get(RECOVERED):
+            return False
+        call = calls.pop(result.tool_call_id, None)
+        if result.tool_name in {"bash", "powershell"}:
+            job_id, exit_code = details.get("job_id"), details.get("exit_code")
+            if (call is None or not isinstance(job_id, str) or type(exit_code) is not int or exit_code < 0
+                    or details.get("watch_id") or (verify_shell is not None and not verify_shell(job_id, call, exit_code))):
+                return False
+        elif result.tool_name not in {"read", "write", "edit", "web_search", "web_fetch"}:
+            return False
+        elif result.is_error and result.tool_name in {"write", "edit"}:
+            return False
+    return True

@@ -1142,6 +1142,20 @@ def create_app(
         ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
         return {'ready': ready}
 
+    @app.post("/internal/restart/drain")
+    async def _managed_restart_drain(request: Request) -> Any:
+        payload = await _safe_json(request)
+        token, operation = payload.get("token"), payload.get("operation")
+        pid = payload.get("expected_pid")
+        if (not instance_id or not request.headers.get("authorization")
+                or type(pid) is not int or pid != os.getpid()):
+            return JSONResponse(status_code=409, content={"ok": False})
+        if not isinstance(token, str) or not 1 <= len(token) <= 64 or operation not in ("prepare", "abort"):
+            return JSONResponse(status_code=400, content={"ok": False})
+        if operation == "prepare":
+            return {"ok": await manager.prepare_managed_restart(token)}
+        return {"ok": await manager.abort_managed_restart(token)}
+
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:
         """Schedule this service's restart for a caller outside the desktop session.

@@ -729,6 +729,23 @@ class LocalJobHost:
         identity = self._identity(job_id)
         return identity is None or not _group_exists(identity.pid)
 
+    def completed_for_restart(self, job_id: str, call: CallInstance, exit_code: int) -> bool:
+        """Positive completion of the exact shell slot; missing metadata proves nothing."""
+        try:
+            meta = self.meta(job_id)
+            identity = self._identity_from_meta(meta)
+            if not identity or call_instance(meta) != call or self._exit_code(job_id) != exit_code:
+                return False
+            if not _WINDOWS:
+                return not _group_exists(identity.pid)
+            # The job object cannot outlive this wrapper. Its exit receipt can.
+            try:
+                return abs(psutil.Process(identity.pid).create_time() - identity.create_time) > 0.01
+            except psutil.NoSuchProcess:
+                return True
+        except (OSError, ValueError, TypeError, KeyError, psutil.Error):
+            return False
+
     def status(self, job_id: str) -> JobStatus:
         exit_code = self._exit_code(job_id)
         if exit_code is not None:

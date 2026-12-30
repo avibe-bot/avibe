@@ -33,7 +33,7 @@ import secrets
 import shutil
 import time
 import traceback
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -304,6 +304,7 @@ class _Run:
     continuations: int = 0
     continuation_started_at: Optional[float] = None
     stop_requested: bool = False
+    managed_restart_pause: tuple[asyncio.Event, asyncio.Event] | None = None
     #: The texts of this Turn are read for a slip (``turn_speech.keep_slip``).
     slip: bool = False
     #: Whether its prompt says who writes in a room of a chat app.
@@ -546,6 +547,10 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         turn.app_rooms = await asyncio.to_thread(has_bound_room, self._engine, session_id)
         self._start_agent(turn, cwd, folder.environment, speaks_by_send=speaks_by_send)
+        manager = getattr(self.controller, "session_turns", None)
+        current_pause = getattr(type(manager), "managed_restart_pause", None)
+        if pause := (current_pause(manager) if callable(current_pause) else None) or turn.managed_restart_pause:
+            turn.agent.pause_for_restart(*pause)
         turn.agent.defer_command_path = folder.defer_command_path
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
@@ -596,8 +601,9 @@ class VibeyAgent(BaseAgent):
             )
             transcript_resume = False
             resume_turn_inputs = None
-            async for event in stream:
-                await self._on_event(turn, event)
+            async with aclosing(stream):
+                async for event in stream:
+                    await self._on_event(turn, event)
             if self._can_auto_continue(turn) and (
                 turn.continuations < _MAX_AUTO_CONTINUATIONS or await self._native_search_switch_available(turn)
             ):
@@ -800,6 +806,21 @@ class VibeyAgent(BaseAgent):
         """A Stop before the loop started: the Turn settles as stopped, nothing dispatched."""
         turn.reason = "aborted"
         await self._settle(turn)
+
+    def pause_for_managed_restart(
+        self, session_id: str, turn_id: str, pause: tuple[asyncio.Event, asyncio.Event],
+    ) -> bool:
+        run = self._run_for(session_id, turn_id)
+        if not run or run.stop_requested:
+            return False
+        run.managed_restart_pause = pause
+        return run.agent is not None and run.agent.pause_for_restart(*pause)
+
+    def completed_shell_for_restart(self, job_id: str, call: CallInstance, exit_code: int) -> bool:
+        from core.agent_core.tools.jobs import LocalJobHost
+
+        jobs = self._tools().jobs
+        return isinstance(jobs, LocalJobHost) and jobs.completed_for_restart(job_id, call, exit_code)
 
     async def handle_stop(self, request: AgentRequest) -> bool:
         run = self._stop_target(request)
