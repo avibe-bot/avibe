@@ -338,8 +338,7 @@ class BaseIMClient(ABC):
 
     @classmethod
     def is_stop_word(cls, context: MessageContext, text: str) -> bool:
-        """A message that is a Stop, on the text without the mention. The controller asks the same: it hands other messages
-        over and returns, but the next message in this room waits here until a Stop has stopped."""
+        """A message that is a Stop, on the text without the mention. The controller asks the same, to keep the next one behind it."""
         return cls._is_inline_stop((context.platform_specific or {}).get("control_text", text), bool(context.thread_id))
 
     async def _order_inbound(self, scope_key: str, text: str, dispatch: Callable, *args, threaded: bool = True) -> None:
@@ -361,13 +360,9 @@ class BaseIMClient(ABC):
         if not callback:
             return
         if self.is_stop_word(context, text):
-            await self._look_on(self._run_stop(context, callback, text))
+            await self._run_stop(context, callback, text)
         else:
             await callback(context, text)
-
-    async def _look_on(self, stop) -> None:
-        """While the controller stops. An adapter that waits for its tasks when it closes ends this wait then."""
-        await stop
 
     async def dispatch_text_command(self, context: MessageContext, text: str, allow_plain_bind: bool = False) -> bool:
         """Dispatch slash-style text command if registered.

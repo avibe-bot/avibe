@@ -2103,18 +2103,6 @@ class SlackBot(BaseIMClient):
         except Exception:
             logger.error("Error handling Slack event asynchronously", exc_info=True)
 
-    async def _look_on(self, stop) -> None:
-        # Its first step hands the Stop over, and there it goes on by itself. So closing waits for what is not handed over yet,
-        # and for nothing the controller has: it may take longer than a hot removal gives this connection to end.
-        if self._stop_event is None:
-            return await stop
-        looking, closing = asyncio.create_task(stop), asyncio.create_task(self._stop_event.wait())
-        try:
-            await asyncio.wait({looking, closing}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            looking.cancel()
-            closing.cancel()
-
     async def _drain_event_tasks(self) -> None:
         if not self._event_tasks:
             return

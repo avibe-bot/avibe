@@ -1276,28 +1276,53 @@ class Controller:
 
         return _wrapped
 
+    def _behind_stops(self, callback):
+        """Keep a message behind a Stop said just before it in the same thread by the same person: taken into the Turn that is
+        being stopped, it could be lost. The adapter hands both over in their order and returns, so the order is kept here,
+        where neither hangs on the app's connection."""
+        stopping: dict[tuple[str, ...], set[asyncio.Future]] = {}
+
+        async def _ordered(context, text, *args, **kwargs):
+            from core.session_turns import SessionTurnManager
+
+            room = tuple(str(each) for each in (context.platform, context.channel_id, context.thread_id, context.user_id))
+            if not BaseIMClient.is_stop_word(context, text):
+                if ahead := stopping.get(room):
+                    await asyncio.wait(tuple(ahead), timeout=SessionTurnManager.END_ANSWER_SECONDS)
+                return await callback(context, text, *args, **kwargs)
+            stopped = asyncio.get_running_loop().create_future()
+            stopping.setdefault(room, set()).add(stopped)
+            try:
+                return await callback(context, text, *args, **kwargs)
+            finally:
+                stopped.set_result(None)
+                stopping[room].discard(stopped)
+                if not stopping[room]:
+                    del stopping[room]
+
+        return _ordered
+
     def _dispatch_im_message_to_controller_loop(
         self,
         callback,
         *,
         wait_for_owner_recovery: bool = False,
     ):
-        tracked_platforms = {"telegram", "wechat"}
+        tracked_platforms = {"telegram", "wechat"}  # Their adapters wait for each message, and so keep the order themselves.
+        ordered = self._behind_stops(callback)
 
-        async def _wrapped(context, text, *args, **kwargs):
+        async def _wrapped(context, *args, **kwargs):
+            platform = self._platform_for_im_callback_context(context)
+            handler = callback if platform in tracked_platforms else ordered
+
             async def _invoke():
                 if wait_for_owner_recovery:
-                    return await self._invoke_inbound(callback, context, text, *args, **kwargs)
-                return await callback(context, text, *args, **kwargs)
+                    return await self._invoke_inbound(handler, context, *args, **kwargs)
+                return await handler(context, *args, **kwargs)
 
-            platform = self._platform_for_im_callback_context(context)
             if platform in tracked_platforms:
                 return await self._run_on_controller_loop(_invoke)
-            work = self._schedule_controller_callback(_invoke)
-            if BaseIMClient.is_stop_word(context, text):
-                # The adapter holds the next message in the room until this is done. It only looks on: the Stop goes on
-                # when the app's connection ends.
-                await asyncio.shield(asyncio.wrap_future(work))
+            self._schedule_controller_callback(_invoke)
             return None
 
         return _wrapped
@@ -1343,7 +1368,7 @@ class Controller:
         future = asyncio.run_coroutine_threadsafe(callback(*args, **kwargs), loop)
         return await asyncio.wrap_future(future)
 
-    def _schedule_controller_callback(self, callback, *args, **kwargs) -> asyncio.Future | concurrent.futures.Future:
+    def _schedule_controller_callback(self, callback, *args, **kwargs) -> None:
         async def _runner():
             await callback(*args, **kwargs)
 
@@ -1351,7 +1376,7 @@ class Controller:
         if loop is None:
             task = asyncio.create_task(_runner())
             task.add_done_callback(self._log_background_callback_result)
-            return task
+            return
 
         try:
             current_loop = asyncio.get_running_loop()
@@ -1361,11 +1386,10 @@ class Controller:
         if current_loop is loop:
             task = loop.create_task(_runner())
             task.add_done_callback(self._log_background_callback_result)
-            return task
+            return
 
         future = asyncio.run_coroutine_threadsafe(_runner(), loop)
         future.add_done_callback(self._log_background_callback_result)
-        return future
 
     @staticmethod
     def _log_background_callback_result(future) -> None:
