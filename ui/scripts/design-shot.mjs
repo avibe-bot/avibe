@@ -442,14 +442,20 @@ async function newDeviceWalk() {
     P.activity = (await known.locator('section .flex.items-baseline').allTextContents()).slice(0, 14);
     await picture(phone, 'phone-20-activity');
   });
-  await part('phone', 'after a reload', async () => {
+  await part('phone', 'after a reload, on a wider phone', async () => {
+    await phone.setViewportSize({ width: 430, height: 932 });
     await phone.reload();
     await phone.locator('[data-around="phone"]').waitFor({ timeout: 40_000 });
     await known.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
     await phone.waitForTimeout(500);
-    P.afterReload = { switchOn: await checked(known), passkey: await text(phone, '[data-around-passkey]'), devices: await names(known) };
+    const box = (scope) => scope.locator('[data-frame-root]').first().evaluate((each) => { const { width, height } = each.getBoundingClientRect(); return [Math.round(width), Math.round(height), window.innerWidth, window.innerHeight]; });
+    P.afterReload = { switchOn: await checked(known), passkey: await text(phone, '[data-around-passkey]'), devices: await names(known), paneBox: await box(known) };
+    await picture(phone, 'phone-21-wider-phone');
     await tab('mail', '[data-mail-pane]');
     P.afterReload.mailPane = await mailPane(mail);
+    await tab('new', '[data-wait-page]');
+    P.afterReload.newDevice = await fresh.locator('[data-wait-page]').first().getAttribute('data-wait-page');
+    await picture(phone, 'phone-22-wider-phone-new-device');
   });
   await phone.close();
 

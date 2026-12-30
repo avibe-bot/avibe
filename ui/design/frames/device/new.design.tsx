@@ -570,8 +570,11 @@ const shot = (
   click: more.click, wait: more.wait ?? (more.click ? 500 : undefined),
   render: () => <Picture pane={pane} preset={preset} />,
 });
+/** A frame is drawn in a box of its declared size, which is what a picture needs. Held in a hand, the lab's
+ *  pages take the size of whatever shows them: a phone is not always 390 wide, a window not 844 high. */
+const Fill = () => <style>{'[data-frame-root^="device/new/try"] { width: 100% !important; height: 100vh !important; height: 100dvh !important; }'}</style>;
 const hold = (name: string, title: string, size: { width: number; height: number }, pane: Pane, route = DEVICES): FrameSpec => ({
-  name, title, ...size, status: 'proposed', route, fixtures, render: () => <Shared pane={pane} />,
+  name, title, ...size, status: 'proposed', route, fixtures, render: () => <><Fill /><Shared pane={pane} /></>,
 });
 
 const on: Partial<LabState> = { guard: true };
@@ -596,7 +599,7 @@ const afterAll: Partial<LabState> = { ...letIn, cameAt: 591, yes: { by: 'passkey
 
 const designFrames = frames([
   // To hold: the page, and the panes of one state it puts one at a time or side by side.
-  { name: 'try', title: '拿在手里 · 整页：手机上一次一块，宽屏上并排', ...PHONE, status: 'proposed', route: DEVICES, fixtures, render: () => <Around /> },
+  { name: 'try', title: '拿在手里 · 整页：手机上一次一块，宽屏上并排', ...PHONE, status: 'proposed', route: DEVICES, fixtures, render: () => <><Fill /><Around /></> },
   hold('try-known', '拿在手里 · 常用的设备（手机）', PHONE, 'known'),
   hold('try-host', '拿在手里 · 运行 Avibe 的那台电脑', { width: 1280, height: 800 }, 'host'),
   hold('try-new', '拿在手里 · 新设备', PHONE, 'new'),
