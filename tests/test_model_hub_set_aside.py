@@ -230,6 +230,40 @@ async def test_only_hidden_executor_order_survives_other_edits_but_not_explicit_
     }
 
 
+@pytest.mark.parametrize("shared", ["native_vendor", "client_nonce"])
+@pytest.mark.parametrize("pending_write", [False, True])
+def test_existing_neighbor_of_hidden_source_does_not_block_startup_or_settings_save(shared, pending_write):
+    path, _, _ = _document((A, B), (B,))
+    doc = json.loads(path.read_bytes())
+    live, hidden = doc["model_hub"]["sources"]
+    for row in (live, hidden):
+        if shared == "native_vendor":
+            row.update(supply_channel="native_cli", credential_ref=None, kind="subscription", billing="monthly")
+        else:
+            row["client_nonce"] = "scn_" + "a" * 26
+    if pending_write:
+        doc["memory"] = {}
+    path.write_bytes(json.dumps(doc, ensure_ascii=False).encode())
+    config = V2Config.load(path, persist_migrations=True, recover=False)
+    assert [s.id for s in config.model_hub.sources] == [A]
+    assert [s.id for s in config.model_hub.set_aside_sources] == [B]
+    assert "memory" not in json.loads(path.read_bytes())
+    config.show_duration = False
+    config.save(path)
+    again = V2Config.load(path, recover=False)
+    assert not again.show_duration and [s.id for s in again.model_hub.sources] == [A]
+    saved = path.read_bytes()
+    assert json.dumps(hidden, ensure_ascii=False).encode() in saved
+
+    # A replacement with a new identity still cannot claim the reserved slot.
+    again.model_hub.sources[0].id = D
+    again.model_hub.agents["codex"].sources.order = [D]
+    again.model_hub.agents["codex"].routes.clear()
+    with pytest.raises(ValueError, match="Source identity already reserved"):
+        again.save(path)
+    assert path.read_bytes() == saved
+
+
 @pytest.mark.asyncio
 async def test_empty_projection_unbinds_without_retiring_engine_key(tmp_path, monkeypatch):
     from vibe.model_hub_runtime.state import EngineStateStore

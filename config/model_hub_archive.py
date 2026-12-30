@@ -61,6 +61,8 @@ class SourceArchive:
         self.entries = [(i, text[slice(*spans[i])]) for i in indices]
         self.ids = ids
         rows = [document["model_hub"]["sources"][i] for i in indices]
+        # What stood beside them in the file is no newcomer: refusing it would refuse every save of any setting.
+        self.beside = {row["id"] for i, row in enumerate(document["model_hub"]["sources"]) if i not in indices}
         self.nonces = {row["client_nonce"] for row in rows if isinstance(row, dict) and isinstance(row.get("client_nonce"), str)}
         self.native_vendors = {
             row["vendor"] for row in rows if isinstance(row, dict) and row.get("supply_channel") == "native_cli"
@@ -83,11 +85,10 @@ class SourceArchive:
             if entries:
                 payload.setdefault(key, {}).update(entries)
         hub = payload["model_hub"]
-        if any(
+        if any(row["id"] not in self.beside and (
             row["id"] in self.ids or row.get("client_nonce") in self.nonces
             or (row["supply_channel"] == "native_cli" and row["vendor"] in self.native_vendors)
-            for row in hub["sources"]
-        ):
+        ) for row in hub["sources"]):
             raise ValueError("Model Hub Source identity already reserved")
         for backend, agent in hub["agents"].items():
             order = list(agent["sources"]["order"])
