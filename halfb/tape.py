@@ -48,7 +48,8 @@ def _posted(handler):
 
 
 rp.Handler.note, rp.Handler.do_POST = _noted, _posted
-rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS|M-[A-Z0-9]+)")
+rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS|M-[A-Z0-9]+|W-[A-Z0-9]+)")
+COUNTED = []  # how often each CASE-W-… stood in the memory, request by request
 SCRIPT = {}  # CASE-M-…: what the model answers after so many results: ("call", command) or ("text", words); written by rows.py
 rp.time = types.SimpleNamespace(sleep=lambda _: time.sleep(PACE[0]), strftime=time.strftime)
 
@@ -56,6 +57,29 @@ rp.time = types.SimpleNamespace(sleep=lambda _: time.sleep(PACE[0]), strftime=ti
 def second(lang):
     """How that answer goes on: another recording of the same question, joined by hand."""
     return {"ZH": "灰", "EN": " hinge. Place a paper towel"}[lang] + rp.PARTS["TEXT-" + lang][1]
+
+
+def answers_all(items):
+    """CASE-W-…: a model with a whole memory. Every message it sees is answered once, in the order they came, and never again; W-BUSY… is
+    a command of half a minute first. What stands twice in its memory was delivered twice: SEEN keeps the count."""
+    calls = " ".join(json.dumps(x.get("arguments") or "") for x in items if x.get("type") == "function_call")
+    met, count = {}, {}
+    for x in items:
+        if x.get("role") != "user":
+            continue
+        where = None
+        for m in re.finditer(r"\[(?:Topic )?([a-z][A-Za-z0-9_]*)/(\d+), |CASE-(W-[A-Z0-9]+)(?: TO=(\S+))?", rp.words(x)):
+            if m[1]:
+                where = f"{m[1]}/{m[2]}"
+            else:
+                met.setdefault(m[3], m[4] or where or "NO-ADDRESS")
+                count[m[3]] = count.get(m[3], 0) + 1
+    for name, to in met.items():
+        if "BUSY" in name and f"begun-{name}" not in calls:
+            return name, f"{name}: the long command", ("call", f"echo begun-{name} >> /tmp/probe6972/busy.txt; sleep 30; echo over"), "whole", count
+        if f"DONE-{name}" not in calls:
+            return name, f"{name}: the answer", ("call", f"vibe send {to} <<'MSG_END'\nDONE-{name}\nMSG_END"), "whole", count
+    return list(met)[-1], "nothing is owed", ("text", "{}"), "whole", count
 
 
 def plan(body):
@@ -84,6 +108,10 @@ def plan(body):
         step = (case, "answer after the tool", ("text", "Done."), "whole") if ran else (
             case, f"tool call, attempt {n}", ("call", f"vibe send {to} <<'MSG_END'\n{EXPECTED['TEXT-ZH']}\nMSG_END"),
             "whole" if n > 1 else "in-arguments" if case == "SEND-ARGS" else "reported")
+    elif case.startswith("W-"):
+        *step, count = answers_all(items)
+        step = tuple(step)
+        COUNTED.append(count)
     elif case.startswith("M-"):
         act = SCRIPT[case][min(ran, len(SCRIPT[case]) - 1)]
         found = re.findall(r"\[(?:Topic )?([a-z][A-Za-z0-9_]*)/(\d+), ", words) or re.findall(r"message from ([a-z][A-Za-z0-9_]*)/(\d+)", words)

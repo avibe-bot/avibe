@@ -288,6 +288,73 @@ PLAN = """SELECT content_json FROM messages WHERE %s = 'turn_x' AND %ssession_id
  AND (instr(content_json, 'doing') OR NOT instr(content_json, '"tool_call"')) ORDER BY context_seq"""
 
 
+def waiting(s):
+    """Row 3 of 3.3.0rc1 (gate deputy): a restart in the middle of a Turn, two messages of his waiting, a Task that falls due while
+    nothing runs, an open matter somebody waits for. Each is done once, none twice, none lost. Then the same with the service killed."""
+    from datetime import datetime, timedelta, timezone
+    for switch in ("+every", "+slip"):
+        s.vibe("bot", "speaking", switch, "on")
+    room, waiter = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]["session_id"], s.new_chat("Cards")
+    say = lambda words: f"vibe send @TO@ <<'MSG_END'\n{words}\nMSG_END"  # noqa: E731
+    tape.SCRIPT.update({
+        "M-OPEN": [("call", say("The offer is begun.")), ("text", '{"doing": {"quote": "writing the offer"}}')],
+        "M-WAIT": [("call", say("I wait for it.")), ("text", '{"next": {"cards": {"after": "%s/quote", "message": "CASE-M-FREE TO=%s The offer is out, tell the user."}}}' % (room, waiter))],
+        "M-FREE": [("call", say("It is done, go ahead.")), ("text", "{}")],
+        "M-END": [("call", say("The offer is out.")), ("text", '{"doing": {"quote": {"done": "the offer is out"}}}')],
+    })
+    told = lambda sid: [r["text"] for r in s.page(sid) if r["author"] != "user" and (r.get("text") or "").strip()]  # noqa: E731
+    matter = lambda: {r["key"]: r["ended"] for r in s.rows("SELECT key, ended FROM session_matters WHERE session_id=?", room)}  # noqa: E731
+    woken = lambda: sum(x["case"] == "M-FREE" and " 1: " in x["step"] for x in tape.SEEN)  # noqa: E731
+    s.say(room, "CASE-M-OPEN")
+    s.until(lambda: "quote" in matter(), 60, "the matter is open")
+    s.idle(room)
+    s.say(waiter, "CASE-M-WAIT")
+    s.until(lambda: s.rows("SELECT 1 FROM session_waits WHERE session_id=?", waiter), 60, "somebody waits for it")
+    s.idle(waiter)
+    for k, hard in ((1, False), (2, True)):
+        name = "KILLED" if hard else "RESTART"
+        since = len(tape.SEEN)
+        s.say(room, f"CASE-W-BUSY{k} Run the long one, then tell me.")
+        s.until(lambda: any(f"W-BUSY{k}: the long" in x["step"] for x in tape.SEEN[since:]), 60, f"{name}: the Turn runs")
+        time.sleep(2)
+        s.say(room, f"CASE-W-ONE{k} What is the first price?")
+        s.say(room, f"CASE-W-TWO{k} And the second?")
+        at = datetime.now(timezone.utc) + timedelta(seconds=9)
+        print("      Task:", s.vibe("task", "add", "--name", f"noon{k}", "--at", at.isoformat(timespec="seconds"), "--session-id", room, "--message", f"CASE-W-DUE{k} TO=shop It is noon, tell the user.")[:200].replace("\n", " "), flush=True)
+        before = s.rows("SELECT state, count(*) AS n FROM message_deliveries WHERE session_id=? GROUP BY state", room)
+        must(not any(f"DONE-W-ONE{k}" in t or f"DONE-W-TWO{k}" in t for t in told(room)), f"{name}: both messages wait {before}")
+        down = datetime.now(timezone.utc)
+        s.again(hard)
+        up = datetime.now(timezone.utc)
+        print(f"      gone {down:%H:%M:%S}, due {at:%H:%M:%S}, back {up:%H:%M:%S}", flush=True)
+        must(down < at < up, f"{name}: the Task fell due while nothing ran")
+        four = [f"DONE-W-{x}{k}" for x in ("BUSY", "ONE", "TWO", "DUE")]
+        s.until(lambda: all(any(w in t for t in told(room)) for w in four), 240, f"{name}: all four are told {[t[:40] for t in told(room)][-8:]}")
+        s.idle(room, 120)
+        time.sleep(25)
+        T, last = told(room), next((c for c in reversed(tape.COUNTED) if f"W-DUE{k}" in c or f"W-TWO{k}" in c), {})
+        for w in four:
+            must(sum(w in t for t in T) == 1, f"{name}: {w} was told him once ({sum(w in t for t in T)})")
+            must(last.get(w.removeprefix("DONE-")) == 1, f"{name}: {w.removeprefix('DONE-')} stands once in its memory ({last.get(w.removeprefix('DONE-'))})")
+        ran = Path("/tmp/probe6972/busy.txt").read_text().count(f"begun-W-BUSY{k}\n")
+        must(ran == 1, f"{name}: the long command ran once ({ran})")
+        must({r["state"] for r in s.rows("SELECT state FROM message_deliveries WHERE session_id=?", room)} == {"accepted"}, f"{name}: nothing is left waiting")
+        runs = s.rows("SELECT run_type, status FROM agent_runs WHERE definition_id IN (SELECT id FROM run_definitions WHERE name=?)", f"noon{k}")
+        must(len(runs) == 1, f"{name}: the Task has one run {runs}")
+        must(matter() == {"quote": None} and not woken(), f"{name}: the matter is open, who waits is not woken ({matter()}, {woken()})")
+        print("      steps", steps(since), "| turns", s.rows("SELECT state, terminal_outcome, settled_by FROM session_turns WHERE session_id=? ORDER BY created_at DESC LIMIT 5", room), flush=True)
+    s.say(room, "CASE-M-END")
+    s.until(lambda: woken() == 1, 90, "the matter ends, who waits is woken")
+    s.idle(room), s.idle(waiter)
+    had = len(told(room)), len(told(waiter)), len(tape.SEEN)
+    s.again()
+    time.sleep(25)
+    must((len(told(room)), len(told(waiter)), len(tape.SEEN)) == had, f"one more restart: nobody is woken, nothing is told again {had} {(len(told(room)), len(told(waiter)), len(tape.SEEN))}")
+    must(told(waiter).count("It is done, go ahead.") == 1 and matter()["quote"] == "done", f"the one who waited told his user once {told(waiter)}")
+    seen = json.dumps([looks(s, x)[y] for x in (room, waiter) for y in ("page", "activity", "details", "inbox")], ensure_ascii=False)
+    must(not [w for w in SECRET if w in seen], "no hidden line and no raw error is shown")
+
+
 def calm(s, seconds=180):
     """Until the service has done whatever it does after its start."""
     def used():
@@ -632,6 +699,8 @@ def main():
             slips(s)
         elif LANE == "matter":
             matter(s)
+        elif LANE == "waiting":
+            waiting(s)
         elif LANE == "closed":
             closed(s)
         elif LANE == "tools":
