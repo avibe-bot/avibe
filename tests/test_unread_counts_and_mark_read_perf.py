@@ -725,5 +725,53 @@ def test_list_inbox_sessions_materializes_detail_rooms_and_annotations_once(
         assert not any("ix_messages_session_type_created_id" in step for step in flat_steps), flat_steps
         assert not any("B-TREE FOR GROUP BY" in step for step in flat_steps), flat_steps
         assert any("SCAN agent_sessions USING COVERING INDEX" in step for step in flat_steps), flat_steps
+
+        # Scoped feeds stay session-keyed rather than materializing platform-wide CTEs.
+        scoped_feed, scoped_plans = _capture_query_plans(
+            engine,
+            lambda c: messages_service.list_inbox_sessions(
+                c,
+                platform="avibe",
+                limit=10,
+                scope_ids=[fx["scope_b"]],
+                unread_by_session={},
+            ),
+        )
+        assert [row["session_id"] for row in scoped_feed["sessions"]] == ["ses_b_fg"]
+        scoped_steps = [step for _sql, steps in scoped_plans for step in steps]
+        assert not any("MATERIALIZE inbox_annotations" in step for step in scoped_steps), scoped_steps
+        assert not any("MATERIALIZE inbox_detail_rooms" in step for step in scoped_steps), scoped_steps
+
+        # When historical annotations in an archived session exceed the cap, the
+        # unscoped feed automatically falls back to session-keyed annotation probes.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO messages (id, scope_id, session_id, platform, author, type, "
+                "content_text, content_json, metadata_json, created_at, updated_at, read_at) "
+                "VALUES ('m_arch_a1', :sc, 'ses_a_arch', 'avibe', 'harness', 'annotation', "
+                "'old', '{}', '{}', '2026-12-13T09:00:00Z', '2026-12-13T09:00:00Z', NULL), "
+                "('m_arch_a2', :sc, 'ses_a_arch', 'avibe', 'harness', 'annotation', "
+                "'old', '{}', '{}', '2026-12-13T09:01:00Z', '2026-12-13T09:01:00Z', NULL)",
+                {"sc": fx["scope_a"]},
+            )
+        old_cap = messages_service._INBOX_TYPE_CTE_CAP
+        messages_service._INBOX_TYPE_CTE_CAP = 2
+        try:
+            capped_feed, capped_plans = _capture_query_plans(
+                engine,
+                lambda c: messages_service.list_inbox_sessions(
+                    c,
+                    platform="avibe",
+                    limit=10,
+                    hidden_session_ids=[fx["hidden_session_id"]],
+                    unread_by_session={},
+                ),
+            )
+        finally:
+            messages_service._INBOX_TYPE_CTE_CAP = old_cap
+        assert [row["session_id"] for row in capped_feed["sessions"]] == ids
+        capped_steps = [step for _sql, steps in capped_plans for step in steps]
+        assert not any("MATERIALIZE inbox_annotations" in step for step in capped_steps), capped_steps
+        assert any("MATERIALIZE inbox_detail_rooms" in step for step in capped_steps), capped_steps
     finally:
         engine.dispose()

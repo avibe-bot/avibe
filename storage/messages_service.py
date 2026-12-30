@@ -2687,6 +2687,11 @@ def _staged_cte(stmt: Any, name: str, *, materialized: bool) -> Any:
 # machine work. Keep that index for resolving the message at an exact stamp.
 _VISIBLE_REPLY_TYPES = tuple(t for t in _INBOX_PREVIEW_TYPES if spec_for(t)['render'] != 'harness')
 _VISIBLE_INPUT_TYPES = tuple(t for t in TRANSCRIPT_TYPES if spec_for(t)['render'] in ('user', 'annotation'))
+# Maximum platform-wide rows of a sparse type (vault detail or annotation) for
+# which list_inbox_sessions materializes a one-pass CTE instead of session-keyed
+# probes; above this bound (checked via a covering OFFSET probe) it stays
+# session-keyed so unrelated archived history cannot slow inbox loading.
+_INBOX_TYPE_CTE_CAP = 1024
 
 
 def _inbox_message(msg, session_id, platform):
@@ -2979,11 +2984,26 @@ def list_inbox_sessions(
     detail_rooms_cte = None
     annotations_cte = None
     narrow_session_set = only_session is not None or (unread_only and unread_by_session is not None)
-    if not narrow_session_set and platform is not None:
-        from storage.message_deliveries import TOPIC_INPUT
+    # Only materialize platform-wide detail-room / annotation CTEs on unscoped
+    # multi-session feeds when the platform-wide row count for that type is
+    # bounded (checked via a covering ``ix_messages_unread_scope`` OFFSET probe).
+    # Scoped feeds and databases with large historical annotation/detail volume
+    # stay session-keyed so unrelated archived or out-of-scope rows never slow
+    # down inbox loading.
+    allow_type_ctes = not narrow_session_set and readable_sessions is None and platform is not None
 
+    def _within_materialize_cap(msg_types: tuple[str, ...]) -> bool:
+        probe = (
+            select(literal(1))
+            .where(messages.c.platform == platform, messages.c.type.in_(msg_types))
+            .offset(_INBOX_TYPE_CTE_CAP)
+            .limit(1)
+        )
+        return conn.execute(probe).first() is None
+
+    if allow_type_ctes:
         details = tuple(t for t in _INBOX_PREVIEW_TYPES if t in DETAIL_TYPES)
-        if details:
+        if details and _within_materialize_cap(details):
             detail_msg = messages.alias("inbox_detail_rooms")
             detail_rooms_cte = _staged_cte(
                 select(detail_msg.c.session_id.label("session_id"))
@@ -2995,24 +3015,6 @@ def list_inbox_sessions(
                 "inbox_detail_rooms",
                 materialized=use_materialized,
             )
-        annot_msg = messages.alias("inbox_notes")
-        annot_stamp = transcript_order_value(annot_msg)
-        annotations_cte = _staged_cte(
-            select(
-                annot_msg.c.session_id.label("session_id"),
-                func.nullif(annot_stamp, "").label("note_at"),
-            )
-            .where(
-                annot_msg.c.platform == platform,
-                annot_msg.c.type == ANNOTATION_TYPE,
-                literal_column("+inbox_notes.session_id").is_not(None),
-                annot_msg.c.id.not_like(TOPIC_INPUT + "%"),
-                annot_msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
-                exclude_context_facts(annot_msg.c.id),
-            ),
-            "inbox_annotations",
-            materialized=use_materialized,
-        )
 
     filter_unread_in_sql = unread_only and unread_by_session is None
     candidate_columns: list[Any] = [
@@ -3066,6 +3068,30 @@ def list_inbox_sessions(
     eligible_where = [candidates_cte.c.preview_stamp.is_not(None)]
     if filter_unread_in_sql:
         eligible_where.append(candidates_cte.c.unread_count > 0)
+
+    if allow_type_ctes and _within_materialize_cap((ANNOTATION_TYPE,)):
+        from storage.message_deliveries import TOPIC_INPUT
+
+        annot_msg = messages.alias("inbox_notes")
+        annot_stamp = transcript_order_value(annot_msg)
+        eligible_session_ids = select(candidates_cte.c.session_id).where(*eligible_where)
+        annotations_cte = _staged_cte(
+            select(
+                annot_msg.c.session_id.label("session_id"),
+                func.nullif(annot_stamp, "").label("note_at"),
+            )
+            .where(
+                annot_msg.c.platform == platform,
+                annot_msg.c.type == ANNOTATION_TYPE,
+                literal_column("+inbox_notes.session_id").is_not(None),
+                literal_column("+inbox_notes.session_id").in_(eligible_session_ids),
+                annot_msg.c.id.not_like(TOPIC_INPUT + "%"),
+                annot_msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
+                exclude_context_facts(annot_msg.c.id),
+            ),
+            "inbox_annotations",
+            materialized=use_materialized,
+        )
 
     last_activity_col = visible_message_at(
         candidates_cte.c.session_id,
