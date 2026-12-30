@@ -68,6 +68,12 @@ def test_every_app_webview_configuration_applies_debug_lockdown_mode():
         text = path.read_text(encoding="utf-8")
         if "WKWebViewConfiguration()" in text:
             actual.append(path)
-            assert "DebugLockdownMode.apply(to:" in text, path.relative_to(ROOT)
+            assert "DebugLockdownMode.apply(to:" in text, (
+                f"{path.relative_to(ROOT)} constructs WKWebViewConfiguration() without calling "
+                "DebugLockdownMode.apply(to:) inside #if DEBUG"
+            )
             assert outside_debug_lines(text, "DebugLockdownMode.apply(to:") == [], path.relative_to(ROOT)
-    assert actual == WEBVIEW_CONFIG_CARRIERS
+    assert actual == WEBVIEW_CONFIG_CARRIERS, (
+        "Every ios/Avibe/*.swift file that creates WKWebViewConfiguration() must apply "
+        "DebugLockdownMode.apply(to:) inside #if DEBUG and be listed in WEBVIEW_CONFIG_CARRIERS."
+    )

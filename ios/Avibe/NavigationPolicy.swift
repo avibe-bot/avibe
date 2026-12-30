@@ -31,10 +31,10 @@ enum VoiceConsentMarker: Equatable {
     /// the Web app manifest, outside the Show Page paths.
     static let script = #"""
     (() => {
+      if (/^\/(show|p)(\/|$)/.test(location.pathname)) return "other";
       if (document.querySelector('meta[name="avibe-voice-consent"]')?.content === "1") return "marked";
       const workbench = document.getElementById("root") !== null
-        && document.querySelector('link[rel="manifest"][href="/manifest.webmanifest"]') !== null
-        && !/^\/(show|p)\//.test(location.pathname);
+        && document.querySelector('link[rel="manifest"][href="/manifest.webmanifest"]') !== null;
       return workbench ? "unmarkedWorkbench" : "other";
     })()
     """#

@@ -2144,7 +2144,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     self.reply(replyHandler, error: .failed("consent"))
                     return
                 }
-                requester.request(overrideCovered: self.appLock?.isCovered) { [weak self, weak sourceWebView] state in
+                requester.request { [weak self, weak sourceWebView] state in
                     guard let self, let sourceWebView, let url = sourceWebView.url,
                           WebOrigin(url: url, requiresHTTPS: false) == origin
                     else {
@@ -2422,7 +2422,6 @@ final class NativeVoicePermissionRequester {
     }
 
     func request(
-        overrideCovered: Bool? = nil,
         completion: @escaping @MainActor (State) -> Void
     ) {
         let state = currentState()
@@ -2434,8 +2433,7 @@ final class NativeVoicePermissionRequester {
             waiters.append(completion)
             return
         }
-        let covered = overrideCovered ?? isCovered()
-        guard isActive(), !covered else {
+        guard isActive(), !isCovered() else {
             completion(.prompt)
             return
         }
@@ -2462,10 +2460,6 @@ final class NativeVoicePermissionRequester {
 enum DebugLockdownMode {
     static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
         defaults.integer(forKey: "AvibeLockdownMode") == 1
-    }
-
-    static var enabled: Bool {
-        isEnabled()
     }
 
     static func apply(to configuration: WKWebViewConfiguration, defaults: UserDefaults = .standard) {
