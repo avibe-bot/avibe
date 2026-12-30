@@ -13,7 +13,7 @@ import { useSyncExternalStore } from 'react';
 
 import { apiFetch } from './apiFetch';
 import { noteAppVoice } from './appVoice';
-import { getLocalSnapshotPrincipal, subscribeLocalSnapshotPrincipal } from './localSnapshots';
+import { subscribeLocalSnapshotPrincipal } from './localSnapshots';
 
 export type VoiceConsent = 'granted' | 'declined' | null;
 export type VoicePress = 'granted' | 'declined' | 'ask';
@@ -50,21 +50,26 @@ const set = (next: VoiceConsent | undefined) => {
  *  from `/api/cloud/token` or `/api/asr/transcribe`): the answer here is stale, so read it again. */
 export const VOICE_CONSENT_REQUIRED_EVENT = 'avibe:voice-consent-required';
 
-// Who may not write here has no voice either, and the instance refuses the read.
-let mayChat = true;
+// Whether the reader may write here; undefined until the page knows who it is. Who may not has no voice either: the
+// instance refuses the read and the answer, and no question is put to them.
+let mayChat: boolean | undefined;
 
-/** Told by the reader's rights. A right that comes while the page is open reads the answer then. */
-export function setVoiceReaderMayChat(next: boolean): void {
-  if (next === mayChat) return;
+/** Told with the reader's rights, and `undefined` as they go. A reader who may chat has the answer read at once. */
+export function setVoiceReader(next: boolean | undefined): void {
   mayChat = next;
-  if (next && getLocalSnapshotPrincipal()) void refreshVoiceConsent();
+  if (next) void refreshVoiceConsent();
+  else closeVoiceConsent();
 }
 
-// The answer belongs to the reader it was read for: a new reader reads its own.
-subscribeLocalSnapshotPrincipal((next) => {
+/** The answer may have changed without a word here: read it again, for a reader known to have one. */
+export function rereadVoiceConsent(): void {
+  if (mayChat) void refreshVoiceConsent();
+}
+
+// The answer belongs to the reader it was read for: a new reader reads its own (`setVoiceReader`).
+subscribeLocalSnapshotPrincipal(() => {
   applied = beginVoiceConsentRead();
   set(undefined);
-  if (next) void refreshVoiceConsent();
 });
 if (typeof window !== 'undefined') {
   window.addEventListener(VOICE_CONSENT_REQUIRED_EVENT, () => {
@@ -111,7 +116,7 @@ export function subscribeVoiceConsent(listener: () => void): () => void {
 
 /** Put the question up (`VoiceConsentHost` draws it). */
 export function askVoiceConsent(): void {
-  if (asking) return;
+  if (asking || mayChat === false) return;
   asking = true;
   emit();
 }
@@ -154,7 +159,7 @@ export async function resolveVoicePress(): Promise<VoicePress> {
 
 /** Read the answer now (the question does when it opens on an unknown answer). */
 export async function refreshVoiceConsent(): Promise<VoiceConsent | undefined> {
-  if (!mayChat) return known;
+  if (mayChat === false) return known;
   const read = beginVoiceConsentRead();
   try {
     const response = await apiFetch('/api/asr/status');
