@@ -327,7 +327,9 @@ def _process_table() -> str:
     lines: list[str] = []
     for process in psutil.process_iter(["pid", "ppid", "cmdline", "name"]):
         info = process.info
-        command = " ".join(info.get("cmdline") or []) or (info.get("name") or "")
+        # One line each, whatever an argument holds: a script passed with -c can
+        # contain lines that would read as processes of their own.
+        command = " ".join((" ".join(info.get("cmdline") or []) or info.get("name") or "").split())
         if command:
             lines.append(f"{info['pid']} {info.get('ppid') or 0} {command}")
     return "\n".join(lines)
@@ -554,16 +556,6 @@ async def reap_duplicate_claude_resume_processes(
     return await _reap_pid_set(target_pids, terminate_timeout=terminate_timeout, logger=logger)
 
 
-async def claude_tree_pids(pid: int) -> set[int]:
-    """The CLI and what it runs. Its commands stand in groups of their own, so its end alone leaves them at work."""
-    try:
-        rows = _parse_process_table(await asyncio.to_thread(_process_table))
-    except Exception:
-        # No process table, as on Windows: the CLI alone.
-        rows = []
-    return _runtime_related_pids(rows, pid)
-
-
 async def stop_claude_process(
     process: object | None,
     *,
@@ -579,7 +571,12 @@ async def stop_claude_process(
     pid = _process_pid(process)
     if pid is None or _process_returncode(process) is not None:
         return True
-    await _reap_pid_set(await claude_tree_pids(pid), terminate_timeout=timeout, logger=logger)
+    try:
+        rows = _parse_process_table(await asyncio.to_thread(_process_table))
+    except Exception:
+        # No process table, as on Windows: the CLI alone.
+        rows = []
+    await _reap_pid_set(_runtime_related_pids(rows, pid), terminate_timeout=timeout, logger=logger)
     wait = getattr(process, "wait", None)
     if callable(wait):
         try:
