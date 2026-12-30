@@ -795,6 +795,7 @@ def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard
     asked (Product, 2026-12-30): a direct chat, which one administrator reads, to whom the partner would say all of it; a topic outside
     a Project; one in a Project, which its Viewers read too; the main chat, which every Viewer reads. Of two alike the one he wrote in
     last. Never in a group: there strangers read what cannot be taken back."""
+    from core.im_input import sender_role
     from core.scheduled_tasks_models import parse_session_key
     from storage import rooms
 
@@ -803,9 +804,12 @@ def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard
         "ORDER BY t.created_at DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC"),
         {"turns": json.dumps(list(turns))}).mappings().all() if not row["is_emoji"]]  # An emoji asks nothing.
     topics = {topic: row for row in reversed(rows) if (topic := rooms.topic_of(row))}
+    alone = len({rooms.topic_of(row) or row["im_room"] for row in rows}) == 1
     for row in rows:
-        if row["im_role"] == "admin" and row["im_room"] and not rooms.topic_of(row) and parse_session_key(row["im_room"]).is_dm:
-            return row["im_room"], row["im_number"], True
+        if row["im_role"] == "admin" and row["im_room"] and not rooms.topic_of(row) and (chat := parse_session_key(row["im_room"])).is_dm:
+            # He was one when he wrote. That can have been before a wait for the quota: the answer to others only if he still is.
+            if alone or sender_role(conn, chat.platform, chat.scope_id) == "admin":
+                return row["im_room"], row["im_number"], True
     if topics:
         outside = set(conn.execute(sql("SELECT id FROM agent_sessions WHERE id IN (SELECT value FROM json_each(:ids)) AND scope_id IS NULL"),
                                    {"ids": json.dumps(list(topics))}).scalars())

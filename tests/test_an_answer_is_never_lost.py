@@ -15,6 +15,7 @@ from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from storage import message_deliveries as store, turn_speech
 from tests.agent_core.fakes import assistant
+from tests.test_app_rooms import bind
 from tests.test_closing_slip import ASKED, FROM_A_TASK, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
 from tests.test_one_slip_for_all import world  # noqa: F401
 from tests.test_other_backends_speak import chat  # noqa: F401
@@ -246,6 +247,8 @@ DIRECT, GROUP = 'telegram::user::7', 'telegram::channel::-100123'
     ([GROUP], 'main'), ([GROUP, 'main'], 'main'),
     # An emoji asks nothing.
     (['topic', 'an emoji in another topic'], 'topic'), (['main', 'an emoji in the direct chat'], 'main'),
+    # Whoever is no administrator any more reads the answer to his own question and to no other.
+    (['telegram::user::9'], 'telegram::user::9'), (['telegram::user::9', 'topic'], 'topic'), (['main', 'telegram::user::9'], 'main'), (['telegram::user::9', DIRECT], DIRECT),
 ])
 async def test_they_stand_in_the_narrowest_place_that_asked(talk, partner, management_http, tmp_path, asked, place):  # noqa: F811
     from storage import projects_service
@@ -254,6 +257,10 @@ async def test_they_stand_in_the_narrowest_place_that_asked(talk, partner, manag
     engine, owner, wakes = talk  # noqa: F811
     bot, _ = partner
     rooms = {'main': bot.session_id}
+    for user in '789':
+        bind(engine, f'telegram::user::{user}', handle=bot.handle)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE scope_settings SET role=CASE scope_id WHEN 'telegram::user::9' THEN 'member' ELSE 'admin' END WHERE scope_id LIKE 'telegram::user::%'")
 
     def room(name):
         if name not in rooms:
