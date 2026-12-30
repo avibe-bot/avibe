@@ -44,7 +44,7 @@ jobs:
           which opencode
           opencode --version
 
-      - name: Run rc49 List A.6 signed App gate (3-hop rc48 -> rc49 + OpenCode + rollback + quit/reopen)
+      - name: Run rc50 signed App gate (3-hop rc48 -> rc50 + OpenCode + rollback + quit/reopen)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -52,10 +52,10 @@ jobs:
           ROW3_V1_TAG: gh-v3.2.15rc48
           ROW3_V1_DMG: Avibe_3.2.15-rc.48_aarch64-apple-darwin.dmg
           ROW3_V1_SHA256: f4779523f62cb405785878c7b49d2fb946a5e3353a4f65544233f5790c339746
-          ROW3_V2_LABEL: rc49
-          ROW3_V2_TAG: gh-v3.2.15rc49
-          ROW3_V2_DMG: Avibe_3.2.15-rc.49_aarch64-apple-darwin.dmg
-          ROW3_V2_SHA256: c44f6126f2eaac50b4dd4a240a9a438100c59cff75f6f1ea10cc15d0a1591720
+          ROW3_V2_LABEL: rc50
+          ROW3_V2_TAG: gh-v3.2.15rc50
+          ROW3_V2_DMG: Avibe_3.2.15-rc.50_aarch64-apple-darwin.dmg
+          ROW3_V2_SHA256: 3065e3358d049645c8470e2c723431021b5d45ace1bf57ecd0887868771a31ef
           ROW3_EXPECT_DB_SUBSTR: "0160"
           ROW3_REQUIRE_BUTTON: "1"
           ROW3_T1_ONLY: "0"
