@@ -7,6 +7,7 @@ import base64
 from datetime import datetime, timezone
 import logging
 
+from vibe.i18n import t
 from vibe.ui_compat import Response, g, jsonify, request
 
 logger = logging.getLogger(__name__)
@@ -31,16 +32,20 @@ async def message_aloud(session_id: str, message_id: str):
     from core.services import settings as settings_service
     from vibe import ui_server
 
-    body = request.json
-    number = body.get("piece") if isinstance(body, dict) else None
-    if type(number) is not int or number < 0:
-        return ui_server._coded_error_response("invalid_piece", "piece is a number from 0.", 400)
     context = getattr(g, "authorization_context", None)
     language, user_key = ui_server._request_ui_language(), ui_server._voice_consent_user_key()
 
+    def refuse(code: str, status: int, **more):
+        return ui_server._coded_error_response(code, t(f"readAloud.{code}", language), status, **more)
+
+    body = request.json
+    number = body.get("piece") if isinstance(body, dict) else None
+    if type(number) is not int or number < 0:
+        return refuse("invalid_piece", 400)
+
     def look():
         config = settings_service.load_config()
-        if not read_aloud.offers(config.remote_access.vibe_cloud.instance_id):
+        if not read_aloud.offers(config):
             return "voice_unavailable", 503
         with ui_server._projects_engine().connect() as conn:
             conn.exec_driver_sql("BEGIN")
@@ -57,13 +62,12 @@ async def message_aloud(session_id: str, message_id: str):
 
     found = await asyncio.to_thread(look)
     if len(found) == 2:
-        code, status = found
-        return ui_server._coded_error_response(code, code, status)
+        return refuse(*found)
     config, pieces, voice = found
     if not pieces:
-        return ui_server._coded_error_response("nothing_to_read", "Nothing in this message can be spoken.", 422)
+        return refuse("nothing_to_read", 422)
     if number >= len(pieces):
-        return ui_server._coded_error_response("not_found", "The message has no such piece.", 404)
+        return refuse("not_found", 404)
 
     async def speak():
         return await cloud_audio(config, "speech", pieces[number], voice=voice, use=read_aloud.SPEECH_USE)
@@ -78,13 +82,12 @@ async def message_aloud(session_id: str, message_id: str):
             spoken = await speak()
     except VoiceUpstreamFailure as failure:
         if failure.detail == 429:
-            return ui_server._coded_error_response("voice_used_up", "This month's reading aloud is used up.", 429,
-                                                   again_on=_next_month(datetime.now(timezone.utc)))
+            return refuse("voice_used_up", 429, again_on=_next_month(datetime.now(timezone.utc)))
         logger.info("Reading aloud: no sound for piece %d of %d (%s)", number + 1, len(pieces), failure.detail)
-        return ui_server._coded_error_response("voice_failed", "The piece could not be spoken.", 502)
+        return refuse("voice_failed", 502)
     except ValueError as error:
         logger.info("Reading aloud: no sound for piece %d of %d (%s)", number + 1, len(pieces), error)
-        return ui_server._coded_error_response("voice_failed", "The piece could not be spoken.", 502)
+        return refuse("voice_failed", 502)
     return Response(base64.b64decode(spoken["audio"]), mimetype="audio/wav",
                     headers={"X-Aloud-Pieces": str(len(pieces)), "Cache-Control": "no-store"})
 

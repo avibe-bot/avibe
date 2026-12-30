@@ -248,6 +248,16 @@
     "applyUnacknowledged": "Backend refresh was not acknowledged by the controller.",
     "restartAccepted": "{agent} restarted. Running work finishes where it started; new turns use the new runtime."
   },
+  "readAloud": {
+    "invalid_piece": "The part to read is a number from 0.",
+    "voice_unavailable": "Messages cannot be read aloud on this Avibe.",
+    "session_send_forbidden": "Only people who can write in this chat can have a message read aloud.",
+    "not_found": "There is no such message to read.",
+    "read_aloud_consent_required": "Allow voice first, then tap again.",
+    "nothing_to_read": "Nothing here to read aloud.",
+    "voice_used_up": "Reading aloud is used up for this month.",
+    "voice_failed": "It was not read. Tap again."
+  },
   "errors": {
     "agentModelRequired": "Select a model for the {backend} Agent or Session in Avibe before running it.",
     "staleLoginSession": "Avibe is still running in a macOS login session that has ended. Open Terminal on the Mac's current desktop, run `vibe restart`, then try again. Do not retry this operation.",

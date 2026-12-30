@@ -248,6 +248,16 @@
     "applyUnacknowledged": "控制器未确认后端刷新请求。",
     "restartAccepted": "{agent} 已重启。正在进行的工作会在原来的运行环境中完成，新的对话轮次会使用新的运行环境。"
   },
+  "readAloud": {
+    "invalid_piece": "要念的段落应该是从 0 开始的数字。",
+    "voice_unavailable": "这个 Avibe 现在不能念消息。",
+    "session_send_forbidden": "能在这个对话里发消息的人才能让它念出来。",
+    "not_found": "没有这条可以念的消息。",
+    "read_aloud_consent_required": "先允许使用语音，再点一次。",
+    "nothing_to_read": "这条没有能念的文字。",
+    "voice_used_up": "这个月念完了。",
+    "voice_failed": "没念出来，再点一次。"
+  },
   "errors": {
     "agentModelRequired": "请先在 Avibe 中为 {backend} Agent 或会话选择模型。",
     "staleLoginSession": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",

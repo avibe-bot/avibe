@@ -119,16 +119,22 @@ def _said_path():
 
 def heard(instance_id: str, offered: bool) -> None:
     """avibe.bot has answered a report of this instance; a word that is missing is a no."""
-    if instance_id and offered != offers(instance_id):
+    if instance_id and offered != _said(instance_id):
         try:
             write_atomic(_said_path(), json.dumps({"instance_id": instance_id, "offered": offered}))
         except OSError as error:
             logger.warning("Could not keep whether messages can be read aloud: %s", error)
 
 
-def offers(instance_id: str | None) -> bool:
+def _said(instance_id: str | None) -> bool:
     try:
         said = json.loads(_said_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return bool(instance_id) and isinstance(said, dict) and said.get("instance_id") == instance_id and said.get("offered") is True
+
+
+def offers(config) -> bool:
+    """Whether messages can be read aloud on this Avibe: avibe.bot has a voice for it, and its owner has not switched voice
+    off. That one switch is about both ways, what is said to it and what it says."""
+    return config.audio_asr.enabled and _said(config.remote_access.vibe_cloud.instance_id)

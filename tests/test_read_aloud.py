@@ -66,14 +66,18 @@ def test_where_nothing_can_be_said_there_is_no_piece(text):
     assert read_aloud.pieces(text) == []
 
 
+def _config(instance_id, voice=True):
+    return SimpleNamespace(audio_asr=SimpleNamespace(enabled=voice), remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(instance_id=instance_id)))
+
+
 def test_what_avibe_bot_last_said_is_kept_for_this_instance_alone(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    assert not read_aloud.offers("one")
+    assert not read_aloud.offers(_config("one"))
     read_aloud.heard("one", True)
-    assert read_aloud.offers("one") and not read_aloud.offers("two") and not read_aloud.offers(None)
+    assert read_aloud.offers(_config("one")) and not read_aloud.offers(_config("two")) and not read_aloud.offers(_config(None))
     # The answer to a later report leaves the word out.
     read_aloud.heard("one", False)
-    assert not read_aloud.offers("one")
+    assert not read_aloud.offers(_config("one"))
 
 
 def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, monkeypatch):
@@ -93,7 +97,7 @@ def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, m
             return {"ok": True, **said}
         monkeypatch.setattr(remote_access, "_post_runtime_status", ask)
         assert remote_access.report_runtime_status(config)["ok"] is (said is not None)
-        return read_aloud.offers(config.remote_access.vibe_cloud.instance_id)
+        return read_aloud.offers(config)
 
     # A report that did not get through takes nothing back; an answer without the word does.
     assert [report(said) for said in ({}, {"read_aloud": True}, None, {"read_aloud": "yes"}, {"read_aloud": True}, {})] == [
@@ -116,7 +120,7 @@ async def cloud(monkeypatch):
     monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: SimpleNamespace(
         base_url=f"http://127.0.0.1:{port}", instance_id="synthetic", device_secret="synthetic"))
     monkeypatch.setattr("vibe.ui_read_aloud_routes._AGAIN_AFTER_SECONDS", 0)
-    monkeypatch.setattr(read_aloud, "offers", lambda _instance: True)
+    monkeypatch.setattr(read_aloud, "_said", lambda _instance: True)
     monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user, about="voice": "granted" if about == "read_aloud" else None)
     yield SimpleNamespace(asked=asked, answers=answers)
     await runner.cleanup()
@@ -169,10 +173,39 @@ async def test_nothing_is_read_where_it_is_not_offered_or_not_allowed(talk, here
         monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user, about="voice", answer=answer: answer if about == "read_aloud" else "granted")
         refused = await _aloud(owner, here, said["id"])
         assert (refused.status_code, refused.get_json()["code"]) == (403, "read_aloud_consent_required")
-    monkeypatch.setattr(read_aloud, "offers", lambda _instance: False)
+    monkeypatch.setattr(read_aloud, "_said", lambda _instance: False)
     refused = await _aloud(owner, here, said["id"])
     assert (refused.status_code, refused.get_json()["code"]) == (503, "voice_unavailable")
     assert cloud.asked == []
+
+
+async def test_voice_switched_off_by_the_owner_ends_the_reading_too(talk, here, published, cloud):  # noqa: F811
+    from core.services import settings
+
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+
+    def switch(on):
+        config = settings.load_config()
+        config.audio_asr.enabled = on
+        config.save()
+        return "read_aloud" in owner("GET", "/api/asr/status").get_json()
+
+    assert switch(True) and (await _aloud(owner, here, said["id"])).status_code == 200
+    # Also in the middle of a message: every piece asks again.
+    assert not switch(False)
+    refused = await _aloud(owner, here, said["id"], 1)
+    assert (refused.status_code, refused.get_json()["code"]) == (503, "voice_unavailable")
+    assert len(cloud.asked) == 1
+
+
+@pytest.mark.parametrize("language, words", [("zh", "这个月念完了。"), ("en", "Reading aloud is used up for this month.")])
+async def test_a_refusal_speaks_his_language(talk, here, published, cloud, monkeypatch, language, words):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    cloud.answers[:] = [429]
+    monkeypatch.setattr("vibe.ui_server._request_ui_language", lambda: language)
+    assert (await _aloud(owner, here, said["id"])).get_json()["message"] == words
 
 
 @pytest.mark.parametrize("answers, status, code, asked", [
@@ -214,7 +247,7 @@ async def test_one_question_asks_about_both_and_an_old_answer_says_nothing_of_th
 
     answer(choice="granted")  # As a page or an App from before the reading sends it.
     assert stands() == ("granted", None)  # avibe.bot has not said that this Avibe offers it.
-    monkeypatch.setattr(read_aloud, "offers", lambda _instance: True)
+    monkeypatch.setattr(read_aloud, "_said", lambda _instance: True)
     assert stands() == ("granted", {"consent": None})
     answer(choice="declined", about="read_aloud")
     assert stands() == ("granted", {"consent": "declined"})
