@@ -11,14 +11,17 @@ permissions:
 
 jobs:
   starts:
-    name: ${{ matrix.what }} ${{ matrix.shard }}
+    name: rc1 to rc2 ${{ matrix.line }} ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        what: [rc1, rc2]
-        shard: [1, 2, 3, 4, 5]
+        include:
+          - {line: fast, shard: 1, count: 10}
+          - {line: fast, shard: 2, count: 10}
+          - {line: slow, shard: 1, count: 2}
+          - {line: nonet, shard: 1, count: 2}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -29,19 +32,23 @@ jobs:
         with:
           version: "0.13.7"
           enable-cache: false
-      - name: Install
+      - name: Install rc1 and the wheel of the frozen rc2
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.what }}" = rc1 ]; then
-            halfb/wheel.sh v331
-          else
-            # The wheel that the CI of the frozen commit 053b6e50abd8 built.
-            gh run download 52758082563 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D wheel
-            gh run download 52758082563 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux-provenance -D proof
-            grep -r 053b6e50abd845dd4568d91ef5d24e4415411752 proof
-            uv venv -q --python 3.12 "$RUNNER_TEMP/v331"; uv pip install -q --python "$RUNNER_TEMP/v331/bin/python" wheel/*.whl
-          fi
-          grep -h asset_release_tag "$RUNNER_TEMP"/v331/lib/python*/site-packages/vibe/model_hub_runtime/cliproxyapi_manifest.json
+          halfb/wheel.sh v331
+          gh run download 52758082563 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D wheel
+          gh run download 52758082563 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux-provenance -D proof
+          grep -r 053b6e50abd845dd4568d91ef5d24e4415411752 proof
+          uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" wheel/*.whl
+          SITE=$(echo "$RUNNER_TEMP"/new/lib/python*/site-packages)
+          # The CI wheel calls itself 3.0.99rc1; only its number is set to the one it will have.
+          sed -i 's/^Version: 3.0.99rc1$/Version: 3.3.0rc2/' "$SITE"/avibe_os-*.dist-info/METADATA
+          grep -rl '3\.0\.99rc1' "$SITE/vibe" --include=_version.py | xargs -r sed -i 's/3\.0\.99rc1/3.3.0rc2/g'
       - name: Starts
-        run: COLD=1 ROUNDS=7 ENTRIES=0 CHARS=0 PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v331/bin/python" halfb/rows.py starts "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/work"
+          case "${{ matrix.line }}" in slow) export SLOW=1 LIMIT=420;; nonet) export NONET=60 LIMIT=900;; esac
+          python3 diag/first-starts/first_starts.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" ${{ matrix.count }}

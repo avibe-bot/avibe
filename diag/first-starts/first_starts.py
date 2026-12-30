@@ -117,12 +117,15 @@ else:
     assert not [p for p in (HOME / ".avibe").rglob("cli-proxy-api") if hashlib.sha256(p.read_bytes()).hexdigest() == new_sum]
 subprocess.run(["cp", "-a", str(HOME), str(SNAP)], check=True)
 EXTRA = {}
-if os.environ.get("SLOW"):  # everything the new Avibe fetches comes at about 5 Mbit/s: the engine alone takes a minute and a half
+GATE = [0.0]
+if os.environ.get("SLOW") or os.environ.get("NONET"):  # everything the new Avibe fetches comes at about 5 Mbit/s: the engine alone takes a minute and a half
     import socket
     import socketserver
 
     class Slow(socketserver.BaseRequestHandler):
         def handle(self):
+            if time.monotonic() < GATE[0]:
+                return  # no net
             head = b""
             while b"\r\n\r\n" not in head:
                 head += self.request.recv(4096)
@@ -137,7 +140,8 @@ if os.environ.get("SLOW"):  # everything the new Avibe fetches comes at about 5 
                 threading.Thread(target=up, daemon=True).start()
                 while data := far.recv(16384):
                     self.request.sendall(data)
-                    time.sleep(len(data) / 625_000)
+                    if os.environ.get("SLOW"):
+                        time.sleep(len(data) / 625_000)
 
     class Server(socketserver.ThreadingTCPServer):
         daemon_threads = allow_reuse_address = True
@@ -216,10 +220,16 @@ for n in range(1, COUNT + 1):
     log = HOME / ".avibe/logs/vibe_remote.log"
     size = log.stat().st_size if log.exists() else 0
     begin = time.monotonic()
+    GATE[0] = begin + float(os.environ.get("NONET", "0"))
     p = subprocess.Popen(["vibe", "start", "--no-open-browser"], env={**env(NEW), **EXTRA}, cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     done, asked = threading.Event(), [0]
     if os.environ.get("PAGE"):
         threading.Thread(target=page, args=(done, asked), daemon=True).start()
+    without = None
+    if os.environ.get("NONET"):  # what runs while there is no net
+        time.sleep(float(os.environ["NONET"]) - 5)
+        now = running()
+        without = "new" if now == new_sum else "old" if now == old_sum else now
     up = wait(lambda: running() == new_sum, LIMIT)
     total = round(time.monotonic() - begin, 1)
     try:
@@ -229,7 +239,7 @@ for n in range(1, COUNT + 1):
     time.sleep(2)
     done.set()
     text = log.read_bytes()[size:].decode(errors="replace") if log.exists() and log.stat().st_size >= size else log.read_text(errors="replace")
-    row = {"start": n, "engine up by itself after s": up, "which": "new" if running() == new_sum else "old" if running() == old_sum else running(),
+    row = {"start": n, "engine up by itself after s": up, "ran without a net": without, "which": "new" if running() == new_sum else "old" if running() == old_sum else running(),
            "crossings": text.count("install_already_running"), "resume failed": len(re.findall("runtime resume failed", text)),
            "check failed": text.count("lifecycle check failed"), "start command": p.returncode, "page asked": asked[0], "watched s": total}
     rows.append(row)
