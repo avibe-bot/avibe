@@ -6484,7 +6484,9 @@
         "and": "{{first}}和 {{second}}",
         "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
         "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
-      }
+      },
+      "bodyFromChat": "对话和记忆都会保留，它变回「{{project}}」里的话题「{{title}}」，可以接着聊。",
+      "bodyFromChatNoProject": "对话和记忆都会保留，它变回话题「{{title}}」，不在哪个项目里，可以接着聊。"
     },
     "notForDefaultAgent": "它是默认 Agent，先把默认换成别的 Agent 才能设为伙伴。",
     "menu": {
@@ -6637,6 +6639,22 @@
       "failed": "试听暂时放不出来，再点一次。",
       "speaking": "正在念",
       "unsaved": "没有存上，再点一次。"
+    },
+    "fromChat": {
+      "menu": "变成伙伴",
+      "otherProgram": "只有 Vibey 的话题能变成伙伴，这个话题是 {{backend}} 的。",
+      "title": "变成伙伴",
+      "description": "这个话题成为它的主对话，说过的和记住的都在。它会离开「{{project}}」，出现在伙伴里。",
+      "descriptionNoProject": "这个话题成为它的主对话，说过的和记住的都在。它会出现在伙伴里。",
+      "later": "头像和职责之后可以在编辑资料里修改。",
+      "confirm": "变成伙伴",
+      "done": "{{name}}已成为伙伴",
+      "failed": "没有变成，再试一次。",
+      "name": "名称",
+      "namePlaceholder": "例如：首席安全官",
+      "nameRequired": "请给伙伴起个名字。",
+      "full": "最多 {{max}} 位伙伴（不含{{main}}），移出一位后可以再添加",
+      "places": "{{taken}}/{{max}}"
     }
   },
   "editor": {

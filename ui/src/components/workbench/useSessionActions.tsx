@@ -1,7 +1,7 @@
 import type * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Archive, CircleCheck, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff } from 'lucide-react';
+import { Archive, CircleCheck, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff, UserPlus } from 'lucide-react';
 
 import { useApi } from '../../context/ApiContext';
 import type { WorkbenchSession } from '../../context/ApiContext';
@@ -11,6 +11,9 @@ import { useToast } from '../../context/ToastContext';
 import { useUnsavedChangesActionGuard } from '../../context/useUnsavedChangesActionGuard';
 import { changeSessionVisibility } from '../../lib/sessionVisibilityActions';
 import { archiveRequestIsLive, isSessionReadOnly, isSessionRestorableAfterArchive } from './sessionArchived';
+import { useBots } from '../../context/BotsContext';
+import { BACKEND_LABEL, type Backend } from '../../lib/backendAccent';
+import { BecomePartnerDialog } from './bots/BecomePartnerDialog';
 import { ArchiveSessionDialog } from './ArchiveSessionDialog';
 import type { SessionActionDescriptor } from './sessionActions';
 import { sessionLeaveAction, useEndTopic } from './useEndTopic';
@@ -64,6 +67,8 @@ export interface SessionActionsHandle {
   actions: SessionActionDescriptor[];
   /** Render this next to the menu — it carries its own open state. */
   archiveDialog: React.ReactNode;
+  /** SCRATCH (chat to partner): the question that asks for the name; beside the menu, like the archive one. */
+  partnerDialog: React.ReactNode;
   /** Open the archive confirm dialog (menu row, or the ⌘⇧D shortcut). */
   requestArchive: () => void;
   /** ``requestArchive`` can actually do something — i.e. there is a writable
@@ -100,6 +105,9 @@ export const useSessionActions = ({
   // instance outlives any one session (ChatPage is reused across ids), so a boolean
   // would be inherited by the next session — see archiveRequestIsLive.
   const [archiveRequestId, setArchiveRequestId] = useState<string | null>(null);
+  // SCRATCH (chat to partner): the chat the question "which name" was opened for.
+  const [becomingId, setBecomingId] = useState<string | null>(null);
+  const { canManage: canManageBots, limit: botLimit, atLimit: botsFull, mainBot, displayName: botName } = useBots();
   const [pinning, setPinning] = useState(false);
   const [forking, setForking] = useState(false);
   const [movingVisibility, setMovingVisibility] = useState(false);
@@ -296,6 +304,27 @@ export const useSessionActions = ({
       disabled: movingVisibility,
       onSelect: () => void toggleVisibility(),
     });
+    // SCRATCH (chat to partner): last of its group, after what the hand knows. Only who manages partners sees
+    // it, on a chat of its own that is not a partner's. A chat another program runs, and a full list of
+    // partners, keep the row and say why not.
+    if (canManageBots && lifecycleWritable && !botSession && !partnerTopic) {
+      const backend = target.agent_backend ?? 'vibey';
+      const otherProgram = backend !== 'vibey';
+      rows.push({
+        id: 'partner',
+        group: 'continue',
+        icon: UserPlus,
+        label: t('bots.fromChat.menu'),
+        disabled: otherProgram || botsFull,
+        title: otherProgram
+          ? t('bots.fromChat.otherProgram', { backend: BACKEND_LABEL[backend as Backend] ?? backend })
+          : botsFull && botLimit
+            // The words of the add dialog and the Agents page (`bots.limit`), which this menu's copy does not carry.
+            ? `${t('bots.fromChat.full', { max: botLimit.max, main: mainBot ? botName(mainBot) : t('bots.mainDefaultName') })} ${t('bots.fromChat.places', { taken: botLimit.count, max: botLimit.max })}`
+            : undefined,
+        onSelect: () => setBecomingId(target.id),
+      });
+    }
     if (leaveAction === 'archive') {
       rows.push({
         id: 'archive',
@@ -328,6 +357,11 @@ export const useSessionActions = ({
     requestArchive,
     archiveHint,
     lifecycleWritable,
+    canManageBots,
+    botsFull,
+    botLimit,
+    mainBot,
+    botName,
     botSession,
   ]);
 
@@ -345,9 +379,14 @@ export const useSessionActions = ({
     />
   ) : null;
 
+  const partnerDialog = target && becomingId === target.id ? (
+    <BecomePartnerDialog session={target} onOpenChange={(open) => setBecomingId(open ? target.id : null)} />
+  ) : null;
+
   return {
     actions,
     archiveDialog,
+    partnerDialog,
     requestArchive,
     canArchive: leaveAction !== null,
   };

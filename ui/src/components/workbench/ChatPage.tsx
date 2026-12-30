@@ -5275,6 +5275,7 @@ export const ChatPage: React.FC = () => {
   const {
     actions: sessionActions,
     archiveDialog: sessionArchiveDialog,
+    partnerDialog: sessionPartnerDialog,
     requestArchive,
     canArchive,
   } = useSessionActions({
@@ -6790,6 +6791,7 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
+      {sessionPartnerDialog}
       {moveDialogOpen && session && (
         <ChatTopicMoveHost
           session={session}

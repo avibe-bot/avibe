@@ -51,6 +51,9 @@ export type Bot = {
   /** Optional initial Session `agent_status` included on non-owner roster rows; live events
    *  remain authoritative after load. */
   agent_status?: 'idle' | 'running' | 'failed';
+  /** SCRATCH (chat to partner): it was an ordinary chat before, and where that chat stood: taken out of the
+   *  partners it goes back there. `project_name` null: its Project is gone, or it stood in none. */
+  from_chat?: { title: string | null; project_name: string | null } | null;
   /** When it was added (ISO); owner rows only. */
   created_at?: string | null;
   /** When the user last wrote to it (ISO); owner rows only. */
