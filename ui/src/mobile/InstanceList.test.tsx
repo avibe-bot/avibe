@@ -44,7 +44,7 @@ describe.each(['page', 'sheet'] as const)('instance dots in the real %s', (surfa
       instance('shared', { name: longName, available: false, relationship: 'shared', owner_email: 'owner@example.com', version: '3.2.13' }),
       instance('old-shell'), instance('null', { version: null }), instance('blank', { version: '  ' }),
       instance('unsafe', { version: '3.2.\u200b15' }), instance('oversized', { version: '3'.repeat(81) }),
-      instance('wrong-type', { version: 42 as unknown as string }),
+      instance('wrong-type', { version: 42 as unknown as string }), instance('source', { version: 'dev' }),
     ] };
     const common = { session: versioned, locked: false, onRefresh: noop, onAdd: noop, onAccount: noop,
       rows: { openingId: null, expandedId: null, failure: null, onOpen: noop } };
@@ -52,7 +52,7 @@ describe.each(['page', 'sheet'] as const)('instance dots in the real %s', (surfa
       ? <InstancesPage {...common} busy={null} errorKey={null} onReopen={noop} />
       : <InstanceSheetPage {...common} refreshing={false} stale={false} onClose={noop} />
     }</I18nextProvider>);
-    for (const [name, expected] of [['current', 'v3.2.15rc45'], ['online', 'v3.2.15rc44'], ['offline', 'v3.2.14'], [longName, 'v3.2.13']]) {
+    for (const [name, expected] of [['current', 'v3.2.15rc45'], ['online', 'v3.2.15rc44'], ['offline', 'v3.2.14'], [longName, 'v3.2.13'], ['source', 'dev']]) {
       const label = row(name).querySelector('[data-instance-version]')!;
       expect(label.textContent).toBe(expected);
       expect(label.className).toContain('bg-field');

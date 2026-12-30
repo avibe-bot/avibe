@@ -55,9 +55,10 @@ it('shows the last reported versions beside names across availability and owners
     item('weekend', false, { version: '3.2.14' }), shared, item('old-shell', false),
     item('null', false, { version: null }), item('blank', true, { version: '  ' }),
     item('unsafe', false, { version: '3.2.\u200b15' }), item('oversized', true, { version: '3'.repeat(81) }),
-    item('wrong-type', true, { version: 42 as unknown as string })]));
+    item('wrong-type', true, { version: 42 as unknown as string }), item('source', true, { version: 'dev' }),
+    item('clipped', false, { version: `${'3.2.15+'.padEnd(77, 'a')}...` })]));
   const chip = (id: string) => document.querySelector(`[data-instance-id="${id}"] [data-instance-version]`);
-  for (const [id, expected] of [['local', 'v3.2.15rc45'], ['studio', 'v3.2.15rc44'], ['weekend', 'v3.2.14'], ['team', 'v3.2.15rc42']]) {
+  for (const [id, expected] of [['local', 'v3.2.15rc45'], ['studio', 'v3.2.15rc44'], ['weekend', 'v3.2.14'], ['team', 'v3.2.15rc42'], ['source', 'dev'], ['clipped', `${'3.2.15+'.padEnd(77, 'a')}...`]]) {
     const label = chip(id)!;
     expect(label.textContent).toBe(expected);
     expect(label.className).toContain('bg-field');
