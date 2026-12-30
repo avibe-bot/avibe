@@ -40,7 +40,7 @@ def service(monkeypatch):
     monkeypatch.setattr(runtime, "verified_service_running", lambda: seen.running)
     monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: seen.running)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: (read_state()[0], seen.tunnel, read_state()[2]))
-    monkeypatch.setattr(binding_notice, "deliver_now", lambda: seen.posted.append(binding_notice._owed()))
+    monkeypatch.setattr(binding_notice, "deliver_now", lambda: seen.posted.append(binding_notice._due()))
     return seen
 
 
@@ -146,7 +146,11 @@ def test_inside_avibe_there_is_no_such_road(claim_peer, monkeypatch, capsys, nam
         monkeypatch.setenv(name, "x1")
     monkeypatch.setattr(agent, "_spawn", lambda _wanted: pytest.fail("a link was asked for"))
 
-    assert agent.start(OWNER) == 1 and agent.carry(OWNER) == 1
+    monkeypatch.setattr(agent, "end_waiting", lambda: pytest.fail("a link was withdrawn"))
+    monkeypatch.setattr(remote_access, "stop", lambda: {"ok": True, "stopped": False})
+
+    assert agent.start(OWNER) == 1 and agent.carry(OWNER) == 1 and agent.wait() == 1 and agent.cancel() == 1
+    assert cli.cmd_remote_stop(SimpleNamespace(json=False)) == 0  # The tunnel stops; the link is not its business.
 
     said = capsys.readouterr().err
     assert "turn on remote access" in said and "--account" not in said and not claim_peer.calls and not agent._read()
@@ -173,7 +177,7 @@ def test_two_starts_at_once_show_one_link(claim_peer, monkeypatch, capsys):
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == os.getpid())
 
     def beaten(wanted):
-        agent._write(state="waiting", id="x", account=wanted, url=LINK, expires_at=claim_peer.expiry, pid=os.getpid())
+        agent._write(state="waiting", id="x", account=wanted, url=LINK, expires_at=claim_peer.expiry, **agent._me())
         return {"state": "ended", "code": "claim_in_progress"}
 
     monkeypatch.setattr(agent, "_spawn", beaten)
@@ -190,15 +194,21 @@ def _withdrawn_by(how, terminal, monkeypatch):
     if how == "reset":
         terminal.answers = [""]
         return cli.cmd_remote_reset(SimpleNamespace())
+    if how == "rebind":
+        terminal.answers = ["n"]
+        return cli.cmd_remote_rebind(SimpleNamespace())
+    if how == "pair":
+        monkeypatch.setattr(remote_access, "pair_for_cli", lambda *_a, **_k: {"ok": False, "error": "invalid_pairing_key"})
+        return cli.cmd_remote_pair(SimpleNamespace(pairing_key="key_X"))
     terminal.answers = ["n"]
     return remote_login.run()
 
 
-@pytest.mark.parametrize("how", ["cancel", "stop", "reset", "person"])
+@pytest.mark.parametrize("how", ["cancel", "stop", "reset", "rebind", "pair", "person"])
 def test_a_person_at_this_computer_wins_over_a_waiting_link(halves, terminal, service, monkeypatch, capsys, how):
     assert agent.start(OWNER) == 0
     alive = [True]
-    monkeypatch.setattr(runtime, "pid_alive", lambda pid: alive[0] if pid == os.getpid() else False)
+    monkeypatch.setattr(agent, "_lives", lambda saved: bool(saved) and alive[0])
 
     def ended(_seconds):  # `end_waiting` polls the process; the waiting half ends once it is withdrawn.
         halves.finish()
@@ -219,7 +229,6 @@ def test_a_cancel_that_did_not_reach_it_never_sounds_like_one(halves, monkeypatc
     """The account confirmed a moment before: the waiting half finishes, whatever was asked meanwhile."""
     assert agent.start(OWNER) == 0
     capsys.readouterr()
-    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == os.getpid())
     monkeypatch.setattr(agent.time, "sleep", lambda _seconds: None)
 
     assert agent.end_waiting(seconds=0) is False
@@ -230,11 +239,67 @@ def test_a_cancel_that_did_not_reach_it_never_sounds_like_one(halves, monkeypatc
     assert "may still be bound" in said.err and "Nothing was bound" not in said.out + said.err
 
 
-def test_a_link_whose_process_died_is_said_to_be_lost(claim_peer, monkeypatch, capsys):
-    agent._write(state="waiting", id="x", account=OWNER, url=LINK, expires_at=claim_peer.expiry, pid=4242424)
-    monkeypatch.setattr(runtime, "pid_alive", lambda _pid: False)
+@pytest.mark.parametrize("left", ["nothing", "another program with its number", "no birth"])
+@pytest.mark.parametrize("state", ["waiting", "withdrawn", "starting"])
+def test_a_link_whose_process_died_is_said_to_be_lost(claim_peer, monkeypatch, capsys, left, state):
+    me = agent._me()
+    holder = {"nothing": {**me, "pid": 4242424}, "another program with its number": {**me, "born": me["born"] - 60},
+              "no birth": {"pid": me["pid"]}}[left]
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == os.getpid())
+    monkeypatch.setattr(agent.time, "sleep", lambda _seconds: pytest.fail("it waits for a stranger"))
+    agent._write(state=state, id="x", account=OWNER, url=LINK, expires_at=claim_peer.expiry, **holder)
 
-    assert agent.waiting() is None and agent.wait() == 1 and "is gone" in capsys.readouterr().err
+    assert agent.waiting() is None and agent.end_waiting() is None
+    assert agent.wait() == 1 and "is gone" in capsys.readouterr().err
+
+
+def test_a_link_withdrawn_before_the_acceptance_never_binds(claim_peer, monkeypatch, service):
+    """The person cancels while the answer of avibe.bot is under way, and before the watcher looks."""
+    told = []
+    real = personal_claims.ClaimsClient.observe
+
+    def observe(self, ticket):
+        grant = real(self, ticket)
+        agent._write(**{**agent._read(), "state": "withdrawn"})
+        return grant
+
+    monkeypatch.setattr(personal_claims.ClaimsClient, "observe", observe)
+
+    assert agent._carry(OWNER, told.append, tick=60) == 1
+    assert claim_peer.decisions == ["decline"] and not _instance() and binding_notice._owed() is None and not service.starts
+
+
+def test_a_withdrawn_link_lets_go_although_avibe_bot_does_not_answer(claim_peer, monkeypatch):
+    asked = []
+
+    def silent(self, ticket):
+        asked.append("decline")
+        raise personal_claims.ClaimError("control_plane_unreachable", 5)
+
+    def pending(self, ticket):
+        agent._write(**{**agent._read(), "state": "withdrawn"})
+        raise personal_claims.ClaimError("control_plane_unreachable", 5)
+
+    monkeypatch.setattr(personal_claims.ClaimsClient, "decline", silent)
+    monkeypatch.setattr(personal_claims.ClaimsClient, "observe", pending)
+    monkeypatch.setattr(personal_claims._Flow, "_wait", lambda self, _delay, **_how: self.cancel() if asked == [] and self.ticket and agent._read().get("state") == "withdrawn" else None)
+
+    assert agent._carry(OWNER, lambda _line: None, tick=60) == 1 and asked == ["decline"]
+
+
+def test_a_person_is_not_led_into_a_second_link_while_the_first_still_runs(terminal, monkeypatch, capsys):
+    monkeypatch.setattr(agent, "end_waiting", lambda: False)
+    monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a second link was asked for"))
+
+    assert remote_login.run() == 1 and "may still be bound" in capsys.readouterr().err
+
+
+def test_the_link_stands_on_disk_before_it_is_told(claim_peer, service):
+    """So whoever starts again after its starter died is shown the same one."""
+    def announce(line):
+        assert agent.waiting()["url"] == line["url"]
+
+    assert agent._carry(OWNER, announce, tick=60) == 0 and _instance() == "inst_A"
 
 
 @pytest.mark.parametrize("code,said", [
@@ -253,7 +318,7 @@ def test_no_link_says_why(claim_peer, monkeypatch, capsys, code, said):
 
 def test_how_long_to_wait_is_what_avibe_bot_said(claim_peer, monkeypatch, capsys):
     monkeypatch.setattr(personal_claims, "link_claim", lambda **_: SimpleNamespace(
-        run=lambda: {"state": "error", "code": "rate_limited", "retry_after_seconds": 42}))
+        ticket=None, run=lambda: {"state": "error", "code": "rate_limited", "retry_after_seconds": 42}))
     ends = []
 
     assert agent._carry(OWNER, ends.append, tick=0.01) == 1 and agent._say_end(ends[0], OWNER) == 1
@@ -262,8 +327,7 @@ def test_how_long_to_wait_is_what_avibe_bot_said(claim_peer, monkeypatch, capsys
 
 @pytest.mark.parametrize("state", ["pairing_recovery_required", "damaged", "resetting"])
 def test_nothing_was_bound_is_said_only_where_it_is_true(claim_peer, monkeypatch, capsys, state):
-    agent._write(state="starting", id="x", pid=4242424)
-    monkeypatch.setattr(runtime, "pid_alive", lambda _pid: False)
+    agent._write(state="starting", id="x", **{**agent._me(), "born": 1.0})
     monkeypatch.setattr(remote_rebind, "read_state", lambda: (state, False, None))
 
     for command in (agent.wait, agent.cancel, lambda: agent.start(OWNER)):
@@ -318,45 +382,112 @@ def test_the_waiting_half_finds_the_same_home(tmp_path, monkeypatch, home):
     assert os.path.samefile(handed, tmp_path / "relative-avibe")
 
 
-def test_the_first_opening_of_the_main_chat_brings_the_notice(pairing_host, monkeypatch):
+def _bind(claim_id="claim-1", *, email=OWNER, host="fixture.avibe.bot"):
+    """A binding made by a claim, with its debt, as the acceptance and the publication leave them."""
     from storage.importer import ensure_sqlite_state
-    from vibe import ui_server
 
     ensure_sqlite_state()
-    binding_notice.owe(host="fixture.avibe.bot", email=OWNER)
-    monkeypatch.setattr(binding_notice, "deliver_now", DELIVER_NOW)
-
-    answer = ui_server.app.test_client().get("/api/sessions/main")
-
-    assert answer.status_code == 200 and not binding_notice._path().exists()
+    binding_notice.owe(claim_id=claim_id, host=host, email=email)
+    assert remote_access.pair("key_A", "https://backend.test")["ok"]
+    cloud = V2Config.load().remote_access.vibe_cloud
+    personal_claims.record_bound(claim_id, remote_access._pairing_identity_from_cloud(cloud))
 
 
-def test_the_notice_stands_once_in_the_main_chat(pairing_host, monkeypatch):
+def _post(language="zh"):
     import asyncio
 
-    from sqlalchemy import select
-    from storage.db import get_cached_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import messages
     from vibe.i18n import t
 
-    ensure_sqlite_state()
-    binding_notice.owe(host="fixture.avibe.bot", email=OWNER)
-    debt = binding_notice._path().read_text()
-    post = lambda: asyncio.run(binding_notice.deliver(lambda key, **values: t(key, "zh", **values)))
-    with monkeypatch.context() as early:
-        early.setattr(binding_notice, "_room", lambda: None)
-        assert post() is False and binding_notice._path().read_text() == debt  # No main partner yet: still owed.
+    return asyncio.run(binding_notice.deliver(lambda key, **values: t(key, language, **values)))
 
+
+def _said():
+    from sqlalchemy import select
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import messages
+
+    with get_cached_sqlite_engine().connect() as conn:
+        rows = conn.execute(select(messages.c.content_text, messages.c.native_message_id, messages.c.content_json)).all()
+    return [row for row in rows if (row[1] or "").startswith("binding:")]
+
+
+def _main_chat():
     from core.bots import BotService
 
     with BotService() as bots:
         bots.ensure_main_bot()
-    assert post() is True and not binding_notice._path().exists()
-    binding_notice._path().write_text(debt)  # A crash between posting and settling.
-    post()
 
-    with get_cached_sqlite_engine().connect() as conn:
-        said = [row for row in conn.execute(select(messages.c.content_text, messages.c.native_message_id)) if (row[1] or "").startswith("binding:")]
-    assert len(said) == 1 and OWNER in said[0][0] and "fixture.avibe.bot" in said[0][0] and "解除绑定" in said[0][0]
-    assert post() is False and DELIVER_NOW() is False
+
+def test_the_first_opening_of_the_main_chat_brings_the_notice(pairing_host, monkeypatch):
+    from vibe import ui_server
+
+    _bind()
+    monkeypatch.setattr(binding_notice, "deliver_now", DELIVER_NOW)
+
+    answer = ui_server.app.test_client().get("/api/sessions/main")
+
+    assert answer.status_code == 200 and len(_said()) == 1 and not binding_notice._path().exists()
+
+
+def test_the_notice_stands_once_in_the_main_chat(pairing_host):
+    _bind()
+    debt = binding_notice._path().read_text()
+    assert _post() is False and binding_notice._path().read_text() == debt  # No main chat yet: still owed.
+
+    _main_chat()
+    assert _post() is True and not binding_notice._path().exists()
+    binding_notice._path().write_text(debt)  # A crash between posting and settling.
+    _post()
+
+    said = _said()
+    assert len(said) == 1 and OWNER in said[0][0] and "https://fixture.avibe.bot" in said[0][0] and "解除绑定" in said[0][0]
+    assert _post() is False and DELIVER_NOW() is False
+
+
+def test_the_notice_speaks_only_of_the_binding_its_claim_made(pairing_host):
+    """Reset and bound to somebody else before anybody opened the chat: the first account is not named."""
+    _bind()
+    _main_chat()
+    cloud = V2Config.load().remote_access.vibe_cloud
+    personal_claims.record_bound("claim-2", remote_access._pairing_identity_from_cloud(cloud))
+
+    assert _post() is False and not _said() and not binding_notice._path().exists()
+    assert personal_claims.binding_from("claim-1") is False and personal_claims.binding_from("claim-2") is True
+
+
+def test_a_reset_takes_both_records_with_it(bound_terminal, monkeypatch):
+    binding_notice.owe(claim_id="claim-1", host="fixture.avibe.bot", email=OWNER)
+    agent._write(state="bound", id="x", claim="claim-1", host="fixture.avibe.bot", email=OWNER, started=True)
+    bound_terminal.answers = ["yes"]
+
+    assert cli.cmd_remote_reset(SimpleNamespace()) == 0
+
+    assert not _instance() and not binding_notice._path().exists() and not agent._path().exists()
+
+
+def test_the_owner_is_told_also_when_the_waiting_half_died_right_after_the_acceptance(claim_peer, monkeypatch, service):
+    def killed(**_):
+        raise SystemExit("killed")
+
+    monkeypatch.setattr(remote_access, "pair_personal_claim", killed)
+    with pytest.raises(SystemExit):
+        agent._carry(OWNER, lambda _line: None, tick=60)
+
+    debt = binding_notice._owed()
+    assert debt["email"] == OWNER and binding_notice._due() is None  # Owed, and not said before it is true.
+    assert remote_access.pair("key_A", "https://backend.test")["ok"]
+    cloud = V2Config.load().remote_access.vibe_cloud
+    personal_claims.record_bound(debt["id"], remote_access._pairing_identity_from_cloud(cloud))
+    assert binding_notice._due() == debt
+
+
+def test_an_address_is_letters_in_the_chat_and_nothing_else(pairing_host, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("private")
+    _bind(email=f"![x](file://{secret})@evil.example")
+    _main_chat()
+
+    assert _post() is True
+
+    text, _, content = _said()[0]
+    assert "file:" not in text and "](" not in text and "secret.txt" in text and "attachment" not in (content or "")

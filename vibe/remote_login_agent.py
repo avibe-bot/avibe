@@ -122,18 +122,33 @@ def _read() -> dict:
     return saved if isinstance(saved, dict) else {}
 
 
-def waiting() -> dict | None:
-    """The link that waits now: its account, address and end. Not one whose process or time is over."""
+def _me() -> dict:
     from vibe import runtime
 
+    return {"pid": os.getpid(), "born": runtime.process_create_time(os.getpid())}
+
+
+def _lives(saved: dict) -> bool:
+    """Whether the waiting half still runs. Its number alone does not tell: another program may have it by now."""
+    from vibe import runtime
+
+    pid, born = saved.get("pid"), saved.get("born")
+    if saved.get("state") not in ("waiting", "withdrawn", "starting") or type(pid) is not int or not isinstance(born, (int, float)):
+        return False
+    now = runtime.process_create_time(pid) if runtime.pid_alive(pid) else None
+    return now is not None and abs(now - born) < 2
+
+
+def waiting() -> dict | None:
+    """The link that waits now: its account, address and end. Not one whose process or time is over."""
     saved = _read()
-    if saved.get("state") != "waiting" or not isinstance(saved.get("pid"), int):
+    if saved.get("state") != "waiting":
         return None
     try:
         over = datetime.fromisoformat(str(saved.get("expires_at")).replace("Z", "+00:00")).timestamp() <= time.time()
     except ValueError:
         return None
-    return None if over or not runtime.pid_alive(saved["pid"]) else saved
+    return saved if not over and _lives(saved) else None
 
 
 def end_waiting(seconds: float = 30) -> bool | None:
@@ -142,15 +157,13 @@ def end_waiting(seconds: float = 30) -> bool | None:
     True when it has ended, False when it still runs after ``seconds`` (the account may have confirmed
     just before, or avibe.bot does not answer), None when no link was waiting.
     """
-    from vibe import runtime
-
     saved = _read()
-    if saved.get("state") not in ("waiting", "withdrawn", "starting") or not runtime.pid_alive(saved.get("pid") or 0):
+    if not _lives(saved):
         return None
     if saved["state"] == "waiting":
         _write(**{**saved, "state": "withdrawn"})
     until = time.monotonic() + seconds
-    while runtime.pid_alive(saved["pid"]):
+    while _lives(saved):
         if time.monotonic() >= until:
             return False
         time.sleep(0.2)
@@ -242,8 +255,10 @@ def carry(wanted: str) -> int:
         return 1
 
     def announce(first: dict) -> None:
-        print(json.dumps(first), flush=True)
-        # Whoever started this may be gone by now; nothing after this line has a reader.
+        try:
+            print(json.dumps(first), flush=True)
+        except OSError:
+            pass  # Whoever started this is gone already. The link stands; the same command shows it again.
         silent = os.open(os.devnull, os.O_WRONLY)
         os.dup2(silent, 1)
         os.close(silent)
@@ -252,33 +267,48 @@ def carry(wanted: str) -> int:
 
 
 def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) -> int:
+    from core import binding_notice
     from vibe import personal_claims
 
     mine, told, over = uuid4().hex, threading.Event(), threading.Event()
 
     def show(url: str) -> None:
-        _write(state="waiting", id=mine, account=wanted, url=url, expires_at=claim.ticket.expiry, pid=os.getpid())
-        announce({"url": url})
+        _write(state="waiting", id=mine, account=wanted, url=url, expires_at=claim.ticket.expiry, **_me())
         told.set()
+        announce({"url": url})
+
+    def still_wanted() -> bool:
+        # Withdrawn from outside, or another link stands in the file, or it is gone.
+        now = _read()
+        return now.get("id") == mine and now.get("state") == "waiting"
+
+    def admit(claim_id: str, grant) -> bool:
+        # In the instant of the acceptance: a link withdrawn before it never binds, and whatever
+        # becomes of this process afterwards, the owner is told of the binding that came of it.
+        if not still_wanted():
+            return False
+        binding_notice.owe(claim_id=claim_id, host=grant.hostname, email=grant.email)
+        return True
 
     def watch() -> None:
-        # Withdrawn from outside, or another link stands in the file, or it is gone.
         while not over.wait(tick):
-            now = _read() if told.is_set() else {"id": mine}
-            if now.get("id") != mine or now.get("state") == "withdrawn":
+            if told.is_set() and not still_wanted():
                 try:
                     claim.cancel()
                 except personal_claims.ClaimError:
                     pass  # Already accepted: the binding stands, and is told as such.
                 return
 
-    claim = personal_claims.link_claim(show_link=show, expected_account=wanted)
+    claim = personal_claims.link_claim(show_link=show, expected_account=wanted, admit=admit)
     threading.Thread(target=watch, name="remote-login-withdrawn", daemon=True).start()
     try:
         view = claim.run()
     finally:
         over.set()
+    claim_id = claim.ticket.id if claim.ticket else ""
     if view.get("state") != "bound":
+        if view.get("code") != "pairing_recovery_required":
+            binding_notice.forget(claim_id)
         seconds = view.get("retry_after_seconds")
         end = {"state": ENDED, "code": str(view.get("code") or "declined"), "account": wanted,
                "seconds": seconds if type(seconds) is int and seconds > 0 else 60}
@@ -289,14 +319,11 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
         return 1
     host, email = view["hostname"], view["account"]["email"]
     # From here on it is bound, also if it was withdrawn a moment too late.
-    _write(state="starting", id=mine, pid=os.getpid())
-    from core import binding_notice
-
-    binding_notice.owe(host=host, email=email)
+    _write(state="starting", id=mine, **_me())
     started = remote_login.start_avibe(open_browser=False)
     if started:
         binding_notice.deliver_now()
-    _write(state="bound", id=mine, host=host, email=email, started=started)
+    _write(state="bound", id=mine, claim=claim_id, host=host, email=email, started=started)
     return 0 if started else 1
 
 
@@ -306,13 +333,15 @@ def _write(**facts) -> None:
 
 def wait() -> int:
     """Until the link that waits has ended, one way or the other. The caller's own limit may end this; the link stays."""
-    from vibe import runtime
+    from vibe.personal_claims import binding_from
 
+    if _inside_avibe():
+        return _refuse("inside")
     while True:
         saved = _read()
-        state, pid = saved.get("state"), saved.get("pid")
+        state = saved.get("state")
         if state in ("waiting", "withdrawn", "starting"):
-            if isinstance(pid, int) and runtime.pid_alive(pid):
+            if _lives(saved):
                 time.sleep(1)
                 continue
             if _read() != saved:
@@ -325,12 +354,14 @@ def wait() -> int:
     now = remote_rebind.read_state()[0]
     if now == "unpaired":
         return _refuse("nothing_waits")
-    if now == "bound" and state == "bound" and saved.get("host") and saved.get("email"):
+    if now == "bound" and state == "bound" and binding_from(saved.get("claim") or ""):
         return remote_login.say_standing(saved["host"], saved["email"], started=bool(saved.get("started")))
     return _standing() or 0
 
 
 def cancel() -> int:
+    if _inside_avibe():
+        return _refuse("inside")
     ended, now = end_waiting(), remote_rebind.read_state()[0]
     if ended is False and now == "unpaired":
         return _refuse("not_ended")

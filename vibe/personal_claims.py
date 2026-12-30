@@ -216,7 +216,7 @@ def redirect_origin_allows_auto_accept(origin: str, *, admitted_owner: bool) -> 
 
 class _Flow:
     constrained = False
-    def __init__(self, mode, locale, *, origin="", admitted_owner=False, expected=None, expected_account=None, confirm=None, show=None, on_bound=None):
+    def __init__(self, mode, locale, *, origin="", admitted_owner=False, expected=None, expected_account=None, admit=None, confirm=None, show=None, on_bound=None):
         self.on_bound = on_bound
         self._home: ClaimHome | None = None
         self.previous_expiry = None
@@ -226,7 +226,7 @@ class _Flow:
         self._declined_upstream = False
         self.mode, self.locale, self.origin = mode, locale, origin
         self.expected, self.confirm, self.show = expected, confirm, show
-        self.expected_account = expected_account
+        self.expected_account, self.admit = expected_account, admit
         self.lock = threading.Condition()
         self.ready = threading.Event()
         self.view = {"state": "starting"}
@@ -367,10 +367,11 @@ class _Flow:
                         try:
                             client.decline(ticket)
                         except ClaimError as exc:
-                            if exc.code in ("control_plane_unreachable", "rate_limited"):
+                            if exc.code in ("control_plane_unreachable", "rate_limited") and self.admit is None:
                                 raise  # retried below (the view reads "waiting" meanwhile)
                             # Best effort: a refused decline leaves at most a hold that expires.
-                            # Local consent is already fenced, and the person only cancelled.
+                            # Local consent is already fenced, and the person only cancelled. With ``admit``
+                            # somebody waits here for this claim to let go: it is said once, never repeated.
                     self.update("declined", code="subject_mismatch" if mismatch else "declined")
                     return
                 if grant is None:
@@ -436,6 +437,9 @@ class _Flow:
                             if self.cancelled:
                                 continue
                             self._check_time()
+                            if self.admit is not None and self.admit(ticket.id, result) is not True:
+                                self.cancelled = True  # Withdrawn meanwhile, in another process.
+                                continue
                             # Write before sending: a crash from here until durable pairing handoff is ambiguous.
                             _record_attempt(ticket, self._home, constrained=self.constrained)
                             self.accepting, grant = True, result
@@ -483,7 +487,7 @@ class _Flow:
                 backoff = min(60, max(2, backoff * 2))
                 self.update("waiting", code=exc.code, retry_after_seconds=delay)
             # Cancellation fences local consent immediately but may not bypass upstream backoff.
-            self._wait(delay, interrupt=self.mode == "desktop" and not self.accepting)
+            self._wait(delay, interrupt=(self.mode == "desktop" or self.admit is not None) and not self.accepting)
 
     def _decline_if_live(self):
         if (not self.accepting and not self._decline_attempted and self._cleanup_client and self.ticket
@@ -562,11 +566,27 @@ def _names(named: str, grant: Grant) -> bool:
     return hmac.compare_digest(named.translate(fold).encode(), grant.email.translate(fold).encode())
 
 
-def link_claim(*, show_link: Callable[[str], None], expected_account: str, locale="en") -> _Flow:
-    """A link claim whose account was named beforehand; its caller runs it, and may cancel it from another thread."""
-    if not text(expected_account, 254) or not callable(show_link):
+def link_claim(*, show_link: Callable[[str], None], expected_account: str, admit: Callable[[str, Grant], bool],
+               locale="en") -> _Flow:
+    """A link claim whose account was named beforehand; its caller runs it, and may cancel it from another thread.
+
+    ``admit(claim_id, grant)`` is the last word before the account is accepted: anything but True declines.
+    """
+    if not text(expected_account, 254) or not callable(show_link) or not callable(admit):
         raise ClaimError("link_confirmation_required")
-    return _Flow("link", locale, expected_account=expected_account, show=show_link)
+    return _Flow("link", locale, expected_account=expected_account, admit=admit, show=show_link)
+
+
+def binding_from(claim_id: str) -> bool | None:
+    """Whether this computer's binding came from this claim; None while that cannot be said (yet)."""
+    with config_file_lock():
+        bound = _outcome().get("bound", {})
+        cloud = local._config().remote_access.vibe_cloud
+        if not cloud.instance_id or not bound:
+            return None
+        if bound["claim_id"] != claim_id:
+            return False
+        return _binding_stamp(remote_access._pairing_identity_from_cloud(cloud)) == bound["generation"] or None
 
 
 def run_link(*, show_link: Callable[[str], None], expected_subject: str | None = None,

@@ -90,7 +90,10 @@ def run() -> int:
         return 1
     if (code := standing()) is not None:
         return code
-    if remote_login_agent.end_waiting():
+    if (ended := remote_login_agent.end_waiting()) is False:
+        print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
+        return 1
+    if ended:
         print(TEXT["link_ended"])
         print()
     return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish)

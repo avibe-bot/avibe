@@ -14928,8 +14928,10 @@ def cmd_remote_setup(args):
 
 
 def cmd_remote_rebind(args):
-    from vibe import remote_rebind
+    from vibe import remote_login_agent, remote_rebind
 
+    if remote_rebind._interactive():
+        remote_login_agent.end_waiting()
     return remote_rebind.run()
 
 
@@ -15040,7 +15042,8 @@ def cmd_remote_start(args):
 def cmd_remote_stop(args):
     from vibe import remote_access, remote_login_agent
 
-    if remote_login_agent.end_waiting() is False:
+    # The person's word, not that of whatever Avibe started: that has no say over a link.
+    if not remote_login_agent._inside_avibe() and remote_login_agent.end_waiting() is False:
         print(remote_login_agent.TEXT["not_ended"], file=sys.stderr)
     result = remote_access.stop()
     if getattr(args, "json", False):
