@@ -1,0 +1,138 @@
+// @vitest-environment jsdom
+// Where the bar of a message stands: near the finger, and always between the title bar and the input box.
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { MessageMark, WorkbenchMessage } from '../../context/ApiContext';
+import { keyOf } from '../../lib/reactions';
+import { MessageActions } from './MessageActions';
+
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+const [WIDTH, HEIGHT] = [260, 84];
+const message = { id: 'm', author: 'agent', type: 'result', platform: 'avibe', text: 'words' } as WorkbenchMessage;
+const WORDS = { emoji: '👍', by: 'user', mine: true, text: 'words', nth: 0 } as MessageMark;
+let boxes: Record<string, { top: number; bottom: number; left: number; right: number }>;
+
+beforeEach(() => {
+  vi.stubGlobal('innerWidth', 390);
+  vi.stubGlobal('innerHeight', 844);
+  // The title bar ends at 103, the input box begins at 730.
+  boxes = { chat: { top: 103, bottom: 730, left: 0, right: 390 }, bubble: { top: 300, bottom: 344, left: 16, right: 220 } };
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function box(this: HTMLElement) {
+    return (boxes[this.dataset.testid ?? ''] ?? { top: 0, bottom: 0, left: 0, right: 0 }) as DOMRect;
+  });
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(WIDTH);
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(HEIGHT);
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const tap = (x: number, y: number, marked?: string) => {
+  cleanup();
+  const scroller = { current: null as HTMLDivElement | null };
+  render(
+    <>
+      <div ref={scroller} data-testid="chat">
+        <div data-message-id="m"><div data-message-bubble="" data-testid="bubble">words{marked && <i data-word-line={marked} data-testid="line" />}</div></div>
+      </div>
+      <MessageActions scrollRef={scroller} messageById={new Map([['m', marked ? { ...message, marks: [WORDS] } : message]])} pickFor={null} onPickFor={vi.fn()} onQuote={vi.fn()} onReact={vi.fn()} />
+    </>,
+  );
+  fireEvent.click(screen.getByTestId('bubble'), { clientX: x, clientY: y });
+  const { top, left } = screen.getByRole('toolbar').style;
+  return { top: Number.parseFloat(top), left: Number.parseFloat(left) };
+};
+
+describe('the bar of a message', () => {
+  it('stands above a short one, wherever that is tapped', () => {
+    for (const y of [301, 322, 343]) expect(tap(118, y).top).toBe(300 - 8 - HEIGHT);
+  });
+
+  it('stands just over the finger on one longer than the screen, and just under it where that has no room', () => {
+    boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
+    expect(tap(195, 420).top).toBe(420 - 56 - 8 - HEIGHT);
+    expect(tap(195, 715).top).toBe(715 - 56 - 8 - HEIGHT);
+    expect(tap(195, 120).top).toBe(120 + 56 + 8);
+  });
+
+  it.each([['begins', 200, 2_000], ['ends', -1_500, 640]])('stands beside the end in view where a long one %s', (_name, top, bottom) => {
+    boxes.bubble = { top, bottom, left: 16, right: 374 };
+    for (let y = Math.max(104, top); y <= Math.min(729, bottom); y += 5) {
+      const bar = tap(195, y).top;
+      expect(bar).toBeGreaterThanOrEqual(103 + 8);
+      expect(bar + HEIGHT).toBeLessThanOrEqual(730 - 8);
+      expect(bar + HEIGHT <= y - 8 || bar >= y + 8).toBe(true);
+    }
+  });
+
+  it('goes under the first line of the chat and over the last one', () => {
+    boxes.bubble = { top: 115, bottom: 159, left: 16, right: 220 };
+    expect(tap(100, 130).top).toBe(159 + 8);
+    boxes.bubble = { top: 675, bottom: 719, left: 16, right: 220 };
+    expect(tap(100, 700).top).toBe(675 - 8 - HEIGHT);
+  });
+
+  it('stays off the title bar, the input box and the finger with the keyboard open', () => {
+    vi.stubGlobal('innerHeight', 425);
+    boxes.chat.bottom = 340;
+    boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
+    for (let y = 104; y < 340; y += 3) {
+      const bar = tap(195, y).top;
+      expect(bar).toBeGreaterThanOrEqual(103 + 8);
+      expect(bar + HEIGHT).toBeLessThanOrEqual(340 - 8);
+      expect(y < bar || y > bar + HEIGHT).toBe(true);
+    }
+  });
+
+  it('stays over a keyboard that lies over the page, and off the finger there', () => {
+    // Safari: the page is as tall as before, moved up a little; the chat still reaches down behind the keyboard.
+    vi.stubGlobal('visualViewport', { offsetTop: 120, height: 260 });
+    boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
+    for (let y = 121; y < 380; y += 3) {
+      const bar = tap(195, y).top;
+      expect(bar).toBeGreaterThanOrEqual(120 + 8);
+      expect(bar + HEIGHT).toBeLessThanOrEqual(380 - 8);
+      expect(y < bar || y > bar + HEIGHT).toBe(true);
+    }
+  });
+
+  it('gives up its gap before it lies over the input box', () => {
+    boxes.chat.bottom = 103 + HEIGHT + 5;
+    boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
+    const bar = tap(195, 150).top;
+    expect(bar).toBeGreaterThanOrEqual(103);
+    expect(bar + HEIGHT).toBeLessThanOrEqual(boxes.chat.bottom);
+  });
+
+  it('is centred on the finger, and held inside the chat', () => {
+    boxes.bubble = { top: 300, bottom: 344, left: 16, right: 374 };
+    expect([tap(200, 320).left, tap(20, 320).left, tap(370, 320).left]).toEqual([200 - WIDTH / 2, 8, 390 - WIDTH - 8]);
+    // On a desktop the sidebar and an open panel stand beside the chat.
+    vi.stubGlobal('innerWidth', 1_280);
+    Object.assign(boxes.chat, { left: 260, right: 960 });
+    boxes.bubble = { top: 300, bottom: 344, left: 292, right: 940 };
+    expect([tap(300, 320).left, tap(930, 320).left]).toEqual([260 + 8, 960 - WIDTH - 8]);
+  });
+
+  it('stands at the part in view when the press names no point', () => {
+    boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
+    expect(tap(0, 0)).toEqual({ top: 103 + 56 + 8, left: 8 });
+  });
+
+  it('stands under the last line of marked words, and over them where the input box would be', () => {
+    boxes.bubble = { top: -900, bottom: 1_500, left: 16, right: 374 };
+    boxes.line = { top: 400, bottom: 422, left: 40, right: 200 };
+    expect(tap(60, 410, keyOf(WORDS))).toEqual({ top: 422 + 8, left: 200 - WIDTH / 2 });
+    boxes.line = { top: 650, bottom: 672, left: 40, right: 200 };
+    expect(tap(60, 660, keyOf(WORDS)).top).toBe(650 - 8 - HEIGHT);
+    // No room beside them: the end away from the words, also when the keyboard pressed them and named no point.
+    vi.stubGlobal('innerHeight', 330);
+    boxes.chat.bottom = 300;
+    boxes.line = { top: 196, bottom: 290, left: 40, right: 200 };
+    expect(tap(60, 280, keyOf(WORDS)).top).toBe(103 + 8);
+  });
+});
