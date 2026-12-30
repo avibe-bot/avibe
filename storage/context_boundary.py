@@ -113,8 +113,10 @@ def display_rows(conn: Connection, sid: str, types):
     )
     if not boundary:
         return list(rows.scalars())
+    from storage.context_visibility import words_of_an_edit
+
     document, _ = boundary.read(conn)
-    saved = set(document["display"])
+    saved = set(document["display"]).difference(words_of_an_edit(document, sid, conn.exec_driver_sql)[0])
     return [mid for mid, seq, epoch in rows if boundary.includes(mid, seq, epoch, saved)]
 
 
