@@ -258,6 +258,19 @@ def test_what_comes_by_itself_fits_into_the_day_and_the_rest_waits(down, small, 
     assert down.states()["later"] == []
 
 
+@pytest.mark.parametrize("state,code", [("coming", 75), ("no_room", 75), ("waits", 0), ("again", 0), ("program", 0), ("gone", 0)])
+def test_whoever_waits_for_files_waits_on_while_one_of_them_comes_by_itself(monkeypatch, capsys, state, code):
+    """A Watch on `vibe inbox fetch` ends with 0. One that waits for room goes on by itself, so it is not the end."""
+    from vibe import cli_box, internal_client
+
+    later = [dict(n=0, name="a.bin", size=5, state=state, **(dict(need=7) if state == "no_room" else {})), dict(n=1, name="b.bin", size=5, state="gone")]
+    monkeypatch.setattr(cli_box, "_WAIT_SECONDS", 0)
+    monkeypatch.setattr(internal_client, "control_request_sync", lambda *args, **kwargs: dict(exit_code=0, payload=dict(number=3, files=[], later=later, until="2026-12-30T00:00:00+00:00")))
+    assert cli_box._cmd_fetch(SimpleNamespace(address="alice@one/3")) == code
+    said = capsys.readouterr()
+    assert "a.bin" in said.out and said.err == ("Not all of them yet.\n" if code else "")
+
+
 def test_a_strangers_files_wait_for_a_word_and_his_programs_for_nobody(down, small):
     from tests.test_mail_strangers import _open, _yes
 

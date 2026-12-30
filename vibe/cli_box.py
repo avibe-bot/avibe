@@ -257,6 +257,7 @@ def _files(files: list[dict[str, Any]]) -> list[str]:
             *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_safe(str(f['path']))}" for f in files)] if files else []
 
 
+_UNDER_WAY = ("coming", "no_room")  # One that waits for room comes by itself once there is some.
 _LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no longer there", "no_room": "no room on this computer",
           "again": "cannot be opened here any more; ask for it again", "program": "a program from somebody who is not in your user's contacts, so it is not brought here"}
 
@@ -542,7 +543,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
             if response["exit_code"]:
                 return _refusal("inbox.fetch", response["payload"], args)
             seen, away = response["payload"], None
-            if not any(f["state"] == "coming" for f in seen["later"]):
+            if not any(f["state"] in _UNDER_WAY for f in seen["later"]):
                 lines = [*_files(seen["files"]), *_later(seen["later"], seen["until"], _pos(seen["number"]))]
                 sys.stdout.write("\n".join(lines or ["This letter has no files."]) + "\n")
                 return 0
@@ -553,7 +554,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         if time.monotonic() + _WAIT_STEP > until:
             if seen and not away:
                 sys.stdout.write("\n".join(_later(seen["later"], seen["until"], _pos(seen["number"]))) + "\n")
-            large = not away and sum(f["size"] for f in seen["later"] if f["state"] == "coming") > 50_000_000
+            large = not away and sum(f["size"] for f in seen["later"] if f["state"] in _UNDER_WAY) > 50_000_000
             hint = f" In a Watch this goes on by itself and wakes you: vibe watch add -- vibe inbox fetch {args.address}" if large else ""
             sys.stderr.write(f"{away or 'Not all of them yet.'}{hint}\n")
             return 75
