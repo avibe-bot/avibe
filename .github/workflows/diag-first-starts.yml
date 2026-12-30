@@ -11,7 +11,6 @@ permissions:
 
 jobs:
   update:
-    if: false  # runs 52765831602 and 52766145512
     name: ${{ matrix.wheel }} ${{ matrix.how }} ${{ matrix.line }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -22,6 +21,7 @@ jobs:
           - {wheel: before, how: command, line: fast}
           - {wheel: after, how: command, line: fast}
           - {wheel: after, how: command, line: "5000"}
+          - {wheel: after, how: button, line: "5000"}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -41,12 +41,41 @@ jobs:
           mkdir base; curl -fsSLo base/avibe_os-3.2.14-py3-none-any.whl https://github.com/avibe-bot/avibe/releases/download/v3.2.14/avibe_os-3.2.14-py3-none-any.whl
           echo "60baa8f7961ed1895dee3c61d48244918662c8c653eec2af8142f91c45881718  base/avibe_os-3.2.14-py3-none-any.whl" | sha256sum -c -
           gh run download 52758082563 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci-before   # the frozen rc2
-          gh run download 52763905282 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci-after   # avibe-bot/avibe#7175
+          gh run download 52768883782 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci-after   # avibe-bot/avibe#7175
           diag/first-starts/renumber.sh ci-before before; diag/first-starts/renumber.sh ci-after after
           uv venv -q --python 3.12 "$RUNNER_TEMP/py"
       - name: Update while a person writes
         run: UV="$(command -v uv)" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/py/bin/python" diag/first-starts/update_from.py "$RUNNER_TEMP/work" base/*.whl ${{ matrix.wheel }}/*.whl ${{ matrix.how }} ${{ matrix.line }}
+  start:
+    name: after, a start without a net and the way back ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: rc1 and the wheel of the change
+        shell: bash
+        run: |
+          set -euo pipefail
+          halfb/wheel.sh v331
+          gh run download 52768883782 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci-after
+          diag/first-starts/renumber.sh ci-after after
+          uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" after/*.whl
+      - name: Two starts, no net for 90 seconds
+        run: NONET=90 BACK=1 PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/first_starts.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" 2
   row13:
+    if: false  # run 52769183139
     name: unknown provider, rc3 commit, ${{ matrix.mode }}
     runs-on: ubuntu-latest
     timeout-minutes: 30

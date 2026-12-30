@@ -66,6 +66,7 @@ threading.Thread(target=line.serve_forever, daemon=True).start()
 PROXY = f"http://127.0.0.1:{line.server_address[1]}"
 HOME, BIN = WORK / "home", WORK / "home/.local/bin"
 BIN.mkdir(parents=True)
+(WORK / "latest.json").write_text('{"info": {"version": "3.3.0"}}')
 
 
 def env(self):
@@ -73,7 +74,7 @@ def env(self):
             "UV_TOOL_BIN_DIR": str(BIN), "UV_TOOL_DIR": str(WORK / "uv-tools"), "HTTPS_PROXY": PROXY, "https_proxy": PROXY, "NO_PROXY": "127.0.0.1,localhost",
             "VIBE_SHOW_RUNTIME_OFFLINE": "1", "VIBE_ASKILL_AUTO_UPDATE": "0", "VIBE_INSTALL_SKIP_ASKILL": "1", "VIBE_INSTALL_SKIP_NODE": "1", "VIBE_INSTALL_SKIP_SHOW_RUNTIME": "1",
             "VIBE_INSTALL_SKIP_TMUX": "1", "VIBE_INSTALL_SKIP_AVAULT": "1", "VIBE_TMUX_OFFLINE": "1", "VIBE_GIT_OFFLINE": "1", "VIBE_CLOUDFLARED_OFFLINE": "1",
-            "AVIBE_UPGRADE_PACKAGE_SPEC": str(NEW)}
+            "AVIBE_UPGRADE_PACKAGE_SPEC": str(NEW), "AVIBE_UPDATE_METADATA_URL": (WORK / "latest.json").as_uri()}
 
 
 kit.Service.env = env
@@ -113,7 +114,7 @@ def running():
     return None
 
 
-for n in range(400):
+for n in range(4000):
     tape.SCRIPT[f"M-N{n}"] = [("text", f"Answer {n} of the tape.")]
 s = kit.start(WORK / "home/.local", WORK)
 (WORK / "project").mkdir()
@@ -175,7 +176,7 @@ else:
     command = subprocess.Popen([str(BIN / "vibe"), "upgrade"], env=s.env(), cwd=WORK, stdin=subprocess.DEVNULL, stdout=open(WORK / "upgrade.txt", "w"), stderr=subprocess.STDOUT)
     threading.Thread(target=lambda: print(f"  {at():6} s  the command ended:", command.wait(), flush=True), daemon=True).start()
 pressed, n, after = at(), 2, 0
-while after < 3 and at() < 700:
+while after < 3 and at() < 420:
     sent, took = at(), ask(n)
     rows.append((sent, took))
     if took is None or took > 3:
@@ -204,4 +205,4 @@ print("RESULT", json.dumps({"how": HOW, "line": LINE, "pressed s": pressed, "new
                             "messages": len(rows), "not answered": sum(t is None for _, t in rows), "answered twice": sum(v > 1 for v in again.values()), "longest wait s": max(t or 999 for _, t in rows),
                             "engine at the end": seen[-1][1]["engine"]}), flush=True)
 s.stop()
-os._exit(0)
+os._exit(0 if new_up else 1)
