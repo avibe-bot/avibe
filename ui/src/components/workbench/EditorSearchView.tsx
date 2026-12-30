@@ -443,7 +443,7 @@ const FileGroup: React.FC<{
       <button
         type="button"
         onClick={onToggle}
-        className="flex items-center gap-1.5 rounded px-1.5 py-1 text-left transition hover:bg-wash"
+        className="flex items-center gap-1.5 rounded px-1.5 py-1 text-left hover:bg-wash"
       >
         {collapsed ? <ChevronRight className="size-3 shrink-0 text-muted" /> : <ChevronDown className="size-3 shrink-0 text-muted" />}
         <CodeXml className="size-3.5 shrink-0 text-cyan-ink" />
@@ -468,7 +468,7 @@ const MatchRow: React.FC<{ match: SearchMatch; previewer: ((line: string, start:
   const post = match.text.slice(match.preview_end);
   const replaced = previewer ? previewer(match.text, match.preview_col) : null;
   return (
-    <button type="button" onClick={onClick} className="flex items-center gap-2 rounded px-1.5 py-0.5 text-left transition hover:bg-cyan-soft">
+    <button type="button" onClick={onClick} className="flex items-center gap-2 rounded px-1.5 py-0.5 text-left hover:bg-cyan-soft">
       <span className="w-7 shrink-0 text-right font-mono text-[11px] tabular-nums text-muted">{match.line}</span>
       <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">
         {pre}
