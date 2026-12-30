@@ -2150,7 +2150,7 @@ _INBOX_PREVIEW_TYPES = types_with("inboxPreview")
 _UNREAD_TYPES = types_with("unread")
 
 
-def _open_unread_predicate(kind: str):
+def _open_unread_predicate(kind: str, *, table=messages, literal_kind: bool = False):
     """Match ``ix_messages_unread_{session,scope}_open`` without ``INDEXED BY``.
 
     SQLite matches a partial index only when the query's ``WHERE`` clause
@@ -2159,14 +2159,19 @@ def _open_unread_predicate(kind: str):
     SQLite pick the much smaller open-unread partial indexes on post-0129
     databases while falling back cleanly to the full indexes on older schemas.
     """
+    kind_expr = (
+        bindparam("bulk_unread_kind", kind, literal_execute=True, unique=True)
+        if literal_kind
+        else kind
+    )
     clauses = [
-        messages.c.author == bindparam("unread_author", "agent", literal_execute=True, unique=True),
-        messages.c.read_at.is_(None),
-        messages.c.type == kind,
+        table.c.author == bindparam("unread_author", "agent", literal_execute=True, unique=True),
+        table.c.read_at.is_(None),
+        table.c.type == kind_expr,
     ]
     if kind != "assistant":
         clauses.append(
-            messages.c.type != bindparam("unread_not_assistant", "assistant", literal_execute=True, unique=True)
+            table.c.type != bindparam("unread_not_assistant", "assistant", literal_execute=True, unique=True)
         )
     return and_(*clauses)
 
@@ -2175,6 +2180,22 @@ def _unread_catalog_predicates() -> tuple[Any, ...]:
     # Each probe pins every key before session_id to a single value, so SQLite
     # can group in index order even when the catalog gains another unread type.
     return tuple(_open_unread_predicate(kind) for kind in _UNREAD_TYPES)
+
+
+_UNREAD_BULK_EXCLUSION_MIN_ROWS = 64
+_UNREAD_EXCLUDED_SESSIONS_CAP = 16384
+
+
+def _unread_bulk_guard(platform: str | None, kind: str, *, order_by_session: bool = False) -> Any:
+    """True only when an unread arm has >64 open rows (covering index probe)."""
+    probe = messages.alias()
+    stmt = select(literal(1)).where(
+        _unread_platform_filter(platform, table=probe),
+        _open_unread_predicate(kind, table=probe, literal_kind=True),
+    )
+    if order_by_session:
+        stmt = stmt.where(probe.c.session_id.is_not(None)).order_by(probe.c.session_id)
+    return stmt.offset(_UNREAD_BULK_EXCLUSION_MIN_ROWS).limit(1).exists()
 
 
 def _workspace_notice_unread_predicate() -> Any | None:
@@ -2220,13 +2241,13 @@ def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...
     return (*catalog, workspace, _bot_ending_predicate())
 
 
-def _unread_platform_filter(platform: str | None):
+def _unread_platform_filter(platform: str | None, *, table=messages):
     if platform is not None:
-        return messages.c.platform == platform
+        return table.c.platform == platform
     # The unread index begins with platform. Discover its actual keys (including
     # legacy platforms) by seeking the next one, not by reading every message
     # for SELECT DISTINCT. Keep discovery and counting in the same statement.
-    return messages.c.platform.in_(text("""
+    return table.c.platform.in_(text("""
         WITH RECURSIVE platforms(p) AS (
             SELECT min(platform) FROM messages
             UNION ALL
@@ -2240,41 +2261,78 @@ def _visibilities(topics):
     return (*INBOX_SESSION_VISIBILITIES, 'topic') if topics else INBOX_SESSION_VISIBILITIES
 
 
-def _session_not_excluded(topics=False, *, targeted: bool = False):
+def _session_not_excluded(
+    topics=False,
+    *,
+    targeted: bool = False,
+    bulk_guard: Any | None = None,
+):
     # Keep unplaced and legacy orphan messages (including NULL session_id in
-    # unread_summary). For a targeted single/small-set lookup, probe the
-    # Session by primary key; for a full unread scan across thousands of
-    # background Sessions, build a covering bloom-filtered set from
-    # ``ix_agent_sessions_status_visibility_activity`` via bounded status
-    # seeks so we avoid random table lookups into ``agent_sessions`` for
-    # every background row while preserving non-archived legacy statuses
-    # (e.g. ``imported``) and zero full-index scans.
+    # unread_summary). For sparse unread sets or targeted lookups, probe each
+    # unread Session by primary key so unrelated archived history is never
+    # touched; only when an unread arm carries >64 rows AND archived history is
+    # bounded (<=16,384 rows) build a covering bloom-filtered set from
+    # ``ix_agent_sessions_status_visibility_activity`` via bounded status seeks
+    # to avoid thousands of random ``agent_sessions`` table lookups.
     visibilities = _visibilities(topics)
-    if targeted:
-        return ~select(agent_sessions.c.id).where(
-            agent_sessions.c.id == messages.c.session_id,
-            or_(
-                agent_sessions.c.status == "archived",
-                agent_sessions.c.visibility.not_in(visibilities),
-            ),
-        ).exists()
+    pk_probe = ~select(agent_sessions.c.id).where(
+        agent_sessions.c.id == messages.c.session_id,
+        or_(
+            agent_sessions.c.status == "archived",
+            agent_sessions.c.visibility.not_in(visibilities),
+        ),
+    ).exists()
+    if targeted or bulk_guard is None:
+        return pk_probe
+    archived_probe = agent_sessions.alias()
+    archived_under_cap = ~select(literal(1)).where(
+        archived_probe.c.status == "archived",
+    ).offset(_UNREAD_EXCLUDED_SESSIONS_CAP).limit(1).exists()
+    use_bulk = select(literal(1)).where(bulk_guard, archived_under_cap).exists()
     excluded = union_all(
-        select(agent_sessions.c.id).where(
+        select(agent_sessions.c.id)
+        .select_from(
+            select(literal(1).label("ok"))
+            .where(bulk_guard, archived_under_cap)
+            .limit(1)
+            .subquery()
+            .join(agent_sessions, literal(True))
+        )
+        .where(
             agent_sessions.c.id.is_not(None),
             agent_sessions.c.status == "archived",
         ),
-        select(agent_sessions.c.id).where(
+        select(agent_sessions.c.id)
+        .select_from(
+            select(literal(1).label("ok"))
+            .where(bulk_guard, archived_under_cap)
+            .limit(1)
+            .subquery()
+            .join(agent_sessions, literal(True))
+        )
+        .where(
             agent_sessions.c.id.is_not(None),
             agent_sessions.c.status < "archived",
             agent_sessions.c.visibility.not_in(visibilities),
         ),
-        select(agent_sessions.c.id).where(
+        select(agent_sessions.c.id)
+        .select_from(
+            select(literal(1).label("ok"))
+            .where(bulk_guard, archived_under_cap)
+            .limit(1)
+            .subquery()
+            .join(agent_sessions, literal(True))
+        )
+        .where(
             agent_sessions.c.id.is_not(None),
             agent_sessions.c.status > "archived",
             agent_sessions.c.visibility.not_in(visibilities),
         ),
     )
-    return or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(excluded))
+    return case(
+        (use_bulk, or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(excluded))),
+        else_=pk_probe,
+    )
 
 
 def _hidden_ids(session_ids: Optional[Iterable[str]]) -> list[str]:
@@ -2353,16 +2411,30 @@ def unread_counts_by_session(
                 )
             )
         )
-    else:
-        # Filter excluded (archived / background) Sessions once per grouped
-        # session_id rather than once per unread message row; keeps legacy
-        # orphan messages that have no agent_sessions row.
-        query = query.having(_session_not_excluded(topics, targeted=bool(only_session or session_ids is not None)))
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
     # The branches are disjoint: one statement, and each arm still seeks its own index.
-    arms = [query.where(predicate) for predicate in unread_message_predicates(only_session)]
+    targeted_lookup = bool(only_session or session_ids is not None)
+    predicates = unread_message_predicates(only_session)
+    arms = []
+    for idx, predicate in enumerate(predicates):
+        arm = query.where(predicate)
+        if readable_sessions is None:
+            # Filter excluded (archived / background) Sessions once per grouped
+            # session_id rather than once per unread message row; keeps legacy
+            # orphan messages that have no agent_sessions row.
+            is_catalog = idx < len(_UNREAD_TYPES)
+            arm = arm.having(
+                _session_not_excluded(
+                    topics,
+                    targeted=targeted_lookup or not is_catalog,
+                    bulk_guard=None
+                    if (targeted_lookup or not is_catalog)
+                    else _unread_bulk_guard(platform, _UNREAD_TYPES[idx]),
+                )
+            )
+        arms.append(arm)
     if include_marks and platform in (None, "avibe"):
         sid = agent_sessions.c.id
         marks = _marks(sid, literal(0), topics=topics, hidden=hidden)
@@ -2459,8 +2531,13 @@ def unread_summary(
         )
         .where(_unread_platform_filter(platform), predicate, *hidden_filters)
         .group_by(*catalog_group_cols)
-        .having(_session_not_excluded(topics))
-        for predicate in _unread_catalog_predicates()
+        .having(
+            _session_not_excluded(
+                topics,
+                bulk_guard=_unread_bulk_guard(platform, kind, order_by_session=True),
+            )
+        )
+        for kind, predicate in zip(_UNREAD_TYPES, _unread_catalog_predicates())
     ]
     workspace_predicate = None if scope_only else _workspace_notice_unread_predicate()
     special = [_bot_ending_predicate()] if workspace_predicate is not None else []
@@ -2470,7 +2547,7 @@ def unread_summary(
                    messages.c.session_id.label("session_id"), func.count().label("cnt"))
             .where(_unread_platform_filter(platform), predicate, *hidden_filters)
             .group_by(messages.c.platform, messages.c.session_id)
-            .having(_session_not_excluded(topics))
+            .having(_session_not_excluded(topics, targeted=True))
         )
     if workspace_predicate is not None and WORKSPACE_NOTICE_SESSION_ID not in hidden_set:
         arms.append(
@@ -2482,7 +2559,7 @@ def unread_summary(
             )
             .where(_unread_platform_filter(platform), workspace_predicate)
             .group_by(messages.c.platform, messages.c.session_id)
-            .having(_session_not_excluded(topics))
+            .having(_session_not_excluded(topics, targeted=True))
         )
     if platform in (None, "avibe"):
         arms.append(_marks(literal(1), agent_sessions.c.scope_id, agent_sessions.c.id, literal(0),

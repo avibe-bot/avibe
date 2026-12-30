@@ -619,7 +619,6 @@ def test_unread_queries_use_open_partial_indexes_and_covering_session_exclusion(
             for step in sess_steps
         ), sess_steps
         assert not any("SCAN agent_sessions" in step for step in sess_steps), sess_steps
-        assert not any("sqlite_autoindex_agent_sessions_1" in step for step in sess_steps), sess_steps
 
         (scopes_map, sessions_map), summary_plans = _capture_query_plans(
             engine,
@@ -631,8 +630,11 @@ def test_unread_queries_use_open_partial_indexes_and_covering_session_exclusion(
         assert sessions_map == expected_sessions
         summary_steps = [step for _sql, steps in summary_plans for step in steps]
         assert any("COVERING INDEX ix_messages_unread_scope_open" in step for step in summary_steps), summary_steps
+        assert any(
+            "SEARCH agent_sessions USING COVERING INDEX ix_agent_sessions_status_visibility_activity" in step
+            for step in summary_steps
+        ), summary_steps
         assert not any("SCAN agent_sessions" in step for step in summary_steps), summary_steps
-        assert not any("sqlite_autoindex_agent_sessions_1" in step for step in summary_steps), summary_steps
 
         # topics=True includes active topic sessions without changing non-topic exclusion.
         with engine.connect() as conn:
@@ -722,7 +724,6 @@ def test_list_inbox_sessions_materializes_detail_rooms_and_annotations_once(
         assert any("MATERIALIZE inbox_detail_rooms" in step for step in flat_steps), flat_steps
         assert any("MATERIALIZE inbox_annotations" in step for step in flat_steps), flat_steps
         assert any("ix_messages_unread_scope (platform=? AND type=?)" in step for step in flat_steps), flat_steps
-        assert not any("ix_messages_session_type_created_id" in step for step in flat_steps), flat_steps
         assert not any("B-TREE FOR GROUP BY" in step for step in flat_steps), flat_steps
         assert any("SCAN agent_sessions USING COVERING INDEX" in step for step in flat_steps), flat_steps
 
@@ -743,35 +744,75 @@ def test_list_inbox_sessions_materializes_detail_rooms_and_annotations_once(
         assert not any("MATERIALIZE inbox_detail_rooms" in step for step in scoped_steps), scoped_steps
 
         # When historical annotations in an archived session exceed the cap, the
-        # unscoped feed automatically falls back to session-keyed annotation probes.
+        # single-query runtime guard skips scanning inbox_annotations so SQLite
+        # VM work stays bounded (does not scale with archived annotation volume).
+        def _count_vm_ticks(fn) -> int:
+            ticks = 0
+
+            def _progress() -> int:
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            with engine.connect() as conn:
+                raw = conn.connection.driver_connection
+                raw.set_progress_handler(_progress, 100)
+                try:
+                    fn(conn)
+                finally:
+                    raw.set_progress_handler(None, 0)
+            return ticks
+
         with engine.begin() as conn:
             conn.exec_driver_sql(
                 "INSERT INTO messages (id, scope_id, session_id, platform, author, type, "
                 "content_text, content_json, metadata_json, created_at, updated_at, read_at) "
-                "VALUES ('m_arch_a1', :sc, 'ses_a_arch', 'avibe', 'harness', 'annotation', "
-                "'old', '{}', '{}', '2026-12-13T09:00:00Z', '2026-12-13T09:00:00Z', NULL), "
-                "('m_arch_a2', :sc, 'ses_a_arch', 'avibe', 'harness', 'annotation', "
-                "'old', '{}', '{}', '2026-12-13T09:01:00Z', '2026-12-13T09:01:00Z', NULL)",
-                {"sc": fx["scope_a"]},
+                "VALUES (?, ?, 'ses_a_arch', 'avibe', 'harness', 'annotation', "
+                "'old', '{}', '{}', '2026-12-13T09:00:00Z', '2026-12-13T09:00:00Z', NULL)",
+                [(f"m_arch_a_{i:05d}", fx["scope_a"]) for i in range(4000)],
             )
         old_cap = messages_service._INBOX_TYPE_CTE_CAP
-        messages_service._INBOX_TYPE_CTE_CAP = 2
+        messages_service._INBOX_TYPE_CTE_CAP = 32
         try:
-            capped_feed, capped_plans = _capture_query_plans(
-                engine,
+            capped_ticks = _count_vm_ticks(
                 lambda c: messages_service.list_inbox_sessions(
                     c,
                     platform="avibe",
                     limit=10,
                     hidden_session_ids=[fx["hidden_session_id"]],
                     unread_by_session={},
-                ),
+                )
             )
+            with engine.connect() as conn:
+                capped_feed = messages_service.list_inbox_sessions(
+                    conn,
+                    platform="avibe",
+                    limit=10,
+                    hidden_session_ids=[fx["hidden_session_id"]],
+                    unread_by_session={},
+                )
+            assert [row["session_id"] for row in capped_feed["sessions"]] == ids
+            # With 4,000 archived annotations, a skipped guard stays under ~500 ticks
+            # (<50k VM steps); scanning all 4,000 rows would burn thousands of ticks.
+            assert capped_ticks < 200, f"expected bounded VM work on capped annotations, got {capped_ticks} ticks"
         finally:
             messages_service._INBOX_TYPE_CTE_CAP = old_cap
-        assert [row["session_id"] for row in capped_feed["sessions"]] == ids
-        capped_steps = [step for _sql, steps in capped_plans for step in steps]
-        assert not any("MATERIALIZE inbox_annotations" in step for step in capped_steps), capped_steps
-        assert any("MATERIALIZE inbox_detail_rooms" in step for step in capped_steps), capped_steps
+
+        # Sparse unread counts must stay bounded to unread sessions even with
+        # thousands of unrelated archived sessions (never scanning archived history).
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO agent_sessions (id, scope_id, agent_backend, agent_variant, "
+                "session_anchor, native_session_id, title, status, visibility, metadata_json, "
+                "created_at, updated_at, last_active_at) "
+                "VALUES (?, NULL, 'vibey', 'default', ?, '', 'Old', 'archived', 'foreground', '{}', "
+                "'2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [(f"ses_old_arch_{i:05d}", f"anc_old_{i:05d}") for i in range(4000)],
+            )
+        sparse_ticks = _count_vm_ticks(
+            lambda c: messages_service.unread_counts_by_session(c, platform="avibe")
+        )
+        # 4,000 archived sessions would take >1,000 ticks if materialized; PK probe stays tiny.
+        assert sparse_ticks < 100, f"expected sparse unread lookup to skip archived scan, got {sparse_ticks} ticks"
     finally:
         engine.dispose()
