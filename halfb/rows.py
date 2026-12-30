@@ -850,7 +850,7 @@ def restarts(s, way):
     for switch in ("+every", "+slip"):
         s.vibe("bot", "speaking", switch, "on")
     room = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]["session_id"]
-    busy, new_venv, table = Path("/tmp/probe6972/busy.txt"), s.venv, []
+    busy, new_venv, table = Path("/tmp/probe6972/busy.txt"), VENV, []
     told = lambda: [r["text"] for r in s.page(room) if r["author"] != "user" and (r.get("text") or "").strip()]  # noqa: E731
 
     def service():
@@ -999,6 +999,36 @@ def restarts(s, way):
             left = all_old & service()
             must(not left, f"{what}: no process of before is left {[Path(f'/proc/{p}/cmdline').read_bytes().replace(bytes(1), b' ')[-160:] for p in left if runs(p)]}")
             print(f"      his word was taken in {taken} s after the press | {job()}", flush=True)
+    elif way == "up":  # begun on the version before (HALFB_OLD), then the new one restarts it, for the first time: its engine is not there yet (#7189)
+        def engine(seen):
+            try:
+                e = s.api("models/runtime/status")["runtime"]
+                now = (s.api("version")["current"], (e.get("manifest") or {}).get("asset_release_tag"), (e.get("status") or {}).get("installed_version"), (e.get("status") or {}).get("health"))
+            except (OSError, RuntimeError, ValueError, KeyError):
+                now = ("nobody answers",)
+            if not seen or seen[-1][1] != now:
+                seen.append((round(time.time() - t0, 1), now))
+        for k, (name, to, kind, pace) in enumerate((("the first time up", new_venv, "LONGA", 0.5), ("back", os.environ["HALFB_OLD"], "BUSYL", 0.02), ("up again", new_venv, "BUSY", 0.02), ("back, an answer", os.environ["HALFB_OLD"], "LONGA", 0.5), ("up again, an answer", new_venv, "LONGA", 0.5)), 1):
+            since, words, commands = turn(name, kind, k, pace, alone=True)
+            s.say(room, f"CASE-W-ONE{k} And one more thing.")
+            words.append(f"W-ONE{k}")
+            pid, seen = main_pid(), []
+            t0 = time.time()
+            s.venv = to
+            print("      restart:", s.vibe("restart").strip().replace("\n", " | ")[:160], flush=True)
+            while runs(pid) and time.time() < t0 + 120:
+                engine(seen)
+                time.sleep(0.3)
+            tape.PACE[0] = 0.02
+            while time.time() < t0 + 240 and not all(any(f"DONE-{w}" in t.split() for t in (told() if seen[-1][1] != ("nobody answers",) else [])) for w in words):
+                engine(seen)
+                time.sleep(0.4)
+            took = round(time.time() - t0, 1)
+            print(f"      {name}: both told after {took} s; the engine: {seen}", flush=True)
+            s.ready()
+            judge(name, words, commands, since, t0, (took, ""))
+            engine(seen)
+            print(f"      now {seen[-1][1]}", flush=True)
     elif way == "frozen":
         for k, by in enumerate(("command", "button"), 1):
             name = f"frozen, by the {by}"
@@ -1098,7 +1128,7 @@ def main():
         (site / "halfb_sql.py").write_text(HOOK)
         (site / "halfb_sql.pth").write_text("import halfb_sql\n")
         os.environ["HALFB_SQL"] = str(WORK.resolve() / "sql")
-    s = start(VENV, WORK, slack=LANE if LANE in ("concise", "off") else None)
+    s = start(os.environ["HALFB_OLD"] if LANE == "up" else VENV, WORK, slack=LANE if LANE in ("concise", "off") else None)
     try:
         if LANE == "page":
             for case in ("TEXT-ZH", "TEXT-EN", "TWO-ZH", "TWO-EN", "SEAMS-EN", "LIST-ZH", "LIST-EN", "CODE", "INDENT", "SILENT-ZH", "SILENT-EN", "PAIR-ZH", "PAIR-EN", "LT-ZH", "LT-EN", "TOOL-ARGS", "TOOL-DONE"):
@@ -1123,7 +1153,7 @@ def main():
             waiting(s)
         elif LANE == "wakes":
             wakes(s)
-        elif LANE in ("command", "button", "frozen", "rc1"):
+        elif LANE in ("command", "button", "frozen", "rc1", "up"):
             restarts(s, LANE)
         elif LANE == "closed":
             closed(s)
