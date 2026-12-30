@@ -177,7 +177,6 @@ import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/s
 import { installNavigationMotion } from './lib/navigationMotion';
 import { VoiceInputFallbackNotice } from './components/voice/VoiceInputFallbackNotice';
 import { withCopy } from './i18n/surfaceCopy';
-import { applyTopicListCopySync, isTopicListCopyEnabled, preloadTopicListCopy } from './i18n/topicList';
 
 const LegacySettingsRedirectRoute = ({ to }: { to: string }) => {
   const { hash } = useLocation();
@@ -637,22 +636,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // flag as soon as the session answers, before the setup check).
         const behindReplay = provisionalRef.current;
 
-        const commitAuthorizationSession = (session: SessionInfo): Promise<void> | void => {
-            const applySession = () => {
-                provisionalRef.current = false;
-                setProvisional(false);
-                setAuthorizationSession(session);
-            };
-            const wantsTopicList = 'topic_list' in session && session.topic_list === true;
-            if (wantsTopicList && !isTopicListCopyEnabled()) {
-                return preloadTopicListCopy().then((loaded) => {
-                    if (superseded()) return;
-                    if (loaded) applyTopicListCopySync(true);
-                    applySession();
-                });
-            }
-            applyTopicListCopySync(wantsTopicList);
-            applySession();
+        const commitAuthorizationSession = (session: SessionInfo): void => {
+            provisionalRef.current = false;
+            setProvisional(false);
+            setAuthorizationSession(session);
         };
 
         checkRemoteAuthForPath(location.pathname, getAuthSession).then(async ({ session, loginRequired, checkSetup }) => {
@@ -660,11 +647,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             const unavailable = session.remote && session.authenticated && session.authorization_state === 'unavailable';
             // Behind a mounted shell, no verdict is not a new session: the shell keeps its own.
             if (!(behindShell && unavailable)) {
-                const pending = commitAuthorizationSession(session);
-                if (pending) {
-                    await pending;
-                    if (superseded()) return;
-                }
+                commitAuthorizationSession(session);
             } else {
                 provisionalRef.current = false;
                 setProvisional(false);
@@ -767,11 +750,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             const retryUnavailable = Boolean(authCheck?.session.remote && authCheck.session.authenticated
                 && authCheck.session.authorization_state === 'unavailable');
             if (authCheck?.session && !(behindShell && retryUnavailable)) {
-                const pending = commitAuthorizationSession(authCheck.session);
-                if (pending) {
-                    await pending;
-                    if (superseded()) return;
-                }
+                commitAuthorizationSession(authCheck.session);
             } else {
                 provisionalRef.current = false;
                 setProvisional(false);

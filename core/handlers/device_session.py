@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from core import async_timeouts
 from core import surface_v1 as wire
 from core.bots import bot_from_agent, bot_session_id, bot_voice, voice_target_refusal
 from core.handlers.device_chat import identifier
@@ -566,7 +567,7 @@ class DeviceSessions:
         explicit_recovery = words in {"read the previous result", "read it", "读一下之前的结果", "读一下"}
         if not text.strip() or explicit_recovery:
             remaining = None if deadline is None else max(0, deadline + 4 - time.time() - REPLY_MARGIN_SECONDS)
-            async with asyncio.timeout(remaining):
+            async with async_timeouts.timeout(remaining):
                 return await self.recover(peer, conversation, rid, emit, explicit=explicit_recovery)
         reply = direct_reply(words)
         if reply is None:

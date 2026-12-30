@@ -49,7 +49,7 @@ def up(homes, monkeypatch, tmp_path):  # noqa: F811
             paths.append(path)
         sources = tuple(mail_sources.take(str(path)) for path in paths)
         text = mail_enclosed.written(body, [Enclosed(path.name, source.size, source.sha256) for path, source in zip(paths, sources)])
-        parcel = Parcel(ulid(homes.relay.now), tuple(path.name for path in paths), sources)
+        parcel = Parcel(ulid(homes.relay.now), tuple(path.name for path in paths), sources) if files else None
         store, peer = homes.store("One"), homes.relay.keys["Two"]
         if stranger:
             return store.queue_stranger("ses_alice", peer, to, "", text, epoch=homes.services["One"]._scope[0].pairing_epoch, parcel=parcel)

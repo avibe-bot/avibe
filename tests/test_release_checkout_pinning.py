@@ -54,6 +54,7 @@ def test_release_tooling_never_runs_from_an_unpinned_checkout():
         "certum-windows-sign",
         "stage-desktop",
         "stage-macos",
+        "stage-rc-macos",
         "announce-stable",
         "release",
     }

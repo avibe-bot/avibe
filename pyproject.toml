@@ -49,6 +49,7 @@ dependencies = [
     "claude-agent-sdk>=0.2.162; sys_platform != 'win32'",
     "claude-agent-sdk>=0.2.158,<0.2.160; sys_platform == 'win32'",
     "anyio>=4.16.0",
+    "async-timeout>=5.0.1; python_version < '3.11'",
     "APScheduler>=3.10.4",
     "tzlocal>=5.4.5",
     "slack-sdk>=3.26.0",

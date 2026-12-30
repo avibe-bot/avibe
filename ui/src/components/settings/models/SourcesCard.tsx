@@ -2,15 +2,17 @@ import * as React from 'react';
 import { LoaderCircle, Plus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { ModelHubInfoHint } from './ModelHubInfoHint';
 import { foldRegionRead, type RegionRead } from './regionRead';
 import { SourceRow } from './SourceRow';
 import { SourcePrivacyToggle } from './SourcePrivacy';
-import type { AgentBackend, HostedWebSearchToolStatus, Source } from './types';
+import type { AgentBackend, HostedWebSearchToolStatus, SetAsideSource, Source } from './types';
 
 export const SourcesCard: React.FC<{
   read: RegionRead<Source[]>;
+  setAsideSources?: readonly SetAsideSource[];
   onRetry: () => void;
   retryDisabled?: boolean;
   retryRef?: React.Ref<HTMLButtonElement>;
@@ -22,7 +24,7 @@ export const SourcesCard: React.FC<{
   subscriptionTriggerRef?: React.Ref<HTMLButtonElement>;
   activeBackends?: ReadonlySet<AgentBackend>;
   searchTool?: HostedWebSearchToolStatus;
-}> = ({ read, onRetry, retryDisabled = false, retryRef, readFailureCopy, onOpenSource, onAddApiKey, onAddSubscription, subscriptionPickerOpen, subscriptionTriggerRef, activeBackends, searchTool }) => {
+}> = ({ read, setAsideSources = [], onRetry, retryDisabled = false, retryRef, readFailureCopy, onOpenSource, onAddApiKey, onAddSubscription, subscriptionPickerOpen, subscriptionTriggerRef, activeBackends, searchTool }) => {
   const { t } = useTranslation();
   const sources = foldRegionRead<Source[], Source[] | undefined>(read, {
     loading: () => undefined,
@@ -50,7 +52,7 @@ export const SourcesCard: React.FC<{
         </span>
         {sources !== undefined && <span className="flex items-center gap-2">
           {sources.some((source) => source.account_label || source.base_url || source.masked_credential) && <SourcePrivacyToggle />}
-          <span className="model-hub-pill model-hub-upstream-count border">{t('settings.models.upstream.count', { count: sources.length })}</span>
+          <span className="model-hub-pill model-hub-upstream-count border">{t('settings.models.upstream.count', { count: sources.length + setAsideSources.length })}</span>
         </span>}
       </div>
       <div className="flex-1 space-y-2.5 p-3">
@@ -60,8 +62,27 @@ export const SourcesCard: React.FC<{
             ? <div className="flex h-full min-h-36 flex-col items-center justify-center gap-3 px-4 text-center"><p className="text-[12px] text-muted">{t('settings.models.upstream.unread')}</p><Button ref={retryRef} variant="outline" size="xs" disabled={retryDisabled} onClick={onRetry}>{t('settings.models.upstream.retry')}</Button></div>
             : <>
                 {read.kind === 'degraded' && read.cause === 'read_failed' && <div className="mb-2 flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/[0.08] px-3 py-2"><p className="text-[11px] text-destructive-ink">{readFailureCopy ?? t('settings.models.upstream.unread')}</p><Button ref={retryRef} variant="outline" size="xs" disabled={retryDisabled} onClick={onRetry}>{t('settings.models.upstream.retry')}</Button></div>}
-                {groups.length > 0
-                  ? groups.map((group) => <div key={group.id} className="space-y-2.5"><h3 className="model-hub-upstream-group-label flex h-[18px] items-center uppercase">{t(`settings.models.upstream.group.${group.id}`)}</h3>{group.sources.map((source) => <SourceRow key={source.id} source={source} onOpen={onOpenSource} activeBackends={activeBackends} searchTool={searchTool} />)}</div>)
+                {groups.length > 0 || setAsideSources.length > 0
+                  ? <>
+                      {groups.map((group) => <div key={group.id} className="space-y-2.5"><h3 className="model-hub-upstream-group-label flex h-[18px] items-center uppercase">{t(`settings.models.upstream.group.${group.id}`)}</h3>{group.sources.map((source) => <SourceRow key={source.id} source={source} onOpen={onOpenSource} activeBackends={activeBackends} searchTool={searchTool} />)}</div>)}
+                      {setAsideSources.length > 0 && (
+                        <div className={cn('space-y-2.5', groups.length > 0 && 'border-t border-border pt-2.5')}>
+                          {setAsideSources.map((source, index) => {
+                            const name = source.display_name?.trim() || t('settings.models.upstream.setAside.unnamed');
+                            return (
+                              <div
+                                key={source.id ?? `set-aside-${index}`}
+                                data-set-aside-source={source.id ?? ''}
+                                className="flex w-full min-w-0 flex-col gap-1 rounded-[10px] border border-edge bg-field px-3 py-2.5 text-left"
+                              >
+                                <span className="min-w-0 truncate text-[12.5px] font-semibold leading-[18px] text-foreground" title={name}>{name}</span>
+                                <p className="text-[11px] leading-[16px] text-muted [overflow-wrap:anywhere]">{t('settings.models.upstream.setAside.note')}</p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
                   : <p className="px-3 py-10 text-center text-[12px] text-muted">{t('settings.models.upstream.empty')}</p>}
               </>}
       </div>

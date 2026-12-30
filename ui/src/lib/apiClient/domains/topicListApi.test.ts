@@ -69,22 +69,11 @@ describe('the reads', () => {
     ]);
   });
 
-  it('take "not in this list" as an answer, and the switch being off as no incident', async () => {
+  it('treats "not in this list" as null and rejects initial reads quietly on 500', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const { api, showToast } = client();
     answers(404, { code: 'not_found' });
     expect(await api.readTopicRow('gone')).toBeNull();
-    answers(409, { code: 'topic_list_disabled' });
-    await expect(api.readTopicList([])).rejects.toMatchObject({ code: 'topic_list_disabled' });
-    answers(409, { code: 'topic_list_disabled' });
-    await expect(api.readPartnerTopicsPage({ partner: 'main' })).rejects.toMatchObject({
-      code: 'topic_list_disabled',
-      status: 409,
-    });
-    answers(409, { code: 'topic_list_disabled' });
-    await expect(api.searchTopicList({ q: 'a' })).rejects.toMatchObject({ code: 'topic_list_disabled', status: 409 });
-    answers(409, { code: 'topic_list_disabled' });
-    await expect(api.readTopicRow('s')).rejects.toMatchObject({ code: 'topic_list_disabled', status: 409 });
     expect(showToast).not.toHaveBeenCalled();
     // Initial reads whose surfaces render failure in place reject quietly on 500 without a corner toast.
     answers(500, { error: 'internal' });

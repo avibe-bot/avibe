@@ -22,6 +22,7 @@ import type {
   RouteOrigin,
   RuntimeDependency,
   RuntimeHealth,
+  SetAsideSource,
   Source,
   SourceQuota,
   SourceQuotaValue,
@@ -157,6 +158,8 @@ export type RouteSpec = {
   /** The hops a turn would try, in order: `[source, upstream model]`. */
   hops: [Source, string][];
   origin?: RouteOrigin;
+  routeReason?: 'set_aside';
+  setAsideSourceIds?: string[];
   /** Hop health by Source id; healthy otherwise. */
   health?: Record<string, ChainHealth>;
 };
@@ -169,6 +172,8 @@ export type AgentSpec = {
   enabled?: boolean;
   menuKind?: 'fixed' | 'open';
   order?: Source[];
+  setAsideSources?: SetAsideSource[];
+  setAsideOrder?: string[];
   routes?: Record<string, RouteSpec>;
   catalog?: BackendModel[];
   namedAgents?: AgentSupply['named_agents'];
@@ -187,11 +192,12 @@ const modelSupply = (modelId: string, route: RouteSpec | undefined): ModelSupply
   model_id: modelId,
   // The server's answer: an empty chain has no origin unless one was saved.
   route_origin: route?.origin ?? (route && route.hops.length > 0 ? 'automatic' : null),
+  ...(route?.routeReason ? { route_reason: route.routeReason } : {}),
   chain_length: route?.hops.length ?? 0,
   has_runnable_hop: (route?.hops ?? []).some(([hop]) => runnable(route?.health?.[hop.id] ?? 'healthy')),
 });
 
-export const agent = ({ backend, mode = 'hub', cliPresent = true, enabled, menuKind, order = [], routes = {}, catalog, namedAgents = [] }: AgentSpec): AgentSupply => {
+export const agent = ({ backend, mode = 'hub', cliPresent = true, enabled, menuKind, order = [], setAsideSources, setAsideOrder, routes = {}, catalog, namedAgents = [] }: AgentSpec): AgentSupply => {
   const catalogModels = catalog ?? Object.keys(routes).map((id) => backendModel(id, backend === 'opencode' ? { origin: 'provider', native_protocol: 'openai_responses' } : {}));
   return {
     backend,
@@ -202,6 +208,7 @@ export const agent = ({ backend, mode = 'hub', cliPresent = true, enabled, menuK
     sources: mode === 'hub'
       ? {
           order: order.map((s) => s.id),
+          ...(setAsideSources?.length ? { set_aside_sources: setAsideSources, set_aside_order: setAsideOrder ?? [] } : {}),
           eligibility: demoSources.map((s) => eligible(s, backend)
             ? { source_id: s.id, eligible: true, reason_key: null }
             : { source_id: s.id, eligible: false, reason_key: 'models.eligibility.subscription_wrong_client' }),
@@ -232,8 +239,14 @@ export const chain = (backend: AgentBackend, modelId: string, route: RouteSpec |
     contract_version: 23,
     backend,
     model_id: modelId,
-    manual_override: origin === 'manual' ? { hops: links.map(({ source_id, model_id }) => ({ source_id, model_id })) } : null,
+    manual_override: origin === 'manual'
+      ? {
+          hops: links.map(({ source_id, model_id }) => ({ source_id, model_id })),
+          ...(route?.setAsideSourceIds?.length ? { set_aside_source_ids: route.setAsideSourceIds } : {}),
+        }
+      : null,
     route_origin: origin,
+    ...(route?.routeReason ? { route_reason: route.routeReason } : {}),
     current: first ? { source_id: first.source_id, model_id: first.model_id } : null,
     chain: links,
     supply_state: first ? 'ok' : links.length ? 'waiting' : 'interrupted',

@@ -14,7 +14,7 @@ from core.bots import bot_handle_for_session_id, bot_session_id, is_valid_handle
 from core.caller_context import caller_context_from_env
 from core.im_reply import Refused, parse_room
 from core.message_mirror import _publish_event
-from storage import message_quotes, messages_service, project_access_service as access, projects_service, rooms, topic_list, topic_list_setting
+from storage import message_quotes, messages_service, project_access_service as access, projects_service, rooms, topic_list
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.models import agent_sessions, scopes
@@ -75,8 +75,6 @@ def topic_operation(operation: str, args: Namespace, invocation):
     sid = context.session_id if context else None
     engine = invocation.stores.session_engine
     with engine.connect() as conn:
-        if not topic_list_setting.enabled(conn):
-            return {'ok': False, 'code': 'topics_off'}
         partner = bool(sid) and visible_bot_session_agent_id(conn, sid) is not None
     caller = _Caller(authority, sid, bot_handle_for_session_id(sid) if partner else None)
     if not partner and operation not in ('topic.list', 'topic.read'):
@@ -190,11 +188,12 @@ def _read(engine, caller, args, invocation) -> dict:
             mid = conn.exec_driver_sql('SELECT room_message_id FROM agent_messages WHERE number=? AND receiver_session_id=?',
                                        (int(upto), room)).scalar() if re.fullmatch('[1-9][0-9]{0,17}', upto) else upto
             rows = _words(conn, caller, room, around_id=mid, limit=MESSAGES) if mid else []
-            rows = rows[:next((n for n, row in enumerate(rows, 1) if row['id'] == mid), 0)]
-            if not rows:
+            end = next((n for n, row in enumerate(rows, 1) if row['id'] == mid), 0)
+            if not end:
                 raise TopicRefused('no_message', address=address, number=upto)
+            rows, newer = rows[:end], len(rows) - end  # At most ``MESSAGES``.
         else:
-            rows = _words(conn, caller, room, limit=MESSAGES + 1, tail=True)
+            rows, newer = _words(conn, caller, room, limit=MESSAGES + 1, tail=True), 0
         own, size, kept = handle == caller.handle, 0, []
         for row in reversed(rows):
             size += len(row['text'] or '')
@@ -207,7 +206,8 @@ def _read(engine, caller, args, invocation) -> dict:
         older = rows[-len(kept) - 1] if len(rows) > len(kept) else None
         place = {'address': address, 'main': True} if room == bot_session_id(handle) else _facts(
             conn, sessions.get_session(conn, room, authorization_context=caller.authority))
-    return {**place, 'handle': handle, 'own': own, 'older': older and (older.get('number') or older['id']), 'messages': [{
+    return {**place, 'handle': handle, 'own': own, 'older': older and (older.get('number') or older['id']),
+            'newer': f'{newer} or more' if newer == MESSAGES else newer, 'messages': [{
         'number': row.get('number'), 'who': _who(row, own, handle), 'at': row['created_at'], 'text': row['text'] or '',
         'quotes': (row.get('quote') or {}).get('number') or answers.get(row.get('number')),
         'quoted': message_quotes.line(room, row['quote']) if row.get('quote') and not row['quote'].get('answers') else None,

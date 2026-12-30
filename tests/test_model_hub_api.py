@@ -70,6 +70,7 @@ from core.handlers.model_hub.service import (
     create_default_service,
     seeded_source_name,
 )
+from tests.scenario_harness.model_hub import separate_asyncio_timeout
 from tests.ui_server_test_helpers import (
     _save_config,
     csrf_headers,
@@ -1513,6 +1514,112 @@ async def test_startup_failure_cause_and_no_wait_after_failure(tmp_path, caplog)
     with pytest.raises(ModelHubError, match="engine_down"):
         await asyncio.wait_for(service.resolve(backend="claude", model_id=model, request={}), 1)
     assert "startup wait" not in caplog.text
+
+
+def _crossed_starts(adapter, crossings, reason="model_hub_engine_install_already_running"):
+    """Another part of the start holds the engine's installation for the first ``crossings`` attempts."""
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    attempts = []
+    ensure = adapter.ensure_installed
+
+    async def crossed(**kwargs):
+        attempts.append(asyncio.get_running_loop().time())
+        if len(attempts) <= crossings:
+            raise EngineUnavailableError("secret text", reason=reason)
+        return await ensure(**kwargs)
+
+    adapter.ensure_installed = crossed
+    return attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("python_3_10", [False, True])
+@pytest.mark.parametrize("crossings", [1, 3])
+async def test_startup_waits_for_a_crossing_installation(tmp_path, monkeypatch, caplog, crossings, python_3_10):
+    """Nobody has to ask for the engine first: the start goes on when the other installation is done."""
+    if python_3_10:
+        separate_asyncio_timeout(monkeypatch)
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._INSTALL_WAITS_S", (0.01, 0.01, 0.01))
+    service, _store, adapter = _service(tmp_path, FakeAdapter())
+    attempts = _crossed_starts(adapter, crossings)
+    await service.recover_runtime_intent()
+    assert await asyncio.wait_for(service._runtime_resume_task, 2) is True
+    assert len(attempts) == crossings + 1 and not service._runtime_resume_failed
+    assert "runtime resume failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_startup_gives_up_waiting_for_an_installation_that_never_ends(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._INSTALL_WAITS_S", (0.01, 0.01))
+    service, _store, adapter = _service(tmp_path, FakeAdapter())
+    attempts = _crossed_starts(adapter, 99)
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(service._runtime_resume_task, 2)
+    assert len(attempts) == 3 and service._runtime_resume_failed
+    assert "cause=model_hub_engine_install_already_running" in caplog.text and "secret text" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stop_does_not_sit_out_the_wait_for_an_installation(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._INSTALL_WAITS_S", (30, 30))
+    service, _store, adapter = _service(tmp_path, FakeAdapter())
+    attempts = _crossed_starts(adapter, 99)
+    await service.recover_runtime_intent()
+    while not attempts:
+        await asyncio.sleep(0)
+    await asyncio.wait_for(service.stop(), 2)
+    assert len(attempts) == 1
+
+
+async def _start_without_a_net(tmp_path, monkeypatch, failures, waits):
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._FETCH_WAITS_S", waits)
+    service, _store, adapter = _service(tmp_path, FakeAdapter())
+    attempts = _crossed_starts(adapter, failures, "model_hub_engine_archive_download_failed")
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(service._runtime_resume_task, 2)
+    return service, attempts
+
+
+@pytest.mark.asyncio
+async def test_a_start_without_a_net_starts_the_engine_when_the_net_is_back(tmp_path, monkeypatch):
+    """More attempts than there are waits: the last wait repeats, and nobody has to ask for the engine."""
+    service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 5, (0.01, 0.02))
+    for _ in range(400):
+        if not service._runtime_resume_failed and service._runtime_resume_task.done():
+            break
+        await asyncio.sleep(0.005)
+    assert service._runtime_resume_task.result() is True
+    assert len(attempts) == 6
+
+
+@pytest.mark.asyncio
+async def test_who_asks_while_the_start_waits_for_the_net_tries_at_once(tmp_path, monkeypatch):
+    service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 1, (30,))
+    await asyncio.wait_for(service._prepare_engine_for_demand(), 2)
+    assert len(attempts) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_repair_while_the_start_waits_for_the_net_starts_the_engine(tmp_path, monkeypatch):
+    service, _attempts = await _start_without_a_net(tmp_path, monkeypatch, 1, (30,))
+    await service.runtime_ensure_dependency()
+    assert await asyncio.wait_for(service._runtime_resume_task, 2) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["stop", "switched off"])
+async def test_no_engine_is_fetched_for_a_service_that_stopped_or_a_hub_that_is_off(tmp_path, monkeypatch, how):
+    service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 99, (0.05,))
+    if how == "stop":
+        await service.stop()
+    else:
+        for backend, agent in service.store.load().agents.items():
+            agent.mode = "hub" if backend == "vibey" else "direct"
+        await service.runtime_stop()
+    before = len(attempts)
+    await asyncio.sleep(0.2)
+    assert len(attempts) == before
 
 
 def test_runtime_start_syncs_sources_before_starting_once(tmp_path):

@@ -12,7 +12,7 @@ from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.engine import Connection
 
 from core.first_prompt import first_prompt_title
-from storage import empty_topic, messages_service, project_access_service as access, projects_service, topic_list_setting
+from storage import empty_topic, messages_service, project_access_service as access, projects_service
 from storage import workbench_sessions_service as sessions
 from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
@@ -31,11 +31,6 @@ class ListError(Exception):
         super().__init__(code)
 
 
-def require_enabled(conn: Connection) -> None:
-    if not topic_list_setting.enabled(conn):
-        raise ListError(409, "topic_list_disabled")
-
-
 def create(
     conn: Connection,
     context,
@@ -52,7 +47,6 @@ def create(
     if not access.manages(context):
         raise ListError(403, "forbidden")
     reserve_write_lock(conn)
-    require_enabled(conn)
     partner = bot_session_id(handle) if is_valid_handle(handle) else None
     agent = partner and visible_bot_session_agent_id(conn, partner)
     if not agent:
@@ -233,8 +227,6 @@ def _places(context, project_ids):
 
 def listed_topics(conn: Connection, context: AuthorizationContext):
     """Active partner rooms visible on this reader's topic list, before pagination."""
-    if not topic_list_setting.enabled(conn):
-        return False
     projects = projects_service.list_projects(conn, authorization_context=context)
     return (agent_sessions.c.visibility == "topic") & _places(context, [p["id"] for p in projects]) & and_(*_eligible(conn, context))
 
@@ -244,7 +236,6 @@ DEFAULT_ROOT_ROWS = 8
 
 
 def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), place=None, limit="30", cursor=None) -> dict:
-    require_enabled(conn)
     projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
     available = {p["id"] for p in projects}
     if place is None:
@@ -297,7 +288,6 @@ def partner_page(conn: Connection, context: AuthorizationContext, handle: str, *
     """One partner's newest readable topics, across places. Pins belong to the places."""
     from core.bots import bot_session_id, is_valid_handle
 
-    require_enabled(conn)
     size = _limit(limit)
     place = f"partner:{handle}"
     boundary = _cursor(place, cursor)
@@ -331,7 +321,6 @@ def search(
     exclude: str | None = None,
 ) -> dict:
     """Active chats and topics from this reader's topic list, ordered like the list."""
-    require_enabled(conn)
     size = _limit(limit)
     projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
     available = {p["id"] for p in projects}
@@ -609,14 +598,12 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
     if card is not None:
         fields['sentence'] = card['sentence']
     elif answer:
-        # Live fields are asked for only while topics are on.
         fields["sentence"] = messages_service.row_sentences(
-            conn, [row._mapping], context, revisions=Projection(conn, context, on=True)).get(sid)
+            conn, [row._mapping], context, revisions=Projection(conn, context)).get(sid)
     return fields
 
 
 def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
-    require_enabled(conn)
     place = placement(conn, context, sid)
     if place is None:
         raise ListError(404, "not_found")
@@ -655,7 +642,6 @@ def shared(conn: Connection, pid: str, binding) -> bool:
 def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dict, binding,
          *, actor: str = "person") -> tuple[dict, dict | None]:
     reserve_write_lock(conn)
-    require_enabled(conn)
     if not context or not context.has_role("member"):
         raise ListError(403, "forbidden")
     if (set(payload) - {"project_id", "confirm_shared"} or type(payload.get("confirm_shared", False)) is not bool):

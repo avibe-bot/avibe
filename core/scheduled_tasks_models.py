@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from config import paths
-from config.json_time import json_loads as _json_loads
+from config.json_time import parse_iso_datetime, json_loads as _json_loads
 from config.platform_registry import PLATFORM_REGISTRY
 from config.v2_settings import split_thread_native_id
 from core.delivery_evidence import (
@@ -567,7 +567,7 @@ def _within_turn_input_wait(completed_at: object) -> bool:
     # The durable completion time keeps the deadline across restarts. A legacy
     # or damaged timestamp cannot establish a wait.
     try:
-        completed = datetime.fromisoformat(str(completed_at or ""))
+        completed = parse_iso_datetime(str(completed_at or ""))
     except ValueError:
         return False
     if completed.tzinfo is None:

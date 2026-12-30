@@ -51,6 +51,12 @@ first-token latency; `realtime_fallback=1` marks a fallback attempt. Phase inter
 overlap work: `answer_ms` ends when the first sentence is available,
 `tts_ms` when its audio is ready, and `playback_ms` includes later sentence waits.
 
+For managed voice failures, look at `host_reason` in a `turn` or `notify` record.
+`voice_not_configured` means recognition or synthesis is not set up for this Avibe.
+`voice_quota_exhausted` means the voice quota for this month is used up. Other
+upstream failures stay generic. These are host diagnostics, not messages on the
+board. A failed background announcement does not mark the result as heard.
+
 ## Managed local controls
 
 Managed Session mode also supports the negotiated local controls described

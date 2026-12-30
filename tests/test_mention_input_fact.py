@@ -104,7 +104,6 @@ def test_sender_authority_unknown_reader_and_switch_off(partner, management_http
     db = get_cached_sqlite_engine()
 
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         main_agent_id = visible_bot_session_agent_id(conn, "ses_main")
         assert main_agent_id is not None
 

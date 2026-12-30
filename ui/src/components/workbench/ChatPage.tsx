@@ -85,9 +85,7 @@ import {
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
-import { TOPIC_LIST_DISABLED } from '../../lib/apiClient/domains/topicListApi';
 import { useTopicListSearch } from '../../lib/topicList/useTopicList';
-import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import type { TopicPlace } from '../../lib/topicList/types';
 import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
 import { isMovableTopicSession } from './topics/topicMenuPolicy';
@@ -852,10 +850,9 @@ export const ChatPage: React.FC = () => {
     [i18n?.language, sessionId],
   );
   const aboveComposer = useMemo(() => (sessionId ? <DraftQuote sessionId={sessionId} onDrop={dropDraftQuote} /> : null), [sessionId, dropDraftQuote]);
-  const topicListEnabled = useTopicListEnabled();
   const searchTopicList = useTopicListSearch();
   // Whom a new topic about this passage is with. A partner is asked itself, never a copy of it.
-  const askedPartner = topicListEnabled && !partnerGone
+  const askedPartner = !partnerGone
     ? (topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined)?.handle ?? null
     : null;
   const askedProjectId = partnerTopic ? session?.project_id ?? null : null;
@@ -4163,42 +4160,20 @@ export const ChatPage: React.FC = () => {
     [agents, bots, botsListed, canManageBots, botDisplayName, contactMentionEntries],
   );
 
-  // # reference source: when the topic list is on, search the reader's topic
-  // list (partner topics and ordinary chats in list order, excluding the chat
-  // he is in); when off, keep the existing active-session list and title search.
+  // # reference source: search the reader's topic list (partner topics and
+  // ordinary chats in list order, excluding the chat they are in).
   const searchSessions = useCallback(
     async (query: string) => {
       const q = query.trim();
-      if (topicListEnabled) {
-        try {
-          const rows = await searchTopicList({ q, limit: 12, exclude: sessionId });
-          return rows.map((row) => ({
-            session_id: row.id,
-            title: row.title,
-            partner: row.partner,
-            agent_backend: row.agent_backend,
-          }));
-        } catch (error) {
-          if ((error as { code?: unknown } | null)?.code !== TOPIC_LIST_DISABLED) throw error;
-        }
-      }
-      const broad = q.length >= 2;
-      const res = await api.listSessions(
-        broad
-          ? { q, status: 'active', limit: 24, cache: false }
-          : { status: 'active', limit: 12, cache: true },
-      );
-      return res.sessions
-        .filter((s) => s.id !== sessionId)
-        .slice(0, broad ? 20 : 8)
-        .map((s) => ({
-          session_id: s.id,
-          title: s.title,
-          ...(s.partner !== undefined ? { partner: s.partner } : {}),
-          ...(s.agent_backend !== undefined ? { agent_backend: s.agent_backend } : {}),
-        }));
+      const rows = await searchTopicList({ q, limit: 12, exclude: sessionId });
+      return rows.map((row) => ({
+        session_id: row.id,
+        title: row.title,
+        partner: row.partner,
+        agent_backend: row.agent_backend,
+      }));
     },
-    [api, searchTopicList, sessionId, topicListEnabled],
+    [searchTopicList, sessionId],
   );
 
   // One action path serves inline view changes and external launches. Every
@@ -5283,7 +5258,7 @@ export const ChatPage: React.FC = () => {
     // keep any newly materialized route in the header.
     void refreshSessionRowRef.current();
   }, [installServerSession, refreshSessionRowRef]);
-  const canMoveTopic = topicListEnabled && metadataWritable && isMovableTopicSession(session, mainChat);
+  const canMoveTopic = metadataWritable && isMovableTopicSession(session, mainChat);
   const handleSessionMoveStart = useCallback(() => {
     const id = sessionIdRef.current;
     if (id) setMoveDialogSessionId(id);
@@ -6834,7 +6809,6 @@ export const ChatPage: React.FC = () => {
           open={resetDialogOpen}
           onOpenChange={handleResetDialogOpenChange}
           botName={conversationBotName}
-          topics={topicListEnabled}
           busy={resetBusy}
           confirmDisabled={session ? unsupportedResetSessionIds.has(session.id) : false}
           error={activeResetError}

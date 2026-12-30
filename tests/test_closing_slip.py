@@ -81,7 +81,9 @@ def test_a_slip_nobody_can_read_eats_no_answer_and_is_told(said, prose):
     '```json' + '\n' * 100_000 + 'x', '```json\n{"did":\n```\n' * 40_000, '{"a":\n' * 100_000, '[[' * 200_000, '{"a": {"did": 1}}\n' * 50_000, '{"did": 1}\n' * 50_000, '{"next": {"a": null}}' * 50_000, '{"did": "' + '\\"' * 300_000, '{"did": ' * 50_000 + '}' * 50_000,
     ('{"did":' + ' ' * 50) * 10_000, '{ ' * 100_000, '```\n' * 100_000, '{"did": x}' * 50_000, '\n'.join(f'{{"next": {{"p{n}": null}}}}' for n in range(30_000)),
     '{"next": "/a"}\n' * 50_000, '{"next": 1}\nx\n' * 50_000, '{}\n' * 50_000, '\n'.join(f'{{"next": {{"p{n}": {{"at": "1"}}}}}}' for n in range(30_000)), '{"next": ' * 20_000 + '{}' + '}' * 20_000, '.{"did": "x"}' * 50_000, '{"did": "x"}\n---\n[Go] ' * 20_000, '{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000,
-    '{"next": {' + ' '.join(f'"p{n}": null' for n in range(20_000)) + ' x}}', '{"next": {' + ' '.join(f'"p{n}": null' for n in range(26)) + ' x}}'])
+    '{"next": {' + ' '.join(f'"p{n}": null' for n in range(20_000)) + ' x}}', '{"next": {' + ' '.join(f'"p{n}": null' for n in range(26)) + ' x}}',
+    *(f"vibe send main <<'M'\nIt is 42.\n{end}" for end in ('M' + ' ' * 200_000 + 'x', 'M' + ' ' * 100_000 + '\n' + ' ' * 100_000 + 'x', 'M' + '\n' * 200_000 + 'x', 'M  \n' * 50_000 + 'x', '\n' * 200_000)),
+    '```sh' + ' \n' * 100_000 + 'vibe send', 'vibe send ' + 'a' * 200_000, 'vibe send main <<' + 'M' * 200_000])
 def test_no_final_message_can_harm_the_end_of_a_turn(final):
     """Its own processor time: less than a second for the worst of these. A real slip takes 12 µs."""
     import time
@@ -91,6 +93,7 @@ def test_no_final_message_can_harm_the_end_of_a_turn(final):
     closing_slip.by_habit(final)
     closing_slip.by_habit(f'Words.\n{final}')
     closing_slip.last_words(final, slip=False)
+    closing_slip._in_its_command(final, 'main')
     assert time.thread_time() - begun < 8  # A walk that goes back over it takes minutes; a slow runner needed 2.
 
 
