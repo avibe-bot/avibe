@@ -99,7 +99,7 @@ time in it is the half hour a maker rests before he is asked.
 - Words that his next message overtook, before the Turn ended, do not come back: no text is held back for that check.
 - A process that dies between the line and its answer ends the Turn there: those words stay lost.
 - A matter that its Session never ends is asked about once. After that whoever waits for it goes on waiting.
-- Claude Code, Codex, OpenCode and Antigravity write no slip yet: nobody can wait for a matter of theirs by name.
+- A program connected over ACP writes no slip: nobody can wait for a matter of its by name.
 - A letter is answered by the first matter it began whose end its sender is told of, also when others are still in hand.
 - Switched off again, what stands stays as it is, and what has ended is still told. Nobody is asked any more, and an answer the
   user gives in that time ends no wait.
