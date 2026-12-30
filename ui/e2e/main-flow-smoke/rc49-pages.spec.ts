@@ -436,7 +436,8 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
     // =========================================================================
     // 2. #7051 "Waiting for" on Partner Card + #7040 Matters + #7043/#7054 Contacts Note (Desktop + Phone)
     // =========================================================================
-    await openSpaPath(desk, '/contacts');
+    await desk.locator('aside a[href="/contacts"]').first().click();
+    await expect.poll(() => desk!.evaluate(() => window.location.pathname), { timeout: 15_000 }).toBe('/contacts');
     const deskVibeyRow = desk.locator('main a, main button', { hasText: /Vibey/i }).first();
     await expect(deskVibeyRow).toBeVisible({ timeout: 25_000 });
     await deskVibeyRow.click();
@@ -659,17 +660,21 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
           version: 1,
           revision: 1,
           generation: 1,
-          account: { status: 'signed_in', identity: { id: 'rc49-test', email: 'owner@example.test' } },
+          account: { status: 'signed_in', identity: { id: 'rc49-test', email: 'owner@example.test' }, email: 'owner@example.test', gate: null, methods: [] },
           connection: {
             status: 'remote_connected',
             committed: { kind: 'remote', name: instName, instance_id: 'milly', canonical_origin: originUrl },
             pending: null,
           },
+          enrollment: { status: 'paired_this_account', instance_id: 'milly', error_code: null },
+          catalog: { status: 'ready', instances: [] },
           local: { name: 'Local Mac', remote_access: 'off', slug: 'local-mac' },
           desktop: {
             version: '3.2.15rc49',
             update: { phase: 'current', latest: null, channel: 'stable', skippedVersion: null, interactive: false },
           },
+          instance_update: null,
+          consent: null,
           remote_auxiliary: 'disabled_incomplete',
         };
 
@@ -701,6 +706,32 @@ test('rc49 List B Pages (#7057 voices, #7050 turn-end send, #7051 waiting-for, #
             },
           },
         });
+
+        // Patch WebSocket.prototype.onmessage (preserving `instanceof WebSocket`!) so websocket-sse-v1
+        // connected frames carry `via: "direct"` just like a real Desktop direct-ingress connection.
+        const wsDesc = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'onmessage');
+        if (wsDesc && wsDesc.set) {
+          const origSet = wsDesc.set;
+          Object.defineProperty(WebSocket.prototype, 'onmessage', {
+            configurable: true,
+            enumerable: true,
+            get: wsDesc.get,
+            set(fn: ((ev: MessageEvent) => void) | null) {
+              if (typeof fn !== 'function') {
+                origSet.call(this, fn);
+                return;
+              }
+              origSet.call(this, function (this: WebSocket, ev: MessageEvent) {
+                if (typeof ev.data === 'string' && ev.data.includes('"via"') && ev.data.includes('"other"')) {
+                  const patched = ev.data.replace(/"via"\s*:\s*"other"/g, '"via":"direct"');
+                  fn.call(this, new MessageEvent('message', { data: patched, origin: ev.origin }));
+                  return;
+                }
+                fn.call(this, ev);
+              });
+            },
+          });
+        }
 
         const NativeES = window.EventSource;
         class DirectViaEventSource extends NativeES {
