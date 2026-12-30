@@ -259,7 +259,7 @@ _TERMINAL_RESULT_LATCH_KEY = "_avibe_terminal_result_latch"
 # silently omitted (Codex P1 #3338692433).
 _FLUSH_REBUILT_KEYS = frozenset(
     {"platform", "is_dm", "workbench_session_id", "agent_session_id", "agent_session_target", "turn_token",
-     "delivery_source", "harness_members", "harness_late_warning"}
+     "delivery_source", "harness_members", "harness_late_warning", "original_hardware_input"}
 )
 _EXECUTION_ROUTING_KEYS = _FLUSH_REBUILT_KEYS | frozenset(
     {
@@ -4280,6 +4280,17 @@ class SessionTurnManager:
             leader = deliveries[0]
             leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
             target_sid = receiver_session_id or str(leader["session_id"])
+            # Recovery can hydrate one leader for an already materialized batch. The
+            # Message retains its members; never label their combined words as a device question.
+            context.platform_specific.pop("original_hardware_input", None)
+            surface = context.platform_specific["delivery_admission_context"].get("surface_request")
+            if (len(deliveries) == 1 and first.get("source") == "user"
+                    and isinstance(surface, dict) and surface.get("origin") == "voice_hardware"
+                    and not (first.get("metadata") or {}).get("merged_delivery_ids")):
+                from storage.surface_text import is_original_hardware_input
+
+                if is_original_hardware_input(conn, leader, target_sid):
+                    context.platform_specific["original_hardware_input"] = True
             if leader_turn_id:
                 try:
                     from storage import turn_speech
