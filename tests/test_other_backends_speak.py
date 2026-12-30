@@ -235,7 +235,7 @@ def test_an_answer_that_was_only_written_comes_back_once(chat, monkeypatch):
         assert [row['id'] for row in store.list_queued_page(conn, chat.sid, page_request=PageRequest(page=1, limit=9)).items] == [waits]
     monkeypatch.setattr('tests.test_quotes_both_ways.QUIET', SimpleNamespace(include_time_info=True, include_user_info=True))
     above, words = _read(chat.engine, [line], 'turn_back')
-    assert words == (f'[The user has been told nothing: nobody reads the final message. Say it with vibe send {chat.sid}/{number}; that is no tool use. '
+    assert words == (f'[The user has been told nothing since their last message: nobody reads the final message. Say it with vibe send {chat.sid}/{number}; that is no tool use. '
                      'If there is nothing to say, end again.]')
     assert re.fullmatch(r'\[Now: [^,]+\]', above)  # From nobody: it is the system's.
     page = chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()
