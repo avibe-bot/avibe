@@ -411,6 +411,7 @@ def web_push_unsubscribe():
 
 def web_push_test():
     from core import web_push_notifications
+    from core.notification_preferences import get_notification_preferences
     from core.web_push import send_web_push
     from storage import web_push_service
 
@@ -425,7 +426,10 @@ def web_push_test():
     failed = 0
     context = ui_server._request_authorization_context()
     contexts = {user_key: context} if user_key != "local" and context is not None else {}
+    # Like an ordinary notification, serialize the badge snapshot through
+    # send completion, but never keep a connection across provider I/O.
     with web_push_notifications._owner_delivery_lock(user_key):
+        preferences = get_notification_preferences(user_key)
         with engine.connect() as conn:
             subscription = web_push_service.get_deliverable_by_endpoint(
                 conn,
@@ -437,6 +441,7 @@ def web_push_test():
                     conn,
                     user_key=user_key,
                     contexts=contexts,
+                    preferences=preferences,
                 )
         from storage.web_push_cutover import may_dispatch
 

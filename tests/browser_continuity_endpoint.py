@@ -66,11 +66,13 @@ class EndpointRun:
         self.on_retire = None  # Runs as the scan retires a LAN listener (see Watched).
         self.retire_scan = False
         self.lock = threading.Lock()
+        self.condition = threading.Condition(self.lock)
         self.stop = None
         self.serving = None
         self.writer_hooks: dict[int, object] = {}
         self.hook_error = None
         self.on_register = None
+        self.on_call_done = None
         monkeypatch.setenv(transport.EXTENSION_ORIGINS_ENV, "" if https_only else ORIGIN)
         monkeypatch.setattr(browser_loopback, "_SCAN_SECONDS", 0.02)
         monkeypatch.setattr(browser_loopback, "_REFRESH_SECONDS", 0.2)
@@ -154,9 +156,16 @@ class EndpointRun:
             finally:
                 # The result's own durable effects, before any later
                 # publication runs.
-                with run.lock:
+                journal, key = _journal(), identity._read_key()
+                with run.condition:
                     call["writes_end"] = len(run.writes)
-                call["journal"], call["key"] = _journal(), identity._read_key()
+                    call["journal"], call["key"] = journal, key
+                    call["done"] = True
+                    hook = run.on_call_done
+                if hook is not None:
+                    run._guard(hook, call)
+                with run.condition:
+                    run.condition.notify_all()
 
         monkeypatch.setattr(browser_loopback._Listener, "close", close)
         monkeypatch.setattr(browser_loopback, "_bind", bind)
@@ -584,7 +593,24 @@ def publication_scenario(world, monkeypatch, row, column):
         world.lifetime = device_channel_release.start_browser_controller()
     run = EndpointRun(world, monkeypatch, lan=not https, https_only=https)
     seen = SimpleNamespace(run=run, row=row, withdrawn=set(), target=None, transitioned=False, at=None,
-                           reconciled=None, joined=None)
+                           reconciled=None, reconciled_call=None, refreshed=False, joined=None)
+
+    def on_call_done(call):
+        if not seen.transitioned or call is seen.target or not call["ok"] or (call["lan"] & seen.withdrawn):
+            return
+        if seen.reconciled_call is None:
+            seen.reconciled_call = call
+            seen.reconciled = True
+        elif not seen.refreshed:
+            # Stop synchronously before register() returns to publish() so no
+            # later periodic refresh can start and be cut off mid-intent by
+            # context teardown.
+            seen.refreshed = True
+            run.on_call_done = None
+            run.stop()
+
+    if row == "lan_removed" and column != "frozen_conflict":
+        run.on_call_done = on_call_done
 
     def transition():
         seen.target = run.inflight
@@ -626,19 +652,17 @@ def publication_scenario(world, monkeypatch, row, column):
             run.loopback.serving_browser_loopback(controller=world.lifetime) as stop:
         run.stop = stop
         run.adopt_thread(before)
-        deadline = time.monotonic() + 8
-        while not (seen.transitioned and "journal" in seen.target) and time.monotonic() < deadline:
-            time.sleep(0.01)
+        with run.condition:
+            run.condition.wait_for(lambda: seen.transitioned and seen.target.get("done"), timeout=8)
         run.check_hooks()
         require(seen.transitioned, "the publication never reached its decisive window")
-        require("journal" in seen.target, "the publication that consumed the window never finished")
+        require(seen.target.get("done"), "the publication that consumed the window never finished")
         if row == "lan_removed" and column != "frozen_conflict":
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and not seen.reconciled:
-                later = [call for call in run.calls[run.calls.index(seen.target) + 1:] if call["ok"]]
-                seen.reconciled = bool(later) and not (later[-1]["lan"] & seen.withdrawn)
-                time.sleep(0.02)
-        time.sleep(0.3)  # One refresh interval: a live publisher would publish again.
+            with run.condition:
+                run.condition.wait_for(lambda: seen.refreshed, timeout=5)
+            run.check_hooks()
+        else:
+            time.sleep(0.3)  # One refresh interval: a live publisher would publish again.
         seen.late_puts = run.after_commit()
     seen.joined = run.joined(4.0)
     seen.journal = _journal()
@@ -706,9 +730,10 @@ def publication_result(seen, row, column):
     assert not own, f"the withdrawn snapshot sent {[item['_method'] for item in own]} after its withdrawal"
     if row == "lan_removed" and column != "frozen_conflict":
         assert seen.reconciled, "the current endpoint snapshot was never published after the withdrawal"
-        journal = seen.journal
-        assert journal.put is None and journal.claim is None, "recovery left an unsettled publication intent"
-        assert journal.ack == observation({"registration": seen.registrar}), \
+        assert seen.refreshed, "the live publisher did not complete a refresh after reconciliation"
+        for journal in (seen.reconciled_call["journal"], seen.journal):
+            assert journal.put is None and journal.claim is None, "recovery left an unsettled publication intent"
+        assert seen.journal.ack == observation({"registration": seen.registrar}), \
             "the local acknowledgement is not the account's current registration"
         assert not (_candidates(seen.leases[-1]) & seen.withdrawn), "the account still advertises the removed endpoint"
     assert seen.joined, "the listener thread did not finish"

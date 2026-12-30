@@ -248,10 +248,10 @@ def _plain(path, limit: int) -> bytes:
         os.close(opened)
 
 
-def _called(conn, paths) -> dict[str, str]:
+def _called(conn, paths, most: int = FILES) -> dict[str, str]:
     """What his files were called when he put them into the chat. There they lie under names of our own, which nobody outside should read."""
     c = media_objects.c
-    there = [at for at in map(os.path.abspath, paths[:FILES]) if at.encode(errors="replace").decode() == at]  # A name that is no UTF-8 is none of his.
+    there = [at for at in map(os.path.abspath, paths[:most]) if at.encode(errors="replace").decode() == at]  # A name that is no UTF-8 is none of his.
     return {at: name for at, name in conn.execute(select(c.local_path, c.file_name).where(
         c.local_path.in_(there), c.source == "user_upload", c.revoked_at.is_(None), c.file_name.is_not(None)).order_by(c.created_at)) if name.strip()} if there else {}
 
