@@ -32,9 +32,12 @@ import { isBotSessionId } from '../../lib/bots';
 export const WORKSPACE_NOTICE_SESSION_ID = 'ses-workspace-notices';
 
 /** A topic with a partner that was ended. Its box stays open: who writes in it brings it back. Only an archived
- *  Project keeps it shut. */
+ *  Project — or a partner that is no longer here (`person_id === null`) — keeps it shut. */
 export const isEndedTopic = (session: WorkbenchSession | null): boolean =>
-  session?.status === 'archived' && session.visibility === 'topic' && session.restorable !== false;
+  session?.status === 'archived'
+  && session.visibility === 'topic'
+  && session.restorable !== false
+  && session.person_id !== null;
 
 /** Why the chat surface is read-only, or ``null`` when it is writable.
  *

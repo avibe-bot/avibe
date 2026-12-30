@@ -321,11 +321,13 @@ export interface ChatHeaderBarProps {
   titleFieldRef?: React.Ref<TitleFieldHandle>;
   /** A topic with a partner: whose face stands before the title. */
   topicPartner?: { name: string; avatar: BotAvatarSpec | null } | null;
+  /** True when a topic's partner has been removed from this instance. */
+  partnerGone?: boolean;
 }
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, onRestoreTopic, restoringTopic = false, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, onResetConversation, onRestoreTopic, restoringTopic = false, titleFieldRef, topicPartner = null, partnerGone = false }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -344,7 +346,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   const windowChrome = useDesktopWindowChrome();
   const readOnly = !writable;
   const sessionReadOnly = readOnlyReason !== null;
-  const showPageActions = showPageControlActions(sessionReadOnly && !isEndedTopic(session), showPageMode);
+  const showPageActions = showPageControlActions(sessionReadOnly && !(isEndedTopic(session) && !partnerGone), showPageMode);
   const showLaunchControl = showPageActions.visualize && (showPageMode || canOpenShowPage);
   // Share lives ONLY while the page is framed (owner ruling 2026-08-17): the
   // chat header never carries it, for anyone — access-only managers reach it
@@ -355,7 +357,9 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // grow a ⋯ full of guaranteed-409 rows if a future caller passes actions anyway.
   // What the partner's main chat offers about the partner, every topic with it offers, but for what decides
   // how much of its work is shown: that stands in the main chat alone.
-  const partner = session.visibility === 'topic' ? botForHandle(session.partner) : conversationBot;
+  const partner = session.visibility === 'topic'
+    ? (partnerGone || session.person_id === null ? undefined : botForHandle(session.partner))
+    : conversationBot;
   const botActions: SessionActionDescriptor[] = partner && writable
     ? [
         {
