@@ -7,6 +7,7 @@ import {
   type VaultPasskeyStatus,
   type VaultSettings,
 } from '@/context/ApiContext';
+import { isDesktopShell } from '@/lib/desktopShell';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { applyPasskeyChangedState, useProtectedVault } from '@/lib/useProtectedVault';
 import {
@@ -14,6 +15,7 @@ import {
   openVaultsInBrowser,
   useVaultPasskeyHandoff,
   useVaultPasskeyPrfFallback,
+  vaultPasskeyNeedsBrowser,
 } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
@@ -535,7 +537,7 @@ export const VaultSettingsDialog: React.FC<{
     }
   };
 
-  const needsBrowserForChange = passkeyHandoff !== null;
+  const needsBrowserForChange = (!twoPasskeysEnabled && isDesktopShell()) || passkeyHandoff !== null || vaultPasskeyNeedsBrowser();
   const rawEntryIssue = vaultEntryIssue();
   const nonDesktopEntryIssue =
     rawEntryIssue === 'address' || rawEntryIssue === 'browser' ? rawEntryIssue : null;
