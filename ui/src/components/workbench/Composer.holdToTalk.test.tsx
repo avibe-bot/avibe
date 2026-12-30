@@ -67,6 +67,7 @@ vi.mock('../voice/useHoldToTalk', async (importOriginal) => ({
     return {
       phase: 'idle' as Phase,
       over: 'home',
+      retarget: vi.fn(),
       settleFor: null,
       interruptReason: null,
       text: '',
@@ -620,6 +621,23 @@ describe('one send at a time', () => {
     // later.png stays staged for the next send and typed Submit re-enables once voice sends settle.
     expect(screen.getByText('later.png')).toBeTruthy();
     expect(screen.getByRole('button', { name: en.chat.compose.send })).toHaveProperty('disabled', false);
+  });
+
+  it('calls the newest onSend prop when a queued voice send dispatches after pending-topic adoption', async () => {
+    const staleSend = vi.fn(async () => false);
+    const adoptedSend = vi.fn(async () => true);
+    const { rerender } = renderComposer({ onSend: staleSend, stageMedia: true, sessionId: undefined });
+    await asrAvailable();
+
+    const prepared = hookMock.options!.prepareSend!();
+    const sendQueued = typeof prepared === 'function' ? prepared : prepared.send;
+    rerender(view({ onSend: adoptedSend, stageMedia: false, sessionId: 'ses_adopted' }));
+
+    await act(async () => {
+      await expect(sendQueued('Second take', VOICE_MESSAGE_METADATA)).resolves.toBe(true);
+    });
+    expect(staleSend).not.toHaveBeenCalled();
+    expect(adoptedSend).toHaveBeenCalledExactlyOnceWith('Second take', [], undefined, VOICE_MESSAGE_METADATA);
   });
 });
 

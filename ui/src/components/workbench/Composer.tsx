@@ -961,6 +961,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const uploadOneRef = useLatestRef(uploadOne);
 
   const onDraftChangeRef = useLatestRef(onDraftChange);
+  const onSendRef = useLatestRef(onSend);
   const attachmentsRef = useLatestRef(attachments);
   // Reset attachments on navigation; when adopting a newly created topic from pending
   // (undefined -> realId), promote in-memory staged attachments into the normal upload-and-cache
@@ -2015,7 +2016,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       send: async (text: string, metadata: VoiceMessageMetadata) => {
         let started: boolean | void;
         try {
-          started = await onSend(text, sent, undefined,
+          // Read the newest `onSend` at dispatch time so a queued voice take in a pending topic
+          // sends through the adopted real-session handler once take 1 finishes topic creation.
+          started = await onSendRef.current(text, sent, undefined,
             surface ? { ...metadata, input_surface: surface } : metadata);
           if (started !== false && (ownsPending || !pendingRef.current)) setInputSurface(undefined);
         } catch {
@@ -2030,7 +2033,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           // as a refused typed message's do, unless a new draft was started.
           if (unmountedRef.current && !valueRef.current.trim()) {
             valueRef.current = text;
-            onDraftChange?.(text);
+            onDraftChangeRef.current?.(text);
           }
           return false;
         }

@@ -6277,13 +6277,15 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     await flush();
     expect(hold.phase).toBe('settling');
 
-    // Tap (< holdMs) while take #1 is awaiting the server: re-attaches take #1 so failure still shows card.
+    // Tap (< holdMs) while take #1 is awaiting the server: re-attaches take #1 preserving text & seconds.
     down(el);
     await elapse(50);
     up(el);
     await flush();
     expect(onTap).toHaveBeenCalledOnce();
     expect(hold.phase).toBe('settling');
+    expect(hold.text).toBe('第一句');
+    expect(hold.seconds).toBe(1);
     await act(async () => settleFirst(false));
     await flush();
     expect(hold.phase).toBe('interrupted');
@@ -6362,6 +6364,101 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
       expect(pipeline.takes[1].detach).toHaveBeenCalledOnce();
       expect(hold.phase).toBe('idle');
       expect(hold.interruptReason).toBeNull();
+    } finally {
+      Reflect.deleteProperty(window, '__AVIBE_VOICE_LOCK__');
+    }
+  });
+
+  it('detaches a suspended failed send when the surface unmounts before the follow-up press ends', async () => {
+    let settleFirst!: (ok: boolean) => void;
+    send.mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }));
+
+    const view = render(<Harness send={send} onTap={onTap} keep={() => ({ target: 'ses_a' })} />);
+    const el = view.getByTestId('held');
+    await flush();
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('断前的话'));
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    // Begin follow-up press (suspends take #1), then take #1 fails before the finger lifts, then unmount.
+    down(el);
+    await act(async () => settleFirst(false));
+    await flush();
+    expect(pipeline.takes[0].detach).not.toHaveBeenCalled();
+
+    view.unmount();
+    expect(pipeline.takes[0].detach).toHaveBeenCalledOnce();
+  });
+
+  it('keeps startLocked from detaching a slow send when another capture is already active, and preserves non-detachable Cancel+Undo words on App Lock', async () => {
+    let settleFirst!: (ok: boolean) => void;
+    send.mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleFirst = resolve; }));
+
+    const el = await mount({ keep: () => ({ target: 'ses_a' }) });
+    await holdFor(el);
+    await elapse(1_000);
+    up(el);
+    await act(async () => pipeline.takes[0].resolve('第一句'));
+    await flush();
+    expect(hold.phase).toBe('settling');
+
+    // Another capture holds the microphone: startLocked must refuse without detaching take #1.
+    pipeline.captureActive = true;
+    await act(async () => { await hold.startLocked(); });
+    pipeline.captureActive = false;
+    expect(hold.phase).toBe('settling');
+    await act(async () => settleFirst(false));
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.interruptReason).toBe('send-failed');
+    expect(hold.text).toBe('第一句');
+    act(() => hold.discard());
+    await flush();
+
+    // App Lock on a queued non-detachable Cancel+Undo take keeps full words on send-failed card.
+    let revision = 9500;
+    const lock = (locked: boolean) => act(() => {
+      Object.assign(window, { __AVIBE_VOICE_LOCK__: { revision: ++revision, locked } });
+      window.dispatchEvent(new Event('avibe:voice-lock'));
+    });
+    let settleA!: (ok: boolean) => void;
+    send
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { settleA = resolve; }))
+      .mockResolvedValueOnce(true);
+    try {
+      lock(false);
+      await holdFor(el);
+      await elapse(1_000);
+      up(el);
+      await act(async () => pipeline.takes.at(-1)!.resolve('前一句'));
+      await flush();
+
+      // Start take #2 locked -> speak part one -> Cancel -> Undo -> speak part two -> Send.
+      await act(async () => { await hold.startLocked(); });
+      await flush();
+      await speak('前半句');
+      await elapse(1_500);
+      act(() => hold.cancelLocked());
+      await flush();
+      act(() => hold.undoCancel());
+      await flush();
+      await speak('后半句');
+      await elapse(1_000);
+      act(() => hold.sendLocked());
+      await act(async () => pipeline.takes.at(-1)!.resolve('后半句'));
+      await flush();
+      expect(send).toHaveBeenCalledTimes(2); // 1 from earlier + 1 from 前一句
+
+      lock(true);
+      await act(async () => settleA(true));
+      await flush();
+      expect(hold.phase).toBe('interrupted');
+      expect(hold.interruptReason).toBe('send-failed');
+      expect(hold.text).toContain('前半句');
+      expect(hold.text).toContain('后半句');
     } finally {
       Reflect.deleteProperty(window, '__AVIBE_VOICE_LOCK__');
     }
