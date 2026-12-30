@@ -378,12 +378,13 @@ def test_push_badge_uses_loud_category_total(monkeypatch, isolated_state):
         _seed_session(conn, ordinary_id, scope_id=project["scope_id"], title="Ordinary")
         _seed_result(conn, scope_id=None, session_id=bot.session_id, text="Bot reply")
         _seed_result(conn, scope_id=project["scope_id"], session_id=ordinary_id, text="Session reply")
-    set_notification_preferences("local", {"bots": False})
+    preferences = set_notification_preferences("local", {"bots": False})
 
     with engine.connect() as conn:
         assert web_push_notifications._badge_count_for_user_key(
             conn,
             user_key="local",
             contexts={},
+            preferences=preferences,
         ) == 1
     engine.dispose()
