@@ -33,12 +33,14 @@ async def test_released_host_fallback_has_the_same_exact_farewells(monkeypatch):
         "先这样", "先这样吧", "退下", "退下吧", "bye", "byebye", "goodbye", "nevermind",
     )
     samples = {f"「{' — '.join(words.upper())}」\t": True for words in expected}
+    samples.update(dict.fromkeys(("拜拜～", "拜拜~", "BYE~", "bye～"), True))
     samples.update({words: False for words in (
-        "", "…", "行那你忙吧", "跟他说拜拜", "拜拜了", "先不聊了明天见", "tell him goodbye",
-        "bye🙂", "bye1", "good-bye for now",
+        "", "…", "~～", "行那你忙吧", "跟他说拜拜", "跟他说拜拜～", "拜拜了", "先不聊了明天见", "tell him goodbye",
+        "bye🙂", "bye+", "bye1", "good-bye for now", "bye∼",
     )})
-    assert {words: fallback(words) for words in samples} == samples
-    assert {words: device_farewell.is_farewell(words) for words in samples} == samples
+    assert tuple({words: matcher(words) for words in samples} for matcher in (
+        device_farewell.is_farewell, fallback,
+    )) == (samples, samples)
 
 
 def transcribe_as(monkeypatch, text):
@@ -53,7 +55,7 @@ def transcribe_as(monkeypatch, text):
     monkeypatch.setattr(device_voice, "cloud_audio", transcribe)
 
 
-@pytest.mark.parametrize(("utterance", "idle"), [(" 先 这样吧！ ", True), ("Good— bye!", False)])
+@pytest.mark.parametrize(("utterance", "idle"), [(" 先 这样吧！ ", True), ("Good— bye!", False), ("拜拜～", True)])
 async def test_exact_farewell_ends_without_chat_or_speech(device_runtime, monkeypatch, utterance, idle):
     runtime = device_runtime
     transcribe_as(monkeypatch, utterance)
@@ -75,7 +77,7 @@ async def test_exact_farewell_ends_without_chat_or_speech(device_runtime, monkey
     assert not _pending_window(runtime).get("requests")
 
 
-@pytest.mark.parametrize("utterance", ["行那你忙吧", "跟他说拜拜"])
+@pytest.mark.parametrize("utterance", ["行那你忙吧", "跟他说拜拜", "跟他说拜拜～"])
 async def test_real_partner_silence_has_no_result_to_play(device_runtime, monkeypatch, utterance):
     runtime = device_runtime
     transcribe_as(monkeypatch, utterance)

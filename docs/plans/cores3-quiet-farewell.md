@@ -2,7 +2,7 @@
 
 ## Contract
 
-Treat a capture as a farewell only if the entire transcription matches after dropping whitespace and Unicode punctuation and lowercasing. The fixed Chinese phrases mean “let's stop chatting,” “bye” (including the homophone), “goodbye,” “nothing else,” “no need,” “that's it,” or “stand down.” The English forms are `bye`, `byebye`, `goodbye`, and `nevermind`. A request to tell someone else goodbye is an ordinary input. Empty recognition and local controls keep their existing behavior.
+Treat a capture as a farewell only if the entire transcription matches after lowercasing and dropping whitespace, Unicode punctuation, and the two tilde forms `~` and `～`. Keep other symbols. The fixed Chinese phrases mean “let's stop chatting,” “bye” (including the homophone), “goodbye,” “nothing else,” “no need,” “that's it,” or “stand down.” The English forms are `bye`, `byebye`, `goodbye`, and `nevermind`. A request to tell someone else goodbye is an ordinary input. Empty recognition and local controls keep their existing behavior.
 
 Where transcription precedes the answer, the listener takes the existing farewell exit before local controls or a partner request. Managed and idle connections return the device to standby by closing the link. The farewell creates no Session message, Delivery, speech, or unread result. Reconnect starts normally. A legacy fallback records the farewell in its existing private device transcript. Legacy realtime learns the final input transcription after it may have already emitted audio or started a consultation. Use the same matcher at that final boundary to end the conversation; existing speech and timing stay intact.
 
