@@ -23,7 +23,10 @@ export function SkillRow({ skill, selected, inherited, updateAvailable, onSelect
       type="button"
       onClick={onSelect}
       className={clsx(
-        'group flex w-full items-center gap-3 rounded-lg border px-[14px] py-3 text-left transition',
+        // Instant hover (no CSS transition): trackpad scrolling sweeps rows
+        // beneath a stationary pointer, and animating background/shadow/opacity
+        // across every crossing stalls WKWebView in Light mode.
+        'group flex w-full items-center gap-3 rounded-lg border px-[14px] py-3 text-left',
         selected
           ? 'border-mint/40 bg-mint-soft'
           : 'border-edge bg-surface hover:bg-surface-wash shadow-elevation-0',
@@ -60,7 +63,7 @@ export function SkillRow({ skill, selected, inherited, updateAvailable, onSelect
           </span>
         ) : null}
       </span>
-      <span className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition group-hover:opacity-100">
+      <span className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted opacity-0 group-hover:opacity-100">
         <Ellipsis className="size-3.5" />
       </span>
     </button>
