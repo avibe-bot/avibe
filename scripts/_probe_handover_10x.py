@@ -44,6 +44,7 @@ import macos_ax_helper as ax_helper  # noqa: E402
 HOPS = int(os.environ.get("HANDOVER_HOPS", "10"))
 FORCED_FAULT = os.environ.get("HANDOVER_FORCED_FAULT", "0") == "1"
 PRE_7003 = os.environ.get("HANDOVER_PRE_7003", "0") == "1"
+VERIFY_CRON_TASK = os.environ.get("HANDOVER_VERIFY_CRON_TASK", "0") == "1"
 
 
 def _read_handover_json(avibe_home: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -974,6 +975,80 @@ def main() -> int:
                     driver_children=driver_children,
                 )
 
+        # Optional post-update cron Task minute-firing check (Steward's tzlocal dependency check for rc48+)
+        if HOPS > 0 and VERIFY_CRON_TASK:
+            t_cron0 = time.monotonic()
+            cron_marker = case_root / "tzlocal-cron-fired.log"
+            if cron_marker.exists():
+                cron_marker.unlink()
+            # 1. Verify tzlocal is importable directly inside the App's active hydrated V2 Python runtime
+            ptr_path = home / "Library" / "Application Support" / "bot.avibe.desktop" / "current-runtime.json"
+            ptr_doc = json.loads(ptr_path.read_text(encoding="utf-8")) if ptr_path.is_file() else {}
+            v2_py = Path(str(ptr_doc.get("python") or ""))
+            if not v2_py.is_file():
+                raise RuntimeError(f"tzlocal_missing_active_v2_python:{ptr_doc}")
+            cp_tz = subprocess.run(
+                [str(v2_py), "-c", "import tzlocal; print(tzlocal.get_localzone_name())"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            tzlocal_probe: dict[str, Any] = {
+                "python": str(v2_py),
+                "rc": cp_tz.returncode,
+                "zone": cp_tz.stdout.strip() or None,
+                "err": cp_tz.stderr.strip()[-200:] or None,
+            }
+            if cp_tz.returncode != 0 or not tzlocal_probe["zone"]:
+                raise RuntimeError(f"tzlocal_import_failed_in_v2_runtime:{tzlocal_probe}")
+            # 2. Schedule a --cron '* * * * *' Task WITHOUT --timezone so Avibe resolves local tz via tzlocal
+            cp_add = row3.run_trampoline_vibe(
+                [
+                    "task", "add",
+                    "--name", "rc48-tzlocal-minute-check",
+                    "--session-id", "ses_main",
+                    "--cron", "* * * * *",
+                    "--shell", f"date -u +%FT%TZ >> '{cron_marker}'",
+                    "--on-failure", "none",
+                    "--timeout", "60",
+                ],
+                home=home,
+                session_id="ses_main",
+                timeout=30.0,
+            )
+            if cp_add.returncode != 0:
+                raise RuntimeError(f"tzlocal_cron_task_add_failed:rc={cp_add.returncode}:err={cp_add.stderr[-240:]}")
+            add_doc = json.loads(cp_add.stdout)
+            defn = add_doc.get("definition") or add_doc
+            cron_task_id = str(defn.get("id") or "")
+            if not cron_task_id:
+                raise RuntimeError(f"tzlocal_cron_task_missing_id:{add_doc}")
+            try:
+                def _cron_fired() -> list[str] | None:
+                    if not cron_marker.is_file():
+                        return None
+                    lines = [ln.strip() for ln in cron_marker.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    return lines if lines else None
+
+                fired_lines = row3.wait_until(_cron_fired, timeout=85.0, interval=0.5, label="tzlocal_cron_minute_fire")
+                cp_show = row3.run_trampoline_vibe(["task", "show", cron_task_id], home=home, timeout=20.0)
+                show_doc = json.loads(cp_show.stdout) if cp_show.returncode == 0 else {}
+                show_defn = show_doc.get("definition") or show_doc
+                report["tzlocal_cron_task"] = {
+                    "ok": True,
+                    "task_id": cron_task_id,
+                    "tzlocal_probe": tzlocal_probe,
+                    "task_timezone": show_defn.get("timezone") or defn.get("timezone"),
+                    "next_run_at_initial": defn.get("next_run_at"),
+                    "fired_timestamps": fired_lines,
+                    "wait_seconds": round(time.monotonic() - t_cron0, 2),
+                    "health": show_defn.get("health"),
+                }
+                row3._log(f"[h10x] tzlocal cron Task minute-fire PASS: {json.dumps(report['tzlocal_cron_task'])}")
+            finally:
+                row3.run_trampoline_vibe(["task", "remove", cron_task_id], home=home, timeout=20.0)
+
         # Explicit clean App quit + reopen check on V2 (ordinary start with no pending update)
         s_v2_reopened: dict[str, Any] | None = None
         if HOPS > 0:
@@ -1315,6 +1390,11 @@ def main() -> int:
             "hops_seeing_unknown_role_in_watcher": unknown_hops,
             "hops_with_fresh_desktop_handover_json": fresh_ho_hops,
             "final_app_quit_reopen_ok": report["final_app_quit_reopen"]["ok"],
+            **(
+                {"tzlocal_cron_task_ok": bool((report.get("tzlocal_cron_task") or {}).get("ok"))}
+                if VERIFY_CRON_TASK
+                else {}
+            ),
         }
         report["ok"] = True
         row3._log(f"[h10x] DONE: {json.dumps(report['summary'])}")
