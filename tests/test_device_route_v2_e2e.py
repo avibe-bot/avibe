@@ -313,11 +313,16 @@ async def test_route_final_owner_check_cannot_outlive_the_realtime_ipc_budget(de
     entered = asyncio.Event()
     released = asyncio.Event()
     check = device_session.DeviceSessions.check
+    route_checks = 0
 
     async def held_check(self, peer, conversation):
-        if conversation.realtime_request and not entered.is_set():
-            entered.set()
-            await released.wait()
+        nonlocal route_checks
+        if conversation.realtime_request:
+            route_checks += 1
+            # Delegate calls check once before connecting and once after done.
+            if route_checks == 2:
+                entered.set()
+                await released.wait()
         return await check(self, peer, conversation)
 
     monkeypatch.setattr(device_session.DeviceSessions, "check", held_check)
@@ -342,13 +347,18 @@ async def test_route_final_owner_check_cannot_outlive_the_realtime_ipc_budget(de
             released.set()
 
 
-@pytest.mark.parametrize("boundary", ["before_authorization", "after_authorization"])
-async def test_route_timeout_resolves_the_in_flight_started_receipt(device_runtime, monkeypatch, boundary):
+@pytest.mark.parametrize("terminal,boundary", [
+    ("timeout", "before_authorization"), ("timeout", "after_authorization"),
+    ("done", "before_authorization"), ("upstream_error", "before_authorization"),
+])
+async def test_route_terminal_resolves_the_in_flight_started_receipt(device_runtime, monkeypatch, terminal, boundary):
     from core.handlers import device_realtime, device_voice
 
-    monkeypatch.setattr(device_realtime, "REALTIME_SECONDS", 1.5)
-    started_inbound, release_started, route_failed = (asyncio.Event() for _ in range(3))
+    grant_seconds = 1.5
+    monkeypatch.setattr(device_realtime, "REALTIME_SECONDS", grant_seconds)
+    started_inbound, release_started, route_finished = (asyncio.Event() for _ in range(3))
     playback_results = []
+    route_results = []
     current = device_voice.handle_device_voice
 
     async def observe(controller, request, **kwargs):
@@ -361,18 +371,28 @@ async def test_route_timeout_resolves_the_in_flight_started_receipt(device_runti
         result = await current(controller, request, **kwargs)
         if started:
             playback_results.append(result["payload"])
-        if args["action"] == "route_turn" and not result["payload"]["ok"]:
-            assert result["payload"]["failure_detail"] == "timeout"
-            route_failed.set()
+        if args["action"] == "route_turn":
+            route_results.append(result["payload"])
+            route_finished.set()
         return result
 
     monkeypatch.setattr(device_voice, "handle_device_voice", observe)
+    observed = _host_observer(monkeypatch)
 
     async def replay(ws, rid):
+        cloud_text = "This is a short question."
         await ws.send_json({"type": "route", "turn_id": rid, "decision": "direct", "route_ms": 20})
-        await ws.send_json({"type": "input_transcript", "turn_id": rid, "transcript": "This is a short question."})
+        await ws.send_json({"type": "input_transcript", "turn_id": rid, "transcript": cloud_text})
         await ws.send_json({"type": "audio", "turn_id": rid, "audio": base64.b64encode(PCM).decode()})
-        assert (await ws.receive(timeout=4)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        if terminal == "timeout":
+            assert (await ws.receive(timeout=4)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        else:
+            await asyncio.wait_for(started_inbound.wait(), 3)
+            if terminal == "done":
+                await ws.send_json({"type": "response", "turn_id": rid, "transcript": "Do not play this."})
+                await ws.send_json({"type": "turn_done", "turn_id": rid, "input_transcript": cloud_text})
+            else:
+                await ws.send_json({"type": "error", "turn_id": rid, "code": "upstream_unavailable"})
 
     async with replay_cloud(monkeypatch, replay), aiohttp.ClientSession(trust_env=False) as client:
         board, base, pin = await _pair(client, voicebox_settings.state_dir())
@@ -382,27 +402,100 @@ async def test_route_timeout_resolves_the_in_flight_started_receipt(device_runti
             rid = await _capture(ws)
             try:
                 await asyncio.wait_for(started_inbound.wait(), 3)
+                late = asyncio.get_running_loop().time() + grant_seconds
                 if boundary == "after_authorization":
                     start = await ws.receive_json(timeout=3)
                     assert start["state"] == "start" and start["request_id"] == rid
-                    await asyncio.wait_for(route_failed.wait(), 4)
+                await asyncio.wait_for(route_finished.wait(), 4)
+                [route_result] = route_results
+                assert route_result["ok"] is (terminal == "done")
+                if terminal != "done":
+                    assert route_result["failure_detail"] == ("timeout" if terminal == "timeout" else "upstream")
+                if boundary == "after_authorization":
                     following = await _drain(ws, start=start)
                     assert following["state"] == "start"
                     assert len(playback_results) == 1 and playback_results[0]["ok"]
                     assert not device_runtime.calls and _durable_rows(device_runtime) == ([], [])
                 else:
-                    await asyncio.wait_for(route_failed.wait(), 4)
+                    if terminal == "done":
+                        # A successful terminal leaves the grant in place until its deadline.
+                        await asyncio.sleep(max(0, late - asyncio.get_running_loop().time()))
                     assert not device_runtime.calls and _durable_rows(device_runtime) == ([], [])
                     release_started.set()
-                    await _drain(ws)
+                    start = await ws.receive_json(timeout=8)
+                    assert start["type"] == "tts" and start["state"] == "start" and start["request_id"] == rid
+                    await _drain(ws, start=start)
                     assert [result["ok"] for result in playback_results] == [False, True]
                     assert playback_results[0]["reason"] == "speech_withheld"
                     assert device_runtime.calls == ["transcribe", "speech"]
+                    assert device_runtime.speech_texts == ["I'll ask Vibey to handle it."]
+                    play = [(args, result) for _, args, _, result in observed["calls"] if args["action"] == "playback"]
+                    assert [args["phase"] for args, _ in play] == ["started", "started", "drained"]
+                    assert play[0][0]["playback_id"] != start["playback_id"]
+                    assert all(result["ok"] and args["request_id"] == rid and args["playback_id"] == start["playback_id"]
+                               for args, result in play[1:])
                     rows, deliveries = _durable_rows(device_runtime)
                     assert [row["content_text"] for row in rows if row["type"] == "user"] == [QUESTION]
                     assert len(deliveries) == 1
             finally:
                 release_started.set()
+
+
+@pytest.mark.parametrize("boundary", ["unclear_started", "first_frame_refused"])
+async def test_route_does_not_fall_back_after_host_has_accepted_started(device_runtime, monkeypatch, boundary):
+    from core.handlers import device_session, device_voice
+
+    route_finished = asyncio.Event()
+    current = device_voice.handle_device_voice
+    can_start = device_session.DeviceSessions._can_start_audio
+
+    async def observe(controller, request, **kwargs):
+        result = await current(controller, request, **kwargs)
+        action = request.arguments["action"]
+        if action == "route_turn":
+            assert result["payload"]["ok"]
+            route_finished.set()
+        elif action == "playback" and request.arguments["phase"] == "started":
+            assert result["payload"]["ok"]
+            await asyncio.wait_for(route_finished.wait(), 5)
+            if boundary == "unclear_started":
+                # The host accepted started, but its caller cannot tell.
+                result["payload"] = {"ok": False, "code": "device_voice_unavailable"}
+        return result
+
+    async def audio_check(self, peer, conversation, envelope):
+        if boundary == "first_frame_refused" and envelope.realtime:
+            return False
+        return await can_start(self, peer, conversation, envelope)
+
+    monkeypatch.setattr(device_voice, "handle_device_voice", observe)
+    monkeypatch.setattr(device_session.DeviceSessions, "_can_start_audio", audio_check)
+    observed = _host_observer(monkeypatch)
+
+    async def replay(ws, rid):
+        text = "This is a short question."
+        await ws.send_json({"type": "route", "turn_id": rid, "decision": "direct", "route_ms": 20})
+        await ws.send_json({"type": "input_transcript", "turn_id": rid, "transcript": text})
+        await ws.send_json({"type": "audio", "turn_id": rid, "audio": base64.b64encode(PCM).decode()})
+        await ws.send_json({"type": "response", "turn_id": rid, "transcript": "Do not play this."})
+        await ws.send_json({"type": "turn_done", "turn_id": rid, "input_transcript": text})
+
+    async with replay_cloud(monkeypatch, replay), managed_board() as ws:
+        sid = await idle_hello(ws)
+        await wake(ws, sid)
+        rid = await _capture(ws)
+        if boundary == "first_frame_refused":
+            start = await ws.receive_json(timeout=8)
+            assert start["type"] == "tts" and start["state"] == "start" and start["request_id"] == rid
+            await ws.send_json({**start, "type": "playback", "state": "started"})
+        assert (await ws.receive(timeout=8)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        play = [(args["phase"], result) for _, args, _, result in observed["calls"] if args["action"] == "playback"]
+        if boundary == "first_frame_refused":
+            assert [(phase, result["ok"]) for phase, result in play] == [("started", True), ("first_frame", False)]
+            assert play[-1][1]["reason"] == "speech_withheld"
+        else:
+            assert [(phase, result["ok"]) for phase, result in play] == [("started", False)]
+        assert not device_runtime.calls and _durable_rows(device_runtime) == ([], [])
 
 
 async def test_new_signed_owner_cancels_route_without_stt_or_playback(device_runtime, monkeypatch):

@@ -922,11 +922,6 @@ class Conversation:
         player = None
         frames = asyncio.Queue(maxsize=50)  # After the first packet: at most 49 packets and the end marker.
         count = 0
-        authorized = False
-
-        def started():
-            nonlocal authorized
-            authorized = True
 
         async def stream(played, first_packet):
             # The first packet belongs to the player once the host accepts
@@ -955,7 +950,7 @@ class Conversation:
                 if player is None:
                     self._timing("first_audio_validated")
                     player = self.scope.spawn(self._play_managed(
-                        ["s1"], lambda played: stream(played, packet), deadline - 16, enter, log, started=started))
+                        ["s1"], lambda played: stream(played, packet), deadline - 16, enter, log))
                 else:
                     frames.put_nowait(packet)
             else:
@@ -980,29 +975,28 @@ class Conversation:
                     detail = "timeout"
                 if detail is not None:
                     log["realtime_failure"] = detail
-                if player is not None:
-                    # Keep the first packet owned by the player. In-flight
-                    # started must resolve: only a positive refusal permits STT.
-                    while not frames.empty():
-                        frames.get_nowait()
-                    frames.put_nowait(None)
-                    accepted = await player
-                    if authorized:
-                        return None, "interrupted"
-                    if accepted is not False:
-                        raise ValueError("speech_withheld")
-                log["realtime_fallback"] = 1
-                return None
-            if result.get("request_id") != self.request_id:
-                raise ValueError("request_mismatch")
-            if player is not None and result.get("route") == "direct":
+                outcome = "interrupted"
+                # Leave the player's first packet intact; discard queued continuation.
+                while not frames.empty():
+                    frames.get_nowait()
+            else:
+                if result.get("request_id") != self.request_id:
+                    raise ValueError("request_mismatch")
+                if result.get("route") == "text" and player is None:
+                    return self._heard_text(result["text"])
+                if result.get("route") != "direct" or player is None:
+                    raise ValueError("host_voice_unavailable")
+                outcome = "played"
+            if player is not None:
                 frames.put_nowait(None)
-                accepted = await player
-                return None, "silent" if accepted is False else "played"
-            if result.get("route") != "text":
-                raise ValueError("host_voice_unavailable")
-            text, spoken = self._heard_text(result["text"])
-            return text, spoken
+                # Only a definite pre-start refusal permits STT. Timeouts,
+                # owner loss and errors once playing propagate from the player.
+                if await player is not False:
+                    return None, outcome
+                if time.monotonic() >= deadline - 16:
+                    raise asyncio.TimeoutError
+            log["realtime_fallback"] = 1
+            return None
         finally:
             if player is not None and not player.done():
                 player.cancel()
@@ -1112,7 +1106,8 @@ class Conversation:
 
         return await self._play_managed([segment_id for segment_id, _ in encoded], frame_stream, deadline, enter, log)
 
-    async def _play_managed(self, segments, frames, deadline, enter, log, *, started=None):
+    async def _play_managed(self, segments, frames, deadline, enter, log):
+        """Return False only for a definite refusal before playback starts."""
         self.playback_id = str(uuid4())
         started_deadline = None
         first_frame = None
@@ -1127,8 +1122,6 @@ class Conversation:
                 if error.reason == "speech_withheld":
                     return False
                 raise
-            if started is not None:
-                started()
             if reply.get("check_first_frame") is True:
                 first_frame = self._first_frame_check(segments)
             return True

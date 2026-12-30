@@ -34,10 +34,12 @@ this marker.
 One realtime deadline covers Cloud, IPC and the final owner check. The
 listener caps it at the existing admission fence at second 24 of 40. A
 late playback grant cannot start. If `started` is already in flight, the
-listener waits for the owner result. An explicit refusal permits one STT
-fallback from the saved capture. A lost owner or ambiguous reply closes the
-link. After authorization, retain the player's first packet, discard queued
-PCM on a provider error, and drain that envelope without another reply.
+listener waits for the owner result. Whether Cloud finished or failed, an
+explicit refusal permits one STT fallback from the saved capture within
+the original admission window. Owner loss, an ambiguous reply, or a failed
+first-frame check closes the link. After authorization, retain the player's
+first packet, discard queued PCM on a provider error, and drain that envelope
+without another reply.
 
 Verify through synthetic Cloud WS, real local WSS and UDS, Opus, and durable
 Session rows. Cover early route and late text, byte order, local priority,
