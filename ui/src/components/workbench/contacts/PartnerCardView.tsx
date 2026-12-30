@@ -3,7 +3,7 @@
 // ui/design: abilities/contacts/partner-card
 import { Fragment, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AudioLines, ChevronLeft, Ellipsis, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
+import { ChevronLeft, Ellipsis, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -61,9 +61,6 @@ export interface PartnerCardViewProps {
   /** The open topics with this partner, newest words first. Null where topics are off. Nothing is drawn while
    *  there is no row, unless the read failed: then the section says so, once, with a way to try again. */
   topics?: PartnerTopicsState | null;
-  /** SCRATCH (the voice lab): the voice this partner speaks with, and the way to choose another. `place`: where
-   *  the way stands, behind ⋯ beside 「它的设置」, or as a row of its own under the head. */
-  voice?: { name: string; onOpen: () => void; place: 'menu' | 'row' } | null;
 }
 
 /** One topic with this partner: the two lines of the topic list's row, without a face (the card's head has it). */
@@ -129,7 +126,6 @@ export function PartnerCardView({
   onOpenAllLetters,
   newTopicHref = null,
   topics = null,
-  voice = null,
 }: PartnerCardViewProps) {
   const { t } = useTranslation();
   // Whose menu is open: another partner's card begins with its menu closed.
@@ -226,24 +222,6 @@ export function PartnerCardView({
                     {t('contacts.card.settings')}
                   </ContactsActionLink>
                 </Button>
-                {voice && voice.place === 'menu' ? (
-                  // Rare, like its settings: the name of the voice stands at the row's end, so that one sees it without opening.
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    data-partner-voice=""
-                    className={`${CARD_MENU_ITEM} text-foreground hover:bg-wash`}
-                    onClick={() => {
-                      setMenuOpenFor(null);
-                      voice.onOpen();
-                    }}
-                  >
-                    <AudioLines aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
-                    <span className="min-w-0 flex-1">{t('contacts.voice.entry')}</span>
-                    <span className="shrink-0 text-xs text-muted">{voice.name}</span>
-                  </Button>
-                ) : null}
               </div>
             </PopoverContent>
           </Popover>
@@ -272,12 +250,6 @@ export function PartnerCardView({
           </Button>
         ) : null}
       </div>
-
-      {voice && voice.place === 'row' ? (
-        <ContactsGroup>
-          <ContactsValueRow label={t('contacts.voice.entry')} value={voice.name} onClick={voice.onOpen} dataDoor="voice" />
-        </ContactsGroup>
-      ) : null}
 
       {loading ? <PartnerCardBodySkeleton label={t('common.loading')} /> : null}
 

@@ -20,12 +20,12 @@ import { consolePage, workbenchFixtures } from '../workbench/fixtures';
 import { IntelligenceScene } from './IntelligenceScene';
 
 // Fixed local instant: Thu Dec 24 2026 18:00.
-const NOW = new Date(2026, 11, 24, 18, 0, 0).getTime();
+export const NOW = new Date(2026, 11, 24, 18, 0, 0).getTime();
 const localIso = (dayOffset: number, hour: number, minute: number) =>
   new Date(2026, 11, 24 + dayOffset, hour, minute, 0).toISOString();
 const minutesAgoIso = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 
-const OPUS = 'claude-opus-5-6';
+export const OPUS = 'claude-opus-5-6';
 const NEON = 'gemini-4-neon';
 const MODEL_LABELS: Record<string, string> = {
   [OPUS]: 'Claude Opus 5.6',
@@ -361,7 +361,7 @@ const BALANCE_ALL_FORMS: BalanceSummary = {
   ],
 };
 
-const sceneDefaults = {
+export const sceneDefaults = {
   bots: team,
   statuses: HEALTHY_STATUSES,
   sources: HEALTHY_SOURCES,
@@ -386,7 +386,7 @@ const csoAgent: VibeAgentFull = {
 };
 
 const efforts = (...values: string[]) => values.map((value) => ({ value, label: value }));
-const detailFixtures = workbenchFixtures(
+export const detailFixtures = workbenchFixtures(
   {
     '/api/models/agents/vibey/models': {
       ok: true,

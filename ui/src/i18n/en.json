@@ -11402,7 +11402,8 @@
       "where": "With voice hardware connected, it reads its answers in this voice.",
       "whereOff": "No voice hardware is connected to this computer yet. Once one is, it reads its answers in this voice.",
       "failed": "The sample cannot be played right now. Tap again.",
-      "speaking": "Speaking"
+      "speaking": "Speaking",
+      "unsaved": "It was not saved. Tap again."
     }
   },
   "todo": {

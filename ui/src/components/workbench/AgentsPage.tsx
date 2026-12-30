@@ -40,6 +40,7 @@ import { WindowManagerContext } from '../../context/WindowManagerContext';
 import { isDesktopViewport } from '../../lib/useIsDesktop';
 import { isNativeAppWindow } from '../../lib/desktopShell';
 import { PartnerSettingsRows } from './bots/PartnerSettingsRows';
+import { usePartnerVoice, type PartnerVoiceEntry } from './bots/partnerVoice';
 import type { PartnerChatAppsModel, PartnerMemoryFolderModel } from './bots/partnerSettingsModel';
 import { RemoveBotDialog } from './bots/RemoveBotDialog';
 import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
@@ -1913,10 +1914,12 @@ function PartnerSettingsWithWindowLaunch({
   memoryFolder,
   chatApps,
   navigateKeepingAgent,
+  voice,
 }: {
   memoryFolder: PartnerMemoryFolderModel;
   chatApps: PartnerChatAppsModel;
   navigateKeepingAgent: (href: string) => void;
+  voice: PartnerVoiceEntry | null;
 }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -1924,6 +1927,7 @@ function PartnerSettingsWithWindowLaunch({
 
   return (
     <PartnerSettingsRows
+      voice={voice}
       memoryFolder={memoryFolder}
       chatApps={chatApps}
       onOpenMemoryFolder={(path) => {
@@ -1971,6 +1975,8 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const bot = isBot ? bots.botForAgent(agent.name) : undefined;
   const botHandle = isBot ? (bot?.handle ?? agent.bot?.handle ?? null) : null;
   const partnerMeta = usePartnerSettingsMeta(botHandle);
+  // SCRATCH (the voice lab): the voice it speaks with, first of its rows.
+  const partnerVoice = usePartnerVoice(botHandle);
   const [removingBot, setRemovingBot] = useState(false);
   // While an Agent is a Bot it stays enabled and keeps its name and row; a
   // configured assistant's routing name is its stable internal id, so inline
@@ -2684,9 +2690,11 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
             memoryFolder={partnerMeta.memoryFolder}
             chatApps={partnerMeta.chatApps}
             navigateKeepingAgent={navigateKeepingAgent}
+            voice={partnerVoice}
           />
         ) : (
           <PartnerSettingsRows
+            voice={partnerVoice}
             memoryFolder={partnerMeta.memoryFolder}
             chatApps={partnerMeta.chatApps}
             onOpenMemoryFolder={(path) => navigateKeepingAgent(`/apps/files?path=${encodeURIComponent(path)}`)}

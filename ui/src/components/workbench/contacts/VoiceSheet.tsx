@@ -1,4 +1,4 @@
-// SCRATCH (the voice lab), a proposal: the voice a partner speaks with, chosen on its card (props only).
+// SCRATCH (the voice lab), a proposal: the voice a partner speaks with, chosen from its settings (props only).
 // The page's own sheet (`Dialog`: a bottom sheet on a phone, a dialog beside the list on a desktop). One row a
 // voice: a tap speaks one sentence AND chooses it, the chosen one has the check mark, a tap on the one that
 // speaks stops it. Nothing to save, nothing to set. The line at the foot says where one hears it.
@@ -31,12 +31,14 @@ export interface VoiceSheetProps {
   playing: string | null;
   /** The one whose sentence could not be played at the last tap. It is chosen all the same. */
   failed: string | null;
+  /** The one that could not be saved at the last tap: the mark is back on the one before, and its row says so. */
+  unsaved?: string | null;
   /** Whether voice hardware is connected to this Avibe; without it the choice works and nothing is heard yet. */
   speech: boolean;
   onTap: (id: string) => void;
 }
 
-export function VoiceSheet({ open, onOpenChange, partner, voices, chosen, playing, failed, speech, onTap }: VoiceSheetProps) {
+export function VoiceSheet({ open, onOpenChange, partner, voices, chosen, playing, failed, unsaved = null, speech, onTap }: VoiceSheetProps) {
   const { t } = useTranslation();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -59,7 +61,8 @@ export function VoiceSheet({ open, onOpenChange, partner, voices, chosen, playin
           {voices.map((voice) => {
             const isChosen = voice.id === chosen;
             const speaks = voice.id === playing;
-            const broke = voice.id === failed && !speaks;
+            const notKept = voice.id === unsaved;
+            const broke = voice.id === failed && !speaks && !notKept;
             return (
               <button
                 key={voice.id}
@@ -68,6 +71,7 @@ export function VoiceSheet({ open, onOpenChange, partner, voices, chosen, playin
                 aria-checked={isChosen}
                 data-voice={voice.id}
                 data-voice-state={speaks ? 'speaking' : broke ? 'failed' : 'rest'}
+                data-voice-unsaved={notKept ? '' : undefined}
                 onClick={() => onTap(voice.id)}
                 className="press press-surface flex w-full items-center gap-3 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
@@ -97,7 +101,10 @@ export function VoiceSheet({ open, onOpenChange, partner, voices, chosen, playin
                       <span className="shrink-0 rounded bg-field px-1.5 py-0.5 text-[11px] leading-none text-muted">{t('contacts.voice.default')}</span>
                     ) : null}
                   </span>
-                  {broke ? (
+                  {notKept ? (
+                    // The surface answers the tap: it could not be kept, the mark stands on the one before.
+                    <span role="status" className="text-xs leading-relaxed text-gold-ink">{t('contacts.voice.unsaved')}</span>
+                  ) : broke ? (
                     // The surface answers the tap: it was chosen, only the sentence did not sound.
                     <span role="status" className="text-xs leading-relaxed text-gold-ink">{t('contacts.voice.failed')}</span>
                   ) : (

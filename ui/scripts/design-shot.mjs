@@ -259,17 +259,26 @@ async function voiceWalk() {
   });
   await new Promise((done) => built.listen(0, '127.0.0.1', done));
   const walker = await launchSafeBrowser({ contextOptions: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 } });
-  const page = await walker.context.newPage();
   const seen = {};
   const errors = [];
-  page.on('pageerror', (error) => errors.push(String(error)));
-  const stateOf = (id) => page.evaluate((voice) => document.querySelector(`[data-voice="${voice}"]`)?.getAttribute('data-voice-state') ?? null, id);
-  const checked = () => page.evaluate(() => document.querySelector('[data-voice][aria-checked="true"]')?.getAttribute('data-voice') ?? null);
-  const tap = (id) => page.locator(`[data-voice="${id}"]`).click({ timeout: 10_000 });
+  const address = (more = '') => `http://127.0.0.1:${built.address().port}/_voice/design.html?frame=voice%2Flab%2Ftry&theme=light&lang=zh&sounds=..%2F_walk%2Fsounds%2F${more}`;
+  const opened = async (more) => {
+    const page = await walker.context.newPage();
+    page.on('pageerror', (error) => errors.push(String(error)));
+    await page.goto(address(more));
+    await page.locator('[data-partner-voice]').waitFor({ timeout: 30_000 });
+    return page;
+  };
   try {
-    await page.goto(`http://127.0.0.1:${built.address().port}/_voice/design.html?frame=voice%2Flab%2Ftry&theme=light&lang=zh&open=main&sounds=..%2F_walk%2Fsounds%2F`);
-    await page.locator('[data-partner-menu]').click({ timeout: 30_000 });
-    seen.menuBefore = await page.locator('[data-partner-voice]').innerText();
+    const page = await opened();
+    const stateOf = (id) => page.evaluate((voice) => document.querySelector(`[data-voice="${voice}"]`)?.getAttribute('data-voice-state') ?? null, id);
+    const checked = () => page.evaluate(() => document.querySelector('[data-voice][aria-checked="true"]')?.getAttribute('data-voice') ?? null);
+    const tap = (id) => page.locator(`[data-voice="${id}"]`).click({ timeout: 10_000 });
+    const row = () => page.locator('[data-partner-voice]').innerText();
+    // 「它的设置」 of the main partner: the row, first of its group.
+    seen.rowBefore = await row();
+    seen.rowsOfItsGroup = await page.evaluate(() => [...(document.querySelector('[data-partner-voice]')?.parentElement?.children ?? [])].map((each) => each.textContent));
+    await page.screenshot({ path: join(dir, 'voice-settings.png'), fullPage: true });
     await page.locator('[data-partner-voice]').click();
     await page.locator('[data-voice-sheet]').waitFor({ timeout: 10_000 });
     seen.atOpen = { checked: await checked(), where: await page.locator('[data-voice-where]').innerText() };
@@ -291,17 +300,42 @@ async function voiceWalk() {
     await tap('xunanchuan');
     await page.waitForTimeout(1200);
     seen.missing = { state: await stateOf('xunanchuan'), checked: await checked(), row: await page.locator('[data-voice="xunanchuan"]').innerText() };
-    await page.screenshot({ path: join(dir, 'voice-missing.png') });
     // Two taps at once: the first is cut off, and is not called failed for it.
     await tap('longanhuan');
     await tap('longanlingxin');
     await page.waitForTimeout(400);
     seen.twoAtOnce = { first: await stateOf('longanhuan'), second: await stateOf('longanlingxin'), missingStill: await stateOf('xunanchuan'), checked: await checked() };
-    // Closed while it speaks: silence, and the menu names the chosen one.
+    await tap('longanfengyue');
+    await page.waitForTimeout(300);
+    // Closed while it speaks: silence, and the row bears the new name.
     await page.keyboard.press('Escape');
-    await page.waitForTimeout(500);
-    await page.locator('[data-partner-menu]').click();
-    seen.menuAfter = await page.locator('[data-partner-voice]').innerText();
+    await page.waitForTimeout(600);
+    seen.rowAfter = await row();
+    // The way there, as today: close the settings, its card, ⋯, 它的设置.
+    await page.locator('[data-partner-detail] button[aria-label="关闭"]').first().click({ timeout: 10_000 });
+    await page.locator('[data-partner-menu]').click({ timeout: 10_000 });
+    seen.cardMenu = await page.locator('[role="group"]').last().innerText();
+    await page.screenshot({ path: join(dir, 'voice-card-menu.png') });
+    await page.locator('a[href^="/agents?agent="]').click({ timeout: 10_000 });
+    await page.locator('[data-partner-voice]').waitFor({ timeout: 10_000 });
+    seen.backOnSettings = await row();
+    await page.close();
+    // A choice that cannot be saved: the mark goes back, and the row says so.
+    const refused = await opened('&nosave=longanfengyue');
+    await refused.locator('[data-partner-voice]').click();
+    await refused.locator('[data-voice="longanfengyue"]').click({ timeout: 10_000 });
+    await refused.waitForTimeout(250);
+    const markAtOnce = await refused.evaluate(() => document.querySelector('[data-voice][aria-checked="true"]')?.getAttribute('data-voice') ?? null);
+    await refused.waitForTimeout(1300);
+    seen.notSaved = {
+      markAtOnce,
+      markAfter: await refused.evaluate(() => document.querySelector('[data-voice][aria-checked="true"]')?.getAttribute('data-voice') ?? null),
+      row: await refused.locator('[data-voice="longanfengyue"]').innerText(),
+    };
+    await refused.screenshot({ path: join(dir, 'voice-not-saved.png') });
+    await refused.keyboard.press('Escape');
+    await refused.waitForTimeout(500);
+    seen.notSaved.rowAfterClose = await refused.locator('[data-partner-voice]').innerText();
   } catch (error) {
     errors.push(String(error));
   }
