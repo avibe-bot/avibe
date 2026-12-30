@@ -1,5 +1,5 @@
 // SCRATCH (a new device), a proposal, never merged as it is. A device never seen before: this Avibe itself
-// recognises it, writes down who, which device, when and from where, and reports it. With 「新设备要我点头」 on
+// recognises it, writes down who, which device, when and from where, and reports it. With 「新设备需要我确认」 on
 // it waits outside until he says yes: on a device he uses, on the computer that runs Avibe, or with his
 // passkey on the new device itself. One set of words for the device, wherever it is spoken of: the card on
 // a known device, the row in 设置 › 设备, the new device's own page, the page the mail's link opens.
@@ -97,7 +97,7 @@ export function RecordFacts({ device, absolute = false, className = '' }: {
   );
 }
 
-/** 「新设备要我点头」 in the panel that says how this Avibe is reached, under the address and its switch. Turned
+/** 「新设备需要我确认」 in the panel that says how this Avibe is reached, under the address and its switch. Turned
  *  on, the lines under it say what counts as known from now; they stay until he has looked. */
 export function GuardRow({ guard, onChange, onDismiss, onMakePasskey }: {
   guard: GuardState;
@@ -210,7 +210,7 @@ export function KnockCard({ device, viewerAccount, answer, more = 0, busy, onAns
         </button>
       </div>
       {answer === 'yes' ? (
-        <p role="status" className="text-[12px] leading-relaxed text-mint-ink">{t('devices.guard.card.letIn')}</p>
+        <p role="status" className="text-[12px] leading-relaxed text-mint-ink">{t(other ? 'devices.guard.card.letInOther' : 'devices.guard.card.letIn')}</p>
       ) : answer === 'no' ? (
         <div role="status"><AfterNo said={t('devices.guard.card.keptOut')} /></div>
       ) : answer === 'expired' ? (
@@ -303,7 +303,7 @@ export function WaitingPage({ device, state = 'waiting', until, known = true, pa
           <span className="ml-2 font-medium">{[device.name, device.record.city].filter(Boolean).join(t('devices.partSeparator'))}</span>
         </p>
         <div className="mt-6 flex items-center justify-between gap-3">
-          <span data-wait-ways="" className="text-[12px] font-semibold text-muted">{t(ways.length === 3 ? 'devices.guard.wait.ways' : 'devices.guard.wait.waysFew')}</span>
+          <span data-wait-ways="" className="text-[12px] font-semibold text-muted">{t('devices.guard.wait.ways')}</span>
           <span role="status" data-wait-listening="" className="inline-flex items-center gap-1.5 text-[12px] text-muted">
             <span className="relative flex size-2">
               <span className="absolute inline-flex size-full rounded-full bg-mint opacity-60 motion-safe:animate-ping" />

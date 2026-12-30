@@ -11,7 +11,7 @@ import type { ActivityEvent } from '@/components/devices/types';
 export type Stage = 'idle' | 'waiting' | 'in' | 'out';
 export type LogEntry = { n: number; deviceId?: string; device: string | null; event: ActivityEvent };
 export type LabState = {
-  /** 「新设备要我点头」. */
+  /** 「新设备需要我确认」. */
   guard: boolean;
   /** Turned on a moment ago: the devices that were signed in at that moment and still are, for the lines
    *  under the switch. They speak of that moment only, and go with his first answer to a card. */

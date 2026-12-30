@@ -15,7 +15,7 @@ const QUIET = '#9ba3b8';
 const GREEN = '#047857';
 
 export function mailSubject(kind: MailCase): string {
-  return kind === 'asks' ? '一台新设备想进你的 Avibe' : '一台新设备登录了你的 Avibe';
+  return kind === 'asks' ? '一台新设备等你确认' : '一台新设备登录了你的 Avibe';
 }
 
 /** The reader around the mail: who sent it, its subject, when. Plain, and the reader's own theme. */
@@ -81,10 +81,10 @@ export function NewDeviceMail({ kind, device, host, onOpen }: { kind: MailCase; 
             </tbody>
           </table>
           <p style={{ margin: '0 0 22px', color: BODY, fontSize: 15, lineHeight: 1.65 }}>
-            {asks ? '它还在门外：你点了「是我」，它才进得来。是你自己，就去常用的设备上点。' : '它已经能打开你的 Avibe。是你自己，这封信不用管。'}
+            {asks ? '它还没有进来，需要你确认。如果是你自己，请在常用的设备上点「是我」。' : '它已经可以打开你的 Avibe。如果是你自己，请忽略这封邮件。'}
           </p>
           <button type="button" data-mail-open="" onClick={onOpen} style={{ display: 'inline-block', padding: '14px 26px', border: 0, borderRadius: 10, background: GREEN, color: '#ffffff', fontSize: 15, fontWeight: 600, lineHeight: 1, cursor: 'pointer' }}>
-            {asks ? '不是你？点这里挡住它' : '不是你？点这里让它退出'}&nbsp;→
+            {asks ? '不是你？点这里拒绝它' : '不是你？点这里让它退出'}&nbsp;→
           </button>
           <p style={{ margin: '16px 0 0', color: QUIET, fontSize: 12, lineHeight: 1.6 }}>
             按钮无法使用？请将此链接粘贴到浏览器：<br />
@@ -92,7 +92,7 @@ export function NewDeviceMail({ kind, device, host, onOpen }: { kind: MailCase; 
           </p>
           <hr style={{ margin: '26px 0 18px', border: 'none', borderTop: '1px solid #08081214' }} />
           <p style={{ margin: 0, color: QUIET, fontSize: 12, lineHeight: 1.65 }}>
-            这些是你自己的 Avibe 记下的，由 avibe.bot 代寄。同一台设备只写这一封。
+            以上信息由你自己的 Avibe 记录，由 avibe.bot 代为发送。同一台设备只发送这一封。
           </p>
         </div>
       </div>

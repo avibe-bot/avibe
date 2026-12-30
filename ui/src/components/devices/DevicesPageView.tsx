@@ -87,7 +87,7 @@ export type DevicesPageActions = {
   onCopyLink?: (url: string) => void;
   /** Back from the activity list to the page. */
   onBack?: () => void;
-  /** SCRATCH (a new device): 「新设备要我点头」, the lines after turning it on, and the answer to a device that waits. */
+  /** SCRATCH (a new device): 「新设备需要我确认」, the lines after turning it on, and the answer to a device that waits. */
   onGuardChange?: (on: boolean) => void;
   onDismissGuardNote?: () => void;
   onMakePasskey?: () => void;
@@ -168,7 +168,7 @@ export type DevicesPageViewProps = DevicesPageActions & {
   add?: AddKind;
   /** What a design frame proposes inside these shipped surfaces (`ui/design`); the product passes none. */
   proposal?: DevicesProposal;
-  /** SCRATCH (a new device): 「新设备要我点头」. Absent where the instance does not have it. The Owner's only. */
+  /** SCRATCH (a new device): 「新设备需要我确认」. Absent where the instance does not have it. The Owner's only. */
   guard?: GuardState;
 };
 

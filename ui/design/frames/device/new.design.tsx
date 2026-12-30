@@ -530,7 +530,7 @@ function Around() {
           <Staged>演示 · 名字、地址、城市都是编的</Staged>
           <h1 className="mt-2 text-xl font-semibold">一台新设备</h1>
           <p className="mt-1 max-w-3xl text-[13px] leading-relaxed text-muted">
-            都可以点，四块连着：在「新设备」上登录，看「常用的设备」和「邮件」里出现什么。先不开开关试一次，再到「常用的设备」里打开「新设备要我点头」试一次。
+            都可以点，四块连着：在「新设备」上登录，看「常用的设备」和「邮件」里出现什么。先不开开关试一次，再到「常用的设备」里打开「新设备需要我确认」试一次。
           </p>
         </div>
         <Pick name="passkey" value={state.passkey ? 'yes' : 'no'} onChange={(next) => setPasskey(next === 'yes')} options={[{ id: 'no', label: '他没有通行密钥' }, { id: 'yes', label: '他有通行密钥' }]} />
@@ -604,13 +604,13 @@ const designFrames = frames([
   hold('try-mail', '拿在手里 · 他的邮箱', PHONE, 'mail'),
 
   // 1 · The row with the switch.
-  shot('switch-off-phone', '1 · 手机 · 设置 › 设备：地址下面多一行「新设备要我点头」，默认关着', TALL, 'known', {}),
+  shot('switch-off-phone', '1 · 手机 · 设置 › 设备：地址下面多一行「新设备需要我确认」，默认关着', TALL, 'known', {}),
   shot('switch-off-desktop', '1 · 桌面 · 同一行', DESK, 'host', {}),
   // 2 · The moment of turning it on.
-  shot('switch-on-phone', '2 · 手机 · 打开的那一刻：下面这几台从现在起算认识的；没有通行密钥的人多读一句', TALL, 'known', {}, { click: [SWITCH] }),
+  shot('switch-on-phone', '2 · 手机 · 打开的那一刻：下面这几台从现在起视为已确认；没有通行密钥的人多读一句', TALL, 'known', {}, { click: [SWITCH] }),
   shot('switch-on-passkey-phone', '2 · 手机 · 已经有通行密钥：只有第一句', TALL, 'known', { passkey: true }, { click: [SWITCH] }),
   shot('switch-on-desktop', '2 · 桌面 · 打开的那一刻', DESK, 'host', {}, { click: [SWITCH] }),
-  shot('switch-on-detail-phone', '2 · 手机 · 点开一台：多一行「点头」，写着它是怎么算认识的；不认识就退出它', TALL, 'known', on, { click: [ROW('Chrome · Windows')] }),
+  shot('switch-on-detail-phone', '2 · 手机 · 点开一台：多一行「确认」，写着它是怎么确认的；不认识就退出它', TALL, 'known', on, { click: [ROW('Chrome · Windows')] }),
   // 3 · The new device that waits.
   shot('wait-phone', '3 · 手机 · 新设备登录以后停在这里：三条路', PHONE, 'new', waiting),
   shot('wait-desktop', '3 · 桌面 · 三条路并排', { width: 1280, height: 800 }, 'new', waiting),
@@ -622,10 +622,10 @@ const designFrames = frames([
   shot('card-phone', '4 · 手机 · 常用的设备上，不管开着哪一页：最上面一张卡', PHONE, 'known', waiting, { route: '/inbox' }),
   shot('card-desktop', '4 · 桌面 · 运行 Avibe 的那台电脑上：同一张卡', DESK, 'host', waiting),
   shot('card-yes-phone', '4 · 手机 · 点了「是我」：按钮的位置换成一句，自己消失', PHONE, 'known', waiting, { route: '/inbox', click: ['[data-knock-yes]'], wait: 300 }),
-  shot('card-no-phone', '4 · 手机 · 点了「不是我」：没让它进来，接着该做什么', PHONE, 'known', waiting, { route: '/inbox', click: ['[data-knock-no]'], wait: 300 }),
+  shot('card-no-phone', '4 · 手机 · 点了「不是我」：已拒绝，接着该做什么', PHONE, 'known', waiting, { route: '/inbox', click: ['[data-knock-no]'], wait: 300 }),
   shot('list-waiting-phone', '4 · 手机 · 卡收起以后：它在设备列表最上面等着', TALL, 'known', { ...waiting, cardClosed: true }),
   shot('list-waiting-detail-phone', '4 · 手机 · 点开它：同样的四样，同样的两个回答', TALL, 'known', { ...waiting, cardClosed: true }, { click: [ROW(NEW_NAME)] }),
-  shot('list-known-detail-phone', '4 · 手机 · 进来以后点开它：第一次来是哪天、从哪里、谁点的头；退出它的那句话也跟着变了', TALL, 'known', letIn, { click: [ROW(NEW_NAME)] }),
+  shot('list-known-detail-phone', '4 · 手机 · 进来以后点开它：首次登录是哪天、从哪里、在哪里确认的；退出它的那句话也跟着变了', TALL, 'known', letIn, { click: [ROW(NEW_NAME)] }),
   shot('activity-phone', '4 · 手机 · 活动：每一步都留着一行，退出的那台也在', TALL, 'known', afterAll, { click: ['button:has-text("{t:devices.list.all}")'] }),
   {
     name: 'card-member-desktop', title: '4 · 桌面 · 别人的第一台设备：同一张卡，写着是谁，由所有者回答', ...DESK, status: 'proposed', route: DEVICES, fixtures,
@@ -639,13 +639,13 @@ const designFrames = frames([
   { name: 'notify-phone', title: '4 · 手机 · 通知：两种情况，都写着是哪台、在哪里、几点', ...PHONE, status: 'proposed', fixtures, render: () => <Notices /> },
   // 5 · The mail, both cases.
   shot('mail-signed-in-phone', '5 · 手机 · 开关关着：它已经进来了，信这样写', TALL, 'mail', signedIn),
-  shot('mail-asks-phone', '5 · 手机 · 开关开着：它还在门外，信这样写', TALL, 'mail', waiting),
+  shot('mail-asks-phone', '5 · 手机 · 开关开着：它还没有进来，信这样写', TALL, 'mail', waiting),
   shot('mail-asks-desktop', '5 · 桌面 · 同一封信', { width: 1000, height: 1100 }, 'mail', waiting),
   // 6 · The link in the mail, opened.
   shot('link-phone', '6 · 手机 · 点了信里的按钮：他自己的 Avibe 的一页，只有一个按钮；打开它什么都不会发生', PHONE, 'link', signedIn),
-  shot('link-done-phone', '6 · 手机 · 点了「让它退出」：它退出了，接着该做什么', PHONE, 'link', signedIn, { click: ['[data-strike]'] }),
-  shot('link-waiting-phone', '6 · 手机 · 它还在门外时打开这一页：挡住它', PHONE, 'link', waiting),
-  shot('link-waiting-done-phone', '6 · 手机 · 点了「挡住它」：挡住了', PHONE, 'link', waiting, { click: ['[data-strike]'] }),
+  shot('link-done-phone', '6 · 手机 · 点了「让它退出」：已退出，接着该做什么', PHONE, 'link', signedIn, { click: ['[data-strike]'] }),
+  shot('link-waiting-phone', '6 · 手机 · 它还没有进来时打开这一页：拒绝它', PHONE, 'link', waiting),
+  shot('link-waiting-done-phone', '6 · 手机 · 点了「拒绝它」：已拒绝', PHONE, 'link', waiting, { click: ['[data-strike]'] }),
   shot('link-used-phone', '6 · 手机 · 这个链接用过了：一句话', PHONE, 'link', { ...signedIn, stage: 'out', linkUsed: true }),
   shot('link-desktop', '6 · 桌面 · 同一页', { width: 1280, height: 800 }, 'link', signedIn),
 ]);

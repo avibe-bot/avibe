@@ -61,7 +61,7 @@ export type DeviceRecord = {
   yes?: { by: 'device'; device: string } | { by: 'passkey' } | { by: 'host' } | { by: 'guardOn' };
 };
 
-/** SCRATCH (a new device): 「新设备要我点头」 as the page shows it. `justOn`: turned on a moment ago on this
+/** SCRATCH (a new device): 「新设备需要我确认」 as the page shows it. `justOn`: turned on a moment ago on this
  *  device, with how many devices count as known from now and whether he has a passkey. */
 export type GuardState = {
   on: boolean;

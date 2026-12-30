@@ -10666,8 +10666,8 @@
         "titleOther": "A new device of {{account}} wants to come in",
         "yes": "It's me",
         "no": "Not me",
-        "yesOther": "Let it in",
-        "noOther": "Keep it out",
+        "yesOther": "Allow",
+        "noOther": "Don't allow",
         "close": "Put away",
         "letIn": "It was let in.",
         "keptOut": "It was kept out.",
@@ -10675,7 +10675,8 @@
         "expired": "This request has expired.",
         "failed": "That did not work. Tap again.",
         "more_one": "{{count}} more is waiting",
-        "more_other": "{{count}} more are waiting"
+        "more_other": "{{count}} more are waiting",
+        "letInOther": "Allowed."
       },
       "facts": {
         "device": "Device",
@@ -10705,8 +10706,7 @@
         "title": "This device is new",
         "lead": "It opens this Avibe once you yourself say yes.",
         "thisDevice": "This device",
-        "ways": "Three ways, any of them",
-        "waysFew": "Any of them",
+        "ways": "Any of these ways works",
         "known": "A device you use",
         "knownHow": "Open Avibe, tap “It's me”",
         "knownNone": "None yet",
