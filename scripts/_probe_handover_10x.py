@@ -1231,12 +1231,19 @@ def main() -> int:
             )
             row3._log(f"[h10x] Row 7b Dock badge PASS: {json.dumps(report['dock_badge_7104'])}")
 
-            row3._log("[h10x] Running 3.3.0rc2 Row 7c (#7109 standalone app window open, reload while loading, close early)...")
+            row3._log("[h10x] Running 3.3.0rc3 Row 5c (#7109 standalone app window open, reload while loading, close early)...")
             report["app_window_7109"] = rc2_extras.verify_app_window_7109(
                 api=api,
                 app_pid=int(cur_v2["app_pid"]),
             )
-            row3._log(f"[h10x] Row 7c App window PASS: {json.dumps(report['app_window_7109'])}")
+            row3._log(f"[h10x] Row 5c App window PASS: {json.dumps(report['app_window_7109'])}")
+
+            row3._log("[h10x] Running 3.3.0rc3 Row 5d (#7167 4-page inner scroll + Settings overlay + upper-edge drag)...")
+            report["appshell_scroll_7167"] = rc2_extras.verify_appshell_scroll_7167(
+                api=api,
+                app_pid=int(cur_v2["app_pid"]),
+            )
+            row3._log(f"[h10x] Row 5d AppShell #7167 PASS: {json.dumps(report['appshell_scroll_7167'])}")
 
         # Forced-fault checks (HANDOVER_FORCED_FAULT=1, required for rc45 List A.2 / #7003):
         #   Scenario A (skipped when PRE_7003=1): Forced code 2 (HandoverFailed) -> cleared during 30s pause -> App auto-retries by itself -> V2 up!

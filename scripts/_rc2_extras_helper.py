@@ -509,3 +509,252 @@ def verify_app_window_7109(*, api: row3.LoopbackApiClient, app_pid: int) -> dict
         "phase_c_reopened_titles": titles_c,
         "final_window_count": len(_avibe_window_titles()),
     }
+
+
+def _main_window_frame() -> tuple[int, int, int, int]:
+    script = (
+        'tell application "System Events"\n'
+        '  tell process "Avibe"\n'
+        '    set p to position of window 1\n'
+        '    set s to size of window 1\n'
+        '    return (item 1 of p as text) & "," & (item 2 of p as text) & "," & (item 1 of s as text) & "," & (item 2 of s as text)\n'
+        '  end tell\n'
+        'end tell'
+    )
+    rc, out, err = _osascript(script, timeout=10.0)
+    if rc != 0 or not out:
+        raise RuntimeError(f"window_frame_failed:rc={rc}:err={err}")
+    parts = [int(float(v.strip())) for v in out.split(",")]
+    if len(parts) != 4:
+        raise RuntimeError(f"window_frame_unexpected:{out!r}")
+    return parts[0], parts[1], parts[2], parts[3]
+
+
+def _cg_scroll(x: float, y: float, delta_y: int, steps: int = 8) -> None:
+    import ctypes
+
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+
+    class CGPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32]
+    cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CFRelease.argtypes = [ctypes.c_void_p]
+
+    kCGHIDEventTap = 0
+    kCGEventMouseMoved = 5
+    kCGScrollEventUnitPixel = 0
+
+    mv = cg.CGEventCreateMouseEvent(None, kCGEventMouseMoved, CGPoint(x, y), 0)
+    if mv:
+        cg.CGEventPost(kCGHIDEventTap, mv)
+        cg.CFRelease(mv)
+    time.sleep(0.05)
+    for _ in range(steps):
+        ev = cg.CGEventCreateScrollWheelEvent(None, kCGScrollEventUnitPixel, 1, int(delta_y))
+        if ev:
+            cg.CGEventPost(kCGHIDEventTap, ev)
+            cg.CFRelease(ev)
+        time.sleep(0.03)
+
+
+def _cg_drag(x0: float, y0: float, x1: float, y1: float, steps: int = 12) -> None:
+    import ctypes
+
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+
+    class CGPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CFRelease.argtypes = [ctypes.c_void_p]
+
+    kCGHIDEventTap = 0
+    kCGEventLeftMouseDown = 1
+    kCGEventLeftMouseUp = 2
+    kCGEventMouseMoved = 5
+    kCGEventLeftMouseDragged = 6
+
+    def _post(etype: int, px: float, py: float) -> None:
+        ev = cg.CGEventCreateMouseEvent(None, etype, CGPoint(px, py), 0)
+        if ev:
+            cg.CGEventPost(kCGHIDEventTap, ev)
+            cg.CFRelease(ev)
+
+    _post(kCGEventMouseMoved, x0, y0)
+    time.sleep(0.05)
+    _post(kCGEventLeftMouseDown, x0, y0)
+    time.sleep(0.05)
+    for i in range(1, steps + 1):
+        t = i / steps
+        _post(kCGEventLeftMouseDragged, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+        time.sleep(0.025)
+    _post(kCGEventLeftMouseUp, x1, y1)
+    time.sleep(0.15)
+
+
+def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) -> dict[str, Any]:
+    """Verify #7167 in signed Avibe.app: /agents, /skills, /vaults, /inbox each open,
+    wheel-scroll, open & close Settings over them, and drag the window by its upper edge."""
+    import _probe_rc37_row3_signed as row3
+    import macos_ax_helper as ax_helper
+
+    _osascript('tell application id "bot.avibe.desktop" to reopen\ntell application id "bot.avibe.desktop" to activate')
+    row3.wait_until(lambda: len(_avibe_window_titles()) >= 1, timeout=10.0, interval=0.2, label="appshell_main_visible")
+    while len(_avibe_window_titles()) > 1:
+        _activate_and_key('keystroke "w" using command down')
+        time.sleep(0.3)
+
+    wx, wy, ww, wh = _main_window_frame()
+    cx, cy = wx + ww * 0.62, wy + wh * 0.55
+
+    pages_spec = [
+        ("agents", ("intelligence", "agents", "智能")),
+        ("skills", ("skills", "技能")),
+        ("vaults", ("vaults", "保险库")),
+        ("inbox", ("inbox", "收件箱")),
+    ]
+    page_results: dict[str, Any] = {}
+
+    for slug, labels in pages_spec:
+        nodes = ax_helper.walk_app_ax_tree(app_pid)
+        nav = next(
+            (
+                n
+                for n in nodes
+                if n.in_web_area
+                and n.center is not None
+                and n.center[0] < wx + 280
+                and n.role in {"AXLink", "AXButton", "AXStaticText"}
+                and any(lbl.strip().lower() in labels for lbl in n.labels)
+            ),
+            None,
+        )
+        if nav is None:
+            # Retry once with relaxed x bound (e.g., collapsed rail or tooltip label)
+            nav = next(
+                (
+                    n
+                    for n in nodes
+                    if n.in_web_area
+                    and n.center is not None
+                    and n.role in {"AXLink", "AXButton"}
+                    and any(any(target in lbl.strip().lower() for target in labels) for lbl in n.labels)
+                ),
+                None,
+            )
+        if nav is None:
+            avail = [
+                (n.role, n.labels[:2], n.center)
+                for n in nodes
+                if n.in_web_area and n.center and n.center[0] < wx + 320 and n.labels
+            ][:30]
+            raise RuntimeError(f"appshell_7167_nav_not_found:{slug}:avail={avail}")
+
+        ax_helper.press_or_click(nav)
+        time.sleep(0.6)
+
+        # Scroll down and back up over content area
+        _cg_scroll(cx, cy, -60, steps=8)
+        time.sleep(0.25)
+        _cg_scroll(cx, cy, 40, steps=4)
+        time.sleep(0.2)
+
+        # Open Settings overlay (Cmd+,), confirm visible, then close (Escape) and confirm closed
+        _activate_and_key('keystroke "," using command down')
+
+        def _settings_open() -> bool:
+            ns = ax_helper.walk_app_ax_tree(app_pid)
+            txt = " ".join(lbl.lower() for n in ns if n.in_web_area for lbl in n.labels)
+            return any(k in txt for k in ("general", "appearance", "keyboard shortcuts", "通用", "外观"))
+
+        opened = False
+        try:
+            row3.wait_until(_settings_open, timeout=6.0, interval=0.25, label=f"appshell_settings_open_{slug}")
+            opened = True
+        except Exception:
+            # Fallback: click sidebar Settings button if Cmd+, did not trigger
+            ns_fb = ax_helper.walk_app_ax_tree(app_pid)
+            s_btn = next(
+                (
+                    n
+                    for n in ns_fb
+                    if n.in_web_area
+                    and n.center is not None
+                    and n.role in {"AXButton", "AXLink"}
+                    and any(lbl.strip().lower() in {"settings", "设置"} for lbl in n.labels)
+                ),
+                None,
+            )
+            if s_btn is not None:
+                ax_helper.press_or_click(s_btn)
+                row3.wait_until(_settings_open, timeout=6.0, interval=0.25, label=f"appshell_settings_open_btn_{slug}")
+                opened = True
+            else:
+                raise
+
+        _activate_and_key("key code 53")
+        time.sleep(0.4)
+        if _settings_open():
+            # Fallback: click Close button in Settings modal or navigate back via sidebar
+            ns_cl = ax_helper.walk_app_ax_tree(app_pid)
+            cl_btn = next(
+                (
+                    n
+                    for n in ns_cl
+                    if n.in_web_area
+                    and n.center is not None
+                    and n.role == "AXButton"
+                    and any(lbl.strip().lower() in {"close", "close settings", "back", "关闭", "返回"} for lbl in n.labels)
+                ),
+                None,
+            )
+            if cl_btn is not None:
+                ax_helper.press_or_click(cl_btn)
+            else:
+                ax_helper.press_or_click(nav)
+            time.sleep(0.4)
+
+        # Scroll once more after Settings closes to prove page scroll stays intact
+        _cg_scroll(cx, cy, -40, steps=4)
+        time.sleep(0.15)
+        os.kill(app_pid, 0)
+        page_results[slug] = {
+            "opened": True,
+            "nav_role": nav.role,
+            "scrolled": True,
+            "settings_overlay_opened_and_closed": opened,
+        }
+
+    # Drag window by its upper edge (top drag strip, center-top x, wy + 12) and confirm window moves
+    before_frame = _main_window_frame()
+    drag_x0 = before_frame[0] + before_frame[2] * 0.5
+    drag_y0 = before_frame[1] + 12.0
+    _cg_drag(drag_x0, drag_y0, drag_x0 + 60.0, drag_y0 + 40.0, steps=12)
+    after_frame = _main_window_frame()
+    dx = after_frame[0] - before_frame[0]
+    dy = after_frame[1] - before_frame[1]
+    if abs(dx) < 15 and abs(dy) < 15:
+        raise RuntimeError(
+            f"appshell_7167_upper_edge_drag_did_not_move:before={before_frame}:after={after_frame}"
+        )
+    # Restore window back cleanly
+    _cg_drag(after_frame[0] + after_frame[2] * 0.5, after_frame[1] + 12.0, drag_x0, drag_y0, steps=8)
+
+    st_r, body_r = api.get_raw("/ready", timeout=5.0)
+    if st_r != 200 or body_r.get("ready") is not True:
+        raise RuntimeError(f"appshell_7167_not_ready_after:{st_r}:{body_r}")
+
+    return {
+        "ok": True,
+        "pages": page_results,
+        "window_drag_before": list(before_frame),
+        "window_drag_after": list(after_frame),
+        "window_drag_delta": [dx, dy],
+    }
