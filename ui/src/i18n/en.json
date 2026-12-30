@@ -10572,7 +10572,7 @@
       "asNewNeedsAttempt": "To bind as a new computer, press Bind again once more in this browser.",
       "asNewAction": "Bind as a new computer",
       "currentDomain": "the current domain",
-      "oldName": "the old name",
+      "oldName": "the old address",
       "confirmTitle": "Bind remote access again?",
       "confirmBody": "This computer registers with avibe.bot again, under the account you sign in with at avibe.bot next. When it is done, the old device key stops working; pages on this computer are not affected. After binding again, devices that are signed in reconnect by themselves. The address usually stays; if it changes, the new address is shown here when it is done, and the old name can be taken back under Change the domain.",
       "copiedData": "If someone may have copied this computer's Avibe data as a whole, delete this Avibe at avibe.bot, bind it again, then take your name back.",
@@ -10590,10 +10590,9 @@
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
       "resetDoneOrganization": "Ask your organization's administrator to bind this computer again.",
       "nameBack": {
-        "title": "Taking the old name back",
-        "kept": "A name that is given up is kept for the account that had it for 30 days; during that time nobody else can claim it.",
-        "until": "The old Avibe gives up its name when it is deleted on avibe.bot. Until then the name stays with it.",
-        "how": "To use {{old}} for this computer: delete the old Avibe on avibe.bot first. Then choose the name when avibe.bot asks you to name this computer's Avibe, or afterwards in Devices, under Change the domain. avibe.bot decides whether the name can be taken; it is not guaranteed."
+        "title": "Taking the old address back",
+        "exists": "If the old Avibe still exists, you can use {{old}} on this computer again: turn on remote access, sign in with the account that owns it, and choose to use an address you already have. The people with access keep it. If the address opens another computer now, that computer can no longer be opened remotely afterwards.",
+        "deleted": "If it was deleted, its name is kept for 30 days for the account that had it, and nobody else can claim it during that time. Choose it when avibe.bot asks for a name. avibe.bot decides whether the name can be taken; it is not guaranteed."
       },
       "toDevices": "Go and turn on remote access",
       "boundTitle": "Bound again",
