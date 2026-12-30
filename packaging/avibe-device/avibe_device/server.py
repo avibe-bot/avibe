@@ -7,12 +7,22 @@ import contextlib
 from dataclasses import dataclass
 import json
 import re
+import sys
 import time
 from uuid import uuid4
 
 from aiohttp import WSMsgType, web
 
-from core import async_timeouts
+try:
+    import core.async_timeouts as async_timeouts
+except ModuleNotFoundError as exc:
+    # The standalone plugin also runs beside older hosts without this module.
+    if exc.name != "core.async_timeouts":
+        raise
+    if sys.version_info >= (3, 11):
+        async_timeouts = asyncio
+    else:
+        import async_timeout as async_timeouts
 
 from .attempt import confirm
 from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance

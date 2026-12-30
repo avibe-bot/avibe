@@ -9,8 +9,8 @@ description = "Optional single-device LAN voice surface for Avibe"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    # The standalone wheel uses the same core.async_timeouts as the bundled device.
-    "avibe-os>=3.3",
+    "avibe-os>=3.2",
+    "async-timeout>=5.0.1; python_version < '3.11'",
     "aiohttp>=3.8",
     "psutil>=7.1.0",
     "audioop-lts>=0.2.1; python_version>='3.13'",
