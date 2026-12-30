@@ -3557,7 +3557,7 @@ def enforce_project_role_capabilities():
             return jsonify({'code': 'not_found'}), 404
         # A topic has what the partner's main chat has. Only a copy of the partner is not offered.
         return (jsonify({"code": TOPIC_NOT_RUNNABLE}), 409) if request.path.endswith("/fork") else None
-    if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
+    if context is not None and resource is not None and resource[0] == "session":
         session_id = resource[1]
         suffix = "".join(f"/{rest}" for rest in request.path.split("/", 4)[4:])
         talk = suffix.split("/")[1] in _BOT_CONVERSATION if suffix else request.method in {"GET", "HEAD"}
@@ -6853,8 +6853,8 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
     """Found before the write begins: it waits for the lock of the settings."""
     if not message_quotes.letter_named(quote):
         return None
-    from core.bots import bot_handle_for_session_id
     from storage import rooms
+    from storage.agent_session_rows import bot_handle_for_session
     from vibe.authorization import InstanceAuthorizationError
     from vibe.mail_friends import quotable
 
@@ -6865,7 +6865,8 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
         return None
     with _projects_engine().connect() as conn:  # A letter belongs to the partner, whichever of its rooms this is.
         person = rooms.place(conn, session_id).person
-    return quotable(_projects_engine, context, message_quotes.letter_named(quote), bot_handle_for_session_id(person)) if person else None
+        handle = bot_handle_for_session(conn, person) if person else None
+    return quotable(_projects_engine, context, message_quotes.letter_named(quote), handle) if handle else None
 
 
 def _mail_friends(context, action: str, data, *, acts: bool) -> tuple[dict, int]:
@@ -13907,21 +13908,25 @@ MAIN_SESSION_PROTECTED_I18N_KEY = "error.bots.sessionProtected"
 
 
 def _is_bot_session(session_id: str) -> bool:
-    """Whether a Bot owns ``session_id``; only ids in the Bots' namespace read the catalog."""
-    from storage.agent_session_rows import is_bot_session, is_bot_session_id
+    """Whether a Bot owns ``session_id`` (``ses_<handle>`` or a promoted chat's kept id)."""
+    from storage.agent_session_rows import is_bot_session
 
-    if not is_bot_session_id(session_id):
-        return False
     with _projects_engine().connect() as conn:
         return is_bot_session(conn, session_id)
 
 
+def _bot_handle_for_session(session_id: str) -> str | None:
+    """Resolve the Bot handle for ``session_id``, if a Bot owns it."""
+    from storage.agent_session_rows import bot_handle_for_session
+
+    with _projects_engine().connect() as conn:
+        return bot_handle_for_session(conn, session_id)
+
+
 def _is_reserved_bot_session(session_id: str) -> bool:
     """Whether a Bot's Session is still reserved from archive: its Bot's Agent was not deleted."""
-    from storage.agent_session_rows import is_bot_session_id, is_reserved_bot_session
+    from storage.agent_session_rows import is_reserved_bot_session
 
-    if not is_bot_session_id(session_id):
-        return False
     with _projects_engine().connect() as conn:
         return is_reserved_bot_session(conn, session_id)
 #: The send refusal's copy. A SEPARATE key on purpose: "cannot be archived or modified"
@@ -14361,10 +14366,9 @@ async def sessions_update(session_id: str):
     # out-of-process DB write.
     if "model" in updatable:
         await _wake_quota_after_selection(session_id)
-    from core.bots import bot_handle_for_session_id
     from vibe.inbox_bridge import publish_bot_update
 
-    handle = bot_handle_for_session_id(session_id)
+    handle = await asyncio.to_thread(_bot_handle_for_session, session_id)
     if handle and updatable.keys() & {"model", "reasoning_effort", "speed"}:
         if await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
             return jsonify(session)
@@ -14431,10 +14435,9 @@ async def sessions_cli_activity(session_id: str):
         session = await asyncio.to_thread(read_selection)
     except LookupError:
         return jsonify({"error": "not found"}), 404
-    from core.bots import bot_handle_for_session_id
     from vibe.inbox_bridge import publish_bot_update
 
-    handle = bot_handle_for_session_id(session_id)
+    handle = await asyncio.to_thread(_bot_handle_for_session, session_id)
     if handle and await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
         return jsonify({"ok": True})
     _publish_session_update_activity(
@@ -17553,7 +17556,11 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
 
-        if is_bot_session_id(session_id):
+        # Only `ses_<handle>` Bots can be hidden removed Bots for a manager; promoted chats return to
+        # ordinary visible chats on removal. Viewers must still run the Bot gate on kept Session ids.
+        if is_bot_session_id(session_id) or (
+            session_id and not is_partner_topic(session_id) and context is not None and not manages(context)
+        ):
             with _projects_engine().connect() as conn:
                 if is_bot_session(conn, session_id):
                     if visible_bot_session_agent_id(conn, session_id) is None:

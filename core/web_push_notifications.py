@@ -1301,8 +1301,7 @@ def _owners_hidden_from_session(
     contexts: dict[str, AuthorizationContext],
 ) -> list[str]:
     """Subscription owners who cannot read this Bot conversation."""
-    from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
-    from storage.agent_session_rows import is_partner_topic
+    from storage.agent_session_rows import is_bot_session, is_partner_topic, visible_bot_session_agent_id
 
     if is_partner_topic(session_id):
         from storage.project_access_service import can_read_partner_topic
@@ -1310,7 +1309,7 @@ def _owners_hidden_from_session(
         return [key for key in user_keys if not can_read_partner_topic(
             conn, instance_owner_context() if key == 'local' else contexts.get(key))]
 
-    if not session_id or not is_bot_session_id(session_id) or not is_bot_session(conn, session_id):
+    if not session_id or not is_bot_session(conn, session_id):
         return []
     if visible_bot_session_agent_id(conn, session_id) is None:
         return list(user_keys)

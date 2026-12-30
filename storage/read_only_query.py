@@ -18,7 +18,7 @@ from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_
 from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, PARTNER_TOPIC_GLOB
 from storage.message_search_words import READY_SQL
 from storage.models import MESSAGE_TURN_ID_SQL, messages
-from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
+from storage.rooms import IS_COPY_SQL, MAIN_CHATS_HANDLES_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
 from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view, tool_results_view
 from storage.query_policy import SCHEMA_PRAGMAS
@@ -178,19 +178,19 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
 
     # What a partner says with ``vibe send`` is no row of its context. Its place there is the step that said it.
     step = "CASE WHEN m.author = 'agent' THEN n.call_seq END" if numbered else "NULL"
-    # The form of the id first: the partners are not looked up for the many Sessions that cannot be one.
-    main_chat = f"(m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' AND m.session_id IN ({MAIN_CHATS_SQL}))"
+    main_chat = f"(m.session_id IN ({MAIN_CHATS_SQL}))"
     # CROSS JOIN keeps the order: the words, the message that says them, the topic it stands in. What the message says decides.
     said = ("main.message_search_words w CROSS JOIN messages m ON m.id = w.message_id AND m.content_text = w.text"
             if by_words else "messages m")
+    in_main = f"{said} JOIN ({MAIN_CHATS_HANDLES_SQL}) mc ON mc.person = m.session_id"
     in_topic = (f"{said} CROSS JOIN ({TOPICS_SQL}) r ON r.topic = m.session_id" if by_words
                 else f"({TOPICS_SQL}) r CROSS JOIN messages m ON m.session_id = r.topic")
     everywhere = f"({_each_session(by_time)}) s CROSS JOIN messages m ON m.session_id IS s.id" if by_time and not by_words else said
     return " UNION ALL ".join((
         words("m.session_id", "NULL", "m.context_seq", everywhere,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
-        words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", said,
-              f"{main_chat} AND NOT {IS_COPY_SQL}"),
+        words("m.session_id", "mc.handle", f"coalesce(m.context_seq, {step})", in_main,
+              f"NOT {IS_COPY_SQL}"),
         words(listed, "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
               in_topic, f"TRUE {forgotten}"),
     ))

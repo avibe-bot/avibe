@@ -267,6 +267,14 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     })),
+    promoteChatToBot: async (payload: {
+      session_id: string;
+      display_name: string;
+    }): Promise<Bot> => botFromResponse(await botRequest('/api/bots/from-chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })),
     updateBot: async (
       handle: string,
       payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean; voice?: string },

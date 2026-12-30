@@ -159,7 +159,7 @@ def set_when(conn: Connection, session_id: str, line: str) -> None:
 def _check_line_owner(conn: Connection, session_id: str) -> None:
     if is_partner_topic(session_id):
         raise WhoNotFound(session_id)
-    if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, can_read=True):
+    if session_id in hidden_bot_session_ids(conn, can_read=True):
         raise WhoNotFound(f"No Session {session_id}.")
 
 
@@ -284,9 +284,7 @@ class Roster:
             self._hidden_empty = hidden_ids
         if sid in self._hidden_empty:
             return True
-        # A retained Bot conversation is hidden, not an ordinary background lane.
-        # Only Bot-namespace candidates outside the current catalog need this lookup.
-        if not is_bot_session_id(sid) or sid in self.bots:
+        if sid in self.bots:
             return False
         if self._hidden_bots is None:
             self._hidden_bots = hidden_bot_session_ids(self.conn, can_read=True)

@@ -695,7 +695,7 @@ class RuntimeWorkSupervisor:
             # only terminal transitions (or status-free hints) can clear live work.
             lanes = tuple(lane for lane in lanes if lane is not RuntimeWorkLane.DELEGATION_SAFETY_NET)
         if (event_type == "session.status" and isinstance(_payload, dict)
-                and _payload.get("agent_status") in ("idle", "failed") and str(_payload.get("session_id")).startswith("ses_")):
+                and _payload.get("agent_status") in ("idle", "failed") and _payload.get("session_id")):
             lanes = (RuntimeWorkLane.MAIL_NOTICES,)
         if not lanes:
             return

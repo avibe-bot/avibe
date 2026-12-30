@@ -381,7 +381,7 @@ def _where(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -
     if heard and heard["im_room"]:
         return heard["im_room"], heard["im_number"]
     room = resolve_room_input(conn, session_id, dict(heard), {"platform": "avibe", "source": "user"}) if heard else None
-    return (room.address, room.number) if room else (rooms.address_of(session_id), None)
+    return (room.address, room.number) if room else (rooms.address_of(session_id, conn=conn), None)
 
 
 def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
@@ -618,9 +618,9 @@ def _he_sees_something(conn: Connection, turn_id: str, heard: Mapping[str, Any] 
 
 
 def _mail_on_a_card(conn: Connection, heard: Mapping[str, Any]) -> bool:
-    from core.bots import bot_handle_for_session_id
+    from storage.agent_session_rows import bot_handle_for_session
 
-    bot = bot_handle_for_session_id(heard["session_id"])
+    bot = bot_handle_for_session(conn, heard["session_id"])
     return bool(bot and heard["heard_at"] and heard["heard_on"] == "avibe" and not heard["im_room"]
                 and conn.execute(sql(MAIL_ON_A_CARD), {"bot": bot, "since": heard["heard_at"], "room": heard["room_id"]}).first())
 
@@ -844,7 +844,7 @@ def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard
                                    {"ids": json.dumps(list(topics))}).scalars())
         last = next(row for row in rows if (topic := rooms.topic_of(row)) and (topic in outside or not outside))
         return *_where(conn, session_id, {**last, "im_room": None}), False
-    return *(_where(conn, session_id, heard) if heard and not heard["im_room"] else (rooms.address_of(session_id), None)), False
+    return *(_where(conn, session_id, heard) if heard and not heard["im_room"] else (rooms.address_of(session_id, conn=conn), None)), False
 
 
 def _written(conn: Connection, row_id: str) -> str:

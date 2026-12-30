@@ -14,7 +14,7 @@ import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { useWorkbenchProjectsSnapshotGetter } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
-import { BOT_SESSION_ID_PREFIX, conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames } from '../../lib/bots';
+import { botSessionIdForHandle, conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, type Bot } from '../../lib/bots';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { BrowserHandovers } from './BrowserHandovers';
@@ -419,7 +419,9 @@ export const ChatPage: React.FC = () => {
   // before the Bot list has answered; the list supplies the face.
   const botsState = useBots();
   const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = botsState;
-  const mainChat = isBotSessionId(sessionId);
+  const mainChat = isBotSessionId(sessionId) || Boolean(botForSession(sessionId));
+  const mainChatRef = useLatestRef(mainChat);
+  const botForHandleRef = useLatestRef(botForHandle);
   const pendingStoreVersion = useSyncExternalStore(subscribePendingTopic, pendingTopicVersion, () => 0);
   const isPendingCreate = isPendingTopicId(sessionId);
   const pendingTopic = isPendingCreate ? readPendingTopic(sessionId) : null;
@@ -1616,7 +1618,7 @@ export const ChatPage: React.FC = () => {
   // their events carry the id of its Session.
   const personIdRef = useLatestRef(
     session?.id === sessionId
-      ? session?.person_id ?? (session?.partner ? `${BOT_SESSION_ID_PREFIX}${session.partner}` : sessionId)
+      ? session?.person_id ?? (session?.partner ? botSessionIdForHandle(session.partner) : sessionId)
       : sessionId,
   );
   // Until the row of a topic is here the page cannot tell whose it is. Whom else it was told of since it asked is kept:
@@ -1681,9 +1683,7 @@ export const ChatPage: React.FC = () => {
     const inboxRow = inboxRef.current.inboxSessions?.find((row) => row.session_id === id) ?? null;
     const bot = inboxRow?.partner
       ? botForHandle(inboxRow.partner)
-      : isBotSessionId(id)
-        ? botForSession(id)
-        : undefined;
+      : botForSession(id);
     const session = listedSession(getProjectsTree(), id, inboxRow?.project_id ?? null)
       ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null, bot?.session_id ?? null) : null);
     if (!session) return null;
@@ -3577,12 +3577,16 @@ export const ChatPage: React.FC = () => {
         const currentSessionId = sessionIdRef.current;
         if (!currentSessionId) return;
         if (offlineSessionIdRef.current === currentSessionId) return;
+        const botSid = handle ? (botForHandleRef.current(handle)?.session_id ?? botSessionIdForHandle(handle)) : null;
         const personId = personIdRef.current;
-        if (!personId || !isBotSessionId(personId)) {
-          toldOfOthersRef.current.add(handle ? `${BOT_SESSION_ID_PREFIX}${handle}` : '*');
+        const isCurrentPartner =
+          (botSid !== null && (personId === botSid || currentSessionId === botSid))
+          || (mainChatRef.current && (!handle || !botForHandleRef.current(handle)));
+        if (!personId || (!isBotSessionId(personId) && !isCurrentPartner)) {
+          toldOfOthersRef.current.add(botSid ?? '*');
           return;
         }
-        if (handle && personId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
+        if (handle && !isCurrentPartner && personId !== botSid) return;
         sessionRowRefreshGateRef.current.invalidate();
         void workbenchEventsCallbacksRef.current.refreshSessionRow();
         void workbenchEventsCallbacksRef.current.reconcile();
@@ -5269,10 +5273,28 @@ export const ChatPage: React.FC = () => {
     },
     [handleSessionPatched],
   );
+  const handleBecamePartner = useCallback(
+    (bot: Bot) => {
+      handleSessionPatched(
+        {
+          scope_id: null,
+          project_id: null,
+          visibility: 'foreground',
+          title: bot.display_name || null,
+          ...(bot.agent_name ? { agent_name: bot.agent_name } : {}),
+        },
+        bot.session_id,
+      );
+      sessionRowRefreshGateRef.current.invalidate();
+      void workbenchEventsCallbacksRef.current.refreshSessionRow();
+    },
+    [handleSessionPatched],
+  );
   const moveDialogOpen = canMoveTopic && session != null && moveDialogSessionId === session.id;
   const {
     actions: sessionActions,
     archiveDialog: sessionArchiveDialog,
+    partnerDialog: sessionPartnerDialog,
     requestArchive,
     canArchive,
   } = useSessionActions({
@@ -5289,6 +5311,7 @@ export const ChatPage: React.FC = () => {
     // The provider cache feeds the sidebar, not this page's own session copy. The
     // write resolves after an await, so only patch if we're still on that session.
     onSessionPatched: handleSessionPatched,
+    onBecamePartner: handleBecamePartner,
     archiveHint: ARCHIVE_SHORTCUT_LABEL,
   });
 
@@ -6797,6 +6820,7 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
+      {sessionPartnerDialog}
       {moveDialogOpen && session && (
         <ChatTopicMoveHost
           session={session}

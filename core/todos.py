@@ -24,9 +24,9 @@ def one_line(text: str) -> str:
     return " ".join(text.split())
 
 
-def named(chat: str, number: int | None, n: int) -> str:
+def named(chat: str, number: int | None, n: int, *, conn=None) -> str:
     """product/50414 is the partner's, product/50414-1 the first one the user put on that message."""
-    return address_of(chat) + (f"/{number}" if number else "") + (f"-{n}" if n else "")
+    return address_of(chat, conn=conn) + (f"/{number}" if number else "") + (f"-{n}" if n else "")
 
 
 def state(todo: dict | None, n: int) -> str | None:
@@ -136,7 +136,7 @@ def _locked(conn: Connection, sid: str, args) -> dict:
         address, n = parse_todo(args.ref)
     except AddressError:
         return _refused("invalid_request")
-    chat = spoken_in(sid, as_called(conn, sid, address.name)) if is_bot_session(conn, sid) else None
+    chat = spoken_in(sid, as_called(conn, sid, address.name), conn=conn) if is_bot_session(conn, sid) else None
     if not chat or (chat != sid and person_of(conn, chat) != sid):
         return _refused("no_todo")
     turn = message_deliveries.active_turn(conn, sid)

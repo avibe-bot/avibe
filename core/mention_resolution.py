@@ -31,7 +31,8 @@ from sqlalchemy import Connection, select
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import V2Config
 from core.avibe_cloud import workbench_url
-from core.bots import bot_display_name, bot_handle_for_session_id, list_visible_bots_in
+from core.bots import bot_display_name, list_visible_bots_in
+from storage.agent_session_rows import bot_handle_for_session
 from core.vibe_agents import normalize_agent_name
 from storage.agent_session_rows import (
     SESSION_ID_ALPHABET,
@@ -558,13 +559,15 @@ def resolve_mentions_in_conn(
             resolved_language = _configured_language(config)
         return resolved_language
 
-    # Load active Bots once if any Bot mention or Bot Session id is present.
-    need_bots = bool(unique_bots) or any(bot_handle_for_session_id(sid) is not None for sid in unique_sessions)
+    # Load active Bots once if any Bot mention or Session mention is present.
+    need_bots = bool(unique_bots or unique_sessions)
     bots_by_handle: dict[str, Any] = {}
+    bots_by_session_id: dict[str, Any] = {}
     if need_bots and (ctx is None or ctx.can_read_instance):
         try:
             for bot in list_visible_bots_in(conn):
                 bots_by_handle[bot.handle] = bot
+                bots_by_session_id[bot.session_id] = bot
         except Exception:
             logger.debug("mention_resolution: failed to load bots", exc_info=True)
 
@@ -612,13 +615,13 @@ def resolve_mentions_in_conn(
                     scope_native_type=row["scope_native_type"],
                 ):
                     continue
-                bot_handle = bot_handle_for_session_id(sid)
+                bot_for_sid = bots_by_session_id.get(sid)
                 if is_partner_topic(sid):
                     # Without a known reader never resolve a topic's title.
                     if ctx is None or not project_access_service.can_read_partner_history(conn, ctx, sid):
                         continue
-                elif bot_handle is not None and is_bot_session(conn, sid):
-                    if not can_manage or bot_handle not in bots_by_handle:
+                elif is_bot_session(conn, sid):
+                    if not can_manage or bot_for_sid is None:
                         continue
                 elif not can_manage and ctx is not None:
                     project_id = project_access_service.project_id_from_scope_id(row["scope_id"])
@@ -632,12 +635,10 @@ def resolve_mentions_in_conn(
                         continue
 
                 title = _clean_title(row["title"])
-                if not title and bot_handle is not None:
-                    bot = bots_by_handle.get(bot_handle)
-                    if bot is not None:
-                        title = _clean_title(bot.display_name) or _clean_title(
-                            bot_display_name(bot.agent, _lang())
-                        )
+                if not title and bot_for_sid is not None:
+                    title = _clean_title(bot_for_sid.display_name) or _clean_title(
+                        bot_display_name(bot_for_sid.agent, _lang())
+                    )
                 display_title = title or _untitled_session_label(_lang())
                 resolved_sessions[sid] = ResolvedSession(
                     session_id=sid,
@@ -1275,7 +1276,7 @@ def resolve_input_mentions(
                 if isinstance(handle, str) and handle.strip():
                     topic_partners[sid] = handle.strip()
 
-        receiver_handle = bot_handle_for_session_id(receiver_session_id or "")
+        receiver_handle = bot_handle_for_session(conn, receiver_session_id or "")
         for sid in ordered:
             session = resolved.sessions[sid]
             owner_handle = topic_partners.get(sid)

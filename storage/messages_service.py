@@ -467,7 +467,7 @@ def _marked_trigger(rows):
 
     d, t = message_deliveries, session_turns
     return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), and_(
-        rows.c.session_id.op('GLOB')(BOT_SESSION_ID_PREFIX + '*'), rows.c.session_id.op('IN')(literal_column(f'({MAIN_CHATS_SQL})')),
+        rows.c.session_id.op('IN')(literal_column(f'({MAIN_CHATS_SQL})')),
         select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
             d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1).correlate(rows).exists())))
 
@@ -2242,13 +2242,9 @@ def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...
     if workspace is None:
         return catalog
     if only_session:
-        # Generated Session ids never belong to the reserved Bot namespace.
-        # A targeted read pays for at most one kind of special notice.
-        from storage.agent_session_rows import is_bot_session_id
-
         if only_session == WORKSPACE_NOTICE_SESSION_ID:
             return (*catalog, workspace)
-        return (*catalog, _bot_ending_predicate()) if is_bot_session_id(only_session) else catalog
+        return (*catalog, _bot_ending_predicate())
     return (*catalog, workspace, _bot_ending_predicate())
 
 

@@ -24,7 +24,7 @@ from core.native_dispatch_phase import (
     mark_prewrite_recovery_required,
     prewrite_failure_evidence,
 )
-from storage.agent_session_rows import is_bot_session_id
+from storage.agent_session_rows import is_bot_session, is_bot_session_id
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
 
@@ -65,9 +65,12 @@ def private_diagnostic(context: Any, turn_id: str | None = None) -> bool:
     tid = turn_id or spec.get('turn_token')
     target = spec.get('agent_session_target')
     sid = spec.get('agent_session_id') or (target.get('id') if isinstance(target, dict) else None)
-    if not tid or not is_bot_session_id(sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)):
+    candidate = sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)
+    if not tid or not candidate:
         return False
     with get_cached_sqlite_engine().connect() as conn:
+        if not is_bot_session(conn, candidate):
+            return False
         return any(row.get('room_id') for row in store.deliveries_for_turn(conn, tid))
 
 

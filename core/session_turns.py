@@ -8892,14 +8892,13 @@ class SessionTurnManager:
         language: str,
     ) -> str:
         """Human-readable display name for a Bot or Session, never a raw id."""
-        from core.bots import bot_display_name, bot_handle_for_session_id, list_bots_in
+        from core.bots import bot_display_name, list_bots_in
 
-        if bot_handle_for_session_id(target_session_id) is not None:
-            for bot in list_bots_in(conn):
-                if bot.session_id == target_session_id:
-                    name = (bot_display_name(bot.agent, language) or bot.display_name or "").strip()
-                    if name:
-                        return " ".join(name.split())
+        for bot in list_bots_in(conn):
+            if bot.session_id == target_session_id:
+                name = (bot_display_name(bot.agent, language) or bot.display_name or "").strip()
+                if name:
+                    return " ".join(name.split())
         row = conn.execute(
             select(agent_sessions.c.title).where(agent_sessions.c.id == target_session_id).limit(1)
         ).first()
@@ -11549,10 +11548,11 @@ class SessionTurnManager:
             if inbox_row is not None:
                 bus.publish("inbox.session.updated", inbox_row)
             if row.get("type") == "user":
-                from core.bots import bot_handle_for_session_id
                 from core.inbox_events import BOTS_CHANGED_EVENT
+                from storage.agent_session_rows import bot_handle_for_session
 
-                handle = bot_handle_for_session_id(person)
+                with self._sqlite_engine().connect() as conn:
+                    handle = bot_handle_for_session(conn, person)
                 if handle:
                     # The user's own message, in whichever of its rooms, moves its Bot up every list of Bots (bots.md D13).
                     # Mark order_only so cached partner/topic routes stay warm instead of flashing a skeleton on reopen.

@@ -1,0 +1,120 @@
+// An ordinary chat becomes a partner in place: the dialog asks for the name alone. Face, role and
+// handle take their defaults and can be changed later in "Edit profile", as with every partner.
+// The shell matches `BotProfileDialog`, so the two read as one family. `stage` is for design frames.
+import { useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Check, Info, Loader2 } from 'lucide-react';
+
+import { useBots } from '../../../context/BotsContext';
+import { useToast } from '../../../context/ToastContext';
+import { useWorkbenchProjectsTree } from '../../../context/WorkbenchProjectsContext';
+import { errorMessage } from '@/lib/errorMessage';
+import { BotAvatar } from '../../ui/bot-avatar';
+import { Button } from '../../ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
+import { Input } from '../../ui/input';
+
+export interface BecomePartnerStage {
+  name?: string;
+  /** The last place was taken a moment ago, elsewhere. */
+  refused?: boolean;
+  failed?: boolean;
+}
+
+export const BecomePartnerDialog: React.FC<{
+  /** The chat it is asked for; null keeps the dialog shut. */
+  session: { id: string; project_id?: string | null } | null;
+  onOpenChange: (open: boolean) => void;
+  onBecome?: (name: string) => Promise<void>;
+  stage?: BecomePartnerStage;
+}> = ({ session, onOpenChange, onBecome, stage }) => {
+  const { t } = useTranslation();
+  const { showToast } = useToast();
+  const { limit, mainBot, displayName } = useBots();
+  const { projects } = useWorkbenchProjectsTree();
+  const [name, setName] = useState(stage?.name ?? '');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(stage?.failed ? t('bots.fromChat.failed') : null);
+  const [refused, setRefused] = useState(Boolean(stage?.refused));
+
+  const project = session?.project_id ? projects?.find((each) => each.id === session.project_id)?.display_name ?? null : null;
+  const mainName = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
+
+  const submit = async () => {
+    if (submitting) return;
+    const trimmed = name.trim();
+    setError(null);
+    if (!trimmed) {
+      setError(t('bots.fromChat.nameRequired'));
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onBecome?.(trimmed);
+      showToast(t('bots.fromChat.done', { name: trimmed }), 'success');
+      onOpenChange(false);
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code === 'bot_limit_reached') setRefused(true);
+      else setError(errorMessage(err) || t('bots.fromChat.failed'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Dialog open={session !== null} onOpenChange={onOpenChange}>
+      <DialogContent keepOnOutsideClick className="max-w-[460px] gap-0 p-0 [overflow-wrap:anywhere] max-md:p-0" closeLabel={t('common.close')} data-become-partner="">
+        <div className="flex flex-col gap-1 px-5 pt-5">
+          <DialogTitle className="text-[16px] font-bold">{t('bots.fromChat.title')}</DialogTitle>
+          <DialogDescription className="text-[12px] leading-relaxed">
+            {project ? t('bots.fromChat.description', { project }) : t('bots.fromChat.descriptionNoProject')}
+          </DialogDescription>
+        </div>
+        <div className="flex flex-col gap-4 px-5 py-4">
+          {refused && limit && (
+            <p role="status" className="flex items-start gap-2 rounded-lg border border-edge bg-foreground/[0.03] px-3 py-2 text-[12px] leading-relaxed text-muted shadow-elevation-0">
+              <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1">
+                {t('bots.fromChat.full', { max: limit.max, main: mainName })}
+                <span className="ml-1.5 whitespace-nowrap font-mono">{t('bots.fromChat.places', { taken: limit.count, max: limit.max })}</span>
+              </span>
+            </p>
+          )}
+          <div className="flex items-start gap-4">
+            {/* The face it will have: the name's own, until he picks another. */}
+            <BotAvatar avatar={null} name={name.trim()} size={64} className="shrink-0" />
+            <label className="flex min-w-0 flex-1 flex-col gap-1.5">
+              <span className="text-[12px] font-semibold text-foreground">{t('bots.fromChat.name')}</span>
+              <Input
+                value={name}
+                autoFocus
+                maxLength={64}
+                onChange={(event) => setName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) void submit();
+                }}
+                placeholder={t('bots.fromChat.namePlaceholder')}
+                className="text-[13px]"
+              />
+            </label>
+          </div>
+          {error && (
+            <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+              {error}
+            </p>
+          )}
+        </div>
+        <div className="flex items-center gap-2 border-t border-border px-5 py-3">
+          <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-muted">{refused ? null : t('bots.fromChat.later')}</p>
+          <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+            {t('common.cancel')}
+          </Button>
+          <Button type="button" size="sm" onClick={() => void submit()} disabled={submitting || refused}>
+            {submitting ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+            {t('bots.fromChat.confirm')}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+};

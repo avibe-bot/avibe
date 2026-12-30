@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from sqlalchemy import Connection, and_, func, or_, select, update
+from sqlalchemy import Connection, and_, case, func, or_, select, update
 from sqlalchemy.exc import OperationalError
 
 from config import paths
@@ -338,15 +338,67 @@ def _bot_handle_column():
     return func.json_extract(agents.c.metadata_json, "$.bot.handle")
 
 
+def _bot_session_id_column():
+    from storage.models import agents
+
+    valid = case((func.json_valid(agents.c.metadata_json) == 1, agents.c.metadata_json), else_="{}")
+    explicit = func.json_extract(valid, "$.bot.session_id")
+    handle = func.json_extract(valid, "$.bot.handle")
+    return func.coalesce(func.nullif(explicit, ""), BOT_SESSION_ID_PREFIX + handle)
+
+
 def bot_session_ids(conn: Connection) -> set[str]:
-    """Every Bot's Session id, removed Bots' included: ``ses_main`` and ``ses_<handle>`` of each Bot record."""
+    """Every Bot's Session id, removed Bots' included: ``ses_main``, ``ses_<handle>``, and promoted chat ids."""
 
     from storage.models import agents
 
-    handles = conn.execute(select(_bot_handle_column()).select_from(agents).where(_bot_handle_column().is_not(None)))
-    return {MAIN_BOT_SESSION_ID} | {
-        f"{BOT_SESSION_ID_PREFIX}{handle}" for handle in handles.scalars() if isinstance(handle, str) and handle
-    }
+    rows = conn.execute(select(_bot_session_id_column()).select_from(agents).where(_bot_handle_column().is_not(None)))
+    return {MAIN_BOT_SESSION_ID} | {sid for sid in rows.scalars() if isinstance(sid, str) and sid}
+
+
+def bot_handle_for_session(conn: Connection, session_id: Any) -> str | None:
+    """Resolve the Bot handle for ``session_id``, supporting both ``ses_<handle>`` and promoted chat ids."""
+    from storage.models import agents
+
+    text = str(session_id or "")
+    if not text or is_partner_topic(text):
+        return None
+    if text == MAIN_BOT_SESSION_ID:
+        return "main"
+    row = conn.execute(
+        select(_bot_handle_column())
+        .select_from(agents)
+        .where(_bot_handle_column().is_not(None), _bot_session_id_column() == text)
+        .order_by(agents.c.archived_at.is_not(None), agents.c.id)
+        .limit(1)
+    ).first()
+    if row and isinstance(row[0], str) and row[0]:
+        return row[0]
+    if is_bot_session_id(text):
+        handle = text[len(BOT_SESSION_ID_PREFIX):]
+        return handle or None
+    return None
+
+
+def bot_session_id_for_handle(conn: Connection, handle: Any) -> str:
+    """Resolve the permanent Session id for ``handle``, falling back to ``ses_<handle>``."""
+    from storage.models import agents
+
+    text = str(handle or "").strip()
+    if not text:
+        return ""
+    if text == "main":
+        return MAIN_BOT_SESSION_ID
+    row = conn.execute(
+        select(_bot_session_id_column())
+        .select_from(agents)
+        .where(_bot_handle_column() == text)
+        .order_by(agents.c.archived_at.is_not(None), agents.c.id)
+        .limit(1)
+    ).first()
+    if row and isinstance(row[0], str) and row[0]:
+        return row[0]
+    return f"{BOT_SESSION_ID_PREFIX}{text}"
 
 
 SYSTEM_BOT_HANDLES = frozenset({"memory", "ops"})
@@ -360,13 +412,14 @@ def _visible_bot_sessions(*, include_other_backends=False):
     from storage.models import agents
 
     handle = _bot_handle_column()
+    bot_sid = _bot_session_id_column()
     kind = func.json_extract(agent_sessions.c.metadata_json, f"$.{MAIN_SESSION_METADATA_KEY}")
     main = agent_sessions.c.id == MAIN_BOT_SESSION_ID
     return (
         select(agent_sessions.c.id, agents.c.id.label("bot_agent_id"))
         .select_from(agent_sessions.join(agents, agents.c.id == agent_sessions.c.agent_id))
         .where(
-            agent_sessions.c.id == BOT_SESSION_ID_PREFIX + handle,
+            agent_sessions.c.id == bot_sid,
             handle != "",
             handle.not_in(SYSTEM_BOT_HANDLES),
             agent_sessions.c.scope_id.is_(None),
@@ -411,7 +464,7 @@ def visible_bot_backends(conn: Connection, agent_ids: set[str]) -> dict[str, str
 
 
 def visible_bot_session_agent_id(conn: Connection, session_id: Any) -> str | None:
-    if not is_bot_session_id(session_id):
+    if not isinstance(session_id, str) or not session_id or is_partner_topic(session_id):
         return None
     row = conn.execute(_visible_bot_sessions().where(agent_sessions.c.id == session_id)).first()
     return row.bot_agent_id if row else None
@@ -424,21 +477,25 @@ def hidden_bot_session_ids(conn: Connection, *, can_read: bool) -> set[str]:
 
 
 def is_bot_session(conn: Connection, session_id: Any) -> bool:
-    """Whether a Bot owns this Session (``docs/plans/bots.md`` D2): ``ses_main``, or ``ses_<handle>`` of a Bot record.
+    """Whether a Bot owns this Session (``docs/plans/bots.md`` D2): ``ses_main``, ``ses_<handle>``, or a kept chat id.
 
-    A removed Bot's Session still counts: it is kept, hidden, for the Bot to reconnect to. Only ids in the Bots'
-    namespace reach the catalog, so every other Session pays nothing for the check.
+    A removed Bot's Session still counts: it is kept, hidden, for the Bot to reconnect to. A promoted chat whose Bot
+    went back to an ordinary chat drops its ``$.bot.session_id`` binding so it is no longer a Bot Session.
     """
 
     from storage.models import agents
 
     text = str(session_id or "")
-    if not is_bot_session_id(text):
+    if not text or is_partner_topic(text):
         return False
     if text == MAIN_BOT_SESSION_ID:
         return True
-    handle = text[len(BOT_SESSION_ID_PREFIX):]
-    return conn.execute(select(agents.c.id).where(_bot_handle_column() == handle).limit(1)).first() is not None
+    return (
+        conn.execute(
+            select(agents.c.id).where(_bot_handle_column().is_not(None), _bot_session_id_column() == text).limit(1)
+        ).first()
+        is not None
+    )
 
 
 def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
@@ -450,15 +507,16 @@ def is_reserved_bot_session(conn: Connection, session_id: Any) -> bool:
 
     from storage.models import agents
 
-    if not is_bot_session(conn, session_id):
+    text = str(session_id or "")
+    if not text or is_partner_topic(text):
         return False
-    text = str(session_id)
     if text == MAIN_BOT_SESSION_ID:
         return True
-    handle = text[len(BOT_SESSION_ID_PREFIX):]
     return (
         conn.execute(
-            select(agents.c.id).where(_bot_handle_column() == handle, agents.c.archived_at.is_(None)).limit(1)
+            select(agents.c.id)
+            .where(_bot_handle_column().is_not(None), _bot_session_id_column() == text, agents.c.archived_at.is_(None))
+            .limit(1)
         ).first()
         is not None
     )

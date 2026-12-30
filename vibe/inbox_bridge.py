@@ -86,8 +86,8 @@ def _set_bridge_connected(connected: bool) -> None:
 
 def publish_bot_update(handle, *, from_chat=False) -> bool:
     """Only a handle crosses processes. Derive the chat invalidation from the current visible row."""
-    from core.bots import bot_session_id, is_valid_handle
-    from storage.agent_session_rows import bot_route_row
+    from core.bots import is_valid_handle
+    from storage.agent_session_rows import bot_route_row, bot_session_id_for_handle
     from storage.db import get_cached_sqlite_engine
 
     if not is_valid_handle(handle):
@@ -95,7 +95,7 @@ def publish_bot_update(handle, *, from_chat=False) -> bool:
     row = None
     try:
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            row = bot_route_row(conn, bot_session_id(handle))
+            row = bot_route_row(conn, bot_session_id_for_handle(conn, handle))
     except Exception:
         logger.debug("Bot session invalidation unavailable", exc_info=True)
     if from_chat and not row:
