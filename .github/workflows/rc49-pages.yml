@@ -1,0 +1,128 @@
+name: Frozen rc49 List B Pages (PRs 7057 7050 7051 7047 7040 7043 7038 7039, Chromium + WebKit)
+
+on:
+  push:
+    branches:
+      - scratch/rc49-pages
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # ONE place for the version / wheel switch:
+  #   - Rehearsal: WHEEL_MODE="source"
+  #   - Counted rc49 wheel run: set WHEEL_MODE="wheel" and fill WHEEL_RUN_ID / WHEEL_ARTIFACT / WHEEL_SHA256 / WHEEL_BYTES.
+  WHEEL_MODE: "source"
+  WHEEL_RUN_ID: ""
+  WHEEL_ARTIFACT: "dry-run-release-dist-1"
+  WHEEL_URL: ""
+  WHEEL_SHA256: ""
+  WHEEL_BYTES: ""
+
+jobs:
+  pages:
+    name: rc49 List B Pages (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          prune-cache: true
+      - name: Sync harness Python deps & stage Model Hub engine
+        run: |
+          set -euo pipefail
+          uv sync --python 3.12 --locked --no-install-project --group dev
+          STAGE_HOME=/tmp/avibe-staged-engine
+          mkdir -p "$STAGE_HOME"
+          for attempt in 1 2 3; do
+            if AVIBE_HOME="$STAGE_HOME" .venv/bin/python -c "from vibe.model_hub_runtime.installer import EngineRuntimeManager; print(EngineRuntimeManager().ensure())"; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 5
+          done
+      - name: Install counted rc49 wheel (wheel mode only)
+        if: env.WHEEL_MODE == 'wheel'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rc40-wheel
+          if [ -n "$WHEEL_URL" ]; then
+            curl -fsSL "$WHEEL_URL" -o /tmp/rc40-wheel/avibe_os.whl
+            WHL=/tmp/rc40-wheel/avibe_os.whl
+          elif [ -n "$WHEEL_RUN_ID" ]; then
+            python3 tests/e2e/drivers/download_rc40_wheel.py
+            WHL=$(ls /tmp/rc40-wheel/*.whl | head -n 1)
+          else
+            echo "WHEEL_MODE=wheel requires WHEEL_URL or WHEEL_RUN_ID" >&2
+            exit 1
+          fi
+          ACTUAL_BYTES=$(stat -c%s "$WHL")
+          ACTUAL_SHA=$(sha256sum "$WHL" | awk '{print $1}')
+          echo "Downloaded wheel: $WHL bytes=$ACTUAL_BYTES sha256=$ACTUAL_SHA"
+          if [ -n "$WHEEL_BYTES" ] && [ "$ACTUAL_BYTES" != "$WHEEL_BYTES" ]; then
+            echo "Wheel byte count mismatch: expected $WHEEL_BYTES got $ACTUAL_BYTES" >&2
+            exit 1
+          fi
+          if [ -n "$WHEEL_SHA256" ] && [ "$ACTUAL_SHA" != "$WHEEL_SHA256" ]; then
+            echo "Wheel sha256 mismatch: expected $WHEEL_SHA256 got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          uv venv --python 3.12 .venv-wheel
+          uv pip install --python .venv-wheel/bin/python "$WHL"
+          WHEEL_PY="$PWD/.venv-wheel/bin/python"
+          (cd /tmp && "$WHEEL_PY" -c "import vibe, importlib.metadata; from vibe.ui_server import get_ui_dist_path; print('WHEEL_VIBE:', vibe.__file__, 'VER:', importlib.metadata.version('avibe-os'), 'UI_DIST:', get_ui_dist_path().resolve())")
+          echo "AVIBE_CHILD_PYTHON=$WHEEL_PY" >> "$GITHUB_ENV"
+          echo "AVIBE_WHEEL_RUN=1" >> "$GITHUB_ENV"
+          echo "AVIBE_WHEEL_SHA256=$ACTUAL_SHA" >> "$GITHUB_ENV"
+      - name: Install Playwright & build ui/dist (source mode builds ui/dist; wheel mode installs npm deps only)
+        working-directory: ui
+        run: |
+          npm ci --no-audit --no-fund
+          if [ "${WHEEL_MODE:-source}" != "wheel" ]; then
+            npm run build
+          else
+            echo "WHEEL_MODE=wheel: skipping source ui/dist build; service serves wheel site-packages/vibe/ui/dist"
+          fi
+      - name: Run rc49 List B Pages (${{ matrix.browser }})
+        working-directory: ui
+        env:
+          AVIBE_STAGED_MODEL_HUB_ENGINE_DIR: /tmp/avibe-staged-engine/runtime/model-hub/engine
+        run: |
+          export PATH="$PWD/../.venv/bin:$PATH"
+          npx playwright test \
+            --config=playwright.rc37-row5.config.ts \
+            --project="${{ matrix.browser }}" \
+            e2e/main-flow-smoke/rc49-pages.spec.ts
+      - name: Upload artifacts (${{ matrix.browser }})
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: rc49-pages-${{ matrix.browser }}
+          path: |
+            ui/e2e/.artifacts/rc49-pages-reports
+            ui/e2e/.artifacts/rc37-row5-pw
+          retention-days: 7
