@@ -6,7 +6,9 @@ import os
 import shutil
 import signal
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from functools import partial
@@ -18,7 +20,7 @@ import httpx
 import pytest
 
 from config import paths
-from core.control_ipc import ControlIpcClientEndpoint
+from core.control_ipc import ControlIpcClientEndpoint, PosixUnixSocketHost
 from vibe import internal_client
 from vibe import restart_supervisor
 from vibe import runtime
@@ -1306,6 +1308,61 @@ def test_restart_job_service_scope_keeps_ui(monkeypatch, tmp_path, trigger, onli
     status = runtime.read_json(runtime.get_restart_status_path())
     assert status["ok"] is True
     assert status["scope"] == "service"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket crash residue")
+@pytest.mark.parametrize("owner", ["dead", "alive", "replaced"])
+def test_restart_job_with_unreachable_controller(monkeypatch, tmp_path, owner):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    calls = []
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_environment_prewarm", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda **kwargs: _fake_stop_runtime(calls))
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda **kwargs: _fake_start_runtime(calls))
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
+    monkeypatch.setattr(runtime, "service_instance_started", lambda pid: pid == 222)
+    if owner == "replaced":
+        monkeypatch.setattr(runtime, "service_instance_lock_available", lambda: (False, os.getpid()))
+
+    # macOS has a short AF_UNIX path limit. Keep this socket in a test-owned
+    # directory separate from pytest's longer AVIBE_HOME path.
+    with tempfile.TemporaryDirectory() as root:
+        host = PosixUnixSocketHost(Path(root) / "s")
+        monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(host.socket_path))
+        bound = host.bind()
+        try:
+            host.publish(bound)
+        finally:
+            bound.listener.close()
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as process:
+            try:
+                paths.get_runtime_pid_path().write_text(str(process.pid), encoding="utf-8")
+                if owner != "alive":
+                    process.kill()
+                    process.wait(timeout=5)
+                # Both on-disk endpoint records survive; the real IPC client
+                # sees a valid descriptor but cannot connect to its listener.
+                assert internal_client.resolve_control_endpoint().descriptor is not None
+                assert internal_client.managed_restart_drain_sync("prepare", "probe", expected_pid=process.pid) is False
+                rc = restart_supervisor._run_restart_job(
+                    job_id="job-unreachable", delay_seconds=0, vibe_path="/bin/vibe",
+                    trigger="web-ui", scope="service",
+                )
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    status = runtime.read_json(runtime.get_restart_status_path())
+    if owner == "dead":
+        assert rc == 0
+        assert calls == ["stop_runtime", "start_runtime"]
+        assert status["new_pid"] == 222
+    else:
+        assert rc == 3
+        assert calls == []
+        assert status["error"] == "live service refused restart handoff"
 
 
 def test_failed_upgrade_restart_reports_terminal_failure_without_package_rollback(monkeypatch, tmp_path):

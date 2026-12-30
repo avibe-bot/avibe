@@ -359,6 +359,23 @@ def _read_recorded_pid() -> int | None:
     return runtime.resolve_service_owner_pid()
 
 
+def _can_recover_dead_controller(pid: int) -> bool:
+    """A failed IPC request alone does not mean the old service is gone."""
+    try:
+        try:
+            status = psutil.Process(pid).status()
+        except psutil.NoSuchProcess:
+            pass
+        else:
+            if status not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                return False
+        # The stale PID must not stand in for a replacement that already
+        # reserved startup or took the service lock.
+        return _read_recorded_pid() in (None, pid) and runtime.service_instance_lock_available()[0]
+    except (psutil.Error, OSError, ValueError):
+        return False
+
+
 def _read_recorded_ui_pid() -> int | None:
     pid_path = paths.get_runtime_ui_pid_path()
     try:
@@ -778,8 +795,10 @@ def _run_restart_job(
             drained = managed_restart_drain_sync("prepare", job_id, expected_pid=old_pid)
             mark_duration("online_drain_seconds", drain_started_at)
             if drained is False:
-                managed_restart_drain_sync("abort", job_id, expected_pid=old_pid)
-                return fail("live service refused restart handoff", 3, started_at=restart_started_at)
+                if not _can_recover_dead_controller(old_pid):
+                    managed_restart_drain_sync("abort", job_id, expected_pid=old_pid)
+                    return fail("live service refused restart handoff", 3, started_at=restart_started_at)
+                write(f"recorded service pid={old_pid} exited; proceeding with restart recovery")
             if drained:
                 def withdraw_drain() -> None:
                     if payload["state"] != RestartState.SUCCEEDED.value:
