@@ -535,7 +535,8 @@ class Relay:
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
-        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_340_000, "files/begin": 4096, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
+        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_340_000, "report": 4_340_000, "files/begin": 4096, "notes": 16_384, "ack": 16_384,
+               "refuse": 16_384}.get(
             action.removeprefix("strangers/"), 2048)
         _require(not data or len(data) <= cap)
         deadline = time.monotonic() + (_PULL_DEADLINE if action.endswith("pull") else _FILES_DEADLINE if action == "outside/send" else _DEADLINE)
@@ -776,6 +777,12 @@ class Relay:
     def drop_pieces(self, key_id: str, place: str, letter_ids: list[str]) -> None:
         _require(1 <= len(letter_ids) <= BATCH)
         self._call("strangers/pieces/done", dict(key_id=key_id, place=place, letter_ids=letter_ids))
+
+    def report(self, letter: dict) -> None:
+        """A stranger's letter that he shows to avibe.bot. Whatever fails may have arrived; the same letter again is the same report."""
+        _, obj = self._call("report", letter)
+        _exact(obj, "reported")
+        _require(obj["reported"] is True)
 
     def send_outside(self, key_id: str, call: dict, *, before_write) -> Outcome:
         """One ordinary mail, for Amazon. `Unsent`: a clear no. Everything else that goes wrong after `before_write` may have reached it;

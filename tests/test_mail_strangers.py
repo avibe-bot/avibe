@@ -523,6 +523,50 @@ def test_the_owner_sees_two_boxes_and_blocks_and_unblocks_a_stranger(homes):  # 
     assert _rows(homes, "Two") == []
 
 
+def test_he_reports_a_strangers_letter_and_it_arrives_or_he_hears_that_it_did_not(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _send(homes, "Buy this.\nNow.")
+    _pull(homes)
+    letter, = _rows(homes, "Two")
+    assert _api(homes, "Two", "report", id=letter.id) == {"reported": True}
+    (place, body), = homes.relay.reports.items()
+    assert place == ("Two", "One", letter.id)
+    assert body == {"letter_id": letter.id, "received_at": letter.date, "from": {"instance_id": "One", "name": "alice"}, "subject": letter.subject, "text": "Buy this.\nNow."}
+    # The page blocks first, which puts the letter into Junk. Reported again it is the same report.
+    assert _api(homes, "Two", "block", id=letter.id) == {}
+    assert _api(homes, "Two", "report", id=letter.id) == {"reported": True} and len(homes.relay.reports) == 1
+
+    for word, status, said in ((dict(error="unavailable"), 503, {"error": "later"}), (dict(error="not_found"), 404, {"error": "later"}),
+                               (dict(error="rate_limited"), 429, {"error": "limit", "retry_after": 73}), (dict(reported=False), 200, {"error": "later"})):
+        homes.relay.override["report"] = status, word
+        assert _api(homes, "Two", "report", 409 if status == 429 else 503, id=letter.id) == said
+    homes.relay.override.clear()
+    homes.relay.losses["report"] = "after"
+    assert _api(homes, "Two", "report", 503, id=letter.id) == {"error": "later"}
+
+
+def test_nothing_else_is_reported(homes):  # noqa: F811
+    """Not a letter of his contacts, not one of ours, and nothing at all once he has stopped letters."""
+    from tests.test_mail_friend_settings import _api, _pause
+
+    _open(homes)
+    _send(homes, "hello")
+    _pull(homes)
+    letter, = _rows(homes, "Two")
+    _api(homes, "Two", "add", address="alice@one", letter=letter.id)
+    ours, = _rows(homes, "One", "outgoing")
+    calls = homes.relay.calls["report"]
+    assert _api(homes, "Two", "report", 409, id=letter.id) == {"error": "changed"}
+    assert _api(homes, "One", "report", 409, id=ours.id) == {"error": "changed"}
+    assert _api(homes, "Two", "report", 409, id="missing") == {"error": "changed"}
+    assert _api(homes, "Two", "report", 422, id=letter.id, text="mine") == {"error": "invalid_request"}
+    _pause(SimpleNamespace(store=homes.services["Two"]))
+    assert _api(homes, "Two", "report", 409, id=letter.id) == {"error": "not_offered"}
+    assert homes.relay.calls["report"] == calls and not homes.relay.reports
+
+
 def _unread_line(homes):
     with homes.services["Two"].engine.connect() as conn:
         return conn.scalar(mail.numbered("bob", True).where(mail._unread()).with_only_columns(func.count()))

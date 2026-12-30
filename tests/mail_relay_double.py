@@ -8,10 +8,11 @@ import io
 import json
 import math
 import os
+import re
 import threading
 from collections import Counter
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -118,7 +119,7 @@ class Connection:
         else:
             assert headers.pop("Content-Type") == "application/json"
             assert len(data) <= {"friends": 1_572_864, "send": 98_304, "ack": 16_384,
-                                 "refuse": 16_384, "notes": 16_384, "outside/send": 4_350_000}.get(action.removeprefix("strangers/"), 2048)
+                                 "refuse": 16_384, "notes": 16_384, "outside/send": 4_350_000, "report": 4_350_000}.get(action.removeprefix("strangers/"), 2048)
         assert not headers
         if action == "key":
             action = method.lower()
@@ -178,6 +179,7 @@ class RelayDouble:
         self.notes = {}
         self.receipts = {}
         self.strangers = {}
+        self.reports = {}  # What somebody showed to avibe.bot, by its place. None: nothing can be reported.
         self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
         self.taking = set()
         self.older = False  # A build that knows nothing of strangers.
@@ -479,6 +481,13 @@ class RelayDouble:
             return 200, {"avibes": sorted(other for other in self.keys if other != name and self.live(other) and self.owned.get(other) == self.owned[name])}
         if action == "lookup":
             return self.apply_lookup(body)
+        if action == "report":  # Rules of avibe-backend's lib/mail/report.ts.
+            if self.reports is None:
+                return 503, {"error": "unavailable"}
+            assert body.keys() == {"letter_id", "received_at", "from", "subject", "text"} and re.fullmatch("[0-7][0-9A-HJKMNP-TV-Z]{25}", body["letter_id"])
+            assert body["from"].keys() in ({"instance_id", "name"}, {"address"}) and datetime.fromisoformat(body["received_at"]).tzinfo
+            self.reports.setdefault((name, body["from"].get("instance_id", "mail"), body["letter_id"]), body)
+            return 200, {"reported": True}
         if action == "notes":
             assert len(body["kept"]) <= 128
             for key in body["kept"]:
