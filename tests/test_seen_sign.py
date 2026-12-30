@@ -482,11 +482,16 @@ async def test_what_a_stop_puts_back_waits_again_also_when_it_had_been_read(chat
     assert _eyes(engine, topic) == ("one", "read")
 
 
-async def test_a_message_that_is_put_back_after_its_turn_was_called_over_has_the_eyes_again(chats, ends):
-    """The bus can say that a Turn has ended before the store carries what it left."""
+@pytest.mark.parametrize("read", [True, False])
+async def test_a_message_that_is_put_back_after_its_turn_was_called_over_has_the_eyes_again(chats, ends, read):
+    """The bus can say that a Turn has ended before the store carries what it left. Where no request had left with the message,
+    what the partner said meanwhile is no answer to it."""
     engine, topic = chats  # noqa: F811
     turn, [mid] = await _heard(engine, [(topic, "one")])
-    await seen.inputs_went_out(engine, [mid], _now())
+    if read:
+        await seen.inputs_went_out(engine, [mid], _now())
+    else:
+        _says(engine, topic, "About something else")
     assert ends(turn=turn) and _eyes(engine, topic) == ("one", "over")
     with engine.begin() as conn:
         store.insert_delivery(conn, delivery_id=heard_id(topic, mid) + "~carry", session_id=ANA, priority="p3", state="queued", dispatch_text="one",

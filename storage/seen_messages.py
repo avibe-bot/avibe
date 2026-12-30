@@ -100,7 +100,9 @@ def arrived(conn: Connection, delivery: Mapping, snapshot: Mapping) -> None:
     chat, now = room_of(delivery), _now()
     if _COPY in delivery["id"]:
         entries, parts = _entries(_held(conn, chat)), _written(conn, [delivery["id"]])
-        back = [each for each in entries if each.get("over") and each["message_id"] in parts and not _answered(conn, chat, each["at"])]
+        # One that still waited was never taken in: what was said since answers something else.
+        back = [each for each in entries if each.get("over") and each["message_id"] in parts
+                and (each.get("waits") or not _answered(conn, chat, each["at"]))]
         if not back:
             return
         for each in back:
