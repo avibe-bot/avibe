@@ -943,4 +943,47 @@ describe('WorkbenchSplitShell', () => {
     expect(listEl.scrollTop).toBe(1000);
     expect(detailEl.scrollTop).toBe(700);
   });
+
+  it('forwards pinned header wheel to detail when list is hidden in narrow single-column lg mode, and renders single-column mode without empty right pane', () => {
+    const { rerender } = render(
+      <WorkbenchSplitShell
+        splitAt="lg"
+        columns="detail-400"
+        maxWidth="1200"
+        isSplit
+        header={<h1>Skills</h1>}
+        list={<div>List</div>}
+        detail={<div>Detail</div>}
+        detailOpen
+        collapseRightWhenEmpty
+      />,
+    );
+
+    const headerEl = document.querySelector<HTMLElement>('[data-split-header]')!;
+    const listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    const detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    // Simulate narrow desktop (768–1023px): list hidden (`max-lg:hidden`), detail fills width.
+    setScrollMetrics(listEl, { clientHeight: 0, scrollHeight: 0, width: 0 });
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1600, left: 0, width: 640 });
+
+    const wheelEvent = new WheelEvent('wheel', { deltaY: 140, clientX: 120, cancelable: true });
+    headerEl.dispatchEvent(wheelEvent);
+    expect(wheelEvent.defaultPrevented).toBe(true);
+    expect(detailEl.scrollTop).toBe(140);
+
+    // `columns="single"` renders one full-width inner scroller with no empty right column.
+    rerender(
+      <WorkbenchSplitShell
+        splitAt="md"
+        columns="single"
+        maxWidth="1200"
+        isSplit
+        header={<h1>Vaults</h1>}
+        list={<div>Secrets</div>}
+      />,
+    );
+    expect(document.querySelector('[data-split-empty-right]')).toBeNull();
+    expect(document.querySelector('[data-split-detail-scroll]')).toBeNull();
+    expect(document.querySelector('[data-split-shell]')?.getAttribute('data-split-single')).toBe('true');
+  });
 });

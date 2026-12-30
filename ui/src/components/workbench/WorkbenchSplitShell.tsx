@@ -27,7 +27,7 @@ import { isConversationShortcutBlocked } from './chatShortcuts';
 import { readSplitScroll, rememberSplitScroll } from './workbenchSplitScrollMemory';
 import './WorkbenchSplitShell.css';
 
-export type SplitShellColumns = 'equal' | 'mail' | 'detail-400' | 'detail-440';
+export type SplitShellColumns = 'single' | 'equal' | 'mail' | 'detail-400' | 'detail-440';
 
 export interface SplitAnchorTarget {
   /** Attribute name (e.g. `data-letter` or `data-thread`) matched by exact value without CSS selector escaping. */
@@ -41,7 +41,7 @@ export interface WorkbenchSplitShellProps {
   /** Column width template in split mode. */
   columns: SplitShellColumns;
   /** Centered content max-width matching the page's header and columns. */
-  maxWidth: '5xl' | '6xl' | '1180';
+  maxWidth: '2xl' | '5xl' | '6xl' | '1180' | '1200';
   /** Gap below the pinned header in split mode (CSS length, default `1.25rem`). */
   headerGap?: string;
   /** Optional explicit override for whether split mode is active (useful for hooks/tests mocking desktop state). */
@@ -128,9 +128,11 @@ function hasScrollableAncestorBetween(target: EventTarget | null, boundary: HTML
 }
 
 const MAX_WIDTH_CLASS: Record<WorkbenchSplitShellProps['maxWidth'], string> = {
+  '2xl': 'max-w-2xl',
   '5xl': 'max-w-5xl',
   '6xl': 'max-w-6xl',
   '1180': 'max-w-[1180px]',
+  '1200': 'max-w-[1200px]',
 };
 
 const INTERACTIVE_SELECTOR = [
@@ -252,7 +254,7 @@ export function WorkbenchSplitShell({
   const emptyRightRef = useRef<HTMLDivElement | null>(null);
 
   const hasMacTitlebar = desktopDragRegion() !== undefined;
-  const singleDesktopColumn = collapseRightWhenEmpty && !detail;
+  const singleDesktopColumn = columns === 'single' || (collapseRightWhenEmpty && !detail);
   const hasDetailPane = !singleDesktopColumn && Boolean(detail);
   const lastUsedPaneRef = useRef<'list' | 'detail'>(detailOpen ? 'detail' : 'list');
   const historyKeyRef = useRef<string | undefined>(historyKey);
@@ -297,12 +299,11 @@ export function WorkbenchSplitShell({
   const isSplitActive = useCallback((): boolean => {
     if (isSplit !== undefined) return isSplit;
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      const query = splitAt === 'lg' ? '(min-width: 1024px)' : '(min-width: 768px)';
-      return window.matchMedia(query).matches;
+      return window.matchMedia('(min-width: 768px)').matches;
     }
     const listEl = listScrollRef.current;
     return Boolean(listEl && getComputedStyle(listEl).overflowY !== 'visible');
-  }, [isSplit, splitAt]);
+  }, [isSplit]);
 
   const savePaneScroll = useCallback((key: string | undefined, pane: 'both' | 'list' | 'detail') => {
     if (!key || !isSplitActive()) return;
@@ -766,7 +767,8 @@ export function WorkbenchSplitShell({
       if (overDetail && canScrollVertically(currentDetail)) {
         return currentDetail;
       }
-      return canScrollVertically(listEl) ? listEl : null;
+      if (canScrollVertically(listEl)) return listEl;
+      return canScrollVertically(currentDetail) ? currentDetail : null;
     };
 
     const forwardToList = (event: WheelEvent, guardDetail = false) => {
@@ -935,19 +937,16 @@ export function WorkbenchSplitShell({
       data-split-single={singleDesktopColumn ? 'true' : undefined}
       {...rootProps}
       className={clsx(
-        'wb-split-shell mx-auto flex flex-col py-2',
-        splitAt === 'lg' ? 'lg:mx-0 lg:py-0' : 'md:mx-0 md:py-0',
+        'wb-split-shell mx-auto flex flex-col py-2 md:mx-0 md:max-w-none md:py-0',
         maxWClass,
-        splitAt === 'lg' ? 'lg:max-w-none' : 'md:max-w-none',
         className,
         rootProps?.className,
       )}
     >
       <div
         className={clsx(
-          'wb-split-inner flex flex-col',
+          'wb-split-inner flex flex-col md:gap-0',
           mobileGapClassName,
-          splitAt === 'lg' ? 'lg:gap-0' : 'md:gap-0',
         )}
         style={innerStyle}
       >
@@ -958,6 +957,7 @@ export function WorkbenchSplitShell({
         <div
           ref={headerRef}
           data-split-header=""
+          data-split-hide-below={detailOpen && hideHeaderOnSingleDetail ? splitAt : undefined}
           className={clsx(
             'wb-split-header',
             detailOpen && hideHeaderOnSingleDetail && hideOnSingleClass,
@@ -969,6 +969,7 @@ export function WorkbenchSplitShell({
 
         <div className="wb-split-body flex flex-col gap-5">
           <div
+            data-split-hide-below={detailOpen && hideListOnSingleDetail ? splitAt : undefined}
             className={clsx(
               'wb-split-col flex min-w-0 flex-col gap-3',
               detailOpen && hideListOnSingleDetail && hideOnSingleClass,
@@ -998,6 +999,7 @@ export function WorkbenchSplitShell({
             <aside
               ref={detailScrollRef}
               data-split-detail-scroll=""
+              data-split-hide-below={!detailOpen ? splitAt : undefined}
               {...detailPaneProps}
               className={clsx(
                 'wb-split-detail-scroll min-w-0',

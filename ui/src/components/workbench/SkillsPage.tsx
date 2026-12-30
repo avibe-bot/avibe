@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Compass, Download, Info, Loader2, Lock, Plus, RefreshCw, Terminal, WandSparkles } from 'lucide-react';
 import clsx from 'clsx';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 
 import { ApiError, useApi } from '../../context/ApiContext';
 import type { SkillBrief, SkillCheckItem, SkillScope, WorkbenchProject } from '../../context/ApiContext';
@@ -12,6 +12,7 @@ import { Button } from '../ui/button';
 import { SearchBox } from '../ui/search-box';
 import { SegmentedRadio } from '../ui/segmented';
 import { WorkbenchPageHeader } from './WorkbenchPageHeader';
+import { WorkbenchSplitShell } from './WorkbenchSplitShell';
 import { CapabilityTabs } from './CapabilityTabs';
 import { SkillRow } from './skills/SkillRow';
 import { SkillDetailPanel } from './skills/SkillDetailPanel';
@@ -34,6 +35,7 @@ export const SkillsPage: React.FC = () => {
   const { capabilities } = useInstanceAuthorization();
   const canManage = capabilities.can_use_skills;
 
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const link = skillsLinkFromParams(searchParams);
   const [pageTab, setPageTab] = useState<SkillsTab>(link.tab);
@@ -332,8 +334,9 @@ export const SkillsPage: React.FC = () => {
       />
     ));
 
-  return (
-    <div className="mx-auto flex w-full max-w-[1200px] flex-col gap-5 py-2">
+  const activeSelected = showMcp ? null : selected;
+  const header = (
+    <div className="flex flex-col gap-5">
       <CapabilityTabs />
       <WorkbenchPageHeader
         icon={<WandSparkles className="size-5" />}
@@ -416,14 +419,18 @@ export const SkillsPage: React.FC = () => {
           <span className="text-[11px] text-muted">{t(showMcp ? 'mcpHub.globalAlsoAvailable' : 'skills.globalAlsoAvailable')}</span>
         </div>
       ) : null}
+    </div>
+  );
 
+  const list = showMcp ? (
+    <>
       {/* Each MCP view is its own hub: switching project or scope starts it fresh, so no state crosses. */}
-      {showMcp && scope === 'project' && activeProject && !projectHasFolder ? (
+      {scope === 'project' && activeProject && !projectHasFolder ? (
         <div className="rounded-xl border border-gold/30 bg-gold/[0.06] px-4 py-3 text-[12px] text-muted">
           {t('mcpHub.projectNoFolder')}
         </div>
       ) : null}
-      {showMcp ? (scope === 'global' || (activeProject && !projectHasFolder) ? <McpHubSection key="global" ref={mcpHub} searchQuery={search} /> : activeProject ? (
+      {scope === 'global' || (activeProject && !projectHasFolder) ? <McpHubSection key="global" ref={mcpHub} searchQuery={search} /> : activeProject ? (
         <McpHubSection key={activeProject.id} ref={mcpHub} searchQuery={search} project={{ id: activeProject.id, name: activeProject.display_name }} />
       ) : projectsState === 'loading' ? (
         <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-[12px] text-muted">
@@ -437,8 +444,10 @@ export const SkillsPage: React.FC = () => {
             {t('common.retry')}
           </Button>
         </div>
-      ) : null) : (
-      <>
+      ) : null}
+    </>
+  ) : (
+    <>
       {loadedTarget === target && loadFailed ? (
         <div
           role="alert"
@@ -507,71 +516,83 @@ export const SkillsPage: React.FC = () => {
           </Button>
         </div>
       ) : (
-        // `minmax(0,1fr)` (not bare `1fr`) lets the list column shrink below its
-        // content's intrinsic width; otherwise a long row keeps the column from
-        // shrinking and pushes the fixed detail card past the viewport edge. The
-        // list column itself also needs `min-w-0` for the same reason.
-        <div className={clsx('grid gap-5', selected ? 'lg:grid-cols-[minmax(0,1fr)_400px]' : 'grid-cols-1')}>
-          <div className={clsx('flex min-w-0 flex-col gap-4', selected && 'max-lg:hidden')}>
-            {scope === 'global' ? (
-              <div className="flex flex-col gap-2">{renderRows(filtered)}</div>
-            ) : (
-              <>
-                {projectNoFolder ? (
-                  <div className="rounded-xl border border-gold/30 bg-gold/[0.06] px-4 py-3 text-[12px] text-muted">
-                    {t('skills.projectNoFolder')}
+        <div className="flex min-w-0 flex-col gap-4">
+          {scope === 'global' ? (
+            <div className="flex flex-col gap-2">{renderRows(filtered)}</div>
+          ) : (
+            <>
+              {projectNoFolder ? (
+                <div className="rounded-xl border border-gold/30 bg-gold/[0.06] px-4 py-3 text-[12px] text-muted">
+                  {t('skills.projectNoFolder')}
+                </div>
+              ) : null}
+              <div className="flex flex-col gap-2">
+                <SectionLabel
+                  icon={<WandSparkles className="size-3.5 text-mint-ink" />}
+                  label={t('skills.projectSectionLocal')}
+                  hint={t('skills.projectSectionLocalHint')}
+                />
+                {projectLocal.length > 0 ? (
+                  <div className="flex flex-col gap-2">{renderRows(projectLocal)}</div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-border bg-surface px-4 py-6 text-center text-[12px] text-muted">
+                    {t('skills.empty')}
                   </div>
-                ) : null}
+                )}
+              </div>
+              {inheritedGlobal.length > 0 ? (
                 <div className="flex flex-col gap-2">
                   <SectionLabel
-                    icon={<WandSparkles className="size-3.5 text-mint-ink" />}
-                    label={t('skills.projectSectionLocal')}
-                    hint={t('skills.projectSectionLocalHint')}
+                    icon={<Info className="size-3.5 text-muted" />}
+                    label={t('skills.projectSectionGlobal')}
+                    hint={t('skills.projectSectionGlobalHint')}
                   />
-                  {projectLocal.length > 0 ? (
-                    <div className="flex flex-col gap-2">{renderRows(projectLocal)}</div>
-                  ) : (
-                    <div className="rounded-xl border border-dashed border-border bg-surface px-4 py-6 text-center text-[12px] text-muted">
-                      {t('skills.empty')}
-                    </div>
-                  )}
+                  <div className="flex flex-col gap-2">{renderRows(inheritedGlobal, true)}</div>
                 </div>
-                {inheritedGlobal.length > 0 ? (
-                  <div className="flex flex-col gap-2">
-                    <SectionLabel
-                      icon={<Info className="size-3.5 text-muted" />}
-                      label={t('skills.projectSectionGlobal')}
-                      hint={t('skills.projectSectionGlobalHint')}
-                    />
-                    <div className="flex flex-col gap-2">{renderRows(inheritedGlobal, true)}</div>
-                  </div>
-                ) : null}
-              </>
-            )}
+              ) : null}
+            </>
+          )}
 
-            {!loading && filtered.length === 0 && scope === 'global' ? (
-              <div className="rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center text-[12px] text-muted">
-                {skills.length === 0 ? t('skills.empty') : t('skills.noSearchMatch')}
-              </div>
-            ) : null}
-          </div>
-
-          {selected ? (
-            <SkillDetailPanel
-              skill={selected}
-              projectName={activeProject?.display_name}
-              check={checkMap[skillKey(selected)]}
-              updating={updating}
-              onClose={() => select(null)}
-              onUpdate={onUpdate}
-              onRemove={onRemove}
-              canManage={canManage && (selected.scope !== 'project' || Boolean(activeProject?.capabilities?.can_chat))}
-            />
+          {!loading && filtered.length === 0 && scope === 'global' ? (
+            <div className="rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center text-[12px] text-muted">
+              {skills.length === 0 ? t('skills.empty') : t('skills.noSearchMatch')}
+            </div>
           ) : null}
         </div>
       )}
-      </>
-      )}
+    </>
+  );
+
+  const detail = activeSelected ? (
+    <SkillDetailPanel
+      skill={activeSelected}
+      projectName={activeProject?.display_name}
+      check={checkMap[skillKey(activeSelected)]}
+      updating={updating}
+      onClose={() => select(null)}
+      onUpdate={onUpdate}
+      onRemove={onRemove}
+      canManage={canManage && (activeSelected.scope !== 'project' || Boolean(activeProject?.capabilities?.can_chat))}
+    />
+  ) : null;
+
+  return (
+    <>
+      <WorkbenchSplitShell
+        splitAt="lg"
+        columns="detail-400"
+        maxWidth="1200"
+        headerGap="1rem"
+        header={header}
+        list={list}
+        detail={detail}
+        detailOpen={Boolean(activeSelected)}
+        hideHeaderOnSingleDetail={false}
+        collapseRightWhenEmpty
+        historyKey={location.key}
+        detailKey={activeSelected ? skillKey(activeSelected) : null}
+        listScopeKey={JSON.stringify([pageTab, scope, projectId, search.trim()])}
+      />
 
       {projectCanManage && showAdd ? (
         <AddSkillDialog
@@ -592,6 +613,6 @@ export const SkillsPage: React.FC = () => {
           onInstalled={afterDialog}
         />
       ) : null}
-    </div>
+    </>
   );
 };

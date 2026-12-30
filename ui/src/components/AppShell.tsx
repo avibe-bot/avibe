@@ -826,7 +826,9 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const isChat = surfaceLocation.pathname.startsWith('/chat/');
   const isNewTopic = surfaceLocation.pathname === '/topics/new';
   const isDesktopSplitScroll =
-    surfaceLocation.pathname === '/contacts' || surfaceLocation.pathname.startsWith('/contacts/');
+    surfaceLocation.pathname === '/contacts'
+    || surfaceLocation.pathname.startsWith('/contacts/')
+    || surfaceLocation.pathname === '/skills';
   const windowChrome = isDesktop && isChat && !chromeless && desktopDragRegion() !== undefined;
   const isSearch = surfaceLocation.pathname === '/search';
   const isSettings = settingsOpen;
