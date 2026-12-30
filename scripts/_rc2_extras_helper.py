@@ -540,8 +540,17 @@ def _cg_scroll(x: float, y: float, delta_y: int, steps: int = 8) -> None:
 
     cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
     cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
-    cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32]
-    cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateScrollWheelEvent2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    cg.CGEventCreateScrollWheelEvent2.restype = ctypes.c_void_p
+    cg.CGEventSetLocation.argtypes = [ctypes.c_void_p, CGPoint]
+    cg.CGEventSetLocation.restype = None
     cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
     cg.CFRelease.argtypes = [ctypes.c_void_p]
 
@@ -549,14 +558,16 @@ def _cg_scroll(x: float, y: float, delta_y: int, steps: int = 8) -> None:
     kCGEventMouseMoved = 5
     kCGScrollEventUnitPixel = 0
 
-    mv = cg.CGEventCreateMouseEvent(None, kCGEventMouseMoved, CGPoint(x, y), 0)
+    pt = CGPoint(x, y)
+    mv = cg.CGEventCreateMouseEvent(None, kCGEventMouseMoved, pt, 0)
     if mv:
         cg.CGEventPost(kCGHIDEventTap, mv)
         cg.CFRelease(mv)
     time.sleep(0.05)
     for _ in range(steps):
-        ev = cg.CGEventCreateScrollWheelEvent(None, kCGScrollEventUnitPixel, 1, int(delta_y))
+        ev = cg.CGEventCreateScrollWheelEvent2(None, kCGScrollEventUnitPixel, 1, int(delta_y), 0, 0)
         if ev:
+            cg.CGEventSetLocation(ev, pt)
             cg.CGEventPost(kCGHIDEventTap, ev)
             cg.CFRelease(ev)
         time.sleep(0.03)
@@ -617,7 +628,7 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
     pages_spec = [
         ("agents", ("intelligence", "agents", "智能")),
         ("skills", ("skills", "技能")),
-        ("vaults", ("vaults", "保险库")),
+        ("vaults", ("vaults", "vault", "保险库")),
         ("inbox", ("inbox", "收件箱")),
     ]
     page_results: dict[str, Any] = {}
@@ -702,7 +713,7 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
         _activate_and_key("key code 53")
         time.sleep(0.4)
         if _settings_open():
-            # Fallback: click Close button in Settings modal or navigate back via sidebar
+            # Fallback: click Close/Back button in Settings overlay or navigate back via sidebar
             ns_cl = ax_helper.walk_app_ax_tree(app_pid)
             cl_btn = next(
                 (
@@ -711,7 +722,11 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
                     if n.in_web_area
                     and n.center is not None
                     and n.role == "AXButton"
-                    and any(lbl.strip().lower() in {"close", "close settings", "back", "关闭", "返回"} for lbl in n.labels)
+                    and any(
+                        lbl.strip().lower() in {"close", "close settings", "back", "done", "关闭", "返回", "完成"}
+                        or "close settings" in lbl.strip().lower()
+                        for lbl in n.labels
+                    )
                 ),
                 None,
             )
@@ -719,7 +734,10 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
                 ax_helper.press_or_click(cl_btn)
             else:
                 ax_helper.press_or_click(nav)
-            time.sleep(0.4)
+            time.sleep(0.5)
+        closed_after = not _settings_open()
+        if not closed_after:
+            raise RuntimeError(f"appshell_7167_settings_did_not_close:{slug}")
 
         # Scroll once more after Settings closes to prove page scroll stays intact
         _cg_scroll(cx, cy, -40, steps=4)
@@ -729,7 +747,7 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
             "opened": True,
             "nav_role": nav.role,
             "scrolled": True,
-            "settings_overlay_opened_and_closed": opened,
+            "settings_overlay_opened_and_closed": opened and closed_after,
         }
 
     # Drag window by its upper edge (top drag strip, center-top x, wy + 12) and confirm window moves
