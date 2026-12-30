@@ -13,13 +13,10 @@ from datetime import datetime
 
 from sqlalchemy import select
 
-from core import mail_enclosed, mail_fetch, mail_files, mail_goes_up, mail_own, mail_store
+from core import mail_enclosed, mail_fetch, mail_files, mail_goes_up, mail_own
 from core.mail_fetch import LargeFiles, Never, Rests, Road, _Bad, _open
-from core.mail_relay import Failure, NoFiles, RelayError
 from core.private_fs import ensure_private_directory
 from storage.models import mail_letters as letters
-from vibe import mail_custody as custody
-from vibe.mail_pieces import Piece
 
 AVIBES = Road("fetch_avibe", letters.c.enclosed)
 FREE = 5 << 30  # Bytes that stay free on this disk, whoever wants a file.
@@ -105,7 +102,10 @@ class FromAvibes(LargeFiles):
         super()._piece(uid, later, item)
 
     def _fetched(self, later: dict, item: dict, piece: int) -> bytes:
-        from vibe import mail_identity as identity
+        from core import mail_store
+        from core.mail_relay import Failure, NoFiles, RelayError
+        from vibe import mail_custody as custody, mail_identity as identity
+        from vibe.mail_pieces import Piece
 
         relay, turn, key_id = self._line()
         if key_id != later["key"]:

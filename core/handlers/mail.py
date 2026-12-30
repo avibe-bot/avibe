@@ -37,7 +37,7 @@ _UNQUEUED = frozenset({
     "not_your_address",
     # With files.
     "too_many_files", "files_too_large", "no_such_file", "file_is_ours", "file_changed", "mentions", "ends_like_files", "no_room_for_files", "vault_too_old", "vault_silent",
-    "takes_no_files", "program_to_stranger",
+    "takes_no_files", "program_to_stranger", "no_room_here", "not_copied",
 })
 
 
@@ -185,9 +185,9 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lam
             reply["attempted_at"] = result.attempted_at
     address = address.removesuffix(mail._SUFFIX)
     fields = dict(address=address)
-    if parcel and not uid:
-        mail_goes_up.unpack(parcel.uid)  # No letter came of it.
-    elif parcel:
+    if parcel and not uid and (stands := mail_goes_up.unpack(store, parcel.uid)):  # It is written, and only the answer was lost on the way.
+        uid, code = parcel.uid, stands if stands == "files" else "unknown"
+    if parcel and uid:
         size = sum(source.size for source in parcel.sources)
         fields.update(beside, files=len(parcel.sources), size=size, stay=size > mail_goes_up.COPIED)
     if uid:

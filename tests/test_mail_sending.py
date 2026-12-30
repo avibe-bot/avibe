@@ -297,6 +297,18 @@ def test_nothing_of_avibes_own_goes_out_not_even_to_somebody_in_contacts(out, tm
     assert not _rows(out.homes, "Two", "outgoing") and not _files() and not out.relay.amazon
 
 
+def test_no_room_for_the_files_is_a_clear_no(out, tmp_path, monkeypatch):
+    import errno
+
+    (tmp_path / "a.pdf").write_bytes(b"x")
+    real = mail_files.save
+    monkeypatch.setattr(mail_files, "save", lambda *a: (_ for _ in ()).throw(OSError(errno.ENOSPC, "made up")))
+    code, answer = out.send("Here.", "--file", str(tmp_path / "a.pdf"))
+    assert code == 1 and "Not sent: there is no room on this computer to keep the files" in answer, answer
+    monkeypatch.setattr(mail_files, "save", real)
+    assert not _rows(out.homes, "Two", "outgoing") and not _files() and not out.relay.amazon
+
+
 def test_a_file_that_becomes_a_pipe_holds_nobody_up(out, tmp_path):
     os.mkfifo(tmp_path / "pipe")
     with pytest.raises(OSError):

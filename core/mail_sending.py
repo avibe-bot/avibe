@@ -368,7 +368,8 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
         told.update({key: value for key, value in dict(code_lines=list(settled.code), no_pictures=sorted(settled.drawn - shown)).items() if value})
     uid, letter_id = ulid(now), str(uuid4())
     try:
-        kept, _ = mail_files.save(uid, found, "")
+        with mail_files.copying():
+            kept, _ = mail_files.save(uid, found, "")
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
             _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic, page)

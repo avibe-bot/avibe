@@ -143,20 +143,30 @@ def pack(store: mail.MailStore, config, said: list[dict], body: str, folder: str
     uid = ulid(mail._now())
     try:
         if sum(source.size for source in sources) <= COPIED:
-            ensure_private_directory(mail_files.root())
-            ensure_private_directory(mail_files.root() / uid)
-            sources = [_copied(uid, source, name) for source, name in zip(sources, names)]
+            with mail_files.copying():
+                ensure_private_directory(mail_files.root())
+                ensure_private_directory(mail_files.root() / uid)
+                sources = [_copied(uid, source, name) for source, name in zip(sources, names)]
         else:
             for source in sources:
-                mail_sources.read(source, 0)  # That it may go is asked here too, and that it still is what was summed.
+                mail_sources.look(source)
     except BaseException:
-        unpack(uid)
+        _clear(uid)
         raise
     return Parcel(uid, tuple(names), tuple(sources)), text, dict(code_lines=list(settled.code)) if settled.code else {}
 
 
-def unpack(uid: str) -> None:
+def _clear(uid: str) -> None:
     shutil.rmtree(mail_files.root() / uid, ignore_errors=True)
+
+
+def unpack(store: mail.MailStore, uid: str) -> str | None:
+    """No letter came of it. Or it did, and only the answer was lost on the way: then its copies stay, and the state in which it stands there is returned."""
+    with store._connection(history=True) as conn:
+        state = conn.scalar(select(outbox.c.state).where(outbox.c.row_id == uid))
+    if state is None:
+        _clear(uid)
+    return state
 
 
 def program(names) -> str | None:
