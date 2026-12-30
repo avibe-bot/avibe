@@ -354,7 +354,9 @@ async def test_there_what_the_line_was_not_about_is_not_shown(world):  # noqa: F
     assert _on_the_page(world) == []
 
 
-async def test_there_a_second_question_in_the_same_turn_is_a_question(world):  # noqa: F811
+@pytest.mark.parametrize('first, again', [('{}', 'In the hall.'), ('In the hall.', 'I said so.')])
+async def test_there_a_second_question_in_the_same_turn_is_a_question(world, first, again):  # noqa: F811
+    """What it had said before he asked it does not answer it, whether the end has words or not."""
     from tests.test_other_backends_speak import joins
 
     context = world.turn(told=False)
@@ -362,8 +364,8 @@ async def test_there_a_second_question_in_the_same_turn_is_a_question(world):  #
         conn.exec_driver_sql("INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id)"
                              " VALUES ('msg_first', ?, ?, 'room', 'room', 0, '2026-01-01T00:00:00Z', 'turn_one')", (world.chat.sid, world.chat.sid))
     joins(world.chat, 'turn_one', 'And where is it?')
-    await world.ending(context, '{}')
-    await _second(world, 'In the hall.')
+    await world.ending(context, first)
+    await _second(world, again)
     assert _on_the_page(world) == ['In the hall.']
 
 
