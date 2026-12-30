@@ -232,8 +232,8 @@ def test_a_file_that_changed_ends_the_letter_and_what_lies_there(up, small):
     assert up.lies
     path = up.folder / "plan.txt"
     path.write_bytes(path.read_bytes()[:-1] + b"!")
-    up.run()
-    assert up.state(letter) == "file_changed" and up.said(letter) == {"why": {"word": "file_changed", "name": "plan.txt"}, "gone": 200_000}
+    up.run()  # Each piece is compared when it is read: the first three are as they were, the last is not.
+    assert up.state(letter) == "file_changed" and up.said(letter) == {"why": {"word": "file_changed", "name": "plan.txt"}, "gone": 3 * 100_000}
     assert not up.lies and not up.rows and up.asked[-1] == "drop"
     _tick(up, "One")
     assert not up.homes.relay.rows
