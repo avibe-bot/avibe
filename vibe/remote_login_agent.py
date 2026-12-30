@@ -130,18 +130,18 @@ def _read() -> dict:
 def _me() -> dict:
     from vibe import runtime
 
-    return {"pid": os.getpid(), "born": runtime.process_create_time(os.getpid())}
+    return {"pid": os.getpid(), "born": runtime.process_start_token(os.getpid())}
 
 
 def _lives(saved: dict) -> bool:
-    """Whether the waiting half still runs. Its number alone does not tell: another program may have it by now."""
+    """Whether the waiting half still runs. Its number alone does not tell: another program may have it by now.
+    Nor does the time it started: a server sets its clock while the link waits."""
     from vibe import runtime
 
-    pid, born = saved.get("pid"), saved.get("born")
-    if saved.get("state") not in ("waiting", "withdrawn", "starting") or type(pid) is not int or not isinstance(born, (int, float)):
+    pid = saved.get("pid")
+    if saved.get("state") not in ("waiting", "withdrawn", "starting") or type(pid) is not int or not runtime.pid_alive(pid):
         return False
-    now = runtime.process_create_time(pid) if runtime.pid_alive(pid) else None
-    return now is not None and abs(now - born) < 2
+    return runtime.process_start_token(pid) == saved.get("born")
 
 
 def waiting() -> dict | None:
