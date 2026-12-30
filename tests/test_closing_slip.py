@@ -624,7 +624,7 @@ async def test_nothing_at_the_end_of_a_turn_reads_through_the_whole_past(engine,
         [Done(assistant('{"doing": {"a": {"done": "c"}}}'))]], session_id=SID)
 
     def note(_conn, _cursor, statement, parameters, _context, many):
-        if not many and re.match(r'\s*(?:SELECT|WITH|UPDATE|DELETE)\b', statement) and re.search(r'\bmessages\b', statement):
+        if not many and re.match(r'\s*(?:SELECT|WITH|UPDATE|DELETE)\b', statement) and re.search(r'\b(?:messages|message_deliveries)\b', statement):
             asked.setdefault(statement, parameters)
 
     event.listen(engine, 'before_cursor_execute', note)
@@ -634,6 +634,10 @@ async def test_nothing_at_the_end_of_a_turn_reads_through_the_whole_past(engine,
     ours = {statement: parameters for statement, parameters in asked.items() if "'doing'" in statement or 'closing' in statement or closing_slip.NET in repr(parameters)}
     assert any("'doing'" in statement for statement in ours)
     with engine.connect() as conn:
+        for statement, parameters in asked.items():  # Whoever names a Turn finds its inputs by it, and not among all the Avibe ever took in.
+            if re.search(r'turn_id\s*=', statement):
+                plan = [str(row[3]) for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)]
+                assert not [step for step in plan if re.search(r'\(state=\?\)', step)], (plan, statement)
         for statement, parameters in ours.items():
             plan = [str(row[3]) for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters)]
             past = [step for step in plan if re.search(r'SCAN (?:messages|m)\b|uq_messages_session_context_seq \(session_id=\?(?: AND context_seq>\?)?\)', step)]
