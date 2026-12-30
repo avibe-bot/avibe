@@ -3623,6 +3623,8 @@ class CLIProxyEngineAdapter:
         # Auto candidates whose own request path parsed the model-less probe:
         # the endpoint speaks that format, whatever the key turns out to be.
         answering_protocols: list[str] = []
+        # Of these, the ones that named a field of their own format.
+        named_protocols: set[str] = set()
         for protocol in protocol_order:
             if protocol not in MODEL_PROTOCOLS:
                 raise EngineStateError("unsupported source protocol")
@@ -3698,6 +3700,8 @@ class CLIProxyEngineAdapter:
                     )
             if not owner_scoped_protocol and _format_answered(evidence):
                 answering_protocols.append(protocol)
+                if evidence.protocol is _ProtocolProof.PROVEN:
+                    named_protocols.add(protocol)
             proved_protocol: str | None = None
             if evidence.protocol is _ProtocolProof.PROVEN:
                 if evidence.authentication is _AuthenticationEvidence.UNKNOWN:
@@ -3786,6 +3790,9 @@ class CLIProxyEngineAdapter:
                 models=models,
             )
 
+        if "openai_chat" in named_protocols and "openai_responses" not in named_protocols:
+            # Chat Completions read the request; Responses answered with an error any path could give.
+            answering_protocols = [protocol for protocol in answering_protocols if protocol != "openai_responses"]
         answered_protocol = _answered_format(protocol_order, answering_protocols, frozenset(ruled_out_protocols))
         if credential_kind == "api_key" and answered_protocol is not None:
             # The responses narrowed the endpoint to a format but left the key
