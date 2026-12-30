@@ -193,13 +193,13 @@ def test_portable_search_passages_belong_only_to_the_answer_and_matching_sources
     quote = Citation(a.url, cited_text="12 kg")
     answer = _response(
         search("one", b, a), search("two", c), search("already", a, RELEASES),
-        TextBlock("first", citations=(quote, Citation(b.url, cited_text="10 kg"))),
-        TextBlock("second", citations=(quote, Citation(a.url, cited_text="per pair"),
+        TextBlock("first", citations=(quote, Citation(b.url, cited_text="10 kg\n2. Other title\n   https://other.test"))),
+        TextBlock("second", citations=(Citation(a.url, cited_text=" 12\tkg\r\n"), Citation(a.url, cited_text="per pair"),
                                       Citation(c.url, cited_text=" "), Citation(c.url + "/", cited_text="other page"))),
     )
     other = AssistantMessage((TextBlock("elsewhere", citations=(Citation(a.url, cited_text="other turn"),)),), XAI, "stop")
     expected = [
-        '[web_search: "one"]\n1. https://b.test\n   10 kg\n2. https://a.test\n   12 kg … per pair\n'
+        '[web_search: "one"]\n1. https://b.test\n   10 kg 2. Other title https://other.test\n2. https://a.test\n   12 kg … per pair\n'
         'You read extracts of these pages then; only the passages you cited are kept here.',
         '[web_search: "two"]\n1. https://c.test\nYou read extracts of these pages then; they are not kept here.',
         '[web_search: "already"]\n1. https://a.test\n2. Releases\n   https://github.com/router-for-me/CLIProxyAPI/releases\n'

@@ -32,8 +32,10 @@ from core.agent_core.messages import (
     WebFetchRecord,
     HostedSource,
     HostedToolBlock,
+    Message,
     TextBlock,
     ToolCallBlock,
+    ToolResultMessage,
 )
 from core.agent_core.tools.read import MAX_INLINE_IMAGE_BYTES
 from core.agent_core.tools.truncate import format_size
@@ -381,14 +383,42 @@ def reported_cost(usage: Any) -> Optional[HostedCost]:
 SearchPassages = Mapping[str, str]
 
 
-def search_passages(answer: AssistantMessage) -> SearchPassages:
-    """One answer only. Later turns must never change the bytes of an earlier search."""
+def chain_passages(messages: Sequence[Message]) -> dict[int, SearchPassages]:
+    """Only a finished answer can enrich an earlier search, once, across its own client results.
+
+    Walk backwards so another user input, terminal response or broken chain always closes the scope.
+    Positions refer to the result before deferred calls are joined, not to globally unique call IDs.
+    """
+    by_position: dict[int, SearchPassages] = {}
+    final: AssistantMessage | None = None
+    results: list[str] = []
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        if isinstance(message, ToolResultMessage):
+            results.append(message.tool_call_id)
+            continue
+        if isinstance(message, AssistantMessage) and message.stop_reason == "stop":
+            final = message if any(isinstance(b, TextBlock) and b.citations for b in message.content) else None
+        elif (final is not None and isinstance(message, AssistantMessage) and message.stop_reason == "tool_use"
+              and results and sorted(results) == sorted(call.id for call in message.tool_calls)):
+            if message.hosted_summary is not None:
+                by_position[index] = search_passages(message, final)
+        else:
+            final = None
+        results.clear()
+    return by_position
+
+
+def search_passages(answer: AssistantMessage, final: AssistantMessage | None = None) -> SearchPassages:
+    """Distinct passages in citation order from the result response and its closing answer."""
     passages: dict[str, dict[str, None]] = {}
-    for block in answer.content:
+    for block in answer.content + (final.content if final else ()):
         if isinstance(block, TextBlock):
             for item in block.citations or ():
-                if item.cited_text and item.cited_text.strip():
-                    passages.setdefault(item.url, {})[item.cited_text] = None
+                # Keep page text on its own snippet line, as in the search proxy.
+                passage = " ".join((item.cited_text or "").split())
+                if passage:
+                    passages.setdefault(item.url, {})[passage] = None
     return {url: " … ".join(texts) for url, texts in passages.items()}
 
 
@@ -574,6 +604,7 @@ def portable_hosted(
     *,
     in_flight: bool,
     interrupted: str,
+    passages: SearchPassages | None = None,
     deferred: Mapping[str, SearchPassages] | None = None,
     omit_pending: bool = False,
     speaks_by_send: bool = False,
@@ -597,7 +628,8 @@ def portable_hosted(
     summary = message.hosted_summary
     owner = next((block for block in blocks if block.record.status != "pending"), None)
     plan: dict[int, PortableHosted] = {}
-    passages = search_passages(message) if blocks else {}
+    if passages is None:
+        passages = search_passages(message) if blocks else {}
     in_place = in_flight
     for block in message.content:
         if not isinstance(block, HostedToolBlock):
@@ -620,12 +652,15 @@ def portable_hosted(
     return plan
 
 
-def portable_sizes(message: AssistantMessage, *, interrupted: str, measure: Callable[[str], float]) -> dict[int, float]:
+def portable_sizes(
+    message: AssistantMessage, *, interrupted: str, measure: Callable[[str], float], passages: SearchPassages | None = None,
+) -> dict[int, float]:
     """Cost of each hosted call by block identity: the larger of its two portable forms, measured like native text."""
 
     sizes: dict[int, float] = {}
     for in_flight in (False, True):
-        for key, unit in portable_hosted(message, in_flight=in_flight, interrupted=interrupted).items():
+        plan = portable_hosted(message, in_flight=in_flight, interrupted=interrupted, passages=passages)
+        for key, unit in plan.items():
             arguments = json.dumps(dict(unit.arguments), ensure_ascii=False, separators=(",", ":")) if unit.kind == "call" else ""
             sizes[key] = max(sizes.get(key, 0), measure(unit.name + arguments + unit.text))
     return sizes

@@ -644,11 +644,13 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
   no other origin can read; OpenAI and xAI never return it. The target sees queries, titles, URLs and snippets.
 - **Portable search evidence.** For a completed `web_search` with sources but no snippets, both portable forms
   put distinct nonblank `cited_text` passages under exact matching URLs in citation order and say whether any
-  were kept. The response containing the result owns the passages, including for deferred calls. Never look in
-  another answer, infer a passage from offsets, or add an unmatched source. Existing snippets, empty results,
-  failures and pending calls are unchanged. No stored row changes. A cached older portable rendering diverges
-  at the first affected result once per otherwise stable prefix; later requests derive the same bytes from the
-  retained response, independent of newer turns, compaction or fork.
+  were kept. Collapse whitespace to keep each snippet on one line. Use the response containing the result
+  (including a deferred completion) and the final answer reached through its chain of matching client results.
+  Never cross a user input or another answer, infer a passage from offsets, or add an unmatched source.
+  Existing snippets, empty results, failures and pending calls are unchanged. No stored row changes. A cached
+  older portable rendering diverges at the first affected result once per otherwise stable prefix. A search
+  already portable within a running turn can gain passages once when that answer finishes, not at each step.
+  Retained records then render identically across newer turns, reload, compaction and fork.
 - **The served-hop report carries `source`** (Model Hub contract v12), which tags `native.source_id`, authorizes
   replay, and pins in-flight continuations.
 

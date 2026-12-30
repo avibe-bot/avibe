@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from core.agent_core.hosted_continuations import effective_deferred_history, hosted_completions, pending_hosted, result_fragment
-from core.agent_core.ai.hosted import SearchPassages, portable_hosted, search_passages
+from core.agent_core.ai.hosted import SearchPassages, chain_passages, portable_hosted, search_passages
 from core.agent_core.ai.provider import ModelEndpoint, OpaquePayload
 from core.agent_core.ai.wire_json import utf8
 from core.agent_core.messages import (
@@ -101,8 +101,9 @@ def transform_messages(
     messages = tuple(message for _, message in effective)
     # The response the request continues within its turn keeps its hosted calls in place, verbatim or as text (§4.4);
     # every earlier one goes back verbatim with replay evidence or as a synthetic call and result (§5).
+    passages = chain_passages(messages)
     messages, portable_pairs, parallel_groups, continuing_pairs = _complete_hosted_history(
-        messages, live=live, endpoint=endpoint, target=target, protocol=target_protocol
+        messages, passages=passages, live=live, endpoint=endpoint, target=target, protocol=target_protocol
     )
     id_map: dict[str, str] = {}
     used_tool_ids: set[str] = set()
@@ -175,7 +176,7 @@ def transform_messages(
             message,
             in_flight=in_flight,
             interrupted=SYNTHETIC_TOOL_RESULT,
-            deferred=parallel_groups.get(position),
+            passages=passages.get(position), deferred=parallel_groups.get(position),
             omit_pending=omit_group or _omit_refused_pending(
                 message, position, messages, endpoint, target_protocol, parallel_group=position in parallel_groups
             ),
@@ -288,7 +289,7 @@ def transform_messages(
 
 def _complete_hosted_history(
     messages: list[Message] | tuple[Message, ...], *, live: int | None, endpoint: ModelEndpoint | None,
-    target: Origin, protocol: str,
+    target: Origin, protocol: str, passages: dict[int, SearchPassages],
 ) -> tuple[tuple[Message, ...], set[int], dict[int, dict[str, SearchPassages]], set[int]]:
     """Join deferred records for eligibility/portable replay, not for native wire ordering (C-1).
 
@@ -332,7 +333,6 @@ def _complete_hosted_history(
             break
         blocked = expanded
     parallel: dict[int, dict[str, SearchPassages]] = {}
-    passages: dict[int, SearchPassages] = {}
     for pair in pairs:
         if pair.use_position not in blocked:
             continue
