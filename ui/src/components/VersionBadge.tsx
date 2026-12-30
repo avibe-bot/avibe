@@ -31,7 +31,15 @@ import type { PanelModels, UpdatePanelActions } from './update/UpdatePanel';
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import type { UpdatePanelModel } from './update/updatePanelModel';
-import { activeSelfUpdateBlock, installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled, selfUpdateBlockFromUpgradeResult } from './update/versions';
+import {
+  activeSelfUpdateBlock,
+  installRunning,
+  keepCheckedOffer,
+  normalizeVersion,
+  pythonRequirementFromUpgradeResult,
+  remoteRequestSettled,
+  selfUpdateBlockFromUpgradeResult,
+} from './update/versions';
 import { useAcceptedInstall } from './update/useAcceptedInstall';
 import {
   FOLLOW_LIMIT_MS,
@@ -120,6 +128,10 @@ export const VersionBadge: React.FC<{
   const [versionRead, setVersionInfo] = React.useState<VersionInfo | null>(null);
   // A standalone Runtime's offer from the user's own check, which may be a silent release unprompted reads leave out.
   const [checkedOffer, setCheckedOffer] = React.useState<VersionInfo | null>(null);
+  const checkedOfferRef = React.useRef<VersionInfo | null>(null);
+  React.useEffect(() => {
+    checkedOfferRef.current = checkedOffer;
+  }, [checkedOffer]);
   const versionInfo = React.useMemo(
     () => versionRead && keepCheckedOffer(versionRead, checkedOffer),
     [versionRead, checkedOffer],
@@ -154,6 +166,7 @@ export const VersionBadge: React.FC<{
   const [upgradeResult, setUpgradeResult] = React.useState<UpgradeResult | null>(null);
   // The version an install was asked for, so its result never names a later offer.
   const [upgradeTarget, setUpgradeTarget] = React.useState<string | null>(null);
+  const upgradeTargetRef = React.useRef<string | null>(null);
   const [versionLoadFailed, setVersionLoadFailed] = React.useState(false);
   const [remoteRequesting, setRemoteRequesting] = React.useState(false);
   const [remoteRequestError, setRemoteRequestError] = React.useState<string | null>(null);
@@ -298,7 +311,25 @@ export const VersionBadge: React.FC<{
     }
     setUpgradeResult((previous) => {
       if (activeSelfUpdateBlock(info)) return null;
-      if (!previous || !('upgrade_result' in previous)) return previous;
+      if (!previous) return previous;
+      if (pythonRequirementFromUpgradeResult(previous)) {
+        const effective = keepCheckedOffer(info, checkedOfferRef.current);
+        const nextLatest = effective.latest ? normalizeVersion(effective.latest) : null;
+        const prevTarget = upgradeTargetRef.current ? normalizeVersion(upgradeTargetRef.current) : null;
+        const prevRunning = 'upgrade_result' in previous && previous.upgrade_result?.running_version
+          ? normalizeVersion(previous.upgrade_result.running_version)
+          : null;
+        if (
+          !effective.has_update
+          || !nextLatest
+          || (prevTarget !== null && nextLatest !== prevTarget)
+          || (prevRunning !== null && normalizeVersion(effective.current) !== prevRunning)
+        ) {
+          return null;
+        }
+        return previous;
+      }
+      if (!('upgrade_result' in previous)) return previous;
       const local = previous.upgrade_result;
       if (local?.state !== 'installed_restart_blocked') return previous;
       if (info.upgrade_result?.state === 'installed_and_running') return null;
@@ -525,7 +556,10 @@ export const VersionBadge: React.FC<{
       const checked = fresh && !nativeActions && standaloneManager
         ? await api.requestUpdateControl('check').then((result) => (result.ok ? result.snapshot : undefined))
         : undefined;
-      if (checked) setCheckedOffer(checked);
+      if (checked) {
+        checkedOfferRef.current = checked;
+        setCheckedOffer(checked);
+      }
       const rereadVersion = fresh || Boolean(shellActions);
       const info = checked ?? await api.getVersion(rereadVersion ? { cache: false } : undefined);
       applyVersionRead(info);
@@ -681,6 +715,7 @@ export const VersionBadge: React.FC<{
       setUpgradeResult(null);
       const startedFrom = versionInfo.current;
       const target = versionInfo?.latest ?? undefined;
+      upgradeTargetRef.current = target ?? null;
       setUpgradeTarget(target ?? null);
       let onItsWay = false;
       try {
@@ -739,6 +774,7 @@ export const VersionBadge: React.FC<{
               lastAnswerAt = Date.now();
               applyVersionRead(fresh);
               if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
+                upgradeTargetRef.current = fresh.current;
                 setUpgradeTarget(fresh.current);
                 setUpgradeResult({ ok: true, message: '', output: null, restarting: false });
                 reportNativePageReloadReason('upgrade_reload');
@@ -1095,6 +1131,7 @@ export const VersionBadge: React.FC<{
             ok: upgradeResult.ok,
             target: upgradeTarget,
             outcome: 'upgrade_result' in upgradeResult ? upgradeResult.upgrade_result ?? null : null,
+            pythonRequirement: pythonRequirementFromUpgradeResult(upgradeResult),
           },
           prereleases: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? prereleases : null,
           autoUpdate: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? autoUpdate : null,

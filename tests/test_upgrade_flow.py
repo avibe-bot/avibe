@@ -1709,6 +1709,32 @@ def test_do_upgrade_uses_upgrade_plan_env_and_restarts(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("stable", [True, False])
+def test_do_upgrade_reports_pip_python_requirement_without_restart(monkeypatch, stable):
+    monkeypatch.setattr("vibe.__version__", PACKAGE_UNDER_TEST)
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="package"))
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(api, "self_update_refusal", lambda: None)
+    monkeypatch.setattr(api, "get_running_vibe_path", lambda: "/custom/bin/vibe")
+    monkeypatch.setattr(api, "_runtime_process_was_running", lambda: True)
+    monkeypatch.setattr(api, "restart_is_pending", lambda: False)
+    monkeypatch.setattr(api, "build_upgrade_plan", lambda **_: UpgradePlan(["python", "-m", "pip"], {}, "pip"))
+    monkeypatch.setattr(api, "schedule_restart", lambda **_: pytest.fail("an incompatible update must not restart"))
+
+    def refuse(*args, **kwargs):
+        raise vibe_upgrade.UpgradePythonError("3.10", "3.12", stable=stable)
+
+    monkeypatch.setattr(api, "execute_upgrade_plan", refuse)
+    result = api.do_upgrade(target_version="3.3.1" if stable else "3.3.1rc1")
+    assert result["ok"] is False and result["restarting"] is False
+    assert result["upgrade_result"]["state"] == "install_failed"
+    assert result["install_failure"] == "python_version" and result["output"] is None
+    assert result["python_requirement"] == {
+        "current": "3.10", "minimum": "3.12",
+        "installer": ("powershell" if os.name == "nt" else "posix") if stable else None,
+    }
+
+
 def test_do_upgrade_rejects_desktop_managed_runtime(monkeypatch):
     monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "true")
     monkeypatch.setattr(api.V2Config, "load", lambda: SimpleNamespace(language="en"))

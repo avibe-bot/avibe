@@ -9941,6 +9941,12 @@
       "setting": {
         "title": "设置没有更改成功",
         "detail": "运行 Avibe 的电脑没有接受这次更改，可以重试。"
+      },
+      "pythonVersion": {
+        "reasonOnly": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。",
+        "posix": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开终端，运行：",
+        "powershell": "新版本要用 Python {{minimum}} 或以上，这里的 Avibe 用的是 {{current}}，所以没有更新。现在这一版照常能用。想更新的话，在运行 Avibe 的电脑上打开 PowerShell，运行：",
+        "venvHint": "如果你在虚拟环境里，先退出它。"
       }
     },
     "action": {

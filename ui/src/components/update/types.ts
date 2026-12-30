@@ -71,6 +71,14 @@ export type UpgradeOutcome = {
   running_version: string | null;
 };
 
+export type PythonRequirementInstaller = 'posix' | 'powershell';
+
+export type PythonRequirement = {
+  current: string;
+  minimum: string;
+  installer: PythonRequirementInstaller | null;
+};
+
 /** What `/api/version` reports (vibe/api.py `get_version_info`). */
 export type UpdateSnapshot = {
   current: string;

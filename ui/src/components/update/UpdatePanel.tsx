@@ -9,15 +9,15 @@
 // separately, so the panel has a section for each (`UpdateSubjectsPanel`): the
 // instance under its own name, then this computer's desktop app. No version is
 // shown without saying whose it is. ui/design: update/instance-and-app
-import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, ArrowUpCircle, Check, ChevronDown, Download, ExternalLink, Info, RefreshCw, TriangleAlert, WifiOff, X } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { AlertCircle, ArrowUpCircle, Check, ChevronDown, Copy as CopyIcon, Download, ExternalLink, Info, RefreshCw, TriangleAlert, WifiOff, X } from 'lucide-react';
+import { cn, copyTextToClipboard } from '@/lib/utils';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { Button } from '../ui/button';
 import { badgeVariants } from '../ui/badge-variants';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
-import { isPrereleaseVersion, releaseNotesUrl } from './versions';
+import { isPrereleaseVersion, OFFICIAL_STABLE_INSTALL_COMMANDS, releaseNotesUrl } from './versions';
 import * as panelModels from './updatePanelModel';
 import type { UpdatePanelModel, UpdatePanelStatus, UpdateSubject } from './updatePanelModel';
 
@@ -160,6 +160,15 @@ function useStatusCopy(
     case 'self-update-blocked':
       // ui/design: update/panel/windows-pip-self-update
       return { tone: 'neutral', title: status.message, plain: true };
+    case 'python-version-required': {
+      const { current, minimum, installer } = status.requirement;
+      const key = installer === 'posix'
+        ? 'update.failure.pythonVersion.posix'
+        : installer === 'powershell'
+          ? 'update.failure.pythonVersion.powershell'
+          : 'update.failure.pythonVersion.reasonOnly';
+      return { tone: 'warning', title: t(key, { current, minimum }), plain: true };
+    }
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
     case 'rolled-back':
@@ -255,8 +264,65 @@ function CheckedAt({ model }: { model: UpdatePanelModel }) {
 
 const ASCII_URL_SPLIT = /(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)/g;
 const TRAILING_URL_PUNCTUATION = /[.,;)]+$/;
+const COPY_CONFIRMATION_MS = 1600;
+
+function InstallCommandBox({ command }: { command: string }) {
+  const { t } = useTranslation();
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const mountedRef = useRef(true);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleCopy = () => {
+    void copyTextToClipboard(command).then((ok) => {
+      if (!mountedRef.current) return;
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      if (!ok) {
+        setCopyState('failed');
+        return;
+      }
+      setCopyState('copied');
+      timerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setCopyState('idle');
+      }, COPY_CONFIRMATION_MS);
+    });
+  };
+
+  return (
+    <div className="space-y-1.5 rounded-md border border-edge bg-background px-2.5 py-2">
+      <code className="block select-all break-all font-mono text-xs leading-5 text-foreground">
+        {command}
+      </code>
+      <div className="flex items-center justify-end gap-2">
+        {copyState === 'failed' && (
+          <span className="min-w-0 flex-1 text-xs text-destructive-ink">{t('common.copyFailed')}</span>
+        )}
+        <Button
+          type="button"
+          variant="secondary"
+          size="xs"
+          className={cn(copyState === 'copied' && 'text-mint-ink')}
+          onClick={handleCopy}
+        >
+          {copyState === 'copied' ? <Check aria-hidden="true" /> : <CopyIcon aria-hidden="true" />}
+          {t(copyState === 'copied' ? 'common.copied' : 'common.copy')}
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: Copy | null }) {
+  const { t } = useTranslation();
+  const pythonCommand = status?.kind === 'python-version-required' && status.requirement.installer
+    ? OFFICIAL_STABLE_INSTALL_COMMANDS[status.requirement.installer]
+    : null;
   const renderPlainText = (text: string): ReactNode => text.split(ASCII_URL_SPLIT).map((part, index) => {
     if (index % 2 === 0) return part;
     const trailingMatch = TRAILING_URL_PUNCTUATION.exec(part);
@@ -286,18 +352,24 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
 
   return (
     <>
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], (status?.kind === 'auto-update-paused' || status?.kind === 'database-migrating') && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' || status?.kind === 'python-version-required' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], (status?.kind === 'auto-update-paused' || status?.kind === 'database-migrating') && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
         {copy.spin ? <RefreshCw size={16} className={cn('mt-0.5 shrink-0 animate-spin', status?.kind === 'database-migrating' && 'text-foreground')} />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />
             : copy.tone === 'warning' ? <TriangleAlert size={16} className="mt-0.5 shrink-0 text-gold-ink" />
               : copy.tone === 'neutral' ? <Info size={16} className="mt-0.5 shrink-0" />
                 : <AlertCircle size={16} className="mt-0.5 shrink-0" />}
-        <div className="min-w-0 space-y-0.5">
+        <div className={cn('min-w-0', pythonCommand ? 'flex-1 space-y-2' : 'space-y-0.5')}>
           <p className={copy.plain ? 'select-text break-words font-normal leading-5 text-foreground' : cn('font-medium', status?.kind === 'database-migrating' && 'text-foreground')}>
             {copy.plain ? renderPlainText(copy.title) : copy.title}
           </p>
           {copy.detail && <p className={cn('text-xs', status?.kind === 'database-migrating' ? 'text-foreground/90' : 'opacity-90')}>{copy.detail}</p>}
+          {pythonCommand && (
+            <>
+              <InstallCommandBox key={pythonCommand} command={pythonCommand} />
+              <p className="text-xs leading-5 text-muted">{t('update.failure.pythonVersion.venvHint')}</p>
+            </>
+          )}
         </div>
       </div>}
       {status?.kind === 'downloading' && status.progress !== null && (

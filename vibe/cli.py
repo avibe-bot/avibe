@@ -15693,6 +15693,7 @@ def cmd_upgrade():
     from vibe.restart_supervisor import schedule_restart
     from vibe.upgrade import (
         UPGRADE_INSTALL_TIMEOUT_SECONDS,
+        UpgradePythonError,
         UpgradeSpaceError,
         package_space_detail,
         _candidate_python,
@@ -15904,6 +15905,9 @@ def cmd_upgrade():
             print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
+    except UpgradePythonError as exc:
+        print(str(exc))
+        return 1
     except UpgradeSpaceError as exc:
         print(package_space_detail(exc.required_bytes, exc.available_bytes, exc.path))
         if exc.cache_hint_eligible:
