@@ -1,0 +1,470 @@
+"""A local HTTP stand-in behind the real signed device, managed child and Unix peer."""
+from __future__ import annotations
+
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+from hashlib import sha256
+import os
+import time
+from types import SimpleNamespace
+
+import aiohttp
+from aiohttp import web
+import pytest
+
+from config import paths
+from config.v2_config import V2Config
+from core.bots import BotService
+from core.control_requests import new_request
+from core.handlers import device_prompt_cache as cache
+from core.handlers.device_voice import VoiceUpstreamFailure, cloud_audio, handle_device_voice
+from tests.test_device_host_compatibility import _capture, _drain, _durable_rows, _host_observer, _pair, _pending_window, _wake
+from tests.test_device_idle_link_e2e import (
+    MULTI, NOTICE, await_commit, begin_work, clocked, expect_badge, expect_notification, idle_hello,
+    no_wire, playback, ready, use_result,
+)
+from tests.test_device_session_receipts import receipt_owner  # noqa: F401
+from tests.test_device_session_e2e import (  # noqa: F401 - managed fixture dependencies
+    _until, device_codec, device_home, device_runtime, published, voice_codec,
+)
+from tests.test_device_voice import audio, site
+from vibe import voicebox_settings
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")]
+HEADER = "X-Avibe-Speech-Config"
+FIRST = "v1:" + "a" * 64
+SECOND = "v1:" + "b" * 64
+
+
+@pytest.fixture
+async def cloud(device_runtime, monkeypatch):
+    runtime = device_runtime
+    fake = SimpleNamespace(requests=[], digest=FIRST, text="", delay=0, override=None, syntheses=0,
+                           instance_id="fixture-instance", device_secret="fixture-secret")
+
+    async def transcribe(request):
+        assert await request.read()
+        return web.json_response({"text": fake.text})
+
+    async def speech(request):
+        assert request.headers["X-Vibe-Instance-Id"] == fake.instance_id
+        assert request.headers["X-Vibe-Device-Secret"] == fake.device_secret
+        assert "Authorization" not in request.headers
+        body = await request.json()
+        sent = request.headers.getall(HEADER, [])
+        fake.requests.append((body, sent))
+        if fake.override:
+            return fake.override(body, sent)
+        if sent == [fake.digest]:
+            return web.Response(status=204, headers={HEADER: fake.digest})
+        fake.syntheses += 1
+        await asyncio.sleep(fake.delay)
+        return web.Response(body=audio(silent=fake.digest == SECOND), content_type="audio/wav",
+                            headers={HEADER: fake.digest} if fake.digest else {})
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", transcribe)
+    app.router.add_post("/v1/audio/speech", speech)
+    runner, port = await site(app)
+    fake.base_url = f"http://127.0.0.1:{port}"
+    monkeypatch.setattr("core.handlers.device_voice.cloud_audio", cloud_audio)
+    monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: fake)
+    runtime.controller.config.audio_asr.enabled = True
+    fake.observed = _host_observer(monkeypatch)
+    fake.cache = paths.get_state_dir() / "device-prompt-cache/v1"
+    assert fake.cache.is_relative_to(runtime.home)
+    try:
+        async with aiohttp.ClientSession(trust_env=False) as client:
+            board, base, pin = await _pair(client, voicebox_settings.state_dir())
+            fake.connect = lambda: client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin)
+            yield fake
+    finally:
+        await runner.cleanup()
+
+
+async def speak(cloud, runtime, *, fail=False):
+    async with cloud.connect() as ws:
+        await _wake(ws)
+        started = time.monotonic()
+        await _capture(ws)
+        if fail:
+            assert (await ws.receive(timeout=8)).type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        else:
+            await _drain(ws)
+        elapsed = time.monotonic() - started
+    await _until(lambda: not runtime.controller.device_sessions.conversations, "managed peer closed")
+    return elapsed
+
+
+async def test_fixed_prompt_one_post_per_turn_and_current_voice(cloud, device_runtime):
+    runtime = device_runtime
+    cloud.delay = .25
+    cold = await speak(cloud, runtime)
+    warm = await speak(cloud, runtime)
+    assert [sent for _, sent in cloud.requests] == [[], [FIRST]]
+    assert cloud.syntheses == 1
+    assert cloud.requests[0][0] == cloud.requests[1][0]
+    assert not _durable_rows(runtime)[1]
+    assert len([1 for _, args, _, _ in cloud.observed["calls"] if args.get("phase") == "drained"]) == 2
+    print(f"Synthetic 250 ms synthesis, capture through matched drain: cold={cold:.3f}s warm={warm:.3f}s")
+    cloud.digest = SECOND
+    await speak(cloud, runtime)
+    await speak(cloud, runtime)
+    assert [sent for _, sent in cloud.requests[-2:]] == [[FIRST], [SECOND]]
+    assert cloud.syntheses == 2
+    rendered = [payload["audio"] for _, args, _, payload in cloud.observed["calls"] if args["action"] == "speech"]
+    assert [base64.b64decode(wav) for wav in rendered] == [audio()] * 2 + [audio(silent=True)] * 2
+    with BotService() as service:
+        service.update_bot("main", voice="xunanchuan_v3.1")
+    await speak(cloud, runtime)
+    assert cloud.requests[-1][1] == [] and cloud.requests[-1][0]["voice"] == "xunanchuan_v3.1"
+    runtime.controller.config.language = "zh"
+    await speak(cloud, runtime)
+    assert cloud.requests[-1][1] == []
+    cloud.instance_id = "different-instance"
+    await speak(cloud, runtime)
+    assert cloud.requests[-1][1] == []
+    assert all(b"fixture-secret" not in path.read_bytes() for path in cloud.cache.iterdir())
+
+
+@pytest.mark.parametrize("body", [MULTI, NOTICE])
+async def test_idle_notice_versus_identical_result(cloud, device_runtime, monkeypatch, body):
+    runtime = device_runtime
+    cloud.text = "Check the files."
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=15)
+    use_result(runtime, body)
+    async with cloud.connect() as ws:
+        sid = await idle_hello(ws)
+        rid, end = await begin_work(ws, sid, runtime)
+        await await_commit(runtime, clock, completed)
+        await ws.send_json(end)
+        await expect_badge(ws, sid, 1)
+        offer = await expect_notification(ws, sid)
+        await ready(ws, offer)
+        await playback(ws, notify_id=offer["notify_id"])
+        if body == MULTI:
+            await no_wire(ws)
+        else:
+            await expect_badge(ws, sid, 0)
+        assert bool(_pending_window(runtime)["requests"][rid]["settled"]) == (body == NOTICE)
+    assert [request["text"] for request, _ in cloud.requests] == ["I'll ask Vibey to handle it.", NOTICE]
+    assert len(list(cloud.cache.iterdir())) == (2 if body == MULTI else 1)
+    assert len(_durable_rows(runtime)[1]) == 1
+    assert ["prompt_ref" in args for _, args, _, _ in cloud.observed["calls"] if args["action"] == "speech"] == [
+        True, body == MULTI,
+    ]
+
+
+@asynccontextmanager
+async def provider(handler):
+    paths.get_state_dir().mkdir(parents=True, exist_ok=True)
+    app = web.Application()
+    app.router.add_post("/v1/audio/speech", handler)
+    runner, port = await site(app)
+    try:
+        yield SimpleNamespace(base_url=f"http://127.0.0.1:{port}", instance_id="test", device_secret="test")
+    finally:
+        await runner.cleanup()
+
+
+async def synth(runtime, *, key="a" * 64):
+    result = await cloud_audio(V2Config.default(), "speech", "Fixed.", voice="voice", prompt_key=key, runtime=runtime)
+    return base64.b64decode(result["audio"])
+
+
+@pytest.mark.parametrize("headers", [[], [(HEADER, FIRST), (HEADER, FIRST)], [(HEADER, FIRST + "x")],
+                                      [(HEADER, "v1:" + "A" * 64)], [(HEADER, FIRST + "," + FIRST)]])
+async def test_old_or_invalid_200_speaks_without_caching(headers):
+    sent = []
+
+    async def reply(request):
+        sent.append(request.headers.get(HEADER))
+        return web.Response(body=audio(), content_type="audio/wav", headers=headers)
+
+    async with provider(reply) as runtime:
+        assert await synth(runtime) == await synth(runtime) == audio()
+    assert sent == [None, None]
+    assert not list((paths.get_state_dir() / "device-prompt-cache/v1").iterdir())
+
+
+@pytest.mark.parametrize("status,headers", [
+    (204, []), (204, [(HEADER, SECOND)]), (204, [(HEADER, FIRST), (HEADER, FIRST)]),
+    (401, [(HEADER, FIRST)]), (409, [(HEADER, FIRST)]), (429, [(HEADER, FIRST)]), (503, [(HEADER, FIRST)]),
+])
+async def test_only_a_current_exact_echo_authorizes_reuse(status, headers):
+    sent = []
+
+    async def reply(request):
+        sent.append(request.headers.get(HEADER))
+        return web.Response(status=status, headers=headers)
+
+    async with provider(reply) as runtime:
+        await cache.save("a" * 64, FIRST, audio())
+        with pytest.raises(VoiceUpstreamFailure) as failure:
+            await synth(runtime)
+        assert failure.value.detail == status
+    assert sent == [FIRST]
+
+
+async def test_unsolicited_204_and_422_retry_never_promote_a_fallback():
+    requests = []
+
+    async def reply(request):
+        body = await request.json()
+        requests.append((body, request.headers.get(HEADER)))
+        if len(requests) == 1:
+            return web.Response(status=204, headers={HEADER: FIRST})
+        if "voice" in body:
+            return web.Response(status=422)
+        return web.Response(body=audio(silent=True), content_type="audio/wav", headers={HEADER: SECOND})
+
+    async with provider(reply) as runtime:
+        with pytest.raises(VoiceUpstreamFailure):
+            await synth(runtime)
+        await cache.save("a" * 64, FIRST, audio())
+        assert await synth(runtime) == audio(silent=True)
+        assert await cache.load("a" * 64) == (FIRST, audio())
+    assert requests == [({"text": "Fixed.", "voice": "voice"}, None),
+                        ({"text": "Fixed.", "voice": "voice"}, FIRST), ({"text": "Fixed."}, None)]
+
+
+async def test_damaged_records_never_send_a_validator_and_repair_on_success():
+    sent = []
+
+    async def reply(request):
+        sent.append(request.headers.get(HEADER))
+        if sent[-1]:
+            return web.Response(status=204, headers={HEADER: FIRST})
+        return web.Response(body=audio(), content_type="audio/wav", headers={HEADER: FIRST})
+
+    key = "a" * 64
+    path = paths.get_state_dir() / "device-prompt-cache/v1" / key
+    async with provider(reply) as runtime:
+        await synth(runtime)
+        record = path.read_bytes()
+        invalid_wav = FIRST.encode() + b"not a WAV"
+        for corrupt in (record[:-1], record[:-1] + bytes([record[-1] ^ 1]),
+                        sha256(key.encode() + invalid_wav).digest() + invalid_wav):
+            path.write_bytes(corrupt)
+            assert await synth(runtime) == audio()
+            assert path.read_bytes() == record
+        assert await synth(runtime) == audio()
+    assert sent == [None] * 4 + [FIRST]
+
+
+@pytest.mark.parametrize("linked", ["parent", "entry", "hardlink"])
+async def test_untrusted_filesystem_is_a_miss_without_touching_the_target(tmp_path, linked):
+    root = paths.get_state_dir() / "device-prompt-cache"
+    assert root.is_relative_to(tmp_path)
+    root.parent.mkdir(exist_ok=True, parents=True)
+    target = tmp_path / "outside"
+    if linked == "parent":
+        target.mkdir()
+        root.symlink_to(target)
+    else:
+        target.write_bytes(b"outside")
+        (root / "v1").mkdir(mode=0o700, parents=True)
+        root.chmod(0o700)
+        entry = root / "v1" / ("a" * 64)
+        if linked == "entry":
+            entry.symlink_to(target)
+        else:
+            os.link(target, entry)
+
+    async def reply(request):
+        assert HEADER not in request.headers
+        return web.Response(body=audio(), content_type="audio/wav", headers={HEADER: FIRST})
+
+    async with provider(reply) as runtime:
+        assert await synth(runtime) == audio()
+    if linked == "parent":
+        assert not list(target.iterdir())
+    else:
+        assert target.read_bytes() == b"outside"
+
+
+async def test_concurrent_writers_keep_both_limits_and_private_records(monkeypatch):
+    root = paths.get_state_dir() / "device-prompt-cache/v1"
+    paths.get_state_dir().mkdir(parents=True, exist_ok=True)
+    wav = audio()
+    for count_limit, byte_limit in [(4, 1_000_000), (32, 2 * (len(wav) + 99))]:
+        monkeypatch.setattr(cache, "MAX_ENTRIES", count_limit)
+        monkeypatch.setattr(cache, "MAX_BYTES", byte_limit)
+        await asyncio.gather(*(cache.save(f"{i:064x}", FIRST, wav) for i in range(12)))
+        files = list(root.iterdir())
+        assert len(files) == min(count_limit, byte_limit // (len(wav) + 99))
+        assert sum(item.stat().st_size for item in files) <= byte_limit
+        assert all(item.stat().st_mode & 0o777 == 0o600 for item in files)
+        for item in files:
+            assert await cache.load(item.name) == (FIRST, wav)
+    assert root.stat().st_mode & 0o777 == 0o700
+
+
+async def test_cancelled_validation_never_plays_the_old_wav():
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def reply(request):
+        assert request.headers.get(HEADER) == FIRST
+        entered.set()
+        await release.wait()
+        return web.Response(status=204, headers={HEADER: FIRST})
+
+    async with provider(reply) as runtime:
+        await cache.save("a" * 64, FIRST, audio())
+        task = asyncio.create_task(synth(runtime))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+
+
+async def test_reference_is_owned_by_the_current_envelope_and_display_name(receipt_owner, monkeypatch):
+    h = receipt_owner
+    sent = []
+
+    async def reply(request):
+        sent.append((await request.json(), request.headers.get(HEADER)))
+        return web.Response(body=audio(), content_type="audio/wav", headers={HEADER: FIRST})
+
+    async with provider(reply) as runtime:
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: runtime)
+        await h.answer("Check the files.")
+        event = h.events[0]
+        ref, text = event["prompt_ref"], event["text"]
+        with pytest.raises(ValueError, match="speech_withheld"):
+            await h.owner.prompt_speech(h.peer, ref, text + " ")
+        await h.owner.prompt_speech(h.peer, ref, text)
+        with BotService() as service:
+            service.update_bot("main", display_name="New name")
+        with pytest.raises(ValueError, match="speech_withheld"):
+            await h.drain()
+        assert h.conversation.envelope is None
+        await h.owner.close(h.peer, h.conversation.id)
+        await h.open()
+        await h.answer("Check the other files.")
+        with pytest.raises(ValueError, match="speech_withheld"):
+            await h.owner.prompt_speech(h.peer, ref, text)
+        await h.owner.prompt_speech(h.peer, h.events[0]["prompt_ref"], h.speech[0])
+        assert [body["text"] for body, _ in sent] == [text, "I'll ask New name to handle it."]
+        assert [value for _, value in sent] == [None, None]
+
+
+async def test_revoked_or_mismatched_hit_never_reaches_the_board(cloud, device_runtime):
+    runtime = device_runtime
+    await speak(cloud, runtime)
+    for status, digest in [(401, FIRST), (204, SECOND), (429, FIRST), (503, FIRST)]:
+        cloud.override = lambda body, sent: web.Response(status=status, headers={HEADER: digest})
+        await speak(cloud, runtime, fail=True)
+    assert [sent for _, sent in cloud.requests] == [[], [FIRST], [FIRST], [FIRST], [FIRST]]
+    assert [args["phase"] for _, args, _, _ in cloud.observed["calls"] if args["action"] == "playback"] == [
+        "started", "drained",
+    ]
+    assert not _durable_rows(runtime)[1]
+
+
+async def test_voice_change_after_cloud_confirmation_refuses_prepared_audio(cloud, device_runtime, monkeypatch):
+    runtime = device_runtime
+    await speak(cloud, runtime)
+    owner = runtime.controller.device_sessions
+    original = owner.playback
+
+    async def change_before_playback(*args, **kwargs):
+        if kwargs.get("phase") == "started":
+            with BotService() as bots:
+                bots.update_bot("main", voice="xunanchuan_v3.1")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, "playback", change_before_playback)
+    await speak(cloud, runtime, fail=True)
+    assert cloud.requests[-1][1] == [FIRST]
+    assert [payload.get("reason") for _, args, _, payload in cloud.observed["calls"]
+            if args["action"] == "playback"] == [None, None, "speech_withheld"]
+
+
+async def test_old_listener_synthesizes_even_when_the_host_has_a_fixed_prompt(receipt_owner, monkeypatch):
+    h = receipt_owner
+    sent = []
+
+    async def reply(request):
+        sent.append(request.headers.get(HEADER))
+        return web.Response(body=audio(), content_type="audio/wav", headers={HEADER: FIRST})
+
+    async with provider(reply) as runtime:
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: runtime)
+        await h.answer("Check the files.")
+        await h.owner.prompt_speech(h.peer, h.events[0]["prompt_ref"], h.speech[0])
+        request = new_request("device.voice", {"action": "speech", "text": h.speech[0]})
+        payload = (await handle_device_voice(h.controller, request, peer=h.peer))["payload"]
+        assert payload["ok"] and base64.b64decode(payload["audio"]) == audio()
+        assert sent == [None, None]
+
+
+async def test_malformed_204_with_a_body_is_not_a_hit():
+    async def reply(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(f"HTTP/1.1 204 No Content\r\n{HEADER}: {FIRST}\r\nContent-Length: 3\r\n\r\nbad".encode())
+        await writer.drain()
+        writer.close()
+
+    paths.get_state_dir().mkdir(parents=True, exist_ok=True)
+    await cache.save("a" * 64, FIRST, audio())
+    server = await asyncio.start_server(reply, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        runtime = SimpleNamespace(base_url=f"http://127.0.0.1:{port}", instance_id="test", device_secret="test")
+        with pytest.raises(VoiceUpstreamFailure):
+            await synth(runtime)
+
+
+async def test_unpair_during_validation_cannot_release_or_reuse_the_previous_binding(receipt_owner, monkeypatch):
+    h = receipt_owner
+    sent = []
+
+    async def reply(request):
+        sent.append(request.headers.get(HEADER))
+        if sent[-1]:
+            await asyncio.to_thread(h.store.unpair, h.bound["binding_id"])
+            return web.Response(status=204, headers={HEADER: FIRST})
+        return web.Response(body=audio(), content_type="audio/wav", headers={HEADER: FIRST})
+
+    async with provider(reply) as runtime:
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: runtime)
+        for turn in range(3):
+            await h.answer("Check the files.")
+            ref = h.events[0]["prompt_ref"]
+            if turn == 1:
+                with pytest.raises(ValueError, match="device_session_unavailable"):
+                    await h.owner.prompt_speech(h.peer, ref, h.speech[0])
+                await h.owner.close(h.peer, h.conversation.id)
+                h.pair()
+                await h.open()
+            else:
+                await h.owner.prompt_speech(h.peer, ref, h.speech[0])
+                await h.drain()
+    assert sent == [None, FIRST, None]
+
+
+async def test_provider_timeout_cannot_promote_local_audio(monkeypatch):
+    release = asyncio.Event()
+    calls = []
+
+    async def reply(request):
+        calls.append(request.headers.get(HEADER))
+        await release.wait()
+        return web.Response(status=204, headers={HEADER: FIRST})
+
+    async with provider(reply) as runtime:
+        await cache.save("a" * 64, FIRST, audio())
+        timeout = aiohttp.ClientTimeout(total=.25)
+        monkeypatch.setattr("core.handlers.device_voice.aiohttp.ClientTimeout", lambda **_: timeout)
+        try:
+            with pytest.raises(VoiceUpstreamFailure) as failure:
+                await synth(runtime)
+            assert failure.value.detail == "timeout"
+        finally:
+            release.set()
+    assert calls == [FIRST]

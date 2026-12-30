@@ -595,7 +595,7 @@ class Conversation:
 
         async def prepare(until):
             async with async_timeouts.timeout_at(until):
-                response = await self.host.call("speech", text=offer["text"])
+                response = await self._synthesize_part(offer)
                 frames = self.codec.output_frames(base64.b64decode(response["audio"], validate=True), reset=True)
                 if not frames:
                     raise ValueError("invalid_audio")
@@ -918,6 +918,13 @@ class Conversation:
         key = name + "_ms"
         self.turn_log[key] = min(self.turn_log.get(key, elapsed), elapsed)
 
+    async def _synthesize_part(self, part):
+        # Only a managed host can issue a reference. Older peers send plain text.
+        fields = {"text": part["text"]}
+        if "prompt_ref" in part:
+            fields["prompt_ref"] = part["prompt_ref"]
+        return await self.host.call("speech", **fields)
+
     async def _session_answer_and_play(self, utterance, deadline, enter, log):
         """One bounded capture, one host-selected envelope, then validated drain.
 
@@ -964,7 +971,7 @@ class Conversation:
             async with async_timeouts.timeout(max(0.0, deadline - time.monotonic())):
                 for chunk in chunks:
                     try:
-                        response = await self.host.call("speech", text=chunk["text"])
+                        response = await self._synthesize_part(chunk)
                     except HostFailure as error:
                         if error.reason == "invalid_speech":
                             raise _PlaybackUnavailable("invalid_speech") from error

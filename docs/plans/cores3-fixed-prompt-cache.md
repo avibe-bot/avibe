@@ -1,0 +1,61 @@
+# Fixed CoreS3 prompts
+
+A repeated handoff or completion notice should skip synthesis without playing a
+previous voice after a change. The host owns the cache. There is no preload,
+Store or database change, new board message, or extra network probe.
+
+## Contract
+
+The managed Session owner marks only `sessionHandoff`, `sessionHandoffGeneric`,
+`sessionNotHeard`, `sessionCompletedNotice` and `sessionCompletedNoticeGeneric`.
+The only substitution is the bound partner's display name. Other replies,
+including local rules, controls and results that happen to say the same words,
+use ordinary synthesis. The owner sends a fresh `prompt_ref` with the sentence
+or notice. A completion notice resolves the current localized name under the
+binding, even if the language changed since handoff. The listener echoes it
+with `speech(text)` over private IPC. Absent references retain the old path.
+A reference is valid only for the current
+prepared single-part envelope, verified peer, binding and exact text. A new
+notice replacing a result has its own reference even when the request ID is
+reused. Recheck the local rendering and voice before using prepared audio.
+A changed local identity withdraws the preparation at the existing playback
+checks. Existing playback and receipt gates remain authoritative. There is no
+new first-frame grant for firmware or envelopes that did not have one.
+
+The host stores a bounded set of private files under
+`state/device-prompt-cache/v1`. A key covers the pairing, instance, backend,
+prompt, language, name, exact text and requested voice. The server's opaque
+validator binds the effective voice and configuration. No credentials or user
+input go to disk. Verify the key, record integrity and WAV before sending a
+validator. Treat broken records or unavailable storage as misses. Binding and
+pairing changes make prior entries ineligible; old files age out under the same
+limits. The directory is owner-only (0700), with 0600 records. Serialize updates
+under the directory lock and atomically replace a single file containing the
+validator, WAV and a key-bound checksum. Reject links, cap storage at 32 files
+and 8 MiB including temporary writes, and evict the oldest writes first. Disk
+work runs off the event loop with a short wait limit.
+
+Backend #664 (`877f8af49fdb54dfea0d1c30df39d2e51bbe3a12`): send the usual
+paired POST to `/v1/audio/speech`, optionally with `X-Avibe-Speech-Config`.
+Only a bodyless 204 with exactly one matching `v1:` plus 64 lowercase hex
+characters authorizes reuse of that request's local WAV. The backend checks
+current authority, configuration and quota at request time. A 200 WAV with a
+single valid validator replaces the record. A 200 without one plays normally
+without caching. A 422 voice retry omits both voice and validator and never
+fills the cache. Failures never authorize cached audio. Keep the original
+request budget and error handling. Configuration freshness is measured at the
+cloud check, not guaranteed across subsequent remote configuration changes.
+
+## Verification
+
+Exercise the paired TLS listener, kernel UDS and a local HTTP stand-in. Compare
+cold and warm requests, change the effective cloud voice and local identity,
+reject malformed or unauthorized hits, and verify that only matched drains
+settle results. Exercise old clients, damaged storage, concurrent writers and
+cancellation. Report simulated timing separately from production latency.
+
+Run `pytest -q -s tests/test_device_prompt_cache.py` with the isolated managed
+listener fixture and a local Opus library. The timing case measures from the
+start of simulated capture to receipt acceptance, including the fixed capture
+and playback overhead. Its synthetic provider waits 250 ms on synthesis only;
+this is a comparison of the two paths, not a production latency estimate.

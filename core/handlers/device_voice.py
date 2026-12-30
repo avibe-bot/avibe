@@ -17,6 +17,7 @@ import aiohttp
 from markdown_it import MarkdownIt
 
 from core.control_requests import ControlRequest, failure, result
+from core.handlers import device_prompt_cache as cache
 
 MAX_AUDIO_BYTES = 2_000_000
 MAX_SPEECH_CHARS = 120
@@ -310,7 +311,7 @@ def _wav(data: bytes, *, input_audio: bool) -> None:
 
 
 async def cloud_audio(config, action: str, value: str, *, voice: str | None = None, use: str | None = None,
-                      mp3: bool = False) -> dict:
+                      mp3: bool = False, prompt_key: str | None = None, runtime=None) -> dict:
     """Host-only paired-instance proxy. No credentials or upstream bodies escape.
 
     ``voice`` is whose voice reads ``value`` aloud (``core.bots.bot_voice``); without one, or where the
@@ -321,7 +322,8 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
     from core.audio_asr import AudioAsrService
 
     asr = AudioAsrService(config)
-    runtime = await asr.runtime_config(require_asr=action == "transcribe")
+    if runtime is None:
+        runtime = await asr.runtime_config(require_asr=action == "transcribe")
     if runtime is None:
         raise ValueError("voice_unavailable")
     if action == "transcribe":
@@ -350,6 +352,20 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
         **({"Accept": "audio/mpeg"} if mp3 else {}),
     }
     until = time.monotonic() + 60
+    cached = None
+    # Only the default WAV path may reuse a managed fixed prompt, even if a
+    # client requesting MP3 ends up receiving WAV from an older service.
+    if action != "speech" or use is not None or mp3:
+        prompt_key = None
+    if prompt_key:
+        cached = await cache.load(prompt_key)
+        if cached:
+            try:
+                _wav(cached[1], input_audio=False)
+            except ValueError:
+                cached = None
+            else:
+                headers[cache.HEADER] = cached[0]
 
     async def ask(client, body):
         left = aiohttp.ClientTimeout(total=max(.001, until - time.monotonic()))
@@ -361,8 +377,17 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
             if response.status == 422 and voice:
                 # A cloud from before the voices refuses the field. Better the cloud's own voice than none.
                 response.close()
+                headers.pop(cache.HEADER, None)
+                cached = prompt_key = None
                 response = await ask(client, {"json": {"text": value}})
             async with response:
+                validators = response.headers.getall(cache.HEADER, [])
+                if (response.status == 204 and cached and validators == [cached[0]]
+                        and response.request_info.headers.getall(cache.HEADER, []) == validators
+                        and response.headers.get("Content-Length") in (None, "0")
+                        and "Transfer-Encoding" not in response.headers and not await response.read()):
+                    # No Cloud audio bytes arrived; do not invent a first-byte milestone.
+                    return {"audio": base64.b64encode(cached[1]).decode("ascii")}
                 if response.status != 200:
                     raise await _cloud_audio_failure(response, action)
                 data = bytearray()
@@ -382,6 +407,8 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
                     if response.content_type != "audio/wav":
                         raise ValueError("invalid_audio")
                     _wav(bytes(data), input_audio=False)
+                    if prompt_key and len(validators) == 1 and cache.VALIDATOR.fullmatch(validators[0]):
+                        await cache.save(prompt_key, validators[0], bytes(data))
                     return spoken
                 payload = json.loads(data)
                 text = payload.get("text") if isinstance(payload, dict) else None
@@ -635,6 +662,8 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             conversation.unheard_request = args["request_id"] if not re.sub(r"[\s。！？,.!?，、…]", "", payload["text"]) else None
             if conversation.unheard_request:
                 payload = {**payload, "outcome": "not_heard"}
+        elif action == "speech" and set(args) == {"action", "text", "prompt_ref"}:
+            payload = await sessions.prompt_speech(peer, args["prompt_ref"], args["text"])
         elif action == "speech" and set(args) == {"action", "text"}:
             voice = await run_sync(lambda: sessions.voice(launch))
             payload = await cloud_audio(controller.config, "speech", args["text"], voice=voice)

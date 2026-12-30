@@ -207,6 +207,10 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
                 wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
                 wav.writeframes(bytes(1920 * 3))
             return {"audio": base64.b64encode(output.getvalue()).decode("ascii")}
+    # Fixed prompts also check the current paired instance at playback. Keep
+    # this synthetic identity separate from the provider, which does no I/O.
+    monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: SimpleNamespace(
+        base_url="http://127.0.0.1:0", instance_id="fixture", device_secret="fixture"))
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", audio_provider)
     monkeypatch.setattr(voicebox_settings, "lan_address", lambda: "127.0.0.1")
     monkeypatch.setattr(voicebox_settings, "LISTENER_PORT", _port())
