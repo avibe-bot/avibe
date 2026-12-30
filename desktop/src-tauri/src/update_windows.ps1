@@ -207,11 +207,195 @@ function Test-AvibeRollbackTree(
     }
 }
 
+# The signed shell creates a fresh private directory per install. Never reuse a
+# ticket or infer ownership from a PID, a public HTTP endpoint, or a missing ack.
+function New-AvibeUpdateHandoff($requestData) {
+    if (-not $requestData.PSObject.Properties['handoff'] -or
+        [string]::IsNullOrEmpty([string]$requestData.handoff)) { return $null }
+    $directory = ConvertFrom-AvibeVerbatimPath ([string]$requestData.handoff)
+    if (-not [IO.Path]::IsPathRooted($directory) -or -not (Test-AvibeRealDirectory $directory)) {
+        throw 'Invalid update handoff directory'
+    }
+    return @{
+        Directory = $directory; Ticket = $null; Clock = [Diagnostics.Stopwatch]::StartNew()
+        NextRenew = 0; SuccessorStarted = $false; Acknowledged = $false; Finished = $false
+    }
+}
+
+function Read-AvibeUpdateTicket($handoff, $requestData) {
+    if ($null -eq $handoff -or $null -ne $handoff.Ticket) { return }
+    $path = Join-Path $handoff.Directory 'ticket.json'
+    if (-not [IO.File]::Exists($path)) { return }
+    if (-not (Test-AvibeRealFile $path)) { throw 'Invalid update handoff ticket' }
+    $ticket = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    foreach ($name in @('token', 'instance', 'runtime_id', 'home', 'python', 'runtime_root',
+                        'worker_holder', 'successor_holder', 'target_version', 'target_executable')) {
+        if (-not $ticket.PSObject.Properties[$name] -or
+            $ticket.$name -isnot [string] -or [string]::IsNullOrWhiteSpace($ticket.$name) -or
+            $ticket.$name -match '[\x00-\x1f"]') { throw 'Invalid update handoff field' }
+    }
+    foreach ($name in @('home', 'python', 'runtime_root', 'target_executable')) {
+        $ticket.$name = ConvertFrom-AvibeVerbatimPath $ticket.$name
+        if (-not [IO.Path]::IsPathRooted($ticket.$name)) { throw 'Update handoff path must be absolute' }
+    }
+    if ($ticket.target_version -cne $requestData.version -or
+        [IO.Path]::GetFullPath($ticket.target_executable) -ine [IO.Path]::GetFullPath($requestData.executable) -or
+        -not (Test-AvibeRealFile $ticket.python) -or
+        -not (Test-AvibeRealDirectory $ticket.runtime_root) -or
+        [IO.File]::Exists((Join-Path $handoff.Directory 'ack')) -or
+        [IO.File]::Exists((Join-Path $handoff.Directory 'finished'))) {
+        throw 'Update handoff does not match this installation'
+    }
+    $handoff.Ticket = $ticket
+}
+
+function New-AvibeDrainStartInfo($ticket, [ValidateSet('renew', 'abort')][string]$operation) {
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $ticket.python
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.WorkingDirectory = $ticket.runtime_root
+    # PS 5.1 has no ArgumentList. Quote each Windows argv value, including
+    # trailing backslashes; ticket validation rejects embedded quotes/controls.
+    $arguments = @('-I', '-B', '-m', 'vibe', '__desktop-update-drain', $operation,
+                   $ticket.token, $ticket.runtime_id, $ticket.worker_holder, $ticket.instance)
+    $info.Arguments = ($arguments | ForEach-Object {
+        '"' + [regex]::Replace($_, '(\\+)$', '$1$1') + '"'
+    }) -join ' '
+    $info.EnvironmentVariables.Clear()
+    foreach ($name in @('SystemRoot', 'WINDIR', 'TEMP', 'TMP')) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($null -ne $value) { $info.EnvironmentVariables[$name] = $value }
+    }
+    $info.EnvironmentVariables['AVIBE_HOME'] = $ticket.home
+    $info.EnvironmentVariables['AVIBE_DESKTOP_MANAGED_RUNTIME'] = '1'
+    $info.EnvironmentVariables['AVIBE_DESKTOP_RUNTIME_ID'] = $ticket.runtime_id
+    $info.EnvironmentVariables['AVIBE_DESKTOP_RUNTIME_ROOT'] = $ticket.runtime_root
+    $info.EnvironmentVariables['AVIBE_DESKTOP_SHELL'] = '1'
+    return $info
+}
+
+function Invoke-AvibeDrainReceipt($handoff, [ValidateSet('renew', 'abort')][string]$operation) {
+    # Include the helper itself in the 15-minute bound. At deadline simply let
+    # the server's short lease expire; never start an unbounded abort.
+    $remaining = 900000 - $handoff.Clock.ElapsedMilliseconds
+    if ($remaining -le 0) { return $false }
+    $process = [Diagnostics.Process]::new()
+    try {
+        $process.StartInfo = New-AvibeDrainStartInfo $handoff.Ticket $operation
+        if (-not $process.Start()) { return $false }
+        if (-not $process.WaitForExit([int][Math]::Min(5000, $remaining))) {
+            try { $process.Kill() } catch { }
+            return $false
+        }
+        return ($process.ExitCode -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Test-AvibeUpdateHandoffComplete($handoff) {
+    if ($handoff.SuccessorStarted -and
+        (Test-AvibeRealFile (Join-Path $handoff.Directory 'ack'))) {
+        $handoff.Acknowledged = $true
+    }
+    if ($handoff.SuccessorStarted -and
+        (Test-AvibeRealFile (Join-Path $handoff.Directory 'finished'))) {
+        # Ready is terminal even if the old Controller vanished before attach.
+        # It is deliberately not recorded as a drain/transfer acknowledgement.
+        $handoff.Finished = $true
+    }
+    return ($handoff.Acknowledged -or $handoff.Finished)
+}
+
+function Stop-AvibeUpdateHandoff($handoff) {
+    if ($null -ne $handoff -and $null -ne $handoff.Ticket -and
+        -not (Test-AvibeUpdateHandoffComplete $handoff)) {
+        # The server matches token + runtime + Controller instance + holder.
+        # This cannot clear ownership already transferred to the successor.
+        $null = Invoke-AvibeDrainReceipt $handoff 'abort'
+    }
+}
+
+function Update-AvibeHandoff($handoff, $requestData) {
+    if ($null -eq $handoff) { return }
+    Read-AvibeUpdateTicket $handoff $requestData
+    if ($null -eq $handoff.Ticket -or (Test-AvibeUpdateHandoffComplete $handoff)) { return }
+    if ($handoff.Clock.ElapsedMilliseconds -ge 900000) { throw 'Update handoff deadline exceeded' }
+    if ($handoff.Clock.ElapsedMilliseconds -lt $handoff.NextRenew) { return }
+    if (-not (Invoke-AvibeDrainReceipt $handoff 'renew')) {
+        # Transfer may have succeeded just before renew, while ack is still
+        # being written. Only a launched successor can take this short grace.
+        if ($handoff.SuccessorStarted) {
+            $until = [Math]::Min(900000, $handoff.Clock.ElapsedMilliseconds + 5000)
+            while ($handoff.Clock.ElapsedMilliseconds -lt $until) {
+                if (Test-AvibeUpdateHandoffComplete $handoff) { return }
+                Start-Sleep -Milliseconds 100
+            }
+            if (Test-AvibeUpdateHandoffComplete $handoff) { return }
+        }
+        throw 'Update handoff ownership lost'
+    }
+    $handoff.NextRenew = $handoff.Clock.ElapsedMilliseconds + 3000
+}
+
+function Wait-AvibeUpdateProcess($process, $handoff, $requestData) {
+    while ($true) {
+        Update-AvibeHandoff $handoff $requestData
+        if ($null -eq $process -or $process.HasExited) { return }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
+function Start-AvibeUpdateInstaller($requestData) {
+    # Windows Start-Process -Wait covers descendants, unlike Process.HasExited.
+    # Keep that existing wait in a runspace within this worker so the calling
+    # thread can renew. No extra worker process or independently owned lifecycle.
+    $pipeline = [PowerShell]::Create()
+    $null = $pipeline.AddScript({
+        param($installer, $directory)
+        $ErrorActionPreference = 'Stop'
+        $process = Start-Process -FilePath $installer -ArgumentList @('/S', '/UPDATE', "/D=$directory") -Wait -PassThru
+        $process.WaitForExit()
+        [pscustomobject]@{ ExitCode = $process.ExitCode }
+    }).AddArgument($requestData.installer).AddArgument($requestData.directory)
+    try {
+        $pending = $pipeline.BeginInvoke()
+    } catch {
+        $pipeline.Dispose()
+        throw
+    }
+    return @{ Pipeline = $pipeline; Pending = $pending; SafeToRestore = $false; ExitCode = $null }
+}
+
+function Wait-AvibeUpdateInstaller($installer, $handoff, $requestData) {
+    while (-not $installer.Pending.IsCompleted) {
+        Update-AvibeHandoff $handoff $requestData
+        Start-Sleep -Milliseconds 100
+    }
+    try {
+        $result = @($installer.Pipeline.EndInvoke($installer.Pending))
+        if ($installer.Pipeline.HadErrors -or $result.Count -ne 1 -or
+            $null -eq $result[0].ExitCode) { throw 'Installer completion not proven' }
+        $installer.ExitCode = $result[0].ExitCode
+        $installer.SafeToRestore = $true
+    } finally {
+        $installer.Pipeline.Dispose()
+    }
+    Update-AvibeHandoff $handoff $requestData
+}
+
 function Invoke-AvibeReplacement($requestData) {
     $hasRollbackBackup = $requestData.PSObject.Properties['rollbackBackup'] -and -not [string]::IsNullOrEmpty([string]$requestData.rollbackBackup)
     $backup = if ($hasRollbackBackup) { [string]$requestData.rollbackBackup } else { Join-Path $requestData.staging 'previous' }
     $ready = Join-Path $requestData.staging 'ready'
     $started = $false
+    $handoff = $null
+    $installerWait = $null
+    $installerMayWrite = $false
+    $successorStarted = $false
     try {
         # Check installer identity before asking the running app to exit.
         $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($requestData.installer)
@@ -253,20 +437,64 @@ function Invoke-AvibeReplacement($requestData) {
                 throw
             }
         }
+        $handoff = New-AvibeUpdateHandoff $requestData
         [IO.File]::WriteAllText($ready, 'ready')
-        Wait-Process -Id $requestData.pid -ErrorAction SilentlyContinue
+        if ($null -eq $handoff) {
+            Wait-Process -Id $requestData.pid -ErrorAction SilentlyContinue
+        } else {
+            $oldShell = Get-Process -Id $requestData.pid -ErrorAction SilentlyContinue
+            Wait-AvibeUpdateProcess $oldShell $handoff $requestData
+            # Rust publishes before exiting. Absence now is explicitly the
+            # unsupported old-controller path, never a claim that it drained.
+            if ($null -eq $handoff.Ticket) { $handoff = $null }
+        }
         $started = $true
         # /D is the final NSIS argument, with its entire remainder as the path.
         # No /R: this helper alone decides which application to restart.
-        $installerProcess = Start-Process -FilePath $requestData.installer -ArgumentList @('/S', '/UPDATE', "/D=$($requestData.directory)") -Wait -PassThru
-        if ($installerProcess.ExitCode -ne 0) { throw 'Installer failed' }
+        if ($null -eq $handoff) {
+            $installerProcess = Start-Process -FilePath $requestData.installer -ArgumentList @('/S', '/UPDATE', "/D=$($requestData.directory)") -Wait -PassThru
+            $installerExitCode = $installerProcess.ExitCode
+        } else {
+            $installerMayWrite = $true
+            $installerWait = Start-AvibeUpdateInstaller $requestData
+            Wait-AvibeUpdateInstaller $installerWait $handoff $requestData
+            $installerMayWrite = $false
+            $installerExitCode = $installerWait.ExitCode
+        }
+        if ($installerExitCode -ne 0) { throw 'Installer failed' }
         if (-not (Test-Path -LiteralPath $requestData.executable)) { throw 'Installed executable missing' }
         $installed = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($requestData.executable)
         if ($installed.ProductVersion -ne $requestData.version) { throw 'Installed version mismatch' }
-        Start-Process -FilePath $requestData.executable
+        if ($null -eq $handoff) {
+            Start-Process -FilePath $requestData.executable
+        } else {
+            Update-AvibeHandoff $handoff $requestData
+            $quotedToken = '"' + [regex]::Replace($handoff.Ticket.token, '(\\+)$', '$1$1') + '"'
+            Start-Process -FilePath $handoff.Ticket.target_executable -ArgumentList @('--update-handoff', $quotedToken)
+            $successorStarted = $true
+            $handoff.SuccessorStarted = $true
+            while (-not (Test-AvibeUpdateHandoffComplete $handoff)) {
+                Update-AvibeHandoff $handoff $requestData
+                Start-Sleep -Milliseconds 100
+            }
+            # The successor keeps its verified proof in memory after publishing
+            # either marker. Never leave a reusable ticket after completion.
+            try { Remove-AvibePathNoFollow $handoff.Directory } catch {
+                Write-Verbose 'Completed update handoff directory could not be removed'
+            }
+        }
     } catch {
         $failure = $_
-        if ($started) {
+        Stop-AvibeUpdateHandoff $handoff
+        # A timeout/lost lease is not proof that NSIS stopped writing. Nor may
+        # we replace files beneath a launched successor whose ack was lost.
+        # Leave installer, staging and backup intact; the bounded lease releases.
+        # Do not stop/dispose an unfinished wait pipeline: that is not evidence
+        # that its installer descendants stopped. On failure the entry exits
+        # this worker and leaves the installer and recovery artifacts intact.
+        $installerActive = $installerMayWrite -and
+            ($null -eq $installerWait -or -not $installerWait.SafeToRestore)
+        if ($started -and -not $installerActive -and -not $successorStarted) {
             try {
                 if (-not (Test-AvibeRealDirectory $backup)) { throw 'Complete backup missing; leaving installation untouched' }
                 if ($hasRollbackBackup) {
