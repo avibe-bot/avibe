@@ -383,6 +383,9 @@ function authorityOf(session: SessionInfo | null): string {
     return JSON.stringify(session, (key, value: unknown) => {
         // Experimental UI switches turn over in the mounted shell, with what stands in an input.
         if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
+        // On a local owner session, clearing or changing a binding only updates instance_kind
+        // while local owner capabilities stay unchanged; update context in place without remounting open dialogs.
+        if (key === 'instance_kind' && !session.remote) return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
