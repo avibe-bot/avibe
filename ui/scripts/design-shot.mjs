@@ -11,10 +11,12 @@
 //   --scale <n>                              device pixels per CSS px, 1 to 4 (default 2; 3 for App Store sizes)
 //
 // Exits 1 when a frame logs a console error or fails to render, so it doubles as `design:check`.
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, extname, join, relative, resolve } from 'node:path';
+import { createServer as createHttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 import { createServer } from 'vite';
@@ -226,6 +228,164 @@ try {
 } finally {
   await browser.close();
   await server.close();
+}
+
+// SCRATCH (a new device), never merged: the BUILT page to hold, walked as three pages of one browser: the
+// known device, the new device and the mail, which share one state. What was seen goes to `_walk/newdevice.json`.
+async function newDeviceWalk() {
+  const dir = join(out, '_walk');
+  await mkdir(dir, { recursive: true });
+  const root = resolve(out);
+  const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.png': 'image/png', '.woff2': 'font/woff2' };
+  const built = createHttpServer(async (request, response) => {
+    const file = resolve(root, `.${decodeURIComponent(new URL(request.url ?? '/', 'http://built').pathname)}`);
+    if (!file.startsWith(root)) return void response.writeHead(403).end();
+    const body = await readFile(file).catch(() => null);
+    if (body === null) return void response.writeHead(404).end();
+    response.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(body);
+  });
+  await new Promise((done) => built.listen(0, '127.0.0.1', done));
+  const seen = {};
+  const errors = [];
+  const address = (frame) => `http://127.0.0.1:${built.address().port}/_newdevice/design.html?frame=device%2Fnew%2F${frame}&theme=light&lang=zh`;
+  const walker = await launchSafeBrowser({ contextOptions: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 } });
+  const open = async (frame, ready) => {
+    const page = await walker.context.newPage();
+    page.on('pageerror', (error) => errors.push(`${frame}: ${String(error)}`));
+    await page.goto(address(frame));
+    await page.locator(ready).first().waitFor({ timeout: 40_000 });
+    await page.waitForTimeout(400);
+    return page;
+  };
+  const part = async (name, what) => {
+    try {
+      await what();
+    } catch (error) {
+      errors.push(`${name}: ${String(error).slice(0, 400)}`);
+    }
+  };
+  const text = (page, selector) => page.locator(selector).first().innerText({ timeout: 8000 }).catch(() => null);
+  const count = (page, selector) => page.locator(selector).count();
+  const names = (page) => page.evaluate(() => [...document.querySelectorAll('section button .truncate.font-medium')].map((each) => each.textContent));
+  let known, fresh, mail;
+  await part('open', async () => {
+    known = await open('try-known', '[data-guard]');
+    fresh = await open('try-new', '[data-new-device="idle"]');
+    mail = await open('try-mail', '[data-mail-pane="empty"]');
+    seen.atStart = { switchOn: await known.locator('[data-guard] [role="switch"]').getAttribute('aria-checked'), devices: await names(known) };
+  });
+  await part('switch off: it signs in', async () => {
+    await fresh.locator('[data-new-sign-in]').click();
+    await fresh.locator('[data-mail-pane], nav, [data-testid]').first().waitFor({ timeout: 15_000 }).catch(() => undefined);
+    await fresh.waitForTimeout(900);
+    seen.offSignedIn = {
+      newDevicePage: await fresh.evaluate(() => ({ waiting: Boolean(document.querySelector('[data-wait-page]')), idle: Boolean(document.querySelector('[data-new-device]')), text: document.body.innerText.slice(0, 80) })),
+      cardOnKnown: await count(known, '[data-knock-card]'),
+      devices: await names(known),
+      mailRow: await text(mail, '[data-mail-row]'),
+    };
+    await mail.locator('[data-mail-row]').click();
+    await mail.locator('[data-mail="signedIn"]').waitFor({ timeout: 8000 });
+    await mail.screenshot({ path: join(dir, 'nd-1-mail-signed-in.png'), fullPage: true });
+    await mail.locator('[data-mail-open]').click();
+    await mail.locator('[data-strike-page="ask"]').waitFor({ timeout: 8000 });
+    seen.linkOpened = { devicesStill: await names(known), button: await text(mail, '[data-strike]') };
+    await mail.locator('[data-strike]').click();
+    await mail.locator('[data-strike-page="done"]').waitFor({ timeout: 8000 });
+    await known.waitForTimeout(600);
+    seen.struck = {
+      page: (await text(mail, '[data-strike-page]'))?.slice(0, 160),
+      devices: await names(known),
+      newDevice: await fresh.evaluate(() => document.querySelector('[data-new-device]')?.getAttribute('data-new-device') ?? null),
+    };
+    await mail.screenshot({ path: join(dir, 'nd-2-struck.png') });
+  });
+  await part('the switch', async () => {
+    await known.locator('[data-guard] [role="switch"]').click();
+    await known.locator('[data-guard-just-on]').waitFor({ timeout: 8000 });
+    seen.justOn = { switchOn: await known.locator('[data-guard] [role="switch"]').getAttribute('aria-checked'), lines: await text(known, '[data-guard-just-on]') };
+    await known.screenshot({ path: join(dir, 'nd-3-switch-on.png') });
+    await known.locator('[data-guard-just-on] button:has-text("看过了")').click();
+    seen.justOnDismissed = await count(known, '[data-guard-just-on]');
+  });
+  await part('switch on: it waits, and is kept out', async () => {
+    await fresh.locator('[data-new-sign-in]').click();
+    await fresh.locator('[data-wait-page="waiting"]').waitFor({ timeout: 8000 });
+    await known.locator('[data-knock-card="asks"]').waitFor({ timeout: 8000 });
+    seen.waiting = {
+      ways: await fresh.evaluate(() => [...document.querySelectorAll('[data-wait-way]')].map((each) => each.textContent)),
+      passkeyButton: await count(fresh, '[data-wait-passkey]'),
+      card: await text(known, '[data-knock-card]'),
+      firstRow: (await names(known))[0],
+      rowSays: await text(known, '[data-device-waiting]'),
+    };
+    await fresh.screenshot({ path: join(dir, 'nd-4-waiting.png') });
+    await known.screenshot({ path: join(dir, 'nd-5-card.png') });
+    await known.locator('[data-knock-no]').first().click();
+    await known.locator('[data-knock-card="no"]').waitFor({ timeout: 8000 });
+    await fresh.locator('[data-wait-page="refused"]').waitFor({ timeout: 8000 });
+    seen.keptOut = { card: await text(known, '[data-knock-card]'), newDevice: await text(fresh, '[data-wait-page]'), devices: await names(known) };
+    await known.screenshot({ path: join(dir, 'nd-6-kept-out.png') });
+    await known.locator('[data-knock-card] button[aria-label="收起"]').click();
+    seen.cardPutAway = await count(known, '[data-knock-card]');
+  });
+  await part('switch on: it waits, and is let in', async () => {
+    await fresh.locator('button:has-text("退出登录")').click();
+    await fresh.locator('[data-new-sign-in]').click();
+    await fresh.locator('[data-wait-page="waiting"]').waitFor({ timeout: 8000 });
+    await known.locator('[data-knock-card="asks"]').waitFor({ timeout: 8000 });
+    await mail.reload();
+    await mail.locator('[data-mail-row]').waitFor({ timeout: 40_000 });
+    seen.mailAsks = await text(mail, '[data-mail-row]');
+    await mail.locator('[data-mail-row]').click();
+    await mail.locator('[data-mail="asks"]').waitFor({ timeout: 8000 });
+    await mail.screenshot({ path: join(dir, 'nd-7-mail-asks.png'), fullPage: true });
+    await known.locator('[data-knock-yes]').first().click();
+    await known.locator('[data-knock-card="yes"]').waitFor({ timeout: 8000 });
+    await fresh.locator('[data-wait-page]').waitFor({ state: 'detached', timeout: 8000 });
+    await fresh.waitForTimeout(900);
+    seen.letIn = { card: await text(known, '[data-knock-card]'), newDeviceWaits: await count(fresh, '[data-wait-page]'), devices: await names(known) };
+    await known.locator('[data-knock-card]').waitFor({ state: 'detached', timeout: 8000 });
+    await known.locator('button:has-text("Safari · iPhone")').first().click();
+    await known.locator('[data-device-record]').first().waitFor({ timeout: 8000 });
+    seen.record = await known.evaluate(() => [...document.querySelectorAll('[data-device-record]')].map((each) => each.textContent));
+    await known.screenshot({ path: join(dir, 'nd-8-record.png') });
+    await known.keyboard.press('Escape');
+  });
+  await part('the passkey', async () => {
+    // He has a passkey now, and the device comes again.
+    await known.evaluate(() => {
+      const key = 'avibe.lab.newDevice.v1';
+      const state = JSON.parse(window.localStorage.getItem(key) ?? '{}');
+      window.localStorage.setItem(key, JSON.stringify({ ...state, passkey: true, stage: 'idle', wasIn: false, cardAnswer: null }));
+    });
+    await Promise.all([known.reload(), fresh.reload()]);
+    await fresh.locator('[data-new-sign-in]').waitFor({ timeout: 40_000 });
+    await known.locator('[data-guard]').waitFor({ timeout: 40_000 });
+    await fresh.locator('[data-new-sign-in]').click();
+    await fresh.locator('[data-wait-passkey]').click();
+    await fresh.locator('[data-passkey-fail]').click();
+    seen.passkeyFailed = await text(fresh, '[role="alert"]');
+    await fresh.locator('[data-wait-passkey]').click();
+    await fresh.locator('[data-passkey-pass]').click();
+    await fresh.locator('[data-wait-page]').waitFor({ state: 'detached', timeout: 8000 });
+    await known.waitForTimeout(700);
+    seen.passkeyIn = { cardOnKnown: await count(known, '[data-knock-card]'), devices: await names(known) };
+    await known.locator('button:has-text("全部")').first().click();
+    await known.waitForTimeout(500);
+    seen.activity = await known.evaluate(() => [...document.querySelectorAll('section .text-\\[12px\\].leading-relaxed')].map((each) => each.textContent).slice(0, 14));
+    await known.screenshot({ path: join(dir, 'nd-9-activity.png'), fullPage: true });
+  });
+  await writeFile(join(dir, 'newdevice.json'), JSON.stringify({ seen, errors }, null, 2));
+  await walker.close();
+  built.close();
+}
+
+// SCRATCH (a new device), never merged: the page to hold as a small static app beside the pictures.
+if (prefixes.some((prefix) => prefix.startsWith('device/new')) && lang === 'zh') {
+  const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-newdevice.scratch.mjs'), join(out, '_newdevice')], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
+  if (built.status !== 0) console.error(`new device build: exit ${built.status}`);
+  else await Promise.race([newDeviceWalk().catch((error) => console.error(`new device walk: ${String(error)}`)), new Promise((done) => setTimeout(done, 300_000))]);
 }
 
 if (manifestPath && shots.length) {

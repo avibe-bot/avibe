@@ -24,6 +24,7 @@ import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, signedInText, timeParts, unrecognized, upperFirst } from './format';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
+import { GuardRow, KnockAnswers, recordFrom, recordSeen, recordYes } from './NewDevice';
 import { ThisDeviceRouteBand, ThisDeviceRouteSkeleton } from './ThisDeviceRouteBand';
 import { SUPPORT_EMAIL } from '@/lib/support';
 import { claimProblemText, unbindNameKeptText } from './texts';
@@ -35,7 +36,7 @@ import {
 import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, GuardState, OptimizeState, ProxyAccess, Reach,
   ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth,
 } from './types';
 
@@ -86,6 +87,11 @@ export type DevicesPageActions = {
   onCopyLink?: (url: string) => void;
   /** Back from the activity list to the page. */
   onBack?: () => void;
+  /** SCRATCH (a new device): 「新设备要我点头」, the lines after turning it on, and the answer to a device that waits. */
+  onGuardChange?: (on: boolean) => void;
+  onDismissGuardNote?: () => void;
+  onMakePasskey?: () => void;
+  onAnswerKnock?: (deviceId: string, yes: boolean) => void;
 };
 
 export type DevicesPageViewProps = DevicesPageActions & {
@@ -162,6 +168,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   add?: AddKind;
   /** What a design frame proposes inside these shipped surfaces (`ui/design`); the product passes none. */
   proposal?: DevicesProposal;
+  /** SCRATCH (a new device): 「新设备要我点头」. Absent where the instance does not have it. The Owner's only. */
+  guard?: GuardState;
 };
 
 /** Content a design frame draws inside the shipped detail and 「添加设备」 so a proposal is reviewed
@@ -204,8 +212,10 @@ const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | n
 };
 
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
-function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, actions }: {
+function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, guard, actions }: {
   reach: Reach;
+  /** SCRATCH (a new device): the second gate, under the first. */
+  guard?: GuardState;
   /** Under the switch while it is off. */
   ownStay?: string | null;
   thisDeviceRoute?: ThisDeviceRoute | null;
@@ -389,6 +399,11 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
       {operate && on && !damaged && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       )}
+      {/* SCRATCH (a new device): who gets in is said in one place: remote access above, and under it whether a
+          device never seen before needs his yes. */}
+      {guard && !operate && !damaged && (
+        <GuardRow guard={guard} onChange={actions.onGuardChange} onDismiss={actions.onDismissGuardNote} onMakePasskey={actions.onMakePasskey} />
+      )}
       <button
         type="button"
         onClick={actions.onOpenConnection}
@@ -450,6 +465,29 @@ function DeviceRow({ device, onOpen }: { device: Device; onOpen?: (id: string) =
       <span className="text-foreground">{connectionText(t, device.online, false)}</span>
     </>
   ) : device.lastActiveAt ? <span>{deviceTime(device.lastActiveAt, t, i18n.language, 'ago')}</span> : null;
+  // SCRATCH (a new device): signed in, not let in. The row says so in the place where others say where they are.
+  if (device.waiting) {
+    const from = device.record ? recordFrom(t, device.record) : null;
+    const asks = <span data-device-waiting="" className="font-medium text-gold-ink">{t('devices.guard.waiting')}</span>;
+    return (
+      <button
+        type="button"
+        onClick={() => onOpen?.(device.id)}
+        className="flex w-full items-center gap-3.5 border-b border-border bg-gold/[0.06] px-5 py-3 text-left transition-colors last:border-b-0 hover:bg-gold/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-gold/10 text-gold-ink"><Icon size={18} /></span>
+        <div className="min-w-0 flex-1">
+          <div className="min-w-0 truncate text-[13px] font-medium text-foreground">{deviceName(t, device)}</div>
+          <div className="mt-0.5 text-[11px] leading-relaxed text-muted md:truncate">
+            {joinParts(t, [device.person, device.record ? deviceTime(device.record.at, t, i18n.language, 'stamp') : null, from])}
+          </div>
+          <div className="mt-1 text-[11px] md:hidden">{asks}</div>
+        </div>
+        <div className="hidden shrink-0 text-[12px] md:block">{asks}</div>
+        <ChevronRight className="size-4 shrink-0 text-muted" />
+      </button>
+    );
+  }
   return (
     <button
       type="button"
@@ -500,6 +538,22 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, action
     facts.push([t('devices.detail.lastActive'), deviceTime(device.lastActiveAt, t, i18n.language, 'ago')]);
   }
   if (device.signedInAt) facts.push([t('devices.detail.signedIn'), deviceTime(device.signedInAt, t, i18n.language, 'date')]);
+  // SCRATCH (a new device): what this Avibe wrote down when it first came, and who said yes.
+  const recordFacts: Array<[string, string, string | null]> = [];
+  if (device.record) {
+    const from = recordFrom(t, device.record);
+    const when = deviceTime(device.record.at, t, i18n.language, 'stamp');
+    if (device.waiting) {
+      if (device.account ?? device.person) recordFacts.push([t('devices.guard.facts.account'), (device.account ?? device.person)!, null]);
+      recordFacts.push([t('devices.guard.facts.time'), when, null]);
+      if (from) recordFacts.push([t('devices.guard.facts.from'), from, recordSeen(t, device.record)]);
+    } else {
+      // A device that was there before the switch has no first coming on record: only how it counts as known.
+      if (from) recordFacts.push([t('devices.guard.facts.firstCame'), joinParts(t, [when, from]), recordSeen(t, device.record)]);
+      const yes = recordYes(t, device.record);
+      if (yes) recordFacts.push([t('devices.guard.facts.yes'), yes, null]);
+    }
+  }
   const wayOut = device.pushOnly
     ? t('devices.detail.pushOnly')
     : device.group === 'others'
@@ -535,12 +589,21 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, action
             </div>
           </div>
         </DialogHeader>
-        {facts.length > 0 && (
+        {(facts.length > 0 || recordFacts.length > 0) && (
           <dl className="grid grid-cols-[72px_minmax(0,1fr)] gap-x-4 gap-y-1.5 border-t border-border px-6 py-3.5 text-[12px] max-md:px-5">
-            {facts.map(([label, value]) => (
+            {!device.waiting && facts.map(([label, value]) => (
               <div key={label} className="contents">
                 <dt className="text-muted">{label}</dt>
                 <dd className="text-foreground">{value}</dd>
+              </div>
+            ))}
+            {recordFacts.map(([label, value, note]) => (
+              <div key={label} className="contents" data-device-record="">
+                <dt className="text-muted">{label}</dt>
+                <dd className="min-w-0 break-words text-foreground">
+                  {value}
+                  {note && <span className="block text-[11px] leading-relaxed text-muted">{note}</span>}
+                </dd>
               </div>
             ))}
           </dl>
@@ -599,7 +662,13 @@ function DeviceDetail({ device, account, member, healthHistory, proposed, action
             ))}
           </div>
         )}
-        {device.kind !== 'host' && (
+        {device.waiting && (
+          // SCRATCH (a new device): the same question as on the card, the same two answers.
+          <div className="border-t border-border px-6 py-4 max-md:px-5">
+            <KnockAnswers other={device.group === 'others'} onAnswer={(yes) => actions.onAnswerKnock?.(device.id, yes)} />
+          </div>
+        )}
+        {device.kind !== 'host' && !device.waiting && (
           <div className="flex flex-col gap-2 border-t border-border px-6 py-4 max-md:px-5 md:flex-row md:items-center md:justify-between">
             <p className="text-[11px] leading-relaxed text-muted md:max-w-[250px]"><KeptTail text={wayOut} /></p>
             <Button variant="destructive-soft" size="sm" className="shrink-0" onClick={() => actions.onSignOutDevice?.(device.id)}>
@@ -748,7 +817,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, detail, confirm, busy, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, guard, detail, confirm, busy, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -759,8 +828,10 @@ export function DevicesPageView({
     ? devices.map((each) => (each.self && each.kind !== 'host' ? { ...each, online: liveSelfConnection } : each))
     : devices;
   // Each device says which list it belongs to; nothing is inferred from an absent account.
-  const mine = effectiveDevices.filter((each) => each.group === 'mine');
-  const others = effectiveDevices.filter((each) => each.group === 'others');
+  // SCRATCH (a new device): what waits for an answer stands first in its list.
+  const waitingFirst = (list: Device[]) => [...list.filter((each) => each.waiting), ...list.filter((each) => !each.waiting)];
+  const mine = waitingFirst(effectiveDevices.filter((each) => each.group === 'mine'));
+  const others = waitingFirst(effectiveDevices.filter((each) => each.group === 'others'));
   const unattributed = effectiveDevices.filter((each) => each.group === 'unattributed');
   const opened = effectiveDevices.find((each) => each.id === detail);
   const owner = viewer === 'owner';
@@ -914,7 +985,7 @@ export function DevicesPageView({
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any
           more, whatever was last read: the card and its 「开启远程访问」 are not offered. */}
       {/* While an unbinding runs, the notice above is all there is to say about remote access. */}
-      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} actions={actions} />}
+      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} guard={guard} actions={actions} />}
       {operateReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} operate optimize={optimize} actions={actions} />}
       {showStandaloneBand && thisDeviceRoute && (
         <SettingsPanel>

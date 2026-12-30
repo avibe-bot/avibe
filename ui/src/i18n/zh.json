@@ -10650,6 +10650,107 @@
       "done": "这台电脑已解除绑定",
       "notChanged": "没有解除绑定，什么都没变。avibe.bot 不允许在这里解除这个 Avibe 的绑定；远程访问的开关恢复到了按下之前。",
       "thatComputer": "运行 Avibe 的那台电脑"
+    },
+    "guard": {
+      "title": "新设备要我点头",
+      "lead": "没见过的设备登录以后先等着，你点了「是我」才能进。",
+      "justOn_one": "下面 {{count}} 台现在登录着，从这一刻起算认识的。看一眼：有不认识的，点开，退出它。",
+      "justOn_other": "下面 {{count}} 台现在登录着，从这一刻起算认识的。看一眼：有不认识的，点开，退出它。",
+      "justOnDismiss": "看过了",
+      "noPasskey": "你还没有通行密钥。身边没有常用设备时，只有运行 Avibe 的那台电脑能放新设备进来。",
+      "makePasskey": "去建一把",
+      "failed": "没有改成，再点一次。",
+      "waiting": "在等你点头",
+      "card": {
+        "title": "一台新设备想进来",
+        "titleOther": "{{account}} 的一台新设备想进来",
+        "yes": "是我",
+        "no": "不是我",
+        "yesOther": "让它进",
+        "noOther": "不让",
+        "close": "收起",
+        "letIn": "让它进来了。",
+        "keptOut": "没让它进来。",
+        "then": "有人在用你的账号登录。去 avibe.bot 的<go>账号安全</go>改密码，退出其他设备。",
+        "expired": "这个请求已经过期。",
+        "failed": "没有成，再点一次。",
+        "more_one": "还有 {{count}} 台在等",
+        "more_other": "还有 {{count}} 台在等"
+      },
+      "facts": {
+        "device": "设备",
+        "account": "账号",
+        "time": "时间",
+        "from": "来自",
+        "firstCame": "第一次来",
+        "yes": "点头"
+      },
+      "seen": {
+        "direct": "直连，这台 Avibe 自己看到的",
+        "tunnel": "经隧道，Cloudflare 报的"
+      },
+      "yesBy": {
+        "device": "在 {{device}} 上点的「是我」",
+        "passkey": "在它自己上面用通行密钥",
+        "host": "在运行 Avibe 的电脑上点的「是我」",
+        "guardOn": "打开这个开关时已经登录着"
+      },
+      "line": "{{device}}，{{city}}，{{time}}",
+      "linePlain": "{{device}}，{{time}}",
+      "notify": {
+        "asks": "一台新设备想进来",
+        "signedIn": "一台新设备登录了"
+      },
+      "wait": {
+        "title": "这台设备是新的",
+        "lead": "要你自己点个头，它才能打开这个 Avibe。",
+        "thisDevice": "这台设备",
+        "ways": "三条路，哪条都行",
+        "known": "常用的设备",
+        "knownHow": "打开 Avibe，点「是我」",
+        "knownNone": "还没有",
+        "host": "运行 Avibe 的电脑",
+        "hostHow": "打开 Avibe，点「是我」",
+        "passkey": "通行密钥",
+        "passkeyHow": "就在这台设备上验",
+        "passkeyAction": "用通行密钥",
+        "passkeyNone": "还没有建过",
+        "passkeyFailed": "没有通过，再试一次。",
+        "listening": "在等你点头",
+        "until": "{{time}}前有效",
+        "signOut": "退出登录",
+        "refused": "这台设备没有获准进入这个 Avibe。",
+        "expired": "这个请求过期了，没有人点。",
+        "again": "重新登录",
+        "offline": "连不上。连上以后，这一页自己会更新。"
+      },
+      "strike": {
+        "title": "拿掉这台设备？",
+        "leadIn": "它会退出，不能再打开你的 Avibe。",
+        "leadWaiting": "它还在门外。拿掉以后，它这一次登录作废。",
+        "action": "拿掉它",
+        "done": "拿掉了。",
+        "then": "有人用你的账号登录过。去 avibe.bot 的<go>账号安全</go>改密码，退出其他设备。",
+        "used": "这个链接已经用过了。",
+        "gone": "这台设备已经不在了。",
+        "failed": "没有拿掉，再点一次。"
+      },
+      "activity": {
+        "aDevice": "一台已不在列表里的设备",
+        "firstSignedIn": "{{device}} 第一次登录",
+        "asked": "{{device}} 想进来",
+        "from": "{{said}} · {{from}}",
+        "letIn": "{{device}} 获准进来",
+        "letInBy": "{{device}} 获准进来 · 由 {{actor}} 操作",
+        "letInPasskey": "{{device}} 用通行密钥进来",
+        "keptOut": "{{device}} 没有获准进来",
+        "keptOutBy": "{{device}} 没有获准进来 · 由 {{actor}} 操作",
+        "keptOutLink": "{{device}} 没有获准进来 · 由邮件里的链接操作",
+        "signedOutLink": "{{device}} 已被退出 · 由邮件里的链接操作",
+        "on": "「新设备要我点头」已打开",
+        "off": "「新设备要我点头」已关闭",
+        "by": "{{said}} · 由 {{actor}} 操作"
+      }
     }
   },
   "domainField": {

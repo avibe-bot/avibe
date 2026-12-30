@@ -67,7 +67,31 @@ export function activityText(t: TFunction, language: string, item: DeviceActivit
   switch (event.kind) {
     case 'signedIn':
       return device ? t('devices.activity.signedIn', { device }) : t('devices.activity.formerSignedIn');
+    // SCRATCH (a new device): the record's own lines. A place is said where the device may be gone later.
+    case 'firstSignedIn':
+    case 'asked': {
+      const name = device ?? t('devices.guard.activity.aDevice');
+      const from = [event.city, event.ip].filter(Boolean).join(t('devices.partSeparator'));
+      const said = t(event.kind === 'asked' ? 'devices.guard.activity.asked' : 'devices.guard.activity.firstSignedIn', { device: name });
+      return from ? t('devices.guard.activity.from', { said, from }) : said;
+    }
+    case 'letIn': {
+      const name = device ?? t('devices.guard.activity.aDevice');
+      if (event.passkey) return t('devices.guard.activity.letInPasskey', { device: name });
+      return event.actor ? t('devices.guard.activity.letInBy', { device: name, actor: event.actor }) : t('devices.guard.activity.letIn', { device: name });
+    }
+    case 'keptOut': {
+      const name = device ?? t('devices.guard.activity.aDevice');
+      if (event.link) return t('devices.guard.activity.keptOutLink', { device: name });
+      return event.actor ? t('devices.guard.activity.keptOutBy', { device: name, actor: event.actor }) : t('devices.guard.activity.keptOut', { device: name });
+    }
+    case 'guardOn':
+    case 'guardOff': {
+      const said = t(event.kind === 'guardOn' ? 'devices.guard.activity.on' : 'devices.guard.activity.off');
+      return event.actor ? t('devices.guard.activity.by', { said, actor: event.actor }) : said;
+    }
     case 'signedOut':
+      if (event.link) return t('devices.guard.activity.signedOutLink', { device: device ?? t('devices.guard.activity.aDevice') });
       if (event.actor) {
         return device
           ? t('devices.activity.signedOutBy', { device, actor: event.actor })

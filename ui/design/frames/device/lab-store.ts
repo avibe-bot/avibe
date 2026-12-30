@@ -1,0 +1,156 @@
+// SCRATCH (a new device), never merged. What a server would hold, for the lab: whether new devices need his
+// yes, where the one new device stands, which mail was written, and the record. One reducer; a picture runs
+// it on a state of its own, the page to hold shares one state between its panes (the known device, the new
+// device, the mail), which are separate frames of the same address, through the browser's own storage.
+import { useMemo, useReducer, useSyncExternalStore } from 'react';
+
+import type { ActivityEvent } from '@/components/devices/types';
+
+export type Stage = 'idle' | 'waiting' | 'in' | 'out';
+export type LogEntry = { n: number; deviceId?: string; device: string | null; event: ActivityEvent };
+export type LabState = {
+  /** 「新设备要我点头」. */
+  guard: boolean;
+  /** Turned on a moment ago: the lines under the switch. */
+  justOn: boolean;
+  /** He has a passkey this Avibe knows. */
+  passkey: boolean;
+  stage: Stage;
+  /** It has been inside at some time. */
+  wasIn: boolean;
+  /** Who said yes. */
+  yes: null | { by: 'device'; device: string } | { by: 'passkey' } | { by: 'host' };
+  /** The step at which it signed in: its time in the record. */
+  cameAt: number;
+  cardClosed: boolean;
+  cardAnswer: null | 'yes' | 'no';
+  mail: null | 'asks' | 'signedIn';
+  linkUsed: boolean;
+  /** Devices of the list he signed out, by id. */
+  signedOut: string[];
+  log: LogEntry[];
+  n: number;
+};
+
+export type LabAction =
+  | { type: 'guard'; on: boolean; actor: string }
+  | { type: 'dismissJustOn' }
+  | { type: 'passkeyOwned'; owned: boolean }
+  | { type: 'signIn'; device: string; city: string; ip: string }
+  | { type: 'answer'; yes: boolean; actor: string; host: boolean; device: string }
+  | { type: 'passkey'; device: string }
+  | { type: 'strike'; device: string }
+  | { type: 'signOut'; id: string; name: string; actor: string; isNew: boolean }
+  | { type: 'leave' }
+  | { type: 'closeCard' }
+  | { type: 'reset' };
+
+export const NEW_ID = 'new-device';
+export const FRESH: LabState = {
+  guard: false, justOn: false, passkey: false, stage: 'idle', wasIn: false, yes: null, cameAt: 0,
+  cardClosed: false, cardAnswer: null, mail: null, linkUsed: false, signedOut: [], log: [], n: 0,
+};
+
+export function reduce(state: LabState, action: LabAction): LabState {
+  const n = state.n + 1;
+  const logged = (device: string | null, event: ActivityEvent, deviceId?: string): LogEntry[] => [...state.log, { n, device, deviceId, event }];
+  switch (action.type) {
+    case 'guard':
+      if (state.guard === action.on) return state;
+      return { ...state, n, guard: action.on, justOn: action.on, log: logged(null, { kind: action.on ? 'guardOn' : 'guardOff', actor: action.actor }) };
+    case 'dismissJustOn':
+      return { ...state, justOn: false };
+    case 'passkeyOwned':
+      return { ...state, passkey: action.owned };
+    case 'signIn': {
+      const base = { ...state, n, cameAt: n, wasIn: false, yes: null, cardClosed: false, cardAnswer: null, linkUsed: false } as LabState;
+      const from = { city: action.city, ip: action.ip };
+      return state.guard
+        ? { ...base, stage: 'waiting', mail: 'asks', log: logged(action.device, { kind: 'asked', ...from }, NEW_ID) }
+        : { ...base, stage: 'in', wasIn: true, mail: 'signedIn', log: logged(action.device, { kind: 'firstSignedIn', ...from }, NEW_ID) };
+    }
+    case 'answer':
+      if (state.stage !== 'waiting') return state;
+      return action.yes
+        ? { ...state, n, stage: 'in', wasIn: true, cardAnswer: 'yes', cardClosed: false, yes: action.host ? { by: 'host' } : { by: 'device', device: action.actor }, log: logged(action.device, { kind: 'letIn', actor: action.actor }, NEW_ID) }
+        : { ...state, n, stage: 'out', cardAnswer: 'no', cardClosed: false, log: logged(action.device, { kind: 'keptOut', actor: action.actor }) };
+    case 'passkey':
+      if (state.stage !== 'waiting') return state;
+      return { ...state, n, stage: 'in', wasIn: true, yes: { by: 'passkey' }, cardAnswer: null, log: logged(action.device, { kind: 'letIn', passkey: true }, NEW_ID) };
+    case 'strike':
+      if (state.stage === 'waiting') return { ...state, n, stage: 'out', linkUsed: true, cardAnswer: null, log: logged(action.device, { kind: 'keptOut', link: true }) };
+      if (state.stage === 'in') return { ...state, n, stage: 'out', linkUsed: true, log: logged(null, { kind: 'signedOut', link: true }) };
+      return { ...state, linkUsed: true };
+    case 'signOut':
+      if (action.isNew) return state.stage === 'in' ? { ...state, n, stage: 'out', log: logged(null, { kind: 'signedOut', actor: action.actor }) } : state;
+      return { ...state, n, signedOut: [...state.signedOut, action.id], log: logged(null, { kind: 'signedOut', actor: action.actor }) };
+    case 'leave':
+      return { ...state, stage: 'idle', cardAnswer: null, mail: state.mail };
+    case 'closeCard':
+      return { ...state, cardClosed: true, cardAnswer: null };
+    case 'reset':
+      return FRESH;
+  }
+}
+
+export type Lab = { state: LabState; act: (action: LabAction) => void };
+
+/** A state of its own: a picture. */
+export function useOwnLab(initial: Partial<LabState> = {}): Lab {
+  const [state, act] = useReducer(reduce, { ...FRESH, ...initial });
+  return useMemo(() => ({ state, act }), [state]);
+}
+
+// ----- One state for every pane of the page to hold -----
+
+export const LAB_KEY = 'avibe.lab.newDevice.v1';
+let shared: LabState = FRESH;
+let read = false;
+const listeners = new Set<() => void>();
+const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(LAB_KEY);
+const told = () => listeners.forEach((each) => each());
+function take(raw: string | null) {
+  try {
+    shared = raw ? { ...FRESH, ...(JSON.parse(raw) as Partial<LabState>) } : FRESH;
+  } catch {
+    shared = FRESH;
+  }
+  told();
+}
+function begin() {
+  if (read || typeof window === 'undefined') return;
+  read = true;
+  try {
+    take(window.localStorage.getItem(LAB_KEY));
+  } catch {
+    shared = FRESH;
+  }
+  // Another pane changed it: by the channel where there is one, and by the storage's own notice.
+  channel?.addEventListener('message', (event) => take(typeof event.data === 'string' ? event.data : null));
+  window.addEventListener('storage', (event) => {
+    if (event.key === LAB_KEY) take(event.newValue);
+  });
+}
+function actShared(action: LabAction) {
+  shared = reduce(shared, action);
+  const raw = JSON.stringify(shared);
+  try {
+    window.localStorage.setItem(LAB_KEY, raw);
+  } catch {
+    // A browser that keeps nothing: the panes of this one frame still agree.
+  }
+  channel?.postMessage(raw);
+  told();
+}
+const subscribe = (listener: () => void) => {
+  begin();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+};
+
+export function useSharedLab(): Lab {
+  const state = useSyncExternalStore(subscribe, () => shared, () => FRESH);
+  return useMemo(() => ({ state, act: actShared }), [state]);
+}

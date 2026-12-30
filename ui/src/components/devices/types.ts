@@ -47,6 +47,29 @@ export type DeviceConnection = { path?: PathKind; family?: IpFamily; ms?: number
  *  people's (owner only), and push rows whose origin cannot be shown (owner only). */
 export type DeviceGroup = 'mine' | 'others' | 'unattributed';
 
+/** SCRATCH (a new device), a proposal. What this Avibe itself wrote down when a device first came: when, from
+ *  where, and how it knows the address. `direct`: the Avibe saw the address itself. `tunnel`: Cloudflare
+ *  reported it. Nothing here is taken from avibe.bot, and nothing from outside changes it. */
+export type DeviceRecord = {
+  at: string;
+  city?: string;
+  ip?: string;
+  seen?: 'direct' | 'tunnel';
+  /** Who said yes, once new devices need one: a device of the same account by its name, the passkey on the
+   *  new device itself, the computer that runs Avibe, or nobody, because it was signed in when the switch
+   *  was turned on. */
+  yes?: { by: 'device'; device: string } | { by: 'passkey' } | { by: 'host' } | { by: 'guardOn' };
+};
+
+/** SCRATCH (a new device): 「新设备要我点头」 as the page shows it. `justOn`: turned on a moment ago on this
+ *  device, with how many devices count as known from now and whether he has a passkey. */
+export type GuardState = {
+  on: boolean;
+  justOn?: { known: number; passkey: boolean };
+  busy?: boolean;
+  failed?: boolean;
+};
+
 export type Device = {
   id: string;
   group: DeviceGroup;
@@ -75,12 +98,23 @@ export type Device = {
    *  close), or is bound: never filled in from a missing answer. */
   networkOpen?: boolean;
   recent?: DeviceActivity[];
+  /** SCRATCH (a new device): what this Avibe wrote down when it first came. */
+  record?: DeviceRecord;
+  /** SCRATCH (a new device): signed in, not let in yet: it waits for a yes until then. */
+  waiting?: { until: string };
 };
 
 export type ActivityEvent =
   | { kind: 'signedIn' }
-  /** `actor`: the device it was signed out from, when this viewer may know it. */
-  | { kind: 'signedOut'; actor?: string | null }
+  /** `actor`: the device it was signed out from, when this viewer may know it. `link`: from the link in the
+   *  mail about it (SCRATCH, a new device). */
+  | { kind: 'signedOut'; actor?: string | null; link?: boolean }
+  /** SCRATCH (a new device). A device never seen before signed in; one asked to come in; was let in (by a
+   *  device, or with the passkey on itself); was kept out (by a device, or by the mail's link); the switch. */
+  | { kind: 'firstSignedIn' | 'asked'; city?: string; ip?: string }
+  | { kind: 'letIn'; actor?: string | null; passkey?: boolean }
+  | { kind: 'keptOut'; actor?: string | null; link?: boolean }
+  | { kind: 'guardOn' | 'guardOff'; actor?: string | null }
   | { kind: 'healthRead'; data: HealthData[]; fromDay: string; toDay: string; task?: string }
   /** `label` only for the owner of the device it was created on. */
   | { kind: 'alarmCreated' | 'reminderCreated'; confirmed: boolean; label?: string }

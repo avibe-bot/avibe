@@ -10650,6 +10650,107 @@
       "done": "This computer is unbound",
       "notChanged": "Not unbound. Nothing changed. avibe.bot does not allow unbinding this Avibe here; the remote access switch is back as it was before.",
       "thatComputer": "the computer running Avibe"
+    },
+    "guard": {
+      "title": "New devices need my yes",
+      "lead": "A device never seen before waits after signing in, until you tap “It's me”.",
+      "justOn_one": "The {{count}} device below is signed in now and counts as known from this moment. Take a look: open one you do not know and sign it out.",
+      "justOn_other": "The {{count}} devices below are signed in now and count as known from this moment. Take a look: open one you do not know and sign it out.",
+      "justOnDismiss": "Seen",
+      "noPasskey": "You have no passkey yet. With no known device at hand, only the computer that runs Avibe can let a new device in.",
+      "makePasskey": "Make one",
+      "failed": "That did not change. Tap again.",
+      "waiting": "Waits for your yes",
+      "card": {
+        "title": "A new device wants to come in",
+        "titleOther": "A new device of {{account}} wants to come in",
+        "yes": "It's me",
+        "no": "Not me",
+        "yesOther": "Let it in",
+        "noOther": "Keep it out",
+        "close": "Put away",
+        "letIn": "It was let in.",
+        "keptOut": "It was kept out.",
+        "then": "Somebody is signing in with your account. Change your password under <go>Account security</go> at avibe.bot and sign out other devices.",
+        "expired": "This request has expired.",
+        "failed": "That did not work. Tap again.",
+        "more_one": "{{count}} more is waiting",
+        "more_other": "{{count}} more are waiting"
+      },
+      "facts": {
+        "device": "Device",
+        "account": "Account",
+        "time": "Time",
+        "from": "From",
+        "firstCame": "First came",
+        "yes": "Yes by"
+      },
+      "seen": {
+        "direct": "Direct, seen by this Avibe itself",
+        "tunnel": "Through the tunnel, as Cloudflare reports it"
+      },
+      "yesBy": {
+        "device": "“It's me” on {{device}}",
+        "passkey": "The passkey, on the device itself",
+        "host": "“It's me” on the computer that runs Avibe",
+        "guardOn": "Signed in when this switch was turned on"
+      },
+      "line": "{{device}}, {{city}}, {{time}}",
+      "linePlain": "{{device}}, {{time}}",
+      "notify": {
+        "asks": "A new device wants to come in",
+        "signedIn": "A new device signed in"
+      },
+      "wait": {
+        "title": "This device is new",
+        "lead": "It opens this Avibe once you yourself say yes.",
+        "thisDevice": "This device",
+        "ways": "Three ways, any of them",
+        "known": "A device you use",
+        "knownHow": "Open Avibe, tap “It's me”",
+        "knownNone": "None yet",
+        "host": "The computer that runs Avibe",
+        "hostHow": "Open Avibe, tap “It's me”",
+        "passkey": "Passkey",
+        "passkeyHow": "Checked right on this device",
+        "passkeyAction": "Use passkey",
+        "passkeyNone": "None made yet",
+        "passkeyFailed": "That did not pass. Try again.",
+        "listening": "Waiting for your yes",
+        "until": "Valid until {{time}}",
+        "signOut": "Sign out",
+        "refused": "This device was not let into this Avibe.",
+        "expired": "This request expired; nobody answered.",
+        "again": "Sign in again",
+        "offline": "Cannot connect. This page updates by itself once it can."
+      },
+      "strike": {
+        "title": "Remove this device?",
+        "leadIn": "It is signed out and cannot open your Avibe any more.",
+        "leadWaiting": "It is still outside. Removed, this sign-in of it is void.",
+        "action": "Remove it",
+        "done": "Removed.",
+        "then": "Somebody signed in with your account. Change your password under <go>Account security</go> at avibe.bot and sign out other devices.",
+        "used": "This link has been used.",
+        "gone": "This device is no longer there.",
+        "failed": "It was not removed. Tap again."
+      },
+      "activity": {
+        "aDevice": "A device no longer listed",
+        "firstSignedIn": "{{device}} signed in for the first time",
+        "asked": "{{device}} asked to come in",
+        "from": "{{said}} · {{from}}",
+        "letIn": "{{device}} was let in",
+        "letInBy": "{{device}} was let in · by {{actor}}",
+        "letInPasskey": "{{device}} came in with the passkey",
+        "keptOut": "{{device}} was kept out",
+        "keptOutBy": "{{device}} was kept out · by {{actor}}",
+        "keptOutLink": "{{device}} was kept out · by the link in the mail",
+        "signedOutLink": "{{device}} was signed out · by the link in the mail",
+        "on": "“New devices need my yes” turned on",
+        "off": "“New devices need my yes” turned off",
+        "by": "{{said}} · by {{actor}}"
+      }
     }
   },
   "domainField": {
