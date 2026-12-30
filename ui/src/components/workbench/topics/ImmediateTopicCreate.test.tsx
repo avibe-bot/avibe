@@ -98,6 +98,7 @@ const FULL_CAPABILITIES = {
 
 const EMPTY_BOTS: BotsState = {
   bots: [],
+  statusBySession: {},
   loaded: true,
   canManage: true,
   mainBotUnavailable: false,

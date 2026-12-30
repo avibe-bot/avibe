@@ -73,6 +73,7 @@ SERVICE_PHASE_RUNNING = "running"
 #: knows. The service records it just before exiting; whoever started it, and
 #: ``vibe status``, report this sentence instead of "the process exited".
 SERVICE_START_FAILURE_DATABASE_DISK_FULL = "database_disk_full"
+SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE = "native_lease_unsafe"
 SERVICE_START_FAILURE_INTERRUPTED_FIRST_START = "interrupted_first_start"
 #: ``vibe status`` while the service backs up, migrates or validates the database.
 DATABASE_MIGRATING_DETAIL = (
@@ -323,7 +324,27 @@ def space_refusal_detail(refusal: dict, language: str = "en") -> str:
     return t(key, language, need=f"{tenths // 10}.{tenths % 10} GB", path=refusal["path"])
 
 
-def service_start_failure(pid: int | None = None, *, since: float | None = None) -> dict | None:
+def native_lease_unsafe_detail(path: str, language: str = "en") -> str:
+    from vibe.i18n import t
+
+    if os.name == "nt":
+        clean = path.rstrip("\\/")
+        escaped = re.sub(r"['\u2018\u2019\u201a\u201b]", lambda match: match.group(0) * 2, clean)
+        inspect_cmd = f"Get-Item -LiteralPath '{escaped}' -Force"
+        key = "storage.startup.nativeLeaseUnsafeWindows"
+    else:
+        clean = path.rstrip("/")
+        inspect_cmd = f"ls -ld {shlex.quote(clean)}"
+        key = "storage.startup.nativeLeaseUnsafe"
+    return t(key, language, inspect_cmd=inspect_cmd)
+
+
+def service_start_failure(
+    pid: int | None = None,
+    *,
+    since: float | None = None,
+    language: str = "en",
+) -> dict | None:
     """The recorded failure with its user-facing ``detail``.
 
     ``pid`` limits it to that service process; ``since`` to a start made at or
@@ -347,7 +368,20 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
         unchanged = refusal.get("nothing_changed")
         if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
             return None
-        return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
+        return {**record, "detail": space_refusal_detail(refusal, language), "receipt_reason": "runtime_not_ready"}
+    if record.get("code") == SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE:
+        path = record.get("path")
+        directory = paths.get_state_dir() / "native-takeover"
+        if not isinstance(path, str) or not path.isprintable():
+            return None
+        candidate = Path(path)
+        if candidate != directory and not (candidate.parent == directory and re.fullmatch(r"[a-z0-9_-]+\.lock", candidate.name)):
+            return None
+        return {
+            **record,
+            "detail": native_lease_unsafe_detail(path, language),
+            "receipt_reason": "runtime_not_ready",
+        }
     if record.get("code") == SERVICE_START_FAILURE_INTERRUPTED_FIRST_START:
         path = record.get("path")
         if not isinstance(path, str) or not path:
@@ -2995,7 +3029,7 @@ def _starting_record_outlived_its_start(status: dict) -> bool:
     return time.time() - written_at > SERVICE_SLOW_START_TIMEOUT_SECONDS
 
 
-def render_status(*, detect_extra_processes: bool = True):
+def render_status(*, detect_extra_processes: bool = True, language: str = "en"):
     status = read_status()
     resolved = resolve_service_state(detect_extra_processes=detect_extra_processes)
     owner_pid = resolved.owner_pid
@@ -3013,7 +3047,7 @@ def render_status(*, detect_extra_processes: bool = True):
         status["state"] = resolved.state
         status["detail"] = resolved.detail
         status["service_pid"] = resolved.service_pid
-    failure = service_start_failure() if not running else None
+    failure = service_start_failure(language=language) if not running else None
     if failure is not None:
         # The last start ended for a reason the service recorded; nothing has
         # started since (a start that did clears the record).
