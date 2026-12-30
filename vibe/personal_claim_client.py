@@ -113,11 +113,12 @@ class Grant:
     subject: str
     email: str
     hostname: str
-    # For the question only. What is accepted is the account and the address.
-    organization: str = field(default="", compare=False)
-    shared: bool = field(default=False, compare=False)
-    replaces: str = field(default="", compare=False)  # The computer that this Avibe leaves.
-    instance: str = field(default="", compare=False)  # Which Avibe, where avibe.bot says so before anything is accepted.
+    # Compared too: the key counts only for what the question said.
+    organization: str = ""
+    shared: bool = False
+    replaces: str = ""  # The computer that this Avibe leaves.
+    # Which Avibe, for a choice of a login only. Compared with the Avibe that the key is for, not with a second saying.
+    instance: str = field(default="", compare=False)
 
     @classmethod
     def parse(cls, data: dict, hostname: str) -> Grant:
@@ -129,11 +130,12 @@ class Grant:
         if place is not None and not (isinstance(place, dict) and text(place.get("name"), 200)):
             raise ClaimError("invalid_claim_response")
         leaves = data.get("replaces")
-        if leaves is not None and not isinstance(leaves, dict):
+        shared = data.get("shared")
+        if leaves is not None and not isinstance(leaves, dict) or shared is not None and not isinstance(shared, bool):
             raise ClaimError("invalid_claim_response")
         # The other computer chose that name itself. One that cannot be shown must not hide that there is one.
         old = (leaves["computer"] if text(leaves.get("computer"), 120) else "another computer") if leaves is not None else ""
-        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", data.get("shared") is True, old,
+        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", bool(shared), old,
                    data["instance_id"] if text(data.get("instance_id"), 120) else "")
 
 
@@ -327,7 +329,7 @@ class ClaimsClient:
         try:
             instance, pairing = d["instance"], d["pairing"]
             if (status == 200 and d.get("status") == "redeemed" and Grant.parse(d, instance["hostname"]) == approved
-                    and text(instance["id"], 120) and instance["public_url"] == "https://" + approved.hostname
+                    and text(instance["id"], 120) and approved.instance in ("", instance["id"]) and instance["public_url"] == "https://" + approved.hostname
                     and text(pairing["pairing_key"], 512) and _instant(pairing["expires_at"]) <= ticket.deadline):
                 key = pairing["pairing_key"]
                 return Issuance(instance["id"], approved.hostname, key, self._disposition(d, key), pairing.get("plain") is True)

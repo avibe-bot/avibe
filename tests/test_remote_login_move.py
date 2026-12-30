@@ -65,6 +65,34 @@ def test_an_agent_reads_from_where_it_came(claim_peer, halves, monkeypatch, caps
     assert agent.wait() == 0 and "moved here from MacBook Pro" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("runs", [True, False])
+def test_an_agent_reads_it_also_when_the_waiting_half_died_while_it_started_avibe(claim_peer, halves, service, monkeypatch, capsys, runs):
+    monkeypatch.setattr(remote_access, "_json_request", lambda *_a, **_k: _response())
+    _moves(claim_peer)
+    assert agent.start("actual@fixture.test") == 0 and halves.finish() == 0
+    agent._write(**{**{k: v for k, v in agent._read().items() if k != "started"}, "state": "starting", "pid": 4242424, "born": "gone"})
+    service.running = runs
+    capsys.readouterr()
+
+    assert agent.wait() == (0 if runs else 1)
+
+    said = capsys.readouterr()
+    assert "moved here from MacBook Pro" in said.out and ("Ready." in said.out) is runs and ("not running yet" in said.err) is not runs
+
+
+def test_an_agent_that_cancels_too_late_reads_what_has_moved(claim_peer, halves, service, monkeypatch, capsys):
+    monkeypatch.setattr(remote_access, "_json_request", lambda *_a, **_k: _response())
+    _moves(claim_peer)
+    assert agent.start("actual@fixture.test") == 0
+    monkeypatch.setattr(agent, "end_waiting", lambda: halves.finish() == 0)
+    capsys.readouterr()
+
+    assert agent.cancel() == 1
+
+    said = capsys.readouterr()
+    assert "moved here from MacBook Pro" in said.out and "Too late to cancel" in said.err
+
+
 def test_the_way_back_is_the_same_command(left, service, capsys):
     _moves(left.peer, "ubuntu-server")
     left.terminal.answers = ["yes", "y"]

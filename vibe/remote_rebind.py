@@ -187,7 +187,8 @@ TEXT = {
     "link_organization": (
         "  Organization: {organization}\n"
         "Administrators of the organization see this Avibe in the Console and can delete\n"
-        "it. They cannot open it.\n"
+        "it. They can open it only if you give access to them or to a group: they decide\n"
+        "who is in a group.\n"
     ),
     "link_replaces": (
         "This Avibe is now on {computer}. That computer can no longer be opened from\n"

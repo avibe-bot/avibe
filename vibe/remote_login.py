@@ -189,14 +189,16 @@ def _cleared() -> bool:
     return remote_rebind._offer_reset(context, disclose=disclose) == "reset"
 
 
-def say_standing(host: str, email: str, *, started: bool, organization: str = "", replaces: str = "") -> int:
-    from vibe import cli
-
-    # For an Agent, which was not asked. A person has read both in the question.
-    if organization:
+def say_change(attempt: dict) -> None:
+    """What came with the binding, for an Agent, which was not asked. A person has read both in the question."""
+    if organization := attempt.get("organization"):
         print(TEXT["belongs"].format(organization=organization))
-    if replaces:
+    if replaces := attempt.get("replaces"):
         print(TEXT["moved"].format(computer=replaces))
+
+
+def say_standing(host: str, email: str, *, started: bool) -> int:
+    from vibe import cli
 
     if not started:
         print(TEXT["start_failed"], file=sys.stderr)
