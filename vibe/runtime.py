@@ -2672,6 +2672,17 @@ def _stop_runtime_pid(
         stopped = True  # The intended execution is already gone.
     except (psutil.Error, OSError):
         stopped = False  # Unverifiable is not stale: keep the record for retry.
+    if not stopped and os.name == "nt" and role in {"service-owner", "service-extra"}:
+        # After restart both the venv launcher and its child can be selected.
+        # Stopping one can end the other during home verification or before
+        # stop_pid's liveness check. Observe exit only; never retry a signal.
+        try:
+            psutil.Process(pid).wait(timeout=min(timeout, 0.5))
+            stopped = True
+        except psutil.NoSuchProcess:
+            stopped = True
+        except (psutil.Error, OSError):
+            return False  # Still alive or unverifiable: keep the record.
     if stopped and record:
         record.forget()
     return stopped
