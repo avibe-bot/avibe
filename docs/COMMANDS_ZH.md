@@ -928,7 +928,7 @@ Session 写给发送方的一条消息；没能启动、失败、取消或中断
 回答、又什么都不再做的 Session 会向发送方点名一次，怎样才算见
 [`vibe agent run`](CLI_ZH.md#vibe-agent-run)。
 
-`--bot` 和 `--session-id` 是旧写法，现在是 `vibe send`。到 3.2.16 为止话仍然会这样送到，
+`--bot` 和 `--session-id` 是旧写法，现在是 `vibe send`。到 3.3.1 为止话仍然会这样送到，
 两边都会看到现在该用的命令。`--sync` 和 `--wait-timeout` 会被拒绝；`--callback`、
 `--callback-session-id` 和 `--no-callback` 不起作用。见
 [`vibe agent run`](CLI_ZH.md#vibe-agent-run)。

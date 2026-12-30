@@ -123,7 +123,7 @@ own. A Session has none of these; a Bot has all three.
   carries a Session's last reply back, no command waits for one, and
   `vibe agent run` only brings in somebody new: a Session or a fork. Its old forms
   that name somebody who is there (`--bot`, `--session-id`) become a `vibe send`
-  through 3.2.16, and both sides are told the command to use: a script may call them
+  through 3.3.1, and both sides are told the command to use: a script may call them
   only on the day something is on fire. `--sync` and `--wait-timeout` are refused
   before anything is sent; the callback flags do nothing. A run that could not start,
   failed, was canceled or was interrupted still tells its sender at once;
