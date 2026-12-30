@@ -418,6 +418,13 @@ def _in_a_group(im_room: str | None) -> bool:
     return bool(im_room) and not parse_session_key(im_room).is_dm
 
 
+def _left_behind(conn: Connection, turn_id: str) -> Any:
+    """The line of a process that died before the Session had read it: its row and its text."""
+    return conn.execute(sql(
+        f"SELECT id, content_text FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :net AND context_seq IS NULL LIMIT 1"),
+        {"turn": turn_id, "net": NET}).first()
+
+
 def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool | None = True, *, refused: str | None = None) -> tuple[str, str] | None:
     """The line for an end that told a person who asked nothing, and what the Session would sleep on in vain (``refused``), kept as an
     input of this very Turn: its row and its text. None when there is neither. ``length``: 0 where there are no words, None where
@@ -430,11 +437,7 @@ def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bo
     gone, heard = lost(conn, turn_id, length) if length is not None else (False, None)
     if not (line := "\n".join(filter(None, (_line(conn, session_id, heard) if gone else None, refused)))):
         return None
-    # A process that died before the answer to it was written left one behind.
-    left = conn.execute(sql(
-        f"SELECT id, content_text FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND author_name = :net AND context_seq IS NULL LIMIT 1"),
-        {"turn": turn_id, "net": NET}).first()
-    if left:
+    if left := _left_behind(conn, turn_id):
         return left[0], left[1]
     row = messages_service.append(
         conn, scope_id=None, session_id=session_id, platform="avibe", author="harness", author_name=NET, source="harness",
@@ -790,11 +793,12 @@ def _before_and_after_the_line(conn: Connection, session_id: str, turn_id: str, 
     from storage.agent_transcript import last_response
     from storage.session_delegations import turn_took_person_input
 
-    if line := came_back(conn, session_id, turn_id):  # Vibey: the same Turn went on for one step.
+    line = came_back(conn, session_id, turn_id)
+    if line or _left_behind(conn, turn_id):  # Vibey: the same Turn went on for one step, or was about to.
         before, last = last_response(conn, session_id, before=line), last_response(conn, session_id)
         if not before or before.turn_id != turn_id:
             return "", "", None, turn_id
-        ended = last.context_seq > line and not last.has_tool_calls and last.stop_reason == "stop"
+        ended = line and last.context_seq > line and not last.has_tool_calls and last.stop_reason == "stop"
         return words_left(conn, session_id, _written(conn, last.row_id), slip=slip) if ended else None, words_left(
             conn, session_id, _written(conn, before.row_id), slip=slip), before.context_seq, turn_id
     began = conn.execute(sql("SELECT d.dedupe_key FROM session_turns t JOIN message_deliveries d ON d.id = t.initial_delivery_id WHERE t.id = :turn"),
