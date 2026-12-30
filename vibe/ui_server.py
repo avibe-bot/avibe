@@ -10112,6 +10112,34 @@ def rebind_status():
     return _claim_route(lambda service: jsonify(service.overview()), constrained=True)
 
 
+@app.route("/api/remote-access/rebind/sign-in", methods=["POST"])
+def sign_in_again_start():
+    """A damaged binding gets its Avibe back: a link to avibe.bot, opened by the person at this computer."""
+    from vibe.personal_claim_client import ClaimError
+    from vibe.personal_claims import sign_in_claims
+
+    def start(_service):
+        if not isinstance(request.json, dict) or set(request.json) - {"locale"}:
+            raise ClaimError("invalid_request")
+        return jsonify(sign_in_claims.start(request.json.get("locale", "en"), on_bound=_on_claim_bound)), 201
+
+    return _claim_route(start, constrained=True)
+
+
+@app.route("/api/remote-access/rebind/sign-in/<claim_id>", methods=["GET"])
+def sign_in_again_state(claim_id):
+    from vibe.personal_claims import sign_in_claims
+
+    return _claim_route(lambda _service: jsonify(sign_in_claims.state(claim_id)), constrained=True)
+
+
+@app.route("/api/remote-access/rebind/sign-in/<claim_id>/cancel", methods=["POST"])
+def sign_in_again_cancel(claim_id):
+    from vibe.personal_claims import sign_in_claims
+
+    return _claim_route(lambda _service: jsonify(sign_in_claims.cancel(claim_id)), constrained=True)
+
+
 @app.route("/api/remote-access/rebind/claims", methods=["POST"])
 def rebind_claim_start():
     return _start_redirect_claim(constrained=True)
@@ -17718,12 +17746,14 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
                 include_local_error_detail=_has_runtime_management_access(context),
             )
             changed = True
-        if context is not None and not manages(context) and isinstance(data.get("scope_id"), str) and data["scope_id"]:
+        if context is not None and isinstance(data.get("scope_id"), str) and data["scope_id"]:
             from storage.messages_service import redact_inaccessible_message_scopes
+            from vibe.authorization import AuthorizationContext
 
-            with _projects_engine().connect() as conn:
-                if redact_inaccessible_message_scopes(conn, [data], context):
-                    changed = True
+            if isinstance(context, AuthorizationContext) and not manages(context):
+                with _projects_engine().connect() as conn:
+                    if redact_inaccessible_message_scopes(conn, [data], context):
+                        changed = True
         text = data.get("text")
         author = str(data.get("author") or "").strip()
         content = data.get("content") if isinstance(data.get("content"), dict) else None

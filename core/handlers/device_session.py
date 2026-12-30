@@ -15,14 +15,14 @@ from sqlalchemy import select
 from core import async_timeouts
 from core import surface_v1 as wire
 from core.bots import bot_from_agent, bot_voice, voice_target_refusal
-from storage.agent_session_rows import bot_session_id_for_handle
+from core.device_farewell import is_quiet_handoff
 from core.handlers.device_chat import identifier
 from core.handlers.device_idle import QuietHours, quiet_settings, resolve_quiet_hours
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
 from core.handlers.surface_text import sentences, spoken_text, transcript
 from core.runtime_work import land_step
 from storage import device_pending, surface_text, voice_hardware_setting
-from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.agent_session_rows import bot_session_id_for_handle, visible_bot_session_agent_id
 from storage.db import get_cached_sqlite_engine
 from storage.models import agents
 from vibe.i18n import t
@@ -587,6 +587,9 @@ class DeviceSessions:
                 return {"request_id": rid, "outcome": "silent"}
             if state["state"] == "retired" or state["completed"]:
                 reply = self._copy("sessionNotFinished")
+            elif is_quiet_handoff(text):
+                # The original words are already admitted; only omit the acknowledgment.
+                return {"request_id": rid, "outcome": "silent"}
             else:
                 name = " ".join(conversation.display_name.split())
                 reply = self._copy("sessionHandoff", name=name)
