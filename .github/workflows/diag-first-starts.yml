@@ -17,10 +17,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [now, repaired]
-        line: [fast]
-        shard: [1, 2]
-        count: [10]
         include:
           - {arm: now, line: slow, shard: 1, count: 3}
           - {arm: repaired, line: slow, shard: 1, count: 3}

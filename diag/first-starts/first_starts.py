@@ -112,10 +112,39 @@ stop(OLD)
 assert not mine() and running() is None
 assert not [p for p in (HOME / ".avibe").rglob("cli-proxy-api") if hashlib.sha256(p.read_bytes()).hexdigest() == new_sum]
 subprocess.run(["cp", "-a", str(HOME), str(SNAP)], check=True)
-if os.environ.get("SLOW"):  # about 5 Mbit/s for everything that comes in: the engine alone takes a minute and a half
-    dev = subprocess.run("ip route show default | awk '{print $5}'", shell=True, capture_output=True, text=True).stdout.split()[0]
-    for cmd in (f"tc qdisc add dev {dev} handle ffff: ingress", f"tc filter add dev {dev} parent ffff: protocol ip prio 50 u32 match ip src 0.0.0.0/0 police rate 5mbit burst 200k drop flowid :1"):
-        subprocess.run(["sudo", *cmd.split()], check=True)
+EXTRA = {}
+if os.environ.get("SLOW"):  # everything the new Avibe fetches comes at about 5 Mbit/s: the engine alone takes a minute and a half
+    import socket
+    import socketserver
+    import threading
+
+    class Slow(socketserver.BaseRequestHandler):
+        def handle(self):
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += self.request.recv(4096)
+            host, port = head.split()[1].decode().rsplit(":", 1)
+            with socket.create_connection((host, int(port)), 30) as far:
+                self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+
+                def up():
+                    while data := self.request.recv(65536):
+                        far.sendall(data)
+
+                threading.Thread(target=up, daemon=True).start()
+                while data := far.recv(16384):
+                    self.request.sendall(data)
+                    time.sleep(len(data) / 625_000)
+
+    class Server(socketserver.ThreadingTCPServer):
+        daemon_threads = allow_reuse_address = True
+
+        def handle_error(self, *_):
+            pass
+
+    slow = Server(("127.0.0.1", 0), Slow)
+    threading.Thread(target=slow.serve_forever, daemon=True).start()
+    EXTRA = {"HTTPS_PROXY": f"http://127.0.0.1:{slow.server_address[1]}", "https_proxy": f"http://127.0.0.1:{slow.server_address[1]}"}
 print(json.dumps({"old": old_tag, "new": new_tag, "starts": COUNT}), flush=True)
 
 for n in range(1, COUNT + 1):
@@ -124,7 +153,7 @@ for n in range(1, COUNT + 1):
     log = HOME / ".avibe/logs/vibe_remote.log"
     size = log.stat().st_size if log.exists() else 0
     begin = time.monotonic()
-    p = subprocess.Popen(["vibe", "start", "--no-open-browser"], env=env(NEW), cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(["vibe", "start", "--no-open-browser"], env={**env(NEW), **EXTRA}, cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     up = wait(lambda: running() == new_sum, LIMIT)
     total = round(time.monotonic() - begin, 1)
     try:
