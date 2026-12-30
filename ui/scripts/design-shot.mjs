@@ -351,6 +351,245 @@ if (prefixes.some((prefix) => prefix.startsWith('voice/lab')) && lang === 'zh') 
   else await Promise.race([voiceWalk().catch((error) => console.error(`voice walk: ${String(error)}`)), new Promise((done) => setTimeout(done, 120_000))]);
 }
 
+// SCRATCH (the read-aloud lab), never merged: the BUILT chat walked at a phone's width with sounds beside it,
+// as the page that holds it has them. Two sentences sound (a tone each); the third is left out, so that one
+// tap meets a sound that does not come. What was seen goes to `_walk/aloud.json`.
+async function aloudWalk() {
+  const dir = join(out, '_walk');
+  await mkdir(join(dir, 'aloud-sounds'), { recursive: true });
+  await writeFile(join(dir, 'aloud-sounds', 'longanlingxin_02_weather.mp3'), tone(2.5));
+  await writeFile(join(dir, 'aloud-sounds', 'longanlingxin_01_schedule.mp3'), tone(6));
+  const root = resolve(out);
+  const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.png': 'image/png', '.mp3': 'audio/wav', '.woff2': 'font/woff2' };
+  const built = createHttpServer(async (request, response) => {
+    const file = resolve(root, `.${decodeURIComponent(new URL(request.url ?? '/', 'http://built').pathname)}`);
+    if (!file.startsWith(root)) return void response.writeHead(403).end();
+    const body = await readFile(file).catch(() => null);
+    if (body === null) return void response.writeHead(404).end();
+    response.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(body);
+  });
+  await new Promise((done) => built.listen(0, '127.0.0.1', done));
+  const seen = {};
+  const errors = [];
+  const address = (frame, more = '') => `http://127.0.0.1:${built.address().port}/_aloud/design.html?frame=aloud%2Flab%2F${frame}&theme=light&sounds=..%2F_walk%2Faloud-sounds%2F&wait=900${more.includes('lang=') ? '' : '&lang=zh'}${more}`;
+  const bubble = (id) => `[data-message-id="${id}"] [data-message-bubble]`;
+  const opened = async (walker, frame, more) => {
+    const page = await walker.context.newPage();
+    page.on('pageerror', (error) => errors.push(String(error)));
+    // Every sound the page makes can be asked how it stands.
+    await page.addInitScript(() => {
+      const Real = window.Audio;
+      window.__sounds = [];
+      window.Audio = function Audio(...args) {
+        const made = new Real(...args);
+        window.__sounds.push(made);
+        return made;
+      };
+    });
+    await page.goto(address(frame, more));
+    await page.locator(bubble('m_weather')).waitFor({ timeout: 30_000 });
+    await page.waitForTimeout(400);
+    return page;
+  };
+  const part = async (name, what) => {
+    try {
+      await what();
+    } catch (error) {
+      errors.push(`${name}: ${String(error)}`);
+    }
+  };
+  const mark = (page) => page.evaluate(() => {
+    const el = document.querySelector('[data-aloud]');
+    const line = document.querySelector('[data-aloud-line]');
+    return {
+      phase: el?.getAttribute('data-aloud') ?? null,
+      on: (el ?? line)?.closest('[data-message-id]')?.getAttribute('data-message-id') ?? null,
+      line: line ? `${line.getAttribute('data-aloud-line')}: ${line.textContent}` : null,
+      sounds: (window.__sounds ?? []).map((each) => ({ file: each.src.split('/').pop(), paused: each.paused, at: Math.round(each.currentTime * 10) / 10, ended: each.ended })),
+    };
+  });
+  const bar = (page) => page.evaluate(() => {
+    const el = document.querySelector('[data-message-bar]');
+    if (!el) return null;
+    const row = el.lastElementChild;
+    const box = el.getBoundingClientRect();
+    return {
+      window: window.innerWidth,
+      left: Math.round(box.left),
+      right: Math.round(box.right),
+      width: Math.round(box.width),
+      rowNeeds: row.scrollWidth,
+      rowHas: row.clientWidth,
+      items: [...row.querySelectorAll('button')].map((each) => `${each.textContent} ${Math.round(each.getBoundingClientRect().width)}`),
+      lastEndsAt: Math.round([...row.querySelectorAll('button')].pop().getBoundingClientRect().right),
+    };
+  });
+  const read = async (page, id) => {
+    await page.locator(bubble(id)).click({ timeout: 10_000 });
+    await page.locator('[data-bar-read]').click({ timeout: 10_000 });
+  };
+  const until = async (page, selector, limit = 8000) => {
+    const from = Date.now();
+    await page.locator(selector).first().waitFor({ timeout: limit });
+    return Date.now() - from;
+  };
+  const gone = async (page, selector, limit = 12_000) => {
+    const from = Date.now();
+    await page.locator(selector).first().waitFor({ state: 'detached', timeout: limit });
+    return Date.now() - from;
+  };
+
+  const phone = await launchSafeBrowser({ contextOptions: { viewport: { width: 375, height: 812 }, deviceScaleFactor: 2 } });
+  await part('the way', async () => {
+    const page = await opened(phone, 'try-small');
+    seen.before = await mark(page);
+    await page.locator(bubble('m_weather')).click();
+    await page.locator('[data-message-bar]').waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+    seen.bar375 = await bar(page);
+    await page.screenshot({ path: join(dir, 'aloud-1-bar.png') });
+    await page.locator('[data-bar-read]').click();
+    await page.waitForTimeout(250);
+    seen.afterTap = { ...(await mark(page)), barStillThere: await page.locator('[data-message-bar]').count() };
+    await page.screenshot({ path: join(dir, 'aloud-2-waiting.png') });
+    seen.msToSpeaking = 250 + await until(page, '[data-aloud="speaking"]');
+    await page.waitForTimeout(300);
+    seen.speaking = await mark(page);
+    await page.screenshot({ path: join(dir, 'aloud-3-speaking.png') });
+    seen.msToItsEnd = await gone(page, '[data-aloud]');
+    seen.afterItsEnd = await mark(page);
+    // Another message read: the first stops.
+    await read(page, 'm_schedule');
+    await until(page, '[data-aloud="speaking"]');
+    await read(page, 'm_weather');
+    await page.waitForTimeout(200);
+    seen.another = await mark(page);
+    seen.marksAtOnce = await page.locator('[data-aloud]').count();
+    await until(page, '[data-aloud="speaking"]');
+    // A tap on the bars stops it.
+    await page.locator('[data-aloud]').click();
+    await page.waitForTimeout(200);
+    seen.barsTapped = await mark(page);
+    // The bar of the one that is read says 「停下」.
+    await read(page, 'm_schedule');
+    await until(page, '[data-aloud="speaking"]');
+    await page.locator(bubble('m_schedule')).click();
+    await page.locator('[data-message-bar]').waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+    seen.barWhileRead = await bar(page);
+    await page.screenshot({ path: join(dir, 'aloud-4-stop-in-bar.png') });
+    await page.locator('[data-bar-read]').click();
+    await page.waitForTimeout(200);
+    seen.stoppedFromBar = await mark(page);
+    // Stopped before the first sound: nothing sounds later.
+    await read(page, 'm_weather');
+    await page.waitForTimeout(250);
+    await page.locator('[data-aloud="waiting"]').click();
+    await page.waitForTimeout(1500);
+    seen.stoppedWhileWaiting = await mark(page);
+    // One whose sound does not come: a line in the same place, gone by itself.
+    await read(page, 'm_release');
+    await until(page, '[data-aloud-line]');
+    seen.missing = await mark(page);
+    await page.screenshot({ path: join(dir, 'aloud-5-not-read.png') });
+    seen.msLineStood = await gone(page, '[data-aloud-line]');
+    await page.close();
+  });
+  await part('leaving', async () => {
+    // Leaving the chat stops it.
+    const page = await opened(phone, 'try-small');
+    await read(page, 'm_schedule');
+    await until(page, '[data-aloud="speaking"]');
+    await page.locator('button:has(svg.lucide-arrow-left)').first().click({ timeout: 10_000 });
+    await page.locator(bubble('m_weather')).waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(400);
+    seen.afterLeaving = await mark(page);
+    await page.close();
+  });
+  await part('used up', async () => {
+    const page = await opened(phone, 'try-small', '&aloud=used');
+    await read(page, 'm_weather');
+    await page.waitForTimeout(250);
+    const atOnce = await mark(page);
+    await until(page, '[data-aloud-line]');
+    seen.usedUp = { atOnce: atOnce.phase, ...(await mark(page)) };
+    await page.screenshot({ path: join(dir, 'aloud-6-used-up.png') });
+    seen.usedUp.msLineStood = await gone(page, '[data-aloud-line]');
+    await page.close();
+  });
+  await part('not set up', async () => {
+    const page = await opened(phone, 'try-small', '&aloud=off');
+    await page.locator(bubble('m_weather')).click();
+    await page.locator('[data-message-bar]').waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+    seen.notSetUp = { ...(await bar(page)), readItems: await page.locator('[data-bar-read]').count() };
+    await page.close();
+  });
+  await part('his own', async () => {
+    const page = await opened(phone, 'try-small');
+    await page.locator(bubble('u_weather')).click();
+    await page.locator('[data-message-bar]').waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(300);
+    seen.hisOwn = { ...(await bar(page)), readItems: await page.locator('[data-bar-read]').count() };
+    await page.close();
+  });
+  // How the row of five stands at other widths, and in English.
+  seen.widths = {};
+  for (const [width, more] of [[320, ''], [360, ''], [375, ''], [390, ''], [430, ''], [375, '&lang=en'], [390, '&lang=en'], [430, '&lang=en']]) {
+    await part(`width ${width}${more}`, async () => {
+      const page = await opened(phone, 'try-small', more);
+      await page.setViewportSize({ width, height: 812 });
+      await page.waitForTimeout(300);
+      await page.locator(bubble('m_weather')).click();
+      await page.locator('[data-message-bar]').waitFor({ timeout: 10_000 });
+      await page.waitForTimeout(300);
+      seen.widths[`${width}${more.replace('&lang=', ' ')}`] = await bar(page);
+      if (more) await page.screenshot({ path: join(dir, `aloud-bar-en-${width}.png`) });
+      await page.close();
+    });
+  }
+  await phone.close();
+
+  const desk = await launchSafeBrowser({ contextOptions: { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 } });
+  await part('with a mouse', async () => {
+    const page = await opened(desk, 'try-desk');
+    await page.locator(bubble('m_weather')).hover();
+    await page.waitForTimeout(400);
+    const beside = () => page.evaluate(() => {
+      const el = document.querySelector('[data-beside-read]');
+      const box = el?.getBoundingClientRect();
+      const bubbleBox = document.querySelector('[data-message-id="m_weather"] [data-message-bubble]').getBoundingClientRect();
+      return el ? { label: el.getAttribute('aria-label'), hidden: el.hidden, left: Math.round(box.left), top: Math.round(box.top), bubbleRight: Math.round(bubbleBox.right), siblings: el.parentElement.children.length } : null;
+    });
+    seen.beside = await beside();
+    await page.screenshot({ path: join(dir, 'aloud-7-desk-beside.png') });
+    await page.locator('[data-beside-read]').click({ timeout: 10_000 });
+    await page.waitForTimeout(250);
+    seen.deskAfterClick = { ...(await mark(page)), beside: await beside() };
+    await until(page, '[data-aloud="speaking"]');
+    await page.screenshot({ path: join(dir, 'aloud-8-desk-speaking.png') });
+    await page.locator(bubble('m_weather')).hover();
+    await page.locator('[data-beside-read]').click({ timeout: 10_000 });
+    await page.waitForTimeout(200);
+    seen.deskStopped = await mark(page);
+    // His own bubble has two small buttons, as today.
+    await page.locator(bubble('u_weather')).hover();
+    await page.waitForTimeout(400);
+    seen.besideHisOwn = await page.evaluate(() => ({ read: document.querySelectorAll('[data-beside-read]').length }));
+    await page.close();
+  });
+  await desk.close();
+  await writeFile(join(dir, 'aloud.json'), JSON.stringify({ seen, errors }, null, 2));
+  built.close();
+}
+
+// SCRATCH (the read-aloud lab), never merged: the chat to hold as a small static app beside the pictures.
+if (prefixes.some((prefix) => prefix.startsWith('aloud/lab')) && lang === 'zh') {
+  const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-aloud.scratch.mjs'), join(out, '_aloud')], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
+  if (built.status !== 0) console.error(`aloud build: exit ${built.status}`);
+  else await Promise.race([aloudWalk().catch((error) => console.error(`aloud walk: ${String(error)}`)), new Promise((done) => setTimeout(done, 300_000))]);
+}
+
 if (manifestPath && shots.length) {
   // One manifest can index frames of several repositories (avibe-bot-backend exports into the same
   // Show Page), each entry naming its canvas; entries from before that live in `canvas`. Merge:

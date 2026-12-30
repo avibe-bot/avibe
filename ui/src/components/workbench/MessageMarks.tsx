@@ -9,9 +9,11 @@ import type { MessageReaction } from '../../context/ApiContext';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
 import { leaveEmoji, playEmoji } from '../../lib/emojiMotion';
 import { counted } from '../../lib/reactions';
+import { stopAloud, useAloud } from '../../lib/readAloud';
 import { cn } from '../../lib/utils';
 import { Drawing } from './EmojiDrawing';
 import { SEEN_CAPSULE, SEEN_EYES, SEEN_PLACE } from './useSeenSign';
+import './contacts/voiceSheet.css';
 
 const SIZE = 18;
 const MOVES_OVER = { duration: 260, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' };
@@ -24,20 +26,23 @@ const MARGIN = 4;
 type Stood = { width: number; each: Map<string, { count: number; from: number; home: HTMLElement }> };
 
 /** `seen`: the eyes, `live` when they have just been put there. `own`: the reader's side, whose inner corner is the left one. */
-export function MessageMarks({ reactions, seen, own, onReact }: {
+export function MessageMarks({ reactions, seen, own, onReact, messageId }: {
   reactions?: MessageReaction[];
   seen?: 'live' | 'still';
   own: boolean;
   onReact?: (emoji: string) => void;
+  /** SCRATCH (the read-aloud lab): the message, so that the same corner says that it is being read aloud. */
+  messageId?: string;
 }) {
   const { t } = useTranslation();
+  const aloud = useAloud(own ? undefined : messageId);
   const pill = useRef<HTMLSpanElement>(null);
   const capsule = useRef<HTMLSpanElement>(null);
   const items = counted(reactions);
   const eyes = Boolean(seen) && !reactions?.some((each) => each.by === 'agent');
   // What stood there when the row was drawn is put back still; only what comes while it stands there moves.
   const before = useRef<Stood | null>(null);
-  const now = [...items.map((each) => `${each.emoji} ${each.count}`), ...(eyes ? [SEEN_EYES] : [])].join('|');
+  const now = [...items.map((each) => `${each.emoji} ${each.count}`), ...(eyes ? [SEEN_EYES] : []), ...(aloud.phase ? [`aloud ${aloud.phase}`] : []), ...(aloud.why ? [`aloud ${aloud.why}`] : [])].join('|');
   useLayoutEffect(() => {
     const el = pill.current;
     const had = before.current;
@@ -107,6 +112,31 @@ export function MessageMarks({ reactions, seen, own, onReact }: {
       {eyes && (
         <span data-eyes="" role="img" aria-label={t('chat.seen')} className="pointer-events-none relative">
           <Drawing emoji={SEEN_EYES} size={SIZE} />
+        </span>
+      )}
+      {aloud.phase && (
+        // It is being read aloud: four small dots until the first sound, then the moving bars. A tap stops it.
+        <button
+          type="button"
+          data-aloud={aloud.phase}
+          aria-label={t('chat.aloud.stop')}
+          title={t('chat.aloud.stop')}
+          onClick={stopAloud}
+          className="relative flex h-5 items-center rounded-full px-1 text-mint-ink"
+        >
+          <span className={cn('voice-bars h-3', aloud.phase === 'waiting' && 'voice-bars-waiting')}>
+            <i />
+            <i />
+            <i />
+            <i />
+          </span>
+          <span className="sr-only" role="status">{t(aloud.phase === 'waiting' ? 'chat.aloud.waiting' : 'chat.aloud.speaking')}</span>
+        </button>
+      )}
+      {aloud.why && (
+        // Why it could not, where the bars would stand: one line, gone by itself.
+        <span data-aloud-line={aloud.why} role="status" className="relative whitespace-nowrap px-1 text-[11px] leading-none text-gold-ink">
+          {t(aloud.why === 'usedUp' ? 'chat.aloud.usedUp' : 'chat.aloud.failed')}
         </span>
       )}
     </span>

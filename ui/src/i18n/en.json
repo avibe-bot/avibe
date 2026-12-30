@@ -7901,6 +7901,14 @@
     },
     "pendingSend": {
       "sending": "Sending…"
+    },
+    "aloud": {
+      "read": "Read aloud",
+      "stop": "Stop",
+      "usedUp": "This month's voice is used up",
+      "failed": "It was not read. Tap again",
+      "waiting": "About to read",
+      "speaking": "Reading aloud"
     }
   },
   "vaults": {

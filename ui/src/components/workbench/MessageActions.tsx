@@ -3,7 +3,7 @@
 // bar of their own (SelectionQuoteToolbar).
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, SmilePlus, TextQuote } from 'lucide-react';
+import { Check, Copy, SmilePlus, Square, TextQuote, Volume2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '../ui/button';
@@ -14,6 +14,7 @@ import { useAtHand } from '../../lib/atHand';
 import { leavesFrom } from '../../lib/emojiMotion';
 import type { Passage } from '../../lib/letters';
 import { lightLines } from '../../lib/lightUp';
+import { canReadAloud, readAloud, stopAloud, useAloud, useAloudAvailable } from '../../lib/readAloud';
 import { keyOf, myReaction } from '../../lib/reactions';
 import { copyTextToClipboard } from '../../lib/utils';
 import { passageAt, passageBoxes } from '../../lib/wordPlaces';
@@ -26,8 +27,10 @@ const EDGE = 8;
 /** The press that closed the bar ends in a tap on the same bubble: that one opens nothing. */
 const SAME_TAP_MS = 600;
 const COPIED_MS = 800;
-/** The two small buttons beside a bubble, and the gap to them. */
+/** The two small buttons beside a bubble, and the gap to them. SCRATCH (the read-aloud lab): a third beside a
+ *  partner's words, the first to go where there is no room for three. */
 const BESIDE = 58;
+const BESIDE_THREE = 88;
 const GAP = 6;
 const OWN_TAP = 'a, button, input, textarea, select, summary, img, video, audio, [role="button"], [contenteditable="true"]';
 const BUBBLE = '[data-message-bubble], [data-own-bubble]';
@@ -106,6 +109,11 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
     };
   }, [scrollRef]);
 
+  // SCRATCH (the read-aloud lab): leaving the chat, for another one too, ends what is being read.
+  const chatId = todoPlace?.sessionId;
+  useEffect(() => stopAloud, [chatId]);
+  const canSpeak = useAloudAvailable();
+  const besideAloud = useAloud(near?.id);
   const close = useCallback(() => setOpen(null), []);
   const pressedAway = useCallback((id: string) => {
     closed.current = { id, at: performance.now() };
@@ -114,6 +122,7 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   const message = open ? messageById.get(open.id) : undefined;
   const beside = near ? messageById.get(near.id) : undefined;
   const hasBarActions = Boolean(onReact || onQuote || todoPlace || message?.text?.trim());
+  const readBeside = canSpeak && canReadAloud(beside) ? beside : null;
   return (
     <>
       {open && canBeQuoted(message) && hasBarActions && (
@@ -137,6 +146,8 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
           row={near.row}
           onQuote={() => onQuote(beside)}
           onEmojis={() => setOpen({ id: near.id, bubble: near.bubble, emojisOnly: true })}
+          reading={Boolean(besideAloud.phase)}
+          onRead={readBeside ? () => (besideAloud.phase ? stopAloud() : readAloud(readBeside)) : undefined}
         />
       )}
       {onReact ? (
@@ -208,6 +219,10 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
   const { t } = useTranslation();
   const bar = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = useState(false);
+  // SCRATCH (the read-aloud lab): a partner's words can be read aloud, where this Avibe can speak.
+  const canSpeak = useAloudAvailable();
+  const aloud = useAloud(message.id);
+  const canRead = canSpeak && canReadAloud(message);
   const name = nameOf({ id: message.id, words });
   // Above the bubble when there is room, else under it, at its inner corner, and never past the window's edge. At words:
   // under the end of their last line, so that they stay in sight, and above them only where there is no room.
@@ -248,9 +263,10 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
     const timer = window.setTimeout(onClose, COPIED_MS);
     return () => window.clearTimeout(timer);
   }, [copied, onClose]);
-  const item = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';
+  // Five words in a row: on a phone narrower than 390 they stand a little closer, so that none is cut off.
+  const item = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium max-[389px]:px-2.5 max-[374px]:px-2';
   const hasCopy = Boolean(message.text?.trim());
-  const hasActionRow = !emojisOnly && Boolean(onQuote || hasCopy || todoPlace);
+  const hasActionRow = !emojisOnly && Boolean(onQuote || hasCopy || todoPlace || canRead);
   return createPortal(
     <div
       ref={bar}
@@ -302,6 +318,25 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
           hasLeading={Boolean(onQuote || hasCopy)}
           onDone={onClose}
         />
+        {canRead ? (
+          // The last of the row, after what his hand knows: on a partner's bubble it is the nearest to a right thumb.
+          <>
+            {onQuote || hasCopy || todoPlace ? <span className="h-5 w-px shrink-0 bg-border" /> : null}
+            <Button
+              variant="ghost"
+              className={item}
+              data-bar-read=""
+              onClick={() => {
+                if (aloud.phase) stopAloud();
+                else readAloud(message);
+                onClose();
+              }}
+            >
+              {aloud.phase ? <Square className="size-3 fill-current text-muted" /> : <Volume2 className="size-3.5 text-muted" />}
+              {aloud.phase ? t('chat.aloud.stop') : t('chat.aloud.read')}
+            </Button>
+          </>
+        ) : null}
       </div>}
     </div>,
     document.body,
@@ -309,9 +344,18 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
 }
 
 /** With a mouse: beside the bubble under the pointer, on the side where the column is empty. */
-function BesideBubble({ bubble, row, onQuote, onEmojis }: { bubble: HTMLElement; row: HTMLElement; onQuote: () => void; onEmojis: () => void }) {
+function BesideBubble({ bubble, row, onQuote, onEmojis, onRead, reading = false }: {
+  bubble: HTMLElement;
+  row: HTMLElement;
+  onQuote: () => void;
+  onEmojis: () => void;
+  /** Reads it aloud, or stops reading it: beside a partner's words only. */
+  onRead?: () => void;
+  reading?: boolean;
+}) {
   const { t } = useTranslation();
   const buttons = useRef<HTMLDivElement>(null);
+  const third = useRef<HTMLButtonElement>(null);
   const column = bubble.parentElement!;
   useLayoutEffect(() => {
     const el = buttons.current;
@@ -322,9 +366,11 @@ function BesideBubble({ bubble, row, onQuote, onEmojis }: { bubble: HTMLElement;
     const left = bubble.matches('[data-own-bubble]') ? box.left - GAP - BESIDE : box.right + GAP;
     // Never over the words. Where the bubble leaves no room, a tap on it brings the same.
     el.hidden = left < edges.left || left + BESIDE > edges.right;
+    // The third is the outermost, and gives way first: the two before it keep their place at every width.
+    if (third.current) third.current.hidden = left + BESIDE_THREE > edges.right;
     el.style.left = `${left - home.left}px`;
     el.style.top = `${box.top - home.top + GAP}px`;
-  }, [bubble, column, row]);
+  }, [bubble, column, row, onRead]);
   return createPortal(
     <div ref={buttons} data-message-beside="" className="absolute z-10 flex items-center gap-0.5 [&[hidden]]:hidden">
       <Button
@@ -345,6 +391,19 @@ function BesideBubble({ bubble, row, onQuote, onEmojis }: { bubble: HTMLElement;
       >
         <TextQuote className="size-3.5" />
       </Button>
+      {onRead ? (
+        <Button
+          ref={third}
+          variant="ghost"
+          size="icon"
+          data-beside-read=""
+          aria-label={reading ? t('chat.aloud.stop') : t('chat.aloud.read')}
+          className="size-7 rounded-full text-muted hover:bg-surface hover:text-foreground [&[hidden]]:hidden"
+          onClick={onRead}
+        >
+          {reading ? <Square className="size-3 fill-current" /> : <Volume2 className="size-3.5" />}
+        </Button>
+      ) : null}
     </div>,
     column,
   );

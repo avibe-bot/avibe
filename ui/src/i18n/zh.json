@@ -7901,6 +7901,14 @@
     },
     "pendingSend": {
       "sending": "发送中…"
+    },
+    "aloud": {
+      "read": "念出来",
+      "stop": "停下",
+      "usedUp": "这个月的语音用完了",
+      "failed": "没念出来，再点一次",
+      "waiting": "就要念了",
+      "speaking": "正在念"
     }
   },
   "vaults": {
