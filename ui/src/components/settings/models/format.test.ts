@@ -33,7 +33,8 @@ describe('short figures', () => {
   it('never rounds dollars up, so a floor stays a floor', () => {
     const usd = shortUsdFormatter('en');
     expect([0, 0.004, 825.39, 6_543.94, 1_299_999].map(usd)).toEqual(['$0.00', '<$0.01', '$825.39', '$6,543', '$1.2M']);
-    expect(shortUsdFormatter('zh')(6_543.94)).toBe('$6,543');
+    expect(usd(1_290_000_000)).toBe('$1.2B');
+    expect([6_543.94, 1_299_999, 129_000_000].map(shortUsdFormatter('zh'))).toEqual(['$6,543', '$129.9万', '$1.2亿']);
   });
 });
 

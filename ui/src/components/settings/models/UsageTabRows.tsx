@@ -104,6 +104,8 @@ export const UsageStatGrid = React.memo(function UsageStatGrid({
     if (!priced) return '';
     return [
       t('settings.models.usage.cost.notBilled'),
+      // Part of it is priced already, and the rest is on its way.
+      pricingPending && !usageHasNoPrice(totals) ? t('settings.models.usage.cost.fetching') : null,
       // The vendors' own figures sit beside the list valuation, never in it.
       (totals.service_reported_usd ?? 0) > 0
         ? t('settings.models.usage.cost.reported', { usd: formatUsd(totals.service_reported_usd ?? 0, language) })

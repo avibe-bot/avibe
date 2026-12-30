@@ -256,8 +256,18 @@ describe('usageProjection', () => {
     expect(formatReportRange(value({}), 'zh')).toEqual({ range: '12月29日 19:00 – 12月30日 18:13', zone: host ? null : 'UTC+08:00' });
     expect(formatReportRange(value({}), 'en-US').range).toBe('Dec 29, 19:00 – Dec 30, 18:13');
     const daily = value({ granularity: 'day', from_day: '2026-12-01' });
-    expect(formatReportRange(daily, 'zh')).toEqual({ range: '12月1日 – 12月30日', zone: null });
-    expect(formatReportRange(daily, 'en-US')).toEqual({ range: 'Dec 1 – Dec 30', zone: null });
+    expect(formatReportRange(daily, 'zh')).toEqual({ range: '12月1日 – 12月30日', zone: host ? null : 'UTC+08:00' });
+    expect(formatReportRange(daily, 'en-US').range).toBe('Dec 1 – Dec 30');
+    // The days are the report's own: named wherever they are not the reader's.
+    const reader = vi.spyOn(Date.prototype, 'getTimezoneOffset');
+    try {
+      reader.mockReturnValue(-8 * 60);
+      expect(formatReportRange(daily, 'zh').zone).toBeNull();
+      reader.mockReturnValue(5 * 60);
+      expect(formatReportRange(daily, 'zh').zone).toBe('UTC+08:00');
+    } finally {
+      reader.mockRestore();
+    }
   });
 
   it('keeps axis labels compact while detail labels remain full', () => {

@@ -62,16 +62,14 @@ export function shortCountFormatter(locale: string): (value: number) => string {
 
 /**
  * `shortCountFormatter` for dollars: cents below $1,000, whole dollars below a
- * million. What it leaves off is cut, not rounded up, so 「≥ $6,543」 stays true.
+ * million. From $1,000 on, what it leaves off is cut and never rounded up, so
+ * 「≥ $6,543」 stays true.
  */
 export function shortUsdFormatter(locale: string): (value: number) => string {
-  const usd = { style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol' } as const;
+  const usd = { style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol', roundingMode: 'floor' } as const;
   const whole = new Intl.NumberFormat(locale, { ...usd, maximumFractionDigits: 0 });
   const short = new Intl.NumberFormat(locale, { ...usd, notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 1 });
-  return (value) => {
-    if (value < 1_000) return formatUsd(value, locale);
-    return value < SHORT_FROM ? whole.format(Math.floor(value)) : short.format(Math.floor(value / 100_000) * 100_000);
-  };
+  return (value) => (value < 1_000 ? formatUsd(value, locale) : (value < SHORT_FROM ? whole : short).format(value));
 }
 
 /** The y axis: `axisScale` picks steps that one decimal of a large unit spells exactly. */

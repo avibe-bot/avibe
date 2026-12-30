@@ -22,17 +22,17 @@ test.describe('hermetic UsageTab', () => {
 
     for (const index of indexes) {
       await hitAreas.nth(index).hover();
-      const dialog = page.getByRole('dialog', { name: 'Usage bucket details' });
+      const dialog = page.getByRole('dialog', { name: 'Usage period details' });
       await expect(dialog).toBeVisible();
-      await expect(dialog.getByRole('button', { name: 'Pin this bucket' })).toBeVisible();
-      await dialog.getByRole('button', { name: 'Pin this bucket' }).click();
+      await expect(dialog.getByRole('button', { name: 'Pin this period' })).toBeVisible();
+      await dialog.getByRole('button', { name: 'Pin this period' }).click();
       await expect(dialog).toHaveAttribute('data-pinned', 'true');
 
       await page.mouse.click(4, 4);
       await expect(dialog).toBeVisible();
       await expect(dialog).toHaveAttribute('data-pinned', 'true');
 
-      await dialog.getByRole('button', { name: 'Unpin this bucket' }).click();
+      await dialog.getByRole('button', { name: 'Unpin this period' }).click();
       await expect(dialog).toHaveAttribute('data-pinned', 'false');
       await page.mouse.click(4, 4);
       await expect(dialog).toHaveCount(0);
@@ -42,7 +42,7 @@ test.describe('hermetic UsageTab', () => {
   test('click-away closes an ordinary hover detail and Escape releases a pin', async ({ page }) => {
     await openUsage(page);
     const hitAreas = page.locator('.model-hub-usage-hit-area');
-    const dialog = page.getByRole('dialog', { name: 'Usage bucket details' });
+    const dialog = page.getByRole('dialog', { name: 'Usage period details' });
 
     await hitAreas.nth(12).hover();
     await expect(dialog).toBeVisible();
@@ -50,9 +50,9 @@ test.describe('hermetic UsageTab', () => {
     await expect(dialog).toHaveCount(0);
 
     await hitAreas.nth(12).hover();
-    await dialog.getByRole('button', { name: 'Pin this bucket' }).click();
+    await dialog.getByRole('button', { name: 'Pin this period' }).click();
     await expect(dialog).toHaveAttribute('data-pinned', 'true');
-    await dialog.getByRole('button', { name: 'Unpin this bucket' }).focus();
+    await dialog.getByRole('button', { name: 'Unpin this period' }).focus();
     await page.locator('body').press('Escape');
     await expect(dialog).toHaveCount(0);
 
@@ -65,12 +65,12 @@ test.describe('hermetic UsageTab', () => {
 
   test('keyboard activation owns detail focus, preserves it through hover, and clears pin on scope change', async ({ page }) => {
     await openUsage(page);
-    const bucket = page.getByRole('button', { name: /Usage bucket/ }).nth(0);
-    const dialog = page.getByRole('dialog', { name: 'Usage bucket details' });
+    const bucket = page.getByRole('button', { name: /Usage period/ }).nth(0);
+    const dialog = page.getByRole('dialog', { name: 'Usage period details' });
 
     await focusWithKeyboard(page, bucket);
     await page.keyboard.press('Enter');
-    const pin = dialog.getByRole('button', { name: 'Pin this bucket' });
+    const pin = dialog.getByRole('button', { name: 'Pin this period' });
     await expect(pin).toBeFocused();
 
     await page.keyboard.press('Escape');
@@ -82,7 +82,7 @@ test.describe('hermetic UsageTab', () => {
 
     await page.keyboard.press('Space');
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByRole('button', { name: 'Pin this bucket' })).toBeFocused();
+    await expect(dialog.getByRole('button', { name: 'Pin this period' })).toBeFocused();
     await page.keyboard.press('Space');
     await expect(dialog).toHaveAttribute('data-pinned', 'true');
 
@@ -96,7 +96,7 @@ test.describe('hermetic UsageTab', () => {
     test.skip(testInfo.project.name === 'mobile', 'Pointer hover is a desktop contract');
     await openUsage(page);
     const svg = page.locator('.model-hub-usage-svg');
-    const dialog = page.getByRole('dialog', { name: 'Usage bucket details' });
+    const dialog = page.getByRole('dialog', { name: 'Usage period details' });
     const heading = dialog.locator('.model-hub-usage-tooltip-range');
     const hitAreas = page.locator('.model-hub-usage-hit-area');
     const first = (await hitAreas.nth(2).boundingBox())!;
@@ -134,7 +134,7 @@ test.describe('hermetic UsageTab', () => {
     const head = (await dialog.locator('.model-hub-usage-tooltip-head').boundingBox())!;
     const bucketBox = (await hitAreas.nth(4).boundingBox())!;
     const startX = bucketBox.x + bucketBox.width / 2;
-    const pin = (await dialog.getByRole('button', { name: 'Pin this bucket' }).boundingBox())!;
+    const pin = (await dialog.getByRole('button', { name: 'Pin this period' }).boundingBox())!;
     await page.mouse.move(startX, head.y + head.height / 2);
     await page.mouse.move(head.x + 2, head.y + head.height / 2);
     await page.mouse.move(pin.x + pin.width / 2, pin.y + pin.height / 2, { steps: 12 });
@@ -148,7 +148,7 @@ test.describe('hermetic UsageTab', () => {
     test.skip(testInfo.project.name === 'mobile', 'The narrow chart docks the detail full-width');
     await openUsage(page);
     const hitAreas = page.locator('.model-hub-usage-hit-area');
-    const dialog = page.getByRole('dialog', { name: 'Usage bucket details' });
+    const dialog = page.getByRole('dialog', { name: 'Usage period details' });
     const wrap = page.locator('.model-hub-usage-chart-wrap');
     const count = await hitAreas.count();
     const placement = async (index: number) => {
@@ -173,7 +173,7 @@ test.describe('hermetic UsageTab', () => {
     await expect(dialog).toHaveAttribute('data-side', 'left');
 
     // A pinned detail stays where it was pinned while the pointer moves on.
-    await dialog.getByRole('button', { name: 'Pin this bucket' }).click();
+    await dialog.getByRole('button', { name: 'Pin this period' }).click();
     const pinnedAt = (await dialog.boundingBox())!;
     await hitAreas.nth(3).hover();
     await expect(dialog).toHaveAttribute('data-pinned', 'true');
@@ -216,7 +216,7 @@ test.describe('hermetic UsageTab', () => {
     expect(await page.locator('.model-hub-usage-svg').textContent()).not.toContain('2026');
     // Touch keeps the full-width detail docked across the top of the chart.
     await page.locator('.model-hub-usage-hit-area').nth(12).click();
-    const dialog = page.getByRole('dialog', { name: 'Usage bucket details' });
+    const dialog = page.getByRole('dialog', { name: 'Usage period details' });
     await expect(dialog).toHaveAttribute('data-side', 'docked');
     const docked = (await dialog.boundingBox())!;
     const chart = (await page.locator('.model-hub-usage-chart-wrap').boundingBox())!;
@@ -275,7 +275,7 @@ test.describe('hermetic UsageTab', () => {
         await expect(legend).not.toContainText('src_');
         const hitAreas = page.locator('.model-hub-usage-hit-area');
         await hitAreas.nth((await hitAreas.count()) - 3).hover();
-        const dialog = page.getByRole('dialog', { name: 'Usage bucket details' });
+        const dialog = page.getByRole('dialog', { name: 'Usage period details' });
         await expect(dialog).toContainText('Removed providers');
         await expect(dialog).not.toContainText('src_');
         await page.mouse.click(4, 4);

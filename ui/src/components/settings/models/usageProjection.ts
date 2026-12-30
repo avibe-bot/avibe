@@ -266,16 +266,19 @@ export function formatBucketHeading(bucket: UsageBucket, locale: string): { rang
   return { range, zone };
 }
 
-/** What the report covers, under its title: a daily report's first and last day, else `formatBucketHeading`'s range. */
+/**
+ * What the report covers, under its title: a daily report's first and last day,
+ * else `formatBucketHeading`'s range. The days are the report's own, so a reader
+ * in another zone is told which; a clock change among them is not worth a word.
+ */
 export function formatReportRange(report: UsageReport, locale: string): { range: string; zone: string | null } {
-  if (report.granularity === 'hour') {
-    return formatBucketHeading({ key: report.from_at, start_at: report.from_at, end_at: report.to_at, history_complete: true, rows: [] }, locale);
-  }
+  const heading = (start_at: string) => formatBucketHeading({ key: start_at, start_at, end_at: report.to_at, history_complete: true, rows: [] }, locale);
+  if (report.granularity === 'hour') return heading(report.from_at);
   const day = (value: string) => {
     const [year, month, date] = value.split('-').map(Number);
     return dayLabel(year, month, date, locale);
   };
-  return { range: `${day(report.from_day)} – ${day(report.to_day)}`, zone: null };
+  return { range: `${day(report.from_day)} – ${day(report.to_day)}`, zone: heading(report.to_at).zone };
 }
 
 /**
