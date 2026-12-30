@@ -1572,29 +1572,54 @@ async def test_stop_does_not_sit_out_the_wait_for_an_installation(tmp_path, monk
     assert len(attempts) == 1
 
 
+async def _start_without_a_net(tmp_path, monkeypatch, failures, waits):
+    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._FETCH_WAITS_S", waits)
+    service, _store, adapter = _service(tmp_path, FakeAdapter())
+    attempts = _crossed_starts(adapter, failures, "model_hub_engine_archive_download_failed")
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(service._runtime_resume_task, 2)
+    return service, attempts
+
+
 @pytest.mark.asyncio
 async def test_a_start_without_a_net_starts_the_engine_when_the_net_is_back(tmp_path, monkeypatch):
     """More attempts than there are waits: the last wait repeats, and nobody has to ask for the engine."""
-    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._FETCH_WAITS_S", (0.01, 0.02))
-    service, _store, adapter = _service(tmp_path, FakeAdapter())
-    attempts = _crossed_starts(adapter, 5, "model_hub_engine_archive_download_failed")
-    await service.recover_runtime_intent()
-    assert await asyncio.wait_for(service._runtime_resume_task, 2) is True
-    assert len(attempts) == 6 and not service._runtime_resume_failed
+    service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 5, (0.01, 0.02))
+    for _ in range(400):
+        if not service._runtime_resume_failed and service._runtime_resume_task.done():
+            break
+        await asyncio.sleep(0.005)
+    assert service._runtime_resume_task.result() is True
+    assert len(attempts) == 6
 
 
 @pytest.mark.asyncio
 async def test_who_asks_while_the_start_waits_for_the_net_tries_at_once(tmp_path, monkeypatch):
-    monkeypatch.setattr("core.handlers.model_hub.service_usage_probe._FETCH_WAITS_S", (30,))
-    service, _store, adapter = _service(tmp_path, FakeAdapter())
-    attempts = _crossed_starts(adapter, 1, "model_hub_engine_archive_download_failed")
-    await service.recover_runtime_intent()
-    while not service._runtime_resume_failed:
-        await asyncio.sleep(0)
+    service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 1, (30,))
     await asyncio.wait_for(service._prepare_engine_for_demand(), 2)
-    assert len(attempts) == 2 and not service._runtime_resume_task.done()
-    await asyncio.wait_for(service.stop(), 2)
     assert len(attempts) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_repair_while_the_start_waits_for_the_net_starts_the_engine(tmp_path, monkeypatch):
+    service, _attempts = await _start_without_a_net(tmp_path, monkeypatch, 1, (30,))
+    await service.runtime_ensure_dependency()
+    assert await asyncio.wait_for(service._runtime_resume_task, 2) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["stop", "switched off"])
+async def test_no_engine_is_fetched_for_a_service_that_stopped_or_a_hub_that_is_off(tmp_path, monkeypatch, how):
+    service, attempts = await _start_without_a_net(tmp_path, monkeypatch, 99, (0.05,))
+    if how == "stop":
+        await service.stop()
+    else:
+        for backend, agent in service.store.load().agents.items():
+            agent.mode = "hub" if backend == "vibey" else "direct"
+        await service.runtime_stop()
+    before = len(attempts)
+    await asyncio.sleep(0.2)
+    assert len(attempts) == before
 
 
 def test_runtime_start_syncs_sources_before_starting_once(tmp_path):

@@ -1856,9 +1856,12 @@ class CLIProxyEngineAdapter:
                     delay = 300
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("Model Hub engine lifecycle check failed; retrying without changing other backends")
+            except Exception as exc:
                 delay = min(900, max(30, delay * 2))
+                if INSTALL_ALREADY_RUNNING_REASON in (getattr(exc, "reason", None), *exc.args):
+                    logger.info("Model Hub engine lifecycle check waits for another installation")  # Nothing is wrong.
+                else:
+                    logger.exception("Model Hub engine lifecycle check failed; retrying without changing other backends")
 
     async def engine_status(self) -> dict[str, Any]:
         if self.lifecycle is None:

@@ -1044,7 +1044,7 @@ def _no_engine_fetch(monkeypatch):
     """A restart job for an upgrade downloads the packaged engine (54 MB) in a process no test can reach into."""
 
     def stub(restart_supervisor) -> None:
-        monkeypatch.setattr(restart_supervisor, "_fetch_packaged_engine", lambda: "stubbed")
+        monkeypatch.setattr(restart_supervisor, "_fetch_packaged_engine", lambda _log: "stubbed")
 
     with _stubbed_for_this_test("vibe.restart_supervisor", stub):
         yield

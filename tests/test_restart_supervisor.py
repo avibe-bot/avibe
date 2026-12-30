@@ -856,7 +856,7 @@ def test_an_update_fetches_its_engine_while_the_old_version_still_answers(monkey
     paths.ensure_data_dirs()
     calls = []
 
-    def fetch(limit_seconds):
+    def fetch(limit_seconds, log):
         calls.append("fetch")
         raise OSError("disk full")  # Whatever goes wrong with it, the restart goes on.
 

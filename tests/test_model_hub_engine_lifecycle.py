@@ -225,13 +225,18 @@ def test_a_newer_engine_from_the_list_needs_no_packaged_one(tmp_path, monkeypatc
 def test_the_fetch_before_a_restart_is_a_process_with_an_end(tmp_path, monkeypatch):
     from vibe.model_hub_runtime import installer
 
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("VIBE_MODEL_HUB_ENGINE_OFFLINE", "1")
-    assert installer.fetch_packaged_engine(60) == "model_hub_engine_archive_unavailable_offline"
-    partial = installer.EngineRuntimeManager().runtime_dir / "downloads" / installer._EngineFetcher.PARTIAL
-    partial.parent.mkdir(parents=True, exist_ok=True)
-    partial.write_bytes(b"half")
-    assert installer.fetch_packaged_engine(0.01) == "timed_out"
+    (tmp_path / "vibe").mkdir()  # The restart job runs in the person's own folder, where anything may lie.
+    monkeypatch.chdir(tmp_path)
+    with (tmp_path / "restart.log").open("a+") as log:
+        assert installer.fetch_packaged_engine(60, log) == "done"
+        log.seek(0)
+        assert "engine archive: model_hub_engine_archive_unavailable_offline" in log.read()
+        partial = installer.EngineRuntimeManager().runtime_dir / "downloads" / installer._EngineFetcher.PARTIAL
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(b"half")
+        assert installer.fetch_packaged_engine(0.01, log) == "timed out"
     assert not partial.exists()
 
 

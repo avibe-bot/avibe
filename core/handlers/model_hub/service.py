@@ -1161,6 +1161,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_deferred = False
         self._runtime_resume_retry_requested = False
         self._runtime_resume_stopped = False
+        self._runtime_resume_timer: asyncio.TimerHandle | None = None
+        self._runtime_fetch_failures = 0
         self._background_discovery_task: asyncio.Task[None] | None = None
         self._background_discovery_stop: asyncio.Event | None = None
         # Process-local schedule state: an unchanged listing persists nothing,
@@ -2006,8 +2008,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     async def _prepare_engine_for_demand(self, *, already_synced: bool = False, wait_for_resume: bool = True) -> None:
         resume = self._runtime_resume_task
-        if (wait_for_resume and resume is not None and not resume.done() and self._runtime_resume_authorized
-                and not self._runtime_resume_failed):
+        if wait_for_resume and resume is not None and not resume.done() and self._runtime_resume_authorized:
             await self._wait_for_startup(resume)
         try:
             await self._ensure_runtime_dependency()
@@ -2036,6 +2037,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_failed = False
         self._runtime_resume_deferred = False
         self._runtime_resume_retry_requested = False
+        if self._runtime_resume_timer is not None:
+            self._runtime_resume_timer.cancel()
         resume, self._runtime_resume_task = self._runtime_resume_task, None
         if resume is not None and not resume.done():
             # Drain rather than cancel: the installer runs in a worker thread

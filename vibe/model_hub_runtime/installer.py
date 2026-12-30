@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.resources as package_resources
 import json
@@ -14,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import IO, Any, Callable
 
 from config import paths
 from core import managed_runtime
@@ -1013,18 +1014,24 @@ class EngineRuntimeManager(ManagedRuntimeManager):
         return f"v{match.group(1).lstrip('v')}"
 
 
-def fetch_packaged_engine(limit_seconds: float) -> str:
-    """``fetch_packaged_archive`` in a process of its own, so that no line and no disk can hold the caller longer."""
-    code = "from vibe.model_hub_runtime.installer import EngineRuntimeManager as E; print(E().fetch_packaged_archive())"
+def fetch_packaged_engine(limit_seconds: float, log: IO[str]) -> str:
+    """``fetch_packaged_archive`` in a process of its own, which ends with the limit. What it says goes to ``log``."""
+    from vibe import runtime
+
+    code = "from vibe.model_hub_runtime.installer import EngineRuntimeManager as E; print('engine archive:', E().fetch_packaged_archive())"
+    command = [sys.executable, "-c", code]
     try:
+        # A file, not a pipe: on Windows a pipe that somebody still holds would keep the caller past the limit.
         done = subprocess.run(
-            [sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=limit_seconds, **isolated_subprocess_kwargs(console=False),
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=limit_seconds,
+            cwd=Path(__file__).resolve().parents[2],  # This very package, not a `vibe` that lies in the caller's folder.
+            **runtime._owned_python_options(command, runtime.independent_process_env(None)), **isolated_subprocess_kwargs(console=False),
         )
     except subprocess.TimeoutExpired:
-        (paths.get_runtime_dir() / "model-hub" / "engine" / "downloads" / _EngineFetcher.PARTIAL).unlink(missing_ok=True)
-        return "timed_out"
-    return done.stdout.strip() or f"exit_{done.returncode}"
+        with contextlib.suppress(OSError):
+            (paths.get_runtime_dir() / "model-hub" / "engine" / "downloads" / _EngineFetcher.PARTIAL).unlink()
+        return "timed out"
+    return "done" if done.returncode == 0 else f"failed with {done.returncode}"
 
 
 class _EngineStager(EngineRuntimeManager):

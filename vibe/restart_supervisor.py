@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 import psutil
 
@@ -767,7 +767,7 @@ def _run_restart_job(
             # The old version answers on while the engine of this one is fetched. Fetched after
             # the stop, every conversation on the Model Hub would wait for it.
             fetch_started_at = time.monotonic()
-            write(f"Model Hub engine of this version: {_fetch_packaged_engine()}")
+            write(f"Model Hub engine of this version: {_fetch_packaged_engine(log)}")
             mark_duration("fetch_engine_seconds", fetch_started_at)
         write(f"relaunching {_carry_desktop_identity()}")
         env_prewarm = _start_runtime_environment_prewarm()
@@ -1000,12 +1000,12 @@ def _run_restart_job(
         return 0
 
 
-def _fetch_packaged_engine() -> str:
+def _fetch_packaged_engine(log: IO[str]) -> str:
     """Never a reason not to restart: without it the new version fetches the engine itself."""
     try:
         from vibe.model_hub_runtime.installer import fetch_packaged_engine
 
-        return fetch_packaged_engine(_ENGINE_FETCH_LIMIT_SECONDS)
+        return fetch_packaged_engine(_ENGINE_FETCH_LIMIT_SECONDS, log)
     except Exception as exc:  # noqa: BLE001
         return f"not fetched: {exc}"
 
