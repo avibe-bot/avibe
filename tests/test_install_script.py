@@ -926,7 +926,22 @@ def test_pipe_to_shell_launch_uses_verified_vibe_path(tmp_path):
     assert version_result.returncode != 0
 
 
-@pytest.mark.parametrize("case", ["ok", "install-failed", "switched", "restart-failed"])
+@pytest.mark.parametrize("locale,expected", [("C", "No Avibe installation found here"), ("zh_CN.UTF-8", "这里没找到 Avibe")])
+def test_upgrade_restart_refuses_an_empty_home_before_downloading(tmp_path, locale, expected):
+    home = tmp_path / "empty"
+    home.mkdir()
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    calls = tmp_path / "downloads"
+    for name in ("curl", "uv", "wget"):
+        _write_executable(tools / name, '#!/bin/sh\necho download >> "$VIBE_TEST_CALL_LOG"\nexit 7\n')
+    env = dict(HOME=str(home), PATH=f"{tools}:/usr/bin:/bin", LC_ALL=locale, VIBE_TEST_CALL_LOG=str(calls))
+    result = _run(f"bash {shlex.quote(str(INSTALL_SCRIPT))} --restart", cwd=tmp_path, env=env)
+    assert result.returncode != 0 and expected in result.stdout and "AVIBE_HOME" in result.stdout
+    assert not calls.exists() and not (tools / "vibe").exists() and not list(home.iterdir())
+
+
+@pytest.mark.parametrize("case", ["ok", "legacy", "custom", "install-failed", "switched", "restart-failed"])
 def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
@@ -939,6 +954,15 @@ def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case, monk
     _write_executable(tools / "curl", '#!/bin/sh\ncat "$VIBE_TEST_INSTALL_SCRIPT"\n')
     env = dict(os.environ, HOME=str(home), PATH=f"{tools}:/usr/bin:/bin", VIBE_CURRENT_EXECUTABLE=str(old),
                VIBE_INSTALL_SKIP_NODE="1", VIBE_TEST_INSTALL_SCRIPT=str(INSTALL_SCRIPT), VIBE_TEST_CALL_LOG=str(calls))
+    env.pop("AVIBE_HOME", None)
+    runtime_home = home / (".vibe_remote" if case == "legacy" else ".avibe")
+    if case == "custom":
+        runtime_home = tmp_path / "custom home"
+        env["AVIBE_HOME"] = str(runtime_home)
+    marker = runtime_home / ("state/vibe.sqlite" if case == "legacy" else "config/config.json")
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"SQLite format 3\x00" if case == "legacy" else b"{}")
+    env["VIBE_TEST_EXPECTED_AVIBE_HOME"] = str(runtime_home)
     if case == "install-failed":
         env["VIBE_TEST_UV_FAIL"] = "1"
     if case == "switched":
@@ -960,7 +984,7 @@ def test_upgrade_restart_only_uses_the_installed_generation(tmp_path, case, monk
         launcher = tools / "vibe"
         assert calls.read_text().splitlines() == [f"restart {launcher}"]
         # The next self-update must be able to replace the public entry point.
-        monkeypatch.setattr(upgrade.config_paths, "get_vibe_remote_dir", lambda: home / ".avibe")
+        monkeypatch.setattr(upgrade.config_paths, "get_vibe_remote_dir", lambda: runtime_home)
         plan = upgrade.build_upgrade_plan(
             python_executable=str(launcher.resolve().with_name("python3")),
             uv_path=str(tools / "uv"), vibe_path=str(launcher), base_env=env,

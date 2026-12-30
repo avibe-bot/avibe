@@ -985,15 +985,27 @@ export const VersionBadge: React.FC<{
     if (document.visibilityState !== 'visible' || Date.now() - lastReadAtRef.current < REFRESH_MIN_INTERVAL_MS) return;
     void readBackgroundVersion();
   }, [isPopupOpen, managedObserver, checking, remoteRequesting, trackingRemoteRequest, followedControlId, readBackgroundVersion]);
-  const activePythonRequirement = standalone ? pythonRequirementFromUpgradeResult(upgradeResult) : null;
+  const activePythonRequirement = standalone && !isSourceBuild ? pythonRequirementFromUpgradeResult(upgradeResult) : null;
+  const pythonGuidanceShown = Boolean(
+    isPopupOpen
+    && activePythonRequirement
+    && versionInfo?.has_update
+    && versionInfo.latest
+    && !activeBlock
+    && !versionInfo.install
+    && versionInfo.upgrade_result?.state !== 'installed_restart_blocked'
+    && (upgradeTarget === null || normalizeVersion(upgradeTarget) === normalizeVersion(versionInfo.latest))
+    && !upgrading
+    && !restarting
+    && !checking,
+  );
   // Recover from an external restart (such as running the official installer with `--restart`
-  // in a terminal) without requiring a manual refresh or blur/focus cycle: once readiness returns
-  // to `ready`, re-read `/api/version` so a new version reloads cleanly and a same-version restart
-  // clears stale Python-requirement guidance.
+  // in a terminal) only while the Python-requirement notice is actually displayed in the open
+  // panel, leaving every other page and closed panels untouched.
   React.useEffect(() => {
     const prev = prevReadinessStateRef.current;
     prevReadinessStateRef.current = serviceReadinessState;
-    if (!standalone || upgrading || restarting || checking) return;
+    if (!pythonGuidanceShown) return;
     if (prev !== 'ready' && serviceReadinessState === 'ready') {
       if (prev === 'restarting' || prev === 'migrating' || prev === 'stopped') {
         setUpgradeResult((previous) => (
@@ -1002,14 +1014,14 @@ export const VersionBadge: React.FC<{
       }
       void readBackgroundVersion();
     }
-  }, [standalone, upgrading, restarting, checking, serviceReadinessState, readBackgroundVersion]);
+  }, [pythonGuidanceShown, serviceReadinessState, readBackgroundVersion]);
   // Modest foreground poll for a desktop-managed host (discovers host installs and keeps a
-  // recovery read going after a follow timeout), and for a standalone Runtime while showing
-  // Python-version guidance so a fast side-by-side external restart still reconnects and reloads
-  // without manual refresh or focus change.
+  // recovery read going after a follow timeout), and for a standalone Runtime only while the
+  // Python-requirement notice is displayed in the open panel so a fast side-by-side external
+  // restart reconnects and reloads without manual refresh or focus change.
   useManagedIdlePoll(
     ((managedObserver && !followingInstall && !trackingRemoteRequest && !remoteRequesting && !followedControlId)
-      || (standalone && Boolean(activePythonRequirement) && !upgrading && !restarting && !serviceMigrating))
+      || (pythonGuidanceShown && !serviceMigrating))
       && !checking,
     readBackgroundVersion,
   );

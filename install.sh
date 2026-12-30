@@ -1210,6 +1210,21 @@ pair_remote_access() {
     success "Avibe service started"
 }
 
+require_existing_home() {
+    # --restart is an upgrade, never a first install. A terminal may belong
+    # to a different account or lack the service's custom AVIBE_HOME.
+    local marker
+    for marker in "$AVIBE_RUNTIME_HOME/config/config.json" "$AVIBE_RUNTIME_HOME/state/vibe.sqlite"; do
+        if [ -f "$marker" ] && [ -s "$marker" ] && [ -r "$marker" ] && [ -O "$marker" ]; then
+            return 0
+        fi
+    done
+    case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+        zh*|ZH*) error "这里没找到 Avibe。请用运行 Avibe 的系统账号执行这条命令。如果改过数据目录，先设好 AVIBE_HOME。" ;;
+        *) error "No Avibe installation found here. Run this command as the user who runs Avibe. If you use a custom Avibe folder, set AVIBE_HOME first." ;;
+    esac
+}
+
 restart_installed_vibe() {
     # PATH can still name the old pip install. Only the generation activated
     # by this run may request a restart, never a rediscovered executable.
@@ -2179,6 +2194,10 @@ main() {
     if [ "$uninstall" = "1" ]; then
         uninstall_avibe
         exit $?
+    fi
+
+    if [ "$RESTART_AFTER_INSTALL" = "1" ]; then
+        require_existing_home
     fi
 
     local os
