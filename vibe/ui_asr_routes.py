@@ -702,6 +702,7 @@ def asr_telemetry():
 def asr_status():
     """Whether voice transcription is available (Vibe Cloud paired + enabled) so
     the composer can show/hide the mic button instead of guessing."""
+    from core import read_aloud
     from core.audio_asr import AudioAsrService
     from core.services import settings as settings_service
     from storage import message_deliveries
@@ -726,6 +727,8 @@ def asr_status():
                 # This account's answer to the voice disclosure: "granted",
                 # "declined", or null when it has not been asked.
                 "consent": ui_server._voice_consent_for(ui_server._voice_consent_user_key()),
+                # Whether a partner's message can be read aloud here (``core/read_aloud.py``), under the same answer.
+                "read_aloud": read_aloud.offers(config),
                 # Whether, in the iOS App, the App recognises holds and records
                 # every take (``audio_asr.app_hold``); false is the off switch.
                 "app_hold": getattr(audio_asr_config, "app_hold", True) is not False,

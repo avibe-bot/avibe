@@ -853,6 +853,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("GET", r"^/api/todos$"),
         ("PUT", r"^/api/sessions/[^/]+/messages/[^/]+/todo$"),
         ("PUT", r"^/api/sessions/[^/]+/messages/[^/]+/reaction$"),
+        ("POST", r"^/api/sessions/[^/]+/messages/[^/]+/aloud$"),
         ("POST", r"^/api/sessions/[^/]+/quota-continuations/[^/]+/cancel$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/queue/[^/]+/send-now$"),
