@@ -32,6 +32,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
+from config import paths
 from core.process_isolation import isolated_subprocess_kwargs
 from vibe import runtime
 from vibe.desktop_runtime import DESKTOP_APP_BUNDLE_DIR_ENV
@@ -77,6 +78,8 @@ AVIBE_DESKTOP_CODESIGN_REQ = (
 _CODESIGN_PATH = Path("/usr/bin/codesign")
 _CODESIGN_TIMEOUT_SECONDS = 15.0
 _MAX_PID_BUFFER_BYTES = 1024 * 1024
+_STATE_FILENAME = "macos-desktop-wake.json"
+_STATE_SCHEMA_VERSION = 1
 _WEBKIT_PREFIXES = tuple(
     root + "/System/Library/Frameworks/WebKit.framework/"
     for root in ("", "/System/Volumes/Preboot/Cryptexes/OS")
@@ -421,6 +424,57 @@ def _is_eligible_for_wake(snapshot: ProcessSnapshot, *, own_uid: int, own_pid: i
     )
 
 
+def _default_state_path() -> Path:
+    return paths.get_runtime_dir() / _STATE_FILENAME
+
+
+def _load_handled_keys(state_path: Path | None) -> set[tuple[int, tuple[int, int]]]:
+    if state_path is None:
+        return set()
+    payload = runtime.read_json(state_path)
+    if not isinstance(payload, dict) or payload.get("schema_version") != _STATE_SCHEMA_VERSION:
+        return set()
+    raw_entries = payload.get("handled")
+    if not isinstance(raw_entries, list):
+        return set()
+    keys: set[tuple[int, tuple[int, int]]] = set()
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        start_sec = entry.get("start_sec")
+        start_usec = entry.get("start_usec")
+        if (
+            type(pid) is int
+            and pid > 0
+            and type(start_sec) is int
+            and start_sec >= 0
+            and type(start_usec) is int
+            and start_usec >= 0
+        ):
+            keys.add((pid, (start_sec, start_usec)))
+    return keys
+
+
+def _save_handled_keys(state_path: Path | None, keys: frozenset[tuple[int, tuple[int, int]]]) -> bool:
+    if state_path is None:
+        return False
+    payload = {
+        "schema_version": _STATE_SCHEMA_VERSION,
+        "handled": [
+            {"pid": pid, "start_sec": start_sec, "start_usec": start_usec}
+            for pid, (start_sec, start_usec) in sorted(keys)
+        ],
+    }
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        runtime.write_json(state_path, payload)
+        return True
+    except OSError:
+        logger.debug("Could not persist macOS desktop wake state to %s", state_path, exc_info=True)
+        return False
+
+
 class MacOsDesktopWakeWatchdog:
     """Watches for macOS memory-suspended Avibe Desktop processes and wakes them once pressure clears."""
 
@@ -434,6 +488,7 @@ class MacOsDesktopWakeWatchdog:
         own_uid: int | None = None,
         own_pid: int | None = None,
         min_stall_seconds: float = MIN_STALL_SECONDS,
+        state_path: Path | None = None,
     ) -> None:
         self._bundle = bundle
         self._stopping = stopping
@@ -444,13 +499,27 @@ class MacOsDesktopWakeWatchdog:
         self._own_uid = os.getuid() if own_uid is None else own_uid
         self._own_pid = os.getpid() if own_pid is None else own_pid
         self._min_stall_seconds = min_stall_seconds
+        self._state_path = state_path
 
         self._pressure_epoch = 0
         self._in_pressure = False
         # (pid, start_time) -> (last_cpu_time, first_stalled_at)
         self._stalled: dict[tuple[int, tuple[int, int]], tuple[int, float]] = {}
         # (pid, start_time) -> pressure_epoch already handled (woken or confirmed moving)
-        self._handled_epoch: dict[tuple[int, tuple[int, int]], int] = {}
+        loaded_handled = _load_handled_keys(state_path)
+        self._handled_epoch: dict[tuple[int, tuple[int, int]], int] = dict.fromkeys(loaded_handled, 0)
+        self._persisted_keys: frozenset[tuple[int, tuple[int, int]]] = frozenset(loaded_handled)
+
+    def _persist_handled(self) -> None:
+        if self._state_path is None:
+            return
+        current = frozenset(
+            key for key, epoch in self._handled_epoch.items() if epoch == self._pressure_epoch
+        )
+        if current == self._persisted_keys:
+            return
+        if _save_handled_keys(self._state_path, current):
+            self._persisted_keys = current
 
     def _can_act(self) -> bool:
         return not self._stopping() and self._owns_service()
@@ -589,6 +658,8 @@ class MacOsDesktopWakeWatchdog:
             if not self._in_pressure:
                 self._in_pressure = True
                 self._pressure_epoch += 1
+                self._handled_epoch.clear()
+                self._persist_handled()
             self._stalled.clear()
             return []
         self._in_pressure = False
@@ -597,6 +668,7 @@ class MacOsDesktopWakeWatchdog:
         if not verified_apps:
             self._stalled.clear()
             self._handled_epoch.clear()
+            self._persist_handled()
             return []
 
         live_keys = {(t.snapshot.pid, t.snapshot.start_time) for t in targets}
@@ -634,8 +706,10 @@ class MacOsDesktopWakeWatchdog:
             ready_to_wake.append((target, prev_cpu))
 
         if not ready_to_wake:
+            self._persist_handled()
             return []
         if not self._can_act() or not self._probe.verify_bundle_signature(self._bundle):
+            self._persist_handled()
             return []
 
         woken_pids: list[int] = []
@@ -651,6 +725,7 @@ class MacOsDesktopWakeWatchdog:
                 label = target.signing.identity or Path(target.exe_path).name
                 woken_labels.append(f"{label}(pid={target.snapshot.pid})")
 
+        self._persist_handled()
         if woken_labels:
             logger.info(
                 "Woke macOS memory-suspended Avibe Desktop process(es): %s",
@@ -675,7 +750,12 @@ async def watch_macos_desktop_wake(
     except OSError:
         logger.warning("macOS desktop wake watchdog unavailable", exc_info=True)
         return
-    watchdog = MacOsDesktopWakeWatchdog(bundle=bundle, stopping=stopping, probe=probe)
+    watchdog = MacOsDesktopWakeWatchdog(
+        bundle=bundle,
+        stopping=stopping,
+        probe=probe,
+        state_path=_default_state_path(),
+    )
     while not stopping():
         await asyncio.sleep(interval)
         try:

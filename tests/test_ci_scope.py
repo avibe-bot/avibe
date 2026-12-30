@@ -3286,6 +3286,13 @@ def test_macos_native_checks_consolidation_routing_isolation_and_fail_closed_val
         assert token in step_runs or token in step_envs, f"missing isolated path token: {token}"
 
     # Selective routing across modes and domains.
+    from scripts.ci_fast_pr import selected
+
+    for wake_path in ("core/macos_desktop_wake.py", "tests/test_macos_desktop_wake.py"):
+        wake_groups, wake_jobs = selected(scope(wake_path))
+        assert "macos-desktop-wake" in wake_groups
+        assert {"macos-native-checks", "model-hub-lifecycle-native"} <= wake_jobs
+
     master_plan = make_plan("MASTER_FULL")
     assert macos_native_plan("MASTER_FULL", None, dispatch=master_plan["jobs"]) == (
         {"lifecycle": "run", "web_fetch": "run", "installer": "run"},

@@ -163,6 +163,7 @@ def _watchdog(
     owns_service=lambda: True,
     own_uid: int = 501,
     own_pid: int = 9999,
+    state_path: Path | None = None,
 ) -> MacOsDesktopWakeWatchdog:
     return MacOsDesktopWakeWatchdog(
         bundle=bundle,
@@ -172,6 +173,7 @@ def _watchdog(
         own_uid=own_uid,
         own_pid=own_pid,
         min_stall_seconds=MIN_STALL_SECONDS,
+        state_path=state_path,
     )
 
 
@@ -336,6 +338,80 @@ def test_debugger_traced_and_manual_sigstop_are_never_woken(tmp_path: Path) -> N
     assert wd.check(20.0) == []
     assert probe.woken == []
     assert probe.verify_calls == 0
+
+
+def test_manual_sigstop_after_prior_recovery_is_preserved_across_service_restart(tmp_path: Path) -> None:
+    """A restarted service remembers previously recovered processes so manual SIGSTOP is not overridden."""
+    bundle = _make_bundle(tmp_path)
+    state_path = tmp_path / "runtime" / "macos-desktop-wake.json"
+
+    # 1. App is suspended by macOS memory pressure and woken once; handled identity is persisted.
+    probe = FakeProbe(
+        pressure=VM_PRESSURE_NORMAL,
+        processes={
+            200: FakeProcess(_snap(200, cpu_time=5000), str(bundle.executable_path), APP_SIGNING, responsible_pid=200),
+            201: FakeProcess(_snap(201, cpu_time=3000), WEBKIT_CONTENT_EXE, WEBKIT_SIGNING, responsible_pid=200),
+        },
+    )
+    wd_before = _watchdog(bundle, probe, state_path=state_path)
+    assert wd_before.check(0.0) == []
+    assert wd_before.check(15.0) == [200, 201]
+    assert state_path.is_file()
+
+    # 2. App runs, then user manually sends SIGSTOP (status=4 SSTOP, stale PROC_FLAG_PA_SUSP still set),
+    #    and the background service restarts with a fresh watchdog instance.
+    probe.processes[200].snapshot = _snap(200, flags=PROC_FLAG_PA_SUSP, status=4, cpu_time=9000)
+    probe.processes[201].snapshot = _snap(201, flags=PROC_FLAG_PA_SUSP, status=4, cpu_time=6000)
+    wd_after = _watchdog(bundle, probe, state_path=state_path)
+    assert wd_after.check(0.0) == []
+    assert wd_after.check(15.0) == []
+    assert wd_after.check(45.0) == []
+    assert probe.woken == [200, 201]  # No new SIGCONT sent after restart.
+
+    # 3. Also works when the app recovered externally (CPU observed moving with stale PROC_FLAG_PA_SUSP)
+    #    before manual SIGSTOP + service restart.
+    state_path_ext = tmp_path / "runtime" / "macos-desktop-wake-ext.json"
+    probe_ext = FakeProbe(
+        pressure=VM_PRESSURE_NORMAL,
+        processes={
+            300: FakeProcess(_snap(300, cpu_time=1000), str(bundle.executable_path), APP_SIGNING, responsible_pid=300),
+        },
+    )
+    wd_ext_1 = _watchdog(bundle, probe_ext, state_path=state_path_ext)
+    assert wd_ext_1.check(0.0) == []
+    probe_ext.processes[300].snapshot = _snap(300, cpu_time=1500)
+    assert wd_ext_1.check(15.0) == []
+    # Now user sends manual SIGSTOP and service restarts.
+    probe_ext.processes[300].snapshot = _snap(300, flags=PROC_FLAG_PA_SUSP, status=4, cpu_time=1500)
+    wd_ext_2 = _watchdog(bundle, probe_ext, state_path=state_path_ext)
+    assert wd_ext_2.check(0.0) == []
+    assert wd_ext_2.check(20.0) == []
+    assert probe_ext.woken == []
+
+    # 4. A genuine new memory-pressure episode clears persisted handled state and allows waking once again.
+    probe.pressure = 2  # WARN
+    assert wd_after.check(60.0) == []
+    probe.pressure = VM_PRESSURE_NORMAL
+    wd_after_pressure_restart = _watchdog(bundle, probe, state_path=state_path)
+    assert wd_after_pressure_restart.check(0.0) == []
+    assert wd_after_pressure_restart.check(15.0) == [200, 201]
+    assert probe.woken == [200, 201, 200, 201]
+
+
+def test_corrupt_persisted_state_file_fails_safely(tmp_path: Path) -> None:
+    bundle = _make_bundle(tmp_path)
+    state_path = tmp_path / "runtime" / "macos-desktop-wake.json"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text("{not valid json", encoding="utf-8")
+    probe = FakeProbe(
+        pressure=VM_PRESSURE_NORMAL,
+        processes={
+            200: FakeProcess(_snap(200, cpu_time=5000), str(bundle.executable_path), APP_SIGNING, responsible_pid=200),
+        },
+    )
+    wd = _watchdog(bundle, probe, state_path=state_path)
+    assert wd.check(0.0) == []
+    assert wd.check(15.0) == [200]
 
 
 def test_strict_boundary_never_wakes_other_apps_agents_or_unsigned_processes(tmp_path: Path) -> None:
