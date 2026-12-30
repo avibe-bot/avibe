@@ -28,6 +28,8 @@ export type LabState = {
   cardClosed: boolean;
   cardAnswer: null | 'yes' | 'no';
   mail: null | 'asks' | 'signedIn';
+  /** The sign-in whose letter he has opened the mailbox for: the bar of the page to hold marks a newer one. */
+  mailSeenAt: number;
   linkUsed: boolean;
   /** Devices of the list he signed out, by id. */
   signedOut: string[];
@@ -49,12 +51,13 @@ export type LabAction =
   | { type: 'signOut'; id: string; name: string; actor: string; isNew: boolean }
   | { type: 'leave' }
   | { type: 'closeCard' }
+  | { type: 'seeMail' }
   | { type: 'reset' };
 
 export const NEW_ID = 'new-device';
 export const FRESH: LabState = {
   guard: false, justOn: null, passkey: false, stage: 'idle', wasIn: false, yes: null, cameAt: 0,
-  cardClosed: false, cardAnswer: null, mail: null, linkUsed: false, signedOut: [], log: [], n: 560, rev: 0,
+  cardClosed: false, cardAnswer: null, mail: null, mailSeenAt: 0, linkUsed: false, signedOut: [], log: [], n: 560, rev: 0,
 };
 
 /** The lines under the switch count only what was signed in then and still is. */
@@ -105,6 +108,8 @@ export function reduce(state: LabState, action: LabAction): LabState {
       return { ...state, stage: 'idle', cardAnswer: null, mail: state.mail };
     case 'closeCard':
       return { ...state, cardClosed: true, cardAnswer: null };
+    case 'seeMail':
+      return state.mailSeenAt === state.cameAt ? state : { ...state, mailSeenAt: state.cameAt };
     case 'reset':
       return FRESH;
   }

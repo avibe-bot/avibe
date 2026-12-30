@@ -449,7 +449,7 @@ async function newDeviceWalk() {
     await known.locator('[data-guard]').first().waitFor({ timeout: 40_000 });
     await phone.waitForTimeout(500);
     const box = (scope) => scope.locator('[data-frame-root]').first().evaluate((each) => { const { width, height } = each.getBoundingClientRect(); return [Math.round(width), Math.round(height), window.innerWidth, window.innerHeight]; });
-    P.afterReload = { switchOn: await checked(known), passkey: await text(phone, '[data-around-passkey]'), devices: await names(known), paneBox: await box(known) };
+    P.afterReload = { switchOn: await checked(known), passkey: await text(phone, '[data-around-passkey]'), devices: await names(known), paneBox: await box(known), dots: await dots() };
     await picture(phone, 'phone-21-wider-phone');
     await tab('mail', '[data-mail-pane]');
     P.afterReload.mailPane = await mailPane(mail);

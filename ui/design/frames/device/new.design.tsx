@@ -459,7 +459,6 @@ function Around() {
   // On a phone a pane is loaded when first opened and then stays, each where he left it.
   const [opened, setOpened] = useState<HeldPane[]>(['known']);
   const [round, setRound] = useState(0);
-  const [seenMail, setSeenMail] = useState(0);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
@@ -469,7 +468,7 @@ function Around() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
   const open = (next: HeldPane) => {
-    if (next === 'mail') setSeenMail(state.cameAt);
+    if (next === 'mail') act({ type: 'seeMail' });
     setOpened((had) => (had.includes(next) ? had : [...had, next]));
     setPane(next);
   };
@@ -479,14 +478,13 @@ function Around() {
     setRound((had) => had + 1);
     setOpened(['known']);
     setPane('known');
-    setSeenMail(0);
   };
   const setPasskey = (owned: boolean) => act({ type: 'passkeyOwned', owned });
   // Where something waits for him: a question on the known device, a letter he has not opened.
   const waits: Record<HeldPane, boolean> = {
     known: state.guard && state.stage === 'waiting' && !state.cardClosed,
     new: false,
-    mail: Boolean(state.mail) && state.cameAt > seenMail,
+    mail: Boolean(state.mail) && state.cameAt > state.mailSeenAt,
   };
 
   if (width < 1000) {
