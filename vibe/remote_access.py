@@ -6083,7 +6083,11 @@ def _origin_host_for_pairing(config: V2Config) -> str:
 
 
 def origin_service_for_pairing(config: V2Config | None = None) -> str:
-    config = config or V2Config.load()
+    if config is None:
+        try:
+            config = V2Config.load()
+        except FileNotFoundError:
+            config = V2Config.default()  # A server that is bound before its first start has none yet.
     return f"http://{_origin_host_for_pairing(config)}:{_effective_ui_port(config)}"
 
 
