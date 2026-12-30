@@ -2,6 +2,7 @@ import { selectApiErrorFields } from '../../../context/apiErrorParse';
 import type { NativeCliBackend } from '../../agentBackends';
 import type { AgentGraphParams, AgentGraphResult } from '../../agentGraph';
 import { apiFetch } from '../../apiFetch';
+import { blobToBase64 } from '../../blobToBase64';
 import {
   BOT_SESSION_ID_PREFIX,
   parseBot,
@@ -576,15 +577,10 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       file: File,
       params?: { projectId?: string },
     ): Promise<SkillsUploadResult> => {
-      // Read the file client-side and send it as base64 JSON so the upload
-      // rides the same /api route + auth as everything else (no multipart).
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      });
-      const base64 = dataUrl.split(',')[1] ?? '';
+      // Read the file client-side via arrayBuffer (works even without FileReader
+      // in Lockdown Mode) and send it as base64 JSON so the upload rides the same
+      // /api route + auth as everything else (no multipart).
+      const base64 = await blobToBase64(file);
       return postJson<SkillsUploadResult>('/api/skills/upload', {
         filename: file.name,
         content_base64: base64,

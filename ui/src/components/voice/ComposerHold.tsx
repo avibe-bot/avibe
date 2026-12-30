@@ -18,6 +18,7 @@ import {
   type useHoldToTalk,
 } from './useHoldToTalk';
 import { VoiceClose, VoiceHalo, type VoiceTarget } from './VoicePrimitives';
+import { isBrowserVoiceBlockedByLockdown } from './voiceLockdown';
 
 export const LazyComposerHoldActiveCard = preloadableLazy(() =>
   import('./ComposerHoldActiveCard').then((m) => m.ComposerHoldActiveCard),
@@ -261,7 +262,7 @@ function HoldNote({
         {note === 'no-sound' && <span className="text-foreground">{t('voice.composer.noSound')}</span>}
         {note === 'mic-busy' && <span className="text-foreground">{t('voice.composer.micBusy')}</span>}
         {note === 'no-device' && <span className="text-foreground">{t('voice.noDevice')}</span>}
-        {note === 'mic-failed' && <span className="text-foreground">{t('voice.micFailed')}</span>}
+        {note === 'mic-failed' && <span className="text-foreground">{t(isBrowserVoiceBlockedByLockdown() ? 'voice.lockdownBlocked' : 'voice.micFailed')}</span>}
         {note === 'asking' && <span className="text-foreground">{t('voice.asking')}</span>}
         {note === 'denied' && (
           <>

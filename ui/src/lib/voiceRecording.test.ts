@@ -1717,6 +1717,113 @@ describe('voice capture ownership', () => {
     expect(firstFinish).toHaveBeenCalledOnce();
     second.release();
   });
+
+  it('hands off across realms via BroadcastChannel and preserves captured samples when Web Locks is unavailable', async () => {
+    const previousDescriptor = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const previousChannel = globalThis.BroadcastChannel;
+    const channels = new Set<FakeBroadcastChannel>();
+    class FakeBroadcastChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      closed = false;
+      constructor(public readonly name: string) {
+        channels.add(this);
+      }
+      postMessage(data: unknown) {
+        if (this.closed) return;
+        for (const peer of [...channels]) {
+          if (peer === this || peer.closed || peer.name !== this.name) continue;
+          queueMicrotask(() => {
+            if (!peer.closed) peer.onmessage?.({ data } as MessageEvent<unknown>);
+          });
+        }
+      }
+      close() {
+        this.closed = true;
+        channels.delete(this);
+      }
+    }
+    Reflect.deleteProperty(navigator, 'locks');
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    try {
+      const main = await anotherRealm();
+      const pet = await anotherRealm();
+      const recording = setup();
+      await recording.pipeline.start();
+      recording.capture().emit(123, 456);
+      const finish = vi.fn(() => recording.pipeline.finish());
+      const oldOwner = main.claimVoiceCapture(finish);
+      await oldOwner.ready;
+
+      const newOwner = pet.claimVoiceCapture(vi.fn());
+      await newOwner.ready;
+      await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+      expect(oldOwner.isCurrent()).toBe(false);
+      expect(newOwner.isCurrent()).toBe(true);
+
+      recording.capture().settle();
+      expect(recording.onSegment).toHaveBeenCalledOnce();
+      expect(await wavSamples(recording.onSegment.mock.calls[0][0])).toEqual([123, 456]);
+      oldOwner.release();
+      expect(newOwner.isCurrent()).toBe(true);
+      newOwner.release();
+      expect(channels.size).toBe(0);
+    } finally {
+      vi.stubGlobal('BroadcastChannel', previousChannel);
+      if (previousDescriptor) Object.defineProperty(navigator, 'locks', previousDescriptor);
+    }
+  });
+
+  it('settles simultaneous BroadcastChannel claims across realms to a single owner without Web Locks', async () => {
+    const previousDescriptor = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const previousChannel = globalThis.BroadcastChannel;
+    const channels = new Set<FakeBroadcastChannel>();
+    class FakeBroadcastChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      closed = false;
+      constructor(public readonly name: string) {
+        channels.add(this);
+      }
+      postMessage(data: unknown) {
+        if (this.closed) return;
+        for (const peer of [...channels]) {
+          if (peer === this || peer.closed || peer.name !== this.name) continue;
+          queueMicrotask(() => {
+            if (!peer.closed) peer.onmessage?.({ data } as MessageEvent<unknown>);
+          });
+        }
+      }
+      close() {
+        this.closed = true;
+        channels.delete(this);
+      }
+    }
+    Reflect.deleteProperty(navigator, 'locks');
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    const perfSpy = vi.spyOn(performance, 'now').mockReturnValue(1_000);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      const main = await anotherRealm();
+      const pet = await anotherRealm();
+      const finishMain = vi.fn();
+      const finishPet = vi.fn();
+      const mainClaim = main.claimVoiceCapture(finishMain);
+      const petClaim = pet.claimVoiceCapture(finishPet);
+      await Promise.all([mainClaim.ready, petClaim.ready]);
+      await vi.waitFor(() => {
+        expect(Number(mainClaim.isCurrent()) + Number(petClaim.isCurrent())).toBe(1);
+      });
+      // Exactly one claim finished and yielded; the other remained sole owner.
+      expect(finishMain.mock.calls.length + finishPet.mock.calls.length).toBe(1);
+      mainClaim.release();
+      petClaim.release();
+      expect(channels.size).toBe(0);
+    } finally {
+      perfSpy.mockRestore();
+      nowSpy.mockRestore();
+      vi.stubGlobal('BroadcastChannel', previousChannel);
+      if (previousDescriptor) Object.defineProperty(navigator, 'locks', previousDescriptor);
+    }
+  });
 });
 
 describe('isVoiceControlDisabled', () => {
