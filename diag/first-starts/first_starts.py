@@ -231,6 +231,12 @@ for n in range(1, COUNT + 1):
         now = running()
         without = "new" if now == new_sum else "old" if now == old_sum else now
     up = wait(lambda: running() == new_sum, LIMIT)
+    while up is not None:  # a trial run of the engine is no start: it has to stay
+        time.sleep(4)
+        if running() == new_sum:
+            break
+        up = wait(lambda: running() == new_sum, LIMIT)
+    up = None if up is None else round(time.monotonic() - begin - 4, 1)
     total = round(time.monotonic() - begin, 1)
     try:
         p.wait(120)
@@ -247,7 +253,14 @@ for n in range(1, COUNT + 1):
     (OUT / "rows.json").write_text(json.dumps(rows, indent=1))
     if up is None or row["crossings"]:
         (OUT / f"log-{n}.txt").write_text("\n".join(x for x in text.splitlines() if re.search("model_hub|engine|install|Traceback|Error", x))[-200000:])
+    print("\n".join(x[:260] for x in text.splitlines() if "could not be fetched" in x or "runtime resume" in x), flush=True)
     stop(NEW)
+    if os.environ.get("BACK"):  # back to the version before, and there is no net
+        subprocess.run(["vibe", "start", "--no-open-browser"], env={**env(OLD), "HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9"}, cwd=HOME, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        t = wait(lambda: running() == old_sum, 60)
+        time.sleep(6)
+        print("RESULT back without a net: the old engine runs", "after" if t is not None and running() == old_sum else "NOT", t, "s", flush=True)
+        stop(OLD)
 
 print("RESULT", json.dumps({"starts": len(rows), "up by themselves": sum(r["engine up by itself after s"] is not None for r in rows),
                             "with a crossing": sum(bool(r["crossings"]) for r in rows), "slowest s": max((r["engine up by itself after s"] or -1) for r in rows)}))
