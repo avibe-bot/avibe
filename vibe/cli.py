@@ -2374,7 +2374,7 @@ def _remote_pair_examples_text() -> str:
         """\
         Guidance:
           Only if you already have a key from avibe.bot. Without one, sign in instead:
-          `vibe remote login`. This command goes away in a later version.
+          `vibe remote login`.
           To bind a computer again, or to bind it to another account, use
           `vibe remote rebind`; it needs no key.
           Without a key, the CLI resumes a recoverable local pairing if one is pending.

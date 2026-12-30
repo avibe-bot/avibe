@@ -797,7 +797,7 @@ apply independently.
 
 It asks who may own this computer's Avibe, so it runs by hand in a terminal (an SSH session works), not from an Agent, a Task, a script or a pipe.
 
-There is no pairing key to copy any more. `vibe remote pair <key>` still takes one that avibe.bot gave you, and goes away in a later version.
+There is no pairing key to copy. If avibe.bot already gave you one, `vibe remote pair <key>` takes it.
 
 Useful follow-up commands:
 

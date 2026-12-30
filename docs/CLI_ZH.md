@@ -638,7 +638,7 @@ vibe remote login
 
 它问的是谁可以拥有这台电脑上的 Avibe，所以只能在终端里手动运行（SSH 登录也可以），不能由 Agent、定时任务、脚本或管道运行。命令的提示是英文。
 
-不再需要复制配对密钥。avibe.bot 已经给过你的密钥，仍可用 `vibe remote pair <密钥>`；这条命令会在以后的版本里去掉。
+不需要复制配对密钥。如果 avibe.bot 已经给过你一个，用 `vibe remote pair <密钥>`。
 
 常用后续命令：
 

@@ -753,7 +753,7 @@ vibe remote start
 vibe remote stop
 ```
 
-There is no pairing key to copy any more. `vibe remote pair <key>` still takes one that avibe.bot gave you, and goes away in a later version.
+There is no pairing key to copy. If avibe.bot already gave you one, `vibe remote pair <key>` takes it.
 
 To bind a computer again, by hand in a terminal on that computer:
 

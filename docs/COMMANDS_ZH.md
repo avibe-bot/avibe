@@ -671,7 +671,7 @@ vibe remote start
 vibe remote stop
 ```
 
-不再需要复制配对密钥。avibe.bot 已经给过你的密钥，仍可用 `vibe remote pair <密钥>`；这条命令会在以后的版本里去掉。
+不需要复制配对密钥。如果 avibe.bot 已经给过你一个，用 `vibe remote pair <密钥>`。
 
 重新绑定一台电脑，在那台电脑的终端里手动运行：
 
