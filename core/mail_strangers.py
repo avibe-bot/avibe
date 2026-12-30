@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from core import mail, mail_friends, mail_key_notices, mail_names, mail_own, mail_quiet
+from core import mail, mail_enclosed, mail_friends, mail_key_notices, mail_names, mail_own, mail_quiet
 from core.mail import Address, Envelope
 from core.mail_content import Content, parse_content
 from core.mail_peer import Opened, PeerMailStore, _ref_scope, _reference, stranger_scope
@@ -114,13 +114,13 @@ class StrangerStore:
             standing = None  # Another partner of a friend's Avibe.
         if value.type != "stranger" or (standing is None and mail_names.reserved(value.from_name)):
             return Taken(), None
-        return self._write(conn, peer, value, standing)
+        return self._write(conn, peer, value, standing, opened=opened)
 
     def first_words(self, conn, peer: Peer, value: Content, now) -> str | None:
         """What an older Avibe has sent along with its request."""
         return self._write(conn, peer, value, None, now)[1]
 
-    def _write(self, conn, peer: Peer, value: Content, standing: str | None, now=None) -> tuple[Taken, str | None]:
+    def _write(self, conn, peer: Peer, value: Content, standing: str | None, now=None, opened: Opened | None = None) -> tuple[Taken, str | None]:
         bot = mail_names.recipient(conn, value.to_name)
         if bot and not mail._recipient_enabled(conn, bot):
             bot = None
@@ -153,12 +153,15 @@ class StrangerStore:
         wakes = bot if bot and not quiet and not stranger else None
         empty = bool(wakes) and not mail._has_unread(conn, bot)
         conn.execute(letters.insert().values(**asdict(envelope), body=value.body, peer_instance_id=peer.instance_id,
-                                             peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger))
+                                             peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger,
+                                             enclosed=mail_enclosed.facts(value.body, opened) if opened else None))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
         self.peers.answered(conn, parent, bot)
         if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
+        else:
+            self.peers._files(conn, uid, self.peers._friend(conn, peer.instance_id), now)
         if stranger == "avibe" and not quiet and not away:
             mail_key_notices.first(conn, self.scope, peer.instance_id, uid, envelope.from_addr.removesuffix(mail._SUFFIX), now)
         if wakes:

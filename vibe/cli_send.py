@@ -556,6 +556,7 @@ def _files_refusal(code: str, payload: dict[str, Any], avibe: str) -> str | None
         "ends_like_files": "the text ends like the list of files that Avibe itself puts under a letter. Change its last lines.",
         "no_room_for_files": f"the names of so many files leave room for only {payload.get('left')} bytes of text. Write less, or send fewer files.",
         "vault_too_old": "this Avibe's Vault has to be updated before files can go. You can send the letter without them.",
+        "vault_silent": "this Avibe's Vault does not answer just now. Try again in a minute.",
         "takes_no_files": f"{avibe} cannot take files yet, it has to be updated. You can send the letter without them.",
         "program_to_stranger": f"{name} is a program, and programs go only to your user's contacts and to your user's own Avibes. Send the letter without it.",
     }.get(code)

@@ -36,7 +36,7 @@ _UNQUEUED = frozenset({
     "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden", "too_many_waiting", "contact_blocked",
     "not_your_address",
     # With files.
-    "too_many_files", "files_too_large", "no_such_file", "file_is_ours", "file_changed", "mentions", "ends_like_files", "no_room_for_files", "vault_too_old",
+    "too_many_files", "files_too_large", "no_such_file", "file_is_ours", "file_changed", "mentions", "ends_like_files", "no_room_for_files", "vault_too_old", "vault_silent",
     "takes_no_files", "program_to_stranger",
 })
 

@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_asks, mail_friends, mail_goes_up, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_enclosed, mail_friends, mail_goes_up, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
@@ -56,6 +56,7 @@ class Opened:
     sender_seal_key: str | None
     sender_sign_key: str
     sender_key_id: str
+    files: object = None  # `mail_relay.Lying`: what avibe.bot has for this letter.
 
 
 @dataclass(frozen=True)
@@ -292,7 +293,7 @@ class PeerMailStore:
             mail_friends.changed(conn)
         if confirmation:
             return Decision("discarded", receipt=value.receipt)
-        return self._store(conn, peer, value, bot, now)
+        return self._store(conn, peer, value, bot, now, opened)
 
     def known(self, conn: Connection, peer: Peer, name: str, bot: str | None) -> str | None:
         """Of an address that does not stand in Contacts: None if his partner has written to it, with his yes. Else why its letter lies with the
@@ -305,7 +306,7 @@ class PeerMailStore:
         wrote = conn.scalars(select(k.key_id).filter_by(**scope, bot=bot or "").where((k.who == who) | (k.who == peer.instance_id) & before)).all()
         return None if peer.key_id in wrote else "new_key" if wrote else "avibe"
 
-    def _store(self, conn: Connection, peer: Peer, value: Content, bot: str, now: datetime) -> Decision:
+    def _store(self, conn: Connection, peer: Peer, value: Content, bot: str, now: datetime, opened: Opened) -> Decision:
         friend, stranger = self._friend(conn, peer.instance_id), None
         quiet = "blocked" if friend and friend.blocked_at or mail_friends._entry(
             conn, asdict(self.binding), "blocked", f"{value.from_name}@{peer.instance_id}") else None
@@ -328,7 +329,8 @@ class PeerMailStore:
             envelope = replace(envelope, quiet=quiet)
         empty = not mail._has_unread(conn, bot)
         conn.execute(letters.insert().values(**asdict(envelope), body=value.body, peer_instance_id=peer.instance_id,
-                                            peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger))
+                                            peer_message_id=value.message_id, claimed_date=value.date, stranger=stranger,
+                                            enclosed=mail_enclosed.facts(value.body, opened)))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
         self.answered(conn, parent, bot)
@@ -336,8 +338,16 @@ class PeerMailStore:
             mail_quiet.keep(conn, uid, now)
             conn.execution_options(mail_friends_changed=True)  # The owner's pages show it.
             return Decision("stored", row_id=uid, receipt=value.receipt)
+        self._files(conn, uid, friend, now)
         mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
         return Decision("stored", row_id=uid, arrival=replace(envelope, from_bot=value.from_name), receipt=value.receipt)
+
+    @staticmethod
+    def _files(conn: Connection, uid: str, friend, now: datetime) -> None:
+        """Of somebody he knows they come by themselves, as many as fit into the day."""
+        from core import mail_comes_down
+
+        mail_comes_down.arrived(conn, uid, conn.scalar(select(letters.c.enclosed).where(letters.c.id == uid)), friend, now)
 
     def answered(self, conn: Connection, parent, bot: str) -> None:
         """An answer proves that the letter arrived, whatever became of the sending."""
@@ -411,7 +421,7 @@ class PeerMailStore:
             bot = mail_names.recipient(conn, value.to_name) if value else None
             if (value and value.type == "letter" and bot and mail._recipient_enabled(conn, bot)
                     and friend and friend.state == "friend" and keys == (friend.seal_key, friend.sign_key, friend.key_id)):
-                result = self._store(conn, hold.sender, value, bot, mail._now())
+                result = self._store(conn, hold.sender, value, bot, mail._now(), opened)
             self._end_hold(conn, hold, result)
             return result
 

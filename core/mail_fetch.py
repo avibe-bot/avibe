@@ -2,6 +2,9 @@
 
 A lane of its own, one piece at a time, so that no letter ever waits for a file. The pieces are joined beside the
 letter; a file is named in the letter only once it is whole and is the one the letter promised.
+
+The files of a letter from another Avibe come the same way, by a lane and a road of their own (``core/mail_comes_down.py``). What both know of a letter's
+files has one shape; `Road` says where it stands.
 """
 from __future__ import annotations
 
@@ -11,8 +14,10 @@ import logging
 import os
 import time
 from base64 import urlsafe_b64encode
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -33,8 +38,40 @@ _BUDGET = _WORK = dict(backend_origin="", local_instance_id="", kind="fetch")
 _SLOWEST, _LONGEST, _TRIES = 600, 3600, 3  # avibe.bot may ask for an hour. Nothing waits longer.
 
 
+@dataclass(frozen=True)
+class Road:
+    """Where the facts of such a letter stand, and as what its wishes stand in the work table. An older version takes every row of its own kind, whatever the
+    letter is, and clears away what it does not know: so the two never share one."""
+
+    kind: str
+    facts: Any
+
+    @property
+    def work(self) -> dict:
+        return dict(_WORK, kind=self.kind)
+
+
+ORDINARY = Road("fetch", letters.c.outside)
+
+
 class _Bad(Exception):
     """What came is not what the letter promised."""
+
+
+class Never(Exception):
+    """It cannot be had any more, whoever asks again. ``why`` for the page; None: its days are over."""
+
+    def __init__(self, why: str | None = None):
+        super().__init__(why or "gone")
+        self.why = why
+
+
+class Rests(Exception):
+    """Nothing is wrong with the file, and it does not count as a failure of it."""
+
+    def __init__(self, why: str, wait: float, **more):
+        super().__init__(why)
+        self.why, self.wait = dict(word=why, **more), wait
 
 
 def noted(letter, letter_id: str, now: datetime) -> dict:
@@ -52,25 +89,25 @@ def _open(facts: dict, now: datetime) -> dict[int, dict]:
     return {item["n"]: item for item in later.get("files", ()) if not item.get("gone") and later["until"] > now.isoformat()}
 
 
-def _wanted(conn, uid: str) -> dict | None:
-    raw = conn.scalar(select(work.c.payload_json).filter_by(**_WORK, slot=uid))
+def _wanted(conn, uid: str, road: Road = ORDINARY) -> dict | None:
+    raw = conn.scalar(select(work.c.payload_json).filter_by(**road.work, slot=uid))
     return json.loads(raw) if raw else None
 
 
-def want(conn, uid: str, ns: list[int], now: datetime) -> None:
+def want(conn, uid: str, ns: list[int], now: datetime, road: Road = ORDINARY) -> None:
     """Somebody asks for these, or the letter is from a person he knows."""
-    have = _wanted(conn, uid)
+    have = _wanted(conn, uid, road)
     # Whoever asks does not wait for what went wrong before.
     payload = json.dumps(dict(want=sorted({*ns, *(have or {}).get("want", ())}), tries={}))
     if have is None:
-        conn.execute(work.insert().values(**_WORK, slot=uid, id=str(uuid4()), created_at=now.isoformat(), due_at=now.isoformat(), payload_json=payload))
+        conn.execute(work.insert().values(**road.work, slot=uid, id=str(uuid4()), created_at=now.isoformat(), due_at=now.isoformat(), payload_json=payload))
     else:
-        conn.execute(work.update().filter_by(**_WORK, slot=uid).values(due_at=now.isoformat(), payload_json=payload))
+        conn.execute(work.update().filter_by(**road.work, slot=uid).values(due_at=now.isoformat(), payload_json=payload))
     conn.execution_options(mail_friends_changed=True)
 
 
-def by_itself(conn, uid: str, facts: dict, now: datetime) -> None:
-    """For a letter that has woken its partner. Whoever uses a known address cannot fill the disk in a day."""
+def by_itself(conn, uid: str, facts: dict, now: datetime, road: Road = ORDINARY) -> None:
+    """For a letter that has woken its partner. Whoever uses a known address cannot fill the disk in a day: one count for both roads."""
     conn.execute(limits.delete().filter_by(**_BUDGET).where(limits.c.expires_at <= now.isoformat()))
     room = PER_DAY - sum(int(key.split(" ")[0]) for key in conn.scalars(select(limits.c.entry_id).filter_by(**_BUDGET)))
     ns = []
@@ -80,16 +117,16 @@ def by_itself(conn, uid: str, facts: dict, now: datetime) -> None:
             ns.append(n)
             conn.execute(limits.insert().values(**_BUDGET, entry_id=f"{item['size']} {uuid4()}", expires_at=(now + timedelta(days=1)).isoformat()))
     if ns:
-        want(conn, uid, ns, now)
+        want(conn, uid, ns, now, road)
 
 
-def states(conn, uid: str, facts: dict) -> list[dict]:
+def states(conn, uid: str, facts: dict, road: Road = ORDINARY) -> list[dict]:
     """What is still not here, for a page or a partner: `waits` until somebody asks, `coming`, or `gone` for good."""
     later = facts.get("later")
     if not later:
         return []
     # Without an open mailbox no key opens anything: what was wanted waits until there is one again.
-    there, wanted = _open(facts, mail._now()), (_wanted(conn, uid) or {}).get("want", ()) if mail_names.open_generation(conn) is not None else ()
+    there, wanted = _open(facts, mail._now()), (_wanted(conn, uid, road) or {}).get("want", ()) if mail_names.open_generation(conn) is not None else ()
     return [dict(n=item["n"], name=item["name"], size=item["size"],
                  **(dict(state="gone") if item["n"] not in there else dict(state="coming", here=_here(uid, item["n"])) if item["n"] in wanted else dict(state="waits")))
             for item in later["files"]]
@@ -101,6 +138,22 @@ def _here(uid: str, n: int) -> int:
         return LargeFiles._beside(uid, n).stat().st_size
     except OSError:
         return 0
+
+
+def _resting(n: int, why: dict, wait: float, facts: dict, wanted: dict) -> float:
+    for item in (facts.get("later") or {}).get("files", ()):
+        if item["n"] == n:
+            item["why"] = why
+    return wait
+
+
+def _arrived(n: int, facts: dict, wanted: dict) -> int:
+    """One piece more. What went wrong before does not count any more."""
+    wanted["tries"].pop(str(n), None)
+    for item in (facts.get("later") or {}).get("files", ()):
+        if item["n"] == n:
+            item.pop("why", None)
+    return 0
 
 
 class Beside:
@@ -144,19 +197,30 @@ class Beside:
 class LargeFiles(Beside):
     """Fetches what waits at avibe.bot."""
 
+    road = ORDINARY
+
+    @staticmethod
+    def _full() -> int:
+        """How long every piece but the last is."""
+        from core.mail_outside import PIECE
+
+        return PIECE
+
+    def _open_here(self, conn) -> bool:
+        return mail_names.outside_released(conn)
+
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
         # There is one item, always the same, so a cursor says nothing: after a piece the next one is due at once.
         if occupied or not self._ready():
             return [], False
         with self.engine.connect() as conn:
-            if not mail_names.outside_released(conn) or not conn.scalar(self._due(work.c.slot)):
+            if not self._open_here(conn) or not conn.scalar(self._due(work.c.slot)):
                 return [], False
-        return [RuntimeWorkItem("fetch", "fetch")], False
+        return [RuntimeWorkItem(self.road.kind, self.road.kind)], False
 
-    @staticmethod
-    def _due(*columns):
+    def _due(self, *columns):
         now = mail._now()  # A time beyond the longest wait comes from a clock that was set back.
-        return select(*columns).filter_by(**_WORK).where(
+        return select(*columns).filter_by(**self.road.work).where(
             (work.c.due_at <= now.isoformat()) | (work.c.due_at > (now + timedelta(seconds=_LONGEST + 60)).isoformat())).order_by(work.c.due_at).limit(1)
 
     async def process(self, item: RuntimeWorkItem) -> None:
@@ -167,24 +231,24 @@ class LargeFiles(Beside):
         now = mail._now()
         with mail.transaction(self.engine) as conn:
             reserve_write_lock(conn)
-            raw, wanted = conn.scalar(select(letters.c.outside).where(letters.c.id == uid)), _wanted(conn, uid)
+            raw, wanted = conn.scalar(select(self.road.facts).where(letters.c.id == uid)), _wanted(conn, uid, self.road)
             if wanted is None:
                 return
-            row = work.update().filter_by(**_WORK, slot=uid)
+            row = work.update().filter_by(**self.road.work, slot=uid)
             if not raw:  # Its letter is gone.
-                conn.execute(work.delete().filter_by(**_WORK, slot=uid))
+                conn.execute(work.delete().filter_by(**self.road.work, slot=uid))
                 return
             facts = json.loads(raw)
             wait = min(change(facts, wanted) or 0, _LONGEST)
             if facts != json.loads(raw):
                 if not facts["later"]["files"]:
                     del facts["later"]
-                conn.execute(letters.update().where(letters.c.id == uid).values(outside=json.dumps(facts, ensure_ascii=False)))
+                conn.execute(letters.update().where(letters.c.id == uid).values({self.road.facts: json.dumps(facts, ensure_ascii=False)}))
             wanted["want"] = [n for n in wanted["want"] if n in _open(facts, now)]
             if wanted["want"]:
                 conn.execute(row.values(due_at=(now + timedelta(seconds=wait)).isoformat(), payload_json=json.dumps(wanted)))
             else:
-                conn.execute(work.delete().filter_by(**_WORK, slot=uid))
+                conn.execute(work.delete().filter_by(**self.road.work, slot=uid))
 
     def step(self) -> None:
         """One piece of one file."""
@@ -192,7 +256,7 @@ class LargeFiles(Beside):
             row = conn.execute(self._due(work.c.slot, work.c.payload_json)).first()
             if not row:
                 return
-            uid, raw = row.slot, conn.scalar(select(letters.c.outside).where(letters.c.id == row.slot))
+            uid, raw = row.slot, conn.scalar(select(self.road.facts).where(letters.c.id == row.slot))
         facts, wanted = json.loads(raw) if raw else {}, json.loads(row.payload_json)
         # The one that went wrong least often: a file that never works does not hold up the others.
         item = min((item for n, item in _open(facts, mail._now()).items() if n in wanted["want"]), key=lambda item: (_tries(wanted, item["n"]), item["n"]), default=None)
@@ -205,6 +269,10 @@ class LargeFiles(Beside):
             self._piece(uid, facts["later"], item)
         except _Bad:
             self._lost(uid, item["n"], once=True)
+        except Never as never:
+            self._lost(uid, item["n"], why=never.why)
+        except Rests as rests:
+            self._write(uid, partial(_resting, item["n"], rests.why, rests.wait))
         except Exception as exc:
             from core.mail_relay import Failure, RelayError
 
@@ -224,18 +292,20 @@ class LargeFiles(Beside):
         least = min((_tries(wanted, other) for other in wanted["want"] if other in _open(facts, mail._now())), default=0)
         return min(_SLOWEST, 15 * 2 ** least) if least else 0
 
-    def _lost(self, uid: str, n: int, *, once=False) -> None:
+    def _lost(self, uid: str, n: int, *, once=False, why: str | None = None) -> None:
         """Gone for good; `once`: only when it has happened a few times, for a fault may have been on the way."""
         def gone(facts, wanted):
             for item in (facts.get("later") or {}).get("files", ()):
                 if item["n"] == n:
                     item["bad"] = item.get("bad", 0) + 1
                     item["gone"] = not once or item["bad"] >= _TRIES
+                    if why:
+                        item["why"] = dict(word=why)
             return self._failed(facts, wanted, n)
 
         self._write(uid, gone)
         with self.engine.connect() as conn:
-            raw = conn.scalar(select(letters.c.outside).where(letters.c.id == uid))
+            raw = conn.scalar(select(self.road.facts).where(letters.c.id == uid))
         if n not in _open(json.loads(raw or "{}"), mail._now()):
             self._beside(uid, n).unlink(missing_ok=True)
 
@@ -244,29 +314,31 @@ class LargeFiles(Beside):
         return mail_files.root().resolve() / uid / f".coming-{n}"
 
     def _piece(self, uid: str, later: dict, item: dict) -> None:
-        from core.mail_outside import PIECE
-
-        path, pieces = self._beside(uid, item["n"]), item["pieces"]
+        path, pieces, full = self._beside(uid, item["n"]), item["pieces"], self._full()
         ensure_private_directory(mail_files.root())
         ensure_private_directory(path.parent)
         with open(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+b") as file:
             # What lies there is whole pieces, except where a write was interrupted.
-            piece = min(os.fstat(file.fileno()).st_size // PIECE, len(pieces) - 1)
-            file.truncate(piece * PIECE)
-            file.seek(piece * PIECE)
+            piece = min(os.fstat(file.fileno()).st_size // full, len(pieces) - 1)
+            file.truncate(piece * full)
+            file.seek(piece * full)
             file.write(self._fetched(later, item, piece))
-            if piece + 1 < len(pieces):
-                self._write(uid, lambda facts, wanted: wanted["tries"].pop(str(item["n"]), None) and 0)
-                return
+            # What lies there is counted by its length alone: after a power cut that can be right and the bytes nothing.
             file.flush()
             os.fsync(file.fileno())
+            if piece + 1 < len(pieces):
+                self._write(uid, partial(_arrived, item["n"]))
+                return
             file.seek(0)
-            digest = hashlib.file_digest(file, "sha256").digest() if hasattr(hashlib, "file_digest") else hashlib.sha256(file.read()).digest()
+            whole = hashlib.sha256()
+            while block := file.read(1 << 20):
+                whole.update(block)
+            digest = whole.digest()
         if urlsafe_b64encode(digest).decode().rstrip("=") != item["sha256"]:
             path.unlink()
             raise _Bad  # Each piece was the right one, so this disk is to blame. Again from the beginning.
         self._keep(uid, item, path)
-        self._drop(later, pieces)
+        self._drop(later, item)
 
     def _keep(self, uid: str, item: dict, path) -> None:
         places = []
@@ -306,10 +378,10 @@ class LargeFiles(Beside):
         except (ValueError, TypeError, RecursionError):
             raise _Bad from None  # Sealed for a key that is gone, or not the piece that was asked for.
 
-    def _drop(self, later: dict, pieces: list[str]) -> None:
+    def _drop(self, later: dict, item: dict) -> None:
         """A courtesy to avibe.bot. What nobody ends there goes by itself."""
         try:
             relay, turn = self._relay()
-            relay.drop_pieces(turn.snapshot.current.key_id, later["place"], pieces)
+            relay.drop_pieces(turn.snapshot.current.key_id, later["place"], item["pieces"])
         except Exception as exc:
             logger.info("The pieces of a file that is here were not dropped: %s", type(exc).__name__)

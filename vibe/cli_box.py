@@ -257,7 +257,17 @@ def _files(files: list[dict[str, Any]]) -> list[str]:
             *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_safe(str(f['path']))}" for f in files)] if files else []
 
 
-_LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no longer there"}
+_LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no longer there", "no_room": "no room on this computer",
+          "again": "cannot be opened here any more; ask for it again", "program": "a program from somebody who is not in your user's contacts, so it is not brought here"}
+
+
+def _how(file: dict[str, Any]) -> str:
+    said = _LATER[file["state"]]
+    if file["state"] == "coming" and type(file.get("here")) is int and type(file.get("size")) is int and file["here"] > 0:
+        return f"{said}, {min(99, 100 * file['here'] // max(1, file['size']))}%"
+    if file["state"] == "no_room":
+        return f"{said}: {_size(file.get('need'))} more have to be free"
+    return f"{said}; there was no room for it here in time" if file.get("no_room") is True else said
 
 
 def _later(later: list[dict[str, Any]], until: Any, number: int) -> list[str]:
@@ -266,8 +276,8 @@ def _later(later: list[dict[str, Any]], until: Any, number: int) -> list[str]:
 
     if not later:
         return []
-    lines = ["larger files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_LATER[f['state']]}" for f in later)]
-    if any(f["state"] != "gone" for f in later):
+    lines = ["larger files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_how(f)}" for f in later)]
+    if any(f["state"] in ("waits", "coming", "no_room") for f in later):
         lines.append(f"`vibe inbox fetch {number}` brings them here, until {_local_time(until)}.")
     return lines
 
@@ -388,7 +398,12 @@ def _render_read_block(item: dict[str, Any]) -> str:
             lines.append(QUIET.format(to_addr=addr))
         if isinstance(item.get("subject"), str) and item["subject"]:
             lines.append(f"subject: {_quote_subject(item['subject'])}")
-        lines.append(_quote_letter(item["text"]))
+        came = item.get("enclosed") or {}
+        if item["text"].strip() or not came:
+            lines.append(_quote_letter(item["text"]))
+        lines += [*_files(came.get("files") or []), *_later(came.get("later") or [], came.get("until"), _pos(item["number"]))]
+        if came.get("without") is True:
+            lines.append("[The files that it names did not come along: this Avibe could not take any when the letter came. Ask for them again.]")
         return "\n".join(lines) + "\n"
     header = f"[{_name(item.get('address'))}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
     lines = [header]
@@ -538,7 +553,9 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         if time.monotonic() + _WAIT_STEP > until:
             if seen and not away:
                 sys.stdout.write("\n".join(_later(seen["later"], seen["until"], _pos(seen["number"]))) + "\n")
-            sys.stderr.write(f"{away or 'Not all of them yet.'}\n")
+            large = not away and sum(f["size"] for f in seen["later"] if f["state"] == "coming") > 50_000_000
+            hint = f" In a Watch this goes on by itself and wakes you: vibe watch add -- vibe inbox fetch {args.address}" if large else ""
+            sys.stderr.write(f"{away or 'Not all of them yet.'}{hint}\n")
             return 75
         time.sleep(_WAIT_STEP)
 
