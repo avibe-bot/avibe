@@ -44,14 +44,14 @@ class Line(socketserver.BaseRequestHandler):
                     pass
 
             threading.Thread(target=up, daemon=True).start()
-            total, begin = 0, time.monotonic()
+            total, opened = 0, time.monotonic()
             while data := far.recv(16384):
                 self.request.sendall(data)
                 total += len(data)
                 if slow:
                     time.sleep(len(data) / RATE)
             if host.endswith(SLOW_HOSTS):
-                asked.append((host, total, round(time.monotonic() - begin, 1)))
+                asked.append((host, total, round(time.monotonic() - opened, 1)))
 
 
 class Server(socketserver.ThreadingTCPServer):
