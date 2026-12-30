@@ -631,6 +631,8 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     );
     expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarning)).toBeTruthy();
     expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeNull();
+    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyAck)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyAckTwoKeys)).toBeNull();
     defaultView.unmount();
 
     vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
