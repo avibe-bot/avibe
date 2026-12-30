@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   update:
+    if: false  # runs 52765831602 and 52766145512
     name: ${{ matrix.wheel }} ${{ matrix.how }} ${{ matrix.line }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -46,9 +47,13 @@ jobs:
       - name: Update while a person writes
         run: UV="$(command -v uv)" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/py/bin/python" diag/first-starts/update_from.py "$RUNNER_TEMP/work" base/*.whl ${{ matrix.wheel }}/*.whl ${{ matrix.how }} ${{ matrix.line }}
   row13:
-    name: row 13 of 3.3.0rc2
+    name: row 13 of 3.3.0rc2 ${{ matrix.mode }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [unknown, known, stay]
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -68,4 +73,4 @@ jobs:
           W=$(find rc2 -name 'avibe_os-3.3.0rc2-py3-none-any.whl'); echo "fa744b2ce335a13b1944be23f48f3adf00f538e8df6103f41ea6003756c8c15e  $W" | sha256sum -c -
           uv venv -q --python 3.12 "$RUNNER_TEMP/rc2"; uv pip install -q --python "$RUNNER_TEMP/rc2/bin/python" "$W"
       - name: A provider this version does not know
-        run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/rc2/bin/python" diag/first-starts/row13.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/rc2"
+        run: MODE=${{ matrix.mode }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/rc2/bin/python" diag/first-starts/row13.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/rc2"

@@ -12,6 +12,7 @@ import kit  # noqa: E402
 import tape  # noqa: E402
 
 RC1, RC2, OTHER, NAME = sys.argv[2], sys.argv[3], "gpt-6.3-tomorrow", "Relay from tomorrow"
+MODE = os.environ.get("MODE", "unknown")  # known: no new field, all else the same; stay: the field, but never back to rc1
 red = []
 
 
@@ -52,9 +53,32 @@ check("both providers answer before", "Answer 0" in str(answer(known, 0)) and "A
 s.stop()
 whole = json.loads(FILE.read_text())
 mine = next(r for r in whole["model_hub"]["sources"] if r["id"] == b["id"])
-mine["a_field_of_tomorrow"] = {"kept": ["as", "it", "is"]}
+if MODE != "known":
+    mine["a_field_of_tomorrow"] = {"kept": ["as", "it", "is"]}
 FILE.write_text(json.dumps(whole, ensure_ascii=False, indent=2))
 KEPT = json.dumps(mine, sort_keys=True)
+
+
+def asks(what, chat, n, words):
+    """One message; when the answer is not the expected one, what stands in the chat and what the service wrote meanwhile."""
+    said = answer(chat, n)
+    good = words in str(said)
+    check(what, good, said)
+    if not good:
+        for r in s.page(chat)[-6:]:
+            print("     row", r.get("type"), r["author"], repr(str(r.get("text"))[:260]), flush=True)
+        print("     turn", json.dumps(s.api(f"sessions/{chat}/turn-state"))[:500], flush=True)
+        print("     asked of the provider:", [(x["case"], x["step"]) for x in tape.SEEN[-4:]], flush=True)
+        for line in s.tail(400).splitlines():
+            if any(w in line for w in ("WARNING", "ERROR", "model_hub", "Traceback", "Error")):
+                print("     log", line[:330], flush=True)
+
+
+def custody(when):
+    """Only names and sizes: is what the providers are reached with still there?"""
+    files = sorted(f"{p.relative_to(s.home)}:{p.stat().st_size}" for p in s.home.rglob("*") if p.is_file() and "model-hub" in str(p) and "/versions/" not in str(p) and "/downloads/" not in str(p))
+    print(f"     files {when}:", files[:60], flush=True)
+    print(f"     hub {when}:", json.dumps({"enabled": hub().get("enabled"), "agents": {k: {"mode": v.get("mode"), "order": (v.get("sources") or {}).get("order"), "routes": v.get("routes")} for k, v in hub()["agents"].items() if k == "vibey"}})[:900], flush=True)
 
 
 def intact(when):
@@ -86,8 +110,9 @@ check("a provider can be renamed", [x["display_name"] for x in s.api("models/sou
 s.api("config", {"language": "zh"})
 check("another setting can be saved", json.loads(FILE.read_text())["language"] == "zh")
 intact("after two saved settings")
+custody("before rc1")
 s.stop()
-up(RC1, "back to rc1")
+up(RC2 if MODE == "stay" else RC1, "back to " + ("rc2, not rc1" if MODE == "stay" else "rc1"))
 time.sleep(15)
 try:
     state = s.api("models/runtime/status")["runtime"]
@@ -97,14 +122,18 @@ except RuntimeError as e:
     print("    rc1:", str(e)[:300], flush=True)
 print("    beside the settings:", sorted(p.name for p in FILE.parent.iterdir()), flush=True)
 s.stop()
+custody("after rc1")
 intact("after rc1 ran")
 up(RC2, "up again to rc2")
 s.until(lambda: s.api("models/runtime/status")["runtime"]["status"].get("health") == "ok", 90, "the engine is up")
 check("the Model Hub is on", hub().get("enabled") is True)
 agents = {a["backend"]: a for a in s.api("models/agents")["agents"]}
 check("the Models page names it again", [x["display_name"] for x in agents["vibey"]["sources"].get("set_aside_sources") or []] == [NAME])
-check("the chat on the other provider is answered", "Answer 5" in str(answer(known, 5)))
-check("the pinned chat still says so", NAME in str(answer(pinned, 6)))
+asks("the chat on the other provider is answered", known, 5, "Answer 5")
+asks("the pinned chat still says so", pinned, 6, "Answer 6" if MODE == "known" else NAME)
+fresh = s.new_chat("A chat made after it")
+asks("a new chat on the other provider is answered", fresh, 8, "Answer 8")
+custody("up again")
 s.stop()
 # The version that knows the field: the file without it, everything else as it is now.
 whole = json.loads(FILE.read_text())
@@ -112,7 +141,7 @@ next(r for r in whole["model_hub"]["sources"] if r["id"] == b["id"]).pop("a_fiel
 FILE.write_text(json.dumps(whole, ensure_ascii=False, indent=2))
 up(RC2, "a version that can read it")
 s.until(lambda: s.api("models/runtime/status")["runtime"]["status"].get("health") == "ok", 90, "the engine is up")
-check("the pinned chat is answered by its provider again, nobody set anything", "Answer 7" in str(answer(pinned, 7)))
+asks("the pinned chat is answered by its provider again, nobody set anything", pinned, 7, "Answer 7")
 s.stop()
 print("RESULT", "RED: " + "; ".join(red) if red else "GREEN", flush=True)
 os._exit(bool(red))
