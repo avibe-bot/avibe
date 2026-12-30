@@ -429,8 +429,8 @@ for (const theme of ['light'] as const) {
   // The user's message to a Bot is P1 (docs/plans/bots.md D4, MESSAGE-DELIVERY-339):
   // the server takes it into the Turn the Bot is on, so the conversation names who
   // is working and promises no queue. Steered, it is simply the user's message;
-  // refused by that Turn, it says it has not reached the Bot yet, never "queued".
-  test(`a working Bot takes the user's message, and a refused one says it has not arrived (${theme})`, async ({ page }) => {
+  // refused by that Turn, it says that it waits for the Bot, never "queued".
+  test(`a working Bot takes the user's message, and a refused one says that it waits for the Bot (${theme})`, async ({ page }) => {
     const { denied } = await serveBots(page, 'zh', [MAIN, { ...CSO, running: true }, PM]);
     const sessionId = 'ses_cso';
     const turnState = {
@@ -494,7 +494,7 @@ for (const theme of ['light'] as const) {
     await page.keyboard.type('顺便把结论发我邮箱。');
     await page.keyboard.press('Enter');
     const strip = page.locator('[data-queue-batch]').locator('..');
-    await expect(strip).toContainText('还没送达 · 1');
+    await expect(strip).toContainText('等首席安全官忙完 · 1');
     await expect(strip).toContainText('首席安全官正忙着手上的事，忙完就会看到你发的消息。');
     await expect(page.locator('[data-queue-row]')).toContainText('顺便把结论发我邮箱。');
     await expect(page.locator('[data-queue-row]').getByRole('button', { name: '不发了' })).toBeVisible();

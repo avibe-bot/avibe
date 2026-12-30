@@ -344,7 +344,7 @@ for (const desktop of [false, true]) {
       const brandMark = brand.locator('img');
       const brandMarkBounds = await brandMark.boundingBox();
       expect(brandMarkBounds?.x).toBeCloseTo((await sidebar.boundingBox())!.x + 16, 0);
-      expect(brandMarkBounds?.y).toBeCloseTo(topBounds!.y + topBounds!.height + 16, 0);
+      expect(brandMarkBounds?.y).toBeCloseTo(topBounds!.y + topBounds!.height + 10, 0);
       // There is no whole-window empty chrome added to the home page.
       await expect(page.locator('[data-desktop-window-chrome]')).toHaveCount(0);
 

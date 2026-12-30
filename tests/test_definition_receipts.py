@@ -174,3 +174,120 @@ def test_task_generation_publishes_once_and_detects_aba(tmp_path, monkeypatch):
         assert store._resident_rows and not store.maybe_reload()
     finally:
         store._sqlite.close()
+
+
+def test_definition_revisions_skip_full_scans_across_external_commits_and_preserve_all_mutations(tmp_path, monkeypatch):
+    """Trigger-maintained definition_revisions skips full resident scans on unrelated
+    external commits and cross-type writes, while catching every external mutation,
+    definition_type flip, and missing-trigger fallback."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    watches = ManagedWatchStore()
+    tasks = ScheduledTaskStore()
+    try:
+        w = watches.add_watch(
+            name="watch-one", session_key="slack::channel::C123", session_id="ses_example",
+            command=["wait"], shell_command=None, prefix="done", cwd=None, mode="forever",
+            timeout_seconds=600, lifetime_timeout_seconds=3600, retry_exit_codes=[75],
+            retry_delay_seconds=45, post_to="channel", deliver_key=None,
+        )
+        t = tasks.add_task(
+            name="task-one", session_key="slack::channel::C123", session_id="ses_example",
+            prompt="hello", schedule_type="cron", cron="0 * * * *", timezone_name="UTC",
+        )
+        watches.maybe_reload()
+        tasks.maybe_reload()
+
+        reads: list[str] = []
+        listener = lambda _c, _cu, sql, *_: reads.append(sql) if "FROM run_definitions" in sql else None
+        event.listen(watches._sqlite.engine, "before_cursor_execute", listener)
+        try:
+            # 1) Self-patch watch, then unrelated external sqlite3 commit:
+            #    neither WatchStore nor ScheduledTaskStore scans run_definitions!
+            assert watches.mark_cycle_start(w.id)
+            with sqlite3.connect(watches._sqlite.db_path) as raw:
+                raw.execute("INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES ('ext', '1', 'now')")
+            raw.close()
+            reads.clear()
+            assert not watches.maybe_reload()
+            assert not tasks.maybe_reload()
+            assert reads == []
+
+            # 2) External sqlite3 edit to a watch row bumps 'watch' only, NOT 'scheduled'.
+            with sqlite3.connect(watches._sqlite.db_path) as raw:
+                raw.execute("UPDATE run_definitions SET name = 'watch-ext' WHERE id = ?", (w.id,))
+            raw.close()
+            reads.clear()
+            assert not tasks.maybe_reload()
+            assert reads == []
+            assert watches.maybe_reload() and watches.get_watch(w.id).name == "watch-ext"
+
+            # 3) External definition_type change bumps BOTH old and new types.
+            with sqlite3.connect(watches._sqlite.db_path) as raw:
+                raw.execute("UPDATE run_definitions SET definition_type = 'scheduled' WHERE id = ?", (w.id,))
+            raw.close()
+            assert watches.maybe_reload() and watches.get_watch(w.id) is None
+            assert tasks.maybe_reload() and tasks.get_task(w.id) is not None
+
+            # Restore watch type for trigger-drop fallback check.
+            with sqlite3.connect(watches._sqlite.db_path) as raw:
+                raw.execute("UPDATE run_definitions SET definition_type = 'watch' WHERE id = ?", (w.id,))
+            raw.close()
+            assert watches.maybe_reload() and watches.get_watch(w.id) is not None
+            assert tasks.maybe_reload() and tasks.get_task(w.id) is None
+
+            # 4) Runtime DROP TRIGGER falls back cleanly to full row comparison.
+            with sqlite3.connect(watches._sqlite.db_path) as raw:
+                raw.execute("DROP TRIGGER definition_revisions_update")
+                raw.execute("UPDATE run_definitions SET name = 'no-trigger-edit' WHERE id = ?", (w.id,))
+            raw.close()
+            assert watches.maybe_reload() and watches.get_watch(w.id).name == "no-trigger-edit"
+            assert tasks.get_task(t.id) is not None
+        finally:
+            event.remove(watches._sqlite.engine, "before_cursor_execute", listener)
+    finally:
+        watches._sqlite.close()
+        tasks._sqlite.close()
+
+
+@pytest.mark.no_sqlite_template
+def test_migration_0162_upgrade_downgrade_reupgrade_round_trip(tmp_path):
+    from alembic import command
+    from storage import migrations
+    from storage.migration_policy import classify_migration, classify_migration_source
+
+    mig = next((migrations.alembic_dir() / "versions").glob("*_definition_revisions.py"))
+    assert classify_migration(mig).permitted == "additive"
+    db_path = tmp_path / "roundtrip.sqlite"
+    migrations.run_migrations(db_path, revision="20261230_0161")
+    migrations.run_migrations(db_path, revision="20261230_0162")
+    with sqlite3.connect(db_path) as con:
+        trgs = {r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'definition_revisions_*'")}
+        assert trgs == {
+            "definition_revisions_replace",
+            "definition_revisions_replace_update",
+            "definition_revisions_insert",
+            "definition_revisions_update",
+            "definition_revisions_delete",
+        }
+    command.downgrade(migrations.alembic_config(db_path), "20261230_0161")
+    with sqlite3.connect(db_path) as con:
+        assert con.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'definition_revisions*'").fetchall() == []
+    migrations.run_migrations(db_path, revision="20261230_0162")
+    with sqlite3.connect(db_path) as con:
+        trgs = {r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'definition_revisions_*'")}
+        assert trgs == {
+            "definition_revisions_replace",
+            "definition_revisions_replace_update",
+            "definition_revisions_insert",
+            "definition_revisions_update",
+            "definition_revisions_delete",
+        }
+
+    # Mutating any trigger body or table shape must be rejected by migration_policy.
+    source = mig.read_text()
+    for old, new in (
+        ("AFTER INSERT ON run_definitions", "BEFORE INSERT ON run_definitions"),
+        ('sa.Column("revision", sa.Integer(), nullable=False, server_default="0")', 'sa.Column("revision", sa.Text(), nullable=False)'),
+    ):
+        assert old in source
+        assert classify_migration_source(source.replace(old, new)).permitted == "breaking"

@@ -111,7 +111,7 @@ async def ready(ws, offer):
     await ws.send_json({k: v for k, v in {**offer, "state": "ready"}.items() if k != "mode"})
 
 
-async def playback(ws, *, notify_id=None, drain=True):
+async def playback(ws, *, notify_id=None, drain=True, on_first=None):
     tts = await ws.receive_json(timeout=8)
     assert tts["type"] == "tts" and tts["state"] == "start"
     if notify_id is not None:
@@ -124,6 +124,8 @@ async def playback(ws, *, notify_id=None, drain=True):
             assert json.loads(packet.data) == {**tts, "state": "stop"}
             break
         assert packet.type == aiohttp.WSMsgType.BINARY
+        if not frames and on_first:
+            on_first()
         frames += 1
     assert frames
     receipt = {**tts, "type": "playback", "state": "drained", "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80}
@@ -713,6 +715,17 @@ async def test_real_partner_admission_order_and_shared_turn_attribution(device_r
             runtime.release.set()
             await asyncio.wait_for(runtime.finished.wait(), 3)
             await _until(lambda: runtime.session_id not in manager.in_flight, "shared terminal committed", timeout=5)
+            from core.agent_core.messages import UserMessage
+
+            seen_hardware = False
+            for request in runtime.harness.provider.requests:
+                inputs = [m for m in request.messages if isinstance(m, UserMessage)]
+                assert request.reasoning_effort is None
+                assert "Earlier Web question" in str(inputs[0]) and "one short spoken sentence" not in str(inputs[0])
+                if len(inputs) > 1:
+                    assert len(inputs) == 2 and str(inputs[1]).count("one short spoken sentence") == 1
+                    seen_hardware = True
+            assert seen_hardware
             with runtime.engine.connect() as conn:
                 terminal = deliveries.get_turn(conn, turn["id"])
                 assert terminal["terminal_outcome"] == "completed"

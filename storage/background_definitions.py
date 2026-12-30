@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from sqlalchemy import bindparam, case, func, insert, select, text, update
 from sqlalchemy.engine import Connection, CursorResult
+from sqlalchemy.exc import OperationalError
 
 from core.read_attribution import count_logical, track_read_op
 from storage.agent_session_rows import reserve_write_lock
@@ -26,6 +27,35 @@ if TYPE_CHECKING:
     from storage.background import DefinitionWriteExpectation
 
 
+_DEFINITION_REVISION_SQL = (
+    "SELECT "
+    "(SELECT count(*) FROM main.sqlite_schema "
+    "WHERE type = 'trigger' AND tbl_name = 'run_definitions' AND name GLOB 'definition_revisions_*'), "
+    "coalesce((SELECT revision FROM main.definition_revisions WHERE definition_type = ?), 0)"
+)
+
+
+def read_definition_revision(conn: Connection, kind: str) -> int | None:
+    """Read the trigger-maintained resident revision for ``kind``, or ``None`` if unavailable."""
+    try:
+        row = conn.exec_driver_sql(_DEFINITION_REVISION_SQL, (kind,)).first()
+    except OperationalError:
+        return None
+    if row is None or int(row[0] or 0) != 5:
+        return None
+    return int(row[1] or 0)
+
+
+class ResidentRows(list):
+    """Ordered resident ``run_definitions`` tuples with their snapshot revision token."""
+
+    __slots__ = ("revision",)
+
+    def __init__(self, items: Sequence[tuple] = (), *, revision: int | None = None) -> None:
+        super().__init__(items)
+        self.revision = revision
+
+
 class DefinitionReceipt:
     """One call's post-image. Consume only after a committed True return."""
 
@@ -33,6 +63,7 @@ class DefinitionReceipt:
         self.definition_id = definition_id
         self.kind = kind
         self.row = None
+        self.revision: int | None = None
         self.captured = False
 
     def capture(self, conn: Connection, definition_id: str) -> None:
@@ -43,20 +74,28 @@ class DefinitionReceipt:
             d.id == definition_id, d.definition_type == self.kind,
             d.retired_at.is_(None), d.deleted_at.is_(None),
         )).mappings().one_or_none()
+        self.revision = read_definition_revision(conn, self.kind)
         self.captured = True
 
-    def patch(self, baseline: list[tuple] | None) -> list[tuple] | None:
+    def patch(self, baseline: list[tuple] | None) -> ResidentRows | None:
         if baseline is None or not self.captured:
             return None
         # Never refresh other IDs from a new snapshot: another writer may have
         # committed before or after this write, including an exact ABA restore.
         columns = run_definitions.c.keys()
         ident, created = columns.index("id"), columns.index("created_at")
+        was_resident = any(row[ident] == self.definition_id for row in baseline)
         rows = [row for row in baseline if row[ident] != self.definition_id]
         if self.row is not None:
             insort(rows, tuple(self.row.values()), key=lambda row: (row[created], row[ident]))
+        patched_rev: int | None = None
+        baseline_rev = baseline.revision if isinstance(baseline, ResidentRows) else None
+        if baseline_rev is not None and self.revision is not None:
+            expected_delta = 1 if (was_resident or self.row is not None) else 0
+            if self.revision == baseline_rev + expected_delta:
+                patched_rev = self.revision
         count_logical("definition_compare", self_patched=1)
-        return rows
+        return ResidentRows(rows, revision=patched_rev)
 
 
 def _without_bot_pause(raw):
@@ -654,6 +693,7 @@ class _BackgroundDefinitionsMixin:
                 extra_predicates=extra_predicates,
             )
             if written:
+                after_upsert = writer.total_changes if changes is not None else None
                 if reset_clock:
                     if values["schedule_type"] == "cron" and values["enabled"]:
                         reset_cron_clock(conn, values["id"])
@@ -662,8 +702,10 @@ class _BackgroundDefinitionsMixin:
                 _reconcile_browser_successors(conn, values["id"])
                 if receipt is not None:
                     receipt.capture(conn, values["id"])
-                    if changes is not None:
-                        writer.note_definition_write(values["id"], changes)
+                    if changes is not None and after_upsert is not None:
+                        delta = after_upsert - changes
+                        if delta == 1 or (delta == 2 and receipt.revision is not None):
+                            writer.note_definition_write(values["id"], changes, expected_changes=after_upsert)
             return written
 
     def upsert_watch_with_queued_run(

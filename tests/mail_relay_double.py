@@ -385,7 +385,7 @@ class RelayDouble:
                     row.row = dict(row.row, lease_token=uid())
                     row.lease = self.now + timedelta(seconds=120)
                     letters.append(row.row)
-            return 200, dict(letters=letters[:64], poll_after_seconds=300, **({"outside": word} if word else {}))
+            return 200, dict(letters=self._beside(name, letters[:64]), poll_after_seconds=300, **({"outside": word} if word else {}))
         assert action == "ack" and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:
@@ -398,6 +398,9 @@ class RelayDouble:
                 del self.strangers[item["id"]]
             results.append(dict(id=item["id"], status=200))
         return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}
+
+    def _beside(self, name, letters):
+        return [self.files.beside(name, letter) for letter in letters] if self.files else letters
 
     def apply_lookup(self, body):
         for other, peer in self.keys.items():
@@ -497,7 +500,7 @@ class RelayDouble:
             self.reports.setdefault((name, body["from"].get("instance_id", "mail"), body["letter_id"]), body)
             return 200, {"reported": True}
         if action == "notes":
-            assert len(body["kept"]) <= 128
+            assert len(body["kept"]) <= 192
             for key in body["kept"]:
                 if key in self.receipts and self.receipts[key][0] == name:
                     del self.receipts[key]
@@ -506,7 +509,8 @@ class RelayDouble:
                 if key in self.rows and self.rows[key].sender == name and self.rows[key].expires <= self.now:
                     del self.rows[key]
             receipts = [item for owner, item, expires in self.receipts.values() if owner == name and expires > self.now]
-            return 200, {"notes": list(self.visible(name))[:64], "receipts": receipts[:64]}
+            files = {"files": self.files.unfetched(name, body["kept"])} if self.files and self.word == "files" else {}
+            return 200, {"notes": list(self.visible(name))[:64], "receipts": receipts[:64], **files}
         if (name not in self.keys or body["key_id"] != self.keys[name].key_id
                 or (action in ("send", "pull") and not self.live(name))):
             return 409, {"error": "state_changed"}
@@ -563,7 +567,7 @@ class RelayDouble:
                 row.next = self.now + timedelta(seconds=row.delay)
                 row.delay = min(21600, row.delay * 2)
                 letters.append(item)
-            return 200, dict(letters=letters, friends_state=state, poll_after_seconds=self.poll_after_seconds)
+            return 200, dict(letters=self._beside(name, letters), friends_state=state, poll_after_seconds=self.poll_after_seconds)
         assert action in ("ack", "refuse") and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:

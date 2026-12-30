@@ -33,8 +33,10 @@ it is. Every question declines on Enter, on end of input and on Ctrl+C.
 
 ```
 This command asks questions and changes which Avibe this computer is bound to.
-Run it by hand in a terminal on this computer; an SSH session works.
 It does not run from an Agent, a Task, a script or a pipe.
+An Agent tells its user what he can do himself:
+  - at this computer: open Avibe and go to Devices
+  - run the same command by hand in a terminal on this computer; an SSH session works
 Nothing changed.
 ```
 
@@ -42,8 +44,10 @@ Nothing changed.
 
 ```
 这条命令会提问，并且会改变这台电脑绑定到哪个 Avibe。
-请在这台电脑的终端里手动运行，SSH 登录也可以。
 它不能由 Agent、定时任务、脚本或管道运行。
+Agent 应该告诉用户，他自己可以这样做：
+  - 在这台电脑上打开 Avibe，进入「设备」
+  - 在这台电脑的终端里手动运行同一条命令，SSH 登录也可以
 什么都没有改变。
 ```
 

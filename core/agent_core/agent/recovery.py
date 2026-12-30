@@ -8,7 +8,7 @@ remaining result is appended immediately. It never executes a tool/command.
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Awaitable, Callable, Mapping, Optional
+from typing import Awaitable, Callable, Mapping, Optional, Sequence
 
 from core.agent_core.harness.projection import interrupted_result, open_tool_calls, validate_message_append
 from core.agent_core.harness.store import ContextEntry, TranscriptStore
@@ -34,6 +34,7 @@ async def settle_open_calls(
     job_ids: Mapping[CallInstance, str],
     render_result: RecoveryRenderer,
     wait_running: Optional[ForegroundWait] = None,
+    entries: Optional[Sequence[ContextEntry]] = None,
 ) -> tuple[ContextEntry, ...]:
     """Commit one result per open call, using original-owner job lookup.
 
@@ -59,7 +60,7 @@ async def settle_open_calls(
     settlement, and no job is ever started here.
     """
     committed: list[ContextEntry] = []
-    rows = list((await store.load_for_run(session_id)).entries)
+    rows = list(entries) if entries is not None else list((await store.load_for_run(session_id)).entries)
     for owner, call in open_tool_calls(rows):
         instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
         job_id = job_ids.get(instance)

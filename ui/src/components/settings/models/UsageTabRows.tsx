@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { atLeast, formatCost, formatPercent, formatUsd } from './format';
+import { atLeast, formatCost, formatPercent, formatUsd, shortCountFormatter, shortUsdFormatter } from './format';
 import type { UsageCounters, UsageTotals } from './types';
 import {
   usageCachedInputShare,
@@ -51,16 +51,19 @@ const tokenText = (
 export const StatCard = React.memo(function StatCard({
   label,
   value,
+  exact,
   note,
 }: {
   label: string;
   value: React.ReactNode;
+  /** The figure in full, where `value` shortens it. */
+  exact?: string;
   note: React.ReactNode;
 }) {
   return (
     <div className="model-hub-usage-stat-card">
       <span className="model-hub-usage-stat-label">{label}</span>
-      <strong className="model-hub-usage-stat-value">{value}</strong>
+      <strong className="model-hub-usage-stat-value" title={exact}>{value}</strong>
       <span className="model-hub-usage-stat-note">{note}</span>
     </div>
   );
@@ -72,7 +75,6 @@ export const UsageStatGrid = React.memo(function UsageStatGrid({
   historyOnlyUnknown,
   costOnlyUnknown,
   pricingPending,
-  priceTableDate,
   noPrice,
   blank,
   language,
@@ -83,7 +85,6 @@ export const UsageStatGrid = React.memo(function UsageStatGrid({
   historyOnlyUnknown: boolean;
   costOnlyUnknown: boolean;
   pricingPending: boolean;
-  priceTableDate: string | null | undefined;
   noPrice: string;
   blank: string;
   language: string;
@@ -91,22 +92,26 @@ export const UsageStatGrid = React.memo(function UsageStatGrid({
 }) {
   const translation = useTranslation();
   const t = translation.t as unknown as UsageTranslate;
-  const partialHistoryNote = String(t('settings.models.usage.partialHistory'));
-  const unknownTokensNote = String(t('settings.models.usage.unknownTokens'));
-  const allReportedNote = String(t('settings.models.usage.stats.allReported'));
+  const short = React.useMemo(() => shortCountFormatter(language), [language]);
+  const shortUsd = React.useMemo(() => shortUsdFormatter(language), [language]);
   const cachedShare = usageCachedInputShare(totals);
-  const tokensText = tokenText(totals, 'tokens', count, blank);
+  // A note says only what the figure above it does not: nothing when all is as expected.
+  const tokensKnown = !historyOnlyUnknown && usageTokensAreKnown(totals);
+  const shortfall = historyOnlyUnknown ? 0 : usageReportShortfall(totals);
+  const cost = totals.api_cost_usd ?? 0;
 
   const costNote = React.useMemo(() => {
     if (!priced) return '';
     return [
       t('settings.models.usage.cost.notBilled'),
+      // Part of it is priced already, and the rest is on its way.
+      pricingPending && !usageHasNoPrice(totals) ? t('settings.models.usage.cost.fetching') : null,
       // The vendors' own figures sit beside the list valuation, never in it.
       (totals.service_reported_usd ?? 0) > 0
         ? t('settings.models.usage.cost.reported', { usd: formatUsd(totals.service_reported_usd ?? 0, language) })
         : null,
       (totals.excluded_tokens ?? 0) > 0 && !usageHasNoPrice(totals) && !pricingPending
-        ? t('settings.models.usage.cost.excluded', { count: totals.excluded_tokens ?? 0, tokens: count(totals.excluded_tokens ?? 0) })
+        ? t('settings.models.usage.cost.excluded', { count: totals.excluded_tokens ?? 0, tokens: short(totals.excluded_tokens ?? 0) })
         : null,
       (totals.excluded_service_requests ?? 0) > 0 && !usageHasNoPrice(totals)
         ? t('settings.models.usage.cost.excludedServices', {
@@ -114,36 +119,33 @@ export const UsageStatGrid = React.memo(function UsageStatGrid({
           requests: count(totals.excluded_service_requests ?? 0),
         })
         : null,
-      priceTableDate
-        ? t('settings.models.usage.cost.tableDate', { date: priceTableDate })
-        : pricingPending
-          ? t('settings.models.usage.cost.tableFetching')
-          : t('settings.models.usage.cost.tableDateUnknown'),
     ].filter(Boolean).join(' · ');
-  }, [count, language, priceTableDate, priced, pricingPending, t, totals]);
+  }, [count, language, priced, pricingPending, short, t, totals]);
 
   return (
     <div className={cn('model-hub-usage-stat-grid', priced && 'model-hub-usage-stat-grid--priced')}>
       <StatCard
         label={t('settings.models.usage.stats.tokens')}
-        value={historyOnlyUnknown ? blank : tokensText}
-        note={!historyOnlyUnknown && usageTokensAreKnown(totals)
-          ? t('settings.models.usage.stats.tokenSplit', { input: count(totals.input_tokens), output: count(totals.output_tokens) })
-          : historyOnlyUnknown ? partialHistoryNote : unknownTokensNote}
+        value={historyOnlyUnknown ? blank : tokenText(totals, 'tokens', short, blank)}
+        exact={tokensKnown ? tokenText(totals, 'tokens', count, blank) : undefined}
+        note={tokensKnown
+          ? t('settings.models.usage.stats.tokenSplit', { input: short(totals.input_tokens), output: short(totals.output_tokens) })
+          : null}
       />
       <StatCard
         label={t('settings.models.usage.stats.requests')}
-        value={historyOnlyUnknown ? blank : count(totals.requests)}
-        note={!historyOnlyUnknown && usageReportShortfall(totals) > 0
-          ? t('settings.models.usage.stats.shortfall', { count: usageReportShortfall(totals) })
-          : historyOnlyUnknown ? partialHistoryNote : allReportedNote}
+        value={historyOnlyUnknown ? blank : short(totals.requests)}
+        exact={historyOnlyUnknown ? undefined : count(totals.requests)}
+        note={shortfall > 0
+          ? t('settings.models.usage.stats.shortfall', { count: shortfall, requests: short(shortfall) })
+          : null}
       />
       <StatCard
         label={t('settings.models.usage.stats.cached')}
         value={historyOnlyUnknown || cachedShare === null ? blank : formatPercent(cachedShare, language, 1)}
         note={historyOnlyUnknown || cachedShare === null
-          ? t('settings.models.usage.stats.cacheUnknown')
-          : t('settings.models.usage.stats.cacheSplit', { cached: count(totals.cached_input_tokens), input: count(totals.input_tokens) })}
+          ? null
+          : t('settings.models.usage.stats.cacheSplit', { cached: short(totals.cached_input_tokens) })}
       />
       {priced && (
         <StatCard
@@ -152,7 +154,10 @@ export const UsageStatGrid = React.memo(function UsageStatGrid({
             ? blank
             : usageHasNoPrice(totals)
               ? noPrice
-              : formatCost(totals.api_cost_usd ?? 0, totals.api_cost_lower_bound, language)}
+              : atLeast(shortUsd(cost), totals.api_cost_lower_bound)}
+          exact={costOnlyUnknown || !usageIsPriced(totals) || usageHasNoPrice(totals)
+            ? undefined
+            : formatCost(cost, totals.api_cost_lower_bound, language)}
           note={costNote}
         />
       )}
@@ -220,6 +225,7 @@ export const UsageModelBreakdownSection = React.memo(function UsageModelBreakdow
   sortAscending,
   activePinnedKey,
   subtitle,
+  priceNote,
   noPrice,
   blank,
   language,
@@ -237,7 +243,10 @@ export const UsageModelBreakdownSection = React.memo(function UsageModelBreakdow
   tableGroup: 'model' | 'source';
   sortAscending: boolean;
   activePinnedKey: string | null;
-  subtitle: string;
+  /** The bucket a pin narrows the table to; nothing for the whole range. */
+  subtitle: string | null;
+  /** How current the prices are, or that they are on their way. */
+  priceNote: string | null;
   noPrice: string;
   blank: string;
   language: string;
@@ -266,7 +275,7 @@ export const UsageModelBreakdownSection = React.memo(function UsageModelBreakdow
       <div className="model-hub-usage-card-header model-hub-usage-details-header">
         <div>
           <h3 id="model-hub-usage-details-title">{t('settings.models.usage.table.title')} <span>{sortedRows.length}</span></h3>
-          <p>{subtitle}</p>
+          {subtitle && <p>{subtitle}</p>}
         </div>
         <div className="model-hub-usage-details-actions">
           {activePinnedKey !== null && (
@@ -351,7 +360,10 @@ export const UsageModelBreakdownSection = React.memo(function UsageModelBreakdow
       </div>
       <div className="model-hub-usage-table-foot">
         <CircleHelp aria-hidden className="size-3.5 shrink-0" />
-        {t('settings.models.usage.table.accounting')}
+        <span className="inline-flex flex-wrap gap-x-1">
+          <span>{t('settings.models.usage.table.accounting')}</span>
+          {priceNote && <span>{priceNote}</span>}
+        </span>
       </div>
     </section>
   );
@@ -425,7 +437,7 @@ export const UsageServiceBreakdownSection = React.memo(function UsageServiceBrea
   serviceRows: readonly UsageServiceRowData[];
   serviceTotal: ServiceTotals;
   priced: boolean;
-  subtitle: string;
+  subtitle: string | null;
   noPrice: string;
   blank: string;
   servicePriceDate: string | null | undefined;
@@ -449,7 +461,7 @@ export const UsageServiceBreakdownSection = React.memo(function UsageServiceBrea
           <h3 id="model-hub-usage-services-title">
             {t(hasWebFetch ? 'settings.models.usage.services.hostedTitle' : 'settings.models.usage.services.title')} <span>{serviceRows.length}</span>
           </h3>
-          <p>{subtitle}</p>
+          {subtitle && <p>{subtitle}</p>}
         </div>
       </div>
       <div className="model-hub-usage-table-scroll">
@@ -498,7 +510,7 @@ export const UsageServiceBreakdownSection = React.memo(function UsageServiceBrea
         <CircleHelp aria-hidden className="size-3.5 shrink-0" />
         <span className="inline-flex flex-wrap gap-x-1">
           <span>{t('settings.models.usage.services.accounting')}</span>
-          {servicePriceDate && <span>{t('settings.models.usage.services.priceDate', { date: servicePriceDate })}</span>}
+          {servicePriceDate && <span>{t('settings.models.usage.priceDate', { date: servicePriceDate })}</span>}
         </span>
       </div>
     </section>

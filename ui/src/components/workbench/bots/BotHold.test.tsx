@@ -23,10 +23,14 @@ const hold = vi.hoisted(() => ({
   progress: 0,
   ringDurationMs: null as number | null,
   available: true as boolean | null,
+  acceptsPress: undefined as boolean | undefined,
   discard: vi.fn(),
   sendLocked: vi.fn(),
   options: null as null | {
     send?: (text: string, metadata: Record<string, unknown>) => Promise<boolean>;
+    prepareSend?: () => (text: string, metadata: Record<string, unknown>) => Promise<boolean>;
+    onPressAccepted?: () => void;
+    onPressReattached?: () => void;
     sendMetadata?: () => Record<string, unknown> | null | undefined;
     context?: () => unknown;
     onRingStart?: () => void;
@@ -43,11 +47,15 @@ vi.mock('../../voice/useHoldToTalk', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../voice/useHoldToTalk')>()),
   useHoldToTalk: (options: NonNullable<typeof hold.options>) => ({
     ...((hold.options = options), {}),
-    phase: hold.phase, interruptReason: 'send-failed', text: hold.phase === 'starting' ? '' : 'heard', stash: '', seconds: hold.phase === 'starting' ? 0 : 3,
+    phase: hold.phase, acceptsPress: hold.acceptsPress, interruptReason: 'send-failed', text: hold.phase === 'starting' ? '' : 'heard', stash: '', seconds: hold.phase === 'starting' ? 0 : 3,
     progress: hold.progress, ringDurationMs: hold.ringDurationMs, outcome: null,
     available: hold.available, holdable: hold.phase !== 'interrupted', canRetry: false, micStarting: hold.phase === 'starting',
     bind: {
-      onPointerDown: () => {}, onPointerMove: () => {}, onPointerUp: () => {}, onPointerCancel: () => {},
+      onPointerDown: (event: { button: number; ctrlKey?: boolean }) => {
+        if ((hold.acceptsPress ?? hold.phase === 'idle') && event.button === 0 && !event.ctrlKey) {
+          options.onPressAccepted?.();
+        }
+      }, onPointerMove: () => {}, onPointerUp: () => {}, onPointerCancel: () => {},
       onLostPointerCapture: () => {}, onClick: () => {}, onContextMenu: () => {},
     },
     sendInterrupted: () => {}, sendLocked: hold.sendLocked, retry: () => {}, discard: hold.discard, dismiss: () => {},
@@ -400,5 +408,71 @@ describe('the hold every Bot avatar shares', () => {
       expect(document.querySelector('[data-voice-target="lock"]')).not.toBeNull();
       expect(document.querySelector('[data-voice-target="cancel"]')).not.toBeNull();
     });
+  });
+
+  it('locks in each Bot recipient synchronously via prepareSend when a follow-up hold switches Bots during a slow send', async () => {
+    hold.sendSessionMessage.mockReset().mockResolvedValue({ id: 'msg_bot_voice' });
+    const twoAvatars = () => (
+      <MemoryRouter>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: capabilitiesFor('owner') }}
+        >
+          <BotsContext.Provider value={state([pm, cso], true)}>
+            <BotHoldProvider>
+              <Avatar of={pm} />
+              <Avatar of={cso} />
+            </BotHoldProvider>
+          </BotsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>
+    );
+    const { getByText, rerender } = render(twoAvatars());
+
+    // Hold pm -> begins settling send -> prepareSend captures pm synchronously.
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'touch' });
+    const sendPm = hold.options!.prepareSend!();
+
+    // A refused Ctrl-click on cso while pm's send awaits the server must NOT redirect target to cso.
+    hold.phase = 'settling';
+    hold.acceptsPress = true;
+    rerender(twoAvatars());
+    fireEvent.pointerDown(getByText('cso'), { button: 0, ctrlKey: true, pointerType: 'mouse' });
+    await expect(hold.options!.send!('Retry PM', { input: 'voice' })).resolves.toBe(true);
+    expect(hold.sendSessionMessage).toHaveBeenLastCalledWith('ses_pm', {
+      text: 'Retry PM',
+      metadata: { input: 'voice' },
+    });
+
+    // A genuine follow-up hold on cso switches target to cso without redirecting pm's bound sender.
+    fireEvent.pointerDown(getByText('cso'), { button: 0, pointerType: 'touch' });
+    const sendCso = hold.options!.prepareSend!();
+
+    await expect(sendPm('To PM', { input: 'voice' })).resolves.toBe(true);
+    await expect(sendCso('To CSO', { input: 'voice' })).resolves.toBe(true);
+    expect(hold.sendSessionMessage).toHaveBeenCalledWith('ses_pm', {
+      text: 'To PM',
+      metadata: { input: 'voice' },
+    });
+    expect(hold.sendSessionMessage).toHaveBeenCalledWith('ses_cso', {
+      text: 'To CSO',
+      metadata: { input: 'voice' },
+    });
+
+    // If a Bot is removed from the roster while its take is queued, prepareSend refuses to post.
+    rerender(
+      <MemoryRouter>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: capabilitiesFor('owner') }}
+        >
+          <BotsContext.Provider value={state([cso], true)}>
+            <BotHoldProvider>
+              <Avatar of={cso} />
+            </BotHoldProvider>
+          </BotsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+    await expect(sendPm('After removal', { input: 'voice' })).resolves.toBe(false);
+    hold.acceptsPress = undefined;
   });
 });

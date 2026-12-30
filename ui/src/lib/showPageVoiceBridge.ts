@@ -292,7 +292,16 @@ export class ShowPageVoiceHost {
         return;
       }
       // In the iOS App the App records the take (lib/nativeVoiceCapture), not the page.
-      const nativeCapture = await voiceRuntime.nativeCaptureAllowed().catch(() => false);
+      let nativeCapture: boolean;
+      const permissionTrace = new voiceRuntime.VoiceCaptureTrace('show_page');
+      const micRequestedAt = permissionTrace.mark();
+      try {
+        nativeCapture = await voiceRuntime.ensureNativeCapturePermission();
+      } catch (error) {
+        permissionTrace.micSettled(micRequestedAt, error);
+        permissionTrace.finish('failed');
+        throw error;
+      }
       if (this.disposed || pending.cancelled || this.starting !== pending) return;
       const keep = this.dependencies.keep?.() ?? null;
       const createSession = this.customCreateSession

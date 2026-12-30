@@ -86,7 +86,7 @@ from sqlalchemy.engine import Connection, Engine
 from config.json_time import utc_now_iso_z
 from core.read_attribution import track_read_op
 from core.agent_core.harness.fork import ForkPointError, fork_point, latest_cut
-from core.agent_core.harness.projection import open_tool_calls
+from core.agent_core.harness.projection import is_reset_payload, open_tool_calls
 from core.agent_core.harness.runtime import RunTranscript
 from core.agent_core.harness.store import ContextEntry, EntryKind
 from core.agent_core.hosted_continuations import pending_hosted
@@ -98,6 +98,7 @@ from core.agent_core.messages import (
     HostedToolBlock,
     Origin,
     TextBlock,
+    ToolCallBlock,
     ToolResultMessage,
     has_reply,
     UserMessage,
@@ -419,6 +420,26 @@ class SQLiteTranscriptStore:
 
             await self._write(session_id, publish)
         return snapshot
+
+    async def load_tail_open_tool_calls(
+        self,
+        session_id: str,
+    ) -> Optional[tuple[tuple[ContextEntry, ToolCallBlock], ...]]:
+        """Fast tail check for open tool calls on the latest response.
+
+        Returns the open ``(response_entry, call)`` pairs on the Session's latest
+        committed response (or ``()`` when there is no response after the latest
+        reset), or ``None`` when inconclusive so callers fall back to
+        ``load_for_run``.
+        """
+        return await asyncio.to_thread(self._load_tail_open_tool_calls, session_id)
+
+    def _load_tail_open_tool_calls(
+        self,
+        session_id: str,
+    ) -> Optional[tuple[tuple[ContextEntry, ToolCallBlock], ...]]:
+        with self._engine.connect() as conn:
+            return load_tail_open_tool_calls(conn, session_id)
 
     async def load_for_preview(self, session_id: str, *, context_seq: int | None = None) -> RunTranscript:
         """Project a current or historical snapshot without publishing checkpoint metadata."""
@@ -1960,6 +1981,126 @@ def fork_link(conn: Connection, session_id: str) -> Optional[tuple[str, int]]:
     if not isinstance(anchor, int) or isinstance(anchor, bool) or anchor < 0:
         raise TranscriptError(f"Session {session_id} has an invalid fork_source_context_seq: {anchor!r}")
     return source, anchor
+
+
+def load_tail_open_tool_calls(
+    conn: Connection,
+    session_id: str,
+) -> Optional[tuple[tuple[ContextEntry, ToolCallBlock], ...]]:
+    """Bounded tail lookup of open tool calls on the latest response.
+
+    Reads only the Session's latest response across its fork chain plus any
+    trailing ``tool_result``/``compaction`` events after that response. Returns
+    ``()`` when no response exists after a conversation reset, a non-empty tuple
+    when the latest response has unmatched tool calls, or ``None`` when
+    inconclusive (e.g. a ``context_return`` boundary, a response without tool
+    calls, or all calls on the latest response already matched) so callers can
+    fall back to the full runtime transcript read.
+    """
+    chain = _ancestry(conn, session_id)
+    if latest_return(conn, chain) is not None:
+        return None
+    latest_member: Optional[str] = None
+    latest_row: Optional[Mapping[str, Any]] = None
+    for member, bound in chain:
+        conditions = [
+            messages.c.session_id == member,
+            messages.c.context_seq.is_not(None),
+            messages.c.type.in_(RESPONSE_TYPES),
+        ]
+        if bound is not None:
+            conditions.append(messages.c.context_seq <= bound)
+        row = conn.execute(
+            select(
+                messages.c.id,
+                messages.c.context_seq,
+                messages.c.content_json,
+                messages.c.created_at,
+                messages.c.type,
+                messages.c.metadata_json,
+            )
+            .where(*conditions)
+            .order_by(messages.c.context_seq.desc())
+            .limit(1)
+        ).mappings().first()
+        if row is not None and (
+            latest_row is None or int(row["context_seq"]) > int(latest_row["context_seq"])
+        ):
+            latest_member = member
+            latest_row = row
+    if latest_row is None or latest_member is None:
+        return ()
+    resp_seq = int(latest_row["context_seq"])
+    # Check for any compaction/reset after the latest response.
+    for member, bound in chain:
+        conditions = [
+            agent_events.c.session_id == member,
+            agent_events.c.event_type == _EVENT_TYPE_BY_KIND["compaction"],
+            agent_events.c.visibility == CONTEXT_VISIBILITY,
+            agent_events.c.context_seq > resp_seq,
+        ]
+        if bound is not None:
+            conditions.append(agent_events.c.context_seq <= bound)
+        compactions = list(
+            conn.execute(
+                select(
+                    agent_events.c.id,
+                    agent_events.c.context_seq,
+                    agent_events.c.content_json,
+                    agent_events.c.created_at,
+                    agent_events.c.event_type,
+                    agent_events.c.visibility,
+                    agent_events.c.metadata_json,
+                )
+                .where(*conditions)
+                .order_by(agent_events.c.context_seq.desc())
+            ).mappings()
+        )
+        if compactions:
+            compactions = hydrate_event_rows(conn, compactions)
+            for comp in compactions:
+                entry = _event_entry(member, comp)
+                if is_reset_payload(entry.context_seq, entry.payload):
+                    return ()
+                return None
+    response_entry = _message_entry(latest_member, latest_row)
+    if not isinstance(response_entry.message, AssistantMessage) or not response_entry.message.tool_calls:
+        return None
+    settled_ids: set[str] = set()
+    for member, bound in chain:
+        conditions = [
+            agent_events.c.session_id == member,
+            agent_events.c.event_type == "tool_result",
+            agent_events.c.visibility == CONTEXT_VISIBILITY,
+            agent_events.c.context_seq > resp_seq,
+        ]
+        if bound is not None:
+            conditions.append(agent_events.c.context_seq <= bound)
+        result_rows = list(
+            conn.execute(
+                select(
+                    agent_events.c.id,
+                    agent_events.c.context_seq,
+                    agent_events.c.content_json,
+                    agent_events.c.created_at,
+                    agent_events.c.event_type,
+                    agent_events.c.visibility,
+                    agent_events.c.metadata_json,
+                ).where(*conditions)
+            ).mappings()
+        )
+        if result_rows:
+            result_rows = hydrate_event_rows(conn, result_rows)
+            for result_row in result_rows:
+                event_entry = _event_entry(member, result_row)
+                if isinstance(event_entry.message, ToolResultMessage):
+                    settled_ids.add(event_entry.message.tool_call_id)
+    unmatched = tuple(
+        (response_entry, call)
+        for call in response_entry.message.tool_calls
+        if call.id not in settled_ids
+    )
+    return unmatched if unmatched else None
 
 
 def _ancestry(conn: Connection, session_id: str) -> list[tuple[str, Optional[int]]]:

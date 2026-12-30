@@ -301,7 +301,7 @@ describe('push service worker notification launches', () => {
     await completion;
 
     expect(showNotification).toHaveBeenCalledOnce();
-    expect(fetchMock).toHaveBeenCalledWith('/api/inbox?platform=avibe&limit=1', {
+    expect(fetchMock).toHaveBeenCalledWith('/api/inbox?platform=avibe&limit=1&counts_only=1', {
       credentials: 'same-origin',
       cache: 'no-store',
       headers: { 'X-Avibe-Background-Push': '1' },
@@ -451,7 +451,7 @@ describe('push service worker notification launches', () => {
     });
     await completion;
 
-    expect(fetchMock).toHaveBeenCalledWith('/api/inbox?platform=avibe&limit=1', {
+    expect(fetchMock).toHaveBeenCalledWith('/api/inbox?platform=avibe&limit=1&counts_only=1', {
       credentials: 'same-origin',
       cache: 'no-store',
       headers: { 'X-Avibe-Background-Push': '1' },

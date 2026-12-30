@@ -34,6 +34,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from config import paths
 from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
+from config.model_hub_archive import SetAsideSource, SourceArchive
 from config.model_hub_snapshot import ModelHubSnapshotNode
 from config.platform_registry import (
     WORKBENCH_PLATFORM_ID,
@@ -1599,8 +1600,8 @@ def config_file_lock(config_path: Optional[Path] = None) -> Iterator[None]:
             yield
 
 
-def _write_config_payload(path: Path, payload: dict) -> None:
-    content = json.dumps(payload, indent=2)
+def _write_config_payload(path: Path, payload: dict, archive: SourceArchive | None = None) -> None:
+    content = archive.render(payload) if archive else json.dumps(payload, indent=2)
     path.parent.mkdir(parents=True, exist_ok=True)
     with config_file_lock(path):
         write_atomic(path, content)
@@ -1610,18 +1611,19 @@ def _write_config_payload(path: Path, payload: dict) -> None:
 
 def _write_config_payload_if_unchanged(
     path: Path,
-    payload: dict,
+    payload: dict | str,
     expected_raw: str,
 ) -> bool:
     """Replace a config only if the final pre-replace snapshot still matches."""
 
-    content = json.dumps(payload, indent=2)
+    content = payload if isinstance(payload, str) else json.dumps(payload, indent=2)
     temp_name: str | None = None
     with CONFIG_LOCK:
         try:
             with tempfile.NamedTemporaryFile(
                 "w",
                 encoding="utf-8",
+                newline="",
                 dir=path.parent,
                 delete=False,
             ) as tmp:
@@ -1648,7 +1650,7 @@ def _write_config_payload_if_unchanged(
 def _persist_migrated_config_payload(
     path: Path,
     expected_raw: str,
-    payload: dict,
+    payload: dict | str,
 ) -> tuple[Optional[Path], Optional[str]]:
     """Persist a migration only when the snapshot read at load is unchanged."""
 
@@ -2001,14 +2003,14 @@ class AudioAsrConfig:
     app_hold_main_at_touch: bool = True
     # In the iOS App (TestFlight 52.1 on), the earliest a hold's microphone may
     # start, in ms after touch-down (0 to 500): a touch that has lifted by then
-    # never opens it. None leaves the App's own default (50 ms). Read and
+    # never opens it. None: 100 ms, which the page says to the App. Read and
     # applied as ``app_hold`` is.
     app_hold_start_ms: Optional[int] = None
     # In the browser and Desktop App, how long after mouse press-down the
     # microphone may open before hold recognition (0 to 500 ms). The microphone
     # opens at the configured delay or that surface's hold recognition (e.g.
     # 350 ms on the composer and Bot avatars), whichever comes first. None
-    # falls back to ``app_hold_start_ms`` (or the default 50 ms). Read and
+    # falls back to ``app_hold_start_ms``, or to 200 ms. Read and
     # applied per request by ``/api/asr/status``.
     mouse_hold_start_ms: Optional[int] = None
     # Whether the App may activate its audio session at touch-down, before the
@@ -2531,6 +2533,9 @@ class ModelHubSourceUsageConfig(ModelHubSnapshotNode):
 
 @dataclass
 class ModelHubSourceConfig(ModelHubSnapshotNode):
+    # Put new optional Source settings at the document root (see
+    # ModelHubConfig.document_fields and model_hub_target_health). A field
+    # here means an older reader MUST NOT use the Source without it.
     id: str
     kind: Literal["subscription", "api_key"]
     vendor: str
@@ -2838,6 +2843,16 @@ class ModelHubRouteHopConfig:
 class ModelHubRouteConfig(ModelHubSnapshotNode):
     hops: tuple[ModelHubRouteHopConfig, ...] = ()
     cache_ttl: Optional[Literal["5m", "30m", "1h", "12h"]] = None
+    # Owned by the route, not the menu key: a rename moves this intent too.
+    set_aside_hops: tuple[tuple[int, ModelHubRouteHopConfig], ...] = ()
+
+    @property
+    def set_aside_ids(self) -> tuple[str, ...]:
+        return tuple(hop.source_id for _, hop in self.set_aside_hops)
+
+    def restore_hops(self, payload: dict) -> None:
+        for index, hop in self.set_aside_hops:
+            payload["hops"].insert(index, hop.to_payload())
 
     @classmethod
     def from_payload(cls, payload: object, *, repairing: bool = False) -> "ModelHubRouteConfig":
@@ -2865,6 +2880,12 @@ class ModelHubRouteConfig(ModelHubSnapshotNode):
             cache_ttl=cache_ttl,
         )
 
+    def public_payload(self) -> dict:
+        result = self.to_payload()
+        if self.set_aside_ids:
+            result["set_aside_source_ids"] = list(dict.fromkeys(self.set_aside_ids))
+        return result
+
     def to_payload(self) -> dict:
         payload = {"hops": [hop.to_payload() for hop in self.hops]}
         if self.cache_ttl is not None:
@@ -2873,9 +2894,10 @@ class ModelHubRouteConfig(ModelHubSnapshotNode):
 
 
 def normalized_model_hub_override(route: ModelHubRouteConfig | None) -> ModelHubRouteConfig | None:
-    """Normalize validated intent: only a nonempty route is a manual override."""
+    """A manual override requires at least one live or set-aside hop."""
 
-    return route if route is not None and route.hops else None
+    # An explicit route with only hidden hops still excludes automatic suppliers.
+    return route if route is not None and (route.hops or route.set_aside_ids) else None
 
 
 @dataclass
@@ -3322,6 +3344,9 @@ class ModelHubAgentSupplyConfig(ModelHubSnapshotNode):
 
     def to_agent_supply_payload(self) -> dict:
         payload = self.to_payload()
+        for model, route in self.routes.items():
+            if route.set_aside_ids:
+                payload["routes"][model] = route.public_payload()
         payload.pop("models")
         payload.pop("removed_model_ids")
         return payload
@@ -3889,7 +3914,9 @@ class ModelHubHostedToolConfig:
 
     def to_payload(self) -> dict:
         out: dict[str, Any] = {"enabled": self.enabled}
-        if self.executor_order is not None:
+        # An all-set-aside order projects to (). Never feed [] back to the
+        # nonempty order grammar: that would disable the entire tool.
+        if self.executor_order:
             out["executor_order"] = list(self.executor_order)
         if self.service_order is not None:
             out["service_order"] = list(self.service_order)
@@ -3905,10 +3932,10 @@ class ModelHubHostedToolConfig:
             out["source_filter_policy"] = policy.to_payload()
         if self.services:
             out["services"] = {source_id: saved.to_payload() for source_id, saved in self.services.items()}
-        if self.executor_order_kinds is not None:
+        if self.executor_order and self.executor_order_kinds is not None:
             out["executor_order_kinds"] = {
                 source_id: kind for source_id, kind in self.executor_order_kinds.items()
-                if source_id in (self.executor_order or ())
+                if source_id in self.executor_order
             }
         if self.executors:
             out["executors"] = {source_id: saved.to_payload() for source_id, saved in self.executors.items()}
@@ -3978,6 +4005,42 @@ class ModelHubConfig(ModelHubSnapshotNode):
     # other edit, touches it, ``to_payload`` keeps it absent, so an unrelated
     # write cannot record an empty supply as the user's choice.
     vibey_supply_pending: ClassVar[bool] = False
+    set_aside_sources: tuple[SetAsideSource, ...] = ()
+    reserved_credential_refs: frozenset[str] = field(default_factory=frozenset, repr=False)
+    set_aside_orders: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
+    _rejected_indices: ClassVar[tuple[int, ...]] = ()
+
+    def _inherit_source_state(self, original: "ModelHubConfig") -> None:
+        self.set_aside_sources = original.set_aside_sources
+        self.reserved_credential_refs = original.reserved_credential_refs
+        self.set_aside_orders = dict(original.set_aside_orders)
+        # Only the live projection is serialized. Keep an unavailable priority
+        # list distinct from an explicit reset (None) across strict clones.
+        for name, prior in original.hosted_tools.items():
+            current = self.hosted_tools.get(name)
+            if prior.executor_order == () and current is not None and current.executor_order is None:
+                self.hosted_tools[name] = replace(current, executor_order=())
+
+    def inherit_set_aside(self, original: "ModelHubConfig") -> None:
+        """Carry disk-only state through strict in-process clones, not client JSON."""
+        if not original.set_aside_sources:
+            return
+        self._inherit_source_state(original)
+        for backend, agent in original.agents.items():
+            for model, route in agent.routes.items():
+                if route.set_aside_hops:
+                    # Empty overrides normalize away at the strict boundary.
+                    # OpenCode also keeps routes for models outside the menu.
+                    routes = self.agents[backend].routes
+                    if model in routes:
+                        routes[model].set_aside_hops = route.set_aside_hops
+                    elif not route.hops and (backend == "opencode" or any(row.id == model for row in self.agents[backend].models)):
+                        routes[model] = replace(route)
+
+    def revalidated(self) -> "ModelHubConfig":
+        result = type(self).from_payload(self.to_payload())
+        result.inherit_set_aside(self)
+        return result
 
     def __post_init__(self) -> None:
         # Existing in-process config producers may still supply the released
@@ -4021,7 +4084,10 @@ class ModelHubConfig(ModelHubSnapshotNode):
         return list(self.agents[backend].sources.order)
 
     @classmethod
-    def from_payload(cls, payload: dict, *, repairing: bool = False) -> "ModelHubConfig":
+    def from_payload(
+        cls, payload: dict, *, repairing: bool = False, _disk: bool = False,
+        _repaired_from: Optional["ModelHubConfig"] = None,
+    ) -> "ModelHubConfig":
         if not isinstance(payload, dict):
             raise ValueError("Config 'model_hub' must be an object")
         if set(payload) - {"enabled", "sources", "agents", "runtime_default_applied", "hosted_tools"}:
@@ -4040,10 +4106,23 @@ class ModelHubConfig(ModelHubSnapshotNode):
             raise ValueError("Config 'model_hub.agents' must be an object")
         if set(agents_payload) - set(MODEL_HUB_BACKENDS):
             raise ValueError("Config 'model_hub.agents' contains unknown backends")
-        sources = [
-            ModelHubSourceConfig.from_payload(source, repairing=repairing)
-            for source in sources_payload
-        ]
+        sources = []
+        rejected = {}
+        reserved_refs = set()
+        for index, source in enumerate(sources_payload):
+            try:
+                sources.append(ModelHubSourceConfig.from_payload(source, repairing=repairing))
+            except (ValueError, TypeError, OverflowError):
+                if not _disk:
+                    raise
+                row = source if isinstance(source, dict) else {}
+                sid, name, ref = row.get("id"), row.get("display_name"), row.get("credential_ref")
+                rejected[index] = SetAsideSource(
+                    sid if is_model_hub_source_id(sid) else None,
+                    name if isinstance(name, str) and 0 < len(name) <= 64 and not _contains_model_hub_credential_material(name) else None,
+                )
+                if isinstance(ref, str) and ref:
+                    reserved_refs.add(ref)
         source_ids = [source.id for source in sources]
         if len(set(source_ids)) != len(source_ids):
             raise ValueError("Config 'model_hub.sources' contains duplicate ids")
@@ -4094,6 +4173,32 @@ class ModelHubConfig(ModelHubSnapshotNode):
             hosted_tools=_hosted_tools_from_payload(payload, sources),
         )
         _drop_vibey_client_presets(config.agents["vibey"])
+        if rejected:
+            config._rejected_indices = tuple(rejected)
+            config.set_aside_sources = tuple(rejected.values())
+            config.reserved_credential_refs = frozenset(reserved_refs)
+        if _repaired_from is not None and _repaired_from.set_aside_sources:
+            # Model-id repair moves and merges whole routes, including hidden
+            # hops, before we project the result back down to runnable Sources.
+            config._inherit_source_state(_repaired_from)
+        if config.set_aside_sources:
+            hidden = {s.id for s in config.set_aside_sources if s.id} - set(source_ids)
+
+            def visible(order: tuple[str, ...] | None) -> tuple[str, ...] | None:
+                return None if order is None else tuple(sid for sid in order if sid not in hidden)
+
+            for tool, settings in config.hosted_tools.items():
+                config.hosted_tools[tool] = replace(
+                    settings, executor_order=visible(settings.executor_order), service_order=visible(settings.service_order),
+                )
+            for backend, agent in config.agents.items():
+                order = agent.sources.order
+                if _disk:
+                    config.set_aside_orders[backend] = tuple(sid for sid in order if sid in hidden)
+                agent.sources.order = [sid for sid in order if sid not in hidden]
+                for route in agent.routes.values():
+                    route.set_aside_hops = tuple((i, h) for i, h in enumerate(route.hops) if h.source_id in hidden)
+                    route.hops = tuple(h for h in route.hops if h.source_id not in hidden)
         agents = config.agents
         for backend in MODEL_HUB_BACKENDS:
             configured_sources = agents[backend].sources
@@ -4126,6 +4231,22 @@ class ModelHubConfig(ModelHubSnapshotNode):
                             f"Config 'model_hub.agents.{backend}.routes.{model_id}' references ineligible source '{hop.source_id}'"
                         )
         return config
+
+    def restore_route_hops(self, hub: dict) -> None:
+        if self.set_aside_sources:
+            for backend, agent in hub["agents"].items():
+                for model, route in agent["routes"].items():
+                    self.agents[backend].routes[model].restore_hops(route)
+
+    def disk_fields(self) -> dict:
+        fields = self.document_fields()
+        self.restore_route_hops(fields["model_hub"])
+        if self.set_aside_sources:
+            for name, tool in fields["model_hub"].get("hosted_tools", {}).items():
+                if self.hosted_tools[name].executor_order == ():
+                    # SourceArchive fills these slots before writing the file.
+                    tool["executor_order"] = []
+        return fields
 
     def document_fields(self, *, private: bool = True) -> dict:
         """Keep the released model_hub shape; older readers ignore extra document-root fields."""
@@ -4573,6 +4694,7 @@ def _readable_without_open(path: Path) -> bool:
 
 @dataclass
 class V2Config:
+    _source_archive: ClassVar[SourceArchive | None] = None
     mode: str
     version: str
     slack: SlackConfig
@@ -4825,6 +4947,10 @@ class V2Config:
 
         migrated_payload, migrated, migration_warnings = _migrate_config_payload_on_load(payload)
         config = cls._recover_payload(migrated_payload)
+        hub = config.model_hub
+        if hub._rejected_indices:
+            hidden = {s.id for s in hub.set_aside_sources if s.id} - {s.id for s in hub.sources}
+            config._source_archive = SourceArchive(raw, migrated_payload, hub._rejected_indices, hidden)
         recovery_warnings = config.load_warnings
         recovered_sections = config.recovered_sections
         whole_config_recovery = config.whole_config_recovery
@@ -4873,15 +4999,15 @@ class V2Config:
         ):
             persisted_payload = copy.deepcopy(payload)
             persisted_payload.pop("memory", None)
-            if migrated:
+            if migrated or config._source_archive:
                 persisted_payload.pop("model_hub_manual_test_proofs", None)
                 persisted_payload.pop("model_hub_target_health", None)
-                persisted_payload.update(config.model_hub.document_fields())
+                persisted_payload.update(config.model_hub.disk_fields())
             try:
                 backup, persistence_warning = _persist_migrated_config_payload(
                     path,
                     raw,
-                    persisted_payload,
+                    config._source_archive.render(persisted_payload) if config._source_archive else persisted_payload,
                 )
             except OSError as exc:
                 persistence_warning = f"Model Hub config migration could not be persisted: {exc}"
@@ -4943,7 +5069,7 @@ class V2Config:
         whole_config_recovery = False
         while True:
             try:
-                config = cls.from_payload(candidate)
+                config = cls.from_payload(candidate, _disk=True)
                 break
             except (TypeError, ValueError) as exc:
                 section = _recovery_section_for_error(exc)
@@ -4986,7 +5112,7 @@ class V2Config:
         return config
 
     @classmethod
-    def from_payload(cls, payload: dict) -> "V2Config":
+    def from_payload(cls, payload: dict, *, _disk: bool = False) -> "V2Config":
         if not isinstance(payload, dict):
             raise ValueError("Config payload must be an object")
 
@@ -5153,7 +5279,7 @@ class V2Config:
             # save paths reach here too, but never with this subtree: the config
             # API drops ``model_hub`` from what the client sends, so the payload
             # under this key is always what was last read off disk.
-            model_hub = ModelHubConfig.from_payload(model_hub_payload, repairing=True)
+            model_hub = ModelHubConfig.from_payload(model_hub_payload, repairing=True, _disk=_disk)
         # This optional index shares the atomic config replacement with Source health.
         # An absent/malformed entry grants no authority, and cannot hide other Sources.
         proofs = payload.get("model_hub_manual_test_proofs")
@@ -5420,6 +5546,8 @@ class V2Config:
         self.recovered_sections = loaded.recovered_sections
         self.whole_config_recovery = loaded.whole_config_recovery
         self._recovery_guard = loaded._recovery_guard
+        self._source_archive = loaded._source_archive
+        self.model_hub.inherit_set_aside(loaded.model_hub)
 
     def _write_locked(self, path: Path) -> None:
         """Write an exact snapshot while the config transaction is held."""
@@ -5428,10 +5556,10 @@ class V2Config:
         self.platform = self.platforms.primary
         guard = _active_recovery_guard(self)
         if guard is None:
-            _write_config_payload(path, self._persisted_payload())
+            _write_config_payload(path, self._persisted_payload(), self._source_archive)
             return
         _write_config_payload(
-            path, guard.preserve_stored_regions(path, self._persisted_document())
+            path, guard.preserve_stored_regions(path, self._persisted_document()), self._source_archive
         )
 
     def _persisted_document(self) -> dict:
@@ -5483,7 +5611,7 @@ class V2Config:
                 "antigravity": self.agents.antigravity.__dict__,
                 "avault": self.agents.avault.__dict__,
             },
-            **self.model_hub.document_fields(),
+            **self.model_hub.disk_fields(),
             "gateway": self.gateway.__dict__ if self.gateway else None,
             "ui": self.ui.__dict__,
             "remote_access": {

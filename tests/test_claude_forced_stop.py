@@ -226,8 +226,58 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'unbound', 'changed', 'exit', 'live', 'reset', 'rebound', 'queued', 'claimed', 'assistant', 'result',
+])
+async def test_claude_failure_retries_only_the_proved_conversation(episode, monkeypatch, tmp_path, case):
+    """MESSAGE-DELIVERY-026: direct query and structured failures must prove the same target."""
+    engine, _ = episode
+    _workbench_session(SID, project='proj_stop')
+    gate = _manager(engine)
+    context = _context()
+    await _active(gate, 'claude', context=context)
+    tid = context.platform_specific['turn_token']
+    if case == 'unbound':
+        with engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(native_session_id=''))
+    client = SimpleNamespace(
+        _vibe_native_session_id='different' if case == 'changed' else f'native-{SID}', _vibe_agent_session_id=SID,
+        _transport=SimpleNamespace(_process=SimpleNamespace(returncode=None if case in ('live', 'assistant', 'result') else 1)),
+        query=AsyncMock(side_effect=RuntimeError('write failed')),
+    )
+    agent = _build_agent([])
+    agent.controller.emit_agent_message = gate.controller.emit_agent_message
+    agent.controller.flush_session_bind = Controller.flush_session_bind.__get__(agent.controller)
+    agent.session_handler.get_or_create_claude_session = AsyncMock(return_value=client)
+    agent.session_handler.handle_session_error = AsyncMock(return_value=False)
+    agent._prepare_message_with_files = lambda request: request.message
+    agent.record_model_hub_native_failure = AsyncMock()
+    request = AgentRequest(context=context, message='work', user_message='work', working_path=str(tmp_path),
+                           base_session_id=SID, composite_session_id='key', session_key=SID)
+    if case in ('assistant', 'result'):
+        agent._pending_requests['key'] = [request]
+        agent.claude_sessions['key'] = client
+        message = SimpleNamespace(is_error=True, error='failed')
+        if case == 'assistant':
+            await agent._handle_assistant_terminal_failure(context, 'key', message, 'failed')
+        else:
+            await agent._handle_terminal_failure_result(client, context, 'key', message, 'failed')
+    else:
+        await agent.handle_message(request)
+        client.query.assert_awaited_once()
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, tid)
+        assert turn['terminal_outcome'] == 'failed'
+        notice, = [row for row in messages_service.list_session_messages(conn, session_id=SID)['messages']
+                   if row['metadata'].get('event') == 'backend_failure']
+    assert notice_retryable(notice) == (case not in ('unbound', 'changed'))
+    assert 'claude_resume' not in notice['metadata']
+    await _retry_crash(engine, notice, turn, monkeypatch, case)
+
+
 async def _retry_crash(engine, notice, turn, monkeypatch, case):
-    """MESSAGE-DELIVERY-026: the receiver's real notice must authorize one continuation."""
+    """MESSAGE-DELIVERY-026: the real notice must authorize at most one continuation."""
     import httpx
     from core import internal_server
     from tests.test_internal_server import _bind_test_native_start, _build_controller_double
@@ -257,6 +307,14 @@ async def _retry_crash(engine, notice, turn, monkeypatch, case):
         return {'status_code': response.status_code, 'body': response.json()}
 
     controller.session_turns._run = capture
+    if case == 'claimed':
+        launch = controller.session_turns._launch_persisted_turn
+
+        async def reset_before_launch(*args, **kwargs):
+            reset_native()
+            return await launch(*args, **kwargs)
+
+        monkeypatch.setattr(controller.session_turns, '_launch_persisted_turn', reset_before_launch)
     monkeypatch.setattr('vibe.internal_client.dispatch_async', dispatch)
 
     def retry_twice():
@@ -265,11 +323,16 @@ async def _retry_crash(engine, notice, turn, monkeypatch, case):
         return [client.post(f'/api/sessions/{SID}/messages', headers=headers,
                             json={'retry_for': notice['id'], 'text': 'ignored'}) for _ in range(2)]
 
-    if case == 'reset':
+    if case in ('reset', 'rebound'):
         reset_native()
+        with engine.connect() as conn:
+            assert not notice_retryable(messages_service.get_message(conn, notice['id']))
     first, second = await asyncio.to_thread(retry_twice)
-    if case in ('reset', 'queued'):
-        assert first.status_code == 409 and not starts, (first.get_json(), starts)
+    if case == 'claimed':
+        assert not starts
+        return
+    if case in ('reset', 'rebound', 'queued', 'unbound', 'changed'):
+        assert first.status_code == second.status_code == 409 and not starts, (first.get_json(), starts)
         return
     assert first.status_code == second.status_code == 201, first.get_json()
     assert first.get_json()['id'] == second.get_json()['id']
@@ -280,6 +343,9 @@ async def _retry_crash(engine, notice, turn, monkeypatch, case):
         assert not accepted['metadata'].get('vibey_source_turn_id')
     (sid, retry_tid, text, native), = starts
     assert sid == SID and retry_tid != turn['id'] and native == f'native-{SID}'
+    if case in ('live', 'assistant', 'result'):
+        assert text == 'continue'
+        return
     reason = 'signal 15' if case == 'crash' else 'exit code 1'
     assert text.startswith('Your previous Turn failed at ')
     assert f': the Claude Code process ended ({reason}). Retry was requested at ' in text

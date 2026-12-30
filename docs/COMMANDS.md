@@ -1064,7 +1064,7 @@ counts. If the run's Turn took input from a person, a failure notice to another
 Session reports the outcome without sharing the reply. If the Turn or a steer has
 not settled one minute after the Run ends, Avibe sends the notice without the reply.
 
-`--bot` and `--session-id` are old: they are `vibe send` now. Through 3.2.16 their
+`--bot` and `--session-id` are old: they are `vibe send` now. Through 3.3.1 their
 words still arrive that way, and both sides are told the command to use. `--sync` and
 `--wait-timeout` are refused; `--callback`, `--callback-session-id` and
 `--no-callback` do nothing. See [`vibe agent run`](CLI.md#vibe-agent-run).

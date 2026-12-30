@@ -14,7 +14,9 @@ the surrounding shell. The reference is the orchestrator Session's Show Page
   chart, table, and CSV export.
 - Offer 24 hours, 7 days, 30 days, and 60 days. The initial view is 24 hours.
   Use hourly lines for 24 hours, daily lines for 7 days, and daily stacked bars
-  for 30/60 days. Display the server-returned time boundaries and time zone.
+  for 30/60 days. Display the server-returned time boundaries, without the
+  year; name the time zone only where it is not the reader's own (owner,
+  2026-12-30).
 - The hourly view includes the current partial hour and preceding 23 hourly
   intervals. Label the partial hour and disclose the actual range. It is an
   hourly-bucket view, not an exact second-level sliding window.
@@ -25,7 +27,10 @@ the surrounding shell. The reference is the orchestrator Session's Show Page
   (`input_tokens - cached_input_tokens`), cached input, and output.
 - A model's identity is `(source_id, model_id)`, never its label. Different
   configured Sources remain distinct even when labels or vendor brands match.
-- A hover opens readable exact figures for its time bucket. Clicking a point
+- Cards, legend, axis and bucket detail shorten large figures to K, M and B in
+  every language ("12.3B"); the details table and the CSV keep every digit, and
+  pinning a bucket narrows the table to it (owner, 2026-12-30).
+- A hover opens the figures for its time bucket. Clicking a point
   opens an ordinary, dismissible detail popover. Outside click closes it.
   Only the explicit pin control in the popover corner pins/unpins the detail;
   clicking the plot again never toggles pinning. Pinned details survive outside
@@ -97,8 +102,8 @@ gaps/partial-history language rather than claiming zero historical usage.
 Timestamp-less legacy mass uses the conservative UTC envelope of its persisted
 owner day (UTC+14 through UTC-12), never an inferred timestamp from another call.
 Every intersecting hourly bucket remains incomplete even after an exact call is
-merged into the same row. The hourly notice states, once, "Includes historical
-usage without hourly time"; daily totals remain exact.
+merged into the same row. One notice says that some periods have incomplete
+records and figures may be low; daily totals remain exact.
 A completely idle, fully observed bucket can display zero. A bucket containing
 requests but no token reports displays an unavailable token value, not zero.
 

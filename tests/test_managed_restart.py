@@ -121,7 +121,7 @@ async def test_vacant_resume_can_retry_until_a_runner_takes_over(engine, session
                     values={"start_receipt_json": json.dumps(receipt)},
                 )
 
-            async def interrupted_launch(*_args):
+            async def interrupted_launch(*_args, **_kwargs):
                 raise asyncio.CancelledError
 
             resolve = chat.turns._delivery_context
@@ -164,7 +164,7 @@ async def test_vacant_resume_can_retry_until_a_runner_takes_over(engine, session
 
 
 @pytest.mark.parametrize("boundary", [
-    "status", "dispatch-guard", "claim", "claim-timeout", "claim-commit-timeout", "withdraw-refused",
+    "status", "startup-gate", "dispatch-guard", "claim", "claim-timeout", "claim-commit-timeout", "withdraw-refused",
 ])
 async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, session, tmp_path, monkeypatch, boundary):
     """MESSAGE-DELIVERY-360: Drained never precedes a late dispatch or an unconfirmed proof withdrawal."""
@@ -196,6 +196,8 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
     loop = asyncio.get_running_loop()
     tasks = []
     old_settlements = []
+    old_guards = []
+    old_status_writes = []
     worker = threading.local()
 
     def block_claim_commit(_conn):
@@ -221,6 +223,19 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
                 return await write(session_id, status)
 
             monkeypatch.setattr(middle.turns, "_set_agent_status_async", pause_status)
+        elif boundary == "startup-gate":
+            middle.turns.hold_startup_dispatches()
+            guard = middle.turns._run_dispatch_allowed
+
+            async def observe_guard(*args):
+                old_guards.append(args)
+                return await guard(*args)
+
+            async def observe_status(*args):
+                old_status_writes.append(args)
+
+            monkeypatch.setattr(middle.turns, "_run_dispatch_allowed", observe_guard)
+            monkeypatch.setattr(middle.turns, "_set_agent_status_async", observe_status)
         elif boundary == "dispatch-guard":
             async def pause_guard(*args):
                 entered.set()
@@ -249,12 +264,18 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
                 event.listen(engine, "commit", block_claim_commit)
             monkeypatch.setattr(middle.turns, "_claim_managed_resume", pause_claim)
 
-        recovery = asyncio.create_task(middle.turns.recover_durable_delivery_state(service_restart=True))
+        # Startup batches its status writes; exercise the individual write on
+        # the per-Session recovery path as well as the global startup gate.
+        target = SESSION if boundary == "status" else None
+        recovery = asyncio.create_task(middle.turns.recover_durable_delivery_state(target, service_restart=True))
         tasks.append(recovery)
-        await asyncio.wait_for(entered.wait(), 3)
+        if boundary == "startup-gate":
+            await _until(lambda: turn_id in middle.turns._startup_gated_turns, "the startup gate did not park the runner")
+        else:
+            await asyncio.wait_for(entered.wait(), 3)
         with engine.connect() as conn:
             cut = resume_dispatch(conn, deliveries.get_turn(conn, turn_id))
-            before_commit = boundary in ("status", "dispatch-guard", "claim-commit-timeout")
+            before_commit = boundary in ("status", "startup-gate", "dispatch-guard", "claim-commit-timeout")
             assert cut["phase"] == ("ready" if before_commit else "consumed")
             expected = {**cut, "phase": "ready"}
         draining = asyncio.create_task(middle.turns.prepare_managed_restart("second"))
@@ -272,10 +293,12 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
             assert await middle.turns.abort_managed_restart("second")
         release.set()
         released_thread.set()
+        middle.turns.release_startup_dispatches()
         await asyncio.wait_for(recovery, 3)
         await _until(lambda: not middle.turns.in_flight or forbidden_stream.started.is_set(),
                      "the interrupted resume did not give back ownership")
         assert not middle.starts and not forbidden_stream.started.is_set() and not old_settlements
+        assert not old_guards and not old_status_writes
         with engine.connect() as conn:
             turn = deliveries.get_turn(conn, turn_id)
             assert turn["state"] == "active"
@@ -288,6 +311,7 @@ async def test_second_restart_fences_a_resume_before_it_can_dispatch(engine, ses
         release.set()
         released_thread.set()
         forbidden_stream.release()
+        middle.turns.release_startup_dispatches()
         await asyncio.gather(*tasks, return_exceptions=True)
         if event.contains(engine, "commit", block_claim_commit):
             event.remove(engine, "commit", block_claim_commit)

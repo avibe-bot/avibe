@@ -818,10 +818,12 @@ async def test_C4_pending_steer_prevents_finality_and_late_steer_is_refused_duri
     assert await agent.steer(input_row("pending", "one more"))
     release.set()
     await store.final_entered.wait()
-    late = asyncio.create_task(agent.steer(input_row("late", "too late")))
-    store.final_release.set()
-    assert await late is False
-    await run
+    try:
+        assert not await asyncio.wait_for(agent.steer(input_row("late", "too late")), 1)
+        assert not await asyncio.wait_for(agent.follow_up(input_row("late-follow", "later")), 1)
+    finally:
+        store.final_release.set()
+        await run
     assert [user_texts(request) for request in provider.requests] == [["hello"], ["hello", "one more"]]
     assert [
         (row.message.content[0].text, store.final[row.row_id])
@@ -829,6 +831,132 @@ async def test_C4_pending_steer_prevents_finality_and_late_steer_is_refused_duri
         if row.kind == "response"
     ] == [("first", False), ("last", True)]
     assert await agent.follow_up(input_row("late-follow", "later")) is False
+
+
+@pytest.mark.parametrize("window", ["closing", "closing_empty", "response", "consume", "drain", "closing_line"])
+async def test_C4_live_admission_during_transcript_io(window):
+    # MESSAGE-DELIVERY-334/335: the first reply stays a reply. Neither a slow write nor a
+    # speculative closing line can hold up the person or take the last word from them.
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        entered.set()
+        await release.wait()
+
+    class Store(InMemoryTranscriptStore):
+        async def append_response(self, *args, **kwargs):
+            if window == "response" and not kwargs["final"]:
+                await pause()
+            return await super().append_response(*args, **kwargs)
+
+        async def consume_input(self, session_id, message_id, message):
+            if (window in {"consume", "drain"} and message_id == "early") or message_id == "line":
+                await pause()
+            return await super().consume_input(session_id, message_id, message)
+
+    async def closing(message):
+        if message == first_reply:
+            if window in {"closing", "closing_empty"}:
+                await pause()
+            if window != "closing_empty":
+                return input_row("line", "line")
+
+    early = window in {"response", "consume", "drain"}
+    first_reply = assistant("first", calls=[ToolCallBlock("a", "echo")] if window == "drain" else [])
+
+    async def first(request, cancel):
+        if early:
+            assert await agent.steer(input_row("early", "early"))
+        yield Done(first_reply)
+
+    provider = ScriptedProvider([first, [Done(assistant("second"))], [Done(assistant("last"))]])
+    agent = make_agent(provider, tools=[FakeTool()], store=Store(), closing=closing)
+    run = asyncio.create_task(collect(agent))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        for name in ("a", "b"):
+            assert await asyncio.wait_for(agent.steer(input_row(name, name)), 1)
+        assert await asyncio.wait_for(agent.follow_up(input_row("later", "later")), 1)
+    finally:
+        release.set()
+        events = await run
+
+    steers = ["early", "a", "b"] if early else ["a", "b"]
+    batch = ["line", *steers] if window == "closing_line" else steers
+    assert [user_texts(r) for r in provider.requests] == [["hello"], ["hello", *batch], ["hello", *batch, "later"]]
+    assert [r.row_id for r in await agent.store.load("session") if r.kind == "input"] == ["input", *batch, "later"]
+    assert [
+        e.message_id if isinstance(e, SteerApplied) else (e.final, e.superseded)
+        for e in events if isinstance(e, (MessageCommitted, SteerApplied))
+    ] == [(False, window != "drain"), *steers, (False, True), (True, False)]
+    assert not agent.closed and await agent.take_pending_inputs() == ()
+
+
+@pytest.mark.parametrize("window", ["closing", "response", "failed_response", "failed_line"])
+async def test_C4_only_real_inputs_return_to_the_adapter_if_closing_breaks_off(window):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause():
+        entered.set()
+        await release.wait()
+        if window.startswith("failed_"):
+            raise OSError("write failed")
+
+    async def closing(message):
+        if window == "closing":
+            await pause()
+        return input_row("line", "line")
+
+    class Store(InMemoryTranscriptStore):
+        async def append_response(self, *args, **kwargs):
+            if window in {"response", "failed_response"}:
+                await pause()
+            return await super().append_response(*args, **kwargs)
+
+        async def consume_input(self, session_id, message_id, message):
+            if message_id == "line":
+                await pause()
+            return await super().consume_input(session_id, message_id, message)
+
+    agent = make_agent(ScriptedProvider([[Done(assistant("first"))]]), store=Store(), closing=closing)
+    run = asyncio.create_task(collect(agent))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if window != "closing":
+            assert await asyncio.wait_for(agent.follow_up(input_row("real", "real")), 1)
+        if not window.startswith("failed_"):
+            agent.abort()
+    finally:
+        release.set()
+        events = await run
+    assert events[-1].reason == ("error" if window.startswith("failed_") else "aborted")
+    assert not agent.closed
+    assert [r.row_id for r in await agent.store.load("session") if r.kind == "input"] == ["input"]
+    assert [item.message_id for item in await agent.take_pending_inputs()] == ([] if window == "closing" else ["real"])
+
+
+async def test_C4_reject_input_while_checking_a_blank_final_on_resume():
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def discard():
+        entered.set()
+        await release.wait()
+        return True
+
+    agent = make_agent(ScriptedProvider([[Done(assistant(""))]]), discard_blank_final=discard)
+    await agent.store.consume_input("session", "input", user("hello"))
+
+    async def resume():
+        return [event async for event in agent.resume(input_row("input", "hello"), turn_id="turn")]
+
+    run = asyncio.create_task(resume())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not await asyncio.wait_for(agent.steer(input_row("late", "too late")), 1)
+    finally:
+        release.set()
+        events = await run
+    assert events[-1].reason == "error" and not any(isinstance(e, MessageCommitted) for e in events)
 
 
 async def test_C4_follow_up_stays_pending_while_a_steer_extends_a_tool_free_run():
@@ -1968,11 +2096,16 @@ async def test_early_termination_returns_accepted_unconsumed_inputs_to_adapter(t
     assert [row.row_id for row in await agent.store.load("session") if row.kind == "input"] == ["input"]
 
 
-async def test_failed_queued_input_commit_keeps_pending_input_and_announces_prior_commits():
+@pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
+async def test_failed_queued_input_commit_keeps_pending_input_and_announces_prior_commits(failure):
+    entered, release = asyncio.Event(), asyncio.Event()
+
     class Store(InMemoryTranscriptStore):
         async def consume_input(self, session_id, message_id, message):
             if message_id == "second":
-                raise OSError("input unavailable")
+                entered.set()
+                await release.wait()
+                raise failure("input unavailable")
             return await super().consume_input(session_id, message_id, message)
 
     async def stream(request, cancel):
@@ -1982,11 +2115,59 @@ async def test_failed_queued_input_commit_keeps_pending_input_and_announces_prio
 
     store = Store()
     agent = make_agent(ScriptedProvider([stream]), store=store)
-    events = await collect(agent)
+    run = asyncio.create_task(collect(agent))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert await asyncio.wait_for(agent.steer(input_row("third", "third")), 1)
+    finally:
+        release.set()
+        events = await run
     durable_response = next(row for row in await store.load("session") if row.kind == "response")
     assert [event.message_id for event in events if isinstance(event, MessageCommitted)] == [durable_response.row_id]
     assert [event.message_id for event in events if isinstance(event, SteerApplied)] == ["first"]
-    assert [item.message_id for item in await agent.take_pending_inputs()] == ["second"]
+    assert [item.message_id for item in await agent.take_pending_inputs()] == ["second", "third"]
+    assert await agent.take_pending_inputs() == ()
+
+
+async def test_C4_close_consumer_while_a_new_admission_delays_acknowledging_a_committed_head():
+    writing, write, admit = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Store(InMemoryTranscriptStore):
+        async def consume_input(self, session_id, message_id, message):
+            if message_id == "first":
+                writing.set()
+                await write.wait()
+            return await super().consume_input(session_id, message_id, message)
+
+    async def first(request, cancel):
+        assert await agent.steer(input_row("first", "first"))
+        yield Done(assistant())
+
+    async def reserve():
+        write.set()  # Complete the first commit while this admission owns the lock.
+        await admit.wait()
+        return True
+
+    async def committed():
+        while agent.snapshot().context_seq < 3:
+            await asyncio.sleep(0)
+
+    agent = make_agent(ScriptedProvider([first]), store=Store())
+    events = agent.run(input_row("input", "hello"), turn_id="turn")
+    await anext(events)
+    await asyncio.wait_for(writing.wait(), 2)
+    second = asyncio.create_task(agent.steer(input_row("second", "second"), admit=reserve))
+    try:
+        await asyncio.wait_for(committed(), 1)
+        closing = asyncio.create_task(events.aclose())
+        await asyncio.sleep(0)  # Cancel the worker before the new admission releases the lock.
+    finally:
+        write.set()
+        admit.set()
+    assert await second
+    await closing
+    assert [r.row_id for r in await agent.store.load("session") if r.kind == "input"] == ["input", "first"]
+    assert [i.message_id for i in await agent.take_pending_inputs()] == ["second"]
 
 
 async def test_partial_response_commit_failure_still_emits_a_terminal_error():

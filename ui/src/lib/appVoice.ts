@@ -11,13 +11,19 @@
 // and a tap on that button opens no microphone.
 //
 // And, from TestFlight 52.1, when a hold's microphone may start (`audio_asr.app_hold_start_ms`,
-// the earliest in ms after touch-down; unset, the App's own default) and whether the App may
+// the earliest in ms after touch-down; unset, `HOLD_START_DEFAULT_MS`) and whether the App may
 // prepare it before (`audio_asr.app_hold_prepare_at_touch`), for every surface.
+
+/** When a hold's microphone may start where the instance sets nothing, in ms after the press began: late enough
+ *  that a light tap or a click opens none (owner, 2026-11-28 and 11-30: 100 for a finger, a mouse its own). The page
+ *  says it to the App too, whose own default (50) is for pages from before. */
+export const HOLD_START_DEFAULT_MS = 100;
+export const MOUSE_HOLD_START_DEFAULT_MS = 200;
 
 let enabled = true;
 let mainAtRecognition = false;
 /** `audio_asr.app_hold_start_ms`: the earliest a hold's microphone may start, in ms after
- *  touch-down; undefined leaves the App's own default. */
+ *  touch-down; undefined where the instance sets none. */
 let startAfterMs: number | undefined;
 /** `audio_asr.mouse_hold_start_ms`: the earliest a mouse hold's microphone may start in the
  *  browser or Desktop App, in ms after press-down; undefined falls back to `app_hold_start_ms`. */

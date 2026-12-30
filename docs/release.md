@@ -5,9 +5,19 @@ for `AGENTS.md`. The workflows are the source of truth for the final commands.
 
 ## Select the release commit
 
-Fetch `origin/master` and record the candidate's exact SHA for all release-only
-validation and tag creation; do not switch it silently while checks run. New PRs
-may continue to merge: there is no routine release-time merge freeze.
+`master` never closes. Once a PR is green on its exact head, Codex-clean,
+reviewed, and has its required approvals, the author merges it at once rather
+than holding it for a release. Work that is not ready for users—or depends on a
+server change that is not live yet—merges behind an off-by-default switch.
+
+An RC (`gh-vX.Y.ZrcN`) takes the newest `master` commit whose own full backstop
+passed: it follows no PR list and waits for no PR. Cut one roughly every three
+hours while new commits are eligible, or immediately on the owner's request. A
+stable release (`vX.Y.Z`) uses the exact commit of the RC the owner accepts;
+stable-only evidence decides when stable ships, never what an RC includes.
+
+Fetch `origin/master` and pin the candidate's exact SHA for all release-only
+validation and tag creation; do not switch it silently while checks run.
 
 `release_ai.yml`, `publish.yml`, `desktop-release.yml`, and
 `direct-transport-release.yml` (`scripts/direct_transport_release.py`) each
@@ -276,11 +286,11 @@ before this rule still does, which the mandatory pre-tag check above covers.
 
 ### Before pushing the tag
 
-Fetch master again. If the release is required to include newly landed work,
-select the new tip and repeat candidate-specific gates; otherwise retain the
-recorded, validated candidate. Require the owner's release authorization
-in either case. The stable-release E2E below and asset-complete publication gates
-remain mandatory.
+Fetch `origin/master` again and keep the pinned, validated candidate SHA. An RC
+moves to a newer eligible commit only by re-selecting it and repeating its gates;
+a stable tag stays on the accepted RC's exact commit. Require the owner's
+release authorization before pushing the tag; the stable-release E2E below and
+asset-complete publication gates remain mandatory.
 
 - **Predecessor compatibility:** A revision that the previous release's service
   cannot run on is never shipped as an ordinary additive revision; the pre-tag
@@ -519,8 +529,9 @@ The official workflows stage notes and release assets in one immutable tag/relea
 GitHub-only pre-releases. For official tags `Publish to PyPI` verifies exact-source
 notes before uploading assets and again before finalizing the same release.
 Each publisher dispatches `Desktop Release (Stage 2)` only
-after publishing the core assets. Starting at `gh-v3.2.15rc6` and `v3.2.15`,
-Stage 2 pins the tag's published `avibe_os` wheel by its GitHub asset SHA-256.
+after publishing the core assets. Starting at `gh-v3.2.15rc6` for RCs and
+`v3.3.0` for stable, Stage 2 pins the tag's published `avibe_os` wheel by its
+GitHub asset SHA-256.
 Each target verifies those bytes, package version, bundled Workbench and matching
 Show Runtime manifest before installation. Publication checks every Runtime
 manifest against the live wheel again. Missing or mismatched proof stops the
