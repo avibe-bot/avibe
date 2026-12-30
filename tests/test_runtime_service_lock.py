@@ -410,13 +410,14 @@ class RuntimeServiceLockTests(unittest.TestCase):
         # After restart both the venv launcher and the service can match. Stopping
         # the first can end the second between target validation and stop_pid.
         launcher_pid, owner_pid = sorted((_RECORDED_PID, _SPAWNED_PID))
-        for outcome, stopped in (
-            (1, True),
-            (runtime.psutil.NoSuchProcess(owner_pid), True),
-            (runtime.psutil.TimeoutExpired(0.5), False),
-            (runtime.psutil.AccessDenied(owner_pid), False),
+        for validation, outcome, stopped in (
+            (Mock(), 1, True),
+            (Mock(), runtime.psutil.NoSuchProcess(owner_pid), True),
+            (Mock(), runtime.psutil.TimeoutExpired(0.5), False),
+            (runtime.psutil.AccessDenied(owner_pid), 1, True),
+            (runtime.psutil.AccessDenied(owner_pid), runtime.psutil.AccessDenied(owner_pid), False),
         ):
-            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmpdir:
+            with self.subTest(validation=validation, outcome=outcome), tempfile.TemporaryDirectory() as tmpdir:
                 pid_path = Path(tmpdir) / "service.pid"
                 pid_path.write_text(str(owner_pid), encoding="utf-8")
                 owner = Mock(pid=owner_pid)
@@ -426,7 +427,8 @@ class RuntimeServiceLockTests(unittest.TestCase):
                     patch.object(runtime.paths, "get_runtime_pid_path", return_value=pid_path),
                     patch.object(runtime, "resolve_service_owner_pid", return_value=owner_pid),
                     patch.object(runtime, "extra_service_process_pids", return_value=[launcher_pid]),
-                    patch.object(runtime, "_runtime_stop_target", side_effect=[Mock(), owner]),
+                    patch.object(runtime, "_runtime_stop_target", side_effect=[Mock(), validation]),
+                    patch.object(runtime.psutil, "Process", return_value=owner),
                     patch.object(runtime, "pid_alive", side_effect=[True, False]),
                     patch.object(runtime, "_terminate_process_windows", return_value=True) as terminate,
                 ):
