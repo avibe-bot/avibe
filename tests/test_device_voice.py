@@ -1093,10 +1093,22 @@ async def test_a_cloud_that_refuses_the_voice_still_speaks(monkeypatch, with_voi
     from config.v2_config import V2Config
     from core.handlers.device_voice import VoiceUpstreamFailure, cloud_audio
 
-    asked = []
+    asked, clock = [], [0.0]
+    # The first answer takes 55 of the 60 seconds: both questions share them.
+    monkeypatch.setattr("core.handlers.device_voice.time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=time.monotonic_ns))
+    limits = []
+    real_post = aiohttp.ClientSession.post
+
+    def post(self, *args, **kwargs):
+        limits.append(kwargs["timeout"].total)
+        return real_post(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
 
     async def speech(request):
         asked.append(await request.json())
+        clock[0] = 55.0
         status = with_voice if "voice" in asked[-1] else without
         return web.Response(body=audio(), content_type="audio/wav") if status == 200 else web.Response(status=status)
 
@@ -1116,6 +1128,7 @@ async def test_a_cloud_that_refuses_the_voice_still_speaks(monkeypatch, with_voi
     finally:
         await runner.cleanup()
     assert asked == [{"text": "你好。", "voice": "xunanchuan_v3.1"}, {"text": "你好。"}][:bodies]
+    assert limits == [60, 5][:bodies]
 
 
 @pytest.mark.parametrize("phrase, expected", [
