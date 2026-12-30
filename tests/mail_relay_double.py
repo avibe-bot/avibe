@@ -258,6 +258,7 @@ class RelayDouble:
         changes = {}
         limits["friends"] = limits["key"]
         limits["strangers/piece"] = ((60, 1), (300, 5))
+        limits["files/put"] = ((60, 1), (240, 4))
         for scope, (cap, rate) in zip(scopes, limits.get(bucket, ((12, .1), (300, 5)))):
             key = (bucket, scope)
             when, remaining = self.buckets.get(key, (self.now, cap))

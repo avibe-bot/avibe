@@ -128,8 +128,8 @@ def test_a_break_puts_only_what_is_not_there(up, small):
     for _ in range(6):
         up.homes.relay.advance(700)
         up.run()
-    # The first lay there, and was not sent twice; the two that nobody had were.
-    assert up.state(letter) == "waiting" and len(up.lies) == 6 and len(up.puts) == 8 and up.said(letter)["gone"] == 6 * small
+    # The first lay there and was not sent twice; the three that nobody had were, also the one that the store had said yes to.
+    assert up.state(letter) == "waiting" and len(up.lies) == 6 and len(up.puts) == 9 and up.said(letter)["gone"] == 6 * small
 
 
 def test_a_store_that_says_yes_and_has_it_not_is_found_out(up, small):
@@ -163,7 +163,11 @@ def test_a_disk_that_does_not_answer_is_left_and_the_next_letter_goes(up, small,
 def test_a_hundred_small_files_ask_for_no_more_than_they_have_to(up, small):
     letter = up.write(*((f"{n}.txt", b"%d" % n) for n in range(100)), body="x")
     up.run(steps=300)
-    assert up.state(letter) == "waiting" and up.asked.count("put") == 100 and up.asked.count("whole") == 2 and up.asked.count("begin") == 1
+    assert len(up.lies) == 60 and up.state(letter) == "files"  # The minute is full.
+    for _ in range(4):
+        up.homes.relay.advance(61)
+        up.run(steps=300)
+    assert up.state(letter) == "waiting" and up.asked.count("put") == 100 == len(up.puts) and up.asked.count("whole") == 2 and up.asked.count("begin") == 1
 
 
 def test_the_minute_is_full_and_nothing_is_lost(up, small):
