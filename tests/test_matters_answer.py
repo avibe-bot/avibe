@@ -246,23 +246,28 @@ async def test_what_it_strikes_itself_waits_no_more(talk, here, turn):  # noqa: 
 
 
 async def test_the_news_of_the_slip_stands_above_his_next_input_and_counts_once_it_was_taken(talk, here):  # noqa: F811
-    """By the real road, before the input is taken and after. Said on a text that no input took, it is said again."""
+    """By the real road, before the input is taken and after. It waits with its Turn over one that a script reads, which takes no line."""
     from core import closing_slip
 
     engine, owner, wakes = talk
 
-    def ends_as_ever(n):
-        with engine.begin() as conn:
-            seq = conn.exec_driver_sql('SELECT coalesce(max(context_seq), 0) + 1 FROM messages WHERE session_id=?', (PERSON,)).scalar()
-            conn.exec_driver_sql("INSERT INTO messages (id, session_id, platform, author, type, content_text, content_json, metadata_json, created_at, updated_at, context_seq) "
-                                 "VALUES (?, ?, 'avibe', 'agent', 'assistant', '', '{}', '{}', ?, ?, ?)", (f'msg_ever_{n}', PERSON, stamp := datetime.now(timezone.utc).isoformat(), stamp, seq))
-            if not closing_slip.heard_the_news(conn, PERSON):
-                closing_slip.tell_news(conn, PERSON, f'msg_ever_{n}')
-            return closing_slip.untold(conn, PERSON, None) == [closing_slip.NEWS]
+    async def a_turn(n, *, slip=True):
+        """Its news, as it stands above what he wrote, and whether it was told of the slip at its end."""
+        _say(owner, here, f'Question {n}', f'ask_{n}')
+        with engine.connect() as conn:
+            row = store.get_delivery(conn, wakes[-1]['id'])
+        start(engine, [row], tid := f'turn_{n}')
+        if not slip:
+            with engine.begin() as conn:
+                conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json='{}' WHERE id=?", (tid,))
+        read = await asyncio.to_thread(_read, engine, [row], tid)
+        with run_update_event_transaction(engine) as conn:
+            assert accept(conn, tid)
+        if slip:
+            closing_slip.end_of_turn(engine, PERSON, tid, 'As ever.')
+        assert end(engine, tid)
+        return any(closing_slip.NEWS in line for line in read)
 
-    assert ends_as_ever(1) and ends_as_ever(2)  # Between them a Turn whose final message a script reads: it takes no line.
-    _say(owner, here, 'How far are you?', 'ask')
-    assert f'[{closing_slip.NEWS}]' in (await takes(engine, wakes[-1], 'turn_first'))[1]
-    assert not ends_as_ever(3)
-    _say(owner, here, 'And now?', 'again')
-    assert not any(closing_slip.NEWS in line for line in (await takes(engine, wakes[-1], 'turn_second'))[1])
+    assert [await a_turn(1), await a_turn(2, slip=False), await a_turn(3), await a_turn(4)] == [False, False, True, False]
+    with engine.connect() as conn:
+        assert closing_slip.heard_the_news(conn, PERSON)

@@ -118,6 +118,13 @@ def _is_the_line(text):
     return re.fullmatch(re.escape(unheard_line(address_of(SID))[:-1]) + r'(/\d+)?\]', text) is not None
 
 
+def _kept(engine):  # noqa: F811
+    """What is kept of the slip of each Turn that had one, in their order."""
+    with engine.connect() as conn:
+        return [json.loads(row)[closing_slip.TAKEN] for row in conn.exec_driver_sql(
+            "SELECT terminal_evidence_json FROM session_turns WHERE json_type(terminal_evidence_json, '$.closing') IS NOT NULL ORDER BY created_at, id").scalars()]
+
+
 def _inputs(harness):
     return [''.join(getattr(block, 'text', '') for block in message.content) for message in harness.provider.requests[-1].messages
             if type(message).__name__ == 'UserMessage']
@@ -407,8 +414,7 @@ async def test_a_line_without_a_name_is_kept_once_as_the_older_words_asked_for_i
     with engine.begin() as conn:
         line = conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar()
         assert line.startswith('the quote xxx') and line.endswith('…') and len(line) == 280
-        assert json.loads(final['metadata_json'])[closing_slip.TAKEN] == {} and final['content_text'] == ''
-        assert closing_slip.taken(conn, final['id'])  # A Turn that ends a second time after a restart does not take it again.
+        assert _kept(engine) == [{}] and final['content_text'] == ''  # With its Turn: one that ends a second time after a restart does not take it again.
 
 
 @pytest.mark.parametrize('said', ['""', 'null'])
@@ -450,7 +456,7 @@ async def test_a_slip_beside_prose_still_counts(engine, slip, tmp_path):  # noqa
     await harness.agent.handle_message(harness.request('What is it?', **ASKED))
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the quote'
-    assert [json.loads(row['metadata_json']).get(closing_slip.TAKEN) for row in harness.rows('assistant')].count({}) == 1
+    assert _kept(engine) == [{}]
 
 
 async def test_what_ends_beside_a_command_wakes_whoever_waits_before_the_turn_is_over(engine, slip, tmp_path):  # noqa: F811
@@ -562,7 +568,7 @@ async def test_a_wrong_name_comes_back_in_the_same_turn_and_what_was_not_kept_is
         closing_slip.told_with(conn, SID, 'msg_joined')
     assert told() == told('msg_joined') == [] and told('msg_1') == [broken, why]
     await harness.agent.handle_message(harness.request('And now?', **FROM_A_TASK))
-    assert told('msg_1') == told() == []
+    assert told() == []
 
 
 @pytest.mark.parametrize('final,told', [
@@ -595,14 +601,14 @@ def test_a_damaged_record_of_the_session_costs_no_input_its_way(engine, session)
 @pytest.mark.parametrize('heard', [True, False])
 async def test_the_news_takes_the_writers_lock_once_and_a_busy_database_makes_no_other_line_of_it(engine, slip, tmp_path, monkeypatch, heard):  # noqa: F811
     """Whoever keeps his habit ends so for ever. He waits for no lock then, and hears of no slip that he never wrote."""
-    from modules.agents.vibey import agent as vibey
+    from storage import agent_session_rows
 
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('As ever.'))], [Done(assistant('As ever.'))]], session_id=SID)
     if heard:
         await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
         with engine.begin() as conn:
             closing_slip.told_with(conn, SID, 'msg_1')
-    asked, take_slip, lock = [], vibey.VibeyAgent._take_slip, vibey.reserve_write_lock
+    asked, end, lock = [], closing_slip.end_of_turn, agent_session_rows.reserve_write_lock
 
     def busy(conn):
         asked.append(1)
@@ -610,14 +616,14 @@ async def test_the_news_takes_the_writers_lock_once_and_a_busy_database_makes_no
             raise RuntimeError('database is locked')
         return lock(conn)
 
-    def taking(self, run):
-        monkeypatch.setattr(vibey, 'reserve_write_lock', busy)
+    def ending(*args, **kwargs):
+        monkeypatch.setattr(agent_session_rows, 'reserve_write_lock', busy)
         try:
-            return take_slip(self, run)
+            return end(*args, **kwargs)
         finally:
-            monkeypatch.setattr(vibey, 'reserve_write_lock', lock)
+            monkeypatch.setattr(agent_session_rows, 'reserve_write_lock', lock)
 
-    monkeypatch.setattr(vibey.VibeyAgent, '_take_slip', taking)
+    monkeypatch.setattr(closing_slip, 'end_of_turn', ending)
     await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
     with engine.connect() as conn:
         assert closing_slip.untold(conn, SID, None) == [] and len(asked) == (0 if heard else 1)
@@ -966,7 +972,7 @@ async def test_a_restart_after_the_work_was_done_ends_the_turn(engine, slip, tmp
     assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('result') and not harness.rows('error')
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT line FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 'the quote'
-    assert sum('"closing"' in row['metadata_json'] for row in harness.rows('assistant')) == 1
+    assert _kept(engine) == [{}]
 
 
 @pytest.mark.parametrize('net', [True, False])

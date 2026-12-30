@@ -444,7 +444,8 @@ def build_system_prompt_blocks(
     if isinstance(bot, dict):
         bot = BotPromptInfo(**bot)
     if backend != "vibey" and context is not None and (context.platform_specific or {}).get("speaks_by_send") is True:
-        speaks_by_send, topics = True, names_topics  # The other backends give the Turn's own context, and nothing else.
+        # The other backends give the Turn's own context, and nothing else.
+        speaks_by_send, topics, slip = True, names_topics, context.platform_specific.get("slip") is True
     # A fork of a Bot is still that Agent in that directory, but its chat is its own, and it has no topics.
     here = ((context.platform_specific or {}) if context is not None else {}).get("agent_session_id")
     speaks_as = bot.handle if bot is not None and here in (None, bot.session_id) else None

@@ -601,8 +601,11 @@ def test_what_is_looked_up_in_a_long_session_is_a_short_look(h):
     """Through all of one the first took 13 to 15 seconds on the owner's data, with the writer's lock in hand."""
     from core import closing_slip
 
-    statement, plan = _plan(h, lambda conn: closing_slip._writes_before(conn, LEAD))
+    statement, plan = _plan(h, lambda conn: closing_slip._writes_before(conn, LEAD, 'this one'))
     assert 'uq_messages_session_context_seq' in plan and 'LIMIT 400' in statement
+    assert 'ix_session_turns_session_created (session_id=?)' in plan and 'LIMIT 100' in statement
+    statement, plan = _plan(h, lambda conn: closing_slip.untold(conn, LEAD, None))
+    assert 'ix_session_turns_session_created (session_id=?)' in plan and 'LIMIT 20' in statement and 'SCAN session_turns' not in plan
     _, plan = _plan(h, lambda conn: matters._has_heard(conn, LEAD, DESIGN, '2026-12-29T09:00:00.123+00:00', 'n'))
     assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>?)' in plan
     with h.engine.begin() as conn:

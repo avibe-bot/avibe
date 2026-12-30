@@ -1364,11 +1364,11 @@ def insert_turn(
     return values
 
 
-def speak_as_before(conn: Connection, turn_id: str, speaks: bool) -> None:
+def speak_as_before(conn: Connection, turn_id: str, before: Mapping[str, Any]) -> None:
     """A Turn its program has begun by itself goes on with the prompt and the shell of the one before, whatever the switch says
     by now. No input stands above it, so no news either."""
     conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(
-        terminal_evidence_json='{"speaks_by_send":true}' if speaks else "{}"))
+        terminal_evidence_json=turn_speech.as_it_goes_on(dict(before))))
 
 
 def _number_ahead(conn: Connection, turn: dict[str, Any] | None, delivery_id: str) -> None:
@@ -2872,8 +2872,10 @@ def person_stop_origin(turn: dict[str, Any]) -> dict[str, str]:
 
 
 def quiet_end(turn: dict, evidence: dict) -> None:
-    if _json_object(turn['terminal_evidence_json']).get('speaks_by_send') is True:
-        evidence.update(speaks_by_send=True, result_text='')
+    facts = _json_object(turn['terminal_evidence_json'])
+    if facts.get('speaks_by_send') is True:
+        # And what its slip was, which the next input is told of (``core.closing_slip``).
+        evidence.update({key: facts[key] for key in ('slip', 'closing') if key in facts}, speaks_by_send=True, result_text='')
 
 
 def terminalize_turn(
@@ -3003,10 +3005,10 @@ def terminalize_turn(
             carried["quota_owner"] = quota_owner
         from core import closing_slip
 
-        if outcome == "completed" and evidence.get(closing_slip.LAST_WORDS):
+        if outcome == "completed" and (evidence.get(closing_slip.LAST_WORDS) or evidence.get(closing_slip.IN_VAIN)):
             try:
                 with optional_step(conn):
-                    closing_slip.ask_again(conn, settled, evidence[closing_slip.LAST_WORDS])
+                    closing_slip.ask_again(conn, settled, evidence.get(closing_slip.LAST_WORDS) or 0, in_vain=evidence.get(closing_slip.IN_VAIN))
             except StepFailed:
                 logging.getLogger(__name__).warning("Could not bring back the last words of Turn=%s", turn_id, exc_info=True)
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}

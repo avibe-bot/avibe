@@ -265,7 +265,7 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     facts = {'speaks_by_send': True}
     if way := _learnt_the_old_way(conn, session_id):
         facts['pending'] = way
-    if backend == 'vibey' and slip_enabled(conn):
+    if slip_enabled(conn):
         facts['slip'] = True
     return json.dumps(facts, separators=(',', ':'))
 
@@ -301,7 +301,12 @@ LAST_TURN = ("SELECT id FROM session_turns WHERE session_id=? AND +state IN ('ac
 def _as_before(conn: Connection, session_id: str) -> str:
     """The way of the Turn before, whatever the switch says and whoever asks. It takes effect once that work is over."""
     last = conn.exec_driver_sql(LAST_TURN, (session_id,)).scalar()
-    return json.dumps({'speaks_by_send': True}, separators=(',', ':')) if last and marked(conn, last) else '{}'
+    return as_it_goes_on(facts(conn, last))
+
+
+def as_it_goes_on(before: dict) -> str:
+    """Of the facts of a Turn those that hold for one its program goes on in: how it speaks, and what its last message is."""
+    return json.dumps({key: True for key in ('speaks_by_send', 'slip') if before.get('speaks_by_send') is True and before.get(key) is True}, separators=(',', ':'))
 
 
 def speaks(conn: Connection, session_id: str) -> bool:

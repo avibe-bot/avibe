@@ -1,0 +1,180 @@
+"""The closing slip of Claude Code, Codex, OpenCode and Antigravity: read where the Turn of every program ends.
+
+The owner, 2026-12-30: why only Vibey, treat all alike. How Vibey takes it is in ``tests/test_closing_slip.py``, over the same road.
+"""
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from core import closing_slip
+from core.message_output import MessageOutput, stop_output_for, terminal_turn_output
+from storage import matters, message_deliveries as store, turn_speech
+from storage.background_turn_runs import run_update_event_transaction
+from tests.test_other_backends_speak import accept, begin, chat, management_http, partner, said, talk  # noqa: F401
+from tests.test_vibey_agent import _context, _Harness
+
+WAITER = 'sesk8m4q2p7x'
+pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+def world(chat, tmp_path):  # noqa: F811
+    """This Session has the machine in hand, and somebody waits for it."""
+    with chat.engine.begin() as conn:
+        turn_speech.set_slip(conn, True)
+        conn.exec_driver_sql("INSERT INTO agent_sessions (id, agent_backend, agent_variant, session_anchor, native_session_id, status, visibility, pinned, agent_status, metadata_json, created_at, updated_at) "
+                             "VALUES (?, 'vibey', 'vibey', 'x', 'x', 'active', 'background', 0, 'idle', '{}', 'n', 'n')", (WAITER,))
+        now = datetime.now(timezone.utc)
+        matters.hold(conn, chat.sid, 'none', {'machine': 'taken'}, now)
+        matters.hold(conn, WAITER, 'none', {'cards': 'drawn'}, now)
+        matters.wait(conn, WAITER, 'cards', {'after': f'{chat.sid}/machine', 'message': 'push it'}, now)
+    h, ends = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid), []
+    h.controller.session_turns.on_terminal_result = lambda _context, *, terminal_evidence, is_error, settled_by, **_: ends.append((terminal_evidence, is_error, settled_by))
+
+    def turn(tid='turn_one', text='What is left?', delivery=None):
+        if delivery:
+            with chat.engine.begin() as conn:
+                store.claim_start_batch(conn, turn_id=tid, session_id=chat.sid, backend=chat.backend, deliveries=[delivery], dispatch_text=delivery['dispatch_text'])
+                assert accept(conn, tid)
+        else:
+            begin(chat, text, tid)
+        context = _context('avibe', chat.sid, turn_id=tid, delivery_id=delivery['id'] if delivery else chat.wakes[-1]['id'])
+        with chat.engine.connect() as conn:
+            facts = turn_speech.facts(conn, tid)
+        context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend,
+                                         **{key: True for key in ('speaks_by_send', 'slip') if facts.get(key)})
+        return context
+
+    async def ending(context, final, output=None, **more):
+        """Its last message, by the real dispatcher, and the end of the Turn, by the real writer."""
+        await h.controller.emit_agent_message(context, 'result', final, output=output or terminal_turn_output(), **more)
+        evidence, is_error, settled_by = ends.pop()
+        with run_update_event_transaction(chat.engine) as conn:
+            store.terminalize_turn(conn, context.platform_specific['turn_token'], outcome='canceled' if settled_by == 'stopped' else 'failed' if is_error else 'completed',
+                                   settled_by=settled_by or 'terminal_result', evidence_kind='terminal_result', evidence=evidence)
+        return evidence
+
+    def look(sql, *args):
+        with chat.engine.connect() as conn:
+            return conn.exec_driver_sql(sql, args).all()
+
+    def lines():
+        """What waits for the Session as its next input."""
+        return [row[0] for row in look("SELECT dispatch_text FROM message_deliveries WHERE session_id=? AND state='queued' AND dedupe_key LIKE 'closing_net:%' ORDER BY submitted_at", chat.sid)]
+
+    def told():
+        with chat.engine.connect() as conn:
+            return closing_slip.untold(conn, chat.sid, None)
+
+    return SimpleNamespace(h=h, chat=chat, turn=turn, ending=ending, look=look, lines=lines, told=told,
+                           woken=lambda: [json.loads(row[0])['words'] for row in look('SELECT facts_json FROM matter_news WHERE session_id=?', WAITER)],
+                           in_hand=lambda: dict(map(tuple, look('SELECT key, line FROM session_matters WHERE session_id=? AND ended IS NULL', chat.sid))),
+                           steps=lambda: [row['content_text'] for row in h.rows('assistant')])
+
+
+DONE = '{"doing": {"machine": {"done": "free again"}, "quote": "with him"}, "next": {"b": {"after": "sesk8m4q2p7x/cards", "message": "go"}}}'
+
+
+async def test_what_it_says_is_kept_and_whoever_waited_is_woken(world):
+    context = world.turn()
+    evidence = await world.ending(context, DONE)
+    assert world.woken() == ['free again'] and world.in_hand() == {'quote': 'with him'}
+    assert [tuple(row) for row in world.look('SELECT name, message FROM session_waits WHERE session_id=?', world.chat.sid)] == [('b', 'go')]
+    assert world.steps() == [] and said(world.chat) == [('user', 'What is left?')]  # Nobody is shown it.
+    assert not evidence.get('last_words') and world.lines() == [] and world.told() == []
+    assert world.look('SELECT line FROM session_who_lines WHERE session_id=?', world.chat.sid) == [('quote: with him',)]
+    # A Turn that ends a second time after a restart does not take it again.
+    engine, tid = world.chat.engine, context.platform_specific['turn_token']
+    closing_slip.end_of_turn(engine, world.chat.sid, tid, '{"doing": {"quote": {"done": "sent"}}}')
+    assert world.in_hand() == {'quote': 'with him'}
+
+
+async def test_words_beside_it_come_back_and_the_slip_does_not(world):
+    evidence = await world.ending(world.turn(), f'It is 42.\n{DONE}')
+    assert evidence['last_words'] == len('It is 42.') and world.steps() == ['It is 42.'] and world.woken() == ['free again']
+    [line] = world.lines()
+    assert line.startswith('[Nobody reads the final message. To say this to the user: vibe send') and 'doing' not in line
+
+
+async def test_a_wait_that_nothing_would_end_is_its_next_input_and_once(world):
+    wrong = '{"doing": {"quote": "with him"}, "next": {"a": {"after": "nobody/x", "message": "x"}}}'
+    why = '"nobody/x" is neither a matter of another Session nor a message you sent the user.'
+    await world.ending(world.turn(), wrong)
+    assert world.lines() == [f'[Nothing would wake you for this in your next. "a": {why} Write it again with what is there, or with null.]']
+    assert world.told() == [] and world.in_hand() == {'machine': 'taken', 'quote': 'with him'}  # The rest of it counts.
+    with world.chat.engine.connect() as conn:
+        row = dict(conn.exec_driver_sql("SELECT * FROM message_deliveries WHERE session_id=? AND state='queued'", (world.chat.sid,)).mappings().one())
+    await world.ending(world.turn('turn_two', delivery=row), wrong)
+    assert world.lines() == [] and world.told() == [f'Your next "a" was not kept: {why}']
+
+
+async def test_both_come_back_together(world):
+    await world.ending(world.turn(), 'It is 42.\n{"next": {"a": {"after": "nobody/x"},}')
+    [line] = world.lines()
+    assert line.count('\n') == 1 and 'Nobody reads the final message' in line and 'Your last slip was not read' in line
+    assert world.told() == []
+
+
+async def test_what_stands_beside_its_work_counts_at_once_and_is_no_step(world):
+    context, emit = world.turn(), world.h.controller.emit_agent_message
+    await emit(context, 'assistant', 'I look.\n{"doing": {"machine": {"done": "free again"}}, "next": {"b": {"after": "sesk8m4q2p7x/cards", "message": "go"}}}')
+    await emit(context, 'assistant', '{"doing": {"quote": "reading"}}')
+    await emit(context, 'assistant', 'The answer is {"a": 1}.')  # Other JSON is part of the words.
+    # An answer that does not end the Turn: his next words had joined.
+    assert await emit(context, 'result', '{"doing": {"quote": "asked"}}', output=MessageOutput(completes_turn=False, completes_run=False, idempotency_key='native_7'))
+    assert world.woken() == ['free again'] and world.in_hand() == {'quote': 'asked'} and world.steps() == ['I look.', 'The answer is {"a": 1}.']
+    assert world.look('SELECT 1 FROM session_waits WHERE session_id=?', world.chat.sid) == []  # What it waits for, with its end.
+    await world.ending(context, '')
+    assert [tuple(row) for row in world.look('SELECT name, message FROM session_waits WHERE session_id=?', world.chat.sid)] == [('b', 'go')]
+    assert world.told() == []
+
+
+@pytest.mark.parametrize('how', ['stopped', 'failed'])
+async def test_of_a_turn_that_was_cut_nothing_is_taken_and_nothing_half_is_shown(world, how):
+    context = world.turn()
+    await world.h.controller.emit_agent_message(context, 'assistant', 'I look.\n{"doing": {"machine": {"do')
+    output = stop_output_for(None) if how == 'stopped' else terminal_turn_output()
+    await world.ending(context, '' if how == 'stopped' else '{"doing": {"machine": {"done": "fr', output=output, is_error=how == 'failed', level='silent')
+    assert world.woken() == [] and world.in_hand() == {'machine': 'taken'} and world.steps() == ['I look.'] and world.lines() == []
+
+
+async def test_who_ends_as_ever_is_told_once(world):
+    for n, told in enumerate(([closing_slip.NEWS], [])):
+        await world.ending(world.turn(f'turn_{n}', delivery=None if n == 0 else None, text=f'Question {n}'), '<silent>Noted.</silent>')
+        assert world.told() == told
+        with world.chat.engine.begin() as conn:
+            closing_slip.told_with(conn, world.chat.sid, f'msg_{n}')
+    assert world.lines() == []
+
+
+async def test_what_a_script_reads_is_no_slip(world, monkeypatch):
+    monkeypatch.setattr(world.h.controller.message_dispatcher, '_who_waits_for_the_end', lambda *_: (False, True))
+    evidence = await world.ending(world.turn(), DONE)
+    assert evidence['result_text'] == DONE and world.woken() == [] and world.lines() == []
+
+
+async def test_it_reads_the_same_words_and_only_where_it_is_asked(world):
+    from core.speaking_texts import CLOSING_SLIP
+    from core.system_prompt_injection import build_system_prompt_injection
+
+    def prompt(**facts):
+        spec = {'agent_session_id': world.chat.sid, 'vibe_agent_backend': world.chat.backend, **facts}
+        return build_system_prompt_injection(backend=world.chat.backend, context=SimpleNamespace(platform='avibe', platform_specific=spec), names_topics=True,
+                                             enabled_agents=[SimpleNamespace(name='vibey', backend='vibey', description='x', model=None)])
+
+    words = CLOSING_SLIP.format()
+    assert words in prompt(speaks_by_send=True, slip=True) and words not in prompt(speaks_by_send=True) and words not in prompt(slip=True)
+    assert 'vibe who set' in prompt(speaks_by_send=True) and 'vibe who set' not in prompt(speaks_by_send=True, slip=True)
+
+
+async def test_a_turn_it_begins_by_itself_is_asked_as_the_one_before(world):
+    with world.chat.engine.begin() as conn:
+        for before in ({'speaks_by_send': True, 'slip': True}, {'speaks_by_send': True}, {'slip': True}, {}):
+            facts = json.loads(turn_speech.as_it_goes_on(before))
+            assert facts == (before if before.get('speaks_by_send') else {})
+    await world.ending(world.turn(), DONE)
+    with world.chat.engine.connect() as conn:
+        assert turn_speech.facts(conn, 'turn_one')['slip'] is True  # It is still known when the Turn is over.
+        assert json.loads(turn_speech._as_before(conn, world.chat.sid)) == {'speaks_by_send': True, 'slip': True}

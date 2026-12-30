@@ -207,9 +207,9 @@ def restored_platform_from_poll_info(poll_info) -> str:
     return session_key.split("::", 1)[0] if "::" in session_key else ""
 
 
-def _speaks(turn_id: str) -> bool:
+def _speaks(turn_id: str, how: str = "speaks_by_send") -> bool:
     try:
-        return turn_speech.read(get_cached_sqlite_engine(), turn_id, "speaks_by_send")
+        return turn_speech.read(get_cached_sqlite_engine(), turn_id, how)
     except Exception:
         # Without the record its texts are shown, as they always were: twice is better than not at all.
         logger.warning("The way of Turn=%s could not be read", turn_id, exc_info=True)
@@ -237,6 +237,8 @@ def _attach_restored_session_identity(
         if _speaks(logical_turn_id):
             # The Turn goes on as it began, whatever the switch says by now: its texts are steps, and its shell speaks.
             platform_specific["speaks_by_send"] = True
+            if _speaks(logical_turn_id, "slip"):
+                platform_specific["slip"] = True
             platform_specific.setdefault("vibe_agent_backend", "opencode")
 
 
