@@ -226,14 +226,15 @@ async def test_an_emoji_on_another_message_of_the_turn_counts_since_his_last_wor
     assert (_comes_back(engine, turn, 0) is not None) is comes
 
 
-async def test_what_he_does_not_have_to_be_told_in_a_group(talk, monkeypatch):  # noqa: F811
-    """"Max, shall we have lunch?" is heard there too. Words that are lost come back as ever."""
+@pytest.mark.parametrize('room, comes', [('telegram::channel::-100123', False), ('telegram::channel::-100123::thread::4', False), ('telegram::user::7', True)])
+async def test_what_he_does_not_have_to_be_told_in_a_group(talk, monkeypatch, room, comes):  # noqa: F811
+    """"Max, shall we have lunch?" is heard there too. In his own chat with the Agent he waits as on the page. Words that are lost come back as ever."""
     engine, owner, wakes = talk
     turn, _ = await _asked(engine, owner, wakes, PERSON, 'Max, shall we have lunch?')
     heard = closing_slip._heard_last
-    monkeypatch.setattr(closing_slip, '_heard_last', lambda *a: {**heard(*a), 'im_room': 'telegram::channel::-100123', 'im_number': 5})
+    monkeypatch.setattr(closing_slip, '_heard_last', lambda *a: {**heard(*a), 'im_room': room, 'im_number': 5})
     with engine.connect() as conn:
-        assert not closing_slip.lost(conn, turn, 0)[0] and closing_slip.lost(conn, turn, 40)[0]
+        assert closing_slip.lost(conn, turn, 0)[0] is comes and closing_slip.lost(conn, turn, 40)[0]
 
 
 @pytest.mark.parametrize('card', [False, True])

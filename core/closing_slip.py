@@ -400,8 +400,14 @@ def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapp
     if not turns or not reached_nobody(conn, *turns, app_room=heard and heard["im_room"], since=heard and heard["heard_at"]):
         return False, heard
     if type(length) is int and length == 0:
-        return not (heard and heard["im_room"]) and not _he_sees_something(conn, turns[-1], heard), heard
+        return not (heard and _in_a_group(heard["im_room"])) and not _he_sees_something(conn, turns[-1], heard), heard
     return not (heard and _he_sees_it(conn, turns[-1], heard, length)), heard
+
+
+def _in_a_group(im_room: str | None) -> bool:
+    from core.scheduled_tasks_models import parse_session_key
+
+    return bool(im_room) and not parse_session_key(im_room).is_dm
 
 
 def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool | None = True, *, refused: str | None = None) -> tuple[str, str] | None:
