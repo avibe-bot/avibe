@@ -704,6 +704,8 @@ ERROR_NEXT = {
     "device_channel_not_ready": (
         'Avibe was just updated and its device features are not ready yet, so this command did nothing: nothing was sent to a phone and nothing was changed. They start by themselves once the update finishes; run the command again when the user asks, or after Avibe has been restarted. If they do not start, ask the user to restart Avibe. Do not retry in a loop, say anything was set, or use a Task or another way meanwhile.'
     ),
+    "device_channel_not_ready:windows_unavailable": _t("device.storageWindowsUnavailable", "en"),
+    "device_channel_not_ready:no_restart": _UNAVAILABLE,
     HEALTH_REFUSED: "Health was not used. Tell the user to sign in to this Avibe again to use Health.",
     "device_required": (
         "Several devices can do this: {candidates}. Ask the user which one, then rerun with --device ID."
@@ -784,6 +786,7 @@ ERROR_NEXT = {
     ),
     "device_storage_waiting": _t("device.storageWaiting", "en") + _AGENT_RESTART_TAIL,
     "device_storage_waiting:low_space": _t("device.storageLowSpace", "en") + _AGENT_RESTART_TAIL,
+    "device_storage_waiting:windows_unavailable": _t("device.storageWindowsUnavailable", "en"),
     "device_storage_unusable": (
         "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
         "phone again."
@@ -849,6 +852,7 @@ UPDATE_REQUIRED_NEXT = "{device} needs the newer Avibe App; tell the user to upd
 
 #: Agent-facing device-storage texts shared across every `vibe device` command (same source as Settings > Devices).
 DEVICE_STORAGE_WAITING_NEXT = ERROR_NEXT["device_storage_waiting"]
+DEVICE_STORAGE_WINDOWS_UNAVAILABLE_NEXT = ERROR_NEXT["device_storage_waiting:windows_unavailable"]
 DEVICE_STORAGE_UNUSABLE_NEXT = ERROR_NEXT["device_storage_unusable"]
 
 PHONES_UNAVAILABLE_NEXT = (
@@ -1229,14 +1233,31 @@ def execute(args, write: Callable[[dict], None]) -> int:
         # The Health refusal shows nothing else, so it cannot hint at what exists.
         details = {} if code in ERROR_SENTENCE or code == HEALTH_REFUSED else dict(getattr(error, "details", None) or {})
         details.setdefault("request_id", getattr(args, "request_id", None))
+        lookup_fields = _device_channel_not_ready_fields(details) if code == "device_channel_not_ready" else details
         write(error_payload(
             code,
-            next_for_error(capability, code, details),
+            next_for_error(capability, code, lookup_fields),
             error=ERROR_SENTENCE.get(code),
             reason=details.get("reason"),
             candidates=details.get("candidates"),
         ))
         return 1
+
+
+def _device_channel_not_ready_fields(details: dict) -> dict:
+    """Keep restart advice off device_channel_not_ready when storage waited for a non-restartable cause."""
+    if details.get("reason") is not None:
+        return details
+    try:
+        from vibe.device_storage_state import current_state
+
+        state = current_state()
+    except Exception:
+        return details
+    if state.state == "waiting" and not state.restart_helps and state.wait_reason == "no_restart":
+        reason = "windows_unavailable" if state.windows_unavailable() else "no_restart"
+        return {**details, "reason": reason}
+    return details
 
 
 _CLEANUP_NEXT = (
@@ -1350,7 +1371,11 @@ def present_devices(body: dict) -> dict:
     if storage_state == "unusable" and storage_next:
         shown["next"] = DEVICE_STORAGE_UNUSABLE_NEXT
     elif storage_state == "waiting" and storage_next:
-        shown["next"] = storage_next + _AGENT_RESTART_TAIL
+        shown["next"] = (
+            storage_next
+            if storage_next == DEVICE_STORAGE_WINDOWS_UNAVAILABLE_NEXT
+            else storage_next + _AGENT_RESTART_TAIL
+        )
     elif storage_state in {"waiting", "unusable"}:
         shown["next"] = PHONES_UNAVAILABLE_NEXT
     elif (body.get("phones") or {}).get("state") == "unavailable":
