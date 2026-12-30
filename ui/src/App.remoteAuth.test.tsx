@@ -249,6 +249,41 @@ describe('AuthGuard boot from the last confirmed outcome', () => {
       consoleError.mockRestore();
     });
 
+    it('keeps the replayed shell on 503 remote_access_host_mismatch from /api/session and checks again, while 503 remote_access_credentials_corrupt goes straight to AccessBlocked', async () => {
+      await confirmOnce();
+      inTheApp();
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const hostMismatch = new ApiError('Request failed: /api/session (503)', 503, 'remote_access_host_mismatch');
+      api.getAuthSession.mockRejectedValueOnce(hostMismatch).mockRejectedValueOnce(hostMismatch);
+
+      const kept = mountRoutes();
+      await act(async () => undefined);
+      await act(async () => undefined);
+      expect(screen.getByText('protected shell')).toBeTruthy();
+      expect(screen.queryByText('accessBlocked.title')).toBeNull();
+      expect(readBootSession()).not.toBeNull();
+      const reads = api.getAuthSession.mock.calls.length;
+
+      api.getAuthSession.mockResolvedValueOnce(member);
+      await act(async () => { window.dispatchEvent(new Event('online')); });
+      await act(async () => undefined);
+      expect(api.getAuthSession.mock.calls.length).toBe(reads + 1);
+      expect(screen.getByText('protected shell')).toBeTruthy();
+      kept.unmount();
+
+      // Beside it: 503 remote_access_credentials_corrupt from /api/session goes straight to its gate.
+      api.getAuthSession.mockRejectedValueOnce(
+        new ApiError('Request failed: /api/session (503)', 503, 'remote_access_credentials_corrupt'),
+      );
+      mountRoutes();
+      expect(await screen.findByText('accessBlocked.remoteCredentialsCorrupt.title')).toBeTruthy();
+      expect(screen.queryByText('protected shell')).toBeNull();
+      expect(readBootSession()).toBeNull();
+      consoleWarn.mockRestore();
+      consoleError.mockRestore();
+    });
+
     it('AUTH-SETUP-188 keeps the owner\'s replayed shell when only the setup check could not reach the instance', async () => {
       api.getAuthSession.mockResolvedValueOnce(owner);
       api.getConfig.mockResolvedValueOnce({ mode: 'self_host', setup_state: { needs_setup: false } });

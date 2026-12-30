@@ -718,18 +718,15 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             });
         }).catch(async (error) => {
             if (superseded()) return;
-            // A recognized remote-access policy block from /api/session (e.g.
-            // 503 remote_access_credentials_corrupt) is a definitive answer from
-            // the instance, not an unreachable server or an unconfigured install.
-            const directBlocked = error instanceof ApiError && error.code && ACCESS_BLOCKED_CODES.has(error.code)
-                ? error.code
-                : null;
-            if (directBlocked) {
+            // 503 remote_access_credentials_corrupt from /api/session is a
+            // definitive answer that the saved binding cannot be read, not an
+            // unreachable server or an unconfigured install.
+            if (error instanceof ApiError && error.code === 'remote_access_credentials_corrupt') {
                 provisionalRef.current = false;
                 setProvisional(false);
                 forgetBootSession();
                 console.warn('[AuthGuard] access blocked', error);
-                setBlockedCode(directBlocked);
+                setBlockedCode(error.code);
                 setGuardStatus('access-blocked');
                 return;
             }
@@ -844,7 +841,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             }
             // Blocked or needs setup: a gate either way.
             forgetBootSession();
-            const blocked = accessBlockedCode(error) ?? accessBlockedCode(retryFailure);
+            const retryCorrupt = retryFailure instanceof ApiError && retryFailure.code === 'remote_access_credentials_corrupt'
+                ? retryFailure.code
+                : null;
+            const blocked = accessBlockedCode(error) ?? retryCorrupt;
             if (blocked) {
                 // Server is up and the session probe was fine, but it refused
                 // the config read on policy grounds (e.g. the entry host isn't
