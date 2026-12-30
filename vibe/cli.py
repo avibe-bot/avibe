@@ -15760,8 +15760,8 @@ def cmd_upgrade():
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
     if runtime_was_running:
-        from vibe.restart_supervisor import remote_upgrade_refusal
-        if refusal := remote_upgrade_refusal(current_vibe_path):
+        from vibe.restart_supervisor import remote_restart_refusal
+        if refusal := remote_restart_refusal():
             print(refusal['message'], file=sys.stderr)
             return 3
 

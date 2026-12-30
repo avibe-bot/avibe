@@ -1285,7 +1285,8 @@ def save_config(
     from vibe.system_secrets import REMOTE_FIELDS, remote_config_lock
     remote_keys = {item.key for item in REMOTE_FIELDS}
     if _pairing_prepared is not None:
-        if set(secret_edits) != remote_keys or (set(_pairing_prepared) - remote_keys):
+        if set(secret_edits) != remote_keys or (_pairing_prepared and (
+                set(_pairing_prepared) != remote_keys or not all(_pairing_prepared.values()))):
             raise ValueError('invalid pairing credential set')
         prepared = dict(_pairing_prepared)
     else:
@@ -1383,7 +1384,8 @@ def save_config(
             owner = item.owner(config)
             if owner is not None and getattr(owner, item.field + "_ref", None):
                 if key not in prepared:
-                    if key not in remote_keys or generic_remote_access or not remote_keys <= secret_edits.keys():
+                    if (secret_store.allow_remote_access_sealing or key not in remote_keys
+                            or generic_remote_access or not remote_keys <= secret_edits.keys()):
                         raise ValueError('Cannot replace a stored credential without a compatible custody provider')
                     # Re-pairing on the rollback release writes new plaintext
                     # credentials, never the retired pairing's references.
@@ -9593,8 +9595,8 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
 
     current_vibe_path = get_running_vibe_path()
     if auto_restart:
-        from vibe.restart_supervisor import remote_upgrade_refusal
-        if refusal := remote_upgrade_refusal(current_vibe_path):
+        from vibe.restart_supervisor import remote_restart_refusal
+        if refusal := remote_restart_refusal():
             return {**refusal, 'restarting': False, 'output': None, 'activation_notice': None}
     source_build = get_build_identity().kind == "source"
     if target_version is None or source_build:
@@ -13649,6 +13651,21 @@ def _system_unseal_failure(stderr: bytes, env: dict[str, str]) -> str | None:
     }.get(message)
 
 
+def _take_back_key_home(home: Path) -> bool:
+    """avault refuses a key that others could read, which is what a copied folder can look like."""
+    from core.private_fs import take_back
+
+    changed = False
+    for path in (home, home / "machine.key"):
+        try:
+            changed = take_back(path) or changed
+        except OSError:
+            continue  # Absent, or not ours to change: avault's refusal stands.
+    if changed:
+        logger.info("The Remote Access key file is private to this user again")
+    return changed
+
+
 def _system_credential_command(operation: str, key: str, data: bytes, home: Path | None = None) -> bytes:
     """``home`` selects a key file of its own there, instead of this host's default avault store."""
     from config.credential_fields import validate_system_key
@@ -13668,16 +13685,22 @@ def _system_credential_command(operation: str, key: str, data: bytes, home: Path
             # avault reads AVAULT_STORE before the option: a caller's own value must not matter.
             env = {name: value for name, value in env.items() if name.upper() not in {"AVAULT_HOME", "AVAULT_STORE"}}
             env["AVAULT_HOME"] = str(home)
-        proc = subprocess.run(
-            [launch.exec_path, *(["--store", "file", *args] if home is not None else _avault_args(args))],
-            input=data,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if operation == 'unseal' else subprocess.DEVNULL,
-            cwd=launch.exec_dir,
-            env=env,
-            timeout=_AVAULT_TIMEOUT_SECONDS,
-            **isolated_subprocess_kwargs(),
-        )
+
+        def run():
+            return subprocess.run(
+                [launch.exec_path, *(["--store", "file", *args] if home is not None else _avault_args(args))],
+                input=data,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if operation == 'unseal' else subprocess.DEVNULL,
+                cwd=launch.exec_dir,
+                env=env,
+                timeout=_AVAULT_TIMEOUT_SECONDS,
+                **isolated_subprocess_kwargs(),
+            )
+
+        proc = run()
+        if proc.returncode and home is not None and _take_back_key_home(home):
+            proc = run()
     except (OSError, subprocess.TimeoutExpired):
         raise AvaultError("system credential transport unavailable") from None
     if proc.returncode == _AVAULT_EXIT_AUTHORIZATION_REQUIRED:
