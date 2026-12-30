@@ -963,9 +963,6 @@ def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
     live = active_turn(conn, row["session_id"])
     if live is not None and live["id"] != last.get("turn_id"):
         return False
-    head = ordering_head(conn, row["session_id"], automatic=True)
-    if live is not None and head is not None and head["state"] in ("pending_steer", "steering"):
-        return True  # One sent just before it, whose own answer from the ending Turn is still to come.
     batch: list[dict[str, Any]] = []
     for queued in claimable_fifo_prefix(conn, row["session_id"]):
         batch.append(queued)

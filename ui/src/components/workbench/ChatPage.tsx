@@ -2199,6 +2199,22 @@ export const ChatPage: React.FC = () => {
     if (readTranscript) void reconcile({ force: true });
   }, [settlePendingSend, reconcile]);
 
+  // What a read of the queue says, whoever asked. A waiting row it no longer lists was taken by a Turn: it stays
+  // in its place (takenRows) until the transcript is read again. Compared with the last read itself, not with the
+  // last render: two reads can land before one.
+  const commitQueue = useCallback((queued: WorkbenchMessage[]) => {
+    const taken = queueRowsRef.current.filter((row) => isWaitingRow(row) && !queued.some((item) => item.id === row.id));
+    queueRowsRef.current = queued;
+    setQueue(queued);
+    if (taken.length === 0) return;
+    const afterTranscriptRead = transcriptReadGenerationRef.current;
+    setTakenRows((before) => [
+      ...before.filter((entry) => !taken.some((row) => row.id === entry.row.id)),
+      ...taken.map((row) => ({ row, afterTranscriptRead })),
+    ]);
+    void reconcile({ force: true });
+  }, [reconcile]);
+
   const refreshQueue = useCallback(async (isCurrentRequest?: () => boolean) => {
     if (!sessionId || !capabilities.can_chat) return null;
     const claimQueueSnapshot = beginQueueSnapshotRead(sessionId);
@@ -2209,13 +2225,7 @@ export const ChatPage: React.FC = () => {
       if (sessionId !== sessionIdRef.current) return null; // switched chats mid-fetch
       if (!claimQueueSnapshot()) return null;
       const queued = res.queued ?? [];
-      const taken = queueRowsRef.current.filter((row) => isWaitingRow(row) && !queued.some((item) => item.id === row.id));
-      setQueue(queued);
-      if (taken.length > 0) {
-        const afterTranscriptRead = transcriptReadGenerationRef.current;
-        setTakenRows((before) => [...before, ...taken.map((row) => ({ row, afterTranscriptRead }))]);
-        void reconcile({ force: true });
-      }
+      commitQueue(queued);
       // A resent row stays hidden until a read no longer lists it: an older read that lands after its
       // dismissal still does, and must not bring it back.
       for (const id of [...resendingRef.current]) {
@@ -2228,7 +2238,7 @@ export const ChatPage: React.FC = () => {
       /* leave the last-known queue; the next queue.updated refetches */
       return null;
     }
-  }, [api, beginQueueSnapshotRead, capabilities.can_chat, reconcile, sessionId, showQueuedSends]);
+  }, [api, beginQueueSnapshotRead, capabilities.can_chat, commitQueue, sessionId, showQueuedSends]);
 
   // Prepend an older page, keeping the retained window bounded. Paging up only
   // fires while scrolled to the top (not pinned), so the newest overflow goes:
@@ -2946,7 +2956,7 @@ export const ChatPage: React.FC = () => {
       setHydratedTranscriptSessionId(sessionId);
       setFailedBootstrapSessionId(null);
       if (claimQueueSnapshot()) {
-        setQueue(bootstrap.queued ?? []);
+        commitQueue(bootstrap.queued ?? []);
         showQueuedSends(sessionId, queueRead, bootstrap.queued ?? []);
       }
       setInitialDraftEntry({ sessionId, text: bootstrap.draft?.text ?? '' });
@@ -3042,7 +3052,7 @@ export const ChatPage: React.FC = () => {
       // of its own loading state into a premature not-found / error view.
       if (requestIsCurrent()) setLoading(false);
     }
-  }, [api, sessionId, markWorking, scheduleActivityRefresh, refreshSessionRow, syncTurnState, refreshQueue, beginTranscriptSnapshotRead, beginQueueSnapshotRead, installServerSession, beginChatSnapshotBootstrap, showQueuedSends, isSavedChatPainted, whenChatSnapshotRead, setOfflineSessionId, setCachedBootstrapConfig]);
+  }, [api, sessionId, markWorking, scheduleActivityRefresh, refreshSessionRow, syncTurnState, refreshQueue, beginTranscriptSnapshotRead, beginQueueSnapshotRead, installServerSession, beginChatSnapshotBootstrap, commitQueue, showQueuedSends, isSavedChatPainted, whenChatSnapshotRead, setOfflineSessionId, setCachedBootstrapConfig]);
   const { migrating: serviceMigrating } = useServiceReadiness();
   const wasMigratingRef = useRef(serviceMigrating);
   useEffect(() => {
@@ -3125,6 +3135,7 @@ export const ChatPage: React.FC = () => {
     const resetRuntime = emptyRuntimeState();
     backgroundActivitySigRef.current = backgroundActivitySignature(resetRuntime);
     setRuntimeState(resetRuntime);
+    queueRowsRef.current = [];
     setQueue([]);
     setTakenRows([]);
     setSendingQueueNow(false);

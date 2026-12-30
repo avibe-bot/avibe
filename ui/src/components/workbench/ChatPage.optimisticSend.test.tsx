@@ -866,6 +866,31 @@ describe('ChatPage optimistic send', () => {
     expect(inChat()).toHaveLength(1);
   });
 
+  it('shows two of them once when the Turn took them as one message, and the read of the chat failed', async () => {
+    await openChat();
+    const two = ['d1', 'd2'].map((id, index) => message(id, ['first of two', 'second of two'][index], {
+      type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true, metadata: { client_message_id: `c${id}` },
+    }));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: two });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    mocks.api.listSessionMessages.mockRejectedValue(new Error('Failed to fetch'));
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    // Two reads of the queue land before the page has drawn once.
+    await act(async () => {
+      mocks.events!.onQueueUpdated({ session_id: SESSION });
+      mocks.events!.onQueueUpdated({ session_id: SESSION });
+    });
+    expect(screen.getAllByText('first of two')).toHaveLength(1);
+    expect(screen.getAllByText('second of two')).toHaveLength(1);
+
+    act(() => mocks.events!.onMessageNew(message('d1', 'first and second', {
+      type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'cd1', merged_delivery_ids: ['topic:d1', 'topic:d2'] },
+    })));
+    expect(screen.getByText('first and second')).toBeTruthy();
+    expect(screen.queryByText('first of two')).toBeNull();
+    expect(screen.queryByText('second of two')).toBeNull();
+  });
+
   it('lets such a message go when the chat turns out not to have it', async () => {
     await openChat();
     const queued = message('d1', 'one more thing', { type: null as never, author: 'user', source: 'user', state: 'queued', next_turn: true });

@@ -79,6 +79,18 @@ export const clientMessageIdOf = (message: WorkbenchMessage): string | null => {
   return typeof value === 'string' && value ? value : null;
 };
 
+/** The ids of the sends a transcript row shows: its own, and each of those a Turn took together as one message. */
+const sendIdsOf = (row: WorkbenchMessage): string[] => {
+  const merged = row.metadata?.merged_delivery_ids;
+  const clientId = clientMessageIdOf(row);
+  return [
+    row.id,
+    ...(clientId ? [clientId] : []),
+    // Stored as the partner holds them; a topic's page names them without that mark.
+    ...(Array.isArray(merged) ? merged.map((id) => String(id).replace(/^topic:/, '')) : []),
+  ];
+};
+
 /** The key a transcript or queue row keeps from its pending render to its
  *  server row. */
 export const transcriptRowKey = (message: WorkbenchMessage): string => clientMessageIdOf(message) ?? message.id;
@@ -130,9 +142,7 @@ export function usePendingSends(
     const inTranscript = new Set<string>();
     for (const row of liveMessages) {
       if (row.type === 'queued') continue;
-      inTranscript.add(row.id);
-      const clientId = clientMessageIdOf(row);
-      if (clientId) inTranscript.add(clientId);
+      for (const id of sendIdsOf(row)) inTranscript.add(id);
     }
     const kept = serverQueue.filter((row) => !inTranscript.has(row.id) && !inTranscript.has(clientMessageIdOf(row) ?? ''));
     return kept.length === serverQueue.length ? serverQueue : kept;
@@ -160,9 +170,7 @@ export function usePendingSends(
     if (waiting.length === 0) return withSteering;
     const shownIds = new Set<string>();
     for (const row of withSteering) {
-      shownIds.add(row.id);
-      const clientId = clientMessageIdOf(row);
-      if (clientId) shownIds.add(clientId);
+      for (const id of sendIdsOf(row)) shownIds.add(id);
     }
     const held = waiting.filter((row) => !shownIds.has(row.id) && !shownIds.has(clientMessageIdOf(row) ?? ''));
     if (held.length === 0) return withSteering;
