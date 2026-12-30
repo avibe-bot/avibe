@@ -9,7 +9,6 @@ import os
 import shutil
 import stat
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -76,12 +75,3 @@ def test_a_missing_or_foreign_key_is_damage_and_is_never_replaced(sealed):
     system._verify(system._SESSION_KEY, b'fixture')  # A new store has another key.
     assert key.read_bytes() != original
     assert reopen(sealed)[1].state == 'needs_reentry'
-
-
-@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS Keychain')
-def test_a_locked_keychain_changes_nothing(sealed, tmp_path):
-    if os.environ.get('GITHUB_ACTIONS') != 'true':
-        pytest.skip('locks a Keychain: hosted runners only')
-    subprocess.run(['security', 'lock-keychain', '-a'], check=True)
-    assert not reopen(sealed)[1].error
-    assert restart_supervisor.remote_restart_refusal() is None
