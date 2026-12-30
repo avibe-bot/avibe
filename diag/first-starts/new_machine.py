@@ -26,7 +26,7 @@ plain = kit.Service.env
 s.env = lambda: {**plain(s), "HTTPS_PROXY": proxy, "https_proxy": proxy, "NO_PROXY": "127.0.0.1,localhost"}
 s.python(kit.SEED.replace("c.setup_completed = True", f"c.setup_completed = {HOW == 'api'}"))
 line.RATE[0] = int(LINE) * 125 if LINE.isdigit() else 0
-LIMIT_S = 560
+LIMIT_S = OFF + 560
 begin = time.monotonic()
 line.OFF_UNTIL[0] = begin + OFF
 at = lambda: round(time.monotonic() - begin, 1)  # noqa: E731
@@ -61,15 +61,26 @@ if HOW == "api":
     chat = s.api("sessions", {"project_id": made.get("project", made)["id"], "agent_name": "vibey", "model": kit.MODEL, "title": "New"})["id"]
     sent = at()
     s.say(chat, "CASE-M-FIRST")
-    known = 0
+    known, shot = 0, []
+    from playwright.sync_api import sync_playwright
+
+    window = sync_playwright().start().chromium.launch().new_page(viewport={"width": 1280, "height": 860}, locale="zh-CN")
+    s.api("config", {"language": "zh"})
+    window.goto(f"{kit.BASE}/chat/{chat}", wait_until="domcontentloaded")
     while at() < sent + LIMIT_S:
         rows = s.page(chat)
         for row in rows[known:]:
             print(f"{at():7} s  [{row['type']} / {row['author']}] {row.get('text')!r}; engine {health()}", flush=True)
         known = len(rows)
+        if len(shot) < 1 and at() > sent + 25 or len(shot) == 1 and at() > sent + 100:
+            shot.append(at())
+            window.screenshot(path=str(shots / f"chat-{LINE}-{int(at()):04}.png"))
+            print(f"{at():7} s  THE PAGE SAYS: {' / '.join(x for x in window.evaluate('document.body.innerText').splitlines() if x.strip())[-420:]}", flush=True)
         if any("very first answer" in (r.get("text") or "") for r in rows):
             break
         time.sleep(1)
+    time.sleep(3)
+    window.screenshot(path=str(shots / f"chat-{LINE}-end.png"))
     if at() >= sent + LIMIT_S:
         for row in s.rows("SELECT id, state, turn_id, error_code, substr(delivery_history_json,1,1500) h FROM message_deliveries ORDER BY rowid" if "error_code" in {c["name"] for c in s.rows("PRAGMA table_info(message_deliveries)")} else "SELECT id, state, turn_id, substr(delivery_history_json,1,1500) h FROM message_deliveries ORDER BY rowid"):
             print("DELIVERY", json.dumps(row)[:1900], flush=True)
