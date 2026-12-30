@@ -56,8 +56,8 @@ def _in_use() -> set[str]:
                 WHERE r.status IN ('pending','queued','running','processing')
             ), busy AS (
                 SELECT session_id FROM jobs UNION SELECT id FROM agent_sessions WHERE agent_status = 'running'
-                UNION SELECT session_id FROM session_turns WHERE state IN ('starting','active')
-                UNION SELECT session_id FROM session_turns WHERE state = 'waiting'
+                UNION SELECT session_id FROM session_turns INDEXED BY uq_session_turns_live_session WHERE state IN ('starting','active')
+                UNION SELECT session_id FROM session_turns INDEXED BY uq_session_turns_waiting_successor WHERE state = 'waiting'
             )
             SELECT s.workdir, p.workdir FROM busy b JOIN agent_sessions s ON s.id = b.session_id
             LEFT JOIN scope_settings p ON p.scope_id = s.scope_id
