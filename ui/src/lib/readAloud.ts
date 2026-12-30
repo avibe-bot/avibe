@@ -7,12 +7,20 @@ import { useSyncExternalStore } from 'react';
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { apiFetch } from './apiFetch';
 import { leaveSound, takeSound } from './oneSound';
-import { askReadAloudConsent, knownReadAloudConsent, refreshVoiceConsent, subscribeVoiceConsent } from './voiceConsent';
+import {
+  askVoiceConsent,
+  knownVoiceConsent,
+  readAloudOffered,
+  refreshVoiceConsent,
+  subscribeVoiceConsent,
+  voiceConsentAsking,
+} from './voiceConsent';
 
 /** Between the tap and the first sound, and while it sounds. */
 export type AloudPhase = 'waiting' | 'speaking';
-/** Why it could not: this month's part is used up (until `again`, a day), nothing in it can be said, or it did not come. */
-export type AloudTrouble = { why: 'usedUp'; again: string } | { why: 'nothing' } | { why: 'failed' };
+/** Why it could not: this month's part is used up (until `again`, a day), voice is not allowed by this account, nothing in it
+ *  can be said, or it did not come. */
+export type AloudTrouble = { why: 'usedUp'; again: string } | { why: 'notAllowed' } | { why: 'nothing' } | { why: 'failed' };
 
 /** How long the line that says why it could not stands there before it goes by itself. */
 const SAID_MS = 4000;
@@ -120,7 +128,7 @@ async function askFor(room: string, id: string, piece: number, signal: AbortSign
   });
   if (!answer.ok) {
     const body = (await answer.json().catch(() => null)) as { code?: string; again_on?: string } | null;
-    if (body?.code === 'read_aloud_consent_required') throw new Refused('ask');
+    if (body?.code === 'voice_consent_required') throw new Refused('ask');
     if (body?.code === 'voice_used_up') throw new Refused({ why: 'usedUp', again: body.again_on ?? '' });
     throw new Refused({ why: body?.code === 'nothing_to_read' ? 'nothing' : 'failed' });
   }
@@ -164,16 +172,34 @@ function cannot(id: string, trouble: AloudTrouble): void {
   }, SAID_MS);
 }
 
-/** Must run in the tap itself: see `player`. Asks first, once for each account, whether the text may go to the service that
- *  speaks it, and reads after a yes. */
+/** Puts the question about voice up and waits until it is gone: whether voice is allowed then. */
+function allowed(): Promise<boolean> {
+  askVoiceConsent();
+  return new Promise((resolve) => {
+    const settle = () => {
+      if (voiceConsentAsking()) return;
+      leave();
+      resolve(knownVoiceConsent() === 'granted');
+    };
+    const leave = subscribeVoiceConsent(settle);
+    settle();
+  });
+}
+
+/** Must run in the tap itself: see `player`. Who has never said whether voice may go to the service that speaks is asked first,
+ *  and it reads after a yes; who has said no is told where to allow it. */
 export function readAloud(room: string, message: WorkbenchMessage): void {
   stopAloud();
-  if (knownReadAloudConsent().consent !== 'granted') {
+  if (knownVoiceConsent() === 'declined') {
+    cannot(message.id, { why: 'notAllowed' });
+    return;
+  }
+  if (knownVoiceConsent() !== 'granted') {
     const mine = turn;
     // This tap opens the player, the yes comes later: once played in a tap, an element may sound from then on.
     playNothing();
     player!.pause();
-    void askReadAloudConsent().then((yes) => {
+    void allowed().then((yes) => {
       if (yes && turn === mine) readAloud(room, message);
     });
     return;
@@ -242,7 +268,9 @@ async function read(room: string, id: string, mine: number, first: Kept | null):
       stopAloud();
       await refreshVoiceConsent();
       // In answer to his tap, never in the middle of a message: a yes taken back meanwhile just ends it.
-      if (n === 0) void askReadAloudConsent();
+      if (n > 0) return;
+      if (knownVoiceConsent() === 'declined') cannot(id, { why: 'notAllowed' });
+      else askVoiceConsent();
     } else if (error instanceof DOMException && error.name === 'NotAllowedError' && piece) {
       cannot(id, { why: 'failed' });
       kept = { id, n, piece };
@@ -260,7 +288,7 @@ async function read(room: string, id: string, mine: number, first: Kept | null):
 
 // A yes taken back, in another window too, or voice switched off for this Avibe, ends what is being read.
 subscribeVoiceConsent(() => {
-  if (reading && knownReadAloudConsent().consent !== 'granted') stopAloud();
+  if (reading && !(readAloudOffered() && knownVoiceConsent() === 'granted')) stopAloud();
 });
 
 /** A partner's words, not his own and not a notice, with something in them that can be said. */

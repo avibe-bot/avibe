@@ -45,7 +45,7 @@ const ANSWERS = {
 };
 export type AloudCase = keyof typeof ANSWERS;
 
-export const aloudFixtures = (answer: AloudCase = 'waiting', consent: 'granted' | null = 'granted'): WorkbenchFixtures => chatFixtures({
+export const aloudFixtures = (answer: AloudCase = 'waiting', consent: 'granted' | 'declined' | null = 'granted'): WorkbenchFixtures => chatFixtures({
   session: {
     id: TOPIC_ID, title: pick('这一天', 'The day'), visibility: 'topic', partner: partner.handle,
     project_id: null, agent_name: null, agent_backend: null, model: null,
@@ -54,7 +54,7 @@ export const aloudFixtures = (answer: AloudCase = 'waiting', consent: 'granted' 
   api: {
     ...agentsApi,
     '/api/config': { ...settingsConfig, language: undefined },
-    '/api/asr/status': { available: true, max_file_bytes: null, consent: 'granted', read_aloud: { consent } },
+    '/api/asr/status': { available: true, max_file_bytes: null, consent, read_aloud: true },
     [`/api/sessions/${TOPIC_ID}/browser-handovers`]: { handovers: [] },
     [`POST /api/sessions/${TOPIC_ID}/messages/a2/aloud`]: ANSWERS[answer](),
   },

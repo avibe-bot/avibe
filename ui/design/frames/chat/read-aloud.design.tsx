@@ -19,7 +19,8 @@ const designFrames = frames([
   pressed('used-up', '手机 · 这个月念完了'),
   pressed('nothing', '手机 · 这条没有能念的文字'),
   pressed('failed', '手机 · 没念出来'),
-  { ...PHONE, name: 'ask', title: '手机 · 第一次点，先问一次；允许后就念', fixtures: aloudFixtures('waiting', null), click: [LAST, READ], wait: 400 },
+  { ...pressed('waiting', '手机 · 以前选过「不允许」'), name: 'not-allowed', fixtures: aloudFixtures('waiting', 'declined') },
+  { ...PHONE, name: 'ask', title: '手机 · 从没回答过语音那一问的人第一次点；允许后就念', fixtures: aloudFixtures('waiting', null), click: [LAST, READ], wait: 400 },
   { ...DESKTOP, name: 'desktop', title: '桌面 · 鼠标在旁边找到第三个小按钮', hover: LAST },
   { ...DESKTOP, name: 'desktop-speaking', title: '桌面 · 正在念，旁边的按钮成了「停下」', fixtures: aloudFixtures('speaking'), hover: LAST, click: [LAST, READ], wait: 300 },
 ]);

@@ -27,7 +27,7 @@ import {
   normalizeChatMessageFontSize,
 } from '@/lib/chatDisplay';
 import { configChanges } from '@/lib/configMutations';
-import { refreshVoiceConsent, useReadAloudConsent } from '@/lib/voiceConsent';
+import { refreshVoiceConsent, useReadAloudOffered } from '@/lib/voiceConsent';
 
 function formatSavedAt(value: number | null, t: TFunction) {
   if (!value) return t('settings.messagingStatusIdle');
@@ -56,7 +56,7 @@ export const SettingsMessagingPage: React.FC = () => {
     api.getConfig().then(setConfig).catch(() => {});
     void refreshVoiceConsent();
   }, [api]);
-  const readsAloud = useReadAloudConsent().offered;
+  const readsAloud = useReadAloudOffered();
 
   useEffect(() => {
     if (!config) return;

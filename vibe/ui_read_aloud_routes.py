@@ -79,8 +79,8 @@ async def _message_aloud(session_id: str, message_id: str):
                 return "not_found", 404
             words = read_aloud.words_of(conn, row["content_text"] or "", authorization_context=context, language=language)
             voice = read_aloud.voice_in_room(conn, session_id)
-        if ui_server._voice_consent_for(ui_server._voice_consent_user_key(), about="read_aloud") != "granted":
-            return "read_aloud_consent_required", 403
+        if ui_server._voice_consent_for(ui_server._voice_consent_user_key()) != "granted":
+            return "voice_consent_required", 403
         return config, read_aloud.pieces(words), voice
 
     found = await asyncio.to_thread(look)

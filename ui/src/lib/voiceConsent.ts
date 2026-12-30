@@ -16,18 +16,11 @@ import { noteAppVoice } from './appVoice';
 import { subscribeLocalSnapshotPrincipal } from './localSnapshots';
 
 export type VoiceConsent = 'granted' | 'declined' | null;
-export type ConsentAbout = 'voice' | 'read_aloud';
 export type VoicePress = 'granted' | 'declined' | 'ask';
 
 // undefined: not read yet for this reader.
 let known: VoiceConsent | undefined;
-/** Having a message read aloud sends its text to the same service. One question asks about both, and its yes counts for
- *  both; the answers are kept apart, for one from before the reading says nothing of it, and a no on the first reading
- *  leaves the voice as it was (`core/voice_consent.py`). `offered`: whether messages can be read aloud here at all. */
-export type ReadAloudConsent = { offered: boolean; consent: VoiceConsent };
-const NOT_OFFERED: ReadAloudConsent = { offered: false, consent: null };
-let aloud = NOT_OFFERED;
-let asking: ConsentAbout | null = null;
+let asking = false;
 const listeners = new Set<() => void>();
 
 const emit = () => listeners.forEach((listener) => listener());
@@ -47,23 +40,41 @@ export function beginVoiceConsentRead(): number {
   return sequence;
 }
 
-const set = (next: VoiceConsent | undefined, reading: ReadAloudConsent = aloud) => {
-  if (next === known && reading.offered === aloud.offered && reading.consent === aloud.consent) return;
+// Whether a partner's message can be read aloud on this Avibe (`core/read_aloud.py`). Its text goes to the same service,
+// under the same answer: one question is about both ways, and nobody is asked twice.
+let aloud = false;
+
+const set = (next: VoiceConsent | undefined, readAloud = aloud) => {
+  if (next === known && readAloud === aloud) return;
   known = next;
-  aloud = reading;
+  aloud = readAloud;
   emit();
 };
-const answerIn = (value: unknown): VoiceConsent => (value === 'granted' || value === 'declined' ? value : null);
 
 /** The instance refused voice because this account has not allowed it (`voice_consent_required`
  *  from `/api/cloud/token` or `/api/asr/transcribe`): the answer here is stale, so read it again. */
 export const VOICE_CONSENT_REQUIRED_EVENT = 'avibe:voice-consent-required';
 
-// The answer belongs to the reader it was read for: a new reader reads its own.
-subscribeLocalSnapshotPrincipal((next) => {
-  applied = beginVoiceConsentRead();
-  set(undefined, NOT_OFFERED);
+// Whether the reader may write here; undefined until the page knows who it is. Who may not has no voice either: the
+// instance refuses the read and the answer, and no question is put to them.
+let mayChat: boolean | undefined;
+
+/** Told with the reader's rights, and `undefined` as they go. A reader who may chat has the answer read at once. */
+export function setVoiceReader(next: boolean | undefined): void {
+  mayChat = next;
   if (next) void refreshVoiceConsent();
+  else closeVoiceConsent();
+}
+
+/** The answer may have changed without a word here: read it again, for a reader known to have one. */
+export function rereadVoiceConsent(): void {
+  if (mayChat) void refreshVoiceConsent();
+}
+
+// The answer belongs to the reader it was read for: a new reader reads its own (`setVoiceReader`).
+subscribeLocalSnapshotPrincipal(() => {
+  applied = beginVoiceConsentRead();
+  set(undefined, false);
 });
 if (typeof window !== 'undefined') {
   window.addEventListener(VOICE_CONSENT_REQUIRED_EVENT, () => {
@@ -84,22 +95,26 @@ export function noteVoiceStatus(data: unknown, read: number = beginVoiceConsentR
   // Superseded by a newer read or a saved answer.
   if (read <= applied) return;
   applied = read;
-  const said = (data as { read_aloud?: { consent?: unknown } | null }).read_aloud;
-  const reading = said && typeof said === 'object' ? { offered: true, consent: answerIn(said.consent) } : NOT_OFFERED;
-  set('consent' in data ? answerIn((data as { consent?: unknown }).consent) : 'granted', reading);
+  const { read_aloud: readAloud } = data as { read_aloud?: unknown };
+  if (!('consent' in data)) {
+    set('granted', readAloud === true);
+    return;
+  }
+  const consent = (data as { consent?: unknown }).consent;
+  set(consent === 'granted' || consent === 'declined' ? consent : null, readAloud === true);
 }
 
 export function knownVoiceConsent(): VoiceConsent | undefined {
   return known;
 }
 
-export const knownReadAloudConsent = (): ReadAloudConsent => aloud;
+/** Whether a partner's message can be read aloud on this Avibe. */
+export const readAloudOffered = (): boolean => aloud;
 
 /** Whether the question is up. */
 export function voiceConsentAsking(): boolean {
-  return asking !== null;
+  return asking;
 }
-const askedAbout = () => asking;
 
 export function subscribeVoiceConsent(listener: () => void): () => void {
   listeners.add(listener);
@@ -109,28 +124,15 @@ export function subscribeVoiceConsent(listener: () => void): () => void {
 }
 
 /** Put the question up (`VoiceConsentHost` draws it). */
-export function askVoiceConsent(about: ConsentAbout = 'voice'): void {
-  if (asking) return;
-  asking = about;
+export function askVoiceConsent(): void {
+  if (asking || mayChat === false) return;
+  asking = true;
   emit();
-}
-
-/** Before a message is read aloud: whether its text may go, with the question put up when that is not known to be so. */
-export function askReadAloudConsent(): Promise<boolean> {
-  if (aloud.consent === 'granted') return Promise.resolve(true);
-  askVoiceConsent('read_aloud');
-  return new Promise((resolve) => {
-    const leave = subscribeVoiceConsent(() => {
-      if (asking) return;
-      leave();
-      resolve(aloud.consent === 'granted');
-    });
-  });
 }
 
 export function closeVoiceConsent(): void {
   if (!asking) return;
-  asking = null;
+  asking = false;
   emit();
 }
 
@@ -166,6 +168,7 @@ export async function resolveVoicePress(): Promise<VoicePress> {
 
 /** Read the answer now (the question does when it opens on an unknown answer). */
 export async function refreshVoiceConsent(): Promise<VoiceConsent | undefined> {
+  if (mayChat === false) return known;
   const read = beginVoiceConsentRead();
   try {
     const response = await apiFetch('/api/asr/status');
@@ -177,21 +180,20 @@ export async function refreshVoiceConsent(): Promise<VoiceConsent | undefined> {
 }
 
 /** Save the answer; resolves whether the instance took it. Other tabs and devices of this
- *  account hear of it from the event stream (`voice.consent.updated`). `about`: a yes in the question
- *  is about both, a no there only about what was pressed. */
-export async function answerVoiceConsent(choice: 'granted' | 'declined', about: ConsentAbout | 'both' = 'voice'): Promise<boolean> {
+ *  account hear of it from the event stream (`voice.consent.updated`). */
+export async function answerVoiceConsent(choice: 'granted' | 'declined'): Promise<boolean> {
   try {
     const response = await apiFetch('/api/asr/consent', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(about === 'voice' ? { choice } : { choice, about }),
+      body: JSON.stringify({ choice }),
     });
     if (!response.ok) return false;
   } catch {
     return false;
   }
   applied = beginVoiceConsentRead();
-  set(about === 'read_aloud' ? known : choice, about === 'voice' ? aloud : { ...aloud, consent: choice });
+  set(choice);
   return true;
 }
 
@@ -199,9 +201,9 @@ export async function answerVoiceConsent(choice: 'granted' | 'declined', about: 
 export const useVoiceConsent = (): VoiceConsent | undefined =>
   useSyncExternalStore(subscribeVoiceConsent, knownVoiceConsent, knownVoiceConsent);
 
-export const useReadAloudConsent = (): ReadAloudConsent =>
-  useSyncExternalStore(subscribeVoiceConsent, knownReadAloudConsent, knownReadAloudConsent);
+export const useReadAloudOffered = (): boolean =>
+  useSyncExternalStore(subscribeVoiceConsent, readAloudOffered, readAloudOffered);
 
-/** What the question that is up was put up for, or null. */
-export const useVoiceConsentAsking = (): ConsentAbout | null =>
-  useSyncExternalStore(subscribeVoiceConsent, askedAbout, askedAbout);
+/** Whether the question is up. */
+export const useVoiceConsentAsking = (): boolean =>
+  useSyncExternalStore(subscribeVoiceConsent, voiceConsentAsking, voiceConsentAsking);

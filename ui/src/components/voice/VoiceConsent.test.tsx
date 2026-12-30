@@ -11,7 +11,6 @@ import {
   beginVoiceConsentRead,
   closeVoiceConsent,
   gateVoicePress,
-  knownReadAloudConsent,
   knownVoiceConsent,
   noteVoiceStatus,
   voiceConsentAsking,
@@ -116,24 +115,19 @@ describe('voice consent', () => {
     expect(saved('granted')).toHaveLength(0);
   });
 
-  it.each([
-    // Said before messages could be read aloud, or with a no to that: it claims no more than he allowed.
-    ['granted', null, 'true', 'voice.consent.settingDescription'],
-    ['granted', 'granted', 'true', 'voice.consent.both.settingDescription'],
-    ['declined', 'declined', 'false', 'voice.consent.both.settingDescription'],
-    // An older page or App took the voice back, and knew nothing of the reading: off has to be within reach.
-    ['declined', 'granted', 'true', 'voice.consent.both.settingDescriptionAloud'],
-  ])('is one switch for both where messages can be read aloud (%s, %s), and off is off for both', async (consent, reading, on, says) => {
-    const status = { available: true, consent, read_aloud: { consent: reading } };
-    api.fetch.mockImplementation(async (path: string) => ({ ok: true, json: async () => (path === '/api/asr/status' ? status : { ok: true }) }));
+  it.each([[true, 'voice.consent.both.'], [false, 'voice.consent.'], [undefined, 'voice.consent.']])('says both ways where messages can be read aloud (%s), with the same answer', async (offered, words) => {
+    const status = { available: true, consent: null, ...(offered === undefined ? {} : { read_aloud: offered }) };
+    api.fetch.mockImplementation(async (path: string) => ({ ok: true, json: async () => (path === '/api/asr/status' ? { ...status, consent: 'granted' } : { ok: true }) }));
+    noteVoiceStatus(status);
+    mount();
+    act(() => askVoiceConsent());
+    expect([screen.queryByText(`${words}title`), screen.queryByText(`${words}body`)]).not.toContain(null);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'voice.consent.allow' })); });
+    expect(JSON.parse(saved('granted')[0][1].body)).toEqual({ choice: 'granted' });
+    cleanup();
     render(<ToastContext.Provider value={{ showToast }}><VoiceInputSetting /></ToastContext.Provider>);
-    const toggle = await screen.findByRole('switch', { name: 'voice.consent.both.settingTitle' });
-    expect(toggle.getAttribute('aria-checked')).toBe(on);
-    expect(screen.getByText(says)).toBeTruthy();
-    if (on === 'false') return;
-    await act(async () => { fireEvent.click(toggle); });
-    expect(JSON.parse(saved('declined')[0][1].body)).toEqual({ choice: 'declined', about: 'both' });
-    expect(knownReadAloudConsent().consent).toBe('declined');
+    expect((await screen.findByRole('switch', { name: `${words}settingTitle` })).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText(`${words}settingDescription`)).toBeTruthy();
   });
 
   it('keeps the question up and says so when the answer could not be saved', async () => {

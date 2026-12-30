@@ -512,6 +512,8 @@ def _described_as_unfit_for_agent_turns(match: Mapping[str, Any]) -> bool:
 AGENT_CHAIN_CONTRACT_VERSION = 23
 PROBE_RESULT_CONTRACT_VERSION = 23
 _SOURCE_DISCOVERY_TIMEOUT_SECONDS = 15
+# How long a Source that said it does not serve a model is asked for that model after the others.
+_UNOFFERED_SECONDS = 300.0
 _SOURCE_PROBE_TIMEOUT_SECONDS = 60
 # Background inventory refresh. The first tick doubles as the startup delay, so
 # a stale Source catches up shortly after boot without boot waiting on upstream.
@@ -1162,6 +1164,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_resume_retry_requested = False
         self._runtime_resume_stopped = False
         self._runtime_resume_timer: asyncio.TimerHandle | None = None
+        self._unoffered_until: dict[tuple[str, str | None], float] = {}
         self._runtime_fetch_failures = 0
         self._background_discovery_task: asyncio.Task[None] | None = None
         self._background_discovery_stop: asyncio.Event | None = None
@@ -8525,11 +8528,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise AssertionError("fallback-class outcome must retain its Source reason")
         event_reason = cast(EventReason, decision.reason)
         quota = quota_notice(source.display_name, decision, outcome)
-        if recovery_request is not None:
+        if recovery_request is not None and decision.reason != "model_unavailable":
             recovery_request.quota = quota
         if decision.reason in {"request_refused", "model_unavailable"}:
             # No health verdict or retry timer. Give a half-open slot back.
             self.recovery.release(source.id, target, settlement_generation)
+            if decision.reason == "model_unavailable" and outcome is not None and not outcome.local_model_unregistered:
+                # The provider said it. The engine's own gap closes as soon as it has registered its models.
+                self._unoffered_until[source.id, target] = self.recovery.monotonic() + _UNOFFERED_SECONDS
             return event_reason, False
         settlement_rule = source_settlement_rule(event_reason)
         if outcome is not None and outcome.stream_started and (
@@ -9214,8 +9220,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if resolution.channel == "direct":
             raise ModelHubError("mapping_target_unavailable", status=409)
         # Apply the same stable ordering at selection and at locked admission, never to the saved chain.
-        if last := getattr(getattr(request, "vibey_stream", None), "last_source", None):
-            ordered = sorted(resolution.candidate_hops, key=lambda hop: hop.source_id == last)
+        # Last comes a Source that lately did not serve this model, before it the one that stayed silent.
+        last, now = getattr(getattr(request, "vibey_stream", None), "last_source", None), self.recovery.monotonic()
+        if last or self._unoffered_until:
+            ordered = sorted(resolution.candidate_hops, key=lambda hop: (
+                self._unoffered_until.get((hop.source_id, hop.model_id), now) > now, hop.source_id == last,
+            ))
             resolution = replace(resolution, candidate_hops=tuple(ordered))
         return resolution
 
@@ -9886,7 +9896,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         refused_sources: dict[str, str] = {}
         only_refusals = not (recovery_request and recovery_request.attempt_count)
         globally_blocked_source_ids: set[str] = set()
-        unsupported_hops: set[tuple[str, str]] = set()
+        unsupported_hops: set[tuple[str, str]] = set(recovery_request.unoffered_hops) if recovery_request else set()
         failed_hops: set[tuple[str, str]] = set()
         unsupported_reason: str | None = None
         effort_rejected_sources: list[str] = []
@@ -10287,7 +10297,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 )
                 raise _pin_unavailable()
             if decision.action == "fallback":
-                non_retryable_failure |= decision.reason not in RETRY_DELAYS
+                unoffered = decision.reason == "model_unavailable"
+                non_retryable_failure |= decision.reason not in RETRY_DELAYS and not unoffered
                 stream_wait = getattr(request, "vibey_stream", None)
                 if recovery_request is not None and stream_wait is not None and stream_wait.early_cut:
                     stream_wait.early_cut = False
@@ -10298,21 +10309,25 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         recovery_request.start(after_first_byte_cut=bool(recovery_request.owed_hops))
                     if decision.reason in RETRY_DELAYS:
                         recovery_request.reason = decision.reason
+                    elif unoffered:
+                        recovery_request.unoffered_hops.add((source.id, target_model))
                     else:
                         recovery_request.non_retryable_failure = True
                 # The newest refusal wins even without text: an older message
-                # would name a response that did not end this request.
-                last_upstream_failure = self._upstream_failure(
-                    source.display_name, outcome, source_id=source.id,
-                    model_id=target_model, inventory_member=inventory_member,
-                )
-                quota_cut = quota_cut_or_none(
-                    lambda: attempt_quota_cut(
-                        decision, outcome, requested_model=model_id, source_id=source.id,
-                        source_label=source.display_name,
-                    ),
-                    context=f"backend={backend} source={source.id}",
-                )
+                # would name a response that did not end this request. A Source
+                # that has no such model ends nothing while another one failed.
+                if only_refusals or not unoffered:
+                    last_upstream_failure = self._upstream_failure(
+                        source.display_name, outcome, source_id=source.id,
+                        model_id=target_model, inventory_member=inventory_member,
+                    )
+                    quota_cut = quota_cut_or_none(
+                        lambda: attempt_quota_cut(
+                            decision, outcome, requested_model=model_id, source_id=source.id,
+                            source_label=source.display_name,
+                        ),
+                        context=f"backend={backend} source={source.id}",
+                    )
                 if recovery_request is not None:
                     recovery_request.last_upstream_failure = last_upstream_failure
                     recovery_request.quota_cut = quota_cut
@@ -10500,6 +10515,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if any(
                         hop.source is not None
                         and hop.model_id is not None
+                        and (hop.source_id, hop.model_id) not in pending.unoffered_hops
                         and (not pending.owed_hops or (hop.source_id, hop.model_id) in pending.owed_hops)
                         and not self._effort_refused(hop.source, hop.model_id, request)
                         for hop in resolution.candidate_hops
@@ -10510,7 +10526,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     # An action already owed elsewhere in the chain keeps it
                     # `interrupted` for display, but must not end this request
                     # while another hop may still heal.
-                    waitable = resolution.self_healing_hops(supply_channel)
+                    waitable = tuple(
+                        hop for hop in resolution.self_healing_hops(supply_channel)
+                        if (hop.source_id, hop.model_id) not in pending.unoffered_hops
+                    )
                     if pending.owed_hops:
                         waitable = tuple(h for h in waitable if (h.source_id, h.model_id) in pending.owed_hops)
                     if not waitable:

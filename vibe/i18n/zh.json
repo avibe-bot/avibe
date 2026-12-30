@@ -255,7 +255,7 @@
     "voice_unavailable": "这个 Avibe 现在不能念消息。",
     "session_send_forbidden": "能在这个对话里发消息的人才能让它念出来。",
     "not_found": "没有这条可以念的消息。",
-    "read_aloud_consent_required": "先允许使用语音，再点一次。",
+    "voice_consent_required": "先允许使用语音，再点一次。",
     "nothing_to_read": "这条没有能念的文字。",
     "voice_used_up": "这个月念完了。",
     "voice_failed": "没念出来，再点一次。"

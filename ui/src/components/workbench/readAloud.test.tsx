@@ -80,7 +80,7 @@ beforeEach(() => {
   vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   net.fetch.mockReset().mockImplementation(async (path: string, init?: RequestInit) => {
-    if (path === '/api/asr/status') return { ok: true, json: async () => ({ available: true, consent: 'granted', read_aloud: { consent: statusConsent } }) };
+    if (path === '/api/asr/status') return { ok: true, json: async () => ({ available: true, consent: statusConsent, read_aloud: true }) };
     if (path === '/api/asr/consent') return { ok: true, json: async () => ({ ok: true }) };
     expect(path).toMatch(/^\/api\/sessions\/s\/messages\/(m|other)\/aloud$/);
     const { piece, ...more } = JSON.parse(init!.body as string);
@@ -91,7 +91,7 @@ beforeEach(() => {
     const { status, body, count } = await answer(piece);
     return { ok: status === 200, json: async () => body, blob: async () => new Blob(['x']), headers: new Headers({ 'X-Aloud-Pieces': String(count) }) };
   });
-  noteVoiceStatus({ available: true, consent: 'granted', read_aloud: { consent: 'granted' } });
+  noteVoiceStatus({ available: true, consent: 'granted', read_aloud: true });
   closeVoiceConsent();
 });
 afterEach(() => {
@@ -188,7 +188,7 @@ describe('reading', () => {
   it.each<[string, (view: ReturnType<typeof render>) => void]>([
     ['a tap on the bars', () => fireEvent.click(document.querySelector('[data-aloud]')!)],
     ['the microphone, of the page, the App or a hold', () => claimVoiceCapture(() => {}).release()],
-    ['a yes taken back in another window', () => noteVoiceStatus({ available: true, consent: 'granted', read_aloud: { consent: 'declined' } })],
+    ['a yes taken back in another window', () => noteVoiceStatus({ available: true, consent: 'declined', read_aloud: true })],
     ['voice switched off for this Avibe', () => noteVoiceStatus({ available: false, consent: 'granted' })],
     ['a sample of a voice', () => takeSound(vi.fn())],
     ['a call, or the button of a headset', () => player().pause()],
@@ -308,7 +308,7 @@ describe('reading', () => {
 
 describe('voice switched off for this Avibe', () => {
   it('takes the buttons away at the next press', async () => {
-    noteVoiceStatus({ available: true, consent: 'granted', read_aloud: { consent: 'granted' } });
+    noteVoiceStatus({ available: true, consent: 'granted', read_aloud: true });
     const answered = net.fetch.getMockImplementation()!;
     net.fetch.mockImplementation(async (path: string, init?: RequestInit) => (path === '/api/asr/status'
       ? { ok: true, json: async () => ({ available: false, consent: 'granted' }) } : answered(path, init)));
@@ -321,44 +321,52 @@ describe('voice switched off for this Avibe', () => {
   });
 });
 
-describe('whether its text may go to the service that speaks it', () => {
-  const says = (name: string) => screen.queryByText(`voice.consent.both.${name}`);
+describe('the one answer to voice', () => {
+  const question = () => screen.queryByText('voice.consent.both.title');
   const choose = async (name: string) => {
     fireEvent.click(screen.getByRole('button', { name: `voice.consent.${name}` }));
     await settle();
   };
   const told = () => net.fetch.mock.calls.filter(([path]) => path === '/api/asr/consent').map(([, init]) => JSON.parse(init.body));
+  const stands = (consent: string | null) => {
+    statusConsent = consent;
+    noteVoiceStatus({ available: true, consent, read_aloud: true });
+  };
 
-  beforeEach(() => noteVoiceStatus({ available: true, consent: 'granted', read_aloud: { consent: null } }));
-
-  it('is asked at the first press, before anything goes, and a yes reads at once and is for both', async () => {
+  it('given at the microphone, it is not asked for again', async () => {
+    stands('granted');
     render(<Chat />);
     await press();
-    expect([says('title') !== null, says('body') !== null, asked]).toEqual([true, true, []]);
-    await choose('allow');
-    expect(told()).toEqual([{ choice: 'granted', about: 'both' }]);
-    expect([sign(), asked[0]]).toEqual(['speaking', 0]);
-    act(() => stopAloud());
-    await press();
-    expect(says('title')).toBeNull();
+    expect([question(), sign(), told()]).toEqual([null, 'speaking', []]);
   });
 
-  it('a no reads nothing and leaves the voice input as it was', async () => {
+  it('is asked for at the first press where there is none, before anything goes, and a yes reads at once', async () => {
+    stands(null);
+    render(<Chat />);
+    await press();
+    expect([question() !== null, screen.queryByText('voice.consent.both.body') !== null, asked]).toEqual([true, true, []]);
+    await choose('allow');
+    expect([told(), sign(), asked[0]]).toEqual([[{ choice: 'granted' }], 'speaking', 0]);
+    act(() => stopAloud());
+    await press();
+    expect(question()).toBeNull();
+  });
+
+  it('a no reads nothing, and the next press says where to allow it', async () => {
+    stands(null);
     render(<Chat />);
     await press();
     await choose('deny');
-    expect(told()).toEqual([{ choice: 'declined', about: 'read_aloud' }]);
-    expect([sign(), asked]).toEqual([null, []]);
+    expect([told(), sign(), line(), asked]).toEqual([[{ choice: 'declined' }], null, null, []]);
     await press();
-    expect(says('title')).not.toBeNull();
+    expect([question(), sign(), line(), asked]).toEqual([null, null, 'chat.aloud.notAllowed', []]);
   });
 
-  it('is asked again where the host knows of no yes, though this page held one', async () => {
-    noteVoiceStatus({ available: true, consent: 'granted', read_aloud: { consent: 'granted' } });
-    statusConsent = null;
-    answer = () => ({ status: 403, body: { code: 'read_aloud_consent_required' } });
+  it.each([[null, true, null], ['declined', false, 'chat.aloud.notAllowed']])('is the host\'s, where this page held an older yes (%s)', async (now, asks, says) => {
+    statusConsent = now;
+    answer = () => ({ status: 403, body: { code: 'voice_consent_required' } });
     render(<Chat />);
     await press();
-    expect([sign(), line(), says('title') !== null]).toEqual([null, null, true]);
+    expect([sign(), question() !== null, line()]).toEqual([null, asks, says]);
   });
 });

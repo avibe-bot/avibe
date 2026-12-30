@@ -19,7 +19,7 @@ import { canReadAloud, readAloud, stopAloud, useAloud } from '../../lib/readAlou
 import { keyOf, myReaction } from '../../lib/reactions';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { cn, copyTextToClipboard } from '../../lib/utils';
-import { useReadAloudConsent } from '../../lib/voiceConsent';
+import { useReadAloudOffered } from '../../lib/voiceConsent';
 import { passageAt, passageBoxes } from '../../lib/wordPlaces';
 import { Drawing } from './EmojiDrawing';
 import { TodoBarItems, type TodoChatPlace } from './todo/TodoMarks';
@@ -128,7 +128,7 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   const room = todoPlace?.sessionId;
   const here = useRouteSurfaceActive();
   useEffect(() => (here ? stopAloud : undefined), [here, room]);
-  const canRead = useReadAloudConsent().offered && aloud && room !== undefined;
+  const canRead = useReadAloudOffered() && aloud && room !== undefined;
   const besideAloud = useAloud(near?.id);
   const read = (message: WorkbenchMessage) => readAloud(room!, message);
   const close = useCallback(() => setOpen(null), []);

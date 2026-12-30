@@ -142,7 +142,7 @@ describe('the switch for voice', () => {
   });
 
   it.each([[true], [false]])('says that it ends reading messages aloud too, where they can be read (%s), and looks again once turned', async (offered) => {
-    const status = { available: true, consent: null, ...(offered ? { read_aloud: { consent: null } } : {}) };
+    const status = { available: true, consent: null, read_aloud: offered };
     const fetch = vi.fn(async () => new Response(JSON.stringify(status), { headers: { 'content-type': 'application/json' } }));
     vi.stubGlobal('fetch', fetch);
     noteVoiceStatus(status);

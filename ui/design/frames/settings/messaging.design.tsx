@@ -37,7 +37,7 @@ const designFrames = frames([
     route,
     fixtures: settingsFixtures({
       '/api/config': { ...settingsConfig, remote_access: { ...settingsConfig.remote_access, vibe_cloud: { ...settingsConfig.remote_access.vibe_cloud, paired: true } } },
-      '/api/asr/status': { available: true, max_file_bytes: null, consent: 'granted', read_aloud: { consent: 'granted' } },
+      '/api/asr/status': { available: true, max_file_bytes: null, consent: 'granted', read_aloud: true },
     }),
     render: page,
   },

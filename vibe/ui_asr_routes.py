@@ -727,13 +727,8 @@ def asr_status():
                 # This account's answer to the voice disclosure: "granted",
                 # "declined", or null when it has not been asked.
                 "consent": ui_server._voice_consent_for(ui_server._voice_consent_user_key()),
-                # Whether a partner's message can be read aloud here (``core/read_aloud.py``), and this
-                # account's answer to where its text goes then. Left out while it is not offered.
-                **(
-                    {"read_aloud": {"consent": ui_server._voice_consent_for(ui_server._voice_consent_user_key(), about="read_aloud")}}
-                    if read_aloud.offers(config)
-                    else {}
-                ),
+                # Whether a partner's message can be read aloud here (``core/read_aloud.py``), under the same answer.
+                "read_aloud": read_aloud.offers(config),
                 # Whether, in the iOS App, the App recognises holds and records
                 # every take (``audio_asr.app_hold``); false is the off switch.
                 "app_hold": getattr(audio_asr_config, "app_hold", True) is not False,
@@ -769,16 +764,12 @@ def asr_consent():
 
     payload = request.json
     choice = payload.get("choice") if isinstance(payload, dict) else None
-    # A page or App from before the reading names nothing, and answers for the voice alone.
-    about = payload.get("about", "voice") if isinstance(payload, dict) else None
-    if about not in ("voice", "read_aloud", "both"):
-        return jsonify({"ok": False, "error": "invalid_about"}), 400
     if choice not in ("granted", "declined"):
         return jsonify({"ok": False, "error": "invalid_choice"}), 400
     user_key = _ui_server()._voice_consent_user_key()
     if user_key is None:
         return jsonify({"ok": False, "error": "remote_access_login_required"}), 401
-    set_voice_consent(user_key, choice, about=about)
+    set_voice_consent(user_key, choice)
     from vibe.sse_broker import broker
 
     # The account's other tabs and devices re-read the answer: a "no" stops their sends at once.

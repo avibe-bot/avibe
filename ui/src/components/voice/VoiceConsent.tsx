@@ -17,7 +17,7 @@ import {
   knownVoiceConsent,
   noteVoiceStatus,
   refreshVoiceConsent,
-  useReadAloudConsent,
+  useReadAloudOffered,
   useVoiceConsent,
   useVoiceConsentAsking,
 } from '../../lib/voiceConsent';
@@ -27,8 +27,8 @@ import {
 // microphone first opens. The body says where speech goes; "Learn more" opens the small print
 // (where it goes by name, retention, where to change it). Only Allow records a yes.
 //
-// Where a partner's messages can be read aloud, their text goes the same way: the question then speaks of both, and one yes
-// is a yes to both. Elsewhere nothing here says a word of it.
+// Where a partner's messages can be read aloud, their text goes the same way under the same answer: the question and the
+// switch then say both (`both`). Elsewhere nothing here says a word of it.
 
 const VOICE_PRIVACY_URL = 'https://avibe.bot/privacy#voice';
 
@@ -74,7 +74,7 @@ export function VoiceConsentDialog({
   onClose,
 }: {
   open: boolean;
-  /** Messages can be read aloud here, so it asks about both. */
+  /** Messages can be read aloud here, so it says both. */
   both?: boolean;
   busy?: boolean;
   /** Show the small print from the start (a design frame of it opened). */
@@ -107,9 +107,8 @@ export function VoiceConsentDialog({
  *  (`gateVoicePress`, `askVoiceConsent`). */
 export function VoiceConsentHost() {
   const asking = useVoiceConsentAsking();
-  const voice = useVoiceConsent();
-  const reading = useReadAloudConsent();
-  const consent = asking === 'read_aloud' ? reading.consent : voice;
+  const both = useReadAloudOffered();
+  const consent = useVoiceConsent();
   const { showToast } = useToast();
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
@@ -117,7 +116,7 @@ export function VoiceConsentHost() {
   // question at all. A read that fails shows it (its answer is saved when given).
   const [readFailed, setReadFailed] = useState(false);
   useEffect(() => {
-    if (asking !== 'voice' || knownVoiceConsent() !== undefined) return;
+    if (!asking || knownVoiceConsent() !== undefined) return;
     let alive = true;
     void refreshVoiceConsent().then((read) => {
       if (!alive) return;
@@ -134,8 +133,7 @@ export function VoiceConsentHost() {
   }, [asking, consent]);
   const answer = (choice: 'granted' | 'declined') => {
     setBusy(true);
-    // A yes is to what the question says, and that is both; a no takes away only what was pressed.
-    void answerVoiceConsent(choice, choice === 'granted' && reading.offered ? 'both' : asking ?? 'voice').then((saved) => {
+    void answerVoiceConsent(choice).then((saved) => {
       setBusy(false);
       if (!saved) {
         showToast(t('voice.consent.saveFailed'), 'error');
@@ -147,8 +145,8 @@ export function VoiceConsentHost() {
   };
   return (
     <VoiceConsentDialog
-      open={asking !== null && consent !== 'granted' && (consent !== undefined || readFailed)}
-      both={reading.offered}
+      open={asking && consent !== 'granted' && (consent !== undefined || readFailed)}
+      both={both}
       busy={busy}
       onAllow={() => answer('granted')}
       onDeny={() => answer('declined')}
@@ -161,7 +159,7 @@ export function VoiceConsentHost() {
 export function VoiceInputSetting() {
   const { t } = useTranslation();
   const consent = useVoiceConsent();
-  const reading = useReadAloudConsent();
+  const both = useReadAloudOffered();
   const { showToast } = useToast();
   const [available, setAvailable] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -174,7 +172,7 @@ export function VoiceInputSetting() {
         if (!alive || !data) return;
         noteVoiceStatus(data, consentRead);
         // Where voice works here, or an answer was given that can still be taken back.
-        setAvailable(data.available === true || data.consent === 'granted' || data.consent === 'declined' || Boolean(data.read_aloud));
+        setAvailable(data.available === true || data.consent === 'granted' || data.consent === 'declined');
       })
       .catch(() => {});
     return () => {
@@ -183,18 +181,13 @@ export function VoiceInputSetting() {
   }, []);
   // Shown where the reader can use voice here (the status read answers them).
   if (!available) return null;
-  const readsAloud = reading.offered && reading.consent === 'granted';
-  const enabled = consent === 'granted' || readsAloud;
-  const title = t(reading.offered ? 'voice.consent.both.settingTitle' : 'voice.consent.settingTitle');
-  // It says no more than he allowed: the voice alone, before messages could be read aloud or with a no to that; the reading
-  // alone, when an older page or App took the voice back.
-  const says = !reading.offered || (consent === 'granted' && !readsAloud) ? 'voice.consent.settingDescription'
-    : readsAloud && consent !== 'granted' ? 'voice.consent.both.settingDescriptionAloud' : 'voice.consent.both.settingDescription';
+  const enabled = consent === 'granted';
+  const title = t(both ? 'voice.consent.both.settingTitle' : 'voice.consent.settingTitle');
   return (
     <SettingsPanel
       variant="preference"
       title={title}
-      description={t(says)}
+      description={t(both ? 'voice.consent.both.settingDescription' : 'voice.consent.settingDescription')}
       actions={(
         <ToggleSwitch
           enabled={enabled}
@@ -206,7 +199,7 @@ export function VoiceInputSetting() {
               return;
             }
             setBusy(true);
-            void answerVoiceConsent('declined', reading.offered ? 'both' : 'voice').then((saved) => {
+            void answerVoiceConsent('declined').then((saved) => {
               setBusy(false);
               if (!saved) showToast(t('voice.consent.saveFailed'), 'error');
             });

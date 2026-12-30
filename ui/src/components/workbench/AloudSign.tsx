@@ -41,7 +41,7 @@ export function AloudSign({ phase, trouble }: { phase: AloudPhase | null; troubl
       {trouble && (
         <span data-aloud-line={trouble.why} role="status" className="relative whitespace-nowrap px-1 text-[11px] leading-none text-gold-ink">
           {trouble.why === 'usedUp' ? t('chat.aloud.usedUp', { date: dayOf(trouble.again, i18n.resolvedLanguage ?? i18n.language) })
-            : t(trouble.why === 'nothing' ? 'chat.aloud.nothing' : 'chat.aloud.failed')}
+            : t(trouble.why === 'nothing' ? 'chat.aloud.nothing' : trouble.why === 'notAllowed' ? 'chat.aloud.notAllowed' : 'chat.aloud.failed')}
         </span>
       )}
     </>

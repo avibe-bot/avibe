@@ -6,7 +6,7 @@
 // allow: voice stays off, typing is unchanged, and the next press asks again (owner decision,
 // 2026-11-17: a mis-tap is recoverable). The desktop mini window says where to turn it on. Settings › General holds
 // the answer (on asks the question; off is at once).
-// Where a partner's messages can be read aloud (`both-*`), the same question asks about both ways, and so does the switch.
+// Where a partner's messages can be read aloud (`both-*`), the question and the switch say both, with one answer.
 // Every part is shipped.
 import type { ReactNode } from 'react';
 
@@ -71,7 +71,7 @@ const designFrames = frames([
   frame('both-phone', '4 · 消息能念出来的 Avibe：一次问两样', phone, ask('phone', false, true)),
   frame('both-phone-open', '4 · 同上，点「了解详情」', phone, ask('phone', true, true)),
   frame('both-desktop', '4 · 同上，桌面', desktop, ask('desktop', false, true)),
-  frame('both-settings', '4 · 设置 › 常规：一个「语音」开关管两样', [1440, 1280], settings, settingsFixtures(status('granted', { read_aloud: { consent: 'granted' } })), '/settings/general'),
+  frame('both-settings', '4 · 设置 › 常规：一个「语音」开关管两样', [1440, 1280], settings, settingsFixtures(status('granted', { read_aloud: true })), '/settings/general'),
 ]);
 
 export default designFrames;

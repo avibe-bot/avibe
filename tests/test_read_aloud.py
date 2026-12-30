@@ -152,7 +152,7 @@ async def cloud(monkeypatch):
         base_url=f"http://127.0.0.1:{port}", instance_id="synthetic", device_secret="synthetic"))
     monkeypatch.setattr("vibe.ui_read_aloud_routes._AGAIN_AFTER_SECONDS", 0)
     monkeypatch.setattr(read_aloud, "_said", lambda _instance: True)
-    monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user, about="voice": "granted" if about == "read_aloud" else None)
+    monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user: "granted")
     yield here
     await runner.cleanup()
 
@@ -219,9 +219,9 @@ async def test_nothing_is_read_where_it_is_not_offered_or_not_allowed(talk, here
     engine, owner, wakes = talk
     said = await _spoken(engine, owner, wakes, here)
     for answer in (None, "declined"):
-        monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user, about="voice", answer=answer: answer if about == "read_aloud" else "granted")
+        monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda _user, answer=answer: answer)
         refused = await _aloud(owner, here, said["id"])
-        assert (refused.status_code, refused.get_json()["code"]) == (403, "read_aloud_consent_required")
+        assert (refused.status_code, refused.get_json()["code"]) == (403, "voice_consent_required")
     monkeypatch.setattr(read_aloud, "_said", lambda _instance: False)
     refused = await _aloud(owner, here, said["id"])
     assert (refused.status_code, refused.get_json()["code"]) == (503, "voice_unavailable")
@@ -238,7 +238,7 @@ async def test_voice_switched_off_by_the_owner_ends_the_reading_too(talk, here, 
         config = settings.load_config()
         config.audio_asr.enabled = on
         config.save()
-        return "read_aloud" in owner("GET", "/api/asr/status").get_json()
+        return owner("GET", "/api/asr/status").get_json()["read_aloud"]
 
     assert switch(True) and (await _aloud(owner, here, said["id"])).status_code == 200
     # Also in the middle of a message: every piece asks again.
@@ -248,16 +248,18 @@ async def test_voice_switched_off_by_the_owner_ends_the_reading_too(talk, here, 
     assert len(cloud.asked) == 1
 
 
-async def test_the_answer_he_gave_is_the_one_that_counts(talk, here, published, cloud, monkeypatch):  # noqa: F811
+async def test_the_one_answer_to_voice_is_about_both_ways(talk, here, published, cloud, monkeypatch):  # noqa: F811
     from core.voice_consent import get_voice_consent
 
     engine, owner, wakes = talk
     said = await _spoken(engine, owner, wakes, here)
-    monkeypatch.setattr("vibe.ui_server._voice_consent_for", lambda user, about="voice": get_voice_consent(user, about=about))
-    for answer, status in (({"choice": "granted"}, 403), ({"choice": "granted", "about": "both"}, 200), ({"choice": "declined", "about": "read_aloud"}, 403)):
-        assert owner("PUT", "/api/asr/consent", payload=answer).status_code == 200
+    monkeypatch.setattr("vibe.ui_server._voice_consent_for", get_voice_consent)
+    assert (await _aloud(owner, here, said["id"])).status_code == 403  # Not asked yet.
+    # Given at the microphone, by an installed App or long ago: nobody is asked twice.
+    for answer, status in (("granted", 200), ("declined", 403)):
+        assert owner("PUT", "/api/asr/consent", payload={"choice": answer}).status_code == 200
         assert (await _aloud(owner, here, said["id"])).status_code == status
-    assert len(cloud.asked) == 1 and owner("GET", "/api/asr/status").get_json()["consent"] == "granted"
+    assert len(cloud.asked) == 1
 
 
 @pytest.mark.parametrize("answer, asked", [(200, 1), (502, 1)])
@@ -332,26 +334,3 @@ def test_the_month_begins_anew_on_its_first_in_utc(now, first):
     from vibe.ui_read_aloud_routes import _next_month
 
     assert _next_month(datetime.fromisoformat(now)) == first
-
-
-async def test_one_question_asks_about_both_and_an_old_answer_says_nothing_of_the_reading(talk, monkeypatch):  # noqa: F811
-    _, owner, _ = talk
-
-    def answer(**more):
-        assert owner("PUT", "/api/asr/consent", payload=more).status_code == 200
-
-    def stands():
-        status = owner("GET", "/api/asr/status").get_json()
-        return status["consent"], status.get("read_aloud")
-
-    answer(choice="granted")  # As a page or an App from before the reading sends it.
-    assert stands() == ("granted", None)  # avibe.bot has not said that this Avibe offers it.
-    monkeypatch.setattr(read_aloud, "_said", lambda _instance: True)
-    assert stands() == ("granted", {"consent": None})
-    answer(choice="declined", about="read_aloud")
-    assert stands() == ("granted", {"consent": "declined"})
-    answer(choice="granted", about="both")
-    assert stands() == ("granted", {"consent": "granted"})
-    answer(choice="declined", about="both")
-    assert stands() == ("declined", {"consent": "declined"})
-    assert owner("PUT", "/api/asr/consent", payload={"choice": "granted", "about": "everything"}).status_code == 400

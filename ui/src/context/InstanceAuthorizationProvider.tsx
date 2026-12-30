@@ -11,6 +11,7 @@ import {
 } from '../lib/sessionInfo';
 import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
 import { setShownExperiments } from '../lib/experimentsChanged';
+import { setVoiceReader } from '../lib/voiceConsent';
 
 export const InstanceAuthorizationProvider = ({
   session,
@@ -63,6 +64,13 @@ export const InstanceAuthorizationProvider = ({
     setLocalSnapshotPrincipal(principal);
     return () => setLocalSnapshotPrincipal(null);
   }, [principal]);
+
+  // After the reader is known: a new one has the answer about voice of its own.
+  const mayChat = value.capabilities.can_chat;
+  useEffect(() => {
+    setVoiceReader(mayChat);
+    return () => setVoiceReader(undefined);
+  }, [mayChat, principal]);
 
   const reviseLatest = value.reviseLatest === true;
   useLayoutEffect(() => {

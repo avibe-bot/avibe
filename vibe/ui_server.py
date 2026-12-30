@@ -8896,14 +8896,14 @@ def _voice_consent_user_key() -> str | None:
     return _web_push_user_key()
 
 
-def _voice_consent_for(user_key: str | None, about: str = "voice") -> str | None:
+def _voice_consent_for(user_key: str | None) -> str | None:
     """The account's answer, or ``None`` (not asked, or unreadable: never a yes)."""
     from core.voice_consent import get_voice_consent
 
     if user_key is None:
         return None
     try:
-        return get_voice_consent(user_key, about=about)
+        return get_voice_consent(user_key)
     except Exception:
         logger.warning("voice consent: could not read the stored answer", exc_info=True)
         return None
