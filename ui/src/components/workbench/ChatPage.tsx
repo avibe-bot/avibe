@@ -623,6 +623,9 @@ export const ChatPage: React.FC = () => {
   const partnerTopic = session?.visibility === 'topic';
   const archivedPartnerTopicRef = useLatestRef(partnerTopic && readOnlyReason === 'archived');
   const topicPartner = partnerTopic ? session.partner ?? null : null;
+  // A topic whose partner has been taken out of the partners: what was said stays, nobody answers. Known only
+  // once the list of partners has been read: a list not read yet is not "gone".
+  const partnerGone = partnerTopic && botsListed && topicPartner !== null && !botForHandle(topicPartner);
   const botConversation = mainChat || partnerTopic;
   // Contacts in the `@` picker and in-chat contact proposal cards belong solely to a partner's
   // rooms and share one `useFriends` read for the whole page.
@@ -6739,6 +6742,9 @@ export const ChatPage: React.FC = () => {
             error={archivedRestore.error}
             onRestore={() => void archivedRestore.restore()}
           />
+        ) : partnerGone && !isPendingCreate ? (
+          // The input would only invite words that cannot be sent: one line stands in its place.
+          <ArchivedChatBar label={t('topics.partnerGone')} canRestore={false} onRestore={() => undefined} />
         ) : (writable || (closed && readOnlyReason !== null)) && <Compose
           key={composerKeyForSession(sessionId)}
           composerRef={composerRef}
