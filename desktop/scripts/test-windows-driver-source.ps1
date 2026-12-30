@@ -267,7 +267,7 @@ function Invoke-CargoJson(
 
 $pythonHelper = @'
 from __future__ import annotations
-import copy, hashlib, json, runpy, sys
+import copy, hashlib, json, runpy, sys, time, urllib.error
 from pathlib import Path
 
 prepare_path, manifest_path, patch1_path, patch2_path, patch7_path, archive_path, source_destination = map(Path, sys.argv[1:])
@@ -295,9 +295,26 @@ if digest(patch2_path) != windows_patches.get('patches/0002-windows-security-bou
     raise ValueError('0002 patch hash does not match sources.json')
 if digest(patch7_path) != windows_patches.get('patches/0007-windows-desktop-control.patch'):
     raise ValueError('0007 patch hash does not match sources.json')
-module['download'](source['url'], archive_path)
-if digest(archive_path) != source.get('sha256'):
-    raise ValueError('downloaded source archive hash does not match sources.json')
+retry_delays = (2.0, 6.0)
+for fetch_attempt in range(len(retry_delays) + 1):
+    try:
+        archive_path.unlink(missing_ok=True)
+        module['download'](source['url'], archive_path)
+        if digest(archive_path) != source.get('sha256'):
+            raise ValueError('downloaded source archive hash does not match sources.json')
+        break
+    except Exception as exc:
+        archive_path.unlink(missing_ok=True)
+        non_retryable_http = isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429
+        if non_retryable_http or fetch_attempt == len(retry_delays):
+            raise
+        delay = retry_delays[fetch_attempt]
+        print(
+            f'source archive fetch retry {fetch_attempt + 1}/{len(retry_delays)}: {type(exc).__name__}: {exc}',
+            file=sys.stderr,
+            flush=True,
+        )
+        time.sleep(delay)
 custom2 = copy.deepcopy(manifest)
 custom2['driver']['patch'] = copy.deepcopy(custom2['driver']['patch'])
 custom2['driver']['patch']['file'] = 'patches/0002-windows-security-boundary.patch'
@@ -341,7 +358,10 @@ try {
     $archivePath = Join-Path $sourceWork 'cua-driver-source.tar.gz'
     $sourceDestination = Join-Path $sourceWork 'source'
     $prepOutput = & python $helperPath $prepare $manifestPath $patch1 $patch2 $patch7 $archivePath $sourceDestination 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Pinned source preparation failed: $($prepOutput -join ' ')" }
+    if ($LASTEXITCODE -ne 0) {
+        $prepDetails = ($prepOutput | ForEach-Object { [string]$_ }) -join "`n"
+        throw "Pinned source preparation failed (exit $LASTEXITCODE): $prepDetails"
+    }
     $prepRecord = ($prepOutput | Select-Object -Last 1) | ConvertFrom-Json
     $provenance.source_archive = 'cua-driver-source.tar.gz'
     $provenance.source_archive_sha256 = [string]$prepRecord.source_archive_sha256
@@ -651,6 +671,7 @@ try {
 } catch {
     $fatal = $_
     Set-Content -LiteralPath (Join-Path $logs 'fatal.txt') -Value $_.Exception.ToString() -Encoding UTF8
+    Write-Error -ErrorAction Continue "Windows Cua Driver setup/runner failed: $($_.Exception.Message)"
 } finally {
     foreach ($process in @($recordedProcesses)) {
         try {
@@ -698,14 +719,28 @@ if (-not $SourceReleaseOnly) { Write-GuardJunit }
 if ($ProductionEvidencePath) {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $ProductionEvidencePath
     New-Item -ItemType Directory -Force -Path $ProductionEvidencePath | Out-Null
-    Copy-Item -Recurse -Force -LiteralPath (Join-Path $artifactRoot 'production') -Destination $ProductionEvidencePath
-    Copy-Item -Force -LiteralPath $provenancePath -Destination (Join-Path $ProductionEvidencePath 'provenance.json')
-    Copy-Item -Recurse -Force -LiteralPath $logs -Destination (Join-Path $ProductionEvidencePath 'logs')
+    $productionDir = Join-Path $artifactRoot 'production'
+    if (Test-Path -LiteralPath $productionDir -PathType Container) {
+        Copy-Item -Recurse -Force -LiteralPath $productionDir -Destination $ProductionEvidencePath
+    } elseif (-not $fatal) {
+        throw "Expected production evidence directory is missing: $productionDir"
+    }
+    if (Test-Path -LiteralPath $provenancePath -PathType Leaf) {
+        Copy-Item -Force -LiteralPath $provenancePath -Destination (Join-Path $ProductionEvidencePath 'provenance.json')
+    }
+    if (Test-Path -LiteralPath $logs -PathType Container) {
+        Copy-Item -Recurse -Force -LiteralPath $logs -Destination (Join-Path $ProductionEvidencePath 'logs')
+    }
     Get-ChildItem -LiteralPath $artifactRoot -Filter 'junit-*.xml' -File | Copy-Item -Destination $ProductionEvidencePath -Force
+}
+if ($fatal) {
+    if ($cleanupFailures.Count) {
+        throw "$($fatal.Exception.Message) (cleanup failures: $($cleanupFailures -join '; '))"
+    }
+    throw $fatal
 }
 if (-not $SourceReleaseOnly) { Verify-JunitEvidence }
 if ($cleanupFailures.Count) { throw ($cleanupFailures -join '; ') }
-if ($fatal) { throw $fatal }
 $failedResults = @($results | Where-Object { $_.Status -ne 'passed' })
 if ($failedResults.Count -ne 0) { throw 'One or more expected Windows Cua Driver tests failed, skipped, timed out, or were missing.' }
 Write-Output "Windows Cua Driver source security tests passed; evidence is under $artifactRoot."

@@ -54,8 +54,31 @@ def leg_root(parent: Path) -> Path:
     roots = list(parent.glob('avibe-windows-driver-security-*'))
     require(len(roots) == 1, f'Expected one evidence root for {parent.name}')
     root = roots[0]
+    require(root.is_dir() and not root.is_symlink(), 'Invalid evidence root')
     require(re.fullmatch(r'avibe-windows-driver-security-[0-9a-f]{32}', root.name) is not None, 'Invalid evidence root')
     return root
+
+
+def resolve_leg_attempt(role_dir: Path, role: str, identity: dict) -> tuple[Path, str]:
+    """Select strictly the highest attempt directory for ``role`` within this ``(sha, run)``."""
+    require(role_dir.is_dir(), f'Missing {role} leg artifact directory')
+    raw_attempt = identity.get('attempt', '')
+    require(isinstance(raw_attempt, str) and re.fullmatch(r'[1-9][0-9]*', raw_attempt) is not None, 'Invalid run attempt')
+    current_attempt = int(raw_attempt)
+    prefix = re.escape(f"windows-driver-leg-{role}-{identity['sha']}-{identity['run']}-")
+    pattern = re.compile(rf'^{prefix}([1-9][0-9]*)$')
+    entries = list(role_dir.iterdir())
+    require(bool(entries), f'Missing {role} leg artifact')
+    candidates: list[tuple[int, Path]] = []
+    for entry in entries:
+        require(entry.is_dir() and not entry.is_symlink(), f'Unexpected {role} leg artifact entry: {entry.name}')
+        match = pattern.fullmatch(entry.name)
+        require(match is not None, f'Unexpected {role} leg artifact name: {entry.name}')
+        attempt = int(match.group(1))
+        require(1 <= attempt <= current_attempt, f'Out-of-range {role} leg attempt: {attempt}')
+        candidates.append((attempt, entry))
+    best_attempt, best_dir = max(candidates, key=lambda item: item[0])
+    return leg_root(best_dir), str(best_attempt)
 
 
 def stamp(root: Path, role: str, identity: dict) -> dict:
@@ -75,9 +98,12 @@ def passed_case(path: Path) -> str:
 
 
 def bind(incoming: Path, dest: Path, identity: dict) -> None:
-    debug, release = roots = [leg_root(incoming / role) for role in ROLES]
-    for role, root in zip(ROLES, roots):
-        require(read(root / 'leg.json') == stamp(root, role, identity), f'Wrong {role} leg identity or file hash')
+    resolved = [resolve_leg_attempt(incoming / role, role, identity) for role in ROLES]
+    roots = [root for root, _ in resolved]
+    debug, release = roots
+    for role, (root, leg_attempt) in zip(ROLES, resolved):
+        leg_identity = {**identity, 'attempt': leg_attempt}
+        require(read(root / 'leg.json') == stamp(root, role, leg_identity), f'Wrong {role} leg identity or file hash')
 
     tests, production = [read(r / 'provenance.json') for r in roots]
     shared = ('schema_version', 'avibe_head', 'source_commit', 'source_archive', 'source_archive_sha256',

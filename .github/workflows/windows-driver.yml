@@ -7,9 +7,10 @@ permissions:
   contents: read
 
 jobs:
-  # Driver retry: full rerun only (Re-run all jobs, not --failed). Both legs
-  # and verify must share a run attempt: bind checks it inside each sealed
-  # receipt, so renaming an earlier attempt's artifact cannot make it valid.
+  # Driver retry: Re-run failed jobs is safe because verify downloads all
+  # leg artifacts for this (github.sha, github.run_id) and bind strictly
+  # selects each leg's highest attempt (<= github.run_attempt), failing closed
+  # if that newest attempt lacks a matching sealed leg.json.
   native:
     name: Windows driver (${{ matrix.leg }})
     runs-on: windows-latest
@@ -88,11 +89,11 @@ jobs:
       - *python
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: windows-driver-leg-debug-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: windows-driver-leg-debug-${{ github.sha }}-${{ github.run_id }}-*
           path: ${{ runner.temp }}/incoming/debug
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: windows-driver-leg-release-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: windows-driver-leg-release-${{ github.sha }}-${{ github.run_id }}-*
           path: ${{ runner.temp }}/incoming/release
       - name: Bind production binary and test receipts to the candidate
         run: python desktop/scripts/windows_driver_evidence.py bind
