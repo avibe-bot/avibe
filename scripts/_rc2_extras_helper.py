@@ -412,21 +412,24 @@ def _trigger_standalone_app_window(app_pid: int) -> str:
         time.sleep(0.1)
 
     # Fallback: click sidebar "Apps" button -> click "Files" tile via macOS AX helper
-    nodes = ax_helper.walk_app_ax_tree(app_pid)
-    apps_btn = next(
-        (n for n in nodes if n.in_web_area and n.role == "AXButton" and n.center and any("apps" == lbl.strip().lower() for lbl in n.labels)),
-        None,
+    apps_res = ax_helper.click_matching_element(
+        app_pid,
+        roles=frozenset({"AXButton"}),
+        in_web_area=True,
+        label_substrings=("apps",),
+        require_frame=True,
+        settle_seconds=0.5,
     )
-    if apps_btn is not None:
-        ax_helper.press_or_click(apps_btn)
-        time.sleep(0.4)
-        nodes2 = ax_helper.walk_app_ax_tree(app_pid)
-        files_btn = next(
-            (n for n in nodes2 if n.in_web_area and n.role == "AXButton" and n.center and any("files" in lbl.strip().lower() for lbl in n.labels)),
-            None,
+    if apps_res.get("clicked"):
+        files_res = ax_helper.click_matching_element(
+            app_pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            label_substrings=("files",),
+            require_frame=True,
+            settle_seconds=0.5,
         )
-        if files_btn is not None:
-            ax_helper.press_or_click(files_btn)
+        if files_res.get("clicked"):
             return "ax_apps_files_click"
     return "option_1_sent_no_second_window_yet"
 
@@ -620,128 +623,121 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
     import _probe_rc37_row3_signed as row3
     import macos_ax_helper as ax_helper
 
-    _osascript('tell application id "bot.avibe.desktop" to reopen\ntell application id "bot.avibe.desktop" to activate')
+    _osascript(
+        'tell application id "bot.avibe.desktop" to reopen\n'
+        'tell application id "bot.avibe.desktop" to activate\n'
+        'delay 0.4\n'
+        'tell application "System Events" to tell process "Avibe"\n'
+        '  if (count of windows) > 0 then set {position of window 1, size of window 1} to {{30, 30}, {900, 680}}\n'
+        'end tell'
+    )
     row3.wait_until(lambda: len(_avibe_window_titles()) >= 1, timeout=10.0, interval=0.2, label="appshell_main_visible")
     while len(_avibe_window_titles()) > 1:
         _activate_and_key('keystroke "w" using command down')
         time.sleep(0.3)
 
+    # Warm up WKWebView's lazy AXWebArea tree before looking up sidebar items
+    def _web_area_ready() -> list[Any] | None:
+        ns = ax_helper.walk_app_ax_tree(app_pid)
+        web = [n for n in ns if n.in_web_area]
+        return web if len(web) >= 3 else None
+
+    row3.wait_until(_web_area_ready, timeout=15.0, interval=0.6, label="appshell_ax_web_area_ready")
+
     wx, wy, ww, wh = _main_window_frame()
     cx, cy = wx + ww * 0.62, wy + wh * 0.55
 
+    # Expand Capabilities group in desktop sidebar if Intelligence is not yet exposed
+    initial_nodes = ax_helper.walk_app_ax_tree(app_pid)
+    has_intel = bool(
+        ax_helper.match_nodes(
+            initial_nodes,
+            roles=frozenset({"AXLink", "AXButton"}),
+            in_web_area=True,
+            label_substrings=("intelligence", "智能"),
+            require_frame=True,
+        )
+    )
+    if not has_intel:
+        ax_helper.click_matching_element(
+            app_pid,
+            roles=frozenset({"AXButton", "AXLink"}),
+            in_web_area=True,
+            label_substrings=("capabilities", "能力"),
+            require_frame=True,
+            settle_seconds=0.5,
+        )
+
+    def _settings_open() -> bool:
+        ns = ax_helper.walk_app_ax_tree(app_pid)
+        return bool(
+            ax_helper.match_nodes(
+                ns,
+                in_web_area=True,
+                label_substrings=("close settings", "关闭设置", "remote access", "远程访问", "advanced settings", "高级设置"),
+            )
+        )
+
     pages_spec = [
-        ("agents", ("intelligence", "agents", "智能")),
+        ("agents", ("intelligence", "智能")),
         ("skills", ("skills", "技能")),
-        ("vaults", ("vaults", "vault", "保险库")),
+        ("vaults", ("vaults", "保险库")),
         ("inbox", ("inbox", "收件箱")),
     ]
     page_results: dict[str, Any] = {}
 
     for slug, labels in pages_spec:
-        nodes = ax_helper.walk_app_ax_tree(app_pid)
-        nav = next(
-            (
-                n
-                for n in nodes
-                if n.in_web_area
-                and n.center is not None
-                and n.center[0] < wx + 280
-                and n.role in {"AXLink", "AXButton", "AXStaticText"}
-                and any(lbl.strip().lower() in labels for lbl in n.labels)
-            ),
-            None,
+        click_res = ax_helper.click_matching_element(
+            app_pid,
+            roles=frozenset({"AXLink", "AXButton"}),
+            in_web_area=True,
+            label_substrings=labels,
+            require_frame=True,
+            settle_seconds=0.5,
         )
-        if nav is None:
-            # Retry once with relaxed x bound (e.g., collapsed rail or tooltip label)
-            nav = next(
-                (
-                    n
-                    for n in nodes
-                    if n.in_web_area
-                    and n.center is not None
-                    and n.role in {"AXLink", "AXButton"}
-                    and any(any(target in lbl.strip().lower() for target in labels) for lbl in n.labels)
-                ),
-                None,
-            )
-        if nav is None:
-            avail = [
-                (n.role, n.labels[:2], n.center)
-                for n in nodes
-                if n.in_web_area and n.center and n.center[0] < wx + 320 and n.labels
-            ][:30]
-            raise RuntimeError(f"appshell_7167_nav_not_found:{slug}:avail={avail}")
+        if not click_res.get("clicked"):
+            ns_dbg = ax_helper.walk_app_ax_tree(app_pid)
+            avail = [(n.role, n.labels[:2], n.frame) for n in ns_dbg if n.in_web_area and n.labels][:30]
+            raise RuntimeError(f"appshell_7167_nav_not_found:{slug}:res={click_res}:avail={avail}")
 
-        ax_helper.press_or_click(nav)
-        time.sleep(0.6)
+        time.sleep(0.4)
 
         # Scroll down and back up over content area
         _cg_scroll(cx, cy, -60, steps=8)
-        time.sleep(0.25)
+        time.sleep(0.2)
         _cg_scroll(cx, cy, 40, steps=4)
         time.sleep(0.2)
 
-        # Open Settings overlay (Cmd+,), confirm visible, then close (Escape) and confirm closed
+        # Open Settings overlay (Cmd+, with sidebar Settings button fallback)
         _activate_and_key('keystroke "," using command down')
-
-        def _settings_open() -> bool:
-            ns = ax_helper.walk_app_ax_tree(app_pid)
-            txt = " ".join(lbl.lower() for n in ns if n.in_web_area for lbl in n.labels)
-            return any(k in txt for k in ("general", "appearance", "keyboard shortcuts", "通用", "外观"))
-
-        opened = False
         try:
-            row3.wait_until(_settings_open, timeout=6.0, interval=0.25, label=f"appshell_settings_open_{slug}")
-            opened = True
+            row3.wait_until(_settings_open, timeout=5.0, interval=0.3, label=f"appshell_settings_open_{slug}")
         except Exception:
-            # Fallback: click sidebar Settings button if Cmd+, did not trigger
-            ns_fb = ax_helper.walk_app_ax_tree(app_pid)
-            s_btn = next(
-                (
-                    n
-                    for n in ns_fb
-                    if n.in_web_area
-                    and n.center is not None
-                    and n.role in {"AXButton", "AXLink"}
-                    and any(lbl.strip().lower() in {"settings", "设置"} for lbl in n.labels)
-                ),
-                None,
+            s_click = ax_helper.click_matching_element(
+                app_pid,
+                roles=frozenset({"AXButton", "AXLink"}),
+                in_web_area=True,
+                label_substrings=("settings", "设置"),
+                require_frame=True,
+                settle_seconds=0.5,
             )
-            if s_btn is not None:
-                ax_helper.press_or_click(s_btn)
-                row3.wait_until(_settings_open, timeout=6.0, interval=0.25, label=f"appshell_settings_open_btn_{slug}")
-                opened = True
-            else:
-                raise
+            if not s_click.get("clicked"):
+                raise RuntimeError(f"appshell_7167_settings_open_failed:{slug}:res={s_click}")
+            row3.wait_until(_settings_open, timeout=6.0, interval=0.3, label=f"appshell_settings_open_btn_{slug}")
 
+        # Close Settings overlay (Escape, with Close Settings button fallback)
         _activate_and_key("key code 53")
         time.sleep(0.4)
         if _settings_open():
-            # Fallback: click Close/Back button in Settings overlay or navigate back via sidebar
-            ns_cl = ax_helper.walk_app_ax_tree(app_pid)
-            cl_btn = next(
-                (
-                    n
-                    for n in ns_cl
-                    if n.in_web_area
-                    and n.center is not None
-                    and n.role == "AXButton"
-                    and any(
-                        lbl.strip().lower() in {"close", "close settings", "back", "done", "关闭", "返回", "完成"}
-                        or "close settings" in lbl.strip().lower()
-                        for lbl in n.labels
-                    )
-                ),
-                None,
+            ax_helper.click_matching_element(
+                app_pid,
+                roles=frozenset({"AXButton"}),
+                in_web_area=True,
+                label_substrings=("close settings", "关闭设置"),
+                require_frame=True,
+                settle_seconds=0.5,
             )
-            if cl_btn is not None:
-                ax_helper.press_or_click(cl_btn)
-            else:
-                ax_helper.press_or_click(nav)
-            time.sleep(0.5)
-        closed_after = not _settings_open()
-        if not closed_after:
-            raise RuntimeError(f"appshell_7167_settings_did_not_close:{slug}")
+        row3.wait_until(lambda: not _settings_open(), timeout=6.0, interval=0.3, label=f"appshell_settings_closed_{slug}")
 
         # Scroll once more after Settings closes to prove page scroll stays intact
         _cg_scroll(cx, cy, -40, steps=4)
@@ -749,15 +745,15 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
         os.kill(app_pid, 0)
         page_results[slug] = {
             "opened": True,
-            "nav_role": nav.role,
+            "click_method": click_res.get("method"),
             "scrolled": True,
-            "settings_overlay_opened_and_closed": opened and closed_after,
+            "settings_overlay_opened_and_closed": True,
         }
 
-    # Drag window by its upper edge (top drag strip, center-top x, wy + 12) and confirm window moves
+    # Drag window by its upper edge (top drag strip, center-top x, wy + 14) and confirm window moves
     before_frame = _main_window_frame()
     drag_x0 = before_frame[0] + before_frame[2] * 0.5
-    drag_y0 = before_frame[1] + 12.0
+    drag_y0 = before_frame[1] + 14.0
     _cg_drag(drag_x0, drag_y0, drag_x0 + 60.0, drag_y0 + 40.0, steps=12)
     after_frame = _main_window_frame()
     dx = after_frame[0] - before_frame[0]
@@ -767,7 +763,7 @@ def verify_appshell_scroll_7167(*, api: row3.LoopbackApiClient, app_pid: int) ->
             f"appshell_7167_upper_edge_drag_did_not_move:before={before_frame}:after={after_frame}"
         )
     # Restore window back cleanly
-    _cg_drag(after_frame[0] + after_frame[2] * 0.5, after_frame[1] + 12.0, drag_x0, drag_y0, steps=8)
+    _cg_drag(after_frame[0] + after_frame[2] * 0.5, after_frame[1] + 14.0, drag_x0, drag_y0, steps=8)
 
     st_r, body_r = api.get_raw("/ready", timeout=5.0)
     if st_r != 200 or body_r.get("ready") is not True:
