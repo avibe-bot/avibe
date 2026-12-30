@@ -21,10 +21,14 @@ jobs:
       fail-fast: false
       matrix:
         round: [1]
-        what: ["matter rc47", "slips rc47", "every rc47", "page rc47", "closed rc47"]
-    name: ${{ matrix.what }} ${{ matrix.round }}
+        what: ["long rc47"]
+        mend: ["", "1"]
+        entries: ["60000 4000"]
+    name: ${{ matrix.what }} ${{ matrix.round }}${{ matrix.mend && ' mended' }} ${{ matrix.entries }}
     env:
       WHAT: ${{ matrix.what }}
+      MEND: ${{ matrix.mend }}
+      SIZE: ${{ matrix.entries }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,11 +38,11 @@ jobs:
           version: "0.13.7"
           enable-cache: false
       - run: halfb/wheel.sh "${WHAT#* }"
-      - run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${WHAT#* }/bin/python" halfb/rows.py "${WHAT% *}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/${WHAT#* }"
+      - run: ENTRIES="${SIZE% *}" CHARS="${SIZE#* }" PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/${WHAT#* }/bin/python" halfb/rows.py "${WHAT% *}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/${WHAT#* }"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rows-${{ matrix.what }}-${{ matrix.round }}
+          name: rows-${{ matrix.what }}-${{ matrix.round }}-${{ matrix.mend }}-${{ matrix.entries }}
           path: |
             ${{ runner.temp }}/work/out.json
             ${{ runner.temp }}/work/replay.jsonl

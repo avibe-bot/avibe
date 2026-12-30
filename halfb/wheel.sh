@@ -16,3 +16,6 @@ echo "$SUM  $(ls "$1"-wheel/*.whl)" | sha256sum -c -
 uv venv -q --python 3.12 "$RUNNER_TEMP/$1"
 uv pip install -q --python "$RUNNER_TEMP/$1/bin/python" "$1"-wheel/*.whl
 echo "$1: $("$RUNNER_TEMP/$1/bin/vibe" --version)"
+if [ "${MEND:-}" = 1 ]; then      # the one character of avibe-bot/avibe#7048, for a rehearsal on a wheel without it
+  F=$(find "$RUNNER_TEMP/$1" -path "*core/closing_slip.py"); [ "$(grep -c "= :turn AND session_id = :sid AND author" "$F")" = 1 ]; sed -i "s/= :turn AND session_id = :sid AND author/= :turn AND +session_id = :sid AND author/" "$F"; echo "MENDED: $(grep -c "+session_id = :sid AND author" "$F")"
+fi

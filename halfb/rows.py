@@ -1,7 +1,7 @@
 """Half B of avibe-bot/avibe#6972: a GPT answer that was cut goes on, on the installed service. What stands in the rows, on the page's
 own reading, in the inbox, in Activity and in the outbox.
 
-    python rows.py page|every|closed|matter|slips|concise|off|tools WORKDIR VENV
+    python rows.py page|every|closed|matter|slips|long|concise|off|tools WORKDIR VENV
 """
 import json
 from pathlib import Path
@@ -262,6 +262,95 @@ def matter(s):
     print("      page of the partner", [(r["author"], r["type"], (r.get("text") or "")[:50]) for r in s.page(room)], flush=True)
 
 
+PLAN = """SELECT content_json FROM messages WHERE %s = 'turn_x' AND %ssession_id = 'ses_x' AND author = 'agent' AND context_seq IS NOT NULL
+ AND (instr(content_json, 'doing') OR NOT instr(content_json, '"tool_call"')) ORDER BY context_seq"""
+
+
+def calm(s, seconds=180):
+    """Until the service has done whatever it does after its start."""
+    def used():
+        ids = subprocess.run(["pgrep", "-f", f"{s.venv}/"], capture_output=True, text=True).stdout.split()
+        out = subprocess.run(["ps", "-o", "cputimes=", "-p", ",".join(ids)], capture_output=True, text=True).stdout.split()
+        return sum(map(int, out))
+    end, last, still = time.time() + seconds, used(), 0
+    while time.time() < end and still < 4:
+        time.sleep(3)
+        now = used()
+        still, last = (still + 1 if now - last <= 1 else 0), now
+    return still >= 4
+
+
+def long(s):
+    """The reason for rc48: in a chat with some 60,000 entries, with the slip on, a message in the last second of a Turn and one right after its end."""
+    import os
+    entries, chars, rounds = int(os.environ.get("ENTRIES") or 60000), int(os.environ.get("CHARS") or 4000), 7
+    for switch in ("+every", "+slip"):
+        s.vibe("bot", "speaking", switch, "on")
+    room = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]["session_id"]
+    say = lambda words: ("call", f"vibe send @TO@ <<'MSG_END'\n{words}\nMSG_END")  # noqa: E731
+    slip = '{"doing": {"awnings": "the third one is being sewn, the frame is ready, the customer from the harbour comes on Friday at ten to look at it and brings the colours"}}'
+    tape.SCRIPT["M-FIRST"] = [("call", "date"), ("call", "ls"), ("call", "date +%Y"), ("call", "pwd"), say("It is begun."), ("text", slip)]
+    for n in range(rounds + 1):
+        tape.SCRIPT[f"M-L{n}"] = [say(f"Round {n}."), ("text", slip)]
+        tape.SCRIPT[f"M-A{n}"] = [say(f"Answer A{n}."), ("text", "{}")]
+        tape.SCRIPT[f"M-B{n}"] = [say(f"Answer B{n}."), ("text", "{}")]
+    s.say(room, "CASE-M-FIRST")
+    s.until(lambda: len(tape.SEEN) >= 6, 60, "the first Turn")
+    s.idle(room)
+    s.stop()
+    t0 = time.time()
+    print("      " + s.python(str(Path(__file__).parent / "grow.py"), room, str(entries), str(chars)).strip().replace("\n", "\n      "), flush=True)
+    print(f"      grown in {time.time() - t0:.0f} s", flush=True)
+    s.vibe("start")
+    s.until(lambda: s.api("version")["current"] and s.api("models/runtime/status")["runtime"]["status"].get("health") == "ok", 150, "the service answers again")
+    print("      calm:", calm(s), flush=True)
+    turn = s.python("from storage.models import MESSAGE_TURN_ID_SQL; print(MESSAGE_TURN_ID_SQL)").strip()
+    for name, plus in (("as it was", ""), ("repaired", "+")):
+        t0 = time.time()
+        list(s.rows(PLAN % (turn, plus)))
+        plan = [r["detail"] for r in s.rows("EXPLAIN QUERY PLAN " + PLAN % (turn, plus))]
+        ms = [s.rows((PLAN % (turn, plus)).replace("'ses_x'", "?"), room) and 0 or 0]
+        t0 = time.time()
+        s.rows((PLAN % (turn, plus)).replace("'ses_x'", "?"), room)
+        print(f"      the query {name}: {(time.time() - t0) * 1000:.0f} ms, {plan}", flush=True)
+    tape.PACE[0] = 0.1
+    took = {"A": [], "B": []}
+
+    def read(word, sent):
+        s.until(lambda: any(x["case"] == word for x in tape.SEEN), 90, f"{word} is read")
+        return round(next(x["t"] for x in tape.SEEN if x["case"] == word) - sent, 2)
+
+    for n in range(rounds + 1):  # the first round is not counted: it opens the chat
+        since = len(tape.SEEN)
+        s.say(room, f"CASE-M-L{n}")
+        s.until(lambda: len(tape.SEEN) >= since + 2, 90, f"round {n}: the slip begins")
+        begun, length = tape.SEEN[-1]["t"], (len(slip) // 9 + 8) * tape.PACE[0]
+        time.sleep(max(0, begun + length - 0.7 - time.time()))
+        whole = len(tape.WHOLE)
+        sent = time.time()
+        s.say(room, f"CASE-M-A{n}")
+        a = read(f"M-A{n}", sent)
+        left = round((tape.WHOLE[whole] if len(tape.WHOLE) > whole else time.time()) - sent, 2)
+        s.until(lambda: any(x["case"] == f"M-A{n}" and "2: text" in x["step"] for x in tape.SEEN), 90, f"round {n}: the last text of its Turn")
+        whole = len(tape.WHOLE)
+        s.until(lambda: len(tape.WHOLE) > whole, 30, "that text is out")
+        time.sleep(0.15)
+        sent = time.time()
+        s.say(room, f"CASE-M-B{n}")
+        b = read(f"M-B{n}", sent)
+        s.idle(room)
+        if n:
+            took["A"].append(a), took["B"].append(b)
+        print(f"READ {s.version} round {n}: in the last second {a} s (the slip had {left} s to go), right after the end {b} s" + ("" if n else "  not counted"), flush=True)
+    for key, name in (("A", "a message in the last second, while the slip is written"), ("B", "a message right after the end of a Turn")):
+        must(sum(x <= 2 for x in took[key]) == rounds, f"{name}: read within two seconds {sum(x <= 2 for x in took[key])} of {rounds}: {took[key]}")
+    texts = [r["text"] for r in s.page(room) if r["author"] == "agent"]
+    want = [w for n in range(rounds + 1) for w in (f"Round {n}.", f"Answer A{n}.", f"Answer B{n}.")]
+    must([t for t in texts if t in want] == want[-len([t for t in texts if t in want]):] and len(set(texts)) == len(texts), f"each was answered once, in order ({len(texts)} on the page)")
+    seen = json.dumps(s.page(room), ensure_ascii=False)
+    must(not SLIP.search(seen), "no slip on the page")
+
+
 def slips(s):
     """What Opus 5.6, GPT-6.3 and Gemini 4 Neon really wrote as their last messages (12-30, three Turns each, made-up shop): taken by the installed service."""
     for switch in ("+every", "+slip"):
@@ -494,6 +583,8 @@ def main():
             print("   ", s.vibe("bot", "speaking", "+every", "on").strip()[:200], flush=True)
             one(s, "SEND-ARGS")
             one(s, "SEND-DONE")
+        elif LANE == "long":
+            long(s)
         elif LANE == "slips":
             slips(s)
         elif LANE == "matter":

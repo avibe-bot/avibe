@@ -59,10 +59,12 @@ class Service:
             raise SystemExit(f"vibe {' '.join(words)}: {done.returncode}\n{done.stdout[-1500:]}\n{done.stderr[-1500:]}\n{self.tail()}")
         return done.stdout
 
-    def python(self, code):
-        done = subprocess.run([f"{self.venv}/bin/python", "-c", code], env=self.env(), cwd=self.work, capture_output=True, text=True, timeout=120)
+    def python(self, code, *words):
+        """A line of code, or a file of mine with its words, run by the service's own Python in its home."""
+        done = subprocess.run([f"{self.venv}/bin/python", *([code, *words] if words else ["-c", code])], env=self.env(), cwd=self.work, capture_output=True, text=True, timeout=900)
         if done.returncode:
-            raise SystemExit("python: " + done.stderr[-2500:])
+            raise SystemExit("python: " + done.stdout[-1500:] + done.stderr[-2500:])
+        return done.stdout
 
     def tail(self, lines=25):
         return "\n".join(line for path in sorted((self.home / "logs").glob("vibe_*.log")) for line in path.read_text(errors="replace").splitlines()[-lines:])

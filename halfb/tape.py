@@ -28,6 +28,7 @@ GO, HELD = threading.Event(), threading.Event()
 SEEN = []  # every request with tools: time, case, step, how the user side ends
 TOOLS = ["sh /tmp/probe6972/count.sh", "date +%Y", "sh /tmp/probe6972/count.sh"]
 _base = rp.plan
+WHOLE = []  # when an answer was out to its last piece
 BROKE = []  # when a connection was simply broken off, its last piece out
 BACKUP = []  # not empty: the first source breaks off every answer, the one on this port gives it whole
 _here, _post, _note = threading.local(), rp.Handler.do_POST, rp.Handler.note
@@ -36,6 +37,8 @@ _here, _post, _note = threading.local(), rp.Handler.do_POST, rp.Handler.note
 def _noted(handler, **facts):
     if facts.get("streamed") == "broken off":
         BROKE.append(time.time())
+    if facts.get("streamed") == "whole":
+        WHOLE.append(time.time())
     return _note(handler, **facts)
 
 
