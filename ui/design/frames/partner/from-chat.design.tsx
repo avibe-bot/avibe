@@ -5,6 +5,11 @@
 // partners); and back again (taken out of the partners it is the chat it was, where it was).
 // New here, and only here: the row in `useSessionActions`, `BecomePartnerDialog`, one sentence of
 // `RemoveBotDialog`, and their words (`bots.fromChat`, `bots.removeConfirm.bodyFromChat`).
+// Settled by Product (2026-12-30), for whoever builds it: every sentence stands as written here. The row
+// stands only in the chat's own ⋯, not in the menu of a row of the list. The partner's role starts as the
+// chat's title, and is the title again when it goes back. A chat hidden to the background may become one, and
+// becoming one brings it out. Going back, its Tasks and Watches go on, so the removal dialog does not count
+// them for such a partner; with its old Project gone it goes back to the topics that stand in no Project.
 import { BecomePartnerDialog, type BecomePartnerStage } from '@/components/workbench/bots/BecomePartnerDialog';
 import { RemoveBotDialog } from '@/components/workbench/bots/RemoveBotDialog';
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
@@ -257,6 +262,7 @@ const designFrames = frames([
   // 4 · Back again.
   leaving('back-ask', '4 · 桌面 · 移出伙伴前确认：它变回原来项目里的那个话题', { width: 1000, height: 560 }, designer, { topics: 2 }),
   leaving('back-ask-phone', '4 · 手机 · 同一句', PHONE, designer, { topics: 2 }),
+  leaving('back-ask-gone-phone', '4 · 手机 · 原来的项目已经不在了：它回到不在项目里的话题', PHONE, { ...designer, from_chat: { title: CHAT_TITLE, project_name: null } }, { topics: 2 }),
   leaving('back-ask-shipped', '对照 · 今天的确认（不是从话题变来的伙伴）：一字不动', { width: 1000, height: 560 }, cso, { topics: 3 }),
   onPhone('back-phone', '4 · 手机 · 移出之后：还是那个对话，标题和项目都回来了', chatOf('back', wentBack)),
   onDesk('back-desktop', '4 · 桌面 · 那一行回到「avibe」里', chatOf('back', wentBack)),

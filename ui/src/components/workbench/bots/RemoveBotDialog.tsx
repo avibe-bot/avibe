@@ -87,7 +87,8 @@ export const RemoveBotDialog: React.FC<{
       onOpenChange={onOpenChange}
       destructive
       title={t('bots.removeConfirm.title', { name })}
-      // SCRATCH (chat to partner): one that was a chat goes back to where that chat stood.
+      // SCRATCH (chat to partner): one that was a chat goes back to where that chat stood. Its Tasks and Watches
+      // go on there (Product, 2026-12-30), so the server's counts leave them out for such a partner.
       description={bot.from_chat
         ? bot.from_chat.project_name
           ? t('bots.removeConfirm.bodyFromChat', { project: bot.from_chat.project_name, title: bot.from_chat.title ?? '' })

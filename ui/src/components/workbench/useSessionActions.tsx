@@ -306,7 +306,8 @@ export const useSessionActions = ({
     });
     // SCRATCH (chat to partner): last of its group, after what the hand knows. Only who manages partners sees
     // it, on a chat of its own that is not a partner's. A chat another program runs, and a full list of
-    // partners, keep the row and say why not.
+    // partners, keep the row and say why not. A chat hidden to the background may become one, and comes out by it
+    // (Product, 2026-12-30).
     if (canManageBots && lifecycleWritable && !botSession && !partnerTopic) {
       const backend = target.agent_backend ?? 'vibey';
       const otherProgram = backend !== 'vibey';
