@@ -134,7 +134,7 @@ async def test_package_transition_is_owner_convergence_not_candidate_or_repair_r
     if change == "newer_missing":
         assert owner.journal.load()["active"] == candidate.document()
         assert owner.journal.load()["authorized_package"] == prior_package
-        assert not owner._ready
+        assert owner._ready and owner.predecessor == candidate.document()  # It serves until B_new is fetched.
     if change.startswith("newer_") and change != "newer_present":
         # Even here direct repair stages the exact C, never selects B_new.
         assert owner.stage_required()["generation"] == candidate.document()

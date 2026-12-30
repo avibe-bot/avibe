@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email.utils
 import inspect
 import json
@@ -123,6 +124,9 @@ from vibe.model_hub_runtime.supervisor import (
 
 _T = TypeVar("_T")
 _ENGINE_ROUTINE_DRAIN_SECONDS = 30.0
+# How long the engine of the Avibe before serves on for a moment in which nobody speaks. A drain refuses new
+# requests until the running ones have ended; after an update that would be every conversation of everybody.
+_ENGINE_QUIET_MOMENT_SECONDS = 240.0
 _ENGINE_WITHDRAWAL_DRAIN_SECONDS = 300.0
 
 # The subscription vendors the engine can start an OAuth flow for, and the three
@@ -1840,6 +1844,11 @@ class CLIProxyEngineAdapter:
                 self._reopen_routine_admission_if_ready()
                 raise
 
+    @property
+    def predecessor_serves(self) -> bool:
+        """Whether the engine of the Avibe before this one still answers, because this one's is not here yet."""
+        return self.lifecycle is not None and self.lifecycle.predecessor is not None
+
     def start_lifecycle_scheduler(self) -> None:
         if self.lifecycle is not None and self._lifecycle_task is None:
             self._lifecycle_task = asyncio.create_task(self._run_lifecycle_scheduler(), name="model-hub-engine-channel")
@@ -2080,6 +2089,9 @@ class CLIProxyEngineAdapter:
                     raise
             elif await run_owned_in_thread(self.lifecycle.package_transition_required):
                 generation = await run_owned_in_thread(self.lifecycle.stage_package_baseline)
+                if self.predecessor_serves:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._engine_admission.idle.wait(), _ENGINE_QUIET_MOMENT_SECONDS)
                 await self._select_staged(generation, reason="package")
             else:
                 await self._ensure_installed_lifecycle()
@@ -2390,6 +2402,10 @@ class CLIProxyEngineAdapter:
     ) -> EngineEnsureResult:
         if self.lifecycle is not None:
             await self.recover_lifecycle()
+            if self.predecessor_serves and not force:
+                # The engine of the Avibe before serves on. The scheduler fetches this one's beside it, and
+                # holds the lock below for as long as that takes.
+                return EngineEnsureResult(status=await self.status(), changed=False)
             async with self._engine_update_lock:
                 return await self._ensure_installed_lifecycle(
                     force=force, offline=offline, expected_target=expected_target, on_resolved=on_resolved,
