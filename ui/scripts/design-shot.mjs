@@ -421,6 +421,8 @@ async function aloudWalk() {
       rowNeeds: row.scrollWidth,
       rowHas: row.clientWidth,
       items: [...row.querySelectorAll('button')].map((each) => `${each.textContent} ${Math.round(each.getBoundingClientRect().width)}`),
+      form: row.getAttribute('data-bar-row'),
+      iconsShown: [...row.querySelectorAll('svg')].filter((each) => each.getClientRects().length).length,
       lastEndsAt: Math.round([...row.querySelectorAll('button')].pop().getBoundingClientRect().right),
     };
   });
@@ -535,7 +537,7 @@ async function aloudWalk() {
   });
   // How the row of five stands at other widths, and in English.
   seen.widths = {};
-  for (const [width, more] of [[320, ''], [360, ''], [375, ''], [390, ''], [430, ''], [375, '&lang=en'], [390, '&lang=en'], [430, '&lang=en']]) {
+  for (const [width, more] of [[320, ''], [360, ''], [375, ''], [390, ''], [430, ''], [320, '&lang=en'], [360, '&lang=en'], [375, '&lang=en'], [390, '&lang=en'], [430, '&lang=en'], [768, '&lang=en']]) {
     await part(`width ${width}${more}`, async () => {
       const page = await opened(phone, 'try-small', more);
       await page.setViewportSize({ width, height: 812 });

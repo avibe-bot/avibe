@@ -218,7 +218,15 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
 }) {
   const { t } = useTranslation();
   const bar = useRef<HTMLDivElement>(null);
+  const row = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = useState(false);
+  // SCRATCH (the read-aloud lab): a row whose items do not fit side by side keeps their words and drops the small
+  // icons, the whole row or none. Measured as it stands with them, once for each time the bar comes.
+  const [tight, setTight] = useState(false);
+  useLayoutEffect(() => {
+    const el = row.current;
+    if (el && !tight && el.scrollWidth > el.clientWidth) setTight(true);
+  });
   // SCRATCH (the read-aloud lab): a partner's words can be read aloud, where this Avibe can speak.
   const canSpeak = useAloudAvailable();
   const aloud = useAloud(message.id);
@@ -236,7 +244,7 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
     const room = window.innerHeight - el.offsetHeight - EDGE;
     el.style.top = `${lines.length && below <= room ? below : above >= EDGE ? above : Math.min(room, below)}px`;
     el.style.left = `${Math.max(EDGE, Math.min(window.innerWidth - el.offsetWidth - EDGE, end - el.offsetWidth / 2))}px`;
-  }, [bubble, words]);
+  }, [bubble, words, tight]);
   useEffect(() => {
     const press = (event: Event) => {
       if (event.target instanceof Node && bar.current?.contains(event.target)) return;
@@ -289,7 +297,7 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
           }}
         />
       ) : null}
-      {hasActionRow && <div className={onReact ? 'flex items-center overflow-x-auto border-t border-border' : 'flex items-center overflow-x-auto'}>
+      {hasActionRow && <div ref={row} data-bar-row={tight ? 'words' : 'full'} className={cn('flex items-center overflow-x-auto', onReact && 'border-t border-border', tight && '[&_svg]:hidden')}>
         {onQuote ? (
           <Button
             variant="ghost"
@@ -306,7 +314,8 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
         {hasCopy && (
           <>
             {onQuote ? <span className="h-5 w-px bg-border" /> : null}
-            <Button variant="ghost" className={item} onClick={() => void copyTextToClipboard(message.text ?? '').then(setCopied)}>
+            {/* Without its icon the word itself answers the tap. */}
+            <Button variant="ghost" className={cn(item, tight && copied && 'text-mint-ink')} onClick={() => void copyTextToClipboard(message.text ?? '').then(setCopied)}>
               {copied ? <Check className="size-3.5 text-mint-ink" /> : <Copy className="size-3.5 text-muted" />}
               {t('chat.selection.copy')}
             </Button>
