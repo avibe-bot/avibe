@@ -682,7 +682,8 @@ def test_a_wait_for_the_answer_to_its_own_letter_hears_what_is_true(h, how, why,
     ('ses2cy36p3y3m, first after the stable', 'first after the stable'), ('等 #<ses2cy36p3y3m> 回话（/36123）', '等 回话'), ('@<bot:product> decides', 'product decides'),
     ('S1 今晚：运维 /36097、QA /36123 均暂扣', 'S1 今晚：运维、QA 均暂扣'), ('等客户签字，12-31 07:00', '等客户签字，12-31 07:00'), ('the topography of 1234567 sessions, 3.8 GB, on/off', 'the topography of 1234567 sessions, 3.8 GB, on/off'),
     ('d5f682d6', ''), ('reported as sesqrvzyf36n7/36016; trial of 9ccdd47611 from 09:10', 'reported; trial from 09:10'), ('merged as d5f682d6, in rc45', 'merged, in rc45'),
-    ('dpl_64HiruK7EtmeZYnzccMYohc9oucP is live, rc45 run 52664499634 reported', 'is live, rc45 run reported'), ('read_only stays, and so does snake_case', 'read_only stays, and so does snake_case'),
+    ('dpl_64HiruK7EtmeZYnzccMYohc9oucP is live, rc45 run 52664499634 reported', 'is live, rc45 run reported'), ('max_tokens4096 and step_version2 stay', 'max_tokens4096 and step_version2 stay'),
+    ('打给客户 13800138000，今天下午', '打给客户 13800138000，今天下午'),
 ])
 def test_no_id_stands_on_a_page(written, read):
     """As they stood in the slips of 2026-12-30."""

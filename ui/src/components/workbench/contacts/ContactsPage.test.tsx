@@ -375,6 +375,27 @@ describe('ContactsPage', () => {
     expect(names()).toHaveLength(5);
   });
 
+  it('keeps a row open, and the focus in it, while another matter with new words passes it', () => {
+    const i18n = createI18n('zh');
+    const now = Date.now();
+    const card = (...matters: [string, string][]) => {
+      const model = resolvePartnerCardModel({
+        partner: { ...RELEASE_BOT, matters: matters.map(([name, line], n) => ({ name, line, set_at: new Date(now - n * 60_000).toISOString() })) },
+        card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t: i18n.t.bind(i18n), now,
+      });
+      return <I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} /></MemoryRouter></I18nextProvider>;
+    };
+    const { rerender } = render(card(['报价', '等回话'], ['发版', '在签名'], ['发版', '另一件同名的']));
+    const row = screen.getByRole('button', { name: /报价/ });
+    row.focus();
+    fireEvent.click(row);
+    rerender(card(['发版', '签好了'], ['报价', '等回话'], ['发版', '另一件同名的']));
+    expect(screen.getByRole('button', { name: /报价/ })).toBe(row);
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(row);
+    expect(screen.getAllByRole('button', { name: /发版/ })).toHaveLength(2);
+  });
+
   it('renders desktop two-column layout with partner lines, plain-text status, exact links, and standalone running sessions row', async () => {
     renderContacts({ initialEntries: ['/contacts/release'] });
 

@@ -139,12 +139,19 @@ function MattersList({ matters }: { matters: PartnerCardMattersModel }) {
     // The button that had the focus is gone.
     if (all) firstNew.current?.focus();
   }, [all]);
+  // By its name: with new words a matter moves to the top, and a row that is open stays open while others pass it.
+  const seen = new Map<string, number>();
+  const keyOf = (name: string) => {
+    const nth = seen.get(name) ?? 0;
+    seen.set(name, nth + 1);
+    return nth ? `${name}\n${nth}` : name;
+  };
   return (
     <div className="rounded-xl border border-edge bg-surface px-2 py-2 shadow-elevation-0">
       <ul className="flex flex-col gap-0.5">
         {matters.items.slice(0, all ? undefined : matters.shown).map((matter, index) => (
           <li
-            key={`${index}:${matter.name}`}
+            key={keyOf(matter.name)}
             data-partner-matter=""
             {...(index === matters.shown ? { ref: firstNew, tabIndex: -1, className: 'outline-none' } : {})}
           >
