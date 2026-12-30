@@ -127,17 +127,18 @@ class Service:
         self.ready()
 
     def ready(self):
-        """It answers and its engine is there; the installation of the engine is asked for again where one try has failed."""
-        def there():
-            self.api("version")
-            if self.api("models/runtime/status")["runtime"]["status"].get("health") == "ok":
-                return True
+        """It answers, and its engine is there or will be prepared by the next Turn: where two installations crossed at the start, the
+        product starts it on demand (once in 48 starts, 12-30 19:55; the next message was answered after 1.6 s). Said, not demanded."""
+        self.until(lambda: self.api("version")["current"], 240, "the service answers again")
+        end = time.monotonic() + 40
+        while time.monotonic() < end:
             try:
-                self.api("models/runtime/install", {})
-            except RuntimeError:
+                if self.api("models/runtime/status")["runtime"]["status"].get("health") == "ok":
+                    return
+            except (OSError, RuntimeError, ValueError, KeyError):
                 pass
-            time.sleep(3)
-        self.until(there, 240, "the service answers again")
+            time.sleep(1)
+        print("NOTE: the engine is not up by itself, the next Turn has to start it", flush=True)
 
     def stop(self):
         subprocess.run([f"{self.venv}/bin/vibe", "stop"], env=self.env(), capture_output=True, timeout=120)

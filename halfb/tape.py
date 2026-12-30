@@ -49,6 +49,7 @@ def _posted(handler):
 
 rp.Handler.note, rp.Handler.do_POST = _noted, _posted
 rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS|M-[A-Z0-9]+|W-[A-Z0-9]+)")
+MUTED, ENDS = set(), ["{}"]  # W-MUTE…: these end once with words nobody reads; ENDS: the last text where nothing is owed
 COUNTED = []  # how often each CASE-W-… stood in the memory, request by request
 SCRIPT = {}  # CASE-M-…: what the model answers after so many results: ("call", command) or ("text", words); written by rows.py
 rp.time = types.SimpleNamespace(sleep=lambda _: time.sleep(PACE[0]), strftime=time.strftime)
@@ -77,9 +78,12 @@ def answers_all(items):
     for name, to in met.items():
         if "BUSY" in name and f"begun-{name}" not in calls:
             return name, f"{name}: the long command", ("call", f"echo begun-{name} >> /tmp/probe6972/busy.txt; sleep 30; echo over"), "whole", count
+        if "MUTE" in name and name not in MUTED:
+            MUTED.add(name)
+            return name, f"{name}: ends without sending", ("text", f"MUTED-{name}: the answer, but nobody reads it here."), "whole", count
         if f"DONE-{name}" not in calls:
             return name, f"{name}: the answer", ("call", f"vibe send {to} <<'MSG_END'\nDONE-{name}\nMSG_END"), "whole", count
-    return list(met)[-1], "nothing is owed", ("text", "{}"), "whole", count
+    return list(met)[-1], "nothing is owed", ("text", ENDS[0]), "whole", count
 
 
 def plan(body):

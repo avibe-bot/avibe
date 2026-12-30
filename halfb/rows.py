@@ -373,6 +373,97 @@ def waiting(s):
     must(not [w for w in SECRET if w in seen], "no hidden line and no raw error is shown")
 
 
+def last(s):
+    """Row 3c of 3.3.0rc2 (gate deputy; #7134): a word of his in the last moment of a Turn, speaking on as on his Mac. Three while the last
+    text is still written, three right after its last byte, five while the closing check runs, of these one with a restart behind it and
+    one with the service killed. MUTE: that Turn had told him nothing yet, so the check has a line ready. Each is answered once, none shown twice."""
+    for switch in ("+every", "+slip"):
+        s.vibe("bot", "speaking", switch, "on")
+    room = s.api("bots", {"display_name": "Shop", "handle": "shop", "role": "Runs the shop", "model": tape.MODEL})["bot"]["session_id"]
+    delay, log = Path("/tmp/probe6972/closing.delay"), Path("/tmp/probe6972/closing.log")
+    slip = '{"doing": {"awnings": "the third one is being sewn, the frame is ready, the customer from the harbour comes on Friday at ten to look at it"}}'
+    page = lambda: s.page(room)  # noqa: E731
+    told = lambda: [r["text"] for r in page() if r["author"] != "user" and (r.get("text") or "").strip()]  # noqa: E731
+
+    def service():
+        mine = {str(os.getpid()), str(os.getppid())}
+        return {each for each in subprocess.run(["pgrep", "-f", f"{s.venv}/"], capture_output=True, text=True).stdout.split() if each not in mine}
+
+    def tight(test, seconds, what):
+        end = time.time() + seconds
+        while not (value := test()):
+            if time.time() > end:
+                raise SystemExit(f"not within {seconds} s: {what}")
+            time.sleep(0.005)
+        return value
+
+    def marks(word):
+        lines = [x.split(" ", 1) for x in log.read_text().splitlines()] if log.exists() else []
+        return [(float(t), what) for t, what in lines if what.startswith(word)]
+
+    plan = [("A1", "text", 0.7), ("A2", "text", 0.4), ("A3", "text", 0.2), ("A4", "end", 0), ("A5", "end", 0.03), ("A6", "end", 0.1),
+            ("A7", "after", None), ("MUTE8", "before", None), ("MUTE9", "after", None), ("MUTE10", "after", "restart"), ("MUTE11", "after", "kill")]
+    tape.ENDS[0] = slip
+    for n, (first, kind, extra) in enumerate(plan, 1):
+        first, word, since = f"W-{first}", f"W-X{n}", len(tape.SEEN)
+        name = f"{n} {first} {kind}" + (f", then {extra}" if isinstance(extra, str) else f" {extra} s" if extra is not None else "")
+        log.unlink(missing_ok=True)
+        if kind in ("before", "after"):
+            delay.write_text(f"{kind} 2.5")
+        begun = s.rows("SELECT count(*) AS n FROM session_turns WHERE session_id=?", room)[0]["n"]
+        tape.PACE[0] = 0.1 if kind == "text" else 0.02
+        s.say(room, f"CASE-{first} question {n}, please.")
+        if kind in ("text", "end"):
+            tight(lambda: any("nothing is owed" in x["step"] for x in tape.SEEN[since:]), 60, f"{name}: the last text begins")
+            whole, t0 = len(tape.WHOLE), next(x["t"] for x in tape.SEEN[since:] if "nothing is owed" in x["step"])
+            if kind == "text":
+                time.sleep(max(0, t0 + (len(slip) // 9 + 8) * tape.PACE[0] - extra - time.time()))
+                must(len(tape.WHOLE) == whole, f"{name}: its last text is still being written")
+            else:
+                tight(lambda: len(tape.WHOLE) > whole, 30, f"{name}: the last byte is out")
+                time.sleep(extra)
+        else:
+            tight(lambda: marks("open"), 60, f"{name}: the closing check runs")
+        sent = time.time()
+        s.say(room, f"CASE-{word} and one more thing, number {n}.")
+        there = time.time()
+        if kind in ("before", "after") and not extra:
+            tight(lambda: marks("shut"), 30, f"{name}: the check ends")
+            must(marks("open")[0][0] < sent and there < marks("shut")[0][0], f"{name}: the word was taken in while the check ran ({marks('shut')[0][1]}, {marks('shut')[0][0] - there:.1f} s left)")
+        delay.unlink(missing_ok=True)
+        if isinstance(extra, str):
+            must(not marks("shut"), f"{name}: the service goes down while the check runs")
+            old = service()
+            if extra == "restart":
+                s.vibe("restart")
+            else:
+                subprocess.run(["kill", "-KILL", *old])
+                s.until(lambda: not service(), 30, f"{name}: nothing runs")
+                s.vibe("start")
+            s.until(lambda: not old & service(), 90, f"{name}: every process is a new one")
+            s.ready()
+        both = [f"DONE-{first}", f"DONE-{word}"]
+        s.until(lambda: all(any(w in t.split() for t in told()) for w in both), 180, f"{name}: both are answered {[t[:40] for t in told()][-4:]}")
+        s.idle(room, 120)
+        time.sleep(3)
+        P, T, held = page(), told(), next((c for c in reversed(tape.COUNTED) if word in c), {})
+        must([sum(w in t.split() for t in T) for w in both] == [1, 1], f"{name}: each is answered once {[sum(w in t.split() for t in T) for w in both]}")
+        his = [r["text"] for r in P if r["author"] == "user"]
+        must([sum(f"CASE-{w} " in t for t in his) for w in (first, word)] == [1, 1], f"{name}: each of his two stands once on the page")
+        must([held.get(w) for w in (first, word)] == [1, 1], f"{name}: each stands once in the memory {[held.get(w) for w in (first, word)]}")
+        must(not [t for t in T if "MUTED-" in t], f"{name}: what it wrote for nobody is not shown beside the answer")
+        turns = s.rows("SELECT count(*) AS n FROM session_turns WHERE session_id=?", room)[0]["n"] - begun
+        print(f"      {turns} Turn(s); steps {steps(since)}", flush=True)
+    must({r["state"] for r in s.rows("SELECT state FROM message_deliveries WHERE session_id=?", room)} == {"accepted"}, "nothing is left waiting")
+    had = len(told()), len(tape.SEEN)
+    s.again()
+    time.sleep(20)
+    must((len(told()), len(tape.SEEN)) == had, f"one more restart: nothing is told or asked again {had} {(len(told()), len(tape.SEEN))}")
+    L = looks(s, room)
+    seen = json.dumps([L["page"], L["activity"], L["details"], L["inbox"]], ensure_ascii=False)
+    must(not SLIP.search(seen) and not [w for w in (*SECRET, "nobody reads the final message") if w in seen], "no slip, no line of the machinery and no raw error is shown")
+
+
 def starts(s):
     """Twelve starts of an installed service, nobody asks for its engine: is it up by itself, and if not (two installations crossed, seen
     on 3.3.0rc1 and rc49, 12-30), what does the next message of a person get, and how long after?"""
@@ -675,6 +766,37 @@ def slack(s):
         out.append(dict(name=case, calls=mine, rows=rows))
 
 
+SLOW = '''
+import sys, threading, time
+def _slow():
+    here = "/tmp/probe6972/"
+    while True:
+        owner = getattr(sys.modules.get("modules.agents.vibey.agent"), "VibeyAgent", None)
+        if owner is not None and hasattr(owner, "_bring_back"):
+            break
+        time.sleep(0.05)
+    real = owner._bring_back
+    def _bring_back(self, run, message):
+        "the product's own closing check, untouched; only its end or its beginning is held for some seconds, where a file says so"
+        try:
+            when, seconds = open(here + "closing.delay").read().split()
+        except (OSError, ValueError):
+            return real(self, run, message)
+        note = lambda what: open(here + "closing.log", "a").write(f"{time.time()} {what}\\n")
+        if when == "before":
+            note("open")
+            time.sleep(float(seconds))
+        line = real(self, run, message)
+        if when == "after":
+            note("open")
+            time.sleep(float(seconds))
+        note("shut " + ("with a line" if line else "without a line"))
+        return line
+    owner._bring_back = _bring_back
+threading.Thread(target=_slow, daemon=True).start()
+'''
+
+
 HOOK = '''
 import os
 if os.environ.get("HALFB_SQL"):
@@ -726,6 +848,10 @@ def main():
         import slackd
         slackd.redirect(VENV)
         slackd.serve()
+    if LANE == "last":
+        site = next(Path(VENV).glob("lib/python3*/site-packages"))
+        (site / "halfb_slow.py").write_text(SLOW)
+        (site / "halfb_slow.pth").write_text("import halfb_slow\n")
     if LANE == "tools" or os.environ.get("SQLLOG"):
         site = next(Path(VENV).glob("lib/python3*/site-packages"))
         (site / "halfb_sql.py").write_text(HOOK)
@@ -748,6 +874,8 @@ def main():
             slips(s)
         elif LANE == "matter":
             matter(s)
+        elif LANE == "last":
+            last(s)
         elif LANE == "starts":
             starts(s)
         elif LANE == "waiting":
