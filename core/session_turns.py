@@ -832,6 +832,8 @@ class TurnSubmissionResult:
     target_was_busy: bool = False
     delivery_status: str | None = None
     delivery_owner_transferred: bool = False
+    delivery_state: str | None = field(default=None, compare=False)
+    message_id: str | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -14733,11 +14735,15 @@ class SessionTurnManager:
             from core.inbox_events import bus
 
             bus.publish("queue.updated", {"session_id": session_id})
+        # A named wake can only attest to its own receipt, not a different FIFO head.
+        same_input = delivery_id is None or result.delivery_id == delivery_id
         return TurnSubmissionResult(
             route="enqueued" if enqueued else "ran",
             queue_persisted=True,
             target_was_busy=busy,
             delivery_status=result.state if delivery_intent == "replace" else None,
+            delivery_state=result.state if same_input else None,
+            message_id=result.message_id if same_input else None,
         )
 
     def browser_receiving_turn_live(self, session_id: str, turn_id: str) -> bool:

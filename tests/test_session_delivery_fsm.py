@@ -5854,6 +5854,7 @@ def test_scheduled_submit_preserves_trigger_provenance_after_prewrite_failure(
 
     assert result.route == "enqueued"
     assert result.queue_persisted is True
+    assert result.delivery_state == "queued" and result.message_id is None
     assert starts == []
     rows = _rows(engine)
     assert len(rows) == 1
