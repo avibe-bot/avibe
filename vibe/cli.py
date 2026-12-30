@@ -14632,7 +14632,7 @@ def _remote_disabled_lines() -> tuple[str, ...]:
 def _print_remote_pair_failure(result: dict) -> None:
     error_code = str(result.get("error") or "unknown_error")
     if error_code in {"invalid_pairing_key", "pairing_key_expired", "pairing_key_used"}:
-        print("Pairing key is invalid or expired.", file=sys.stderr)
+        print("This pairing key is not valid any more: it was used or replaced, or it has expired.", file=sys.stderr)
         print("Bind this computer by signing in instead, without a key:", file=sys.stderr)
         print("  vibe remote login", file=sys.stderr)
         return
@@ -15048,12 +15048,15 @@ def cmd_remote_stop(args):
     from vibe import remote_access, remote_login_agent
 
     # The person's word, not that of whatever Avibe started: that has no say over a link.
-    if not remote_login_agent._inside_avibe():
-        remote_login_agent.still_runs()
+    unsettled = not remote_login_agent._inside_avibe() and remote_login_agent.still_runs()
     result = remote_access.stop()
+    if unsettled:  # What still runs may bind this computer and turn it on after us: not a finished stop.
+        print(remote_login_agent.TEXT["stop_again"], file=sys.stderr)
+        if result.get("ok"):
+            result = {**result, "ok": False, "error": "sign_in_link_waiting"}
     if getattr(args, "json", False):
         _print_cli_payload("remote_stop", **result)
-    else:
+    elif result.get("error") != "sign_in_link_waiting":  # That one is said above.
         if result.get("ok"):
             print("Remote access tunnel stopped." if result.get("stopped") else "Remote access tunnel is already stopped.")
         else:

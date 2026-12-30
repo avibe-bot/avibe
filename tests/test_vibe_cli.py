@@ -5539,7 +5539,7 @@ def test_cmd_remote_pair_maps_invalid_key_to_user_action(monkeypatch, capsys):
 
     assert result == 1
     error_output = capsys.readouterr().err
-    assert "Pairing key is invalid or expired." in error_output
+    assert "it was used or replaced, or it has expired" in error_output
     assert "vibe remote login" in error_output
 
 

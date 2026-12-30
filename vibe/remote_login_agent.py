@@ -69,6 +69,10 @@ TEXT = {
         "not answer. This computer may still be bound. To hear how it ended:\n"
         "  vibe remote login --wait"
     ),
+    "stop_again": (
+        "If it is bound, remote access comes on again. Once the link has ended, stop it again:\n"
+        "  vibe remote stop"
+    ),
     "too_late": (
         "Too late to cancel: this computer was bound just before. Tell the user. If he does not\n"
         "want that, he can undo it in Devices, under Connection, or by hand in a terminal on this\n"

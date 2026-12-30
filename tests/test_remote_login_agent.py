@@ -300,6 +300,18 @@ def test_nothing_goes_on_beside_a_link_that_has_not_ended(bound_terminal, monkey
     assert "vibe remote login --wait" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+def test_a_stop_that_the_link_may_undo_is_not_called_done(claim_peer, monkeypatch, capsys, as_json):
+    stopped = []
+    monkeypatch.setattr(agent, "end_waiting", lambda: False)
+    monkeypatch.setattr(remote_access, "stop", lambda: stopped.append(1) or {"ok": True, "stopped": True})
+
+    assert cli.cmd_remote_stop(SimpleNamespace(json=as_json)) == 1 and stopped == [1]
+    said = capsys.readouterr()
+    assert "vibe remote stop" in said.err and "Remote access" not in said.out and "failed" not in said.err
+    assert not as_json or json.loads(said.out)["error"] == "sign_in_link_waiting"
+
+
 def test_a_person_is_not_led_into_a_second_link_while_the_first_still_runs(terminal, monkeypatch, capsys):
     monkeypatch.setattr(agent, "end_waiting", lambda: False)
     monkeypatch.setattr(personal_claims, "run_link", lambda **_: pytest.fail("a second link was asked for"))
