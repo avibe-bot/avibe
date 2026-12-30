@@ -897,6 +897,8 @@ _NAMED = 'Model "upstream-first" is not supported by any configured account in t
     (404, "invalid_request_error", None, _NAMED, True), (400, "not_found_error", None, _NAMED, True),
     (400, "invalid_request_error", None, "The model `upstream-first` does not exist or you do not have access to it.", True),
     (400, None, "400", "upstream-first is not a valid model ID", True), (400, None, "1500", "Invalid model: upstream-first", True),
+    (404, "resource_not_found_error", None, "Not found the model upstream-first or Permission denied", True),
+    (400, None, None, "No available channel for model upstream-first under group default (distributor)", True),
     (400, None, None, "The 'upstream-first' model is not supported when using Codex with a ChatGPT account.", True),
     (400, "invalid_request_error", "invalid_request_error", "Model Not Exist", True),
     (400, None, "20012", "Model does not exist. Please check it carefully.", True), (400, None, "1211", "模型不存在，请检查模型代码。", True),
@@ -908,6 +910,13 @@ _NAMED = 'Model "upstream-first" is not supported by any configured account in t
     (400, "invalid_request_error", None, "Model upstream-first does not support images", False),
     (400, "invalid_request_error", None, "The model upstream-first does not support reasoning effort 'xhigh'", False),
     (400, "invalid_request_error", None, "max_tokens is too large for upstream-first: 200000", False),
+    (400, "invalid_request_error", None, "Invalid model upstream-first parameter: reasoning.effort", False),
+    (404, None, "404", "No endpoints found for upstream-first that support tool use.", False),
+    (404, None, "404", "No endpoints found for upstream-first matching your data policy (Zero Data Retention).", False),
+    # A longer name, a version or a variant of it.
+    (400, None, "400", "Unknown model: upstream-first.2", False), (404, None, "404", "No endpoints found for upstream-first:free.", False),
+    # A telling code beside the words of a missing model.
+    (400, "invalid_request_error", "context_length_exceeded", "Model Not Exist", False),
     # The person's own words, quoted back.
     (400, "invalid_request_error", None, "Your input was flagged: 'Unknown model upstream-first'", False),
     (400, "invalid_request_error", None, "messages.0: unexpected text \"Model upstream-first does not exist\"", False),

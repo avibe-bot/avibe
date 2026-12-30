@@ -102,9 +102,10 @@ _NOT_FOUND_KIND = re.compile(r"(?:resource[_ -]?)?not[_ -]?found(?:[_ -]?error)?
 # about the requested model (``\0``, its quotes taken off) that open the answer: neither a word such as "unsupported"
 # near its name nor the person's own text, which a provider may quote further on.
 _MODEL_MISSING_WORDS = re.compile(
-    r"(?:(?:the )?(?:requested )?model:? |the )?\0(?: model)? (?:is |was )?(?:not found|not exist|does not exist|not a valid model|"
-    r"cannot be resolved|not supported (?:by any configured account|when using codex with a chatgpt account))\b"
-    r"|(?:(?:no such|unknown|invalid|not found the|no available (?:channel|account)s? for) model:?|no endpoints found for) \0(?![\w-])"
+    r"(?:(?:the )?(?:requested )?model:? |the )?\0(?: model)? (?:is |was )?(?:(?:not found|not exist|does not exist|cannot be resolved|"
+    r"not supported (?:by any configured account|when using codex with a chatgpt account))\b|not a valid model(?: id)?\W*$)"
+    r"|(?:no such|unknown|invalid|not found the|no available (?:channel|account)s? for) model:? \0(?:\W*$|[.,;(]| (?:or|under) )"
+    r"|no endpoints found for \0\W*$"  # Not "... that support tool use": there the model is served.
 )
 # The whole answer of DeepSeek and Alibaba, SiliconFlow and Zhipu, which do not repeat the name.
 _MODEL_MISSING_ANSWER = re.compile(
@@ -306,16 +307,17 @@ def names_model_refusal(outcome: RawCallOutcome) -> bool:
 def _words_say_the_model_is_missing(outcome: RawCallOutcome) -> bool:
     """Whether a request error states in words that this very model is not served, and no code of it says otherwise."""
 
-    if outcome.http_status not in (400, 404, 422):
+    if outcome.http_status not in (400, 404, 422) or not all(
+        code in ("invalid_request_error", "invalidparameter") or code.isdigit() or _NOT_FOUND_KIND.fullmatch(code)
+        for code in machine_error_codes(outcome)
+    ):
         return False
-    said = " ".join(re.sub("[\"'`“”‘’]", "", outcome.upstream_detail or "").casefold().split())
+    said = " ".join(re.sub("[\"'`“”‘’\0]", "", outcome.upstream_detail or "").casefold().split())
     if _MODEL_MISSING_ANSWER.fullmatch(said):
         return True
     model = re.escape((outcome.model_id or "").casefold())
-    return bool(model) and all(
-        code == "invalid_request_error" or code.isdigit() or _NOT_FOUND_KIND.fullmatch(code)
-        for code in machine_error_codes(outcome)
-    ) and bool(_MODEL_MISSING_WORDS.match(re.sub(rf"(?<![\w./-]){model}(?![\w/-])", "\0", said)))
+    # The name as a whole: not the "gpt-5" in "gpt-5.2", nor the free variant "...:free" of it.
+    return bool(model) and bool(_MODEL_MISSING_WORDS.match(re.sub(rf"(?<![\w./:-]){model}(?![\w/:-]|\.\w)", "\0", said)))
 
 
 def _model_is_what_was_not_found(outcome: RawCallOutcome) -> bool:
