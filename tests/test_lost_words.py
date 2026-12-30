@@ -56,6 +56,8 @@ async def test_after_a_wait_for_the_quota(talk, here, told):  # noqa: F811
         assert quota.pending(conn, PERSON)
     _, later = await _accept(gate, PERSON)
     assert later != turn and _comes_back(engine, later) == (None if told else _his_address(owner, here))
+    with engine.connect() as conn:  # What stands there of the failure is no answer.
+        assert closing_slip.lost(conn, later, 0)[0] is not told
     # And whoever else spoke in the first one is still behind what the later one writes down for itself (``storage.matters``).
     said = {'platform_specific': {'im_origin': {'role': 'member'}}}
     with engine.begin() as conn:
@@ -83,6 +85,8 @@ async def test_after_he_pressed_retry(talk, here, told):  # noqa: F811
     assert pressed.status_code in (200, 202), pressed.get_json()
     again = await begin(engine, wakes[-1], 'turn_again')
     assert _comes_back(engine, again) == (None if told else _his_address(owner, here))
+    with engine.connect() as conn:  # The notice that it failed is no answer.
+        assert closing_slip.lost(conn, again, 0)[0] is not told
 
 
 async def test_what_was_said_before_his_last_words_does_not_answer_them(talk, here):  # noqa: F811
@@ -184,29 +188,69 @@ async def test_a_mail_on_its_card_is_told(talk, here, asked, mail, length, comes
 
 
 @pytest.mark.parametrize('sees, comes', [
-    ('nothing', True), ('an emoji', False), ('a card', False), ('a card of before', True), ('a card elsewhere', True), ('its own step', True),
-    ('his to-do struck with a word', False), ('one he struck himself', True), ('one of somebody else', True), ('a mail', False)])
-async def test_an_end_without_words_is_asked_about_where_he_sees_nothing(talk, here, vibe, sees, comes):  # noqa: F811
+    ('nothing', True), ('an emoji', False), ('a mail', False), ('a card of the Vault', False), ('a card of before', True), ('a card of somebody else', True),
+    ('a card he has decided', True), ('that it failed', True), ('his to-do struck with a word', False), ('one he struck himself', True), ('one struck of another Session', True)])
+async def test_an_end_without_words_is_asked_about_where_he_sees_nothing(talk, here, sees, comes):  # noqa: F811
     """Product, 2026-12-30: told means anything he can see. He may have asked a question: there are no words that could say more."""
     from storage import message_todos, messages_service
 
     engine, owner, wakes = talk
     turn, his = await _asked(engine, owner, wakes, here, 'May I?')
-    if sees == 'an emoji':
-        with run_update_event_transaction(engine) as conn:
-            message_reactions.write(conn, here, his['id'], message_reactions.AGENT, {'emoji': '👍'}, '2026-12-30T00:00:00Z')
-    elif 'mail' in sees:
-        _writes_a_mail(engine, here)
-    elif 'card' in sees or 'step' in sees:
-        with run_update_event_transaction(engine) as conn:
-            row = messages_service.append(conn, scope_id=None, session_id=create(owner) if 'elsewhere' in sees else here, platform='avibe', author='system', message_type='assistant' if 'step' in sees else 'notify', text='A card')
-            conn.exec_driver_sql('UPDATE messages SET created_at=? WHERE id=?', ('2020-01-01T00:00:00Z' if 'before' in sees else '9999-12-27T00:00:00Z', row['id']))
-    elif sees != 'nothing':
-        with run_update_event_transaction(engine) as conn:
-            message_todos.put(conn, 'sesk8m4q2p7x' if 'else' in sees else here, 'msg_todo', 0, by=message_reactions.AGENT, line='choose')
+    with run_update_event_transaction(engine) as conn:
+        if sees == 'an emoji':
+            message_reactions.write(conn, here, his['id'], message_reactions.AGENT, {'emoji': '👍', 'at': '2026-12-30T00:00:00Z'}, '2026-12-30T00:00:00Z')
+        elif 'card' in sees:
+            conn.exec_driver_sql("INSERT INTO vault_requests (id, request_type, requester, status, created_at) VALUES ('vrq', 'access', ?, ?, ?)", (
+                json.dumps({'session_id': 'sesk8m4q2p7x' if 'somebody' in sees else PERSON}), 'denied' if 'decided' in sees else 'pending',
+                '2020-01-01T00:00:00Z' if 'before' in sees else '9999-12-27T00:00:00Z'))
+        elif sees == 'that it failed':
+            row = messages_service.append(conn, scope_id=None, session_id=here, platform='avibe', author='agent', message_type='notify', text='Failed', metadata={'event': 'backend_failure'})
+            conn.exec_driver_sql("UPDATE messages SET created_at = '9999-12-27T00:00:00Z' WHERE id = ?", (row['id'],))
+        elif 'struck' in sees:
+            message_todos.put(conn, 'sesk8m4q2p7x' if 'another' in sees else here, 'msg_todo', 0, by=message_reactions.AGENT, line='choose')
             who = 'owner' if 'himself' in sees else message_reactions.AGENT
             assert message_todos.strike(conn, 'msg_todo', 0, by=who, why=None if who == 'owner' else 'Done, all nine.')
+    if sees == 'a mail':
+        _writes_a_mail(engine, here)
     assert _comes_back(engine, turn, 0) == (_his_address(owner, here) if comes else None)
+
+
+@pytest.mark.parametrize('put, comes', [('2020-01-01T00:00:00Z', True), ('9999-12-27T00:00:00Z', False)], ids=['before his second one', 'since'])
+async def test_an_emoji_on_another_message_of_the_turn_counts_since_his_last_words(talk, here, put, comes):  # noqa: F811
+    engine, owner, wakes = talk
+    turn, his = await _asked(engine, owner, wakes, here, 'Thanks')
+    _say(owner, here, 'And how is Pip?', 'second')
+    await hear(engine, turn, wakes[-1])
+    with run_update_event_transaction(engine) as conn:
+        message_reactions.write(conn, here, his['id'], message_reactions.AGENT, {'emoji': '👍', 'at': put}, put)
+    assert (_comes_back(engine, turn, 0) is not None) is comes
+
+
+async def test_what_he_does_not_have_to_be_told_in_a_group(talk, monkeypatch):  # noqa: F811
+    """"Max, shall we have lunch?" is heard there too. Words that are lost come back as ever."""
+    engine, owner, wakes = talk
+    turn, _ = await _asked(engine, owner, wakes, PERSON, 'Max, shall we have lunch?')
+    heard = closing_slip._heard_last
+    monkeypatch.setattr(closing_slip, '_heard_last', lambda *a: {**heard(*a), 'im_room': 'telegram::channel::-100123', 'im_number': 5})
+    with engine.connect() as conn:
+        assert not closing_slip.lost(conn, turn, 0)[0] and closing_slip.lost(conn, turn, 40)[0]
+
+
+@pytest.mark.parametrize('card', [False, True])
+async def test_a_comment_on_a_page_without_words_of_his(talk, monkeypatch, card):  # noqa: F811
+    engine, owner, wakes = talk
+    turn, _ = await _asked(engine, owner, wakes, PERSON, 'This line is wrong')
+    monkeypatch.setattr(closing_slip, '_heard_last', lambda *a: None)
+    with run_update_event_transaction(engine) as conn:
+        if card:
+            conn.exec_driver_sql("INSERT INTO vault_requests (id, request_type, requester, status, created_at) VALUES ('vrq', 'access', ?, 'pending', '9999-12-27T00:00:00Z')", (json.dumps({'session_id': PERSON}),))
+        assert closing_slip.lost(conn, turn, 0)[0] is not card
+
+
+async def test_the_look_for_what_he_sees_goes_by_the_index(talk):  # noqa: F811
+    with talk[0].connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + closing_slip.WAITS_OR_STRUCK, dict(since='2026', sid='s', rooms='[]'))]
+    assert any('ix_vault_requests_status_created (status=? AND created_at>?)' in step for step in plan) and any('ix_todos_struck (struck_at>?)' in step for step in plan), plan
 
 
 async def test_the_look_for_the_card_goes_by_the_partners_mails_since_then(talk):  # noqa: F811

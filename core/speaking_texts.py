@@ -96,10 +96,10 @@ T03_TOPICS_SECTION = (
 
 #: The one line for an end that told a person who asked nothing, with words in the final message or without (``core.closing_slip``).
 #: Codex took "without any tools" for a ban on speaking too, and stayed silent 5 of 5 times, once behind the line of before (2026-12-30).
-UNHEARD_LINE = "[The user has been told nothing: nobody reads the final message. Say it with {command}; that is no tool use. If there is nothing to say, end again.]"
+UNHEARD_LINE = "[The user has been told nothing since their last message: nobody reads the final message. Say it with {command}; that is no tool use. If there is nothing to say, end again.]"
 #: The same where only an administrator asked, in a room of a chat app: that is not always the user, and others may read it.
-UNHEARD_IN_A_ROOM = ("[You have told nobody anything: nobody reads the final message. To say it where you were asked, for everyone there to read: {command}; "
-                     "that is no tool use. If there is nothing to say, end again.]")
+UNHEARD_IN_A_ROOM = ("[You have said nothing since in the room where you were asked: nobody reads the final message. To say it there, for everyone in it to read: "
+                     "{command}; that is no tool use. If there is nothing to say, end again.]")
 
 #: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
 #: the memory, and the next Turn is the other way.

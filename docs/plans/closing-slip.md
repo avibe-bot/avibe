@@ -40,14 +40,16 @@ step. The empty slip and an empty text are not told.
 ## Words that reached nobody
 
 Where a person asked and was told nothing, the Session is asked about it once, as an input of the same Turn: `[The user has
-been told nothing: nobody reads the final message. Say it with vibe send ADDRESS; that is no tool use. If there is nothing to
-say, end again.]` What counts is what was accepted, not what was tried. ADDRESS is where the person of this Turn spoke last,
+been told nothing since their last message: nobody reads the final message. Say it with vibe send ADDRESS; that is no tool
+use. If there is nothing to say, end again.]` What counts is what was accepted, not what was tried. ADDRESS is where the person of this Turn spoke last,
 also in a room of a chat app.
 
 It does not matter whether the last text has words. "Without running any tools" was obeyed by Codex with a bare slip, and
 he was told nothing (2026-12-30; before that only words came back). An end without words is left alone where he sees something
-since his last words: an emoji of the Session on them, a card or a notice in that room, a to-do struck with a reason. Without
-the slip an end without words says that there is nothing to say.
+since his last words: an emoji of the Session, a card of the Vault or with a mail that waits for him, a to-do struck with a
+reason. A notice is none of these: nearly all of them say that something failed. It is left alone in a group of a chat app
+too, where the Session may leave anybody without an answer. Without the slip an end without words says that there is nothing
+to say.
 
 For a program other than Vibey the line is its next input, and begins a Turn of its own at once.
 

@@ -393,10 +393,14 @@ def _open_question(conn: Connection, turn_id: str) -> tuple[list[str], Mapping[s
 def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
     """Whether the last words of this Turn, so many characters, are lost on a person who waits for them; and what he said last.
 
-    An emoji on what he said, or a mail on its card, is an answer where it says as much as they do (``_he_sees_it``)."""
+    An emoji on what he said, or a mail on its card, is an answer where it says as much as they do (``_he_sees_it``). Without
+    words (0) it is about him alone: he waits and sees nothing. In a group of a chat app the Agent may leave anybody without an
+    answer, an administrator too."""
     turns, heard = _open_question(conn, turn_id)
     if not turns or not reached_nobody(conn, *turns, app_room=heard and heard["im_room"], since=heard and heard["heard_at"]):
         return False, heard
+    if type(length) is int and length == 0:
+        return not (heard and heard["im_room"]) and not _he_sees_something(conn, turns[-1], heard), heard
     return not (heard and _he_sees_it(conn, turns[-1], heard, length)), heard
 
 
@@ -553,10 +557,35 @@ MAIL_ON_A_CARD = (
     "  AND w.kind = 'send_ask' AND w.slot = l.id AND json_extract(w.payload_json, '$.topic') IS :room)) LIMIT 1")
 
 
-#: Without a word: a card or a notice in the room since then, or a to-do of his that the Session struck with a reason.
-SOMETHING_NEW = (
-    "SELECT 1 FROM json_each(:types) t CROSS JOIN messages m ON m.session_id = :room AND m.type = t.value AND m.created_at > :since WHERE m.author <> 'user' "
+#: A card of the Vault that waits for him, or a to-do of his that the Session struck with a reason. No notice counts: nearly all
+#: of them say that something failed.
+WAITS_OR_STRUCK = (
+    "SELECT 1 FROM vault_requests WHERE status = 'pending' AND created_at > :since AND json_valid(requester) AND json_extract(requester, '$.session_id') = :sid "
     "UNION ALL SELECT 1 FROM message_todos d JOIN json_each(:rooms) r ON r.value = d.session_id WHERE d.struck_at > :since AND d.struck_by = 'agent' AND d.why <> '' LIMIT 1")
+
+
+def _he_sees_something(conn: Connection, turn_id: str, heard: Mapping[str, Any] | None) -> bool:
+    """For an end without words: whether anything of the Session stands before his eyes since his last words (Product, 2026-12-30).
+    An emoji on them, or one put since then on another message of this Turn; a card that waits for him; a struck to-do.
+    ``heard`` is None for a comment on a Show Page: there it counts from the start of the Turn."""
+    from storage import message_reactions, rooms
+
+    session_id, begun = conn.execute(sql("SELECT session_id, created_at FROM session_turns WHERE id = :turn"), {"turn": turn_id}).one()
+    since = heard and heard["heard_at"] or begun
+    for message_id in conn.execute(sql("SELECT message_id FROM message_deliveries WHERE turn_id = :turn AND +state = 'accepted' AND message_id IS NOT NULL"), {"turn": turn_id}).scalars():
+        mine = message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT)
+        if mine.get("emoji") and (heard and message_id == heard["message_id"] or (mine.get("at") or "") > since):
+            return True
+    return bool(heard and _mail_on_a_card(conn, heard)) or conn.execute(sql(WAITS_OR_STRUCK), {
+        "since": since, "sid": session_id, "rooms": json.dumps([session_id, *rooms.topics_of(conn, session_id)])}).first() is not None
+
+
+def _mail_on_a_card(conn: Connection, heard: Mapping[str, Any]) -> bool:
+    from core.bots import bot_handle_for_session_id
+
+    bot = bot_handle_for_session_id(heard["session_id"])
+    return bool(bot and heard["heard_at"] and heard["heard_on"] == "avibe" and not heard["im_room"]
+                and conn.execute(sql(MAIL_ON_A_CARD), {"bot": bot, "since": heard["heard_at"], "room": heard["room_id"]}).first())
 
 
 def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length: int | bool) -> bool:
@@ -564,31 +593,19 @@ def _he_sees_it(conn: Connection, turn_id: str, heard: Mapping[str, Any], length
     Session on it, or the card with the mail he asked for. Not for who wrote in a chat app: the card is not there.
 
     Where that is not certain it is asked: once too often costs a silent request, once too little an answer. So not where
-    nobody knows how long the last message was, where more came in than this, and where he has asked a question. A last message
-    without words (``length`` 0) has said nothing more than what he sees, whatever that is.
+    nobody knows how long the last message was, where more came in than this, and where he has asked a question.
     """
-    from core.bots import bot_handle_for_session_id
     from storage import message_reactions, rooms
-    from storage.messages_service import types_with
 
-    message_id, no_words = heard["message_id"], type(length) is int and length == 0
-    if not no_words:
-        if type(length) is not int or length > EMOJI_SAYS_IT:
-            return False
-        came_in, words = conn.execute(sql(
-            "SELECT (SELECT count(*) FROM message_deliveries WHERE turn_id = :turn AND +state = 'accepted'), content_text FROM messages WHERE id = :id"),
-            {"turn": turn_id, "id": message_id}).one()
-        if came_in != 1 or {"?", "？"} & set(words or ""):
-            return False
-    if message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji"):
-        return True
-    if no_words and not heard["im_room"] and conn.execute(sql(SOMETHING_NEW), {
-            "types": json.dumps(types_with("inboxPreview")), "room": heard["room_id"] or heard["session_id"], "since": heard["heard_at"] or "9",
-            "rooms": json.dumps([heard["session_id"], *rooms.topics_of(conn, heard["session_id"])])}).first():
-        return True
-    bot = bot_handle_for_session_id(heard["session_id"])
-    return bool(bot and heard["heard_at"] and heard["heard_on"] == "avibe" and not heard["im_room"]
-                and conn.execute(sql(MAIL_ON_A_CARD), {"bot": bot, "since": heard["heard_at"], "room": heard["room_id"]}).first())
+    message_id = heard["message_id"]
+    if type(length) is not int or length > EMOJI_SAYS_IT:
+        return False
+    came_in, words = conn.execute(sql(
+        "SELECT (SELECT count(*) FROM message_deliveries WHERE turn_id = :turn AND +state = 'accepted'), content_text FROM messages WHERE id = :id"),
+        {"turn": turn_id, "id": message_id}).one()
+    if came_in != 1 or {"?", "？"} & set(words or ""):
+        return False
+    return bool(message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji")) or _mail_on_a_card(conn, heard)
 
 
 def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool | None, *, in_vain: str | None = None) -> None:
