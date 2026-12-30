@@ -354,7 +354,11 @@ def wait() -> int:
     now = remote_rebind.read_state()[0]
     if now == "unpaired":
         return _refuse("nothing_waits")
-    if now == "bound" and state == "bound" and binding_from(saved.get("claim") or ""):
+    try:
+        ours = now == "bound" and state == "bound" and binding_from(saved.get("claim") or "")
+    except Exception:
+        ours = None  # The binding's secret cannot be read just now.
+    if ours:
         return remote_login.say_standing(saved["host"], saved["email"], started=bool(saved.get("started")))
     return _standing() or 0
 

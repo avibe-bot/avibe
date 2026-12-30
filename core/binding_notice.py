@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
 import json
 import logging
+from typing import Any
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -101,20 +102,38 @@ async def deliver(translate: Callable[..., str]) -> bool:
         return False
 
 
-def deliver_now() -> bool:
-    """For callers without a loop of their own to wait in; costs one look at a file when nothing is owed."""
-    if not _path().exists():
-        return False
+async def _deliver_in_his_language() -> bool:
     from config.v2_config import V2Config
     from vibe.i18n import t
 
-    def post() -> bool:
-        language = V2Config.load().language
-        return asyncio.run(deliver(lambda key, **values: t(key, language, **values)))
+    language = (await asyncio.to_thread(V2Config.load)).language
+    return await deliver(lambda key, **values: t(key, language, **values))
 
+
+def deliver_now() -> bool:
+    """For the command's waiting half, a process without a loop of its own."""
     try:
-        with ThreadPoolExecutor(1) as aside:  # The caller may stand in a running loop.
-            return aside.submit(post).result()
+        return asyncio.run(_deliver_in_his_language())
     except Exception:
         logger.warning("Could not post the notice about the new binding", exc_info=True)
         return False
+
+
+def then_tell(handler: Callable[[], Any]) -> Callable[[], Any]:
+    """For the requests that bring the main chat into being: what is owed is posted before they are answered.
+
+    The handler stays as it is; only while something is owed the answer becomes one that the server awaits.
+    """
+    async def told(answer: Any) -> Any:
+        try:
+            await _deliver_in_his_language()
+        except Exception:
+            logger.warning("Could not post the notice about the new binding", exc_info=True)
+        return answer
+
+    @wraps(handler)
+    def answered() -> Any:
+        answer = handler()
+        return told(answer) if _path().exists() else answer
+
+    return answered

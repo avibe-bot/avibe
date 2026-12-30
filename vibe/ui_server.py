@@ -105,7 +105,7 @@ from vibe import declared_proxy, local_origin, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
-from core import browser_channel_runtime, device_channel_release
+from core import binding_notice, browser_channel_runtime, device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_assistant_routes import register_assistant_routes
 from vibe.ui_connection_routes import register_connection_routes
@@ -13316,10 +13316,10 @@ def _main_bot_conflict(code: str):
 
 
 @app.route("/api/sessions/main", methods=["GET"])
+@binding_notice.then_tell
 def sessions_main():
     """Return the main Bot's ``ses_main``, creating it on first use (``docs/plans/bots.md`` D9)."""
 
-    from core import binding_notice
     from core.bots import BotError, BotService
     from core.services import sessions as workbench_sessions_service
     from core.vibe_agents import VibeAgentAccessError
@@ -13335,7 +13335,6 @@ def sessions_main():
     try:
         with BotService() as service:
             service.ensure_main_bot(authorization_context=authorization_context)
-        binding_notice.deliver_now()  # Owed since before this chat existed.
         engine = _projects_engine()
         with engine.connect() as conn:
             session = workbench_sessions_service.get_session(
