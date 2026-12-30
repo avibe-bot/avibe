@@ -1148,4 +1148,36 @@ describe('topic search and error handling', () => {
     expect(page.list.group('a').error).toBe(true);
     expect(showToast).not.toHaveBeenCalled();
   });
+
+  it('coalesces cached-row refreshes and retries after a newer lifecycle mutation', async () => {
+    const server = topicServer({ projects: ['a'] });
+    server.put('s1', { place: 'a', at: at(1), native: null });
+    const base = sessionOf(server.chats.get('s1')!);
+    let resolveFirst!: (value: typeof base) => void;
+    const firstRead = new Promise<typeof base>((resolve) => { resolveFirst = resolve; });
+    const bound = { ...base, native_session_id: 'native_fresh' };
+    const getSession = vi.fn()
+      .mockReturnValueOnce(firstRead)
+      .mockResolvedValueOnce(bound);
+
+    const page = open(server, { more: { getSession } });
+    await pass(SETTLED);
+    act(() => page.list.toggle('a'));
+    await pass(SETTLED);
+
+    act(() => server.tell((to) => to.onSessionStatus?.({ session_id: 's1', agent_status: 'idle' })));
+    await pass(SETTLED);
+    act(() => server.tell((to) => to.onTurnEnd?.({ session_id: 's1' })));
+    await pass(SETTLED);
+
+    expect(getSession).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveFirst({ ...base, native_session_id: 'native_stale' });
+      await firstRead;
+    });
+    await pass(SETTLED);
+
+    expect(getSession).toHaveBeenCalledTimes(2);
+    expect(page.tree.sessionsOf('a').sessions?.[0]?.native_session_id).toBe('native_fresh');
+  });
 });

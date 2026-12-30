@@ -177,8 +177,8 @@ describe('phone Workbench accessible names', () => {
   });
 
   it.each([
-    { lang: 'en' as const, centerName: 'New chat', projectName: 'New project', visibleProjectLabel: 'New' },
-    { lang: 'zh' as const, centerName: '新建会话', projectName: '新建项目', visibleProjectLabel: '新项目' },
+    { lang: 'en' as const, centerName: 'New topic', projectName: 'New project', visibleProjectLabel: 'New' },
+    { lang: 'zh' as const, centerName: '新建话题', projectName: '新建项目', visibleProjectLabel: '新项目' },
   ])('gives every tappable element a unique accessible name ($lang)', ({
     lang,
     centerName,

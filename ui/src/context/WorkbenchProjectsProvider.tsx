@@ -124,7 +124,21 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   const latestProjectRouteRef = useRef(new Map<string, ProjectDefaultAgent>());
   // The route each project was last CONFIRMED to hold by the server.
   const confirmedProjectRouteRef = useRef(new Map<string, ProjectDefaultAgent | null>());
-  // Projects whose confirmation the server has contradicted (project_agent_conflict).
+  // The projects whose confirmation the server has CONTRADICTED: a
+  // ``project_agent_conflict`` is the one failure that says the entry above is
+  // wrong, because the token it produced is exactly what the server compared. The
+  // route it still holds is unknown until a read answers, so the entry stays (it is
+  // also the rollback target, and inventing a route to display would be worse than
+  // showing a stale one for a moment) and the doubt is recorded beside it.
+  //
+  // While a project is in here, ``sendProjectRoute`` refuses to write it at all —
+  // read at the one place the token is DERIVED, so it holds for a brand-new burst
+  // and not only for a patch already waiting. The alternatives are both wrong
+  // rather than merely worse: sending the contradicted token is a request we know
+  // the server will refuse, and re-deriving the token from what the conflict (or a
+  // fresh read) says is stored turns compare-and-set into last-writer-wins, which
+  // is the lost update the token exists to prevent. Cleared wherever the
+  // confirmation is re-established — one place, below.
   const contradictedProjectRouteRef = useRef(new Set<string>());
   // Local snapshot state. ``paintedSnapshotRef`` names the rows painted from the
   // stored topic list that no live read has replaced yet; ``snapshotOnScreen``
@@ -263,6 +277,20 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     [],
   );
 
+  // ── A mutation commits the fields it wrote, never the row it saw ─────────────
+  // Every project mutation answers with a snapshot of the row as that request
+  // found it, so its authority is scoped to the fields that request changed: a
+  // rename's copy of the route can be older than a pick still in flight, and a
+  // route response's copy of the name can be older than a rename that has already
+  // committed. Installing either whole reinstates state the server has since
+  // replaced, with no read scheduled to correct it. Mutations therefore hand over
+  // FIELDS — and pass ``fields: null`` when their answer has been superseded and
+  // only its confirmation is still worth keeping.
+  //
+  // ``confirmedRoute`` is the route the server just said it holds, which is where
+  // the next write's compare-and-set token comes from. Passed explicitly rather
+  // than read out of ``fields``, because an optimistic pick writes that same field
+  // with a value the server has not accepted yet.
   const commitProjectFields = useCallback(
     (
       projectId: string,
@@ -909,6 +937,18 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     [acceptProjectsMutation, commitProjects, fetchSessions],
   );
 
+  // ── A write is the OTHER producer of a cached row ───────────────────────────
+  // ``discardAuthorizedTree`` fences the reads in flight, because a read is how
+  // rows normally arrive. But a create carries a row too, over the same await,
+  // and it was issued under the gate that just changed — so leaving the commit
+  // at the call site put the one path that can SEED a dropped tree outside the
+  // fence: the response lands, `prev` is null, and `[project]` re-creates the
+  // cache from an authorization the document no longer has.
+  //
+  // Owning the request here is what makes the stamp unforgeable by a caller: the
+  // epoch is taken before the request leaves and spent before the commit, and no
+  // call site can hold a row without one. `null` is not a failure — the project
+  // was created — it means this document must not paint it.
   const createProject = useCallback(
     async (payload: { folder_path: string; display_name?: string; description?: string }): Promise<WorkbenchProject | null> => {
       const write = readOwnershipRef.current.beginRead('projects-authorization');
