@@ -225,6 +225,77 @@ def test_another_key_after_writing_is_a_stranger_who_says_so(homes):  # noqa: F8
     assert [(r.stranger, r.body) for r in _rows(homes, "One")] == [("new_key", "answer")]
 
 
+def _knows(homes, name, other, **values):
+    """``other`` stands in Contacts there; of its pair and state we say what they are since."""
+    f, p = models.mail_friends, models.mail_pins
+    with homes.services[name].engine.begin() as conn:
+        conn.execute(f.update().where(f.c.instance_id == other).values(**values))
+        conn.execute(p.update().where(p.c.instance_id == other).values(**{k: v for k, v in values.items() if k in ("seal_key", "sign_key", "key_id")}))
+
+
+def _friend(homes, name, other):
+    with homes.services[name].engine.connect() as conn:
+        row = conn.execute(models.mail_friends.select().filter_by(instance_id=other)).one()
+        owed = conn.scalar(select(func.count()).select_from(models.mail_friend_work).filter_by(kind="key_notice", slot=other))
+    return row.state, owed
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_contact_who_writes_from_a_new_computer_is_heard_and_his_user_is_asked(homes, stopped):  # noqa: F811
+    """His address book is empty there, so he writes as a stranger, under a key that nobody has seen yet. Until 12-30 such a letter was thrown away without a word."""
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _api(homes, "One", "add", address="bob@two")
+    old = _pair()
+    _knows(homes, "One", "Two", **old, **(dict(state="stopped", key_changed="2026-12-29") if stopped else {}))
+    for body in ("from my new computer", "did you get it?"):
+        assert _send(homes, body, "Two", "alice").outcome == Outcome.ACCEPTED
+        _pull(homes, "One")
+    assert [(r.stranger, r.quiet, r.body) for r in _rows(homes, "One")] == [("new_key", None, "from my new computer"), ("new_key", None, "did you get it?")]
+    assert _wakes(homes, "One") == [] and _friend(homes, "One", "Two")[0] == "stopped"
+    with homes.services["One"].engine.connect() as conn:
+        told = [r.content_text for r in conn.execute(models.messages.select()) if "bob@two" in (r.content_text or "")]
+    assert len(told) == (0 if stopped else 1), told  # Asked once, when it was first seen.
+    # He takes the new key: what lay there is a contact's from now on.
+    _api(homes, "One", "add", address="bob@two", confirmed=True)
+    assert _friend(homes, "One", "Two") == ("friend", 0) and [r.stranger for r in _rows(homes, "One")] == [None, None]
+
+
+def test_the_pair_that_he_knows_comes_back_and_so_does_the_friendship(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _api(homes, "One", "add", address="bob@two")
+    _knows(homes, "One", "Two", state="stopped", key_changed="2026-12-29")
+    _send(homes, "the old computer after all", "Two", "alice")
+    _pull(homes, "One")
+    assert [(r.stranger, r.body) for r in _rows(homes, "One")] == [(None, "the old computer after all")] and _friend(homes, "One", "Two")[0] == "friend" and _wakes(homes, "One") == ["alice"]
+
+
+def test_a_pair_that_the_directory_does_not_name_says_nothing_about_a_contact(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _api(homes, "One", "add", address="bob@two")
+    _knows(homes, "One", "Two", **_pair())
+    _send(homes, "x", "Two", "alice")
+    homes.relay.keys["Two"] = replace(_peer(homes, "Two"), **_pair())
+    _pull(homes, "One")
+    assert _rows(homes, "One") == [] and _friend(homes, "One", "Two") == ("friend", 0) and not homes.relay.strangers
+
+
+def test_a_blocked_contact_stays_blocked_under_a_new_key(homes):  # noqa: F811
+    from tests.test_mail_friend_settings import _api
+
+    _open(homes)
+    _api(homes, "One", "add", address="bob@two")
+    _knows(homes, "One", "Two", **_pair(), blocked_at="2026-12-29T00:00:00+00:00")
+    _send(homes, "x", "Two", "alice")
+    _pull(homes, "One")
+    assert [r.quiet for r in _rows(homes, "One")] == ["blocked"] and _friend(homes, "One", "Two")[1] == 0 and _wakes(homes, "One") == []
+
+
 def test_a_copy_and_a_lost_answer_make_one_letter(homes):  # noqa: F811
     _open(homes)
     homes.relay.losses["strangers/send"] = "after"
@@ -417,7 +488,7 @@ def test_known_senders_come_first_and_another_key_is_named(homes, shell):  # noq
     said = shell("Two", "inbox", "read")[1]
     assert "> second" in said and "> from nobody we know" not in said and "1 more unread: `vibe inbox read` again." in said
     said = shell("Two", "inbox", "read")[1]
-    assert "> from nobody we know" in said and "It has another key than when you wrote to it, so somebody else may write from there now." in said
+    assert "> from nobody we know" in said and "Its key is another one than before, so somebody else may write from there now." in said
 
 
 def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  # noqa: F811

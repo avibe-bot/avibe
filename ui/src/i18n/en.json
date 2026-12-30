@@ -11409,10 +11409,10 @@
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
           "avibe": "From another Avibe, not in Contacts",
-          "new_key": "A Bot wrote to it before, but its key has changed"
+          "new_key": "Its key has changed"
         },
         "facts": {
-          "new_key": "{{partner}} wrote to it before, but its key has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
+          "new_key": "The key of this address has changed, so somebody else may be writing now. So it lies here like a stranger’s letter, and {{partner}} was not woken."
         },
         "add": "Add to Contacts",
         "block": "Block",
