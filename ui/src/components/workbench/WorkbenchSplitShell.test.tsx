@@ -777,4 +777,170 @@ describe('WorkbenchSplitShell', () => {
     fireEvent.click(getByTestId('clear-search'));
     expect(listEl.scrollTop).toBe(0);
   });
+
+  it('restores BOTH 900 / 500 on Back across all three async arrival shapes (present from start, detail mounts 250ms later, detailKey changes after 250ms)', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const mode of ['from-start', 'detail-later', 'detail-key-changes'] as const) {
+        const entryKey = `arrival-${mode}-k1`;
+        function Harness() {
+          const [mounted, setMounted] = useState(true);
+          const [listGrown, setListGrown] = useState(true);
+          const [showDetail, setShowDetail] = useState(true);
+          const [detailKey, setDetailKey] = useState('friend:1');
+          return (
+            <>
+              <button type="button" data-testid="leave" onClick={() => setMounted(false)}>Leave</button>
+              <button
+                type="button"
+                data-testid="back"
+                onClick={() => {
+                  setListGrown(false);
+                  setShowDetail(mode !== 'detail-later');
+                  setDetailKey('friend:1');
+                  setMounted(true);
+                }}
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                data-testid="tick-250"
+                onClick={() => {
+                  if (mode === 'detail-later') setShowDetail(true);
+                  if (mode === 'detail-key-changes') setDetailKey('own:1');
+                }}
+              >
+                250ms
+              </button>
+              <button type="button" data-testid="tick-500" onClick={() => setListGrown(true)}>500ms</button>
+              {mounted ? (
+                <WorkbenchSplitShell
+                  splitAt="md"
+                  columns="equal"
+                  maxWidth="5xl"
+                  isSplit
+                  header={<h1>Contacts</h1>}
+                  list={listGrown ? <div data-list-grown="1">Tall list</div> : <div>Short list</div>}
+                  detail={showDetail ? <div data-detail-key={detailKey}>Card {detailKey}</div> : null}
+                  detailOpen={showDetail}
+                  historyKey={entryKey}
+                  detailKey={showDetail ? detailKey : null}
+                />
+              ) : null}
+            </>
+          );
+        }
+
+        const { getByTestId, unmount } = render(<Harness />);
+        let listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+        let detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+        setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000 });
+        setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1500 });
+
+        listEl.scrollTop = 900;
+        detailEl.scrollTop = 500;
+        fireEvent.scroll(listEl);
+        fireEvent.scroll(detailEl);
+
+        fireEvent.click(getByTestId('leave'));
+        fireEvent.click(getByTestId('back'));
+
+        listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+        setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 500 });
+        const initialDetail = document.querySelector<HTMLElement>('[data-split-detail-scroll]');
+        if (initialDetail) setScrollMetrics(initialDetail, { clientHeight: 500, scrollHeight: 500 });
+
+        await act(async () => {
+          vi.advanceTimersByTime(250);
+          fireEvent.click(getByTestId('tick-250'));
+          await Promise.resolve();
+        });
+        detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+        setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 1500 });
+
+        await act(async () => {
+          vi.advanceTimersByTime(250);
+          fireEvent.click(getByTestId('tick-500'));
+          await Promise.resolve();
+        });
+        setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000 });
+        await act(async () => {
+          listEl.firstElementChild?.appendChild(document.createElement('span'));
+          detailEl.firstElementChild?.appendChild(document.createElement('span'));
+          await Promise.resolve();
+        });
+
+        expect(listEl.scrollTop, `mode=${mode} listTop`).toBe(900);
+        expect(detailEl.scrollTop, `mode=${mode} detailTop`).toBe(500);
+        unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves saved offsets if the user leaves again while pending restoration is still clamped', async () => {
+    function Harness() {
+      const [mounted, setMounted] = useState(true);
+      const [loaded, setLoaded] = useState(true);
+      return (
+        <>
+          <button type="button" data-testid="leave" onClick={() => setMounted(false)}>Leave</button>
+          <button type="button" data-testid="back-partial" onClick={() => { setLoaded(false); setMounted(true); }}>Back partial</button>
+          <button type="button" data-testid="back-full" onClick={() => { setLoaded(true); setMounted(true); }}>Back full</button>
+          {mounted ? (
+            <WorkbenchSplitShell
+              splitAt="md"
+              columns="equal"
+              maxWidth="5xl"
+              isSplit
+              header={<h1>Contacts</h1>}
+              list={loaded ? <div>Full list</div> : <div>Partial list</div>}
+              detail={loaded ? <div>Full detail</div> : <div>Partial detail</div>}
+              detailOpen
+              historyKey="unmount-restore-k1"
+              detailKey="d1"
+            />
+          ) : null}
+        </>
+      );
+    }
+
+    const { getByTestId } = render(<Harness />);
+    let listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    let detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000 });
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 2000 });
+
+    listEl.scrollTop = 1000;
+    detailEl.scrollTop = 700;
+    fireEvent.scroll(listEl);
+    fireEvent.scroll(detailEl);
+
+    // Leave, return while partially loaded (max scroll only 100), then immediately leave again
+    fireEvent.click(getByTestId('leave'));
+    fireEvent.click(getByTestId('back-partial'));
+    listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 600 });
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 600 });
+    listEl.scrollTop = 100;
+    detailEl.scrollTop = 100;
+    fireEvent.click(getByTestId('leave'));
+
+    // Next return with full content MUST still restore 1000 / 700, not clamped 100 / 100!
+    fireEvent.click(getByTestId('back-full'));
+    listEl = document.querySelector<HTMLElement>('[data-split-list-scroll]')!;
+    detailEl = document.querySelector<HTMLElement>('[data-split-detail-scroll]')!;
+    setScrollMetrics(listEl, { clientHeight: 500, scrollHeight: 2000 });
+    setScrollMetrics(detailEl, { clientHeight: 500, scrollHeight: 2000 });
+    await act(async () => {
+      listEl.firstElementChild?.appendChild(document.createElement('span'));
+      detailEl.firstElementChild?.appendChild(document.createElement('span'));
+      await Promise.resolve();
+    });
+    expect(listEl.scrollTop).toBe(1000);
+    expect(detailEl.scrollTop).toBe(700);
+  });
 });

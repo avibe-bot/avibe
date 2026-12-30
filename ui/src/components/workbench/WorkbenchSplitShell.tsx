@@ -95,11 +95,36 @@ export interface WorkbenchSplitShellProps {
   listAnchor?: SplitAnchorTarget | null;
 }
 
+type PendingRestore = {
+  readonly id: number;
+  readonly key: string;
+  readonly listTop: number;
+  readonly detailTop: number;
+  readonly listPending: boolean;
+  readonly detailPending: boolean;
+  readonly deadline: number;
+};
+
+let nextRestoreId = 0;
+
 const RESTORE_TIMEOUT_MS = 2500;
 
 function writePaneScrollTop(pane: HTMLElement, nextTop: number): void {
   const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
   pane.scrollTop = Math.max(0, Math.min(max, nextTop));
+}
+
+function hasScrollableAncestorBetween(target: EventTarget | null, boundary: HTMLElement | null): boolean {
+  if (!(target instanceof HTMLElement) || !boundary) return false;
+  let cur: HTMLElement | null = target;
+  while (cur && cur !== boundary) {
+    const overflowY = getComputedStyle(cur).overflowY;
+    if ((overflowY === 'auto' || overflowY === 'scroll') && cur.scrollHeight - cur.clientHeight > 1) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
 }
 
 const MAX_WIDTH_CLASS: Record<WorkbenchSplitShellProps['maxWidth'], string> = {
@@ -234,8 +259,7 @@ export function WorkbenchSplitShell({
   const prevHistoryKeyRef = useRef<string | undefined>(undefined);
   const prevDetailKeyRef = useRef<string | null | undefined>(undefined);
   const prevListScopeKeyRef = useRef<string | null | undefined>(undefined);
-  const restoringListRef = useRef(false);
-  const restoringDetailRef = useRef(false);
+  const pendingRestoreRef = useRef<PendingRestore | null>(null);
   const stopRestoreListRef = useRef<(() => void) | null>(null);
   const stopRestoreDetailRef = useRef<(() => void) | null>(null);
   const stopAnchorListRef = useRef<(() => void) | null>(null);
@@ -244,7 +268,18 @@ export function WorkbenchSplitShell({
   const listAnchoredOnceRef = useRef(false);
   const prevListAnchorScopeRef = useRef<string | null | undefined>(undefined);
 
+  const clearPendingFlag = useCallback((pane: 'list' | 'detail', expectedId?: number) => {
+    const cur = pendingRestoreRef.current;
+    if (!cur || (expectedId !== undefined && cur.id !== expectedId)) return;
+    const nextList = pane === 'list' ? false : cur.listPending;
+    const nextDetail = pane === 'detail' ? false : cur.detailPending;
+    pendingRestoreRef.current = nextList || nextDetail
+      ? { ...cur, listPending: nextList, detailPending: nextDetail }
+      : null;
+  }, []);
+
   const cancelPendingPane = useCallback((pane: 'list' | 'detail') => {
+    clearPendingFlag(pane);
     if (pane === 'list') {
       stopRestoreListRef.current?.();
       stopAnchorListRef.current?.();
@@ -252,7 +287,7 @@ export function WorkbenchSplitShell({
       stopRestoreDetailRef.current?.();
       stopAnchorDetailRef.current?.();
     }
-  }, []);
+  }, [clearPendingFlag]);
 
   const detailAnchorAttr = detailAnchor?.attr ?? null;
   const detailAnchorValue = detailAnchor?.value ?? null;
@@ -273,12 +308,13 @@ export function WorkbenchSplitShell({
     if (!key || !isSplitActive()) return;
     const listEl = listScrollRef.current;
     if (!listEl) return;
+    const active = pendingRestoreRef.current?.key === key ? pendingRestoreRef.current : null;
     const existing = readSplitScroll(key);
-    const listTop = pane === 'detail' || restoringListRef.current
-      ? (existing?.listTop ?? listEl.scrollTop)
+    const listTop = pane === 'detail' || active?.listPending
+      ? (active?.listPending ? active.listTop : (existing?.listTop ?? listEl.scrollTop))
       : listEl.scrollTop;
-    const detailTop = pane === 'list' || restoringDetailRef.current
-      ? (existing?.detailTop ?? detailScrollRef.current?.scrollTop ?? 0)
+    const detailTop = pane === 'list' || active?.detailPending
+      ? (active?.detailPending ? active.detailTop : (existing?.detailTop ?? detailScrollRef.current?.scrollTop ?? 0))
       : (detailScrollRef.current?.scrollTop ?? 0);
     rememberSplitScroll(key, { listTop, detailTop });
   }, [isSplitActive]);
@@ -290,18 +326,25 @@ export function WorkbenchSplitShell({
   // Snapshot attached scroll offsets before unmount (only while connected and non-clamped)
   // so navigating away to another route (e.g. Chat) preserves exact offsets on Back.
   useLayoutEffect(() => {
+    const rootEl = rootRef.current;
+    const listEl = listScrollRef.current;
     return () => {
       const key = historyKeyRef.current;
-      const listEl = listScrollRef.current;
+      const active = pendingRestoreRef.current?.key === key ? pendingRestoreRef.current : null;
+      pendingRestoreRef.current = null;
       if (!key || !listEl || !listEl.isConnected || !isSplitActive()) return;
       const existing = readSplitScroll(key);
-      const detailEl = detailScrollRef.current;
-      const listTop = listEl.scrollHeight - listEl.clientHeight > 1
-        ? listEl.scrollTop
-        : (existing?.listTop ?? listEl.scrollTop);
-      const detailTop = detailEl && detailEl.isConnected && detailEl.scrollHeight - detailEl.clientHeight > 1
-        ? detailEl.scrollTop
-        : (existing?.detailTop ?? detailEl?.scrollTop ?? 0);
+      const detailEl = rootEl?.querySelector<HTMLElement>('[data-split-detail-scroll]') ?? null;
+      const listTop = active?.listPending
+        ? active.listTop
+        : listEl.scrollHeight - listEl.clientHeight > 1
+          ? listEl.scrollTop
+          : (existing?.listTop ?? listEl.scrollTop);
+      const detailTop = active?.detailPending
+        ? active.detailTop
+        : detailEl && detailEl.isConnected && detailEl.scrollHeight - detailEl.clientHeight > 1
+          ? detailEl.scrollTop
+          : (existing?.detailTop ?? detailEl?.scrollTop ?? 0);
       rememberSplitScroll(key, { listTop, detailTop });
     };
   }, [isSplitActive]);
@@ -311,13 +354,15 @@ export function WorkbenchSplitShell({
     const listEl = listScrollRef.current;
     const detailEl = detailScrollRef.current;
     const onListScroll = () => {
-      if (!restoringListRef.current) {
+      const active = pendingRestoreRef.current;
+      if (!active || !active.listPending || active.key !== historyKeyRef.current) {
         lastUsedPaneRef.current = 'list';
         savePaneScroll(historyKeyRef.current, 'list');
       }
     };
     const onDetailScroll = () => {
-      if (!restoringDetailRef.current) {
+      const active = pendingRestoreRef.current;
+      if (!active || !active.detailPending || active.key !== historyKeyRef.current) {
         lastUsedPaneRef.current = 'detail';
         savePaneScroll(historyKeyRef.current, 'detail');
       }
@@ -353,8 +398,7 @@ export function WorkbenchSplitShell({
       prevHistoryKeyRef.current = historyKey;
       prevDetailKeyRef.current = detailKey;
       prevListScopeKeyRef.current = listScopeKey;
-      restoringListRef.current = false;
-      restoringDetailRef.current = false;
+      pendingRestoreRef.current = null;
       return undefined;
     }
 
@@ -375,15 +419,23 @@ export function WorkbenchSplitShell({
     // Note: when `detailChanged` (or `scopeChanged`), React has ALREADY committed the
     // incoming DOM (e.g. a shorter loading skeleton) before this layout effect ran, so
     // the browser may have clamped the pane's `scrollTop` down to 0. Prefer the live-
-    // recorded offset for any pane whose contents just swapped.
+    // recorded offset (or unfinished arrival target) for any pane whose contents swapped.
     if (prevKey && keyChanged) {
+      const prevActive = pendingRestoreRef.current?.key === prevKey ? pendingRestoreRef.current : null;
       const prevSaved = readSplitScroll(prevKey);
       rememberSplitScroll(prevKey, {
-        listTop: scopeChanged ? (prevSaved?.listTop ?? listEl.scrollTop) : listEl.scrollTop,
-        detailTop: detailChanged
-          ? (prevSaved?.detailTop ?? detailEl?.scrollTop ?? 0)
-          : (detailEl?.scrollTop ?? prevSaved?.detailTop ?? 0),
+        listTop: prevActive?.listPending
+          ? prevActive.listTop
+          : scopeChanged
+            ? (prevSaved?.listTop ?? listEl.scrollTop)
+            : listEl.scrollTop,
+        detailTop: prevActive?.detailPending
+          ? prevActive.detailTop
+          : detailChanged
+            ? (prevSaved?.detailTop ?? detailEl?.scrollTop ?? 0)
+            : (detailEl?.scrollTop ?? prevSaved?.detailTop ?? 0),
       });
+      pendingRestoreRef.current = null;
     }
 
     prevHistoryKeyRef.current = historyKey;
@@ -392,48 +444,101 @@ export function WorkbenchSplitShell({
 
     const cleanups: Array<() => void> = [];
 
-    // 1. Returning to a previously visited history entry (Back/Forward, or remounting
-    //    after leaving for Chat): restore BOTH columns. Only check on arrival to a
-    //    different entry (`isFirstRun || keyChanged`) so same-entry scope updates (such
-    //    as settled Mail search results) reset the list instead of replaying old scroll.
-    const saved = (isFirstRun || keyChanged) && historyKey ? readSplitScroll(historyKey) : undefined;
-    popRestoredRef.current = saved !== undefined;
-    if (saved !== undefined) {
-      // Apply zero offsets once up front so subsequent observer callbacks while the
-      // sibling pane finishes loading never undo manual scrolling on a 0-offset pane.
-      if (saved.listTop === 0 && listEl.scrollTop !== 0) {
-        listEl.scrollTop = 0;
-      }
-      if (detailEl && saved.detailTop === 0 && detailEl.scrollTop !== 0) {
-        detailEl.scrollTop = 0;
-      }
-
-      let listPending = saved.listTop > 0;
-      let detailPending = Boolean(detailEl && saved.detailTop > 0);
-      restoringListRef.current = listPending;
-      restoringDetailRef.current = detailPending;
-
-      const apply = () => {
-        if (listPending) {
-          listEl.scrollTop = saved.listTop;
-          const maxList = Math.max(0, listEl.scrollHeight - listEl.clientHeight);
-          if (maxList >= saved.listTop - 1) {
-            listPending = false;
-            restoringListRef.current = false;
-          }
+    // 1. Arrival at a previously visited history entry (Back/Forward, or remounting
+    //    after leaving for Chat): an arrival stays active until both panes reach their
+    //    saved offsets, user interaction cancels them, or the 2.5s deadline expires.
+    //    Re-runs on the same entry during that window (e.g. the right pane mounting
+    //    250ms later, or `detailKey` resolving from `friend:<id>` to an own-Avibe key)
+    //    continue restoring the saved offsets instead of clobbering them with 0 / 0.
+    let active: PendingRestore | null = null;
+    if (isFirstRun || keyChanged) {
+      const saved = historyKey ? readSplitScroll(historyKey) : undefined;
+      popRestoredRef.current = saved !== undefined;
+      if (saved !== undefined && historyKey) {
+        if (saved.listTop === 0 && listEl.scrollTop !== 0) {
+          listEl.scrollTop = 0;
         }
-        if (detailEl && detailPending) {
-          detailEl.scrollTop = saved.detailTop;
-          const maxDetail = Math.max(0, detailEl.scrollHeight - detailEl.clientHeight);
-          if (maxDetail >= saved.detailTop - 1) {
-            detailPending = false;
-            restoringDetailRef.current = false;
-          }
+        if (detailEl && saved.detailTop === 0 && detailEl.scrollTop !== 0) {
+          detailEl.scrollTop = 0;
         }
-        if (!listPending && !detailPending) {
+        const candidate: PendingRestore = {
+          id: ++nextRestoreId,
+          key: historyKey,
+          listTop: saved.listTop,
+          detailTop: saved.detailTop,
+          listPending: saved.listTop > 0,
+          detailPending: saved.detailTop > 0,
+          deadline: Date.now() + RESTORE_TIMEOUT_MS,
+        };
+        active = candidate.listPending || candidate.detailPending ? candidate : null;
+        pendingRestoreRef.current = active;
+      } else {
+        pendingRestoreRef.current = null;
+      }
+    } else {
+      const existing = pendingRestoreRef.current;
+      if (existing && existing.key === historyKey && (existing.listPending || existing.detailPending)) {
+        if (Date.now() < existing.deadline) {
+          let nextExisting = existing;
+          // A new list scope (e.g. settled Mail search) ends restoration for the list
+          // while letting the detail pane finish its own pending restoration.
+          if (scopeChanged) {
+            nextExisting = { ...existing, listPending: false };
+            listEl.scrollTop = 0;
+            listAnchoredOnceRef.current = false;
+            rememberSplitScroll(existing.key, {
+              listTop: 0,
+              detailTop: nextExisting.detailPending ? nextExisting.detailTop : (detailEl?.scrollTop ?? 0),
+            });
+          }
+          active = nextExisting.listPending || nextExisting.detailPending ? nextExisting : null;
+          pendingRestoreRef.current = active;
+        } else {
+          pendingRestoreRef.current = null;
+        }
+      }
+    }
+
+    if (active) {
+      const restoreId = active.id;
+      const restoreDeadline = active.deadline;
+      const disconnectIfDone = () => {
+        const cur = pendingRestoreRef.current;
+        if (!cur || cur.id !== restoreId || (!cur.listPending && !cur.detailPending)) {
           observer?.disconnect();
           mutation?.disconnect();
         }
+      };
+
+      const apply = () => {
+        const cur = pendingRestoreRef.current;
+        if (!cur || cur.id !== restoreId) {
+          observer?.disconnect();
+          mutation?.disconnect();
+          return;
+        }
+        let nextListPending = cur.listPending;
+        let nextDetailPending = cur.detailPending;
+        if (nextListPending) {
+          listEl.scrollTop = cur.listTop;
+          const maxList = Math.max(0, listEl.scrollHeight - listEl.clientHeight);
+          if (maxList >= cur.listTop - 1) {
+            nextListPending = false;
+          }
+        }
+        if (detailEl && nextDetailPending) {
+          detailEl.scrollTop = cur.detailTop;
+          const maxDetail = Math.max(0, detailEl.scrollHeight - detailEl.clientHeight);
+          if (maxDetail >= cur.detailTop - 1) {
+            nextDetailPending = false;
+          }
+        }
+        if (nextListPending !== cur.listPending || nextDetailPending !== cur.detailPending) {
+          pendingRestoreRef.current = nextListPending || nextDetailPending
+            ? { ...cur, listPending: nextListPending, detailPending: nextDetailPending }
+            : null;
+        }
+        disconnectIfDone();
       };
 
       const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(apply);
@@ -441,7 +546,8 @@ export function WorkbenchSplitShell({
 
       apply();
 
-      if (listPending || detailPending) {
+      const afterFirst = pendingRestoreRef.current;
+      if (afterFirst && afterFirst.id === restoreId && (afterFirst.listPending || afterFirst.detailPending)) {
         if (observer) {
           observer.observe(listEl);
           if (listEl.firstElementChild) observer.observe(listEl.firstElementChild);
@@ -455,29 +561,20 @@ export function WorkbenchSplitShell({
           if (detailEl) mutation.observe(detailEl, { childList: true, subtree: true });
         }
         const frame = requestAnimationFrame(apply);
+        const remainingMs = Math.max(0, restoreDeadline - Date.now());
         const timer = window.setTimeout(() => {
-          listPending = false;
-          detailPending = false;
-          restoringListRef.current = false;
-          restoringDetailRef.current = false;
-          observer?.disconnect();
-          mutation?.disconnect();
-        }, RESTORE_TIMEOUT_MS);
-        const stopList = () => {
-          listPending = false;
-          restoringListRef.current = false;
-          if (!detailPending) {
-            observer?.disconnect();
-            mutation?.disconnect();
+          if (pendingRestoreRef.current?.id === restoreId) {
+            pendingRestoreRef.current = null;
           }
+          disconnectIfDone();
+        }, remainingMs);
+        const stopList = () => {
+          clearPendingFlag('list', restoreId);
+          disconnectIfDone();
         };
         const stopDetail = () => {
-          detailPending = false;
-          restoringDetailRef.current = false;
-          if (!listPending) {
-            observer?.disconnect();
-            mutation?.disconnect();
-          }
+          clearPendingFlag('detail', restoreId);
+          disconnectIfDone();
         };
         stopRestoreListRef.current = stopList;
         stopRestoreDetailRef.current = stopDetail;
@@ -488,8 +585,6 @@ export function WorkbenchSplitShell({
         cleanups.push(() => {
           if (stopRestoreListRef.current === stopList) stopRestoreListRef.current = null;
           if (stopRestoreDetailRef.current === stopDetail) stopRestoreDetailRef.current = null;
-          restoringListRef.current = false;
-          restoringDetailRef.current = false;
           cancelAnimationFrame(frame);
           window.clearTimeout(timer);
           observer?.disconnect();
@@ -500,13 +595,10 @@ export function WorkbenchSplitShell({
           }
         });
       }
-    } else {
-      restoringListRef.current = false;
-      restoringDetailRef.current = false;
-
-      // 2. Normal navigation: switching list scope (including settled Mail search)
-      //    resets left list; switching detail starts the right column at its top while
-      //    leaving the left column untouched.
+    } else if (!(popRestoredRef.current && (isFirstRun || keyChanged))) {
+      // 2. Normal navigation (or settled post-arrival update): switching list scope
+      //    (including settled Mail search) resets left list; switching detail starts
+      //    the right column at its top while leaving the left column untouched.
       if (scopeChanged) {
         cancelPendingPane('list');
         listEl.scrollTop = 0;
@@ -534,6 +626,7 @@ export function WorkbenchSplitShell({
     };
   }, [
     cancelPendingPane,
+    clearPendingFlag,
     isSplitActive,
     savePaneScroll,
     historyKey,
@@ -679,7 +772,12 @@ export function WorkbenchSplitShell({
     const forwardToList = (event: WheelEvent, guardDetail = false) => {
       if (!isSplitActive() || event.ctrlKey || event.deltaY === 0) return;
       if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
-      if (guardDetail && canScrollVertically(detailScrollRef.current)) return;
+      if (guardDetail) {
+        const currentDetail = detailScrollRef.current;
+        if (canScrollVertically(currentDetail) || hasScrollableAncestorBetween(event.target, currentDetail)) {
+          return;
+        }
+      }
       const listEl = listScrollRef.current;
       if (!canScrollVertically(listEl)) return;
       const dy = normalizeWheelDeltaY(event, listEl.clientHeight);
