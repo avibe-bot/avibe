@@ -1,3 +1,6 @@
+import { AppBodyLoading } from './apps/AppBodyLoading';
+import { isStandaloneAppRoutePath, isStandaloneAppTab } from './apps/appLaunch';
+import { useStandaloneAppTab } from './context/StandaloneAppTabContext';
 import { useAppLaunch } from './apps/useAppLaunch';
 import {
   createBrowserRouter,
@@ -420,6 +423,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const startupGateTimedOutRef = useRef(false);
     const location = useLocation();
     const guardTarget = location.pathname + location.search;
+    const [standaloneAppTab] = useState(() => isNativeAppWindow() || isStandaloneAppTab(location.search));
     // A cold start with a recent confirmed outcome renders the shell from it
     // right away and lets the first check below confirm or tear it down
     // (docs/plans/web-ui-local-cache.md section 4.5). Without one, the guard
@@ -971,7 +975,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     // show as a solid square for the whole recheck; leave the frame empty.
     const guardLoading = setupRedirectExempt
         ? null
-        : <BootSkeleton />;
+        : standaloneAppTab && isStandaloneAppRoutePath(location.pathname)
+            ? <div className="h-[var(--app-shell-h)]"><AppBodyLoading /></div>
+            : <BootSkeleton />;
 
     const effectiveGuardStatus: GuardStatus =
         guardStatus === 'service-starting' && observedReadiness.migrating
@@ -1070,6 +1076,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
 // loading state once mounted).
 const AppsRouteFallback = () => {
   const { t } = useTranslation();
+  if (useStandaloneAppTab()) return <AppBodyLoading />;
   return <div className="grid min-h-[40vh] place-items-center text-[12px] text-muted">{t('common.loading')}</div>;
 };
 
