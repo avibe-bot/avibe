@@ -197,7 +197,8 @@ def _row_to_payload(
 
                     content["failure_source"]["retry"] = workspace_notice_retry_available(
                         conn,
-                        {"type": row.get("type"), "author": row.get("author"), "source": row.get("source"), "metadata": metadata},
+                        {"id": row.get("id"), "type": row.get("type"), "author": row.get("author"),
+                         "source": row.get("source"), "metadata": metadata},
                         source_session_id,
                         str(turn_id),
                     )
@@ -221,6 +222,12 @@ def _row_to_payload(
     elif not include_private_metadata:
         from storage.message_deliveries import public_message_metadata
 
+        if (conn is not None and row.get("type") == NOTIFY_TYPE and metadata.get("event") == "backend_failure"
+                and metadata.get("backend") == "claude" and metadata.get("turn_id")):
+            from core.backend_failure_retry import claude_retry_available
+
+            if not claude_retry_available(conn, metadata):
+                metadata.pop("turn_id")
         metadata = public_message_metadata(metadata, include_local_error_detail=include_local_error_detail)
     unsent = metadata.pop('topic_unsent', False) is True and row.get('author') == 'user' and is_partner_topic(row.get('session_id'))
     return {
