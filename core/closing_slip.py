@@ -135,8 +135,10 @@ def _example() -> dict:
 
 
 def _own(part: dict, key: str) -> dict:
-    """Without what stands word for word in the example."""
-    return {name: said for name, said in part.items() if name not in _example()[key] or said != _example()[key][name]}
+    """Without the example, where all of it stands there word for word. One entry alone can be meant: who really had the test machine
+    ends that with just these words, and somebody waits for it."""
+    example = _example()[key]
+    return {name: said for name, said in part.items() if name not in example} if example.items() <= part.items() else part
 
 
 def _known(value: dict) -> dict:

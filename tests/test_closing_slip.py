@@ -70,8 +70,11 @@ def test_what_is_copied_from_the_example_is_nobodys_matter():
     shown = speaking_texts.speaking_section('main', topics=True, slip=True)
     example = shown[shown.index('{"doing"'):shown.index('\ndoing: each')]
     assert json.loads(example)['doing']['rc36'] == 'signing the Mac build' and closing_slip.read(example) == closing_slip.Slip({'matters': {}}, '')
-    mine = '{"doing": {"rc36": "signing it once more", "test machine": {"done": "free again"}, "roof": "at it"}, "next": {"dark cards": {"after": "sesabc1234567/x", "message": "go"}}}'
-    assert closing_slip.read(mine).facts == {'matters': {'rc36': 'signing it once more', 'roof': 'at it'}, 'next': {'dark cards': {'after': 'sesabc1234567/x', 'message': 'go'}}}
+    assert closing_slip.read(example.replace('"doing": {', '"doing": {"roof": "at it", ')).facts == {'matters': {'roof': 'at it'}}
+    # Who really had the test machine ends it with these very words, and somebody waits for that.
+    mine = {'test machine': {'done': 'free again'}, 'roof': 'at it'}
+    waits = {'dark cards': {'after': 'sesabc1234567/x', 'message': 'go'}}
+    assert closing_slip.read(json.dumps({'doing': mine, 'next': waits})).facts == {'matters': mine, 'next': waits}
 
 
 @pytest.mark.parametrize('said,prose', [
