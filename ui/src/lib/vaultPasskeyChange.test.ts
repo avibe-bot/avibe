@@ -2382,5 +2382,153 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
         'win_step2_resume',
       );
     });
+
+    it('samples focus right when verifyWindow.windowClosed() turns true (not 3.25s later when endWhenWindowCloses rejects)', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+      enableDesktopPasskeyApp();
+      let focused = true;
+      vi.spyOn(document, 'hasFocus').mockImplementation(() => focused);
+
+      const api = makeAddApi();
+      let child2Closed = false;
+      const { sandbox1, sandbox2 } = makeSandboxes(
+        () =>
+          new Promise((_, reject) => {
+            // t = 100ms: another app (e.g. 1Password) takes focus and macOS closes Child #2.
+            setTimeout(() => {
+              focused = false;
+              child2Closed = true;
+            }, 100);
+            // t = 1500ms: 1Password dismisses and Avibe regains focus well before 3.25s.
+            setTimeout(() => {
+              focused = true;
+            }, 1_500);
+            // t = 3250ms: endWhenWindowCloses grace finally rejects the RPC.
+            setTimeout(() => {
+              reject(Object.assign(new Error('window closed'), { code: 'authorization_window_closed' }));
+            }, 3_250);
+          }),
+      );
+
+      let sbxCount = 0;
+      let openCount = 0;
+      const openAuthWindow = vi.fn(() => {
+        openCount += 1;
+        if (openCount === 1) {
+          return { id: 'win_child_1', close: vi.fn(), windowClosed: () => true };
+        }
+        return { id: 'win_child_2', close: vi.fn(), windowClosed: () => child2Closed };
+      });
+
+      const pending = runTwoPasskeysSingleWindowFlow(
+        {
+          api,
+          getSandbox: async () => (sbxCount++ === 0 ? sandbox1 : sandbox2),
+          resetSandbox: vi.fn(),
+          openAuthWindow,
+        },
+        { mode: 'add' },
+      );
+
+      await vi.advanceTimersByTimeAsync(3_400);
+      const outcome = await pending;
+
+      expect(outcome).toMatchObject({
+        ok: false,
+        stage: 'after-create',
+        reason: 'verify_window_needed',
+        staged: { rotationId: 'rot_desk_1', mode: 'add', newProviderId: '1password' },
+      });
+      expect(api.cancelVaultPasskeyChange).not.toHaveBeenCalled();
+    });
+
+    it('runPasskeyChangeStep2 applies the same focus-loss guard on a second focus loss', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+      enableDesktopPasskeyApp();
+      let focused = true;
+      vi.spyOn(document, 'hasFocus').mockImplementation(() => focused);
+
+      const api = makeAddApi();
+      let winClosed = false;
+      const { sandbox2 } = makeSandboxes(
+        () =>
+          new Promise((_, reject) => {
+            setTimeout(() => {
+              focused = false;
+              winClosed = true;
+            }, 80);
+            setTimeout(() => {
+              focused = true;
+            }, 1_400);
+            setTimeout(() => {
+              reject(Object.assign(new Error('window closed'), { code: 'authorization_window_closed' }));
+            }, 3_250);
+          }),
+      );
+      const staged: StagedPasskeyChange = {
+        rotationId: 'rot_desk_1',
+        mode: 'add',
+        verifyContext: { ...VERIFY_CONTEXT, rotationId: 'rot_desk_1', mode: 'add' },
+        stagedNewWrapMeta: NEW_WRAP_META,
+        sampleRecord: SAMPLE_RECORD,
+        oldWrapMeta: OLD_WRAP_META,
+        newProviderId: '1password',
+      };
+
+      const pending = runPasskeyChangeStep2(
+        {
+          api,
+          getSandbox: async () => sandbox2,
+          openAuthWindow: () => ({ id: 'win_step2_focus', close: vi.fn(), windowClosed: () => winClosed }),
+        },
+        staged,
+      );
+      await vi.advanceTimersByTimeAsync(3_400);
+      const outcome = await pending;
+
+      expect(outcome).toEqual({ ok: false, reason: 'verify_window_needed' });
+    });
+
+    it('returns browser_fallback and cancels /stage (never verify_window_needed) when openAuthWindow returns null after Desktop fallback tripped', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+      vi.resetModules();
+      enableDesktopPasskeyApp();
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+
+      const changeMod = await import('./vaultPasskeyChange');
+      const handoffMod = await import('./vaultBrowserHandoff');
+      const api = makeAddApi();
+      const { sandbox1, sandbox2 } = makeSandboxes();
+      let sbxCount = 0;
+      let openCount = 0;
+      const openAuthWindow = vi.fn(() => {
+        openCount += 1;
+        if (openCount === 1) {
+          return { id: 'win_child_1', close: vi.fn(), windowClosed: () => true };
+        }
+        handoffMod.recordVaultPasskeyOutcome({ code: 'authorization_popup_blocked' });
+        return null;
+      });
+
+      const pending = changeMod.runTwoPasskeysSingleWindowFlow(
+        {
+          api,
+          getSandbox: async () => (sbxCount++ === 0 ? sandbox1 : sandbox2),
+          resetSandbox: vi.fn(),
+          openAuthWindow,
+        },
+        { mode: 'add' },
+      );
+      await vi.advanceTimersByTimeAsync(50);
+      const outcome = await pending;
+
+      expect(outcome).toMatchObject({
+        ok: false,
+        stage: 'after-create',
+        reason: 'browser_fallback',
+        code: 'authorization_popup_blocked',
+      });
+      expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: 'rot_desk_1' });
+    });
   });
 });

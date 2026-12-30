@@ -484,7 +484,7 @@ export function VaultPasskeySettingsView({
                     {passkey.revoke_rollback_pending ? (
                       <span className="text-muted">
                         <span>{t('vaults.settings.passkey.noteRevokeRollbackPending')}</span>
-                        {allowTwoKeyManagement && !blockedByEntry && !needsBrowserForAdd && onUnlockNow ? (
+                        {allowTwoKeyManagement && !blockedByEntry && onUnlockNow ? (
                           <button
                             type="button"
                             disabled={anyActionBusy}
@@ -800,7 +800,11 @@ export function VaultPasskeyChangeVerifyView({
         <VaultPasskeyFacts
           lines={[
             t('vaults.settings.passkey.changeDialog.verifyFactTestOpen'),
-            t('vaults.settings.passkey.changeDialog.verifyFactStillActive'),
+            t(
+              mode === 'add'
+                ? 'vaults.settings.passkey.changeDialog.verifyFactStillActiveAdd'
+                : 'vaults.settings.passkey.changeDialog.verifyFactStillActive',
+            ),
           ]}
         />
         {error ? (

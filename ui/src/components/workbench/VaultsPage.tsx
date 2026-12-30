@@ -771,6 +771,7 @@ export const VaultsPage: React.FC = () => {
   const { capabilities } = useInstanceAuthorization();
   const isInstanceOwner = capabilities.is_instance_owner === true;
   const canManageVaultSecrets = capabilities.can_manage_instance;
+  const canManageVaultSecretsRef = useLatestRef(canManageVaultSecrets);
   const canUseVaultSecrets = capabilities.can_use_vault_secrets;
   const canReadVaultState = canUseVaultSecrets;
   const [searchParams, setSearchParams] = useSearchParams();
@@ -979,6 +980,7 @@ export const VaultsPage: React.FC = () => {
         );
         if (outcome.ok) {
           applyPasskeyChangedState(outcome.wrapMeta);
+          if (!mountedRef.current || !canManageVaultSecretsRef.current) return;
           if (outcome.passkey) setPasskeyStatusOverride(outcome.passkey);
           flowOutcomeSeqRef.current += 1;
           openSettingsDialog({
@@ -987,6 +989,12 @@ export const VaultsPage: React.FC = () => {
             beforeKeyIds,
             outcome,
           });
+          return;
+        }
+        if (!mountedRef.current || !canManageVaultSecretsRef.current) {
+          if (outcome.reason === 'verify_window_needed' && outcome.staged) {
+            void api.cancelVaultPasskeyChange({ rotation_id: outcome.staged.rotationId }).catch(() => {});
+          }
           return;
         }
         if (outcome.reason === 'browser_fallback') {
@@ -1006,12 +1014,6 @@ export const VaultsPage: React.FC = () => {
         ) {
           return;
         }
-        if (!mountedRef.current) {
-          if (outcome.reason === 'verify_window_needed' && outcome.staged) {
-            void api.cancelVaultPasskeyChange({ rotation_id: outcome.staged.rotationId }).catch(() => {});
-          }
-          return;
-        }
         // Step-3 leave after a passkey was made, unknown commit outcome, or failure all open
         // VaultSettingsDialog through the same finish handler as Settings-initiated flows.
         flowOutcomeSeqRef.current += 1;
@@ -1022,7 +1024,7 @@ export const VaultsPage: React.FC = () => {
           outcome,
         });
       } finally {
-        setBannerFlowBusy(false);
+        if (mountedRef.current) setBannerFlowBusy(false);
       }
     },
     [api, bannerFlowBusy, openSettingsDialog],

@@ -1295,6 +1295,27 @@ scenarios:
     supporting_tests:
       - tests/test_vault_passkey_change.py
       - tests/test_vault_two_passkeys.py
+  - id: AUTH-SETUP-961
+    name: Deferred Vault passkey verification resumes to commit or cancels cleanly while preserving the original key
+    status: covered
+    kind: recovery_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_vault_passkey_deferred_verification_resume_and_cancel
+    reason: >-
+      Real management HTTP, SQLite and synthetic WebAuthn proofs hold a staged
+      second-passkey rotation across a deferred verification boundary (such as a
+      desktop focus-loss pause between Step 2 and Step 3). While staged, Key 1
+      remains the sole active factor and Standard-to-Protected upgrades are
+      fenced with passkey_change_in_flight; resuming verification commits both
+      keys cleanly on live policy challenges, while cancelling releases the
+      staged slot immediately (unblocking upgrades) and leaves Key 1 and
+      existing Vault entries untouched.
+    supporting_tests:
+      - tests/test_vault_passkey_change.py
+      - tests/test_vault_two_passkeys.py
+      - ui/src/lib/vaultPasskeyChange.test.ts
+      - ui/src/components/ui/vault-settings-dialog.test.tsx
   - id: AUTH-SETUP-950
     name: Owner replaces a forgotten Vault Passkey after the last Protected item is removed
     status: covered

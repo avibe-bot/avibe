@@ -366,13 +366,13 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
     expect(addBtn.querySelector('.animate-spin')).toBeNull();
     unlockingView.unmount();
 
-    // Hidden when needsBrowserForAdd or entryIssue is set.
+    // Visible in browser-handoff mode (calls browser handoff via onUnlockNow), hidden only when blockedByEntry.
     const browserView = renderSettings(keys, 'zh', {
       passkeyOverrides: { revoke_rollback_pending: true },
       needsBrowserForAdd: true,
       onUnlockNow,
     });
-    expect(browserView.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+    expect(browserView.getByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeTruthy();
     browserView.unmount();
 
     const blockedView = renderSettings(keys, 'zh', {
@@ -431,6 +431,8 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
     );
     expect(addView.getAllByText(zh.vaults.settings.passkey.addSecond).length).toBeGreaterThan(0);
     expect(addView.queryByText(zh.vaults.settings.passkey.changeDialog.step2)).toBeNull();
+    expect(addView.getByText(zh.vaults.settings.passkey.changeDialog.verifyFactStillActiveAdd)).toBeTruthy();
+    expect(addView.queryByText(zh.vaults.settings.passkey.changeDialog.verifyFactStillActive)).toBeNull();
     expect(addView.getByRole('button', { name: zh.vaults.settings.passkey.changeDialog.verifyAction })).toBeTruthy();
     addView.unmount();
 
@@ -448,5 +450,6 @@ describe('VaultPasskeySettingsView same-day passkey name_tag', () => {
     );
     expect(legacyView.getAllByText(zh.vaults.settings.passkey.changeDialog.title).length).toBeGreaterThan(0);
     expect(legacyView.getByText(zh.vaults.settings.passkey.changeDialog.step2)).toBeTruthy();
+    expect(legacyView.getByText(zh.vaults.settings.passkey.changeDialog.verifyFactStillActive)).toBeTruthy();
   });
 });

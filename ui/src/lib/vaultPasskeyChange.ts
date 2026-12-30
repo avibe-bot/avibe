@@ -35,7 +35,7 @@ import type {
   VaultPasskeyStatus,
 } from '@/context/ApiContext';
 import { canRunDesktopVaultPasskey } from './desktopShell';
-import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
+import { isVaultPasskeyFallback, vaultPasskeyHandoff } from './vaultBrowserHandoff';
 import { vaultErrorMessage } from './vaultErrors';
 import {
   isPasskeyRotateRevokeChosenResult,
@@ -242,6 +242,7 @@ const DESKTOP_WINDOW_CLOSE_WAIT_MS = 2_000;
 const DESKTOP_WINDOW_CLOSE_POLL_MS = 15;
 const DESKTOP_FOCUS_WAIT_MS = 1_500;
 const DESKTOP_FOCUS_POLL_MS = 50;
+const DESKTOP_WINDOW_CLOSE_WATCH_POLL_MS = 50;
 const DESKTOP_FOCUS_RECHECK_DELAY_MS = 300;
 
 function isDocumentActiveAndFocused(): boolean {
@@ -249,9 +250,71 @@ function isDocumentActiveAndFocused(): boolean {
   return document.visibilityState === 'visible' && document.hasFocus();
 }
 
-function delay(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
+type CloseFocusWatcher = {
+  /**
+   * Returns true if Avibe was unfocused ~300 ms after `win.windowClosed()` first turned true
+   * (captured right when the window closed rather than waiting 3+ s for `endWhenWindowCloses`).
+   */
+  wasFocusLostAtClose: () => Promise<boolean>;
+  stop: () => void;
+};
+
+function watchWindowCloseFocusLoss(win: VaultAuthorizationWindow): CloseFocusWatcher {
+  let samplePromise: Promise<boolean> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let sampleTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolveSample: ((lost: boolean) => void) | null = null;
+
+  const stopPolling = (): void => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const startSample = (): Promise<boolean> => {
+    if (samplePromise) return samplePromise;
+    stopPolling();
+    samplePromise = new Promise<boolean>((resolve) => {
+      resolveSample = resolve;
+      sampleTimer = setTimeout(() => {
+        sampleTimer = null;
+        resolveSample = null;
+        resolve(!isDocumentActiveAndFocused());
+      }, DESKTOP_FOCUS_RECHECK_DELAY_MS);
+    });
+    return samplePromise;
+  };
+
+  if (win.windowClosed) {
+    if (win.windowClosed()) {
+      void startSample();
+    } else {
+      pollTimer = setInterval(() => {
+        if (win.windowClosed?.()) void startSample();
+      }, DESKTOP_WINDOW_CLOSE_WATCH_POLL_MS);
+    }
+  }
+
+  return {
+    wasFocusLostAtClose: async () => {
+      if (samplePromise) return samplePromise;
+      if (win.windowClosed?.() === true) return startSample();
+      return false;
+    },
+    stop: () => {
+      stopPolling();
+      if (sampleTimer !== null) {
+        clearTimeout(sampleTimer);
+        sampleTimer = null;
+      }
+      if (resolveSample) {
+        const settle = resolveSample;
+        resolveSample = null;
+        settle(false);
+      }
+    },
+  };
 }
 
 async function waitForWindowClosed(win: VaultAuthorizationWindow, timeoutMs: number): Promise<void> {
@@ -592,6 +655,9 @@ export async function runPasskeyChangeStep1(
     return { ok: false, stage: 'before-create', ...info };
   }
   if (!authWindow) {
+    if (vaultPasskeyHandoff() === 'fallback') {
+      return { ok: false, stage: 'before-create', reason: 'browser_fallback', code: 'authorization_popup_blocked' };
+    }
     return { ok: false, stage: 'before-create', reason: 'popup_blocked', code: 'authorization_popup_blocked' };
   }
 
@@ -900,11 +966,15 @@ export async function runPasskeyChangeStep2(
     return { ok: false, ...classifySandboxError(error) };
   }
   if (!authWindow) {
+    if (vaultPasskeyHandoff() === 'fallback') {
+      return { ok: false, reason: 'browser_fallback', code: 'authorization_popup_blocked' };
+    }
     return { ok: false, reason: 'popup_blocked', code: 'authorization_popup_blocked' };
   }
 
   let tap3: PasskeyRotateVerifyResult;
   let sandbox2: PasskeyChangeSandbox | null = null;
+  const desktopCloseWatch = canRunDesktopVaultPasskey() ? watchWindowCloseFocusLoss(authWindow) : null;
   try {
     sandbox2 = await getSandbox();
     tap3 = await sandbox2.verifyReplacementPasskey(
@@ -917,7 +987,16 @@ export async function runPasskeyChangeStep2(
       authWindow.id,
     );
   } catch (error) {
-    if (errorCode(error) === 'passkey_rotate_expired') {
+    const code = errorCode(error);
+    if (
+      desktopCloseWatch
+      && !isVaultPasskeyFallback(error)
+      && (code === 'authorization_window_closed' || code === 'sandbox_reset')
+      && await desktopCloseWatch.wasFocusLostAtClose()
+    ) {
+      return { ok: false, reason: 'verify_window_needed' };
+    }
+    if (code === 'passkey_rotate_expired') {
       const outcome = await resolvePasskeyRotateExpiry({
         api: deps.api,
         sandbox: sandbox2,
@@ -932,6 +1011,7 @@ export async function runPasskeyChangeStep2(
     }
     return { ok: false, ...classifySandboxError(error) };
   } finally {
+    desktopCloseWatch?.stop();
     authWindow.close();
   }
 
@@ -1054,6 +1134,9 @@ export async function runTwoPasskeysSingleWindowFlow(
     return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
   }
   if (!authWindow) {
+    if (vaultPasskeyHandoff() === 'fallback') {
+      return { ok: false, stage: 'before-create', reason: 'browser_fallback', code: 'authorization_popup_blocked' };
+    }
     return { ok: false, stage: 'before-create', reason: 'popup_blocked', code: 'authorization_popup_blocked' };
   }
 
@@ -1293,6 +1376,9 @@ export async function runTwoPasskeysSingleWindowFlow(
         return { ok: false, stage: 'after-create', ...classifySandboxError(error) };
       }
       if (!verifyWindow) {
+        if (vaultPasskeyHandoff() === 'fallback') {
+          return { ok: false, stage: 'after-create', reason: 'browser_fallback', code: 'authorization_popup_blocked' };
+        }
         skipFinallyCancel = true;
         return {
           ok: false,
@@ -1322,6 +1408,7 @@ export async function runTwoPasskeysSingleWindowFlow(
 
     let tap3: PasskeyRotateVerifyResult;
     let sandbox2: PasskeyChangeSandbox | null = null;
+    const desktopCloseWatch = desktopCloseAndReopen ? watchWindowCloseFocusLoss(verifyWindow) : null;
     try {
       sandbox2 = await getSandbox();
       tap3 = await sandbox2.verifyReplacementPasskey(
@@ -1336,23 +1423,21 @@ export async function runTwoPasskeysSingleWindowFlow(
     } catch (error) {
       const code = errorCode(error);
       if (
-        desktopCloseAndReopen
+        desktopCloseWatch
+        && !isVaultPasskeyFallback(error)
         && (code === 'authorization_window_closed' || code === 'sandbox_reset')
-        && verifyWindow.windowClosed?.() === true
+        && await desktopCloseWatch.wasFocusLostAtClose()
       ) {
-        // Focus-race safety net: wait briefly so macOS can return key focus if the user closed
-        // Child #2 themselves; if Avibe is still unfocused, another app stole focus and caused
-        // macOS to close Child #2, so keep `/stage` alive for a one-click verify resume.
-        await delay(DESKTOP_FOCUS_RECHECK_DELAY_MS);
-        if (!isDocumentActiveAndFocused()) {
-          skipFinallyCancel = true;
-          return {
-            ok: false,
-            stage: 'after-create',
-            reason: 'verify_window_needed',
-            staged: stagedInfo,
-          };
-        }
+        // Focus-race safety net: focus was sampled ~300 ms after Child #2 actually closed (not
+        // 3+ s later when `endWhenWindowCloses` rejected), so an active-window focus loss keeps
+        // `/stage` alive for a one-click verify resume.
+        skipFinallyCancel = true;
+        return {
+          ok: false,
+          stage: 'after-create',
+          reason: 'verify_window_needed',
+          staged: stagedInfo,
+        };
       }
       if (code === 'passkey_rotate_expired') {
         keepWindowOpenOnExpired = true;
@@ -1383,6 +1468,7 @@ export async function runTwoPasskeysSingleWindowFlow(
       }
       return { ok: false, stage: 'after-create', ...classifySandboxError(error) };
     } finally {
+      desktopCloseWatch?.stop();
       if (!keepWindowOpenOnExpired) verifyWindow.close();
     }
 

@@ -185,7 +185,6 @@ export const VaultSettingsDialog: React.FC<{
   const pendingReconcileBeforeIdsRef = useRef<string[] | null>(null);
   const lastConsumedOutcomeIdRef = useRef<number | null>(null);
   const openRef = useLatestRef(open);
-  const initialFlowOutcomeRef = useLatestRef(initialFlowOutcome);
   const onPasskeyStatusChangeRef = useLatestRef(onPasskeyStatusChange);
   const mountedRef = useRef(true);
 
@@ -405,21 +404,6 @@ export const VaultSettingsDialog: React.FC<{
     setStagedChange(null);
     setPendingReconcile(null);
 
-    // Apply any handoff outcome from the VaultsPage top notice AFTER the open resets above so they
-    // never wipe the badge, post-create guidance, or uncertain-confirm view. VaultsPage already
-    // called `applyPasskeyChangedState` before opening Settings, so skip the redundant call here.
-    const handoff = initialFlowOutcomeRef.current;
-    if (handoff && lastConsumedOutcomeIdRef.current !== handoff.id) {
-      lastConsumedOutcomeIdRef.current = handoff.id;
-      applyTwoPasskeysOutcomeRef.current(handoff.outcome, {
-        mode: handoff.mode,
-        beforeKeyIds: handoff.beforeKeyIds,
-        skipOpenCheck: true,
-        skipRefresh: true,
-        skipApplyPasskeyChanged: true,
-      });
-    }
-
     const policyGenAt = policyGenerationRef.current;
     api
       .getVaultSettings()
@@ -437,6 +421,22 @@ export const VaultSettingsDialog: React.FC<{
       alive = false;
     };
   }, [open, api, applyLoadedSettings, cancelStagedRotation]);
+
+  // Consume any handoff outcome from the VaultsPage top notice AFTER the open/reset effect above
+  // AND whenever a new handoff arrives while Settings is already open (e.g. user opened Settings
+  // manually while a Banner passkey flow was still in flight).
+  useEffect(() => {
+    if (!open || !initialFlowOutcome) return;
+    if (lastConsumedOutcomeIdRef.current === initialFlowOutcome.id) return;
+    lastConsumedOutcomeIdRef.current = initialFlowOutcome.id;
+    applyTwoPasskeysOutcomeRef.current(initialFlowOutcome.outcome, {
+      mode: initialFlowOutcome.mode,
+      beforeKeyIds: initialFlowOutcome.beforeKeyIds,
+      skipOpenCheck: true,
+      skipRefresh: true,
+      skipApplyPasskeyChanged: true,
+    });
+  }, [open, initialFlowOutcome]);
 
   useEffect(() => {
     if (!open) return;
@@ -624,6 +624,10 @@ export const VaultSettingsDialog: React.FC<{
 
   const onUnlockNow = async () => {
     if (unlocking || changing || resetting || reconciling) return;
+    if (needsBrowserForChange) {
+      openVaultsInBrowser({ kind: 'passkey-change' });
+      return;
+    }
     setUnlocking(true);
     setError(null);
     try {
@@ -833,6 +837,15 @@ export const VaultSettingsDialog: React.FC<{
         );
         setView('settings');
         void refreshSettingsSilently();
+        return;
+      }
+      if (outcome.reason === 'verify_window_needed') {
+        if (!mountedRef.current || !openRef.current) {
+          void cancelStagedRotation(active.rotationId);
+          return;
+        }
+        verifyStagedIdRef.current = active.rotationId;
+        setView('change-verify');
         return;
       }
       if (outcome.reason === 'popup_blocked') {

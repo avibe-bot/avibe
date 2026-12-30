@@ -2307,6 +2307,84 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
     }
   });
 
+  it('adopts Banner verify_window_needed even when Settings was opened manually mid-flight, and cancels staged rotation if VaultsPage unmounts mid-flight', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+    apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    const cancelSpy = vi.fn().mockResolvedValue({ ok: true, cancelled: true });
+    apiRecord.cancelVaultPasskeyChange = cancelSpy;
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    const passkeyChange = await import('../../lib/vaultPasskeyChange');
+    const stagedAdd = {
+      rotationId: 'rot_banner_open_gear',
+      mode: 'add' as const,
+      verifyContext: {
+        version: 1,
+        action: 'vault_passkey_rotate_verify' as const,
+        rotationId: 'rot_banner_open_gear',
+        challengeId: 'ch_banner_g',
+        challenge: 'abc',
+        rpId: 'sandbox.avibe.bot',
+        origin: 'https://sandbox.avibe.bot',
+        credentialId: 'cred_new',
+        issuedAt: 1,
+        expiresAt: 2,
+        signature: 'sig',
+        mode: 'add' as const,
+      },
+      stagedNewWrapMeta: '{"v":2,"copies":[1,2]}',
+      sampleRecord: null,
+      oldWrapMeta: '{"v":2,"copies":[1]}',
+      newProviderId: '1password',
+    };
+
+    let resolveMidFlight!: (outcome: unknown) => void;
+    const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveMidFlight = resolve; }),
+    );
+
+    try {
+      // 1. User clicks Banner Add, then manually opens Settings gear while the flow is in flight.
+      const firstRender = renderPage(remoteOwner);
+      fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+      fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.title }));
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+
+      // Now Banner flow resolves with verify_window_needed while Settings is already open.
+      resolveMidFlight({
+        ok: false,
+        stage: 'after-create',
+        reason: 'verify_window_needed',
+        staged: stagedAdd,
+      });
+      expect(await screen.findByText(en.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+      expect(screen.getByText(en.vaults.settings.passkey.changeDialog.verifyFactStillActiveAdd)).toBeTruthy();
+      firstRender.unmount();
+
+      // 2. VaultsPage unmounts while Banner flow is in flight -> cancels staged rotation immediately.
+      cancelSpy.mockClear();
+      let resolveUnmounted!: (outcome: unknown) => void;
+      flowSpy.mockImplementationOnce(() => new Promise((resolve) => { resolveUnmounted = resolve; }));
+      const secondRender = renderPage(remoteOwner);
+      fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+      secondRender.unmount();
+      resolveUnmounted({
+        ok: false,
+        stage: 'after-create',
+        reason: 'verify_window_needed',
+        staged: { ...stagedAdd, rotationId: 'rot_banner_unmount' },
+      });
+      await waitFor(() =>
+        expect(cancelSpy).toHaveBeenCalledExactlyOnceWith({ rotation_id: 'rot_banner_unmount' }),
+      );
+    } finally {
+      flowSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('opens Settings with the fallback note when Banner Add ends in browser_fallback on Desktop App', async () => {
     vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
     vi.stubGlobal('isSecureContext', true);

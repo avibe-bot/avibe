@@ -1452,12 +1452,16 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
     cleanup();
 
-    // 2. needsBrowserForAdd (desktop shell) -> hidden even when revoke_rollback_pending is true.
+    // 2. needsBrowserForAdd (non-capable desktop shell) -> stays visible and hands off to browser on click.
     (window as unknown as { __AVIBE_DESKTOP_SHELL__?: boolean }).__AVIBE_DESKTOP_SHELL__ = true;
     api.getVaultSettings.mockResolvedValue(settingsResponse(pendingPasskey));
     await renderDialog('zh');
     expect(await screen.findByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.openNow })).toBeNull();
+    const desktopOpenNow = screen.getByRole('button', { name: zh.vaults.settings.passkey.openNow });
+    fireEvent.click(desktopOpenNow);
+    expect(openVaultsInBrowser).toHaveBeenCalledExactlyOnceWith({ kind: 'passkey-change' });
+    expect(vault.unlockPasskey).not.toHaveBeenCalled();
+    openVaultsInBrowser.mockReset();
     Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
     cleanup();
 
@@ -1751,6 +1755,62 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
       reason: 'verify_window_needed',
       staged: stagedAdd,
     });
+    await waitFor(() =>
+      expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: stagedAdd.rotationId }),
+    );
+    cleanup();
+
+    // 5. Second focus loss during Step-2 verify click keeps change-verify open without cancelling /stage.
+    api.cancelVaultPasskeyChange.mockClear();
+    runTwoPasskeysSingleWindowFlow.mockResolvedValueOnce({
+      ok: false,
+      stage: 'after-create',
+      reason: 'verify_window_needed',
+      staged: stagedAdd,
+    });
+    runPasskeyChangeStep2.mockResolvedValueOnce({
+      ok: false,
+      reason: 'verify_window_needed',
+    });
+
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond }));
+    expect(await screen.findByText(zh.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.settings.passkey.changeDialog.verifyAction }));
+    await waitFor(() => expect(runPasskeyChangeStep2).toHaveBeenCalledTimes(2));
+    expect(screen.getByText(zh.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+    expect(api.cancelVaultPasskeyChange).not.toHaveBeenCalled();
+    cleanup();
+
+    // 6. When Settings is already open and a Banner initialFlowOutcome arrives later, adopts change-verify and cancels on close.
+    api.cancelVaultPasskeyChange.mockClear();
+    const alreadyOpen = await renderDialog('zh');
+    await screen.findByRole('button', { name: zh.vaults.settings.passkey.addSecond });
+    alreadyOpen.rerender(
+      <I18nextProvider i18n={alreadyOpen.i18n}>
+        <VaultSettingsDialog
+          open
+          onOpenChange={alreadyOpen.onOpenChange}
+          initialFlowOutcome={{
+            id: 99,
+            mode: 'add',
+            beforeKeyIds: [KEY_ONEPW.id],
+            outcome: {
+              ok: false,
+              stage: 'after-create',
+              reason: 'verify_window_needed',
+              staged: stagedAdd,
+            },
+          }}
+        />
+      </I18nextProvider>,
+    );
+    expect(await screen.findByText(zh.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+    alreadyOpen.rerender(
+      <I18nextProvider i18n={alreadyOpen.i18n}>
+        <VaultSettingsDialog open={false} onOpenChange={alreadyOpen.onOpenChange} initialFlowOutcome={null} />
+      </I18nextProvider>,
+    );
     await waitFor(() =>
       expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: stagedAdd.rotationId }),
     );

@@ -110,11 +110,12 @@ export function recordVaultPasskeyOutcome(
     return false;
   }
   const code = typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'sandbox_error';
+  if (notWhereItRuns(code)) return false;
   if (!immediateFallback) {
     if (code === 'passkey_cancelled' || cancelMayBeFailure) {
       cancelsInARow += 1;
       if (cancelsInARow < CANCELS_BEFORE_BROWSER) return false;
-    } else if (CANCELLED.has(code) || notWhereItRuns(code)) {
+    } else if (CANCELLED.has(code)) {
       return false;
     }
   }
