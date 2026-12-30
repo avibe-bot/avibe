@@ -540,8 +540,9 @@ async def test_main_steer_keeps_inflight_topic_response_private(
     assert seen.status_code == viewer_seen.status_code == acts.status_code == 200
     assert "private answer" not in seen.text and "confidential argument" not in seen.text and "Zebrafink" not in acts.text
     assert "Zebrafink" not in viewer_seen.text
-    # Final messages are shown nowhere. In the main chat, the owner sees every step of the Turn.
-    assert "Public answer" not in seen.text and history(engine, sid) == [("user", "Zebrafink question")]
+    # He asked last in the main chat, was told nothing, and nothing came of the line about it: he is shown the last words, and they
+    # alone (``core.closing_slip.unsaid``). In the main chat, the owner sees every step of the Turn.
+    assert "Public answer for the member" in seen.text and history(engine, sid) == [("user", "Zebrafink question")]
     groups = owner("GET", f"/api/sessions/{bot.session_id}/activity").get_json()["groups"]
     assert bool(groups) == bool(calls)
     # Live, too: in the main chat, for its owner alone.
