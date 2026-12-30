@@ -43,6 +43,8 @@ type SelectionState = {
   left: number;
   first: SelectionRect;
   last: SelectionRect;
+  /** The part of the chat in view: what runs beyond it is behind the header or the composer. */
+  room: { top: number; bottom: number };
 };
 
 const TOOLBAR_H = 36;
@@ -193,6 +195,8 @@ export const SelectionQuoteToolbar: React.FC<{
   const pendingTouchClickRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const [width, setWidth] = useState(0);
   const [height, setHeight] = useState(TOOLBAR_H);
+  // What the phone keeps for its clock: in the App the page runs up under it, and nothing there can be tapped.
+  const [clock, setClock] = useState(0);
   // Touch (coarse pointer — phones AND tablets/iPads) is where the OS selection
   // menu coexists; it drives the stagger-positioning.
   const [isTouch] = useState(
@@ -229,6 +233,7 @@ export const SelectionQuoteToolbar: React.FC<{
       return;
     }
     drawnRef.current = range.cloneRange();
+    const room = container.getBoundingClientRect();
     const where = messageOf(range);
     const quoted = where.from ? selectedWords(range) : null;
     setSel({
@@ -242,6 +247,7 @@ export const SelectionQuoteToolbar: React.FC<{
       left: rect.left + rect.width / 2,
       first: lineRects[0] ?? rect,
       last: lineRects[lineRects.length - 1] ?? rect,
+      room: { top: room.top, bottom: room.bottom },
     });
   }, [containerRef]);
 
@@ -441,6 +447,7 @@ export const SelectionQuoteToolbar: React.FC<{
     if (sel && toolbarRef.current) {
       setWidth(toolbarRef.current.offsetWidth);
       setHeight(toolbarRef.current.offsetHeight || TOOLBAR_H);
+      setClock(Number.parseFloat(getComputedStyle(toolbarRef.current).scrollMarginTop) || 0);
     }
   }, [sel, onQuote, onReact, onAskInNew, isTouch, todoPlace, canTodo]);
 
@@ -554,9 +561,13 @@ export const SelectionQuoteToolbar: React.FC<{
 
   const toolbarHeight = height || TOOLBAR_H;
   const placementGap = isTouch ? SELECTION_HANDLE_GAP : GAP;
-  const topEdge = EDGE;
-  const bottomEdge = Math.max(EDGE, window.innerHeight - toolbarHeight - EDGE);
-  const clampTop = (rawTop: number) => Math.min(Math.max(rawTop, topEdge), bottomEdge);
+  const topEdge = clock + EDGE;
+  const bottomEdge = Math.max(topEdge, window.innerHeight - toolbarHeight - EDGE);
+  // Beside its words the toolbar may lie over the header or the composer. Where the words run out of
+  // view it has no place of its own, and stays inside the part of the chat that is seen.
+  const roomTop = Math.min(Math.max(sel.room.top + EDGE, topEdge), bottomEdge);
+  const roomBottom = Math.max(Math.min(sel.room.bottom - toolbarHeight - EDGE, bottomEdge), roomTop);
+  const clampTop = (rawTop: number) => (rawTop < topEdge ? roomTop : rawTop > bottomEdge ? roomBottom : rawTop);
   const preferBelow = (sel.top + sel.bottom) / 2 >= window.innerHeight / 2;
   // Anchor above/below the vertical extent of BOTH endpoint lines. On a single
   // line, the first and last rects can differ by a fraction of a pixel (bold vs
@@ -612,14 +623,14 @@ export const SelectionQuoteToolbar: React.FC<{
     const middleStart = sel.first.bottom + SELECTION_HANDLE_GAP;
     const middleEnd = sel.last.top - SELECTION_HANDLE_GAP - toolbarHeight;
     const middleTop = middleStart <= middleEnd
-      ? clampTop((middleStart + middleEnd) / 2)
+      ? Math.min(Math.max((middleStart + middleEnd) / 2, roomTop), roomBottom)
       : null;
     const candidates = [
       preferBelow ? preferredBelowTop : preferredAboveTop,
       preferBelow ? preferredAboveTop : preferredBelowTop,
       ...(middleTop === null ? [] : [middleTop]),
-      topEdge,
-      bottomEdge,
+      roomTop,
+      roomBottom,
     ];
     const safeCandidate = candidates.find((candidateTop) => !intersectsSafeRect(candidateTop));
     top = safeCandidate ?? candidates.reduce((best, candidateTop) => (
@@ -681,7 +692,8 @@ export const SelectionQuoteToolbar: React.FC<{
       role="toolbar"
       onTouchEnd={handleTouchEnd}
       style={{ position: 'fixed', top, left, maxWidth: 'calc(100vw - 16px)', transform: 'translateX(-50%)', zIndex: 60 }}
-      className="flex flex-col overflow-hidden rounded-lg border border-edge bg-popover shadow-elevation-2"
+      // The scroll margin only tells the safe area to the measurement above.
+      className="flex scroll-mt-[env(safe-area-inset-top)] flex-col overflow-hidden rounded-lg border border-edge bg-popover shadow-elevation-2"
     >
       {from && (
         <Hand>
