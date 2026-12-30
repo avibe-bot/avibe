@@ -92,6 +92,7 @@ def test_a_strangers_letter_in_every_place_it_stands(down, small):
     from tests.test_mail_strangers import _open, _yes
 
     homes = down.up.homes  # noqa: F811
+    homes.relay.advance(10 * 86_400)  # What came before 12-28 counts as seen.
     for name in ("One", "Two"):
         with homes.services[name].engine.begin() as conn:
             conn.execute(models.mail_friends.delete())
@@ -105,7 +106,8 @@ def test_a_strangers_letter_in_every_place_it_stands(down, small):
     uid = _came(down.up)[0].id
     seen = _nothing_technical(_api(homes, "Two", "stranger", id=uid))
     assert seen["text"] == "Here they are." and [each["state"] for each in seen["later"]] == ["waits"]
-    with homes.services["Two"].engine.connect() as conn:
+    with homes.services["Two"].engine.begin() as conn:  # Its row in his Inbox, as the lane of the notices puts it there.
+        conn.execute(models.mail_friend_work.insert().values(**mail_key_notices.ROWS, slot="first", id="row", created_at="now", due_at="now", payload_json=json.dumps(dict(uid=uid))))
         row, = _nothing_technical(mail_key_notices.rows(conn))
     assert row["text"] == "Here they are."
     assert [each["state"] for each in _api(homes, "Two", "fetch", id=uid, n="0")["later"]] == ["coming"]
