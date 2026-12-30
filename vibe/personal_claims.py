@@ -20,7 +20,7 @@ from vibe import desktop_local_instance as local, remote_access
 from vibe.desktop_claim_admission import ClaimHome
 from vibe.personal_claim_client import (
     ClaimError, ClaimsClient, ConfirmedRefusal, OtherAccountRefusal, ConstrainedClaimsClient, Grant, Pending, Ticket,
-    _valid_hostname, local_origin, loopback_origin, return_proof, text,
+    _valid_hostname, from_page, local_origin, loopback_origin, return_proof, text,
 )
 
 
@@ -290,11 +290,11 @@ class _Flow:
 
     def callback(self, origin, browser, state, *, token=None):
         with self.lock:
-            if (not self.ticket or self.mode != "redirect" or self.origin != origin or self.cancelled or self.returned
+            if (not self.ticket or not from_page(self.mode) or self.origin != origin or self.cancelled or self.returned
                     or self.view["state"] not in ("pending", "waiting") or time.time() >= self.ticket.deadline
                     or not self._browser or not self._proof or not _matches(self._browser, browser) or not _matches(self._proof, state)):
                 raise ClaimError("invalid_return")
-            if self.constrained:
+            if self.constrained or self.mode == "page":
                 if self._cleanup_client is None:
                     raise ClaimError("invalid_return")
                 self._cleanup_client.confirm_return(self.ticket, token)
@@ -310,7 +310,7 @@ class _Flow:
         The same browser nonce and state proof as a return; it can only end this claim.
         """
         with self.lock:
-            if (not self.ticket or self.mode != "redirect" or self.origin != origin or self.cancelled or self.returned
+            if (not self.ticket or not from_page(self.mode) or self.origin != origin or self.cancelled or self.returned
                     or self.view["state"] not in ("pending", "waiting") or time.time() >= self.ticket.deadline
                     or not self._browser or not self._proof or not _matches(self._browser, browser) or not _matches(self._proof, state)):
                 raise ClaimError("invalid_return")
@@ -364,7 +364,7 @@ class _Flow:
         if not text(source.device, 120):
             raise ClaimError("invalid_device_name")
         client = source.client()
-        state = secrets.token_urlsafe(32) if self.mode == "redirect" else ""
+        state = secrets.token_urlsafe(32) if from_page(self.mode) else ""
         if self.mode == "desktop" and self.cancelled:
             self.update("declined")
             return
@@ -379,7 +379,7 @@ class _Flow:
                 self.update("declined")
                 return
             self.update("pending")
-            if self.mode == "redirect":
+            if from_page(self.mode):
                 self._browser = secrets.token_urlsafe(32)
                 if self.constrained:
                     self.reset_browser = reset_browser_token(self._browser)
@@ -394,7 +394,7 @@ class _Flow:
         del state
         if self.show is not None:
             self.show(ticket.url)
-        if self.mode == "redirect":
+        if from_page(self.mode):
             with self.lock:
                 self.lock.wait_for(lambda: self.returned or self.cancelled, timeout=max(0, ticket.deadline - time.time()))
         elif self.mode == "desktop":
@@ -440,7 +440,7 @@ class _Flow:
                                         **({"owner_hint": refusal.owner_hint} if refusal.owner_hint else {}))
                         return
                     except ClaimError as error:
-                        if self.mode == "redirect" and not self.constrained:
+                        if from_page(self.mode) and not self.constrained:
                             if error.code in ("rate_limited", "control_plane_unreachable"):
                                 self._wait(max(1, error.retry_after), interrupt=False)
                                 raise ClaimError("invalid_return") from None
@@ -452,7 +452,7 @@ class _Flow:
                     # Discard even a valid grant before doing any local preflight work.
                     if self.mode == "desktop" and self.cancelled:
                         continue
-                    if self.mode == "redirect" and isinstance(result, Pending):
+                    if from_page(self.mode) and isinstance(result, Pending):
                         self._wait(result.delay, interrupt=False)
                         raise ClaimError("invalid_return")
                     if isinstance(result, Grant):
@@ -461,7 +461,7 @@ class _Flow:
                             # left to ask, unless somebody is at a terminal.
                             other = result.instance != source.instance
                             approved = not other and (self.confirm is None or self._asked(result))
-                        elif self.mode == "redirect":
+                        elif from_page(self.mode):
                             approved = self.returned and redirect_origin_allows_auto_accept(
                                 self.origin, admitted_owner=self.admitted_owner,
                             )
@@ -539,6 +539,7 @@ class _Flow:
                         self.update("bound", account={"email": grant.email}, hostname=grant.hostname,
                                     **({"organization": grant.organization} if grant.organization else {}),
                                     **({"replaces": grant.replaces} if grant.replaces else {}),
+                                    **({"shared": True} if grant.shared else {}),
                                     **({"health_reconnect": True} if health else {}),
                                     **({"binding_disposition": paired["binding_disposition"]} if self.constrained else {}))
                         return
@@ -789,6 +790,13 @@ class _RebindFlow(_Flow):
 class RedirectClaims:
     flow_type = _Flow
 
+    @staticmethod
+    def _mode():
+        """``page``: this Avibe redeems an ordinary key too, so avibe.bot offers what comes with one. Asleep as in ``_link_mode``."""
+        from vibe import remote_login_release
+
+        return "page" if remote_login_release.awake() else "redirect"
+
     def __init__(self):
         self._lock = threading.Lock()
         self._flow = None
@@ -802,7 +810,7 @@ class RedirectClaims:
                     ticket = self._flow.ticket
                     raise ClaimError("claim_in_progress", 0 if ticket else 1,
                                      claim_id=ticket.id if ticket else None, expires_at=ticket.expiry if ticket else None)
-            flow = self._flow = self.flow_type("redirect", locale, origin=origin, admitted_owner=admitted_owner, on_bound=on_bound)
+            flow = self._flow = self.flow_type(self._mode(), locale, origin=origin, admitted_owner=admitted_owner, on_bound=on_bound)
             threading.Thread(target=flow.run, name="personal-claim", daemon=True).start()
         flow.ready.wait()
         with flow.lock:
@@ -864,8 +872,12 @@ class RedirectClaims:
         if flow.constrained:
             if not direct:
                 raise ClaimError("invalid_return")
-            expected.add("callback_token")
+            expected.add(token := "callback_token")
             cookie_name = "avibe_rebind_browser"
+        elif flow.mode == "page":
+            expected.add(token := "return_token")
+        else:
+            token = None
         data = dict(fields)
         nonces = [value for name, value in cookies if name == cookie_name]
         if data.get("outcome") == "declined":
@@ -876,7 +888,7 @@ class RedirectClaims:
         if "outcome" in data:
             flow.declined_by_return(origin, nonces[0], data["state"])
         else:
-            flow.callback(origin, nonces[0], data["state"], token=data.get("callback_token"))
+            flow.callback(origin, nonces[0], data["state"], token=data.get(token))
         return cookie_name
 
     def callback(self, claim_id, origin, browser, state):
@@ -915,6 +927,10 @@ class SignInClaims(RedirectClaims):
 
 class RebindClaims(RedirectClaims):
     flow_type = _RebindFlow
+
+    @staticmethod
+    def _mode():
+        return "redirect"
 
     def state(self, claim_id):
         view = super().state(claim_id)

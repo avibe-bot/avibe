@@ -181,6 +181,11 @@ def _retry_after(value: str) -> int:
     return 5
 
 
+def from_page(mode: str) -> bool:
+    """Begun by a page on this computer: its browser goes to avibe.bot and comes back with a proof."""
+    return mode in ("redirect", "page")
+
+
 class ClaimsClient:
     _user_code = re.compile(r"[A-Z2-9]{10}", re.ASCII)
 
@@ -225,7 +230,7 @@ class ClaimsClient:
             raise ClaimError("control_plane_unreachable" if error == "pairing_backend_unresolvable" else "invalid_backend", 5)
         self.base = self._target.base_url
         self._verifier = secrets.token_urlsafe(32)
-        self._decision_ticket = None
+        self._decision_ticket = self._return_token = None
 
     def _post(self, suffix: str, payload: dict, *, accepting: bool = False):
         """Try each pinned address at connect time. Never duplicate an ambiguous start POST."""
@@ -287,7 +292,7 @@ class ClaimsClient:
             raise ClaimError("invalid_backend")  # never send the machine identity to an alternate issuer
         payload = {"installation_id": installation, "device_name": device, "mode": mode, "locale": locale,
                    "code_challenge": s256(self._verifier)}
-        if mode == "redirect":
+        if from_page(mode):
             if not local_origin(origin):
                 raise ClaimError("link_required")
             # Cancelling at avibe.bot may then bring the browser back here (outcome=declined).
@@ -337,8 +342,16 @@ class ClaimsClient:
             pass
         raise ClaimError("fresh_claim_required")
 
+    def confirm_return(self, ticket: Ticket, token: str):
+        """Only after the flow has checked the exact browser cookie, origin and HMAC. The key goes to the browser that comes
+        back: avibe.bot asks for this token before it says anything about a claim of mode ``page``."""
+        if self._return_token is not None or not isinstance(token, str) or not _TOKEN32.fullmatch(token):
+            raise ClaimError("invalid_return")
+        self._return_token = token
+
     def _proof(self, ticket: Ticket) -> dict:
-        return {"claim_id": ticket.id, "code_verifier": self._verifier}
+        return {"claim_id": ticket.id, "code_verifier": self._verifier,
+                **({"return_token": self._return_token} if self._return_token is not None else {})}
 
 
 _TOKEN32 = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", re.ASCII)
