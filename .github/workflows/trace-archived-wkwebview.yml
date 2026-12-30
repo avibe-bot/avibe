@@ -51,7 +51,7 @@ jobs:
         id: build_ui
         env:
           INPUT_UI_REF: ${{ github.event.inputs.ui_ref || '880a8cf0936f54522a8644739b4d3066f5633c05' }}
-          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || 'e0ff37d4b6284072d7975fbad907cd0ff40e8b5b' }}
+          INPUT_CANDIDATE_UI_REF: ${{ github.event.inputs.candidate_ui_ref || '00304e6aa04677e3b61e96c25f7cf1782b22a45a' }}
         run: |
           set -euo pipefail
           git fetch --depth=50 origin "$INPUT_UI_REF" || true
@@ -82,12 +82,12 @@ jobs:
             echo "cand_src=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run real macOS Avibe.app WKWebView 4-page AppShell same-VM A/B (3.3.0rc1 + PR #7167)
+      - name: Run real macOS Avibe.app WKWebView 4-page AppShell same-VM A/B (3.3.0rc7 + PR #7167 + 5m eyes #7177/#7180)
         env:
           GH_TOKEN: ${{ github.token }}
-          TRACE_APP_TAG: ${{ github.event.inputs.app_tag || 'gh-v3.3.0rc1' }}
-          TRACE_PREV_TAG: gh-v3.2.15rc50
-          TRACE_APP_SHA256: ${{ github.event.inputs.app_sha256 || 'ba2e9b5f11d20692badef574d9bd9b1e6ce62ef02853a3931304592148eaa0dd' }}
+          TRACE_APP_TAG: ${{ github.event.inputs.app_tag || 'gh-v3.3.0rc7' }}
+          TRACE_PREV_TAG: gh-v3.3.0rc1
+          TRACE_APP_SHA256: ${{ github.event.inputs.app_sha256 || '7c18ac39520ff464f7faba52404857db2d270f07b2769c451e828eaee66de47c' }}
           TRACE_UI_SRC_DIR: ${{ runner.temp }}/ui-base
           TRACE_UI_REF: ${{ steps.build_ui.outputs.ui_sha }}
           TRACE_CANDIDATE_UI_SRC_DIR: ${{ steps.build_ui.outputs.cand_src }}
