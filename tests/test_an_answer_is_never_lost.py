@@ -93,12 +93,15 @@ GROK = '两卷一共 90 米，一顶要 12 米，能做 7 顶，还剩 6 米。'
     # Not for him, or not surely the whole of it: as it is.
     *((text, None, text) for text in (
         _command('He wants 42.', 'product'), _command('He wants 42.', 'main2/3'), _command('It is 42.', 'topk7m2x9qf4c/3'), _command('It is 42.', 'main/3 --todo x'),
-        f'So you write:\n{_command("It is 42.")}', f'{_command("It is 42.")}\nThat is all.', f'{_command("It is 42.")}\n{_command("He wants 42.", "product")}', _command(' '))),
+        f'So you write:\n{_command("It is 42.")}', f'{_command("It is 42.")}\nThat is all.', f'{_command("It is 42.")}\n{_command("He wants 42.", "product")}')),
+    # The command says nothing: neither does he read a message without a word.
+    *((text, None, None) for text in (_command(' '), "vibe send main/3 <<'MSG_END'\nMSG_END", f'```\n{_command("<silent>He knows.</silent>")}\n```')),
+    (_command(' '), 'It is 42.', 'It is 42.'), (_command(' '), _command('It is 42.'), 'It is 42.'),
 ])
 async def test_a_command_it_wrote_as_its_text_is_shown_as_what_it_says(engine, slip, tmp_path, first, again, seen):  # noqa: F811
     harness = await _ends(engine, tmp_path, first, first if again is None else again)
-    assert [text.strip() for text in _shown(harness)] == [seen.strip()]
-    buttons = json.loads(harness.rows('result')[0]['content_json']).get('quick_replies') or []
+    assert _shown(harness) == ([seen] if seen else []) and len(harness.provider.requests) == 2
+    buttons = [each for row in harness.rows('result') for each in json.loads(row['content_json']).get('quick_replies') or []]
     assert buttons == (['再算一遍', '剩料怎么用', '换成别的尺寸'] if seen == GROK else [])
 
 
