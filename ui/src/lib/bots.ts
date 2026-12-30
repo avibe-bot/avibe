@@ -56,7 +56,7 @@ export type Bot = {
   line?: string | null;
   /** ISO timestamp when `line` was set. Absent means not known. */
   line_set_at?: string | null;
-  /** What it has in hand, the one touched last first. `line` then holds only their names. Absent when not permitted or not known. */
+  /** What it has in hand, the newest words first. `line` then holds only their names. Absent when not permitted or not known. */
   matters?: BotMatter[];
   /** Whether the partner's latest finished turn failed. Absent means not known. */
   last_turn_failed?: boolean;
@@ -300,7 +300,12 @@ export function parseBotRooms(value: unknown): BotRooms | null | undefined {
 }
 
 /** One thing a partner has in hand, in its own words. */
-export type BotMatter = { name: string; line: string; set_at: string | null };
+export type BotMatter = {
+  name: string;
+  line: string;
+  /** Since when these words stand. */
+  set_at: string | null;
+};
 
 export function parseBotMatters(value: unknown): BotMatter[] | undefined {
   if (!Array.isArray(value)) return undefined;

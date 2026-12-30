@@ -1,7 +1,8 @@
 // A partner's card (props only): who it is, what it is doing, what may interrupt it (when supported),
 // what it waits on, and running Sessions it started.
 // ui/design: abilities/contacts/partner-card
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { clsx } from 'clsx';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, Ellipsis, Mail, MessageSquare, Plus, SlidersHorizontal } from 'lucide-react';
 
@@ -19,7 +20,7 @@ import type { TopicRowData } from '@/lib/topicList/types';
 import type { PartnerTopicsState } from '@/lib/topicList/usePartnerTopics';
 
 import { ContactAvatar } from './ContactAvatar';
-import type { PartnerCardMatter, PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
+import type { PartnerCardMatter, PartnerCardMattersModel, PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
 import {
   CARD_BUTTON,
   CARD_MENU_ITEM,
@@ -94,22 +95,73 @@ function PartnerTopicRow({ topic, unread, onNavigate }: { topic: TopicRowData; u
   );
 }
 
-/** One thing it has in hand, as a topic's row on this card, without a way to anywhere: it has no page of its own. */
+/** One thing it has in hand, as a topic's row on this card. It has no page of its own: the row opens in place, for a line is
+ *  often longer than a phone is wide. */
 function MatterRow({ matter }: { matter: PartnerCardMatter }) {
+  const [open, setOpen] = useState(false);
   const when = matter.when ? (
     <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">{matter.when}</span>
   ) : null;
+  const closed = Boolean(matter.line) && !open;
+  const body = (
+    <ConversationRowBody
+      face={null}
+      title={
+        <span className={clsx('min-w-0 flex-1 text-scope-row font-medium leading-5 text-foreground', open ? 'break-words' : 'truncate')}>
+          {matter.name}
+        </span>
+      }
+      line1End={closed ? null : when}
+      summary={closed ? matter.line : null}
+      time={closed ? when : null}
+    />
+  );
+  if (!matter.line) return <div className="flex min-w-0 px-3 py-2">{body}</div>;
   return (
-    <div data-partner-matter="" className="flex min-w-0 px-3 py-2">
-      <ConversationRowBody
-        face={null}
-        title={
-          <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">{matter.name}</span>
-        }
-        line1End={matter.line ? null : when}
-        summary={matter.line || null}
-        time={matter.line ? when : null}
-      />
+    <button
+      type="button"
+      aria-expanded={open}
+      onClick={() => setOpen(!open)}
+      className="press press-surface flex w-full min-w-0 flex-col rounded-lg px-3 py-2 text-left transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <span className="flex w-full min-w-0">{body}</span>
+      {open ? <span className="break-words text-scope-body leading-5 text-muted">{matter.line}</span> : null}
+    </button>
+  );
+}
+
+/** What it has in hand, five at once. Keyed by the partner, so another one's card begins closed. */
+function MattersList({ matters }: { matters: PartnerCardMattersModel }) {
+  const { t } = useTranslation();
+  const [all, setAll] = useState(false);
+  const firstNew = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    // The button that had the focus is gone.
+    if (all) firstNew.current?.focus();
+  }, [all]);
+  return (
+    <div className="rounded-xl border border-edge bg-surface px-2 py-2 shadow-elevation-0">
+      <ul className="flex flex-col gap-0.5">
+        {matters.items.slice(0, all ? undefined : matters.shown).map((matter, index) => (
+          <li
+            key={`${index}:${matter.name}`}
+            data-partner-matter=""
+            {...(index === matters.shown ? { ref: firstNew, tabIndex: -1, className: 'outline-none' } : {})}
+          >
+            <MatterRow matter={matter} />
+          </li>
+        ))}
+      </ul>
+      {!all && matters.items.length > matters.shown ? (
+        <button
+          type="button"
+          data-partner-matters-all=""
+          onClick={() => setAll(true)}
+          className="press press-surface mt-0.5 w-full rounded-lg px-3 py-2 text-left text-xs font-medium text-muted transition-colors hover:bg-wash hover:text-foreground"
+        >
+          {t('contacts.card.allWaits', { count: matters.items.length })}
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -150,7 +202,6 @@ export function PartnerCardView({
   const { t } = useTranslation();
   // Whose menu is open: another partner's card begins with its menu closed.
   const [menuOpenFor, setMenuOpenFor] = useState<string | null>(null);
-  const [allMattersFor, setAllMattersFor] = useState<string | null>(null);
 
   if (notFound || !model) {
     return (
@@ -284,21 +335,7 @@ export function PartnerCardView({
       {model.matters ? (
         <section data-partner-matters="" className="flex flex-col gap-1.5">
           <PageSectionTitle title={t('contacts.card.doing')} />
-          <div className="flex flex-col gap-0.5 rounded-xl border border-edge bg-surface px-2 py-2 shadow-elevation-0">
-            {(allMattersFor === model.handle ? model.matters.items : model.matters.items.slice(0, model.matters.shown)).map((matter, index) => (
-              <MatterRow key={`${index}:${matter.name}`} matter={matter} />
-            ))}
-            {allMattersFor !== model.handle && model.matters.items.length > model.matters.shown ? (
-              <button
-                type="button"
-                data-partner-matters-all=""
-                onClick={() => setAllMattersFor(model.handle)}
-                className="press press-surface rounded-lg px-3 py-2 text-left text-xs font-medium text-muted transition-colors hover:bg-wash hover:text-foreground"
-              >
-                {t('contacts.card.allWaits', { count: model.matters.items.length })}
-              </button>
-            ) : null}
-          </div>
+          <MattersList key={model.handle} matters={model.matters} />
         </section>
       ) : null}
 

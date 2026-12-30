@@ -51,10 +51,10 @@ export type PartnerCardOwnLine = {
   when: string | null;
 };
 
-/** One thing it has in hand: its name, where it stands, and when it last touched it. */
+/** One thing it has in hand: its name, where it stands, and since when these words stand. */
 export type PartnerCardMatter = { name: string; line: string; when: string | null };
 
-/** `shown`: how many of them stand there at once, touched within a day and never more than five. The rest opens in place. */
+/** `shown`: how many of them stand there at once, the newest words first. The rest opens in place. */
 export type PartnerCardMattersModel = { items: PartnerCardMatter[]; shown: number };
 
 export type PartnerCardInterruptModel =
@@ -477,7 +477,8 @@ export function resolvePartnerCardModel({
           line: normalizeSingleLine(matter.line),
           when: formatRelativeTimestamp(matter.set_at, t, now),
         })),
-        shown: Math.min(MATTERS_AT_ONCE, inHand.filter((matter) => !isOlderThanOneDay(matter.set_at, now)).length),
+        // By age alone nothing goes: a partner can work on a thing for days under the same words.
+        shown: Math.min(MATTERS_AT_ONCE, inHand.length),
       }
     : null;
 

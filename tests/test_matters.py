@@ -681,14 +681,15 @@ def test_a_wait_for_the_answer_to_its_own_letter_hears_what_is_true(h, how, why,
     ('merged for rc46 (#7033); the reader said PASS (36162)', 'merged for rc46 (#7033); the reader said PASS'), ('asked in topcg42nd9rjj, on his to-do list', 'asked, on his to-do list'),
     ('ses2cy36p3y3m, first after the stable', 'first after the stable'), ('等 #<ses2cy36p3y3m> 回话（/36123）', '等 回话'), ('@<bot:product> decides', 'product decides'),
     ('S1 今晚：运维 /36097、QA /36123 均暂扣', 'S1 今晚：运维、QA 均暂扣'), ('等客户签字，12-31 07:00', '等客户签字，12-31 07:00'), ('the topography of 1234567 sessions, 3.8 GB, on/off', 'the topography of 1234567 sessions, 3.8 GB, on/off'),
-    ('d5f682d6', ''),
+    ('d5f682d6', ''), ('reported as sesqrvzyf36n7/36016; trial of 9ccdd47611 from 09:10', 'reported; trial from 09:10'), ('merged as d5f682d6, in rc45', 'merged, in rc45'),
+    ('dpl_64HiruK7EtmeZYnzccMYohc9oucP is live, rc45 run 52664499634 reported', 'is live, rc45 run reported'), ('read_only stays, and so does snake_case', 'read_only stays, and so does snake_case'),
 ])
 def test_no_id_stands_on_a_page(written, read):
     """As they stood in the slips of 2026-12-30."""
     assert matters.for_a_person(written) == read
 
 
-def test_on_the_page_the_one_touched_last_comes_first(h):
+def test_on_the_page_the_newest_words_come_first(h):
     hold(h, LEAD, {'old': 'waits', 'd5f682d6': 'being signed', 'over': 'x'})
     hold(h, LEAD, {'new': 'just begun', 'over': {'done': 'x'}}, at=NOW + timedelta(minutes=1))
     hold(h, LEAD, {'old': 'moves again (product/35584)'}, at=NOW + timedelta(minutes=2))

@@ -307,7 +307,7 @@ export type BotCard = {
   line?: string | null;
   /** ISO timestamp when `line` was set. Absent when not permitted or not known. */
   line_set_at?: string | null;
-  /** What it has in hand, the one touched last first. `line` then holds only their names. Absent when not permitted or not known. */
+  /** What it has in hand, the newest words first. `line` then holds only their names. Absent when not permitted or not known. */
   matters?: BotMatter[];
   /** Whether the partner's latest settled turn failed. Absent when not permitted or not known. */
   last_turn_failed?: boolean;

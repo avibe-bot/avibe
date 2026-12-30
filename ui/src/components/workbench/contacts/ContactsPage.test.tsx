@@ -335,7 +335,7 @@ describe('ContactsPage', () => {
     expect(screen.queryByRole('link', { name: '打开对话' })).toBeNull();
   });
 
-  it('lists what a partner has in hand as rows without links, opens all of them in place, and closes them with the card', () => {
+  it('lists what a partner has in hand, opens a row and all of them in place, and closes them with the card', () => {
     const now = Date.now();
     const i18n = createI18n('zh');
     const t = i18n.t.bind(i18n);
@@ -355,8 +355,21 @@ describe('ContactsPage', () => {
     expect(names()).toEqual(['第一件1 分钟前', '第二件二在等2 分钟前', '第三件三在等3 分钟前', '第四件四在等4 分钟前', '第五件五在等5 分钟前']);
     expect(within(section).queryByRole('link')).toBeNull();
     expect(screen.queryByText(/它自己写的/)).toBeNull();
+    // A line is longer than a phone is wide: the row opens. Without a line there is nothing to open.
+    const second = within(section).getByRole('button', { name: /第二件/ });
+    expect(within(section).queryByRole('button', { name: /第一件/ })).toBeNull();
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+    expect(within(second).getByText('二在等').className).toContain('truncate');
+    fireEvent.click(second);
+    expect(second.getAttribute('aria-expanded')).toBe('true');
+    expect(within(second).getByText('二在等').className).not.toContain('truncate');
+    fireEvent.click(second);
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+
     fireEvent.click(within(section).getByRole('button', { name: '全部 6 件' }));
-    expect(names()).toHaveLength(6);
+    expect(within(section).getAllByRole('listitem')).toHaveLength(6);
+    // The button is gone, and with it the focus: it goes on at the first row that is new.
+    expect(document.activeElement).toBe(within(section).getAllByRole('listitem')[5]);
     expect(screen.queryByRole('button', { name: '全部 6 件' })).toBeNull();
     rerender(card('cso'));
     expect(names()).toHaveLength(5);

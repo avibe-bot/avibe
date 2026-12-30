@@ -107,10 +107,10 @@ def in_hand(conn: Connection, session_id: str) -> list[dict[str, Any]]:
 
 
 #: What an Agent writes for its kind: addresses of Sessions, topics and letters, ids of Watches and Runs, commits; and the small
-#: word before one, which would hang in the air.
+#: word before one, which would hang in the air. It goes by their looks, so it finds most of them and never all.
 _FOR_AGENTS = re.compile(
-    r"(?:\b(?:at|on|to|by|from|with|in)\s+|@\s*)?(?:#<[^<>\s]+>|\b(?:ses|top)(?=[0-9a-z]*\d)[0-9a-z]{10}\b(?:/[\w#.-]+)?|\b(?:msg|trn|run|turn|task)_[0-9a-z]{6,}\b"
-    r"|\b[a-z][\w-]*/\d{3,}\b|(?<![\w/])/\d{4,}\b|[(（]\d{5}[)）]|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b)")
+    r"(?:\b(?:at|on|to|by|from|with|in|as|of)\s+|@\s*)?(?:#<[^<>\s]+>|\b(?:ses|top)(?=[0-9a-z]*\d)[0-9a-z]{10}\b(?:/[\w#.-]+)?|\b[a-z]{2,5}_(?=\w*\d)[0-9A-Za-z]{6,}\b"
+    r"|\b[a-z][\w-]*/\d{3,}\b|(?<![\w/])/\d{4,}\b|[(（]\d{5}[)）]|\b\d{11}\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b)")
 _TIDY = ((re.compile(r"[(（]\s*[,;，；、]?\s*[)）]"), ""), (re.compile(r"\s+(?=[,.;:)，。；：、）])"), ""), (re.compile(r"(?<=[(（])[\s,;，；、]+"), ""),
          (re.compile(r"\s{2,}"), " "), (re.compile(r"^[\s,.;:，。；：、]+|[\s,;:，；：、]+$"), ""))
 
@@ -124,7 +124,7 @@ def for_a_person(words: str) -> str:
 
 
 def on_the_page(conn: Connection, session_ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
-    """What each of these Sessions has in hand, the one it touched last first."""
+    """What each of these Sessions has in hand, the one with the newest words first. ``set_at``: since when they stand."""
     found: dict[str, list[dict[str, Any]]] = {}
     for row in conn.execute(sql("SELECT session_id, name, line, set_at FROM json_each(:ids) j CROSS JOIN session_matters m ON m.session_id = j.value "
                                 "WHERE m.ended IS NULL ORDER BY m.set_at DESC, m.begun_at DESC, m.key"), {"ids": json.dumps(list(session_ids))}).mappings():
