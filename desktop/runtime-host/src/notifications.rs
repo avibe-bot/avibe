@@ -1346,6 +1346,21 @@ fn frame_may_change_unread(frame: &SseFrame) -> bool {
         | "mail.updated"
         | "mail.friends.updated"
         | "authorization.changed" => true,
+        "workbench.events.bridge.status" => {
+            // Re-sync immediately when the UI server's controller bridge comes
+            // back online (matching Web UI's stream-gap reconnect behavior);
+            // fail open if the payload shape is missing/malformed.
+            serde_json::from_str::<serde_json::Value>(&frame.data)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("data")
+                        .and_then(|data| data.get("connected"))
+                        .or_else(|| value.get("connected"))
+                        .and_then(serde_json::Value::as_bool)
+                })
+                != Some(false)
+        }
         "session.activity" => {
             // Streaming `agent_activity` ticks fire continuously while agents
             // run and never change unread counts; structural activity events

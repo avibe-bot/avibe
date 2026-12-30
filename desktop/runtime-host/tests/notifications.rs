@@ -1698,7 +1698,11 @@ async fn background_stream_frames_coalesce_unread_refresh_to_fallback_interval()
         frame("runs.updated", json!({"run_id": "r1", "status": "running"})),
         frame("definitions.updated", json!({})),
         frame("message.new", json!({})),
-        frame("session.activity", json!({"session_id": "s1", "event": "agent_activity"})),
+        frame(
+            "session.activity",
+            json!({"session_id": "s1", "event": "agent_activity"}),
+        ),
+        frame("workbench.events.bridge.status", json!({"connected": false})),
         frame("runtime.activity", json!({})),
         frame("invented.event", json!({})),
         frame("heartbeat", json!({})),
@@ -1759,6 +1763,50 @@ async fn unread_relevant_frame_interrupts_fallback_wait_immediately() {
     assert!(reads[1] < start + Duration::from_secs(6));
     assert_eq!(*sink.unread.lock().unwrap(), [2, 0]);
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn bridge_reconnect_and_structural_session_activity_trigger_urgent_refresh() {
+    for urgent_frame in [
+        frame("workbench.events.bridge.status", json!({"data": {"connected": true}})),
+        frame("session.activity", json!({"session_id": "s1", "event": "archived"})),
+    ] {
+        let transport = Arc::new(FakeTransport::default());
+        let sink = Arc::new(FakeSink::default());
+        sink.enabled.store(false, Ordering::SeqCst);
+        *transport.unread.lock().unwrap() = Some(2);
+        let frames = vec![
+            frame("runs.updated", json!({"run_id": "r1", "status": "running"})),
+            urgent_frame,
+        ];
+        // Both frames arrive inside the 1s floor (t=200ms and t=400ms):
+        // Fallback at 200ms starts a 30s wait; Urgent at 400ms upgrades it and
+        // fires right after the 1s floor (~1.0s), never waiting 30s.
+        transport.paced_stream(frames, false, Duration::from_millis(200));
+        let start = Instant::now();
+        let task = spawn(transport.clone(), sink.clone());
+        settle().await;
+        assert_eq!(*sink.unread.lock().unwrap(), [2]);
+        *transport.unread.lock().unwrap() = Some(0);
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        settle().await;
+        assert_eq!(transport.unread_reads.lock().unwrap().len(), 1);
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        settle().await;
+        // Still inside 1s floor at t=400ms: no read yet.
+        assert_eq!(transport.unread_reads.lock().unwrap().len(), 1);
+
+        tokio::time::advance(Duration::from_millis(700)).await;
+        settle().await;
+        let reads = transport.unread_reads.lock().unwrap().clone();
+        assert_eq!(reads.len(), 2);
+        assert!(reads[1] >= start + UNREAD_REFRESH_INTERVAL);
+        assert!(reads[1] < start + Duration::from_secs(2));
+        assert_eq!(*sink.unread.lock().unwrap(), [2, 0]);
+        task.abort();
+    }
 }
 
 #[tokio::test(start_paused = true)]

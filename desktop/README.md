@@ -1086,8 +1086,9 @@ The same shell-owned connection keeps the app icon badge (the macOS Dock and
 supported Linux docks) equal to the Runtime's Avibe inbox `unread_total`.
 Connections and unread-relevant SSE events (`inbox.unread.changed`,
 `inbox.session.updated`, `notifications.preferences.updated`, `bots.changed`,
-`mail.updated`, `mail.friends.updated`, `authorization.changed`, and
-non-`agent_activity` `session.activity`) schedule a
+`mail.updated`, `mail.friends.updated`, `authorization.changed`,
+`workbench.events.bridge.status` reconnects, and non-`agent_activity`
+`session.activity`) schedule a
 `GET /api/inbox?platform=avibe&limit=1&counts_only=1` read coalesced to at most
 one per second; all other SSE frames (heartbeats, background run updates,
 streaming activity, or unknown future event types) coalesce into a slower
