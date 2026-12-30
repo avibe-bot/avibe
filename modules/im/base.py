@@ -336,6 +336,12 @@ class BaseIMClient(ABC):
     def _is_inline_stop(text: str, thread: bool) -> bool:
         return thread and text.strip().lower() in {"stop", "/stop"}
 
+    @classmethod
+    def is_stop_word(cls, context: MessageContext, text: str) -> bool:
+        """A message that is a Stop, on the text without the mention. The controller asks the same: it hands other messages
+        over and returns, but the next message in this room waits here until a Stop has stopped."""
+        return cls._is_inline_stop((context.platform_specific or {}).get("control_text", text), bool(context.thread_id))
+
     async def _order_inbound(self, scope_key: str, text: str, dispatch: Callable, *args, threaded: bool = True) -> None:
         """Register before identity/room lookups, without changing auth or callback selection.
 
@@ -354,8 +360,7 @@ class BaseIMClient(ABC):
         callback = getattr(self, "on_message_callback", None)
         if not callback:
             return
-        control = (context.platform_specific or {}).get("control_text", text)
-        if self._is_inline_stop(control, bool(context.thread_id)):
+        if self.is_stop_word(context, text):
             await self._run_stop(context, callback, text)
         else:
             await callback(context, text)

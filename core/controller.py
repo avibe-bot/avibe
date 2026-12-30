@@ -1284,14 +1284,14 @@ class Controller:
     ):
         tracked_platforms = {"telegram", "wechat"}
 
-        async def _wrapped(context, *args, **kwargs):
+        async def _wrapped(context, text, *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    return await self._invoke_inbound(callback, context, *args, **kwargs)
-                return await callback(context, *args, **kwargs)
+                    return await self._invoke_inbound(callback, context, text, *args, **kwargs)
+                return await callback(context, text, *args, **kwargs)
 
             platform = self._platform_for_im_callback_context(context)
-            if platform in tracked_platforms:
+            if platform in tracked_platforms or BaseIMClient.is_stop_word(context, text):
                 return await self._run_on_controller_loop(_invoke)
             self._schedule_controller_callback(_invoke)
             return None
