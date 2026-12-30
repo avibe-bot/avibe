@@ -226,7 +226,7 @@
   "mail": {
     "notice": {
       "asksToSend": "{name} has written a letter to {address}. It waits for your \"Send\": {subject}",
-      "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"Remove from Contacts\" and add it again.",
+      "keyChanged": "{address} has a new key. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, add this address again. Until then, letters to it are stopped, and letters from it are kept under Strangers.",
       "firstLetter": "{address} wrote to you for the first time.",
       "firstLetterTo": "{address} wrote to {name} for the first time.",
       "firstLetterMany": "{count} strangers wrote to you for the first time.",
@@ -235,7 +235,7 @@
       "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
       "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under “My other Avibes”. Until then it counts as a stranger.",
       "ownAskFriend": "{address} from your Contacts is also in your account. Is this Avibe yours? Answer in Contacts, under “My other Avibes”. Until then nothing changes.",
-      "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”.",
+      "ownKey": "Your other Avibe {address} has a new key. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”. Until then, letters to it are stopped, and letters from it are kept under Strangers.",
       "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask those who have you in their contacts to add you again, then letters go on. Letters that had not gone out yet were not sent.",
       "startedAnew": "This Avibe ({address}) was moved to another computer or cleared, and its mailbox has a new key. Ask those who have you in their contacts to add you again to go on writing. Letters sent before and not yet received can't be opened: those who have you in their contacts see that theirs did not arrive, other senders are not told.",
       "dayFull": "{name} has written {count} letters to {address} today and can write again at {time}. See in Mail what they are talking about."
