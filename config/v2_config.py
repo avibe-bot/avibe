@@ -2038,14 +2038,14 @@ class AudioAsrConfig:
     app_hold_main_at_touch: bool = True
     # In the iOS App (TestFlight 52.1 on), the earliest a hold's microphone may
     # start, in ms after touch-down (0 to 500): a touch that has lifted by then
-    # never opens it. None leaves the App's own default (50 ms). Read and
+    # never opens it. None: 100 ms, which the page says to the App. Read and
     # applied as ``app_hold`` is.
     app_hold_start_ms: Optional[int] = None
     # In the browser and Desktop App, how long after mouse press-down the
     # microphone may open before hold recognition (0 to 500 ms). The microphone
     # opens at the configured delay or that surface's hold recognition (e.g.
     # 350 ms on the composer and Bot avatars), whichever comes first. None
-    # falls back to ``app_hold_start_ms`` (or the default 50 ms). Read and
+    # falls back to ``app_hold_start_ms``, or to 200 ms. Read and
     # applied per request by ``/api/asr/status``.
     mouse_hold_start_ms: Optional[int] = None
     # Whether the App may activate its audio session at touch-down, before the

@@ -90,6 +90,23 @@ def retire_binding(binding, *, epoch=None, now):
         conn.execute(sessions.delete().where(sessions.c.binding == binding))
 
 
+def registered(conn, binding, subject, sid, now):
+    """Whether this instance holds a live row for this binding, subject, and session id."""
+    return (
+        bool(binding and subject and sid)
+        and conn.execute(
+            select(sessions.c.session_id).where(
+                sessions.c.session_id == sid,
+                sessions.c.binding == binding,
+                sessions.c.subject == subject,
+                sessions.c.cookie_exp > now,
+                sessions.c.expires_at > now,
+            )
+        ).first()
+        is not None
+    )
+
+
 def fenced(conn, binding, subject, sid, signed_in, now):
     # Registered sessions at the cutoff have individual tombstones. A fresh
     # login after commit is allowed even in the very same wall-clock second.
@@ -318,33 +335,22 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
     sign-in is the owner's (``reference`` is only ever the owner's), no session is recorded: the
     mark is used up, avibe.bot's sign-out of this exact account session is queued, and ``ENDED``
     is returned. The old tombstone stays as it is."""
-    from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
-
+    if not fresh:
+        raise PermissionError("session_registration_requires_sign_in")
     sid, subject = identity["browser_session_id"], identity["sub"]
     signed_in = identity["auth_time"]
     engine = get_cached_sqlite_engine()
-    if not fresh:
-        with engine.connect() as conn:
-            if conn.execute(select(sessions.c.session_id).where(sessions.c.session_id == sid)).first():
-                return None
     replaced = None
     with engine.begin() as conn:
         conn.exec_driver_sql("BEGIN IMMEDIATE")
         if binding_retired(conn, binding):
             raise PermissionError('session_revoked')
-        if not fresh and (
-            conn.execute(
-                select(state_meta.c.key).where(state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + sid)
-            ).first()
-            or fenced(conn, binding, subject, sid, signed_in, now)
-        ):
-            return None
         # The clock read after the lock: a deadline crossed while waiting counts.
         locked_now = int(time.time())
         # A new session has an id of its own: never the one it replaces, never a signed-out one.
-        if fresh and ((previous and previous["sid"] == sid) or _tombstoned(conn, sid, locked_now)):
+        if (previous and previous["sid"] == sid) or _tombstoned(conn, sid, locked_now):
             raise SessionNotRegistered('session_not_registered')
-        if fresh and owner_signed_out and reference and epoch and owner_signed_out["valid_until"] > locked_now:
+        if owner_signed_out and reference and epoch and owner_signed_out["valid_until"] > locked_now:
             from storage.device_account_signout import (
                 AccountSessionSignedOut, OWNER_SIGNED_OUT_PREFIX, enrolled_elsewhere, revoke_late)
             # The existing refusal comes first, unchanged.
@@ -360,7 +366,7 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
                     cast(state_meta.c.value_json, Integer) > locked_now)).rowcount == 1:
                 revoke_late(conn, epoch=epoch, subject=subject, reference=reference, now=locked_now)
                 return ENDED
-        old = _replaced(conn, binding, subject, previous, locked_now) if fresh else None
+        old = _replaced(conn, binding, subject, previous, locked_now)
         source = "session"
         key = device_key(binding, subject, source, sid)
         device = dict(device_id=key, identity_source=source)
@@ -387,17 +393,16 @@ def record_session(binding, identity, role, metadata, *, expires_at, now, fresh,
             )
             .on_conflict_do_nothing(index_elements=["session_id"])
         )
-        if fresh and written.rowcount != 1:
+        if written.rowcount != 1:
             # Not recorded under its own id: issuing it would hand out an unlisted session.
             raise SessionNotRegistered('session_not_registered')
-        if fresh and reference:
+        if reference:
             from storage.device_account_signout import AccountSessionSignedOut, enroll
             if account_enroll_before is not None and int(time.time()) >= account_enroll_before:
                 raise AccountSessionSignedOut('account_session_signed_out')
             enroll(conn, sid=sid, subject=subject, binding=binding, epoch=epoch, reference=reference, expires_at=expires_at)
-        if fresh and written.rowcount:
-            device_activity.record(conn, kind='signedIn', binding=binding, subject=subject,
-                                   device=device["device_id"], now=now)
+        device_activity.record(conn, kind='signedIn', binding=binding, subject=subject,
+                               device=device["device_id"], now=now)
         if old is not None:
             replaced = old["session_id"], _hand_over(conn, binding, subject, old, sid, identity, role,
                                                      previous["cap"], now)
@@ -606,28 +611,47 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     return pending
 
 
-def revoke_sid(conn, sid, expiry, now, *, logout=False, proof=None):
-    _tombstone(conn, sid, expiry, now)
+def _revoke_sid_live(conn, sid, expiry, now, *, logout=False, proof=None, binding=None, subject=None):
+    """Revoke one live registered session row; return ``(pending_health_cleanup, revoked)``."""
+    where = [
+        sessions.c.session_id == sid,
+        sessions.c.cookie_exp > now,
+        sessions.c.expires_at > now,
+    ]
+    if binding is not None:
+        where.append(sessions.c.binding == binding)
+    if subject is not None:
+        where.append(sessions.c.subject == subject)
+    row = conn.execute(select(sessions).where(*where)).mappings().first()
+    if not row:
+        if logout and proof is not None:
+            device_proofs.end(conn, now, cookie=proof)
+        return [], False
     if logout:
         device_proofs.end(conn, now, sid=sid, cookie=proof)
-    pending = []
-    row = conn.execute(select(sessions).where(sessions.c.session_id==sid)).mappings().first()
-    if row:
-        sibling = conn.scalar(select(sessions.c.session_id).where(sessions.c.binding==row['binding'],
-            sessions.c.subject==row['subject'],sessions.c.device_id==row['device_id'],sessions.c.session_id!=sid,
-            sessions.c.cookie_exp>now,sessions.c.expires_at>now).limit(1))
-        if not sibling:
-            if device_channel_release.SHIPS_V1:
-                from storage import device_channel_registry as channel
-                channel.revoke(conn, (channel.links.c.binding == row['binding']) & (channel.links.c.subject == row['subject'])
-                               & (channel.links.c.device_id == row['device_id']), now)
-            device_push.stop_targets(conn,row['binding'],row['subject'],False,sid,row['device_id'],None,None,now)
-        pending = _end_functions(conn,row['binding'],row['subject'],row['device_id'],now,[sid],bool(sibling),row['device_id'],row['subject'],
-                                 visible=row['cookie_exp'] > now and row['expires_at'] > now)
+    _tombstone(conn, sid, expiry, now)
+    sibling = conn.scalar(select(sessions.c.session_id).where(sessions.c.binding==row['binding'],
+        sessions.c.subject==row['subject'],sessions.c.device_id==row['device_id'],sessions.c.session_id!=sid,
+        sessions.c.cookie_exp>now,sessions.c.expires_at>now).limit(1))
+    if not sibling:
+        if device_channel_release.SHIPS_V1:
+            from storage import device_channel_registry as channel
+            channel.revoke(conn, (channel.links.c.binding == row['binding']) & (channel.links.c.subject == row['subject'])
+                           & (channel.links.c.device_id == row['device_id']), now)
+        device_push.stop_targets(conn,row['binding'],row['subject'],False,sid,row['device_id'],None,None,now)
+    pending = _end_functions(conn,row['binding'],row['subject'],row['device_id'],now,[sid],bool(sibling),row['device_id'],row['subject'],
+                             visible=True)
     from storage.models import device_session_extensions as ext
     conn.execute(account_refs.delete().where(account_refs.c.sid == sid))
     conn.execute(ext.delete().where(ext.c.session_id == sid))
     conn.execute(sessions.delete().where(sessions.c.session_id == sid))
+    return pending, True
+
+
+def revoke_sid(conn, sid, expiry, now, *, logout=False, proof=None, binding=None, subject=None):
+    pending, _revoked = _revoke_sid_live(
+        conn, sid, expiry, now, logout=logout, proof=proof, binding=binding, subject=subject,
+    )
     return pending
 
 

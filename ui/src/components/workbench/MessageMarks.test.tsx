@@ -12,7 +12,7 @@ import { MessageMarks } from './MessageMarks';
 const drawn = vi.hoisted(() => [] as string[]);
 vi.mock('../../lib/emojiMotion', async (real) => ({
   ...(await real<typeof import('../../lib/emojiMotion')>()),
-  playEmoji: (_: HTMLElement, emoji: string) => { drawn.push(emoji); },
+  playEmoji: (_: HTMLElement, emoji: string, { only }: { only?: string } = {}) => { drawn.push(only ? `${emoji} ${only}` : emoji); },
   leaveEmoji: (_: HTMLElement, glyph: HTMLElement) => { drawn.push(`-${glyph.parentElement!.dataset.drawing}`); },
 }));
 vi.mock('../../lib/systemEmoji', async (real) => ({ ...(await real<typeof import('../../lib/systemEmoji')>()), systemDraws: vi.fn(() => true) }));
@@ -57,16 +57,30 @@ describe('what stands on the corner', () => {
     Reflect.deleteProperty(Element.prototype, 'animate');
     vi.unstubAllGlobals();
   });
-  const open = (reactions?: MessageReaction[], seen?: 'live' | 'still') => {
-    const view = render(<MessageMarks own reactions={reactions} seen={seen} />);
+  const open = (reactions?: MessageReaction[], seen?: 'live' | 'still', read = true) => {
+    const view = render(<MessageMarks own reactions={reactions} seen={seen} read={read} />);
     return {
       text: () => Array.from(view.container.querySelectorAll('[data-drawing], .tabular-nums'), (each) => each.getAttribute('data-drawing') ?? each.textContent).join(''),
-      now: (next?: MessageReaction[], eyes?: 'live' | 'still') => view.rerender(<MessageMarks own reactions={next} seen={eyes} />),
+      now: (next?: MessageReaction[], eyes?: 'live' | 'still', nowRead = true) => view.rerender(<MessageMarks own reactions={next} seen={eyes} read={nowRead} />),
     };
   };
 
   it('is nothing on a message nobody touched', () => {
     expect(open().text()).toBe('');
+  });
+
+  it('comes at rest, and its pupils go once round when the message is read', () => {
+    const page = open(undefined, 'live', false);
+    expect(drawn).toEqual(['👀 comes']);
+    page.now([his], 'live', false);
+    page.now([his], 'live', true);
+    page.now([his], 'live', true);
+    expect(drawn).toEqual(['👀 comes', '👍', '👀 moves']);
+  });
+
+  it('does not move for a message that was read before he came', () => {
+    open(undefined, 'still', true);
+    expect(drawn).toEqual([]);
   });
 
   it('moves only when something comes while it stands there', () => {

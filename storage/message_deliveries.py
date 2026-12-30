@@ -955,13 +955,15 @@ def _shown_state(row: Mapping[str, Any]) -> str:
 
 
 def starts_next_turn(conn: Connection, row: dict[str, Any]) -> bool:
-    """It met a Turn that was just ending (``run_closed``), and the next one begins with it. Whatever that one does not
-    take along (``core.session_turns._collect_delivery_segment``), or a hold on the queue lets stand, waits."""
+    """It was meant for a Turn that is over by now, or was just ending when it came (``ending``), and the next one begins
+    with it. Whatever that one does not take along (``core.session_turns._collect_delivery_segment``), or a hold on the
+    queue lets stand, waits."""
     last = last_history_event(row) if row["state"] == "queued" else {}
-    if (last.get("kind"), last.get("outcome"), (last.get("receipt") or {}).get("reason")) != ("steer", "refused", "run_closed"):
+    if last.get("kind") != "steer" or last.get("outcome") not in ("refused", "not_active"):
         return False
     live = active_turn(conn, row["session_id"])
-    if live is not None and live["id"] != last.get("turn_id"):
+    ending = last["outcome"] == "not_active" or (last.get("receipt") or {}).get("reason") in ("run_closed", "runtime_closing")
+    if live is not None and not (ending and live["id"] == last.get("turn_id")):
         return False
     batch: list[dict[str, Any]] = []
     for queued in claimable_fifo_prefix(conn, row["session_id"]):
@@ -1120,7 +1122,7 @@ def public_message_metadata(
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
                                '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
-                               'claude_process_exited', 'quota_notice', 'carry_render', 'header_said', 'answers_words', 'failed_message_words', revision_replies.FACTS, TICKED, _ACCEPTED_MESSAGE_KIND_KEY}
+                               'claude_process_exited', 'claude_resume', 'quota_notice', 'carry_render', 'header_said', 'answers_words', 'failed_message_words', revision_replies.FACTS, TICKED, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -1139,7 +1141,9 @@ def public_delivery_payloads(rows, conn, context):
     projected = message_quotes.project(conn, [_public_delivery(row, conn) for row in rows], context, editable=True)
     if conn is not None and projected:
         from core.mention_resolution import enrich_message_rows_in_conn
+        from storage import seen_messages
 
+        seen_messages.attach(conn, projected)
         enrich_message_rows_in_conn(conn, projected, authorization_context=context)
     return projected
 
@@ -1479,6 +1483,10 @@ def insert_delivery(
         from storage import empty_topic
 
         empty_topic.mark_non_empty(conn, str(target_room))
+    from storage import seen_messages
+
+    with seen_messages.aside(conn):
+        seen_messages.arrived(conn, values, snapshot)
     return values
 
 
@@ -1677,6 +1685,11 @@ def cas_delivery(
         from storage.quota_callers import stop
 
         stop(conn, current, inline_return=inline_return, stopped_by=stopped_by)
+    if result.rowcount == 1 and values.get("state") == "retired":
+        from storage import seen_messages
+
+        with seen_messages.aside(conn):
+            seen_messages.taken_back(conn, current)
     return get_delivery(conn, delivery_id) if result.rowcount == 1 else None
 
 
@@ -2517,6 +2530,10 @@ def materialize_start_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=shown_id(message_id))
         )
+    from storage import seen_messages
+
+    with seen_messages.aside(conn):
+        seen_messages.accepted(conn, accepted, message_id, began=turn["created_at"] if turn["backend"] != "vibey" else None)
     _speech_accepted(conn, turn, accepted)
     _materialize_browser_custody(conn, turn, accepted)
     if successors:
@@ -2699,10 +2716,16 @@ def materialize_steer_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=shown_id(message_id))
         )
+    from storage import seen_messages
+
+    with seen_messages.aside(conn):
+        seen_messages.accepted(conn, accepted, message_id)
     _speech_accepted(conn, target_turn, accepted)
     _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)
+        with seen_messages.aside(conn):  # What its end means for a message was asked before this one was known to be in it.
+            seen_messages.turn_over(conn, target_turn["session_id"], turn_id)
     if successors:
         accepted[0]['_successors'] = successors
     return accepted

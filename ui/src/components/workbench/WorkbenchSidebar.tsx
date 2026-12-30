@@ -1336,7 +1336,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
           D5): hover opens the same floating popover, a click the full Inbox. At
           zero unread there is no badge node at all and the icon stays
           uncoloured; both reads come from the same real counter. */}
-      <div className="flex shrink-0 items-center gap-2 pb-3">
+      <div className="flex shrink-0 items-center gap-2 pb-1.5">
         <Link
           to="/"
           className="group flex min-w-0 items-center gap-2.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"

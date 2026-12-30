@@ -21,6 +21,12 @@ MEDIA_TYPES_BY_EXT: dict[str, str] = json.loads(
 for _ext, _mime in MEDIA_TYPES_BY_EXT.items():
     mimetypes.add_type(_mime, f".{_ext}")
 
+# Older Python / minimal Linux hosts can omit newer still-image types from
+# mimetypes; register them so HEIC/HEIF/AVIF resolve consistently everywhere.
+for _ext, _mime in (("avif", "image/avif"), ("heic", "image/heic"), ("heif", "image/heif")):
+    if not mimetypes.guess_type(f"image.{_ext}")[0]:
+        mimetypes.add_type(_mime, f".{_ext}")
+
 INLINE_SAFE_MEDIA_MAJOR_TYPES = {"audio", "video"}
 
 

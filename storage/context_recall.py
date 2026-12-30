@@ -84,12 +84,11 @@ class Recall:
             self.db.execute(f'CREATE TEMP VIEW {name} AS {select}')
 
     def lookup(self, table, database, source):
-        if table in {'agent_messages', 'message_search_words'} and database == 'main':
-            # The public name could also be an untrusted CTE. Only the private
-            # projection created after the statement was supplied may read it.
-            return bool(source and source == self.sources.get('transcript'))
-        return (self.mask and self.mask.lookup and not source and database == 'main'
-                and table in {'agent_events', 'context_versions', 'context_message_epochs'})
+        if (self.mask and self.mask.lookup and not source and database == 'main'
+                and table in {'agent_events', 'context_versions', 'context_message_epochs', 'agent_messages', 'messages'}):
+            return True
+        # The public name could also be an untrusted CTE. Only the private projection created after the statement was supplied may read it.
+        return table in {'agent_messages', 'message_search_words'} and database == 'main' and bool(source and source == self.sources.get('transcript'))
 
     def denies_function(self, name, source):
         return (self.mask and name in ('visible_context', 'visible_suffix', 'returned', 'intact_turn', 'context_position')

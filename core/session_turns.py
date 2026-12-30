@@ -7678,9 +7678,10 @@ class SessionTurnManager:
                 if shared_bot_inputs:
                     reserve_write_lock(conn)
                 latest = delivery_store.get_turn(conn, turn_id)
-                session_status = conn.execute(
-                    select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
-                ).scalar_one_or_none()
+                session = conn.execute(select(
+                    agent_sessions.c.status, agent_sessions.c.agent_backend, agent_sessions.c.native_session_id,
+                ).where(agent_sessions.c.id == session_id)).one_or_none()
+                session_status = session.status if session else None
                 fresh_deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
                 if (
                     latest is None
@@ -7697,6 +7698,17 @@ class SessionTurnManager:
                     for row in fresh_deliveries
                     if not self._has_resolvable_delivery_input(conn, row)
                 }
+                # Admission and launch can be separated by a restart. Check the actual
+                # resume target as well as the Session row before releasing a continuation.
+                for row in fresh_deliveries:
+                    native = (delivery_store.failure_retry_binding(row) or {}).get("claude_native")
+                    if native:
+                        from core.agent_session_context import resolve_context_agent_session_target
+
+                        target = resolve_context_agent_session_target(resolved) or {}
+                        if (not session or session.agent_backend != "claude" or resolved_backend != "claude"
+                                or session.native_session_id != native or target.get("native_session_id") != native):
+                            invalid.add(row["id"])
                 # Both the final routing context and the bound Turn must still
                 # support the Vibey retry input.
                 if str(latest["backend"]) != "vibey" or resolved_backend != "vibey":
@@ -16832,8 +16844,10 @@ class SessionTurnManager:
             result = await adapter.reset_conversation(session_id, notice=notice)
             if not result.get("ok"):
                 return failure(result["code"])
+            from core import seen
             from core.inbox_events import bus
 
+            await self._run_off_loop(lambda: seen.turn_over(self._sqlite_engine(), session_id))
             message = result["message"]
             lines = result.get("topics", ())
             for line, new in ((message, result["changed"]), *lines):

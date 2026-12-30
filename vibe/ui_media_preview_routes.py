@@ -115,10 +115,15 @@ async def _authorize_and_resolve_media(token: str) -> tuple[dict[str, Any], Path
     """Authorize ``token`` and validate the backing file on disk.
 
     Mirrors ``vibe.ui_server._registered_media_response``: returns ``None`` for
-    missing/unauthorized/revoked tokens, mobile-private paths, symlink-swapped
-    files, live SQLite database files, and non-allowlisted active MIME types
-    (such as HTML or SVG).
+    letter-attachment tokens (never decoded on this computer), missing/
+    unauthorized/revoked tokens, mobile-private paths, symlink-swapped files,
+    live SQLite database files, and non-allowlisted active MIME types (such as
+    HTML or SVG).
     """
+    # A letter's files (``letter_…``) come from strangers outside this instance
+    # and must never be decoded on this computer.
+    if token.startswith("letter_"):
+        return None
     from core.media_types import is_inline_safe_type, resolve_media_row_type
     ui_server = _ui_server()
     row = await asyncio.to_thread(ui_server._authorized_media_row, token)

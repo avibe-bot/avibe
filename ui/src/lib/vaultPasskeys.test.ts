@@ -184,7 +184,8 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
       is_owner: true,
     };
 
-    // Stage 1 (gate off): single-key backup banner stays hidden.
+    // Stage 1 (default unset or explicit gate off): single-key backup banner stays hidden.
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus)).toBeNull();
     expect(deriveVaultKeyNoticeState(singleOwnerStatus, false)).toBeNull();
     // Stage 2 (gate on): Owner sees the one-time banner until dismissed.
     expect(deriveVaultKeyNoticeState(singleOwnerStatus, true)).toEqual({ kind: 'one' });

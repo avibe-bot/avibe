@@ -41,6 +41,7 @@ function Chat({ markRead, addActivity }: { markRead: (id: string) => Promise<boo
     <div>{sessionId}</div>
     <button type="button" onClick={addActivity}>New activity</button>
     <button type="button" onClick={() => navigate('/inbox')}>New Inbox entry</button>
+    <button type="button" onClick={() => navigate('/chat/session-2')}>Another conversation</button>
   </div>;
 }
 

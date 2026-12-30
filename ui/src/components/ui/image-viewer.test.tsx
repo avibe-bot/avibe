@@ -634,3 +634,115 @@ describe('ImageViewerProvider — touch paging and dismissal', () => {
     }
   });
 });
+
+describe('ImageViewerProvider — converted fallback for HEIC and AVIF', () => {
+  it('loads original first in lightbox, falls back to 1600px converted copy for HEIC/AVIF, and keeps original download href', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/api/media/med_heic/meta') {
+        return new Response(JSON.stringify({ name: 'a.heic', content_type: 'image/heic', ext: 'heic' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/media/med_png/meta') {
+        return new Response(JSON.stringify({ name: 'a.png', content_type: 'image/png', ext: 'png' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    try {
+      const heicGallery = ['/api/media/med_heic', '/api/media/med_png', '/api/media/letter_01KDHV00000000000000000000_0'];
+      render(
+        <I18nextProvider i18n={i18n}>
+          <ImageViewerProvider images={heicGallery}>
+            <Opener src={heicGallery[0]} />
+          </ImageViewerProvider>
+        </I18nextProvider>,
+      );
+
+      // 1. HEIC: loads original first, switches to /thumb?w=1600 on error, keeps original download link.
+      fireEvent.click(screen.getByText('open'));
+      const mainImg = () => document.querySelector('.react-transform-component img') as HTMLImageElement;
+      expect(mainImg().getAttribute('src')).toBe('/api/media/med_heic');
+      expect(screen.getByLabelText('Download').getAttribute('href')).toBe('/api/media/med_heic?download=1');
+
+      fireEvent.error(mainImg());
+      await waitFor(() => expect(mainImg().getAttribute('src')).toBe('/api/media/med_heic/thumb?w=1600'));
+      expect(screen.getByLabelText('Download').getAttribute('href')).toBe('/api/media/med_heic?download=1');
+
+      // 2. Closing and reopening tries the original first again.
+      fireEvent.click(screen.getByLabelText('Close'));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      fireEvent.click(screen.getByText('open'));
+      expect(mainImg().getAttribute('src')).toBe('/api/media/med_heic');
+
+      // 3. PNG: does NOT fall back to /thumb on error.
+      fireEvent.keyDown(window, { key: 'ArrowRight' });
+      expect(mainImg().getAttribute('src')).toBe('/api/media/med_png');
+      fireEvent.error(mainImg());
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith('/api/media/med_png/meta', expect.anything()));
+      expect(mainImg().getAttribute('src')).toBe('/api/media/med_png');
+
+      // 4. Letter file: never queries /meta or /thumb.
+      fireEvent.keyDown(window, { key: 'ArrowRight' });
+      expect(mainImg().getAttribute('src')).toBe('/api/media/letter_01KDHV00000000000000000000_0');
+      const callsBefore = fetchSpy.mock.calls.length;
+      fireEvent.error(mainImg());
+      expect(fetchSpy.mock.calls.length).toBe(callsBefore);
+      expect(mainImg().getAttribute('src')).toBe('/api/media/letter_01KDHV00000000000000000000_0');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('keeps backoff and window-focus retries active when the converted fallback fails transiently', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) === '/api/media/med_avif_retry/meta') {
+        return new Response(JSON.stringify({ name: 'a.avif', content_type: 'image/avif', ext: 'avif' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    try {
+      render(
+        <I18nextProvider i18n={i18n}>
+          <ImageViewerProvider images={['/api/media/med_avif_retry']}>
+            <Opener src="/api/media/med_avif_retry" />
+          </ImageViewerProvider>
+        </I18nextProvider>,
+      );
+
+      fireEvent.click(screen.getByText('open'));
+      const mainImg = () => document.querySelector('.react-transform-component img') as HTMLImageElement;
+      expect(mainImg().getAttribute('src')).toBe('/api/media/med_avif_retry');
+
+      fireEvent.error(mainImg());
+      await waitFor(() => expect(mainImg().getAttribute('src')).toBe('/api/media/med_avif_retry/thumb?w=1600'));
+
+      // Switch to fake timers once the async /meta fetch has resolved and the converted URL is active.
+      vi.useFakeTimers();
+      const firstConverted = mainImg();
+      fireEvent.error(firstConverted);
+      act(() => { vi.advanceTimersByTime(5_000); });
+      const secondConverted = mainImg();
+      expect(secondConverted).not.toBe(firstConverted);
+      expect(secondConverted.getAttribute('src')).toBe('/api/media/med_avif_retry/thumb?w=1600');
+
+      fireEvent.error(secondConverted);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      const thirdConverted = mainImg();
+      expect(thirdConverted).not.toBe(secondConverted);
+      expect(thirdConverted.getAttribute('src')).toBe('/api/media/med_avif_retry/thumb?w=1600');
+    } finally {
+      vi.useRealTimers();
+      fetchSpy.mockRestore();
+    }
+  });
+});
