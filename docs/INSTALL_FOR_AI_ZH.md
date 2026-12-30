@@ -122,13 +122,13 @@ vibe
 
 ## 第 5 步：可选的远程 Web UI
 
-如果用户想从手机、平板或远端机器打开本机 Web UI，运行：
+如果用户想从手机、平板或远端机器打开本机 Web UI，请用户在那台电脑的终端里运行（SSH 登录也可以）：
 
 ```bash
-vibe remote
+vibe remote login
 ```
 
-它会引导用户登录 avibe.bot、完成绑定并启动安全 tunnel。这个能力用于访问 Web UI，不是把 agent runtime 直接暴露到公网。
+它会给出一个链接。用户在任何设备上打开它，登录 avibe.bot 并取一个名字，再回到终端确认账号和地址。它问的是谁可以拥有这台 Avibe，所以不能由 Agent 运行。这个能力用于访问 Web UI，不是把 agent runtime 直接暴露到公网。
 
 ## 第 6 步：冒烟测试
 

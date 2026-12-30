@@ -615,6 +615,49 @@ def test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account(b
                                                  bound_terminal.peer.key, bound_terminal.peer.calls[-1][1]["code_verifier"]))
 
 
+def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch, capsys):
+    """AUTH-SETUP-962: a server without a screen -> `vibe remote login` -> a stranger's sign-in is refused at the
+    terminal -> the next link binds the account shown and accepted, Avibe is started, and no key is asked for."""
+    from config.v2_config import V2Config
+    from vibe import cli, desktop_local_instance
+
+    starts = []
+    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: False)
+    monkeypatch.setattr(cli, "_start_from_cli", lambda: starts.append(True) or 0)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: pytest.fail("a key was asked for"))
+
+    def vibe(*argv):
+        monkeypatch.setattr(sys, "argv", ["vibe", *argv])
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        return stopped.value.code, capsys.readouterr()
+
+    # Somebody else opened the link first. Nothing is his: no binding, no start, one request declined.
+    owner, terminal.peer.account = terminal.peer.account, {"subject": "stranger", "email": "stranger@fixture.test"}
+    terminal.answers = ["n"]
+    code, shown = vibe("remote", "login")
+    assert code == 1 and "Account: stranger@fixture.test" in shown.out and terminal.peer.decisions == ["decline"]
+    assert not V2Config.load().remote_access.vibe_cloud.instance_id and not starts
+    first = desktop_local_instance._installation_id()
+
+    terminal.peer.account, terminal.answers = owner, ["y"]
+    code, shown = vibe("remote", "login")
+    assert code == 0 and not shown.err and len(starts) == 1
+    out = shown.out
+    assert out.index("/connect/ABCD234567") < out.index("Account: actual@fixture.test") < out.index("Bound.") < out.index("Starting Avibe")
+    cloud = V2Config.load().remote_access.vibe_cloud
+    assert cloud.is_runtime_paired() and desktop_local_instance._installation_id() == first
+    assert terminal.peer.decisions == ["decline", "owner-id"]
+    assert all(secret not in out for secret in (first, cloud.session_secret, cloud.instance_secret, terminal.peer.key,
+                                                terminal.peer.calls[-1][1]["code_verifier"]))
+
+    # Again on the bound computer: nothing asked, nothing sent, nothing changed.
+    sent = len(terminal.peer.calls)
+    code, shown = vibe("remote", "login")
+    assert code == 0 and "already configured" in shown.out and len(terminal.peer.calls) == sent and len(starts) == 1
+    assert V2Config.load().remote_access.vibe_cloud.instance_secret == cloud.instance_secret
+
+
 def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):
     """AUTH-SETUP-936: signed-in owner -> caller environment -> `vibe device health`, against a linked phone.
 

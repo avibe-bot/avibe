@@ -10082,7 +10082,7 @@
       "domain": "域名是 {{host}}。",
       "cancelOther": "取消那一个",
       "problem": {
-        "linkRequired": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启；服务器上没有浏览器的话，在它的终端运行 vibe remote rebind。",
+        "linkRequired": "从这个地址开不了远程访问。请在运行 Avibe 的那台电脑上打开 Avibe 再开启；服务器上没有浏览器的话，在它的终端运行 vibe remote login。",
         "organization": "这个 Avibe 属于一个组织，远程访问不在这里开启。",
         "invalidReturn": "没有开启：从 avibe.bot 回来的这一步没有通过验证，什么都没有绑定。请再开启一次。",
         "expired": "这次请求在确认之前过期了，什么都没有绑定。",

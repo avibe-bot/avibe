@@ -659,10 +659,9 @@ vibe doctor repair tmux --yes
 vibe remote
 ```
 
-- 启动 Avibe Cloud 远程访问的引导式配置
-- 先解释远程访问的作用，再请求 pairing key
-- 引导用户打开 `https://avibe.bot`，创建 remote-access bot，领取个人域名，并复制一次性 pairing key
-- 配对后保存远程访问凭证，并启动安全 tunnel
+- 这台电脑还没有绑定时，和 `vibe remote login` 一样：给出一个链接，在任何设备上打开、登录、取名，再回到终端确认账号和地址
+- 已经绑定时，显示地址和隧道状态
+- 绑定后保存远程访问凭证、启动安全隧道；Avibe 没有运行时一并启动
 
 常用后续命令：
 
@@ -672,11 +671,7 @@ vibe remote start
 vibe remote stop
 ```
 
-如果你已经拿到 pairing key：
-
-```bash
-vibe remote pair vrp_abc123
-```
+不再需要复制配对密钥。avibe.bot 已经给过你的密钥，仍可用 `vibe remote pair <密钥>`；这条命令会在以后的版本里去掉。
 
 重新绑定一台电脑，在那台电脑的终端里手动运行：
 

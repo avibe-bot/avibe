@@ -741,10 +741,9 @@ vibe doctor repair tmux --yes
 vibe remote
 ```
 
-- starts the guided Avibe Cloud remote-access setup
-- explains what remote access does before asking for a pairing key
-- guides the user to open `https://avibe.bot`, create a remote-access bot, claim a personal domain, and copy the one-time pairing key
-- saves remote-access credentials and starts the secure tunnel after pairing
+- on a computer that is not bound yet, does the same as `vibe remote login`: prints a link; open it on any device, sign in and choose a name, then confirm the account and the address in the terminal
+- on a bound computer, shows the address and the state of the tunnel
+- saves the remote-access credentials, starts the secure tunnel, and starts Avibe if it is not running
 
 Useful follow-up commands:
 
@@ -754,11 +753,7 @@ vibe remote start
 vibe remote stop
 ```
 
-If you already have a pairing key:
-
-```bash
-vibe remote pair vrp_abc123
-```
+There is no pairing key to copy any more. `vibe remote pair <key>` still takes one that avibe.bot gave you, and goes away in a later version.
 
 To bind a computer again, by hand in a terminal on that computer:
 

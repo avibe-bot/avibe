@@ -23,8 +23,8 @@ from config.v2_config import V2Config
 
 AVIBE_CLOUD_CONNECT_GUIDANCE = (
     "⚠️ Avibe Cloud is not connected, so this page cannot be accessed from the public internet "
-    "through your domain. To fully use Show Pages, register an avibe.bot account, claim your dedicated "
-    "domain and pairing key, then run `vibe remote pair`."
+    "through your domain. To fully use Show Pages, bind this computer to an avibe.bot account: turn "
+    "on remote access in Devices, or run `vibe remote login` in a terminal on this computer."
 )
 
 

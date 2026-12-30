@@ -20,6 +20,8 @@ from textwrap import indent
 from urllib.parse import urlsplit
 
 COMMAND = "  vibe remote rebind"
+#: The link step leaves an unbound computer: its way on is the command that binds one.
+LOGIN = "  vibe remote login"
 
 TEXT = {
     "not_interactive": (
@@ -176,17 +178,21 @@ TEXT = {
         "expect, answer no."
     ),
     "link_question": "Bind this computer to this account at this domain? [y/N] ",
+    "link_accepted": (
+        "Binding this computer and starting the tunnel. The first time, this also\n"
+        "downloads the tunnel program."
+    ),
     "bound": "Bound. This computer's Avibe is at https://{host}, owned by {email}.",
     "bound_sign_in": "Sign in at that address on your other devices.",
     "tunnel_not_running": "The tunnel is not running yet. Start it with:\n  vibe remote start",
     "remote_disabled": "Remote access is disabled in this computer's settings and stays disabled.",
-    "link_declined": "Not bound. You answered no, so nothing was bound. To try again:\n" + COMMAND,
-    "link_stopped": "Stopped. Nothing was bound; this computer is not bound. To continue:\n" + COMMAND,
+    "link_declined": "Not bound. You answered no, so nothing was bound. To try again:\n" + LOGIN,
+    "link_stopped": "Stopped. Nothing was bound; this computer is not bound. To continue:\n" + LOGIN,
     "link_stopped_after_accept": (
         "Stopped after you accepted. This computer is not bound. avibe.bot may have\n"
-        "recorded the request. Run this and approve once more:\n" + COMMAND
+        "recorded the request. Run this and approve once more:\n" + LOGIN
     ),
-    "link_expired": "The link expired before it was approved. Nothing was bound. For a new link:\n" + COMMAND,
+    "link_expired": "The link expired before it was approved. Nothing was bound. For a new link:\n" + LOGIN,
     "already_bound": "This computer is already bound. Nothing changed.",
     "name_back": (
         "Taking the old name back\n"
@@ -225,15 +231,15 @@ TEXT = {
     "offer_new": "If you cannot do that, this computer can be bound as a new computer instead.",
     "unreachable": (
         "avibe.bot could not be reached, so nothing was bound. Check this computer's\n"
-        "network, then run:\n" + COMMAND
+        "network, then run:\n" + LOGIN
     ),
     "rate_limited": (
         "avibe.bot asked this computer to wait, so nothing was bound. Wait {seconds}\n"
-        "seconds, then run:\n" + COMMAND
+        "seconds, then run:\n" + LOGIN
     ),
     "reply_lost": (
         "The reply from avibe.bot was lost after you accepted, and it cannot be asked\n"
-        "for again. This computer is not bound. Run this and approve once more:\n" + COMMAND
+        "for again. This computer is not bound. Run this and approve once more:\n" + LOGIN
     ),
     "claim_in_progress": (
         "Another request to bind this computer is already open, in Avibe on this\n"
@@ -242,7 +248,7 @@ TEXT = {
     ),
     "name_taken": (
         "This name is already registered. Nothing was bound.\n"
-        "Run this and choose another:\n" + COMMAND
+        "Run this and choose another:\n" + LOGIN
     ),
     # The address is the account that confirmed the refusal at avibe.bot, never the Owner's.
     # A computer that was bound before takes a claim only from a browser at its own address
@@ -258,14 +264,14 @@ TEXT = {
     ),
     "refused_unexplained": (
         "avibe.bot refused this request and gave no reason. Nothing was bound.\n"
-        "To try again:\n" + COMMAND
+        "To try again:\n" + LOGIN
     ),
     "binding_changed": (
         "This computer's binding changed while this was running. Nothing more was done\n"
         "here. To see where it stands now:\n" + COMMAND
     ),
     "link_failed": (
-        "avibe.bot did not complete this request. Nothing was bound. To try again:\n" + COMMAND + "\n"
+        "avibe.bot did not complete this request. Nothing was bound. To try again:\n" + LOGIN + "\n"
         "(code: {code})"
     ),
     "continue_attempt": (
@@ -1077,6 +1083,9 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
             print()
             return False
         accepted = answer.strip().lower() in ("y", "yes")
+        if accepted:
+            print()
+            print(TEXT["link_accepted"], flush=True)
         return accepted
 
     print()

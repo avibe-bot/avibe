@@ -71,8 +71,8 @@ Updates:
 
 Remote access:
 
-- `vibe remote` — guided Avibe Cloud pairing
-- `vibe remote pair <key>` — pair using an existing one-time key
+- `vibe remote login` — bind this computer to an avibe.bot account by signing in at a link; no key. The user runs it by hand in a terminal on that computer; it refuses an Agent, a Task, a script or a pipe. `vibe remote` alone does the same on an unbound computer. See [Remote access](remote-access.md).
+- `vibe remote pair <key>` — only for a key avibe.bot already gave the user; goes away in a later version
 - `vibe remote status [--json]` — show tunnel + OIDC state
 - `vibe remote start` / `vibe remote stop` — manage the cloudflared tunnel after pairing
 - `vibe remote rebind` — bind this computer again. The user runs it by hand in a terminal on that computer; it refuses an Agent, a Task, a script or a pipe. See [Remote access](remote-access.md).

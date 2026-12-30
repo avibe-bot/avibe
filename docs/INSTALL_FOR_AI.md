@@ -144,13 +144,13 @@ Platform docs:
 
 ## Step 5: Optional Remote Web UI
 
-If the user wants to open the local Web UI from a phone, tablet, or remote machine, run:
+If the user wants to open the local Web UI from a phone, tablet, or remote machine, ask them to run this in a terminal on that computer (an SSH session works):
 
 ```bash
-vibe remote
+vibe remote login
 ```
 
-This guides the user through avibe.bot sign-in, binding, and a secure tunnel. Use this for Web UI access, not for exposing the agent runtime directly.
+It prints a link. The user opens it on any device, signs in to avibe.bot and chooses a name, then confirms the account and the address in the terminal. It asks who may own this Avibe, so it does not run from an Agent. Use this for Web UI access, not for exposing the agent runtime directly.
 
 ## Step 6: Smoke Test
 

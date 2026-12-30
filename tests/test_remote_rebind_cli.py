@@ -136,7 +136,7 @@ def test_account_question_declines_and_leaves_the_computer_unbound(terminal, cap
 
     out = capsys.readouterr().out
     assert "Account: actual@fixture.test" in out and "nothing was bound" in out
-    assert out.rstrip().endswith("vibe remote rebind")
+    assert out.rstrip().endswith("vibe remote login")
     assert terminal.peer.decisions == ["decline"] and not _instance()
 
 
@@ -160,18 +160,18 @@ def test_output_and_logs_carry_no_identity_or_proof(bound_terminal, capsys, capl
 LINK_REFUSALS = [
     ("active_pairing_recent", "active in\nthe last 15 minutes", "quit Avibe on that computer, wait 15 minutes"),
     ("paired_installation_loopback_required", "not through a link", "ssh -L 5123:127.0.0.1:5123"),
-    ("control_plane_unreachable", "could not be reached, so nothing was bound", "vibe remote rebind"),
-    ("rate_limited", "Wait 42\nseconds", "vibe remote rebind"),
+    ("control_plane_unreachable", "could not be reached, so nothing was bound", "vibe remote login"),
+    ("rate_limited", "Wait 42\nseconds", "vibe remote login"),
     ("pairing_recovery_required", "may have completed on avibe.bot", "Do not start another one."),
-    ("expired", "expired before it was approved", "vibe remote rebind"),
+    ("expired", "expired before it was approved", "vibe remote login"),
     ("fresh_claim_required", "lost after you accepted", "approve once more"),
     ("claim_in_progress", "already open", "Finish or cancel that one first."),
     (
         "name_taken",
-        "This name is already registered. Nothing was bound.\nRun this and choose another:\n  vibe remote rebind",
-        "vibe remote rebind",
+        "This name is already registered. Nothing was bound.\nRun this and choose another:\n  vibe remote login",
+        "vibe remote login",
     ),
-    ("binding_unavailable", "gave no reason", "vibe remote rebind"),
+    ("binding_unavailable", "gave no reason", "vibe remote login"),
     ("some_new_code", "did not complete this request", "(code: some_new_code)"),
     ("Not A Code!", "did not complete this request", "(code: unknown)"),
 ]
@@ -229,7 +229,7 @@ def test_interrupt_while_waiting_says_where_the_computer_stands(terminal, monkey
 
     out = capsys.readouterr().out
     assert "Stopped. Nothing was bound; this computer is not bound." in out
-    assert out.rstrip().endswith("vibe remote rebind")
+    assert out.rstrip().endswith("vibe remote login")
 
 
 def test_reset_stopped_midway_names_its_state_and_the_same_command_continues_it(bound_terminal, monkeypatch, capsys):

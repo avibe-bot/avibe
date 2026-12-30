@@ -229,13 +229,13 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
 
 By default, the Web UI binds to `127.0.0.1:5123` on the machine where Avibe is running.
 
-If you want to open the Web UI from another device, or you installed Avibe on a remote server, use the guided remote-access setup:
+If you want to open the Web UI from another device, or you installed Avibe on a remote server, bind this computer to your avibe.bot account:
 
 ```bash
-vibe remote
+vibe remote login
 ```
 
-The command walks you through signing in at `https://avibe.bot`, creating a remote-access bot, claiming your personal domain, pasting the one-time pairing key, and starting the secure tunnel.
+The command prints a link. Open it on any device, sign in and choose a name; the terminal then shows the account and the address and asks you to confirm. After that it starts the secure tunnel, and Avibe if it is not running.
 
 
 ### `vibe`
@@ -775,11 +775,13 @@ asking again.
 
 ### `vibe remote`
 
-Start the guided Avibe Cloud remote-access setup.
+Bind this computer to an avibe.bot account and turn on remote access.
 
 ```bash
-vibe remote
+vibe remote login
 ```
+
+`vibe remote` alone does the same on a computer that is not bound yet; on a bound one it shows the address and the state of the tunnel.
 
 The remote Workbench uses the same Instance role and Project/Agent/Show Page ACLs
 as the local UI. Viewers can read permitted resources, Editors can use runtime
@@ -788,16 +790,14 @@ the Instance. Connection, Origin/CSRF, approval, and path-safety checks still
 apply independently.
 
 **Flow:**
-- The CLI explains what remote access does before asking for anything.
-- Open `https://avibe.bot`, sign up or log in, create a new remote-access bot, claim your personal domain, and copy the one-time pairing key.
-- Press Enter in the CLI and paste the pairing key. The CLI reports as soon as the binding is saved. If a tunnel download is needed and the running Avibe can take over, pairing returns while Avibe prepares the tunnel in the background. Otherwise the CLI also reports the result of the tunnel start.
-- The CLI prints your remote URL and the next commands for checking or stopping the tunnel. `vibe remote status` shows the cloudflared download in bytes while it is in progress. When you open the URL, sign in with the same avibe.bot account.
+- The command prints a link. Open it on any device, sign in to avibe.bot (or create an account) and choose a name.
+- Back in the terminal, check the account and the address it shows, and confirm. Nothing is bound before that.
+- Avibe then saves the binding, starts the tunnel, and starts Avibe if it is not running. The first time this also downloads the tunnel program.
+- The command shows your address. When you open it, sign in with the same avibe.bot account.
 
-If you already have a pairing key and want to skip the guided copy, use:
+It asks who may own this computer's Avibe, so it runs by hand in a terminal (an SSH session works), not from an Agent, a Task, a script or a pipe.
 
-```bash
-vibe remote pair vrp_abc123
-```
+There is no pairing key to copy any more. `vibe remote pair <key>` still takes one that avibe.bot gave you, and goes away in a later version.
 
 Useful follow-up commands:
 
