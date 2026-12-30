@@ -834,10 +834,12 @@ class CodexEventHandler:
         if thread_dir is None:
             return
         # Codex keeps the picture there itself and says so. A second file of it would be a second picture for the user.
+        # Its own counts only where it is one that is shown (``_list_generated_images``).
         try:
-            if (saved := item.get("savedPath")) and Path(saved).is_file() and Path(saved).parent.samefile(thread_dir):
+            saved = Path(item.get("savedPath") or "")
+            if saved.suffix.lower() in _GENERATED_IMAGE_EXTENSIONS and saved.stat().st_size and saved.parent.samefile(thread_dir):
                 return
-        except (OSError, TypeError):
+        except (OSError, TypeError, ValueError):
             pass
 
         try:
@@ -916,7 +918,8 @@ class CodexEventHandler:
                 except OSError as exc:
                     logger.warning("Failed to stat Codex generated image %s: %s", resolved, exc)
                     continue
-                images[resolved] = (stat.st_mtime_ns, stat.st_size)
+                if stat.st_size:
+                    images[resolved] = (stat.st_mtime_ns, stat.st_size)
         return images
 
     def _generated_images_dir(self, thread_id: str) -> Path | None:

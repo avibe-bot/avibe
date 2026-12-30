@@ -2,11 +2,13 @@ import base64
 import importlib.util
 import os
 import sys
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
+from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -823,7 +825,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_picture_codex_has_kept_itself_stands_once(self):
         """Codex 0.180, 2026-12-31: it saves what it draws in the folder of the thread and names the file, and he saw it twice."""
-        for kept in ("in the folder", "elsewhere", "gone", None):
+        for kept in ("in the folder", "elsewhere", "gone", "empty", "with no ending", None):
             with self.subTest(kept=kept), tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
                 agent = _StubAgent()
                 handler = CodexEventHandler(agent)
@@ -834,13 +836,15 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
                 folder = Path(tmpdir) / ("elsewhere" if kept == "elsewhere" else "generated_images/thread-1")
                 folder.mkdir(parents=True)
                 image = b"\x89PNG\r\n\x1a\n" + b"0" * 32
-                if kept in ("in the folder", "elsewhere"):
-                    (folder / "call_1.png").write_bytes(image)
+                file = folder / ("call_1" if kept == "with no ending" else "call_1.png")
+                if kept not in ("gone", None):
+                    file.write_bytes(b"" if kept == "empty" else image)
                 item = {"type": "imageGeneration", "id": "call_1", "status": "completed", "result": base64.b64encode(image).decode(),
-                        **({"savedPath": str(folder / "call_1.png")} if kept else {})}
+                        **({"savedPath": str(file)} if kept else {})}
                 await handler._on_item_completed({"threadId": "thread-1", "turnId": "turn-1", "item": item}, request)
                 await handler._on_turn_completed({"threadId": "thread-1", "turn": {"id": "turn-1", "status": "completed", "items": [item]}}, request)
-                assert agent.emit_result_message.await_args.args[1].count("![generated image]") == 1
+                links = re.findall(r"!\[generated image\]\(([^)]+)\)", agent.emit_result_message.await_args.args[1])
+                assert [Path(unquote(urlparse(link).path)).read_bytes() for link in links] == [image]
 
     async def test_where_nobody_reads_the_last_message_what_was_drawn_is_told_by_itself(self):
         from core.closing_slip import DRAWN, Drawn
