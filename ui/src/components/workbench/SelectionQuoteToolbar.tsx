@@ -563,11 +563,6 @@ export const SelectionQuoteToolbar: React.FC<{
   const placementGap = isTouch ? SELECTION_HANDLE_GAP : GAP;
   const topEdge = clock + EDGE;
   const bottomEdge = Math.max(topEdge, window.innerHeight - toolbarHeight - EDGE);
-  // Beside its words the toolbar may lie over the header or the composer. Where the words run out of
-  // view it has no place of its own, and stays inside the part of the chat that is seen.
-  const roomTop = Math.min(Math.max(sel.room.top + EDGE, topEdge), bottomEdge);
-  const roomBottom = Math.max(Math.min(sel.room.bottom - toolbarHeight - EDGE, bottomEdge), roomTop);
-  const clampTop = (rawTop: number) => (rawTop < topEdge ? roomTop : rawTop > bottomEdge ? roomBottom : rawTop);
   const preferBelow = (sel.top + sel.bottom) / 2 >= window.innerHeight / 2;
   // Anchor above/below the vertical extent of BOTH endpoint lines. On a single
   // line, the first and last rects can differ by a fraction of a pixel (bold vs
@@ -575,6 +570,13 @@ export const SelectionQuoteToolbar: React.FC<{
   // endpoint's handle region, dropping the toolbar to the viewport edge.
   const anchorTop = Math.min(sel.first.top, sel.last.top);
   const anchorBottom = Math.max(sel.first.bottom, sel.last.bottom);
+  // Beside words in view the toolbar may lie over the header or the composer. Where they run out of
+  // view it stays inside the part of the chat that is seen, at that end.
+  const highest = anchorTop < sel.room.top ? Math.min(Math.max(sel.room.top + EDGE, topEdge), bottomEdge) : topEdge;
+  const lowest = anchorBottom > sel.room.bottom
+    ? Math.max(Math.min(sel.room.bottom - toolbarHeight - EDGE, bottomEdge), highest)
+    : bottomEdge;
+  const clampTop = (rawTop: number) => Math.min(Math.max(rawTop, highest), lowest);
   const preferredAboveTop = clampTop(anchorTop - toolbarHeight - placementGap);
   const preferredBelowTop = clampTop(anchorBottom + placementGap);
   // Clamp by the on-screen (capped) width so a toolbar wider than the viewport
@@ -588,7 +590,7 @@ export const SelectionQuoteToolbar: React.FC<{
   let top: number;
   if (!isTouch) {
     // Desktop has no OS selection menu — just prefer above, flip if no room.
-    top = anchorTop >= toolbarHeight + GAP + EDGE
+    top = anchorTop >= toolbarHeight + GAP + topEdge
       ? preferredAboveTop
       : preferredBelowTop;
   } else {
@@ -623,14 +625,14 @@ export const SelectionQuoteToolbar: React.FC<{
     const middleStart = sel.first.bottom + SELECTION_HANDLE_GAP;
     const middleEnd = sel.last.top - SELECTION_HANDLE_GAP - toolbarHeight;
     const middleTop = middleStart <= middleEnd
-      ? Math.min(Math.max((middleStart + middleEnd) / 2, roomTop), roomBottom)
+      ? clampTop((middleStart + middleEnd) / 2)
       : null;
     const candidates = [
       preferBelow ? preferredBelowTop : preferredAboveTop,
       preferBelow ? preferredAboveTop : preferredBelowTop,
       ...(middleTop === null ? [] : [middleTop]),
-      roomTop,
-      roomBottom,
+      highest,
+      lowest,
     ];
     const safeCandidate = candidates.find((candidateTop) => !intersectsSafeRect(candidateTop));
     top = safeCandidate ?? candidates.reduce((best, candidateTop) => (

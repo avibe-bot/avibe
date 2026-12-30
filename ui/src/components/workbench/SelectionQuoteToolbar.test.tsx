@@ -711,6 +711,22 @@ describe('chat selection action gesture lifetime', () => {
       // No room between the clock and the line: below it.
       expect(place(140, 140)).toBe(140 + 22 + 44 + 8);
     });
+
+    it('goes over the composer, clear of the words, when all of them are in view and fill the chat', () => {
+      // The keyboard is open: the App makes the page that much shorter.
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 470 });
+      chatBounds = { ...defaultBounds, top: 103, bottom: 380 };
+      const top = place(130, 356);
+      expect(top).toBe(470 - 36 - 8);
+      expect(top).toBeGreaterThanOrEqual(356 + 22 + 44);
+    });
+
+    it('flips below for a mouse too, before it would reach the clock', () => {
+      coarsePointer = false;
+      expect(place(100, 100)).toBe(100 + 22 + 8);
+      cleanup();
+      expect(place(111, 111)).toBe(111 - 36 - 8);
+    });
   });
 
   // Rects WebKit reports for a one-line selection that starts in bold text
@@ -756,6 +772,16 @@ describe('chat selection action gesture lifetime', () => {
     const top = Number.parseFloat(toolbar.getAttribute('style')!.match(/top:\s*([^;]+)/)![1]);
 
     expect(top).toBe(36);
+  });
+
+  it('stays over the composer on a desktop when there is no room above words that are all in view', () => {
+    coarsePointer = false;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 500 });
+    chatBounds = { ...defaultBounds, top: 40, bottom: 455 };
+    selectionBounds = { ...defaultBounds, top: 50, bottom: 452, height: 402 };
+    selectionLineRects = [{ ...selectionBounds, bottom: 72 }, { ...selectionBounds, top: 430 }];
+    mountToolbar();
+    expect(Number.parseFloat(screen.getByRole('toolbar').style.top)).toBe(500 - 36 - 8);
   });
 
   it.each([
