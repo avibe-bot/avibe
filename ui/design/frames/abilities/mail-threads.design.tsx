@@ -42,6 +42,8 @@ const desk = (name: string, title: string, scene: ThreadsScene = {}, more: Parti
   ...more,
 });
 
+const files = (which: NonNullable<ThreadsScene['files']>): ThreadsScene => ({ open: 't_files', files: which });
+
 const designFrames = frames([
   phone('phone', '邮件 · 手机 · 全部：一行一件事，1 封、3 封、12 封，没读的加粗', {}, { height: 1340 }),
   phone('phone-thread', '邮件 · 手机 · 点开：三封，旧的收成一行，最新的打开', { open: 't_chen' }),
@@ -125,6 +127,18 @@ const designFrames = frames([
     fixtures,
     render: () => <ProposalCardsScene />,
   },
+  // Files of a letter between two Avibes go before it, and are fetched when somebody wants them.
+  phone('phone-files-goes', '邮件 · 手机 · 我们的信带三个大文件：正在传，40%', files('goes')),
+  phone('phone-files-disk', '邮件 · 手机 · 传到一半停了：文件不在原来的地方', files('disk')),
+  phone('phone-files-rests', '邮件 · 手机 · 传到一半停了：会自己接着传', files('rests')),
+  phone('phone-files-changed', '邮件 · 手机 · 没寄出：文件在传完之前改过了', files('changed')),
+  phone('phone-files-card', '邮件 · 手机 · 给陌生人的信带着 1.4 GB：等你发送', files('card')),
+  phone('phone-files-comes', '邮件 · 手机 · 来信的三个文件：到了的、正在取的、等你取的', files('comes')),
+  phone('phone-files-cannot', '邮件 · 手机 · 取不了的：放不下、打不开了、陌生人的程序', files('cannot')),
+  phone('phone-files-list', '邮件 · 手机 · 列表：正在传、停住、没寄出', { files: 'list' }),
+  phone('phone-files-small', '邮件 · 最小的手机 · 很长的文件名', files('long'), { width: 320, height: 640 }),
+  desk('desktop-files-disk', '邮件 · 1440 的窗口 · 传到一半停了：文件不在原来的地方', files('disk')),
+  desk('desktop-files-comes', '邮件 · 1440 的窗口 · 来信的三个文件', files('comes')),
   phone('phone-deep-quote', '邮件 · 手机 · 24 层嵌套引用：缩进封顶后文字仍留在纸面内', { open: 't_deep_quote' }, { height: 540 }),
   phone('phone-formatted-thread', '邮件 · 手机 · 线程里发出的带格式普通邮件（打开）', { open: 't_formatted_thread' }, { height: 920 }),
 ]);

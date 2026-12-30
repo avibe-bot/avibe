@@ -78,6 +78,15 @@ describe('a row of the mail list', () => {
     expect(rows()[1].querySelector('[data-thread-state]')).toBeNull();
   });
 
+  it('says how far the files of our letter are where every state of ours stands, and leaves the reason to the letter', () => {
+    const up = (more: object) => row({ newest: { ...row().newest, mine: true, delivery: 'waiting', up: { gone: 40, size: 100, why: null, ...more } } });
+    show([up({}), up({ why: 'no_such_file', name: 'a.mov' }), up({ why: 'passes' }), up({ why: 'file_changed', name: 'a.mov', ended: true })]);
+    const said = rows().map((each) => each.querySelector('[data-thread-state]')!);
+    expect(said.map((each) => each.textContent)).toEqual(['正在传，40%', '停在 40%', '停在 40%', '没寄出']);
+    // Gold only where he can do something about it, red only where it is over.
+    expect(said.map((each) => /gold|destructive/.exec(each.className)?.[0] ?? null)).toEqual([null, 'gold', null, 'destructive']);
+  });
+
   it('writes the word for a stranger on a row only where the list holds others too', () => {
     show([row({ box: 'strangers', reason: 'outside' }), row()]);
     expect(document.querySelectorAll('[data-thread-strange]')).toHaveLength(1);

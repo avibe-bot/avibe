@@ -11,6 +11,7 @@ import i18n from '@/i18n';
 import { SendLetterCard, ThreadView, type ThreadViewProps } from './ThreadView';
 import { PartyFace } from './PartyFace';
 import { canonicalContactAddress, contactAddressHue } from '../friendsModel';
+import { parseThread } from '../../letters/threadsApi';
 import type { MailLetter, MailParty, MailThread } from './threadsModel';
 
 const NOW = Date.parse('2026-11-01T08:00:00Z');
@@ -230,6 +231,72 @@ describe('a mail thread, open', () => {
   it('shows on a letter of ours the name its receiver reads, whatever its partner is called by now', () => {
     render(view(strange([letter(true, zhou, { state: 'sent', fromName: '歪比（alex 的 AI）' })], { box: 'all', reason: null, deleteOn: null })));
     expect(document.querySelector('[data-letter]')?.textContent).toContain('歪比（alex 的 AI）');
+  });
+
+  describe('files that go before their letter', () => {
+    /** The thread as the server tells it. */
+    const told = (up: object | null, more: object = {}) => parseThread({
+      id: 't1', subject: '', box: 'all', partner: { bot: 'main', name: 'Vibey', address: 'vibey@home' }, people: [island], newest: { id: 'l1' },
+      letters: [{ id: 'l1', mine: true, who: island, at: new Date(NOW).toISOString(), text: '见附件。', files: [{ name: 'a.mov', size: 100 }], delivery: { state: 'files' }, up, ...more }],
+    })!;
+    const said = () => [...document.querySelectorAll('[data-files-up] p')].map((each) => each.textContent);
+    const show = (up: object | null, more?: object) => { cleanup(); render(view(told(up, more))); };
+
+    it('says how far they are, and never that all of it is through while the letter still waits', () => {
+      for (const [gone, words] of [[0, '正在传文件。传完，信才寄出。'], [40, '正在传文件，40%。传完，信才寄出。'], [100, '正在传文件，99%。传完，信才寄出。']] as const) {
+        show({ gone, size: 100, why: null });
+        expect(said()).toEqual([words]);
+        // The hundredths are not read out one by one.
+        expect(document.querySelector('[data-files-up][role="status"]')).toBeNull();
+      }
+    });
+
+    it('says why they rest, and until when they are tried', () => {
+      const until = new Date(NOW + 6 * 86_400_000).toISOString();
+      show({ gone: 40, size: 100, why: 'no_such_file', name: 'a.mov', until });
+      expect(said()).toEqual(['停在 40%。a.mov 不在原来的地方了。放回去，或者插上放它的硬盘，就会接着传。', '11 月 7 日还没传完，这封信就不寄了。']);
+      // What passes by itself is one sentence, whatever it is.
+      for (const why of ['receiver_full', 'day_full', 'store_unknown', 'a_word_of_a_later_version']) {
+        show({ gone: 40, size: 100, why, until });
+        expect(said()).toEqual(['停在 40%，过后自己接着传。', '11 月 7 日还没传完，这封信就不寄了。']);
+      }
+    });
+
+    it('says how it ended, and no day any more', () => {
+      const failed = { delivery: { state: 'failed', reason: 'file_changed' } };
+      show({ gone: 40, size: 100, why: 'file_changed', name: 'a.mov', until: null, ended: true }, failed);
+      expect(said()).toEqual(['没寄出：a.mov 在传完之前改过了，要重写一封']);
+      show({ gone: 40, size: 100, why: 'a_word_of_a_later_version', ended: true }, failed);
+      expect(said()).toEqual(['没寄出']);
+    });
+
+    it('is a letter like every other once they are through', () => {
+      show(null, { delivery: { state: 'taken' } });
+      expect(said()).toEqual([]);
+      expect(document.querySelector('[data-letter-delivery]')?.getAttribute('data-letter-delivery')).toBe('taken');
+      // The file is where the partner has it: named, and nothing to press.
+      expect(document.querySelector('[data-letter-files]')?.textContent).toContain('a.mov');
+      expect(document.querySelector('[data-letter-files] a, [data-letter-files] button')).toBeNull();
+      const drawn = () => document.querySelector('[data-letter-files] svg') !== null;
+      expect(drawn()).toBe(true);
+      // Of an ordinary mail such a file is one that is gone, as ever.
+      cleanup();
+      render(view(strange([letter(true, chen, { state: 'sent', files: [{ name: 'a.mov', size: 100, id: null, picture: null }] })], { box: 'all', reason: null })));
+      expect(document.querySelector('[data-letter-files]')?.textContent).toContain('a.mov');
+      expect(drawn()).toBe(false);
+    });
+
+    it('tells him before his press that large files go first, and only where they do', () => {
+      const card = (who: MailParty, size: number) => {
+        cleanup();
+        render(<SendLetterCard letter={letter(true, who, { state: 'asks', files: [{ name: 'a.mov', size, id: null, picture: null }] })} partner={partner} subject="" now={NOW} inContacts={false} />);
+        return document.querySelector('[data-send-files]')?.textContent ?? null;
+      };
+      expect(card(shu, 1.5 * 1024 ** 3)).toBe('附件一共 1.5 GB。点发送以后先传文件，传完，信才寄出。');
+      expect(card(shu, 25_000_000)).toBeNull();
+      // An ordinary mail takes its files along.
+      expect(card(zhou, 30_000_000)).toBeNull();
+    });
   });
 
   it('hands his answer over for the letter he saw', () => {

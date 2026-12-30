@@ -14,6 +14,7 @@ import { ImageViewerProvider } from '@/components/ui/image-viewer';
 import { InfoHint } from '@/components/ui/info-hint';
 import { Markdown } from '@/components/ui/markdown';
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { formatBytes } from '@/lib/formatBytes';
 import { stripInvisibleSigns } from '@/lib/letterReading';
 import { copyTextToClipboard } from '@/lib/utils';
 
@@ -33,6 +34,7 @@ import {
   SEND_STATE_KEYS,
   dayOf,
   fileMeta,
+  filesUpWords,
   firstLines,
   firstWords,
   hasCard,
@@ -40,6 +42,7 @@ import {
   nameList,
   partyName,
   threadPeople,
+  type FilesUp,
   type MailBox,
   type MailLetter,
   type MailParty,
@@ -568,6 +571,7 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
         files={letter.files}
         veiled={veiled}
         inText={htmlResult?.inlineFiles}
+        ours={letter.mine && usesMarkdownBody(letter)}
         listEveryFile={hasHtml && !htmlRefused}
         later={letter.later}
         until={letter.laterUntil}
@@ -633,6 +637,27 @@ function Delivery({ of }: { of: NonNullable<MailLetter['delivery']> }) {
   );
 }
 
+/** Its files go before it, all together: how far they are, or why they rest, and that the letter waits for them. */
+function FilesOnTheirWay({ up, now }: { up: FilesUp; now: number }) {
+  const { t } = useTranslation();
+  const { tone, lines } = filesUpWords(up, now, t);
+  return (
+    // The hundredths are not read out one by one: only that it stopped, or ended, is.
+    <div data-files-up={up.why ?? 'goes'} role={tone === 'goes' ? undefined : 'status'} className="flex flex-col gap-0.5 text-xs leading-relaxed">
+      <p className={clsx('flex items-start gap-2 font-medium', tone === 'ended' ? 'text-destructive-ink' : tone === 'his' ? 'text-gold-ink' : 'text-foreground')}>
+        {tone === 'his' ? <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /> : null}
+        <span className="min-w-0 [overflow-wrap:anywhere]">{lines[0]}</span>
+      </p>
+      {lines.slice(1).map((line) => (
+        <p key={line} className={clsx('text-muted', tone === 'his' && 'pl-[22px]')}>{line}</p>
+      ))}
+    </div>
+  );
+}
+
+/** Above this the files take long enough that he is told before he presses. */
+const LARGE = 25_000_000;
+
 /** What he can do about a letter of ours that waits, and how it ended. One tap decides one thing. */
 function resolvedSendFrom(letter: MailLetter, chosen: string | null): string | undefined {
   const froms = letter.froms ?? [];
@@ -673,7 +698,9 @@ function SendDecision({
   // Somebody at an Avibe becomes a friend by asking there, and the other side has to agree: a press here could not do that.
   const outside = letter.who.kind === 'address' || letter.who.kind === 'person';
   const stranger = addsHere && outside && (letter.asksWhy ?? 'stranger') === 'stranger';
+  const together = letter.files.reduce((all, file) => all + file.size, 0);
   // He let it go to another Avibe: from then on it is on its way like every letter there.
+  if (letter.up) return <FilesOnTheirWay up={letter.up} now={now} />;
   if (letter.delivery) return <Delivery of={letter.delivery} />;
   if (state !== 'asks') {
     const tone = stateTone(letter);
@@ -695,6 +722,9 @@ function SendDecision({
       {/* With one address the letter's head says it. */}
       {from && froms.length > 1 ? (
         <SentFrom address={from} value={from} options={froms.map((item) => ({ value: item, label: item }))} disabled={deciding !== null} onChoose={onChooseFrom} />
+      ) : null}
+      {!outside && together > LARGE ? (
+        <p data-send-files="" className="text-xs leading-relaxed text-foreground">{t('contacts.mail.files.before', { size: formatBytes(together) })}</p>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
         {/* A page that warns pushes no answer: under a warning both answers are plain. */}
@@ -839,7 +869,7 @@ function ThreadLetter({
               {t(SEND_STATE_KEYS[state], { partner: thread.partner.name })}
             </p>
           ) : null}
-          {letter.mine && letter.delivery ? <Delivery of={letter.delivery} /> : null}
+          {letter.mine && letter.up ? <FilesOnTheirWay up={letter.up} now={now} /> : letter.mine && letter.delivery ? <Delivery of={letter.delivery} /> : null}
           <LetterBody letter={letter} veiled={thread.box === 'junk' || (Boolean(letter.who.known) && !letter.who.proven)} onFilesChanged={onFilesChanged} />
           {waits ? (
             <SendDecision

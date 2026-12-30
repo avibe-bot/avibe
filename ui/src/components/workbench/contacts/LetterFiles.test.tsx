@@ -144,6 +144,24 @@ describe('LetterFiles', () => {
     expect(drawn()).toEqual([`/api/media/${id(0)}`, `/api/media/${id(1)}`]);
   });
 
+  it('says of a file why it is not fetched, and offers a press only where one helps', () => {
+    const { later } = parseLetterAttachments({ later: [{ ...large('no_room', 0), need: 320 * 1024 ** 2 }, large('again', 1), large('program', 2), large('waits', 3), { ...large('gone', 4), no_room: true }] });
+    render(<LetterFiles files={[]} later={later} letterId="L" />);
+    const row = (state: string) => document.querySelector(`[data-large-file="${state}"]`)!;
+    const why = (state: string) => row(state).querySelector('[data-large-file-why]')?.textContent;
+    expect(why('no_room')).toBe('这台电脑放不下，还差 320 MB。腾出地方就自己接着取。');
+    expect(why('again')).toBe('打不开了，要请对方再寄一次。');
+    expect(why('program')).toBe('陌生人寄来的程序，不取。');
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(row('waits').querySelector('button')).toBeTruthy();
+    // Whoever lost it for want of room reads why, and does not look for the fault with the sender.
+    expect(why('gone')).toBe('已经取不到了：这台电脑放不下。');
+    cleanup();
+    render(<LetterFiles files={[]} later={parseLetterAttachments({ later: [large('a word of a later version')] }).later} letterId="L" />);
+    expect(why('gone')).toBe('已经取不到了');
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+
   it('says how far a large file is, and never that all of it is here before it stands there', () => {
     const at = (here?: number) => parseLetterAttachments({ later: [{ ...large('coming'), ...(here === undefined ? {} : { here }) }] }).later;
     const { size } = large('coming');

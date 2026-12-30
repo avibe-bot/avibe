@@ -238,6 +238,59 @@ const THREADS: MailThread[] = [
   ], { box: 'junk', reason: 'scam', deleteOn: ahead(21 * DAY) }),
 ];
 
+const GB = 1024 ** 3;
+const MB = 1024 ** 2;
+const QA: MailParty = { kind: 'stranger', name: '小七', address: 'qa@harbor', proven: true };
+const DEMO = { name: '周五演示.mov', size: 1.4 * GB, id: null, picture: null };
+const POSTER = { name: '海报源文件.psd', size: 380 * MB, id: null, picture: null };
+const NOTES = { name: '说明.pdf', size: 240 * 1024, id: null, picture: null };
+const LARGE_TEXT = '周五演示要用的东西都在这里：录像、海报的源文件，还有一页说明。\n\n海报要改字的话，直接改源文件就行。';
+/** Our letter with three files, and how far they are. */
+const going = (up: Partial<NonNullable<MailLetter['up']>>) =>
+  thread('t_files', '', WAIBI, [
+    ours(ISLAND, 14 * MIN, LARGE_TEXT, { files: [DEMO, POSTER, NOTES], delivery: 'waiting', up: { gone: 0.4 * 1.78 * GB, size: 1.78 * GB, why: null, ...up } }),
+  ]);
+/** A letter that came, with files too large to lie in it. */
+const coming = (who: MailParty, text: string, later: NonNullable<MailLetter['later']>, extra: Partial<MailThread> = {}, more: Partial<MailLetter> = {}) =>
+  thread('t_files', '', WAIBI, [came(who, 50 * MIN, text, { later, laterUntil: ahead(5 * DAY + HOUR), ...more })], extra);
+const LONG_NAME = '2026年第四季度产品发布会_现场多机位录像_最终剪辑版_v12_带字幕.mov';
+const DISK = { why: 'no_such_file', name: DEMO.name, until: ahead(6 * DAY) } as const;
+/** Files of a letter between two Avibes, on their way. */
+const FILES = {
+  goes: [going({})],
+  disk: [going(DISK)],
+  long: [
+    thread('t_files', '', WAIBI, [
+      ours(QA, 14 * MIN, LARGE_TEXT, {
+        files: [{ ...DEMO, name: LONG_NAME }, NOTES], delivery: 'waiting', up: { gone: 0.4 * 1.4 * GB, size: 1.4 * GB, why: 'no_such_file', name: LONG_NAME, until: ahead(6 * DAY) },
+      }),
+    ]),
+  ],
+  rests: [going({ why: 'passes', until: ahead(6 * DAY) })],
+  changed: [going({ why: 'file_changed', name: POSTER.name, ended: true })],
+  card: [
+    thread('t_files', '', WAIBI, [ours(QA, 6 * MIN, '你好，这是我们周五演示的录像，和一页说明。想请你看看第三分钟那一段。', { files: [DEMO, NOTES], state: 'asks', first: true })]),
+  ],
+  comes: [
+    coming(ISLAND, '素材分三个文件，录像最大。先看说明就够了，别的不急。', [
+      { n: 1, name: '现场录像.mov', size: 1.1 * GB, state: 'coming', here: 0.62 * 1.1 * GB },
+      { n: 2, name: '分轨录音.zip', size: 640 * MB, state: 'waits' },
+    ], {}, { files: [{ name: '说明.pdf', size: 180 * 1024, id: 'letter_00000000000000000000000021_1', picture: null }] }),
+  ],
+  cannot: [
+    coming(QA, '录像、录音和一个小工具，都给你。', [
+      { n: 0, name: '现场录像.mov', size: 1.1 * GB, state: 'no_room', need: 320 * MB },
+      { n: 1, name: '分轨录音.zip', size: 640 * MB, state: 'again' },
+      { n: 2, name: '转码工具.exe', size: 48 * MB, state: 'program' },
+    ], { box: 'strangers', reason: 'avibe', deleteOn: ahead(30 * DAY) }),
+  ],
+  list: [
+    { ...going({}), id: 't_files' },
+    { ...thread('t_files_disk', '', COO, [ours(QA, 31 * MIN, '录像和说明都在这里，你先看第三分钟。', { files: [DEMO], delivery: 'waiting', up: { gone: 0.62 * GB, size: 1.4 * GB, ...DISK } })]) },
+    { ...thread('t_files_changed', '', WAIBI, [ours(BO, 52 * MIN, '上个月的数据整理好了，见附件。', { files: [POSTER], delivery: 'notSent', up: { gone: 0, size: 380 * MB, why: 'file_changed', name: '河道数据.zip', ended: true } })]) },
+  ],
+} satisfies Record<string, MailThread[]>;
+
 /** A thread as the list is told of it. */
 const rowOf = (each: MailThread): MailThreadRow => {
   const { letters } = each;
@@ -255,7 +308,7 @@ const rowOf = (each: MailThread): MailThreadRow => {
     people: threadPeople(each),
     count: letters.length,
     files: letters.some((one) => one.files.length > 0 || (one.left?.length ?? 0) > 0),
-    newest: { id: last.id, at: last.at, mine: last.mine, text: firstWords(last).slice(0, 300), state: last.state, delivery: last.delivery },
+    newest: { id: last.id, at: last.at, mine: last.mine, text: firstWords(last).slice(0, 300), state: last.state, delivery: last.delivery, up: last.up },
     asks: letters.find((one) => one.mine && one.state === 'asks')?.id ?? null,
   };
 };
@@ -284,6 +337,8 @@ export interface ThreadsScene {
   partnerGone?: boolean;
   /** The address somebody may be posing with is a long one. */
   longAddress?: boolean;
+  /** A letter with large files more in the week (`t_files`). */
+  files?: keyof typeof FILES;
 }
 
 const noop = () => undefined;
@@ -298,7 +353,8 @@ function listOf(which: ThreadsCase, week: MailThread[]): MailThreadRow[] {
 }
 
 /** The week, with the letter to the editor as a scene wants it. */
-function weekOf({ state, why, lookalike, froms, longAddress }: ThreadsScene): MailThread[] {
+function weekOf({ state, why, lookalike, froms, longAddress, files }: ThreadsScene): MailThread[] {
+  if (files) return [...FILES[files], ...THREADS];
   if (longAddress) {
     const long = (who: MailParty): MailParty => ({ ...who, address: 'li.gong.accounts-receivable@acme-pay-settlement.example' });
     return THREADS.map((each) => (each.id !== 't_posing' ? each : { ...each, letters: each.letters.map((one) => ({ ...one, who: long(one.who) })) }));
