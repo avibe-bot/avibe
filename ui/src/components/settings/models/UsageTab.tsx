@@ -371,9 +371,8 @@ const TOOLTIP_GAP = 6;
 const TOOLTIP_DOCK_BELOW = 560;
 /** Between a y-axis label and the plot. */
 const AXIS_GAP = 10;
-/** A label's width in the axis's 10px type, rounded up: a CJK unit is as wide as the type, the rest narrower. */
-const axisLabelWidth = (label: string): number => [...label]
-  .reduce((width, character) => width + (character > '\u2e80' ? 10 : 6.5), 2);
+/** A label's width in the axis's 10px type, rounded up. */
+const axisLabelWidth = (label: string): number => label.length * 6.5 + 2;
 const HOUR_TICK_STEPS = [1, 2, 3, 4, 6, 12];
 const DAY_TICK_STEPS = [1, 2, 3, 5, 7, 10, 14, 15, 30];
 

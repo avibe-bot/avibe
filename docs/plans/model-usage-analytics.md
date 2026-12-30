@@ -27,8 +27,8 @@ the surrounding shell. The reference is the orchestrator Session's Show Page
   (`input_tokens - cached_input_tokens`), cached input, and output.
 - A model's identity is `(source_id, model_id)`, never its label. Different
   configured Sources remain distinct even when labels or vendor brands match.
-- Cards, legend, axis and bucket detail shorten large figures in the reader's own
-  units (「123.5亿」, "12.3B"); the details table and the CSV keep every digit, and
+- Cards, legend, axis and bucket detail shorten large figures to K, M and B in
+  every language ("12.3B"); the details table and the CSV keep every digit, and
   pinning a bucket narrows the table to it (owner, 2026-12-30).
 - A hover opens the figures for its time bucket. Clicking a point
   opens an ordinary, dismissible detail popover. Outside click closes it.

@@ -22,19 +22,17 @@ describe('formatCount', () => {
 });
 
 describe('short figures', () => {
-  it('keeps a count whole below a million, then uses the large units of the reader', () => {
-    const zh = shortCountFormatter('zh');
-    const en = shortCountFormatter('en');
-    expect([0, 34_567, 999_999].map(zh)).toEqual(['0', '34,567', '999,999']);
-    expect([1_250_000, 45_678_901, 654_321_000, 12_345_678_901].map(zh)).toEqual(['125万', '4568万', '6.5亿', '123.5亿']);
-    expect([1_250_000, 45_678_901, 654_321_000, 12_345_678_901].map(en)).toEqual(['1.3M', '45.7M', '654.3M', '12.3B']);
+  it.each(['zh', 'en'])('keeps a count whole below a million, then reads in M and B, in %s', (locale) => {
+    const count = shortCountFormatter(locale);
+    expect([0, 34_567, 999_999].map(count)).toEqual(['0', '34,567', '999,999']);
+    expect([1_250_000, 45_678_901, 654_321_000, 12_345_678_901].map(count)).toEqual(['1.3M', '45.7M', '654.3M', '12.3B']);
   });
 
   it('never rounds dollars up, so a floor stays a floor', () => {
     const usd = shortUsdFormatter('en');
     expect([0, 0.004, 825.39, 6_543.94, 1_299_999].map(usd)).toEqual(['$0.00', '<$0.01', '$825.39', '$6,543', '$1.2M']);
     expect(usd(1_290_000_000)).toBe('$1.2B');
-    expect([6_543.94, 1_299_999, 129_000_000].map(shortUsdFormatter('zh'))).toEqual(['$6,543', '$129.9万', '$1.2亿']);
+    expect([6_543.94, 1_299_999, 129_000_000].map(shortUsdFormatter('zh'))).toEqual(['$6,543', '$1.2M', '$129M']);
   });
 });
 
@@ -59,7 +57,7 @@ describe('axisScale', () => {
           const labels = steps.map(axisFormatter(locale, false));
           expect(new Set(labels).size).toBe(5);
           labels.forEach((label, index) => {
-            const unit = { K: 1e3, M: 1e6, B: 1e9, T: 1e12, 万: 1e4, 亿: 1e8, 万亿: 1e12 }[label.replace(/[\d.,]/g, '')] ?? 1;
+            const unit = { K: 1e3, M: 1e6, B: 1e9, T: 1e12 }[label.replace(/[\d.,]/g, '')] ?? 1;
             expect(Number(label.replace(/[^\d.]/g, '')) * unit).toBeCloseTo(steps[index], 0);
           });
         }

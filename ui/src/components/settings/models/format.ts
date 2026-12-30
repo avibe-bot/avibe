@@ -36,13 +36,15 @@ export function formatCount(value: number, locale: string): string {
   return new Intl.NumberFormat(locale).format(Math.max(0, Math.floor(value)));
 }
 
+/** Large figures read K, M and B in every language, the units vendors price in (owner, 2026-12-30). */
+const SHORT_UNITS = 'en-US';
 /** From here on a figure in a card, a legend or a bucket detail is shortened. */
 const SHORT_FROM = 1_000_000;
 /** From here on a figure on a chart's axis is shortened. */
 const SHORT_AXIS_FROM = 10_000;
 
 /**
- * A figure to read at a glance, in the reader's own large units: 「123.5亿」, "12.3B".
+ * A figure to read at a glance: "12.3B".
  *
  * A total of ten digits did not fit a phone's chart (owner, 2026-12-30). Below a
  * million it stays whole. The details table and the CSV keep every digit, for the
@@ -50,14 +52,8 @@ const SHORT_AXIS_FROM = 10_000;
  */
 export function shortCountFormatter(locale: string): (value: number) => string {
   const whole = new Intl.NumberFormat(locale);
-  const short = new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 });
-  const shortWhole = new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 0 });
-  return (value) => {
-    if (value < SHORT_FROM) return whole.format(value);
-    const text = short.format(value);
-    // 「4567.9万」 reads no better than 「4568万」.
-    return /^\d{4}\./.test(text) ? shortWhole.format(value) : text;
-  };
+  const short = new Intl.NumberFormat(SHORT_UNITS, { notation: 'compact', maximumFractionDigits: 1 });
+  return (value) => (value < SHORT_FROM ? whole : short).format(value);
 }
 
 /**
@@ -68,7 +64,7 @@ export function shortCountFormatter(locale: string): (value: number) => string {
 export function shortUsdFormatter(locale: string): (value: number) => string {
   const usd = { style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol', roundingMode: 'floor' } as const;
   const whole = new Intl.NumberFormat(locale, { ...usd, maximumFractionDigits: 0 });
-  const short = new Intl.NumberFormat(locale, { ...usd, notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 1 });
+  const short = new Intl.NumberFormat(SHORT_UNITS, { ...usd, notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 1 });
   return (value) => (value < 1_000 ? formatUsd(value, locale) : (value < SHORT_FROM ? whole : short).format(value));
 }
 
@@ -76,7 +72,7 @@ export function shortUsdFormatter(locale: string): (value: number) => string {
 export function axisFormatter(locale: string, dollars: boolean): (value: number) => string {
   const style = dollars ? { style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol' } as const : {};
   const whole = new Intl.NumberFormat(locale, { ...style, maximumFractionDigits: 0 });
-  const short = new Intl.NumberFormat(locale, { ...style, notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 1 });
+  const short = new Intl.NumberFormat(SHORT_UNITS, { ...style, notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 1 });
   return (value) => {
     if (!Number.isInteger(value)) return dollars ? formatUsd(value, locale) : new Intl.NumberFormat(locale).format(value);
     return (value < SHORT_AXIS_FROM ? whole : short).format(value);

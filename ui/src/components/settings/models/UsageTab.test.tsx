@@ -410,15 +410,14 @@ describe('UsageTab', () => {
     expect(screen.getByRole('dialog').querySelector('.model-hub-usage-tooltip-total')!.textContent).toContain('12.3B');
   });
 
-  it('widens the axis gutter to its longest label, so none is cut at the edge', async () => {
-    const { container } = draw(report({ buckets: [bucket('00', [row({ input_tokens: 24_000_000, cached_input_tokens: 0, output_tokens: 0 })]), bucket('01', []), bucket('02', [])] }));
-    const lefts = () => [...container.querySelectorAll('.model-hub-usage-tick--y')].map((tick) => Number(tick.getAttribute('x')) - tick.textContent!.length * 6.5);
-    expect(lefts().every((left) => left >= 0)).toBe(true);
+  it('labels the axis and the cards in M and B in Chinese too', async () => {
     await i18n.addResourceBundle('zh', 'translation', zh, true, true);
     await i18n.changeLanguage('zh');
     try {
-      await screen.findByText('2400万', { selector: '.model-hub-usage-tick--y' });
-      expect(lefts().every((left) => left >= 0)).toBe(true);
+      const { container } = draw(report({ buckets: [bucket('00', [row({ input_tokens: 24_000_000, cached_input_tokens: 0, output_tokens: 0 })]), bucket('01', []), bucket('02', [])] }));
+      expect([...container.querySelectorAll('.model-hub-usage-tick--y')].map((tick) => tick.textContent)).toEqual(['0', '6M', '12M', '18M', '24M']);
+      expect(container.querySelector('.model-hub-usage-stat-value')!.textContent).toBe('24M');
+      expect(container.textContent).not.toMatch(/\d(万|亿)/);
     } finally {
       await i18n.changeLanguage('en');
     }
