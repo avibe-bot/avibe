@@ -282,3 +282,41 @@ def test_resident_index_upgrade_and_downgrade_preserve_retirement(monkeypatch):
             assert dict(conn.execute(select(run_definitions)).mappings().one()) == before
     finally:
         db.close()
+
+
+def test_partial_key_compare_does_not_advance_revision_past_sibling_edit(monkeypatch):
+    """A partial-key compare must not advance the shared revision over a concurrent sibling edit."""
+    store = ManagedWatchStore()
+    writer = SQLiteBackgroundTaskStore()
+    try:
+        watch_a = store.add_watch(
+            name="A", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        watch_b = store.add_watch(
+            name="B", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        store.load()
+        baseline = store._resident_rows
+        assert baseline is not None and baseline.revision is not None
+        initial_rev = baseline.revision
+
+        # Simulate another process editing watch_b after changed_keys() returned
+        # a local key set {watch_a.id} but before resident_changed opens its snapshot.
+        with sqlite3.connect(writer.db_path) as raw:
+            raw.execute("UPDATE run_definitions SET name = 'B-external' WHERE id = ?", (watch_b.id,))
+        raw.close()
+        monkeypatch.setattr(store.sqlite_backend._probe, "changed_keys", lambda: frozenset({watch_a.id}))
+        assert store.sqlite_backend.resident_changed("watch", baseline) is False
+        assert baseline.revision == initial_rev
+
+        # On the subsequent ambiguous-commit check (changed_keys -> None), the revision
+        # fast path must see the revision delta and detect watch_b's external edit.
+        monkeypatch.setattr(store.sqlite_backend._probe, "changed_keys", lambda: None)
+        assert store.sqlite_backend.resident_changed("watch", baseline) is True
+    finally:
+        store.sqlite_backend.close()
+        writer.close()

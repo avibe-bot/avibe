@@ -2219,14 +2219,15 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                         return False
                 with conn.execute(stmt) as result:
                     changed = any(result.fetchone() != row for row in expected_rows) or result.fetchone() is not None
-                if not changed and isinstance(baseline, ResidentRows):
-                    if keys is None:
-                        if current_rev is not None:
-                            baseline.revision = current_rev
-                    elif baseline_rev is not None:
-                        refreshed_rev = read_definition_revision(conn, kind)
-                        if refreshed_rev is not None:
-                            baseline.revision = refreshed_rev
+                if not changed and keys is None and isinstance(baseline, ResidentRows):
+                    # Only a full resident comparison proves no sibling row changed
+                    # in this snapshot. Never advance the shared kind revision after
+                    # a partial key check, or an unseen external edit to another
+                    # key that entered before this snapshot would be masked (#7121).
+                    if current_rev is None:
+                        current_rev = read_definition_revision(conn, kind)
+                    if current_rev is not None:
+                        baseline.revision = current_rev
             count_logical("definition_compare", compares=1, matches=int(not changed), mismatches=int(changed))
             return changed
         except Exception:
