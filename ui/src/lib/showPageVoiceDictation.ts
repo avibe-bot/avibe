@@ -762,7 +762,7 @@ export class ShowPageVoiceDictation {
 
   private activateHttpFallback(): void {
     for (const segment of this.segments) {
-      if (segment.final || segment.transcriptionStarted || !segment.blob) continue;
+      if (segment.final || segment.transcriptionStarted || segment.receipt || !segment.blob) continue;
       segment.transcriptionStarted = true;
       segment.task = this.queue.enqueue(segment);
     }
@@ -996,6 +996,7 @@ export class ShowPageVoiceDictation {
           const target = this.segments[i];
           if (!cloned.final && cloned.receipt && !cloned.error && !target.receipt) {
             target.receipt = cloned.receipt;
+            target.transcriptionStarted = true;
           }
         }
       };

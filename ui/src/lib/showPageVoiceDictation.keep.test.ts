@@ -1089,6 +1089,7 @@ describe('ShowPageVoiceDictation finish HTTP hedging and handshake metrics', () 
     noteVoiceStatus({ consent: 'granted' });
     let rejectRealtime!: (error: unknown) => void;
     let rejectHttp!: (error: unknown) => void;
+    const retryQueueEnqueued: number[] = [];
     let retrySegmentsSeen: string[] = [];
     let calls = 0;
     const finalize = vi.fn((segments) => {
@@ -1115,7 +1116,11 @@ describe('ShowPageVoiceDictation finish HTTP hedging and handshake metrics', () 
         finish: () => new Promise((_resolve, reject) => { rejectRealtime = reject; }),
         abort: vi.fn(),
       }),
-      createQueue: () => ({ enqueue: async () => undefined }),
+      createQueue: () => ({
+        enqueue: async (segment) => {
+          retryQueueEnqueued.push(segment.sequence);
+        },
+      }),
       createPipeline: (options) => {
         pipeline = options;
         return {
@@ -1149,6 +1154,7 @@ describe('ShowPageVoiceDictation finish HTTP hedging and handshake metrics', () 
     });
     await expect(dictation.retry({ before: '', after: '' })).resolves.toBe('retried cleanly');
     expect(retrySegmentsSeen).toEqual(['rcpt-seg0']);
+    expect(retryQueueEnqueued).toEqual([]);
   });
 
   it('suppresses the legacy upload queue when realtime errors after the HTTP hedge has started', async () => {
