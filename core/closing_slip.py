@@ -44,6 +44,8 @@ _SENTENCE = re.compile(r"""[.!?。！？][*_~)\]}）】》」』"'”’]*\Z""")
 #: The empty slip and one without a plan, in a fence too. Shown to somebody it may be an answer; nothing is lost with it.
 _SAYS_NOTHING = re.compile(r'\s*(?:```[A-Za-z]*\s*)?\{\s*(?:"next"\s*:\s*(?:null|\{\s*(?:"[^"]*"\s*:\s*null\s*(?:,\s*)?)*\})\s*)?\}\s*(?:```\s*)?')
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
+#: One command that sends words, in a fence too, and nothing beside it: to whom, the word it ends on, and what it says.
+_SENDS = re.compile(r"""\s*(?:```[A-Za-z]*[ \t]*\n\s*)?vibe send (\S+) <<(['"]?)(\w+)\2[ \t]*\n(.*?)\n\3[ \t]*(?:\n[ \t]*```)?\s*""", re.DOTALL)
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
 _BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
 
@@ -794,7 +796,19 @@ def unsaid(conn: Connection, session_id: str, turn_id: str, said: str) -> Unsaid
         return None
     # One Turn can go on with the questions of several (a wait for the quota): of all of them the words may speak.
     turns = {turn: None for one in about for turn in work_of(conn, one)}
-    return Unsaid(words, *_among_fewest(conn, session_id, turns, heard), place=place)
+    address, number, app = _among_fewest(conn, session_id, turns, heard)
+    return Unsaid(_in_its_command(words, address), address, number, app, place=place)
+
+
+def _in_its_command(words: str, address: str) -> str:
+    """Asked to answer without tools, a model wrote the command that says it as its text (Grok 4.6, 2026-12-30). The user is shown
+    what it says. Sent to anybody but this room the words were not for him, and beside anything else they may be an example: then
+    the text stays whole. Nothing is run."""
+    if not (sent := _SENDS.fullmatch(words)):
+        return words
+    to, _, ends_on, says = sent.groups()
+    one = ends_on not in (line.rstrip() for line in says.split("\n"))
+    return says if one and says.strip() and address in (to, to.rpartition("/")[0]) else words
 
 
 def _among_fewest(conn: Connection, session_id: str, turns: Iterable[str], heard: Mapping[str, Any] | None) -> tuple[str, int | None, bool]:

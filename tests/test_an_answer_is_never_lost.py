@@ -77,6 +77,31 @@ async def test_who_asked_is_shown_the_words_that_stand_there_a_second_time(engin
             assert first in conn.exec_driver_sql('SELECT content_json FROM messages WHERE session_id=? AND context_seq=?', (SID, seq)).scalar().replace('\\n', '\n').replace('\\"', '"')
 
 
+def _command(words, to='main/3', end='MSG_END'):
+    return f"vibe send {to} <<'{end}'\n{words}\n{end}"
+
+
+GROK = '两卷一共 90 米，一顶要 12 米，能做 7 顶，还剩 6 米。'
+
+
+@pytest.mark.parametrize('first, again, seen', [
+    # Word for word what Grok 4.6 wrote, twice, when it was asked to use no tool (2026-12-30).
+    (_command(f'{GROK}\n---\n[再算一遍] | [剩料怎么用] | [换成别的尺寸]'), None, GROK),
+    (_command('It is 42.', 'main'), 'I have sent it.', 'It is 42.'), ('{}', _command('It is 42.\n\nSure.', end='EOF'), 'It is 42.\n\nSure.'),
+    (_command('It is 42.').replace("'", ''), None, 'It is 42.'), (f'```bash\n{_command("It is 42.")}\n```', None, 'It is 42.'),
+    (f'{_command("It is 42.")}\n{SLIP}', None, 'It is 42.'),
+    # Not for him, or not surely the whole of it: as it is.
+    *((text, None, text) for text in (
+        _command('He wants 42.', 'product'), _command('He wants 42.', 'main2/3'), _command('It is 42.', 'topk7m2x9qf4c/3'), _command('It is 42.', 'main/3 --todo x'),
+        f'So you write:\n{_command("It is 42.")}', f'{_command("It is 42.")}\nThat is all.', f'{_command("It is 42.")}\n{_command("He wants 42.", "product")}', _command(' '))),
+])
+async def test_a_command_it_wrote_as_its_text_is_shown_as_what_it_says(engine, slip, tmp_path, first, again, seen):  # noqa: F811
+    harness = await _ends(engine, tmp_path, first, first if again is None else again)
+    assert [text.strip() for text in _shown(harness)] == [seen.strip()]
+    buttons = json.loads(harness.rows('result')[0]['content_json']).get('quick_replies') or []
+    assert buttons == (['再算一遍', '剩料怎么用', '换成别的尺寸'] if seen == GROK else [])
+
+
 async def test_where_the_first_had_no_words_the_later_ones_count(engine, slip, tmp_path):  # noqa: F811
     assert _shown(await _ends(engine, tmp_path, '{}', 'It is 42.')) == ['It is 42.']
 
@@ -149,15 +174,15 @@ async def test_a_letter_that_joined_his_question_takes_him_nothing(engine, slip,
     assert _shown(harness) == ['It is 42.']
 
 
-@pytest.mark.parametrize('dm', [True, False])
-async def test_what_he_asked_in_a_chat_app_goes_to_him_alone(engine, slip, tmp_path, monkeypatch, dm):  # noqa: F811
+@pytest.mark.parametrize('dm, says', [(True, 'It is 42.'), (True, "vibe send telegram::user::7/7 <<'MSG_END'\nIt is 42.\nMSG_END"), (False, 'It is 42.')])
+async def test_what_he_asked_in_a_chat_app_goes_to_him_alone(engine, slip, tmp_path, monkeypatch, dm, says):  # noqa: F811
     """To the direct chat in which he asked. In a group others would read what was written for nobody: there it comes to his own chat."""
     carried = AsyncMock(return_value={'ok': True})
     monkeypatch.setattr(speech, 'send_to_room', carried)
     monkeypatch.setattr('core.im_reply.answered', lambda *_: '7')
     monkeypatch.setattr('modules.agents.vibey.agent.has_bound_room', lambda *_: True)
     room = 'telegram::user::7' if dm else 'telegram::channel::-100123'
-    harness = await _ends(engine, tmp_path, 'It is 42.', 'Sent.', how=_in_a_room('admin', room))
+    harness = await _ends(engine, tmp_path, says, 'Sent.', how=_in_a_room('admin', room))
     assert _shown(harness) == ([] if dm else ['It is 42.'])
     if dm:
         [call] = carried.await_args_list
@@ -232,6 +257,19 @@ async def test_a_text_that_can_answer_two_rooms_stands_where_fewer_read(talk, pa
     for reader in (owner, management_http('member'), management_http('viewer')):
         assert '9,000' not in reader('GET', f'/api/sessions/{bot.session_id}/messages').text
     assert history(engine, topic) == [('user', 'What do we pay Zebrafink?'), ('result', both)]
+
+
+@pytest.mark.parametrize('to', ['this topic', 'the main chat'])
+async def test_a_command_for_another_room_of_the_same_partner_stays_whole(talk, partner, tmp_path, to):  # noqa: F811
+    """It chose the main chat for it, and he asked here: he sees where it wanted to say it."""
+    from tests.test_partner_topic_talk import history, steer_main_into_topic
+
+    engine, owner, wakes = talk  # noqa: F811
+    topic = create(owner)
+    send(owner, topic, 'What is it?')
+    says = _command('It is 42.', topic if to == 'this topic' else partner[0].handle)
+    await steer_main_into_topic(engine, partner, tmp_path, wakes, assistant('', calls=(ToolCallBlock('c1', 'echo', {'text': 'x'}),)), says)
+    assert history(engine, topic) == [('user', 'What is it?'), ('result', 'It is 42.' if to == 'this topic' else says)]
 
 
 DIRECT, GROUP = 'telegram::user::7', 'telegram::channel::-100123'
@@ -326,10 +364,11 @@ def _on_the_page(world):  # noqa: F811
 @pytest.mark.parametrize('first, again, seen', [
     ('It is 42.', 'I have sent it.', ['It is 42.']), (f'It is 42.\n{SLIP}', f'Yes.\n{SLIP}', ['It is 42.']), (SLIP, 'It is 42.', ['It is 42.']),
     ('It is 42.', '{}', []), ('It is 42.', '', []), ('It is 42.', '<silent>x</silent>', []),
+    ("vibe send OWN/1 <<'MSG_END'\nIt is 42.\nMSG_END", 'I have sent it.', ['It is 42.']),
 ])
 async def test_the_other_programs_too(world, first, again, seen):  # noqa: F811
     """Claude Code, Codex, OpenCode and Antigravity: the line begins a Turn of its own, and that Turn knows of which it speaks."""
-    await world.ending(world.turn(told=False), first)
+    await world.ending(world.turn(told=False), first.replace('OWN', world.chat.sid))
     assert _on_the_page(world) == [] and len(world.lines()) == 1
     await _next_turn(world, again)
     assert _on_the_page(world) == seen and world.lines() == []
