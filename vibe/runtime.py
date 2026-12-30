@@ -4020,6 +4020,36 @@ def ui_start_exclusion(*, timeout_seconds: float | None = None):
         yield
 
 
+def _recorded_ui_redirector(pid: int | None) -> bool:
+    """A Windows updater can publish the waiting venv launcher instead of its worker."""
+    if sys.platform != 'win32' or not pid:
+        return False
+    try:
+        worker = psutil.Process()
+        parent = worker.parent()
+        if parent is None or parent.pid != pid:
+            return False
+        # The redirector replaces argv[0] with the base interpreter, forwarding
+        # the UI payload and listener arguments unchanged. A running UI that
+        # spawned another UI is not a redirector, even with the same arguments.
+        argv = parent.cmdline()
+        if not _is_ui_server_argv(argv) or argv[1:] != worker.cmdline()[1:]:
+            return False
+        # Process.exe() can guess argv[0] on denial, which for an ordinary
+        # worker is often the venv path too. Require the actual Windows images.
+        launcher = Path(parent._proc.exe())
+        image = Path(worker._proc.exe())
+        return (
+            launcher.name.lower() in ('python.exe', 'pythonw.exe')
+            and launcher.samefile(sys.executable)
+            and not launcher.samefile(image)
+            and _windows_venv_base(launcher).samefile(image)
+            and recorded_ui_matches(pid)
+        )
+    except (psutil.Error, OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
 def register_ui_start() -> None:
     """Make direct, container and reload entries visible before accessing state.
 
@@ -4034,7 +4064,11 @@ def register_ui_start() -> None:
         # A launcher/reload already published this child under the same gate.
         # A separate direct entry must not steal a live owner's record before
         # it binds: a failed duplicate would otherwise leave that UI unowned.
-        if recorded_pid != current_pid and not recorded_ui_is_gone(pid_path):
+        if (
+            recorded_pid != current_pid
+            and not recorded_ui_is_gone(pid_path)
+            and not _recorded_ui_redirector(recorded_pid)
+        ):
             raise RuntimeError(
                 f"Avibe Web UI is already running or starting (pid={recorded_pid}); refusing duplicate startup"
             )
