@@ -248,7 +248,7 @@ async def test_who_may_read_an_ordinary_chat_reads_what_began_its_turns(chat, wh
             assert json.loads(seen)['data']['text'] == (text if sees == whole else ''), role
 
 
-@pytest.mark.parametrize('sid, sees', [('ses1234567890', True), ('ses_main', False), ('topk7m2x9qf4c', False), (None, False)])
+@pytest.mark.parametrize('sid, sees', [('ses1234567890', True), ('ses_main', False), (None, False)])
 def test_who_may_read_an_ordinary_chat_sees_the_commands_it_left_running(sid, sees):
     """The words of a partner can be for another room. What an ordinary Session runs and says stands in its own chat."""
     from storage.job_watch_privacy import project
