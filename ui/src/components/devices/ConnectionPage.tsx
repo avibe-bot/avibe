@@ -31,7 +31,7 @@ import { DevicesApiError, LostAnswer, devicesApi as api, type RenamePreview, typ
 import { clearClaimMarker, returnRefusal } from './claimFlow';
 import { ConnectionPageView, type ConnectionPageViewProps } from './ConnectionPageView';
 import { computeConnectionTimeDisplayKey, keepIfEqual, useStableOptimizeState } from './devicesPerf';
-import { CONNECTION_ADDRESS_PATH, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT } from './paths';
+import { CONNECTION_ADDRESS_PATH, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT } from './paths';
 import { renameDevices } from './rules';
 import type {
   AddressState, ConnectionSetting, ConnectionState, Device, DirectPreference, RebindDialog, RebindRefusal, RebindState,
@@ -41,6 +41,7 @@ import type {
 import { deviceName } from './format';
 import type { UnbindReport } from './wire';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
+import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
 import { rebindRefusal, rebindUnavailable, renameRefusal, tunnelFromStatus } from './wire';
@@ -651,6 +652,28 @@ export function ConnectionPage() {
     if (addressOpenRef.current) go(CONNECTION_PATH, true);
   }, [addressOpenRef, go, renameRunningRef]);
 
+  const damagedCanSignIn = !remote && owner && rebind?.state === 'damaged' && rebind.canSignIn === true;
+  const handleDamagedSignInBound = useCallback((healthReconnect: boolean) => {
+    reportRemoteAuthorizationState('changed');
+    navigate(DEVICES_PATH, {
+      replace: true,
+      state: {
+        ...(location.state as Record<string, unknown> | null),
+        [HEALTH_RECONNECT_AFTER_SIGN_IN]: healthReconnect,
+      },
+    });
+  }, [location.state, navigate]);
+  const damagedSignIn = useDamagedSignIn({
+    enabled: damagedCanSignIn,
+    initialAttempt: rebind?.state === 'damaged' ? (rebind.attempt ?? null) : null,
+    locale: i18n.language,
+    onBound: handleDamagedSignInBound,
+  });
+  const damagedSignInRef = useLatestRef(damagedSignIn);
+  const handleSignInDamagedBinding = useCallback(() => { void damagedSignInRef.current.start(); }, [damagedSignInRef]);
+  const handleOpenSignInAgain = useCallback(() => { damagedSignInRef.current.openAgain(); }, [damagedSignInRef]);
+  const handleCancelSignIn = useCallback(() => { void damagedSignInRef.current.cancel(); }, [damagedSignInRef]);
+
   // ── binding again ──
   const flowBusy = flow.phase !== 'idle';
   const rebindState = useMemo<RebindState | undefined>(() => {
@@ -692,7 +715,6 @@ export function ConnectionPage() {
             healthConnected: answer.hasSyncedHealthData,
             hasOpenMailbox,
             damaged: true,
-            ...(organization ? { organization: true } : {}),
           });
         } catch (error) {
           if (alive.current && asNewAbort.current === controller) {
@@ -1041,7 +1063,11 @@ export function ConnectionPage() {
       rebind={owner ? rebindState : undefined}
       rebindDialog={rebindDialog}
       rebindOpen={flow.phase === 'waiting' || flow.phase === 'retrying' ? flow.phase : undefined}
+      damagedSignIn={damagedCanSignIn ? damagedSignIn.view : undefined}
       onRebindCancel={handleRebindCancel}
+      onSignInDamagedBinding={handleSignInDamagedBinding}
+      onOpenSignInAgain={handleOpenSignInAgain}
+      onCancelSignIn={handleCancelSignIn}
       canReset={Boolean(flow.claimId)}
       rebindNeedsBrowser={hasDesktopClient()}
       rebindBusy={rebindBusy || flowBusy}

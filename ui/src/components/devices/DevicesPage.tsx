@@ -6,16 +6,20 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
+import { isTransientUnavailable } from '@/components/workbench/letters/lettersWire';
+import { defaultPartnerMailboxClient, hasAnyOpenMailbox } from '@/components/workbench/letters/partnerMailboxApi';
 import type { RemoteAccessStatus } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { hasDesktopClient } from '@/desktop/bridge';
 import { useDesktopClaimRequest } from '@/desktop/useDesktopClaimRequest';
 import { useToast } from '@/context/ToastContext';
+import { withApiDeadline } from '@/lib/apiFetch';
 import { pageVia as readPageVia, subscribePageVia } from '@/lib/liveStreamVia';
 import { nativeDirectAvailable, nativeDirectPathReported } from '@/lib/native';
 import { measureNativeDirect, nativeDirectMeasureAvailable, type DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
+import { reportRemoteAuthorizationState } from '@/lib/remoteAuth';
 import { appDirectWhileOnTunnel, deviceUsing } from '@/lib/remoteAccessDirect';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
@@ -27,16 +31,17 @@ import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
 import { computeDevicesTimeDisplayKey, enrichDevicesWithActivity, keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { deviceName } from './format';
-import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
+import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, HEALTH_RECONNECT_AFTER_SIGN_IN, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
 import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
 import type {
-  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, ThisDeviceMeasure, ThisDeviceRoute,
+  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, RebindDialog, RebindState, ThisDeviceMeasure, ThisDeviceRoute,
 } from './types';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
+import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
 import { useRebindOffered } from './useRebindOffered';
-import { claimProblem, tunnelFromStatus, type DevicesSnapshot } from './wire';
+import { claimProblem, rebindRefusal, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
 const REFRESH_MS = 30_000;
 /** A follow reads again this long after the read before it answered: soon at first, then less often. */
@@ -83,7 +88,7 @@ export function DevicesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { showToast } = useToast();
-  const { remote, capabilities, instanceKind } = useInstanceAuthorization();
+  const { remote, capabilities, instanceKind, letters } = useInstanceAuthorization();
   const rebindOffered = useRebindOffered();
   // The instance's owner, not everyone who may operate it: only the owner is answered on what
   // this page shows about the instance itself.
@@ -96,6 +101,15 @@ export function DevicesPage() {
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null);
   const [statusRead, setStatusRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const [credentialsDamaged, setCredentialsDamaged] = useState(false);
+  const [damagedRebind, setDamagedRebind] = useState<Extract<RebindState, { state: 'damaged' }> | null>(null);
+  const [damagedResetDialog, setDamagedResetDialog] = useState<RebindDialog | undefined>();
+  const [damagedResetBusy, setDamagedResetBusy] = useState(false);
+  const damagedResetConfirmation = useRef<string | null>(null);
+  const damagedResetAbort = useRef<AbortController | null>(null);
+  const [healthReconnectNotice, setHealthReconnectNotice] = useState(
+    () => (location.state as Record<string, unknown> | null)?.[HEALTH_RECONNECT_AFTER_SIGN_IN] === true,
+  );
+  const lettersEnabledRef = useLatestRef(letters === true && owner);
   const [snapshot, setSnapshot] = useState<DevicesSnapshot>(EMPTY);
   const [listRead, setListRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const [activityRead, setActivityRead] = useState<'loading' | 'known' | 'unknown'>('loading');
@@ -149,7 +163,18 @@ export function DevicesPage() {
     if (localOwner) {
       void api.remoteCredentialsDamaged()
         .then((next) => {
-          if (current() && next !== null) setCredentialsDamaged(next);
+          if (!current() || next === null) return;
+          setCredentialsDamaged(next);
+          if (!next) {
+            setDamagedRebind(null);
+            return;
+          }
+          void api.rebind()
+            .then((rebindState) => {
+              if (!current()) return;
+              setDamagedRebind((prev) => keepIfEqual(prev, rebindState.state === 'damaged' ? rebindState : null));
+            })
+            .catch(() => undefined);
         })
         .catch(() => undefined);
     }
@@ -262,6 +287,8 @@ export function DevicesPage() {
     const stop = onPageReactivated(refresh);
     return () => {
       alive.current = false;
+      damagedResetAbort.current?.abort();
+      damagedResetAbort.current = null;
       window.clearInterval(timer);
       stop();
     };
@@ -274,6 +301,20 @@ export function DevicesPage() {
   const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
   const damaged = localOwner && credentialsDamaged;
+  const damagedCanSignIn = damaged && damagedRebind?.canSignIn === true;
+  const handleDamagedSignInBound = useCallback((healthReconnect: boolean) => {
+    reportRemoteAuthorizationState('changed');
+    setCredentialsDamaged(false);
+    setDamagedRebind(null);
+    if (healthReconnect) setHealthReconnectNotice(true);
+    void load();
+  }, [load]);
+  const damagedSignIn = useDamagedSignIn({
+    enabled: damagedCanSignIn,
+    initialAttempt: damagedRebind?.attempt ?? null,
+    locale: i18n.language,
+    onBound: handleDamagedSignInBound,
+  });
   const startingStill = justStarted && Boolean(status) && (!status?.paired || !hostOf(status) || !(status.running || status.pid_state === 'unknown'));
   const connecting = startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting');
   // An unbinding the instance carries on with is followed too, until it settles.
@@ -443,7 +484,12 @@ export function DevicesPage() {
     if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
     const organization = instanceKind === 'organization';
-    const damagedFlags = damaged ? { damaged: true, ...(organization ? { organization: true } : {}) } : undefined;
+    const damagedSignInProp = damagedCanSignIn
+      ? { ...damagedSignIn.view, ...(damagedResetBusy ? { clearing: true } : {}) }
+      : undefined;
+    const damagedFlags = damaged
+      ? { damaged: true, ...(organization ? { organization: true } : {}), ...(damagedSignInProp ? { damagedSignIn: damagedSignInProp } : {}) }
+      : undefined;
     if (statusRunning || statusPidState === 'unknown') {
       return {
         state: 'on',
@@ -462,6 +508,9 @@ export function DevicesPage() {
     claimIssue,
     claimRequest.requested,
     damaged,
+    damagedCanSignIn,
+    damagedResetBusy,
+    damagedSignIn.view,
     desktopClient,
     flow.phase,
     flowLostHost,
@@ -752,6 +801,102 @@ export function DevicesPage() {
   const handleOpenAddress = useCallback(() => { if (hostRef.current) openLinkInNewContext(instanceUrl(hostRef.current), 'noopener,noreferrer'); }, [hostRef]);
   const handleOpenConnection = useCallback(() => go(CONNECTION_PATH), [go]);
   const handleOpenRebind = useCallback(() => go(`${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`), [go]);
+  const readHasOpenMailbox = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
+    if (!lettersEnabledRef.current) return false;
+    try {
+      const snapshot = await withApiDeadline(
+        3_000,
+        signal,
+        (reqSignal) => defaultPartnerMailboxClient.listMailboxes(reqSignal),
+      );
+      if (isTransientUnavailable(snapshot.available, snapshot.reason)) return true;
+      return hasAnyOpenMailbox(snapshot);
+    } catch {
+      return true;
+    }
+  }, [lettersEnabledRef]);
+  const damagedSignInRef = useLatestRef(damagedSignIn);
+  const handleSignInDamagedBinding = useCallback(() => { void damagedSignInRef.current.start(); }, [damagedSignInRef]);
+  const handleOpenSignInAgain = useCallback(() => { damagedSignInRef.current.openAgain(); }, [damagedSignInRef]);
+  const handleCancelSignIn = useCallback(() => { void damagedSignInRef.current.cancel(); }, [damagedSignInRef]);
+  const handleClearDamagedBinding = useCallback(() => {
+    if (damagedResetAbort.current) return;
+    setDamagedResetBusy(true);
+    damagedSignInRef.current.setRefusal(undefined);
+    const controller = new AbortController();
+    damagedResetAbort.current = controller;
+    void (async () => {
+      try {
+        const [answer, hasOpenMailbox] = await Promise.all([
+          api.previewDamagedReset().catch((err) => {
+            controller.abort();
+            throw err;
+          }),
+          readHasOpenMailbox(controller.signal),
+        ]);
+        if (!alive.current || damagedResetAbort.current !== controller) return;
+        damagedResetConfirmation.current = answer.confirmationId;
+        setDamagedResetDialog({
+          kind: 'asNewLocal',
+          healthConnected: answer.hasSyncedHealthData,
+          hasOpenMailbox,
+          damaged: true,
+        });
+      } catch (error) {
+        if (alive.current && damagedResetAbort.current === controller) {
+          damagedSignInRef.current.setRefusal(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
+        }
+        void load();
+      } finally {
+        if (damagedResetAbort.current === controller) {
+          damagedResetAbort.current = null;
+          if (alive.current) setDamagedResetBusy(false);
+        }
+      }
+    })();
+  }, [damagedSignInRef, load, readHasOpenMailbox]);
+  const instanceKindRef = useLatestRef(instanceKind);
+  const handleConfirmClearDamagedBinding = useCallback(() => {
+    const confirmation = damagedResetConfirmation.current;
+    if (!confirmation) return;
+    const oldHost = hostRef.current ?? undefined;
+    const wasOrganization = instanceKindRef.current === 'organization';
+    setDamagedResetBusy(true);
+    void (async () => {
+      try {
+        const result = await api.damagedReset(confirmation);
+        damagedResetConfirmation.current = null;
+        if (result === 'unpaired') {
+          reportRemoteAuthorizationState('changed');
+          if (alive.current) {
+            setCredentialsDamaged(false);
+            setDamagedRebind(null);
+            setDamagedResetDialog({ kind: 'resetDone', oldHost, ...(wasOrganization ? { organization: true } : {}) });
+          }
+        } else if (alive.current) {
+          setDamagedResetDialog(undefined);
+        }
+      } catch (error) {
+        if (alive.current) {
+          setDamagedResetDialog(undefined);
+          if (!(error instanceof LostAnswer)) {
+            damagedSignInRef.current.setRefusal(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
+          }
+        }
+      } finally {
+        if (alive.current) setDamagedResetBusy(false);
+        await load();
+      }
+    })();
+  }, [damagedSignInRef, hostRef, instanceKindRef, load]);
+  const handleCloseClearDamagedBinding = useCallback(() => {
+    damagedResetAbort.current?.abort();
+    damagedResetAbort.current = null;
+    damagedResetConfirmation.current = null;
+    setDamagedResetBusy(false);
+    setDamagedResetDialog(undefined);
+  }, []);
+  const handleDismissHealthReconnect = useCallback(() => setHealthReconnectNotice(false), []);
   const handleThisComputerOnly = useCallback(() => {
     // On the computer itself nothing is lost by it; from another device, that device is shut out.
     if (devicesRef.current.find((each) => each.kind === 'host')?.self) void restrictToThisComputer(false);
@@ -845,6 +990,9 @@ export function DevicesPage() {
       detail={detail}
       confirm={confirm}
       busy={busy || switching}
+      damagedResetDialog={damagedResetDialog}
+      damagedResetBusy={damagedResetBusy}
+      healthReconnectNotice={healthReconnectNotice}
       add={add}
       view={location.pathname.replace(/\/+$/, '') === DEVICES_ACTIVITY_PATH ? 'activity' : 'page'}
       onTurnOn={handleTurnOn}
@@ -855,6 +1003,13 @@ export function DevicesPage() {
       onOpenAddress={handleOpenAddress}
       onOpenConnection={handleOpenConnection}
       onOpenRebind={handleOpenRebind}
+      onSignInDamagedBinding={handleSignInDamagedBinding}
+      onOpenSignInAgain={handleOpenSignInAgain}
+      onCancelSignIn={handleCancelSignIn}
+      onClearDamagedBinding={handleClearDamagedBinding}
+      onConfirmClearDamagedBinding={handleConfirmClearDamagedBinding}
+      onCloseClearDamagedBinding={handleCloseClearDamagedBinding}
+      onDismissHealthReconnect={handleDismissHealthReconnect}
       onThisComputerOnly={handleThisComputerOnly}
       onOpenDevice={handleOpenDevice}
       onCloseDevice={handleCloseDevice}
