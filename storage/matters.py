@@ -21,6 +21,7 @@ from sqlalchemy import text as sql
 from sqlalchemy.engine import Connection
 
 from storage.agent_mailbox import HAS_COME
+from storage.rooms import TOPIC_INPUT
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,8 @@ LONGEST_NAME, LONGEST_LINE, LONGEST_MESSAGE, MOST = 80, 280, 4000, 20
 SAME_WORDS = 10
 #: So long a maker who does nothing is left alone. He is asked once, and what he wrote a moment ago is no news to anybody.
 REST = timedelta(minutes=30)
+#: So long after the user has written there a wait for his answer may stand before its Session is asked once whether it has come.
+HIS_REST = timedelta(hours=1)
 HOWS = ("done", "dropped")
 #: ``heard`` of a wait that led back to itself. For an end it is the time of that end.
 CIRCLE = "circle"
@@ -574,6 +577,35 @@ def waits_on_the_page(conn: Connection, session_id: str) -> list[dict[str, Any]]
             room, message_id = his[wait["on_number"]]
             found.append({**row, "answer": {"session_id": room, "message_id": message_id}})
     return found
+
+
+#: Waits for the user's answer that stand although he has written in that room since they were written, and the Turn that took
+#: his words in has ended. Whether it was asked already is what the input that asked says, so a wait written anew counts anew.
+HE_WROTE_SINCE = (
+    "SELECT w.session_id, w.key, w.name, w.address, w.written_at, w.authority_json FROM session_waits w "
+    "CROSS JOIN agent_messages a ON a.number = w.on_number CROSS JOIN messages said ON said.id = a.room_message_id "
+    "CROSS JOIN messages his ON his.id = (SELECT h.id FROM messages h WHERE h.session_id = said.session_id AND h.type = 'user' AND h.created_at > said.created_at "
+    " AND coalesce(h.delivered_at, h.created_at) > w.written_at ORDER BY h.created_at LIMIT 1) "
+    "WHERE w.on_number IS NOT NULL AND w.came_with IS NULL AND w.heard IS NULL AND coalesce(his.delivered_at, his.created_at) <= :rested "
+    "AND NOT EXISTS (SELECT 1 FROM message_deliveries d CROSS JOIN session_turns t ON t.id = d.turn_id WHERE d.message_id IN (his.id, :heard || his.id) AND t.state <> 'terminal') "
+    "AND NOT EXISTS (SELECT 1 FROM matter_news n CROSS JOIN json_each(n.facts_json, '$.waits') e WHERE n.session_id = w.session_id "
+    " AND json_extract(e.value, '$.key') = w.key AND json_extract(e.value, '$.since') = w.written_at) "
+    "AND NOT EXISTS (SELECT 1 FROM agent_runs r CROSS JOIN json_each(r.metadata_json, '$.matter.waits') e WHERE r.source_kind = 'callback' AND r.session_id = w.session_id "
+    " AND r.source_actor = 'matter' AND json_extract(e.value, '$.key') = w.key AND json_extract(e.value, '$.since') = w.written_at) "
+    "ORDER BY w.written_at, w.key")
+
+
+def he_wrote_since(conn: Connection, now: datetime) -> list[dict[str, Any]]:
+    return [dict(row) for row in conn.execute(sql(HE_WROTE_SINCE), {"rested": (now - HIS_REST).isoformat()[:19], "heard": TOPIC_INPUT}).mappings()]
+
+
+def ask_whether_it_came(conn: Connection, session_id: str, now: datetime) -> None:
+    """One question for all of them. Its own ``message`` is not told: it was written for when he has answered, and would read as if he had."""
+    due = [row for row in he_wrote_since(conn, now) if row["session_id"] == session_id]
+    due = [row for row in due if row["authority_json"] == due[0]["authority_json"]]  # Others come with the next look, each with its own rights.
+    if due:
+        _tell(conn, session_id, {"kind": "his", "waits": [{"key": row["key"], "since": row["written_at"], "name": row["name"], "address": row["address"]} for row in due],
+                                 "authority_json": due[0]["authority_json"]}, now.isoformat(timespec="milliseconds"))
 
 
 def makers(conn: Connection, waits: Iterable[Mapping[str, Any]]) -> list[tuple[str, str, bool]]:

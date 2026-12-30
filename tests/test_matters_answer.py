@@ -1,8 +1,9 @@
 """A Session waits for the user's answer to a message of its own: his quote, his press, or his strike on the list brings its own
 words back, with that very input and once. The real routes, the one teller, and what is really read."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -78,6 +79,70 @@ async def test_that_it_waits_for_him_stands_on_its_page_until_he_has_written(tal
     _say(owner, here, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if answers == 'with a quote' else {}))
     await takes(engine, _wakes[-1], 'turn_yes')
     assert page_of() == []
+
+
+@pytest.mark.parametrize('case', ['forgotten', 'too early', 'he wrote nothing', 'he wrote elsewhere', 'still at it', 'waits anew', 'dropped', 'with a quote'])
+async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, here, turn, case, monkeypatch):  # noqa: F811
+    from core.agent_input import harness_source
+    from core.handlers.matter_news import MatterNews
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
+
+    engine, owner, wakes = talk
+    lane = MatterNews(ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}), store=ScheduledTaskStore(), request_store=TaskExecutionStore()))
+    row, ref = await _one(talk, here, turn)
+    waits(engine, ref)
+    with engine.begin() as conn:
+        matters.wait(conn, PERSON, 'voice', {'after': ref, 'message': 'read it out'}, datetime.now(timezone.utc))
+
+    def later(**time):
+        """So long ago is now all that is there."""
+        with engine.begin() as conn:
+            for table, column in (('messages', 'created_at'), ('messages', 'delivered_at'), ('session_waits', 'written_at')):
+                for rowid, at in conn.exec_driver_sql(f'SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL').all():
+                    conn.exec_driver_sql(f'UPDATE {table} SET {column} = ? WHERE rowid = ?',
+                                         ((datetime.fromisoformat(at.replace('Z', '+00:00')) - timedelta(**time)).isoformat(timespec='milliseconds'), rowid))
+
+    async def asked():
+        items, _ = await asyncio.to_thread(lane.scan, limit=8, occupied=frozenset(), cursor=None)
+        while items:
+            for item in items:
+                await lane.process(item)
+            items, _ = await asyncio.to_thread(lane.scan, limit=8, occupied=frozenset(), cursor=None)
+        with engine.connect() as conn:
+            return [(run['prompt'], harness_source({'task_trigger_kind': 'agent_run', 'source_kind': run['source_kind'], 'source_actor': run['source_actor'], **json.loads(run['metadata_json'])}))
+                    for run in conn.exec_driver_sql("SELECT * FROM agent_runs WHERE source_actor = 'matter' ORDER BY created_at").mappings()]
+
+    if case != 'he wrote nothing':
+        _say(owner, create(owner) if case == 'he wrote elsewhere' else here, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if case == 'with a quote' else {}))
+        await takes(engine, wakes[-1], 'turn_yes')
+    if case == 'still at it':
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE session_turns SET state = 'active', terminal_at = NULL, terminal_outcome = NULL WHERE id = 'turn_yes'")
+    if case in ('waits anew', 'dropped'):
+        with engine.begin() as conn:
+            for name in ('cards', 'voice'):
+                matters.wait(conn, PERSON, name, None if case == 'dropped' else {'after': ref, 'message': 'he only said later'}, datetime.now(timezone.utc))
+    later(minutes=59 if case == 'too early' else 61)
+    if case != 'forgotten':
+        assert await asked() == []
+        return
+    once = [('Has it come? Then go on, and drop the wait with null. If not, leave it.',
+             f'the user has written there since, and you still wait for the answer: "cards" after {ref}, "voice" after {ref}')]
+    assert await asked() == once
+    with engine.connect() as conn:
+        assert len(matters.waits(conn, PERSON)) == 2  # They stand: only the Session knows whether that was the answer.
+    _say(owner, here, 'And this', 'more')
+    await takes(engine, wakes[-1], 'turn_more')
+    monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
+    assert await asked() == once
+
+
+def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
+    with talk[0].connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + matters.HE_WROTE_SINCE.replace(':rested', "'x'").replace(':heard', "'x'"))]
+    assert not [step for step in plan if step.startswith('SCAN') and step not in ('SCAN w', 'SCAN n') and ' e VIRTUAL TABLE' not in step], plan
+    assert any('ix_messages_session_type_created_id (session_id=? AND type=? AND created_at>?)' in step for step in plan), plan
+    assert any('ix_agent_runs_source_session (source_kind=? AND session_id=? AND source_actor=?)' in step for step in plan), plan
 
 
 async def test_his_press_brings_them_once(talk, here, turn):  # noqa: F811
