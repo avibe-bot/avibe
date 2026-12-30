@@ -851,6 +851,13 @@ export class ShowPageVoiceDictation {
     );
     if (!canReconnect) {
       this.recordRealtimeError(error);
+      if (this.realtimeHedged) {
+        // The finish hedge already owns HTTP transcription over cloned segments with its own
+        // AbortController; do not enqueue duplicate uploads onto the legacy `uploads.signal` queue.
+        this.realtimeState = 'failed';
+        this.setLive(false);
+        return;
+      }
       this.realtimeFailed();
       return;
     }
@@ -1001,6 +1008,7 @@ export class ShowPageVoiceDictation {
       ) => {
         if (settled) return;
         settled = true;
+        this.realtimeGeneration += 1;
         if (hedgeTimer !== null) {
           clearTimeout(hedgeTimer);
           hedgeTimer = null;

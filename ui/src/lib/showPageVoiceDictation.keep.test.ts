@@ -1150,4 +1150,72 @@ describe('ShowPageVoiceDictation finish HTTP hedging and handshake metrics', () 
     await expect(dictation.retry({ before: '', after: '' })).resolves.toBe('retried cleanly');
     expect(retrySegmentsSeen).toEqual(['rcpt-seg0']);
   });
+
+  it('suppresses the legacy upload queue when realtime errors after the HTTP hedge has started', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    const legacyEnqueued: number[] = [];
+    let realtimeOptions!: VoiceRealtimeOptions;
+    let rejectRealtime!: (error: unknown) => void;
+    let resolveHttp!: (result: { text: string; cleanup: 'success' }) => void;
+    const finalize = vi.fn(() => new Promise<{ text: string; cleanup: 'success' }>((resolve) => {
+      resolveHttp = resolve;
+    }));
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      keep: { target: 'ses_a', intent: 'send' },
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        realtimeOptions = options;
+        return {
+          start: async () => undefined,
+          sendPcm: () => true,
+          finish: () => new Promise((_resolve, reject) => { rejectRealtime = reject; }),
+          abort: vi.fn(),
+        };
+      },
+      createQueue: () => ({
+        enqueue: async (segment) => {
+          legacyEnqueued.push(segment.sequence);
+        },
+      }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['seg0']), { durationMs: 15_000, final: false });
+            pipeline.onSegment(new Blob(['seg1']), { durationMs: 5_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 2 });
+          },
+        };
+      },
+      finalize,
+      newDictationId: () => 'hedge-no-dup-queue',
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    pipeline.onLevel(0.2);
+    dictation.finish();
+    await vi.advanceTimersByTimeAsync(VOICE_REALTIME_FINISH_HEDGE_MS);
+    expect(finalize).toHaveBeenCalledTimes(1);
+    // Simulate realtime socket failing during the active hedge race.
+    realtimeOptions.onError?.(new Error('realtime_closed'));
+    rejectRealtime(new Error('realtime_closed'));
+    await Promise.resolve();
+    expect(legacyEnqueued).toEqual([]);
+    resolveHttp({ text: 'single http transcription', cleanup: 'success' });
+    await expect(dictation.done).resolves.toBe('single http transcription');
+    expect(legacyEnqueued).toEqual([]);
+    expect(dictation.metrics()).toMatchObject({
+      realtime: false,
+      realtimeHedged: true,
+      realtimeError: 'realtime_closed',
+    });
+  });
 });
