@@ -140,13 +140,13 @@ export function DevicesPage() {
   const { own } = useFriends();
   const ownAvibes = useMemo(() => own.filter((each) => each.state === 'friend').map((each) => each.avibe), [own]);
 
-  const localPersonalOwner = !remote && owner && instanceKind !== 'organization';
+  const localOwner = !remote && owner;
 
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
-    if (localPersonalOwner) {
+    if (localOwner) {
       void api.remoteCredentialsDamaged()
         .then((next) => {
           if (current() && next !== null) setCredentialsDamaged(next);
@@ -223,7 +223,7 @@ export function DevicesPage() {
       setUnrecognizedChange((prev) => keepIfEqual(prev, nextUnrecognized));
     }
     return result;
-  }, [language, localPersonalOwner, owner, reads, t]);
+  }, [language, localOwner, owner, reads, t]);
 
   const onEnd = useCallback((end: ClaimEnd) => {
     if (end.state === 'bound' || end.code === 'already_bound') {
@@ -273,7 +273,7 @@ export function DevicesPage() {
   const { optimize, recovering, run: optimizeRoute } = useOptimizeRoute({ status, now, onStatus, refresh: load });
   const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
-  const damaged = localPersonalOwner && credentialsDamaged;
+  const damaged = localOwner && credentialsDamaged;
   const startingStill = justStarted && Boolean(status) && (!status?.paired || !hostOf(status) || !(status.running || status.pid_state === 'unknown'));
   const connecting = startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting');
   // An unbinding the instance carries on with is followed too, until it settles.
@@ -442,6 +442,8 @@ export function DevicesPage() {
     if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
     if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
+    const organization = instanceKind === 'organization';
+    const damagedFlags = damaged ? { damaged: true, ...(organization ? { organization: true } : {}) } : undefined;
     if (statusRunning || statusPidState === 'unknown') {
       return {
         state: 'on',
@@ -452,10 +454,10 @@ export function DevicesPage() {
         ms: liveTunnelMs,
         direct: statusDirectOn,
         busy: switching,
-        ...(damaged ? { damaged: true } : {}),
+        ...damagedFlags,
       };
     }
-    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...(damaged ? { damaged: true } : {}) };
+    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching, ...damagedFlags };
   }, [
     claimIssue,
     claimRequest.requested,

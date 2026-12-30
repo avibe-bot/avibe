@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from typing import TypeVar
 
 from config import paths
 from core import mail_files
@@ -18,6 +20,7 @@ from core.mail import MailError
 from core.mail_enclosed import sum43
 from vibe.mail_pieces import LARGEST, PIECE
 
+_T = TypeVar("_T")
 _SECONDS = 30.0  # For one piece of 16 MiB: a stick or a disk in the network is slow, but it answers.
 
 
@@ -82,6 +85,14 @@ def _open(path: str) -> int:
         raise
 
 
+def _length(path: str) -> int:
+    opened = _open(path)
+    try:
+        return os.fstat(opened).st_size
+    finally:
+        os.close(opened)
+
+
 def _piece(path: str, place: int) -> tuple[tuple[int, ...], bytes]:
     opened = _open(path)
     try:
@@ -106,11 +117,10 @@ def small(path: str, limit: int) -> bytes:
     return read_folder_sync(Path(path).parent, whole)
 
 
-def _bounded(path: str, place: int) -> tuple[tuple[int, ...], bytes]:
-    """One piece, and which file it is of. A folder that does not answer (a Mac asks its user first, a disk is gone) holds nobody up: opened, read and
-    closed by the one that may be left behind there."""
+def _bounded(path: str, ask: Callable[[], _T]) -> _T:
+    """A folder that does not answer (a Mac asks its user first, a disk is gone) holds nobody up: opened, read and closed by the one that may be left behind there."""
     try:
-        return read_folder_sync(Path(path).parent, partial(_piece, path, place), timeout=_SECONDS)
+        return read_folder_sync(Path(path).parent, ask, timeout=_SECONDS)
     except MailError:
         raise
     except (OSError, ValueError):
@@ -121,7 +131,7 @@ def take(path: str, room: int = LARGEST) -> Source:
     """Its length and its sums, piece by piece. ``room``: how many bytes the letter still has."""
     mark, whole, sums, size = None, sha256(), [], 0
     while mark is None or size < mark[2]:
-        now, data = _bounded(path, len(sums))
+        now, data = _bounded(path, partial(_piece, path, len(sums)))
         if now[2] > room:
             raise MailError("files_too_large", limit=LARGEST)
         if mark not in (None, now) or len(data) != min(PIECE, now[2] - size):
@@ -133,9 +143,16 @@ def take(path: str, room: int = LARGEST) -> Source:
     return Source(os.path.abspath(path), size, sum43(whole.digest()), tuple(sums))
 
 
+def look(source: Source) -> None:
+    """Whether it may go, and is still as long as when it was summed. Not a byte of it is read: each piece is compared when it goes, and a hundred files on a slow
+    stick would take longer than the partner's call may."""
+    if _bounded(source.path, partial(_length, source.path)) != source.size:
+        raise MailError("file_changed", name=os.path.basename(source.path))
+
+
 def read(source: Source, place: int) -> bytes:
     """One piece, and only if it is the one that was summed. ``MailError("file_changed")``: then nothing of this letter goes."""
-    now, data = _bounded(source.path, place)
+    now, data = _bounded(source.path, partial(_piece, source.path, place))
     if now[2] != source.size or sum43(sha256(data).digest()) != source.sums[place]:
         raise MailError("file_changed", name=os.path.basename(source.path))
     return data

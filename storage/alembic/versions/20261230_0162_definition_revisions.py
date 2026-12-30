@@ -11,8 +11,8 @@ older binaries during rollback.
 from alembic import op
 import sqlalchemy as sa
 
-revision = "20261230_0161"
-down_revision = "20261229_0160"
+revision = "20261230_0162"
+down_revision = "20261230_0161"
 branch_labels = None
 depends_on = None
 MIGRATION_SAFETY = "additive"
@@ -27,6 +27,19 @@ def upgrade() -> None:
         if_not_exists=True,
     )
     op.execute("""CREATE TRIGGER IF NOT EXISTS definition_revisions_replace BEFORE INSERT ON run_definitions BEGIN
+        INSERT INTO definition_revisions (definition_type, revision)
+        SELECT coalesce(old_row.definition_type, ''), 1
+        FROM run_definitions AS old_row
+        WHERE old_row.id = new.id
+          AND old_row.deleted_at IS NULL AND old_row.retired_at IS NULL
+          AND (
+              new.deleted_at IS NOT NULL OR new.retired_at IS NOT NULL
+              OR coalesce(old_row.definition_type, '') IS NOT coalesce(new.definition_type, '')
+          )
+        ON CONFLICT(definition_type) DO UPDATE SET revision = revision + 1;
+    END""")
+    op.execute("""CREATE TRIGGER IF NOT EXISTS definition_revisions_replace_update BEFORE UPDATE OF id ON run_definitions
+        WHEN new.id IS NOT old.id BEGIN
         INSERT INTO definition_revisions (definition_type, revision)
         SELECT coalesce(old_row.definition_type, ''), 1
         FROM run_definitions AS old_row
@@ -60,6 +73,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute("DROP TRIGGER IF EXISTS definition_revisions_replace")
+    op.execute("DROP TRIGGER IF EXISTS definition_revisions_replace_update")
     op.execute("DROP TRIGGER IF EXISTS definition_revisions_insert")
     op.execute("DROP TRIGGER IF EXISTS definition_revisions_update")
     op.execute("DROP TRIGGER IF EXISTS definition_revisions_delete")

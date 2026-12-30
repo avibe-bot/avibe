@@ -371,6 +371,25 @@ def test_insert_or_replace_invalidates_replaced_resident_kind_under_default_sqli
         assert watch_store.maybe_reload() is True
         assert watch_store.list_watches() == []
         assert task_store.maybe_reload() is True
+
+        # Case 3: external UPDATE OR REPLACE displaces a resident watch via another row's PK collision.
+        watch3 = watch_store.add_watch(
+            name="W3", session_key="", command=[], shell_command="true", prefix=None, cwd=None,
+            mode="once", timeout_seconds=60, lifetime_timeout_seconds=0,
+            retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+        )
+        task3 = task_store.add_task(
+            name="T3", session_key="", prompt="hi", schedule_type="cron", cron="0 * * * *", run_at=None, timezone_name="UTC",
+        )
+        watch_store.load()
+        task_store.load()
+        with sqlite3.connect(db_path) as raw:
+            assert raw.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+            raw.execute("UPDATE OR REPLACE run_definitions SET id = ? WHERE id = ?", (watch3.id, task3.id))
+        raw.close()
+        assert watch_store.maybe_reload() is True
+        assert watch_store.list_watches() == []
+        assert task_store.maybe_reload() is True
     finally:
         watch_store.sqlite_backend.close()
         task_store.sqlite_backend.close()

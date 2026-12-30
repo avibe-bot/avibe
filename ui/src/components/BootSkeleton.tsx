@@ -60,7 +60,7 @@ export const BootSkeleton = () => {
       {/* Desktop: the sidebar column as AppShell lays it out, and an empty page beside it. */}
       <aside className="hidden h-full w-[var(--app-sidebar-w)] shrink-0 flex-col border-r border-border bg-[var(--sidebar-background)] px-4 pb-4 pt-[calc(0.625rem+var(--shell-titlebar-inset))] md:flex">
         <div className="flex min-h-0 flex-1 flex-col gap-2.5">
-          <div className="flex shrink-0 items-center gap-2 pb-3">
+          <div className="flex shrink-0 items-center gap-2 pb-1.5">
             <Brand />
             <Skeleton className="ml-auto size-8 rounded-lg" />
           </div>

@@ -9,17 +9,19 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
 
 from core import mail, mail_enclosed, mail_files, mail_friends, mail_html, mail_own, mail_paths, mail_sources
 from core.mail import MailError
 from core.mail_sources import Source
 from core.private_fs import ensure_private_directory
 from core.ulid import ulid
-from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox as outbox
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox as outbox, state_meta
 
 KIND, STATE = "goes_up", "files"
 OPEN = False  # Asleep, until what goes up can also come down.
@@ -54,6 +56,36 @@ class Row:
     def source(self, n: int) -> Source:
         each = self.said["files"][n]
         return Source(each["path"], each["size"], each["sha256"], tuple(each["sums"]))
+
+
+_VAULT = "mail.files.vault"  # Whether the avault here can seal a file, as it was last seen for certain.
+_looked: dict[str, tuple[float, bool]] = {}
+
+
+def can(engine, config) -> bool:
+    """Whether this Avibe can take files and send them: one answer for each call to avibe.bot, which tells the others by it. That nobody could look is no "no":
+    a letter of that minute would lose its files for good. So the last clear answer stands until there is another one, over restarts too."""
+    from vibe import mail_pieces
+
+    if not OPEN:
+        return False
+    with engine.connect() as conn:
+        if conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.files")) == "false":
+            return False
+        said = conn.scalar(select(state_meta.c.value_json).filter_by(key=_VAULT))
+    path = config.agents.avault.cli_path or "avault"
+    when, seen = _looked.get(path, (0.0, False))
+    if when and time.monotonic() - when < 600:
+        return seen
+    now = mail_pieces.ready(path)
+    if now is None:
+        return said == "true"
+    _looked[path] = time.monotonic(), now
+    if said != json.dumps(now):
+        with mail.transaction(engine) as conn:
+            values = dict(value_json=json.dumps(now), updated_at=mail._now().isoformat())
+            conn.execute(insert(state_meta).values(key=_VAULT, **values).on_conflict_do_update(index_elements=["key"], set_=values))
+    return now
 
 
 def summed(paths) -> list[dict]:
@@ -99,8 +131,8 @@ def pack(store: mail.MailStore, config, said: list[dict], body: str, folder: str
         raise MailError("too_many_files", limit=mail_enclosed.MOST)
     if sum(source.size for source in sources) > mail_enclosed.BYTES:
         raise MailError("files_too_large", limit=mail_enclosed.BYTES)
-    if not mail_pieces.ready(config.agents.avault.cli_path):
-        raise MailError("vault_too_old")
+    if (sealing := mail_pieces.ready(config.agents.avault.cli_path)) is not True:
+        raise MailError("vault_silent" if sealing is None else "vault_too_old")
     paths = [source.path for source in sources]
     with store._connection(history=True) as conn:
         called = _called(conn, paths, most=mail_enclosed.MOST)
@@ -111,20 +143,30 @@ def pack(store: mail.MailStore, config, said: list[dict], body: str, folder: str
     uid = ulid(mail._now())
     try:
         if sum(source.size for source in sources) <= COPIED:
-            ensure_private_directory(mail_files.root())
-            ensure_private_directory(mail_files.root() / uid)
-            sources = [_copied(uid, source, name) for source, name in zip(sources, names)]
+            with mail_files.copying():
+                ensure_private_directory(mail_files.root())
+                ensure_private_directory(mail_files.root() / uid)
+                sources = [_copied(uid, source, name) for source, name in zip(sources, names)]
         else:
             for source in sources:
-                mail_sources.read(source, 0)  # That it may go is asked here too, and that it still is what was summed.
+                mail_sources.look(source)
     except BaseException:
-        unpack(uid)
+        _clear(uid)
         raise
     return Parcel(uid, tuple(names), tuple(sources)), text, dict(code_lines=list(settled.code)) if settled.code else {}
 
 
-def unpack(uid: str) -> None:
+def _clear(uid: str) -> None:
     shutil.rmtree(mail_files.root() / uid, ignore_errors=True)
+
+
+def unpack(store: mail.MailStore, uid: str) -> str | None:
+    """No letter came of it. Or it did, and only the answer was lost on the way: then its copies stay, and the state in which it stands there is returned."""
+    with store._connection(history=True) as conn:
+        state = conn.scalar(select(outbox.c.state).where(outbox.c.row_id == uid))
+    if state is None:
+        _clear(uid)
+    return state
 
 
 def program(names) -> str | None:

@@ -17,9 +17,10 @@ from tests.test_vibey_agent import engine  # noqa: F401
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("disposition", "handoff", "words"), [
     ("not_sent", True, "original user message"), ("not_sent", False, "original user message"),
+    ("not_begun", True, "original user message"), ("not_begun", False, "original user message"),
     ("unknown", False, "original user message"), ("not_sent", True, "broken \ud83d pair \ud83d\ude00"),
 ])
-async def test_seed_handback_sends_only_proven_unsent_full_request(disposition, handoff, words):
+async def test_seed_handback_sends_full_request_only_when_no_answer_began(disposition, handoff, words):
     base = _request(
         "openai_responses",
         base_url="http://127.0.0.1/vibey/v1",
@@ -47,7 +48,7 @@ async def test_seed_handback_sends_only_proven_unsent_full_request(disposition, 
         if packet.url.path.endswith("/native"):
             assert packet.headers["x-avibe-responses-grant"] == "synthetic-grant"
             control = {"disposition": disposition}
-            if disposition == "not_sent":
+            if disposition != "unknown":
                 control["require_fresh_grant"] = True
                 if handoff:
                     control["http_handback"] = "a" * 32
@@ -69,6 +70,8 @@ async def test_seed_handback_sends_only_proven_unsent_full_request(disposition, 
         assert paths == ["/vibey/v1/responses/native", "/vibey/v1/responses"]
         assert bodies[1] == bodies[0]["request"] and "previous_response_id" not in bodies[1]
         assert isinstance(result, Done), result
+        attempts = req.thread_observation.attempts
+        assert [a.get("outcome") or a["reason"] for a in attempts] == [disposition, disposition]
     else:
         assert paths == ["/vibey/v1/responses/native"]
         assert isinstance(result, ProviderError) and not result.retryable and not result.continuable

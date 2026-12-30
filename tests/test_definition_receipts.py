@@ -250,7 +250,7 @@ def test_definition_revisions_skip_full_scans_across_external_commits_and_preser
 
 
 @pytest.mark.no_sqlite_template
-def test_migration_0161_upgrade_downgrade_reupgrade_round_trip(tmp_path):
+def test_migration_0162_upgrade_downgrade_reupgrade_round_trip(tmp_path):
     from alembic import command
     from storage import migrations
     from storage.migration_policy import classify_migration, classify_migration_source
@@ -258,24 +258,26 @@ def test_migration_0161_upgrade_downgrade_reupgrade_round_trip(tmp_path):
     mig = next((migrations.alembic_dir() / "versions").glob("*_definition_revisions.py"))
     assert classify_migration(mig).permitted == "additive"
     db_path = tmp_path / "roundtrip.sqlite"
-    migrations.run_migrations(db_path, revision="20261229_0160")
     migrations.run_migrations(db_path, revision="20261230_0161")
+    migrations.run_migrations(db_path, revision="20261230_0162")
     with sqlite3.connect(db_path) as con:
         trgs = {r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'definition_revisions_*'")}
         assert trgs == {
             "definition_revisions_replace",
+            "definition_revisions_replace_update",
             "definition_revisions_insert",
             "definition_revisions_update",
             "definition_revisions_delete",
         }
-    command.downgrade(migrations.alembic_config(db_path), "20261229_0160")
+    command.downgrade(migrations.alembic_config(db_path), "20261230_0161")
     with sqlite3.connect(db_path) as con:
         assert con.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'definition_revisions*'").fetchall() == []
-    migrations.run_migrations(db_path, revision="20261230_0161")
+    migrations.run_migrations(db_path, revision="20261230_0162")
     with sqlite3.connect(db_path) as con:
         trgs = {r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'definition_revisions_*'")}
         assert trgs == {
             "definition_revisions_replace",
+            "definition_revisions_replace_update",
             "definition_revisions_insert",
             "definition_revisions_update",
             "definition_revisions_delete",

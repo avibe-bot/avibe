@@ -479,11 +479,16 @@ def test_unread_counts_by_session_filters_excluded_sessions_per_group_and_keeps_
             "ses_legacy_orphan": 1,
             WORKSPACE_NOTICE_SESSION_ID: 1,
         }
-        # Exclusion predicate sits in HAVING (post-GROUP BY) rather than WHERE.
+        # Exclusion predicate sits in HAVING (post-GROUP BY) rather than WHERE
+        # and filters excluded sessions via covering index seeks (no table scan).
         catalog_sql, catalog_steps = unscoped_plans[0]
-        assert "HAVING NOT (EXISTS" in catalog_sql, catalog_sql
-        assert "WHERE" in catalog_sql and "NOT (EXISTS" not in catalog_sql.split("GROUP BY")[0], catalog_sql
-        assert not any("B-TREE FOR GROUP BY" in s or s.startswith("SCAN messages") for s in catalog_steps), catalog_steps
+        assert "HAVING " in catalog_sql and "NOT IN (" in catalog_sql.split("HAVING ", 1)[1], catalog_sql
+        assert "WHERE" in catalog_sql and "agent_sessions" not in catalog_sql.split("GROUP BY")[0], catalog_sql
+        assert not any(
+            "B-TREE FOR GROUP BY" in s or s.startswith("SCAN messages") or "SCAN agent_sessions" in s
+            for s in catalog_steps
+        ), catalog_steps
+        assert any("COVERING INDEX ix_agent_sessions_status_visibility_activity" in s for s in catalog_steps), catalog_steps
 
         scoped_counts, scoped_plans = _capture_plans(
             engine,

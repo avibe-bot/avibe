@@ -66,11 +66,14 @@ def ineligible(req, wire):
 
 
 class FullHTTPHandback(Exception):
-    """A clean terminal offered one full HTTP attempt for this same live Turn."""
+    """A clean terminal offered one full HTTP attempt for this same live Turn.
 
-    def __init__(self, marker: str):
+    ``reason``: ``not_sent``, or ``not_begun`` when the provider never began an answer to the write.
+    """
+
+    def __init__(self, marker: str, reason: str):
         super().__init__()
-        self.marker = marker
+        self.marker, self.reason = marker, reason
 
 
 class UpstreamAnswered(Exception):
@@ -146,13 +149,13 @@ async def events(response, cancel, attempt, ref, receipt, assembler, req, resolv
         error = ReceivedUpstreamError.read(disposition)
         attempt["outcome"] = kind
         raise UpstreamAnswered(error)
-    if (not seen and kind == "not_sent" and disposition.get("require_fresh_grant") is True
+    if (not seen and kind in ("not_sent", "not_begun") and disposition.get("require_fresh_grant") is True
             and set(disposition) == {"disposition", "require_fresh_grant", "http_handback"}):
         marker = disposition["http_handback"]
         if not isinstance(marker, str) or len(marker) != 32 or any(c not in "0123456789abcdef" for c in marker):
             raise ValueError
         attempt["outcome"] = kind
-        raise FullHTTPHandback(marker)
+        raise FullHTTPHandback(marker, kind)
     if (
         not seen
         and kind in ("not_sent", "parent_rejected")
@@ -292,8 +295,10 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                 # Even a 429 or 503 is evidence of a write, not permission to replay or resume it.
                 yield replace(classified, message=error.message, retryable=False, continuable=False)
                 return
-            except FullHTTPHandback:
-                if not cancel.cancelled and _parents.get(session) is owner and reason != "parent_rejected":
+            except FullHTTPHandback as handback:
+                # HTTP is the last send. After a full rebuild only an answer that never began still earns it.
+                if (not cancel.cancelled and _parents.get(session) is owner
+                        and (reason != "parent_rejected" or handback.reason == "not_begun")):
                     raise
                 yield (assembler.aborted(cancel.reason) if cancel.cancelled else
                        assembler.error("Native Responses request was not admitted", kind="invalid_request"))

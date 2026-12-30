@@ -5,7 +5,7 @@
 //
 // The page's own recognition remains the fallback: a place the App does not follow (an older App,
 // a popup, a document that is not `viewport-fit=cover`, a list not yet answered) holds as before.
-import { appHoldPreparesAtTouch, appHoldStartMs, appVoiceEnabled, subscribeAppVoice } from './appVoice';
+import { appHoldPreparesAtTouch, appHoldStartMs, appVoiceEnabled, HOLD_START_DEFAULT_MS, subscribeAppVoice } from './appVoice';
 import { onPageReactivated } from './pageActivity';
 import {
   hasNativeVoiceHold,
@@ -151,7 +151,7 @@ const measure = (): { list: NativeVoiceHoldSurface[]; holdMs: number; covered: b
   if (!appVoiceEnabled() || !coversViewport()) return { list, holdMs, covered };
   // From `voiceHold` 3: when the microphone may start, and whether the App may prepare before.
   const timed = hasNativeVoiceHoldStart();
-  const startAfterMs = timed ? appHoldStartMs() : undefined;
+  const startAfterMs = timed ? appHoldStartMs() ?? HOLD_START_DEFAULT_MS : undefined;
   const prepare = timed && !appHoldPreparesAtTouch() ? { prepare: 'start' as const } : {};
   for (const [id, surface] of surfaces) {
     // One threshold for the App: the first surface's. A surface that holds differently is the page's.

@@ -43,6 +43,7 @@ from config import paths
 from config.atomic_io import replace_snapshot
 from core.daemon_pool import DaemonPool
 from core.live_database_files import require_non_database_file
+from core.media_types import registered_image_formats
 from core.mobile_storage_boundary import is_mobile_private_path
 
 logger = logging.getLogger(__name__)
@@ -58,19 +59,38 @@ MAX_THUMB_IMAGE_PIXELS = 50_000_000
 
 # macOS system image converter used for HEIC/HEIF (and AVIF on older Pillow builds
 # lacking libavif), always confined inside /usr/bin/sandbox-exec with no network
-# and writes limited to a fresh per-conversion work directory and the user temp dir.
+# and writes limited to a fresh per-conversion work directory.
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
 SIPS_BIN = "/usr/bin/sips"
 SIPS_TIMEOUT_SECONDS = 15
 MAX_CONCURRENT_SIPS_JOBS = 2
-_SIPS_SANDBOX_PROFILE = (
-    '(version 1)'
-    '(allow default)'
-    '(deny network*)'
-    '(deny file-write*)'
-    '(allow file-write* (subpath (param "WORK")) (literal "/dev/null"))'
-    '(allow file-write* (subpath (param "TMP")))'
-)
+# The picture may come from anybody. Whoever takes the decoder over reads that one file and nothing else of the user, starts
+# nothing, reaches nobody and writes only beside its result. HEVC itself is decoded by Apple's own service: without it, and
+# without shared surfaces, sips returns an empty picture and no error.
+_SIPS_SANDBOX_PROFILE = """(version 1)
+(allow default)
+(deny network*)
+(deny file-write*)
+(deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/folders") (subpath "/private/var/db")
+    (subpath "/private/var/root") (subpath "/private/tmp") (subpath "/private/var/tmp") (subpath "/private/var/log"))
+(allow file-read-metadata)
+(allow file-read* (literal (param "SRC")))
+(allow file-read* file-write* (subpath (param "WORK")) (literal "/dev/null"))
+(deny file-write-create (vnode-type SYMLINK))
+(deny process-exec*)
+(allow process-exec* (literal "/usr/bin/sips"))
+(deny process-fork)
+(deny signal (target others))
+(deny appleevent-send)
+(deny job-creation)
+(deny mach-register)
+(deny mach-lookup)
+(allow mach-lookup (global-name "com.apple.lsd.mapdb") (xpc-service-name "com.apple.coremedia.videodecoder"))
+(deny iokit-open)
+(allow iokit-open (iokit-user-client-class "IOSurfaceRootUserClient"))
+(deny ipc-posix-shm-write-create)
+(deny ipc-sysv*)
+"""
 
 # Formats that browsers in Lockdown Mode (or Chrome/Firefox for HEIC) cannot
 # render natively: keep their converted WebP even when larger than the original.
@@ -521,30 +541,13 @@ def _sniff_isobmff_image_kind(path: Path) -> str | None:
     return None
 
 
-def _darwin_user_temp_dir() -> str | None:
-    """Return the real path of macOS's per-user temp directory (confstr 65537).
-
-    ``sips`` stages intermediate output there and ignores ``TMPDIR``.
-    """
-    try:
-        raw = os.confstr(65537)
-    except (AttributeError, OSError, ValueError):
-        return None
-    if not raw:
-        return None
-    resolved = os.path.realpath(raw)
-    if not resolved or not os.path.isabs(resolved):
-        return None
-    return resolved
-
-
-def _sandboxed_sips_cmd(work_dir: str, user_tmp: str, *sips_args: str) -> list[str]:
+def _sandboxed_sips_cmd(work_dir: str, source: str, *sips_args: str) -> list[str]:
     return [
         SANDBOX_EXEC_BIN,
         "-D",
         f"WORK={work_dir}",
         "-D",
-        f"TMP={user_tmp}",
+        f"SRC={source}",
         "-p",
         _SIPS_SANDBOX_PROFILE,
         SIPS_BIN,
@@ -552,10 +555,14 @@ def _sandboxed_sips_cmd(work_dir: str, user_tmp: str, *sips_args: str) -> list[s
     ]
 
 
-def _run_sips(cmd: list[str], *, capture_stdout: bool = False) -> subprocess.CompletedProcess[bytes]:
-    """Run sandboxed ``/usr/bin/sips`` with no shell, a hard timeout, and guaranteed kill on expiry."""
+def _run_sips(cmd: list[str], *, work_dir: str, capture_stdout: bool = False) -> subprocess.CompletedProcess[bytes]:
+    """Run sandboxed ``/usr/bin/sips`` with no shell, a hard timeout, and guaranteed kill on expiry.
+
+    Nothing of this process's environment goes along: it may hold keys. ``TMPDIR`` points at ``work_dir``."""
     proc = subprocess.Popen(
         cmd,
+        env={"PATH": "/usr/bin:/bin", "HOME": work_dir, "TMPDIR": work_dir, "LC_ALL": "C.UTF-8"},
+        cwd=work_dir,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -597,6 +604,30 @@ def _parse_sips_dimensions(output: bytes) -> tuple[int, int] | None:
     return width, height
 
 
+def _open_regular_file_nofollow(path: Path):
+    """Open ``path`` for reading without following symlinks or blocking on FIFOs.
+
+    Returns an open binary file object for a non-empty regular file, or ``None``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def _decode_with_sips_to_png(
     source_path: Path,
     canonical: str,
@@ -616,9 +647,6 @@ def _decode_with_sips_to_png(
     if sys.platform != "darwin":
         return None, None, True
     if not os.path.isfile(SANDBOX_EXEC_BIN) or not os.path.isfile(SIPS_BIN):
-        return None, None, False
-    user_tmp = _darwin_user_temp_dir()
-    if not user_tmp:
         return None, None, False
     # Canonical paths on macOS always begin with "/"; reject anything else so a
     # leading "-" can never be interpreted by sips as an option flag.
@@ -641,7 +669,8 @@ def _decode_with_sips_to_png(
             if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
                 return None, None, False
             probe = _run_sips(
-                _sandboxed_sips_cmd(work_dir_str, user_tmp, "-g", "pixelWidth", "-g", "pixelHeight", canonical),
+                _sandboxed_sips_cmd(work_dir_str, canonical, "-g", "pixelWidth", "-g", "pixelHeight", canonical),
+                work_dir=work_dir_str,
                 capture_stdout=True,
             )
             if probe.returncode != 0:
@@ -663,13 +692,18 @@ def _decode_with_sips_to_png(
             if not _verify_unchanged_source(source_path, expected_st, require_canonical=require_canonical):
                 return None, None, False
             completed = _run_sips(
-                _sandboxed_sips_cmd(work_dir_str, user_tmp, *sips_args),
+                _sandboxed_sips_cmd(work_dir_str, canonical, *sips_args),
+                work_dir=work_dir_str,
                 capture_stdout=False,
             )
         if completed.returncode != 0:
             logger.debug("media_derivatives: sandboxed sips convert failed (rc=%s) for %s", completed.returncode, canonical)
             return None, None, True
-        if not sips_out.is_file() or sips_out.stat().st_size <= 0:
+        try:
+            out_st = os.lstat(sips_out)
+        except OSError:
+            return None, None, True
+        if not stat.S_ISREG(out_st.st_mode) or out_st.st_size <= 0:
             return None, None, True
         out_dir = work_dir
         work_dir = None
@@ -776,7 +810,7 @@ def get_or_create_image_thumbnail(
         max_pixels = _effective_max_image_pixels()
         try:
             try:
-                with Image.open(resolved) as img:
+                with Image.open(resolved, formats=registered_image_formats()) as img:
                     if on_image_open is not None:
                         on_image_open()
                     width, height = img.size
@@ -814,7 +848,11 @@ def get_or_create_image_thumbnail(
                     if cache_negatively:
                         _record_negative_cache(cache_key)
                     return None
-                with Image.open(sips_png_path) as decoded:
+                sips_handle = _open_regular_file_nofollow(sips_png_path)
+                if sips_handle is None:
+                    _record_negative_cache(cache_key)
+                    return None
+                with sips_handle, Image.open(sips_handle, formats=("PNG",)) as decoded:
                     width, height = decoded.size
                     if width <= 0 or height <= 0 or width * height > max_pixels:
                         _record_negative_cache(cache_key)

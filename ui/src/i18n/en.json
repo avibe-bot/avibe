@@ -7093,8 +7093,8 @@
     },
     "selection": {
       "quote": "Quote",
-      "askInNew": "Ask in a new session",
-      "askInNewTopic": "Ask in a new topic",
+      "askInNew": "New session",
+      "askInNewTopic": "New topic",
       "copy": "Copy",
       "selectAll": "Select all",
       "askFailed": "Couldn't start a new session from the selection."
@@ -8082,6 +8082,7 @@
         "statusMemberCountEmpty": "{{keyCount}} set up · No Protected items",
         "noteNone": "Set up the first time you move an item to Protected.",
         "noteMember": "Only the owner can add or change passkeys.",
+        "noteMemberStage1": "Only the instance owner can change or reset it.",
         "noteConversionInFlight": "A move to Protected is in progress. You can reset once it finishes.",
         "notePasskeyChangeInFlight": "A passkey change is in progress. You can reset once it finishes.",
         "noteAdded": "Both passkeys are ready. You can use either one to open the vault.",
@@ -8097,6 +8098,7 @@
         "noteExtraAuthz_one": "{{count}} more passkey only approves requests. It can't open Protected entries.",
         "noteExtraAuthz_other": "{{count}} more passkeys only approve requests. They can't open Protected entries.",
         "noteRevokeRollbackPending": "Open the vault once with the remaining passkey to make sure it works. Then you can add or change passkeys.",
+        "noteRevokeRollbackPendingStage1": "Open the vault once with the remaining passkey to make sure it works.",
         "openNow": "Open it now",
         "faultDeadBadge": "Stopped",
         "faultDriftedBadge": "May have stopped",
@@ -8127,6 +8129,7 @@
           "stoppedText": "{{failed}} can no longer open Protected. Use {{other}} for now.",
           "stoppedAction": "Change",
           "driftedText": "{{failed}} gave a different key and may no longer open Protected. Test with {{other}} and change it now.",
+          "driftedTextStage1": "{{failed}} gave a different key and may no longer open Protected. Try opening with {{other}}.",
           "driftedAction": "Open Vault settings"
         },
         "lostLink": "Lost your passkey?",
@@ -8135,6 +8138,7 @@
           "sandboxUnsupported": "Update Avibe to change your passkey.",
           "legacyRegistrationMissing": "This older passkey can't be changed here.",
           "revokeRollbackPending": "Open the vault once with the remaining passkey to make sure it works. Then you can add or change passkeys.",
+          "revokeRollbackPendingStage1": "Open the vault once with the remaining passkey to make sure it works. Then you can change your passkey.",
           "maxKeys": "You already have two passkeys. You can't add another.",
           "factorUnavailable": "Can't change the passkey right now."
         },
@@ -10081,6 +10085,7 @@
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
         "damagedBody": "The saved binding is damaged or missing. Binding again gives you a new address; you can try to take the old one back. Your workspace and chats stay.",
+        "damagedBodyOrganization": "The saved binding is damaged or missing. After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
         "damagedAction": "Go to Bind again"
       },
       "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
@@ -10584,8 +10589,10 @@
       },
       "damagedReason": "The saved binding on this computer is damaged or missing, so this computer can only be bound again as a new one.",
       "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
+      "damagedBeforeActionOrganization": "After clearing it, ask your organization's administrator to bind this computer again. Your workspace and chats stay.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
+      "resetDoneOrganization": "Ask your organization's administrator to bind this computer again.",
       "nameBack": {
         "title": "Taking the old name back",
         "kept": "A name that is given up is kept for the account that had it for 30 days; during that time nobody else can claim it.",
@@ -10613,7 +10620,8 @@
       "asNewLocal": {
         "title": "Clear this computer's binding only?",
         "untouched": "This step changes nothing at avibe.bot.",
-        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot."
+        "next": "After that, this computer is bound as a new computer to the account you sign in with next at avibe.bot.",
+        "nextOrganization": "After clearing it, ask your organization's administrator to bind this computer again."
       }
     },
     "notice": {
@@ -10732,6 +10740,7 @@
     }
   },
   "topics": {
+    "partnerGone": "This Bot is no longer here. Read only.",
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "unreadCount": "{{count}} unread",

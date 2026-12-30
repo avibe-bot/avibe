@@ -477,6 +477,8 @@ mail_letters = Table(
     Column("stranger", String),
     # Ordinary mail only: what is proven about its sender, his name for himself, and its files (JSON).
     Column("outside", Text),
+    # A letter from another Avibe that came with files (JSON): `core.mail_enclosed.facts`. Null: the end of its text is text.
+    Column("enclosed", Text),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),

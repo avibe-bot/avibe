@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom';
 
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
-import { appHoldStartMs, appVoiceEnabled, mouseHoldStartMs } from '../../lib/appVoice';
+import { appHoldStartMs, appVoiceEnabled, HOLD_START_DEFAULT_MS, MOUSE_HOLD_START_DEFAULT_MS, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
 import { hasDesktopNativeVoiceCapture, isDesktopShell } from '../../lib/desktopShell';
 import { desktopVoiceStart, desktopVoiceStop } from '../../lib/desktopVoiceCapture';
@@ -13,6 +13,7 @@ import {
   hasNativeVoiceCapture,
   hasNativeVoiceHold,
   hasNativeVoiceHoldLive,
+  hasNativeVoicePermissionRequest,
   isAndroidCompatibility,
   isAndroidNativeShell,
   nativeHapticImpact,
@@ -21,6 +22,7 @@ import {
   nativeVoiceCapturePrepare,
   nativeVoiceHoldReject,
   nativeVoicePermission,
+  nativeVoiceRequestPermission,
   VOICE_HOLD_STARTING_CARD,
   type NativeImpactStyle,
 } from '../../lib/native';
@@ -173,10 +175,9 @@ export const MOUSE_HOLD_GESTURE: Partial<HoldGesture> = {
 };
 /** When a press in a page starts the microphone, in ms after it began, so the take records from
  *  the hold on instead of waiting for the device then: for a mouse press, `audio_asr.mouse_hold_start_ms`
- *  when set, else `audio_asr.app_hold_start_ms`, else the App's own default; touch and pen use
- *  `audio_asr.app_hold_start_ms`, else the default. Nothing is recorded before the hold; a press
+ *  when set, else `audio_asr.app_hold_start_ms`, else the mouse's default; touch and pen use
+ *  `audio_asr.app_hold_start_ms`, else theirs. Nothing is recorded before the hold; a press
  *  that ends first closes it. */
-const PAGE_MIC_DEFAULT_MS = 50;
 const pressMicStart = (pointerType: string): HoldStartApplied => {
   if (pointerType === 'mouse') {
     const mouseConfigured = mouseHoldStartMs();
@@ -185,7 +186,7 @@ const pressMicStart = (pointerType: string): HoldStartApplied => {
   const configured = appHoldStartMs();
   return configured !== undefined
     ? { ms: configured, source: 'status' }
-    : { ms: PAGE_MIC_DEFAULT_MS, source: 'default' };
+    : { ms: pointerType === 'mouse' ? MOUSE_HOLD_START_DEFAULT_MS : HOLD_START_DEFAULT_MS, source: 'default' };
 };
 /** A take shorter than this is a slip, not a message. */
 export const HOLD_MIN_TAKE_MS = 500;
@@ -555,6 +556,23 @@ const permissionState = async (): Promise<PermissionState | null> => {
   } catch {
     return null;
   }
+};
+
+/** Prompts the system for microphone access once: natively through the App whenever
+ *  `voicePermissionRequest` is advertised (one road regardless of Lockdown Mode), or
+ *  through WebKit's `getUserMedia` on older Apps and browsers. */
+const requestMicrophonePermission = async (): Promise<void> => {
+  if (hasNativeVoicePermissionRequest()) {
+    const state = await nativeVoiceRequestPermission();
+    if (state === 'granted') return;
+    if (state === 'denied') throw new DOMException('Microphone permission denied', 'NotAllowedError');
+    throw new TypeError('Microphone permission unavailable');
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new TypeError('Microphone capture unavailable');
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  stream.getTracks().forEach((track) => track.stop());
 };
 
 const microphoneFailure = (error: unknown): 'denied' | 'no-device' | 'mic-busy' | 'mic-failed' => {
@@ -1456,7 +1474,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (!adopt && !pageLiveWait) current.startedAt = Date.now();
       // The speak-now cue (the haptic and the listening card) only now that the microphone is
       // capturing: on an iPhone it opens about 0.5 s (p90 1 s) after the hold, and words spoken at
-      // an earlier cue were lost (11-20). Until then the press stays as it was, its ring full.
+      // an earlier cue were lost (11-20). Until then the press stays as it was, its ring not quite closed.
       // Armed (released now, it cancels): no speak-now cue; the card shows once disarmed.
       // On `voiceHold` 4+, the speak-now vibration comes only at `live` / first non-zero audio.
       if (current.locked) {
@@ -1595,7 +1613,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       startTake(permission === 'granted', current.startedAt, undefined, { sendMetadata: current.sendMetadata });
       return;
     }
-    if (permission === 'prompt' && !allowedOnAsk) {
+    if (permission === 'prompt' && (hasNativeVoicePermissionRequest() || !allowedOnAsk)) {
       // The system's question takes this press; the next one records. The answer can come
       // long after the press ended: the stream it brings is only proof, and is closed at once.
       end('asking');
@@ -1605,17 +1623,13 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       if (current.holdStart) trace.holdStart(current.holdStart.ms, current.holdStart.source);
       if (!hasNativeVoiceCapture() && latest.current.holdSurface) trace.holdSurface(latest.current.holdSurface);
       const requestedAt = trace.mark();
-      const request = navigator.mediaDevices?.getUserMedia
-        ? navigator.mediaDevices.getUserMedia({ audio: true })
-        : Promise.reject(new TypeError('Microphone capture unavailable'));
-      void request.then(
-        (stream) => {
-          allowedOnAsk = true;
+      void requestMicrophonePermission().then(
+        () => {
+          if (!hasNativeVoicePermissionRequest()) allowedOnAsk = true;
           // The App's microphone is allowed with it: its surface can be named from here.
           askMicRef.current();
           trace.micSettled(requestedAt);
-          stream.getTracks().forEach((track) => track.stop());
-          // A permission probe records no audio; `mic: ok` is only a stream grant.
+          // A permission probe records no audio; `mic: ok` is only a grant.
           void trace.finishWithInputDevices('asking');
         },
         (error: unknown) => {
@@ -2311,18 +2325,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       startTake(permission === 'granted', Date.now(), undefined, { locked: true, sendMetadata: capturedSendMetadata });
       return;
     }
-    if (permission === 'prompt' && !allowedOnAsk) {
+    if (permission === 'prompt' && (hasNativeVoicePermissionRequest() || !allowedOnAsk)) {
       end('asking');
       const ask = Symbol('permission-ask');
       permissionAsk.current = ask;
-      const request = navigator.mediaDevices?.getUserMedia
-        ? navigator.mediaDevices.getUserMedia({ audio: true })
-        : Promise.reject(new TypeError('Microphone capture unavailable'));
-      void request.then(
-        (stream) => {
-          allowedOnAsk = true;
+      void requestMicrophonePermission().then(
+        () => {
+          if (!hasNativeVoicePermissionRequest()) allowedOnAsk = true;
           askMicRef.current();
-          stream.getTracks().forEach((track) => track.stop());
         },
         (error: unknown) => {
           reportHold(TELEMETRY_OUTCOME[microphoneFailure(error)], null);

@@ -3923,7 +3923,7 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     engine, speech_partner, tmp_path, published, continuation_policy, body,
 ):
     """Freeze the marked partner reply policy on the Turn's start snapshot. Words that nobody was told are asked about once
-    (``core.closing_slip``), and what is written then is shown to nobody either."""
+    (``core.closing_slip``). Where words stand there again, he is shown those he was not told, and nobody the second ones."""
     from storage import turn_speech
 
     continuation_policy(initial_delay_s=0)
@@ -3940,12 +3940,12 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     assert len(harness.provider.requests) == len(said)
     [evidence] = harness.controller.terminal_evidence
     assert not harness.rows('notify') and not harness.rows('error')
-    assert not harness.rows('result') and evidence['result_text'] == ''
+    assert [row['content_text'] for row in harness.rows('result')] == ([body] if body else []) and evidence['result_text'] == ''
     assert [row['content_text'] for row in harness.rows('assistant')] == [''] * len(said)
     if body:
         answers = [row.message.content[0].text for row in await harness.context_rows() if row.kind == 'response']
         assert answers == said
-        assert not any(words in repr(published) + repr(evidence) for words in said)
+        assert body not in repr(evidence) and 'private-second-492' not in repr(published) + repr(evidence)
     assert _settle_speech(engine, tid, 'completed', evidence)['changed']
     assert not _settle_speech(engine, tid, 'completed', evidence)['changed']
     with engine.connect() as conn:

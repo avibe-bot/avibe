@@ -104,6 +104,8 @@ function friendsDetailPath(selection: FriendsDetailSelection): string {
 
 function scrollOwner(root: HTMLElement | null): HTMLElement | null {
   if (!root) return null;
+  const splitList = root.querySelector<HTMLElement>('[data-split-list-scroll]');
+  if (splitList && getComputedStyle(splitList).overflowY !== 'visible') return splitList;
   const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
   if (shell && getComputedStyle(shell).overflowY !== 'visible') return shell;
   return root.ownerDocument.scrollingElement as HTMLElement | null;
@@ -1120,6 +1122,7 @@ export function ContactsPage({
           fromInbox={mailFromInbox}
           now={now}
           isDesktop={isDesktop}
+          historyKey={location.key}
           botForHandle={botForHandle}
           botsListed={botsListed}
           resolveBotName={resolveBotName}
@@ -1166,6 +1169,9 @@ export function ContactsPage({
         onSelectBlocked={handleSelectBlocked}
         onNavigate={handleNavigate}
         onPartnersPointerHoldChange={setPointerHeld}
+        isDesktop={isDesktop}
+        historyKey={location.key}
+        detailKey={effectiveHandle ? `partner:${effectiveHandle}` : outsideKey}
       />
       )}
       {lettersEnabled ? (

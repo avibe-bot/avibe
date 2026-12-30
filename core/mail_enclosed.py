@@ -5,7 +5,9 @@ sealed with the letter. An older version knows nothing of it and shows it as wha
 """
 from __future__ import annotations
 
+import json
 import re
+import unicodedata
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass
 
@@ -36,7 +38,7 @@ def lies(size: int) -> int:
 
 
 def _sound(files: list[Enclosed]) -> bool:
-    return (0 < len(files) <= MOST and sum(file.size for file in files) <= BYTES and len({file.name.casefold() for file in files}) == len(files)
+    return (0 < len(files) <= MOST and sum(file.size for file in files) <= BYTES and len({unicodedata.normalize("NFC", file.name.casefold()) for file in files}) == len(files)
             and all(file.name == mail_files.outgoing_name(file.name) and sum43(urlsafe_b64decode(file.sha256 + "=")) == file.sha256 for file in files))
 
 
@@ -73,3 +75,21 @@ def came(body: str, lengths: list[int] | None) -> tuple[str, list[Enclosed]]:
     """Of a letter that has arrived. ``lengths``: how long the files are that avibe.bot has for it. Only what both say counts; else the end is a text like any other."""
     text, files = apart(body)
     return (text, files) if files and [lies(file.size) for file in files] == lengths else (body, [])
+
+
+def facts(body: str, opened) -> str | None:
+    """What stands beside a letter that came with files: which, until when, for which pair of ours they were sealed, and the very pair that signed the letter. A
+    piece counts from that pair alone. None: the end of the letter is text, as with every other one."""
+    files = came(body, list(opened.files.lengths))[1] if opened.files else []
+    # In the shape that the large files of an ordinary mail have, so that one lane and one page know both (`mail_fetch.Road`).
+    return json.dumps(dict(files=[], later=dict(
+        letter=opened.letter_id, until=opened.files.until, key=opened.recipient_key_id,
+        sender=[opened.sender_id, opened.sender_seal_key, opened.sender_sign_key, opened.sender_key_id],
+        files=[dict(n=n, name=file.name, size=file.size, type="application/octet-stream", sha256=file.sha256, pieces=list(range(max(1, -(-file.size // PIECE)))))
+               for n, file in enumerate(files)])), ensure_ascii=False) if files else None
+
+
+def of(route: str, body: str, enclosed: str | None) -> tuple[str, list[Enclosed]]:
+    """The text of a letter and its files, for whoever shows it. Of a letter of ours the end is what we put there; of one that came only what stands beside it
+    makes files of it."""
+    return apart(body) if route == "outgoing" or enclosed else (body, [])

@@ -915,7 +915,7 @@ const MessageRowInner = memo(function MessageRowInner({
               <WorkspaceNoticeActions message={message} source={failureSource} />
             </div>
           ) : (
-          <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
+          <div data-notice-actions="" className="flex flex-wrap items-center gap-1.5 empty:hidden">
             <FailureNextStep
               message={message}
               readOnly={readOnly}

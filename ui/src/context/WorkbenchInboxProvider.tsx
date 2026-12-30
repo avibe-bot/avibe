@@ -1538,8 +1538,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // window collapsed to the smallest the API accepts — it claims only the unread
   // resource, discards the row it is handed, and never touches the feed or the
   // cursor, so activating the feed later still starts from a real first page.
-  // (The server clamps `limit` to at least 1; a true zero-row read would need an
-  // API change, deliberately out of scope here.)
+  // Pass `countsOnly: true` alongside `limit: 1` so servers supporting
+  // `counts_only=1` skip feed-row materialization while older servers still
+  // answer cleanly with a 1-row page.
   const refreshUnread = useCallback(async function refreshUnread(backgroundPush = false) {
     if (unreadReadInFlightRef.current) {
       unreadReadPendingRef.current = true;
@@ -1567,6 +1568,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           const result = await api.listInbox({
             platform: 'avibe',
             limit: 1,
+            countsOnly: true,
             cache: false,
             quiet: true,
             backgroundPush,

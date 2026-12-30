@@ -34,8 +34,9 @@ def _optional(conn):
         logging.getLogger(__name__).warning('Chat quote unavailable: %s', type(exc).__name__)
 
 
-def _sources(conn, targets, *, apps=False):
-    """``apps``: also what stands in a chat app. Only a button pressed there quotes it."""
+def _sources(conn, targets, *, apps=False, gone=False):
+    """``apps``: also what stands in a chat app. Only a button pressed there quotes it. ``gone``: also what was taken out of the
+    chat since: what somebody has marked or kept he still finds on his list."""
     from storage.messages_service import _history_by_id, _in_chat
 
     page = _history_by_id().columns(*messages.c).subquery()
@@ -50,7 +51,7 @@ def _sources(conn, targets, *, apps=False):
         return {(r.session_id, r.id): dict(r._mapping) for r in rows
                 if (r.session_id, r.id) in targets
                 and not (r.unsent == 1 and r.author == 'user')
-                and mask.message(r.session_id, r.id, r.context_seq)}
+                and (gone or mask.message(r.session_id, r.id, r.context_seq))}
     finally:
         mask.close()
 
@@ -69,9 +70,9 @@ def _display(row, body, *, old=False):
     return shown, attachments
 
 
-def source(conn, sid, mid):
+def source(conn, sid, mid, *, gone=False):
     """A message of this chat that can be pointed at, or None."""
-    return _sources(conn, {(sid, mid)}).get((sid, mid))
+    return _sources(conn, {(sid, mid)}, gone=gone).get((sid, mid))
 
 
 def shown(row):

@@ -1049,6 +1049,7 @@ const NON_KEY_LITERALS = [
   'share.present',
   'viewport.setOuterScrollLocked',
   'voice.permission',
+  'voice.requestPermission',
   'voice.capture',
   'voice.captureKeepAwake',
   'voice.capturePrepare',

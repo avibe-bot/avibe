@@ -39,6 +39,7 @@ class _TrackedCursor(sqlite3.Cursor):
 
 _DEFINITION_REVISION_TRIGGERS = frozenset({
     "definition_revisions_replace",
+    "definition_revisions_replace_update",
     "definition_revisions_insert",
     "definition_revisions_update",
     "definition_revisions_delete",

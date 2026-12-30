@@ -1,12 +1,13 @@
 """What avibe.bot and the store do with the files of letters, for tests in one process. The rules are those of avibe-backend's lib/mail/files; what is not
 in them is refused here too. The store keeps what was put, so a test sees which bytes lie there and how often each was sent."""
 import re
+from datetime import timedelta
 from hashlib import sha256
 from uuid import uuid4
 
 from core import mail_goes_up, mail_store
 from core.mail_store import Answer, Said
-from vibe import mail_identity as identity
+from vibe import mail_custody as custody, mail_identity as identity
 from vibe.mail_pieces import PIECE
 
 FULL = 16_842_800
@@ -24,15 +25,21 @@ def pieces(length):
 class Files:
     def __init__(self, homes, monkeypatch):
         self.homes, self.relay = homes, homes.relay
-        self.rows, self.lies, self.puts, self.sealed = {}, {}, [], []
+        self.rows, self.lies, self.puts, self.sealed, self.held = {}, {}, [], [], {}
         self.can = {"One", "Two"}
         self.says = []  # The store's next answers: an Answer instead of taking it, or ("lost", …): it took it, and nobody hears so.
         self.no = {}  # avibe.bot's next word to a call: {"begin": (409, {...})}. Once.
         self.asked = []
         self.relay.files = self
         monkeypatch.setattr(mail_goes_up, "OPEN", True)
+        monkeypatch.setattr(mail_goes_up, "_looked", {})
+        self.ready = True  # Whether the avault of both can seal a file. None: nobody could look.
+        monkeypatch.setattr("vibe.mail_pieces.ready", lambda path: self.ready)
         monkeypatch.setattr(mail_store, "put", self._put)
         monkeypatch.setattr(identity, "seal_piece", self._seal)
+        monkeypatch.setattr(mail_store, "get", self._get)
+        monkeypatch.setattr(identity, "open_piece", self._open)
+        self.gets, self.gives, self.over = [], [], False  # Gives: the store's next answers to who fetches. Over: seven days are past.
 
     # avault
 
@@ -40,9 +47,28 @@ class Files:
         assert snapshot.current and len(data) == piece.length and recipient.instance_id != snapshot.current.instance_id
         self.sealed.append((piece.letter_id, piece.sha256, piece.place, recipient.key_id))
         head = f"{recipient.key_id} {piece.sha256} {piece.place} {sha256(data).hexdigest()} ".encode()
+        self.held[sha256(data).hexdigest().encode()] = data
         return head + b"\0" * (piece.sealed - len(head))
 
+    def _open(self, snapshot, *, sender, piece, sealed, config):
+        """By what the real one compares: the receiver's key, the file, the place and the sender's pair."""
+        if self.ready is None:
+            raise custody.MailCustodyError(authorization_required=True)
+        head = sealed.split(b" ", 4)
+        signed = self.relay.keys[sender.instance_id]
+        right = [snapshot.current.key_id, piece.sha256, str(piece.place)] == [each.decode() for each in head[:3]] and len(sealed) == piece.sealed
+        return self.held[bytes(head[3])] if right and (sender.seal_key, sender.sign_key, sender.key_id) == signed.keys() else None
+
     # The store
+
+    def _get(self, address, length, stop):
+        key = re.fullmatch(rf"https://{re.escape(_HOST)}/files/(\S+)\?get", address).group(1)
+        self.gets.append(key)
+        said = self.gives.pop(0) if self.gives else None
+        if isinstance(said, Answer):
+            return Said(said, f"a stand-in says {said.value}")
+        data = said or self.lies.get(key)
+        return data if data is not None and len(data) == length else Said(Answer.UNKNOWN, "the store says 404")
 
     def _put(self, address, sealed, stop):
         said = self._answer(address, sealed)
@@ -127,6 +153,25 @@ class Files:
                     del self.lies[key]
         return 200, {"dropped": True}
 
+    def _got(self, name, sender, letter_id, file):
+        row = self.rows.get((sender, letter_id))
+        there = row and row["to"] == name and row["sent"] and row["key"] == self.relay.keys[name].key_id and not self.over and file not in row.setdefault("done", set())
+        return row if there else None
+
+    def get(self, name, letter_id, file, pieces, **more):
+        row = self._got(name, more.pop("from"), letter_id, file)
+        assert not more and 0 < len(pieces) <= 4
+        if not row:
+            return 404, {"error": "gone"}
+        return 200, {"pieces": [dict(piece=n, url=f"https://{_HOST}/files/{row['files'][file][0]}/{n}?get") for n in pieces]}
+
+    def done(self, name, letter_id, file, **more):
+        if row := self._got(name, more.pop("from"), letter_id, file):
+            row["done"].add(file)
+            for key in [key for key in self.lies if key.startswith(row["files"][file][0])]:
+                del self.lies[key]
+        return 200, {"done": True}
+
     def sends(self, name, body):
         """Why SEND does not take a letter whose files are not whole, or are for another key."""
         row = self.rows.get((name, body["letter_id"]))
@@ -134,6 +179,14 @@ class Files:
             return 409, {"error": "files_missing"}
         if row:
             row["sent"] = True
+
+    def beside(self, name, letter):
+        """What PULL says to who bears the word: only of a letter that has gone, for the pair it was sealed to."""
+        row = next((row for (_, number), row in self.rows.items() if number == letter["letter_id"] and row["to"] == name and row["sent"]), None)
+        if not row or self.relay.word != "files" or row["key"] != letter["key_id"]:
+            return letter
+        until = (self.relay.now + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return dict(letter, files=dict(lengths=[length for _, length in row["files"]], until=until))
 
     def read(self, name, letter_id):
         """What lies there for each file: the key it is sealed to, the file, and the sum of the piece."""

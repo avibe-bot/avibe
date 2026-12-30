@@ -147,7 +147,7 @@ class StrangerExchange:
         if isinstance(opened, custody.MailOpenRejected):
             return
         facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
-                       opened.sender_sign_key, opened.sender_key_id)
+                       opened.sender_sign_key, opened.sender_key_id, row.files)
         if row.outside or facts.kind != 1:
             # Each kind only on its own rows: the relay cannot pass one off as the other.
             if row.outside and (arrived := self.mail.prepare(facts, opened.content)):
