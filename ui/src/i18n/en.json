@@ -10714,7 +10714,7 @@
     }
   },
   "topics": {
-    "partnerGone": "This Bot is no longer here. What was said can still be read.",
+    "partnerGone": "This Bot is no longer here. Read only.",
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "unreadCount": "{{count}} unread",
