@@ -33,8 +33,12 @@ def main(launcher: str) -> None:
                 self.result[1]["organization"] = {"name": (stage / "organization").read_text()}
                 if "pairing" in self.result[1]:
                     self.result[1]["pairing"]["plain"] = True
+            if (stage / "replaces").exists() and self.result[1].get("status") in ("granted", "redeemed"):
+                self.result[1]["replaces"] = {"computer": (stage / "replaces").read_text()}
+                if "pairing" in self.result[1]:
+                    self.result[1]["pairing"]["plain"] = True
             with (stage / "asked.jsonl").open("a") as log:
-                log.write(json.dumps({"path": path, "decline": "decline" in asked, "accepted": asked.get("accepted_subject")}) + "\n")
+                log.write(json.dumps({"path": path, "installation": asked.get("installation_id"), "decline": "decline" in asked, "accepted": asked.get("accepted_subject")}) + "\n")
 
     peer = Issuer()
 
@@ -61,6 +65,8 @@ def main(launcher: str) -> None:
     remote_access._json_request = redeem
     remote_access._report_runtime_status_async = lambda *_a, **_k: None
     remote_access.start = lambda _config=None: {"ok": True, "running": True}
+    remote_access.stop = lambda *_a: {"ok": True}
+    remote_access._stop_direct_lifecycle_before_pairing_discard = lambda _config: None
     remote_access._is_cloudflared_pid = lambda _pid: True
     runtime.verified_service_running = runtime.ui_pid_file_points_to_running_ui = lambda: (stage / "started").exists()
     cli._start_from_cli = start

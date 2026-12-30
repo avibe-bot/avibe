@@ -116,6 +116,7 @@ class Grant:
     # For the question only. What is accepted is the account and the address.
     organization: str = field(default="", compare=False)
     shared: bool = field(default=False, compare=False)
+    replaces: str = field(default="", compare=False)  # The computer that this Avibe leaves.
 
     @classmethod
     def parse(cls, data: dict, hostname: str) -> Grant:
@@ -126,7 +127,12 @@ class Grant:
         place = data.get("organization")
         if place is not None and not (isinstance(place, dict) and text(place.get("name"), 200)):
             raise ClaimError("invalid_claim_response")
-        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", data.get("shared") is True)
+        leaves = data.get("replaces")
+        if leaves is not None and not isinstance(leaves, dict):
+            raise ClaimError("invalid_claim_response")
+        # The other computer chose that name itself. One that cannot be shown must not hide that there is one.
+        old = (leaves["computer"] if text(leaves.get("computer"), 120) else "another computer") if leaves is not None else ""
+        return cls(account["subject"], account["email"], hostname, place["name"] if place else "", data.get("shared") is True, old)
 
 
 @dataclass(frozen=True, repr=False)

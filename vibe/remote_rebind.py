@@ -188,6 +188,10 @@ TEXT = {
         "Administrators of the organization see this Avibe in the Console and can delete\n"
         "it. They cannot open it.\n"
     ),
+    "link_replaces": (
+        "This Avibe is now on {computer}. That computer can no longer be opened from\n"
+        "elsewhere as soon as you answer yes. Its conversations and files stay on it.\n"
+    ),
     "link_shared": (
         "Other people already have access to this Avibe. They will be able to open this\n"
         "computer too.\n"
@@ -693,7 +697,8 @@ def _print_reset_disclosure(ctx: _Context, intro: str | None, *, bound: bool) ->
     _say("reset_irreversible")
 
 
-def _offer_reset(ctx: _Context, *, intro: str | None = None, bound: bool = True, repair: bool = False) -> str:
+def _offer_reset(ctx: _Context, *, intro: str | None = None, bound: bool = True, repair: bool = False,
+                 disclose: Callable[[], str] | None = None) -> str:
     """Ask, then reset through the backend's interactive entry point.
 
     Returns ``reset`` (this computer is now unbound), ``declined``, ``nothing``
@@ -702,6 +707,7 @@ def _offer_reset(ctx: _Context, *, intro: str | None = None, bound: bool = True,
     ``repair`` asks for a new reset in place of one whose record no longer
     matches. The backend decides before the question whether that is safe, and
     it never accepts this answer in place of completing a recoverable binding.
+    ``disclose`` prints other words for the same reset and returns its question.
     """
     from vibe import binding_reset
     from vibe.binding_admission import OperationBusy, reset_in_progress
@@ -713,9 +719,11 @@ def _offer_reset(ctx: _Context, *, intro: str | None = None, bound: bool = True,
     def confirm() -> bool:
         nonlocal asked
         asked = True
-        _print_reset_disclosure(ctx, intro, bound=bound)
+        if disclose is None:
+            _print_reset_disclosure(ctx, intro, bound=bound)
+        question = TEXT["reset_question"] if disclose is None else disclose()
         try:
-            answer = input(TEXT["reset_question"])
+            answer = input(question)
         except (EOFError, KeyboardInterrupt):
             print()
             return False
@@ -1101,10 +1109,12 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         print()
         _say("link_show", url=url)
 
-    def confirm(email: str, hostname: str, organization: str = "", shared: bool = False) -> bool:
+    def confirm(email: str, hostname: str, organization: str = "", shared: bool = False, replaces: str = "") -> bool:
         nonlocal accepted
         print()
-        more = (TEXT["link_organization"].format(organization=organization) if organization else "") + (TEXT["link_shared"] if shared else "")
+        more = "".join((TEXT["link_replaces"].format(computer=replaces) if replaces else "",
+                        TEXT["link_organization"].format(organization=organization) if organization else "",
+                        TEXT["link_shared"] if shared else ""))
         _say("link_confirm", email=email, host=hostname, more=more)
         try:
             answer = input(TEXT["link_question"])

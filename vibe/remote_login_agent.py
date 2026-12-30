@@ -353,7 +353,8 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
     started = remote_login.start_avibe(open_browser=False)
     if started:
         binding_notice.deliver_now()
-    _write(state="bound", id=mine, claim=claim_id, host=host, email=email, started=started, organization=view.get("organization") or "")
+    _write(state="bound", id=mine, claim=claim_id, host=host, email=email, started=started,
+           organization=view.get("organization") or "", replaces=view.get("replaces") or "")
     return 0 if started else 1
 
 
@@ -392,7 +393,7 @@ def wait() -> int:
         ours = None  # The binding's secret cannot be read just now.
     if ours:
         return remote_login.say_standing(saved["host"], saved["email"], started=bool(saved.get("started")),
-                                         organization=str(saved.get("organization") or ""))
+                                         organization=str(saved.get("organization") or ""), replaces=str(saved.get("replaces") or ""))
     return _standing() or 0
 
 

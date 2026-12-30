@@ -438,7 +438,7 @@ class _Flow:
                         else:
                             approved = self.mode == "login" and self.confirm is not None and self.confirm(
                                 result.email, result.hostname, **({"organization": result.organization} if result.organization else {}),
-                                **({"shared": True} if result.shared else {})) is True
+                                **({"shared": True} if result.shared else {}), **({"replaces": result.replaces} if result.replaces else {})) is True
                         if not approved:
                             self.cancelled = True
                             continue
@@ -496,6 +496,7 @@ class _Flow:
                             self.on_bound()
                         self.update("bound", account={"email": grant.email}, hostname=grant.hostname,
                                     **({"organization": grant.organization} if grant.organization else {}),
+                                    **({"replaces": grant.replaces} if grant.replaces else {}),
                                     **({"binding_disposition": paired["binding_disposition"]} if self.constrained else {}))
                         return
                 delay = max(ticket.interval, result.delay)

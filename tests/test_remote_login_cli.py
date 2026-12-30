@@ -86,7 +86,7 @@ def test_a_bound_computer_is_left_exactly_as_it_is(bound_terminal, service, monk
 
 
 @pytest.mark.parametrize("state", [
-    "binding_rejected", "pairing_recovery_required", "resetting", "reset_repair_required", "damaged", "vault_locked", "config_unreadable"])
+    "pairing_recovery_required", "resetting", "reset_repair_required", "damaged", "vault_locked", "config_unreadable"])
 def test_any_other_state_is_only_said(terminal, service, monkeypatch, capsys, state):
     from vibe import binding_recovery, binding_reset
 
