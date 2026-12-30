@@ -164,8 +164,9 @@ async def test_however_much_he_has_written_he_is_compared_once_and_what_cannot_b
     for n in range(4):
         _say(owner, here, f'Word {n}', f'word{n}')
         await takes(engine, wakes[-1], f'turn_word{n}')
-    compared, real = [], matters._same_person
+    compared, real, read, reads = [], matters._same_person, [], store.admitted_authority
     monkeypatch.setattr(matters, '_same_person', lambda *a: compared.append(a) or real(*a))
+    monkeypatch.setattr(store, 'admitted_authority', lambda row: read.append(row) or reads(row))
     monkeypatch.setattr(matters, 'HIS_REST', timedelta(0))
     now = datetime.now(timezone.utc) + timedelta(seconds=2)
     with engine.begin() as conn:
@@ -173,8 +174,10 @@ async def test_however_much_he_has_written_he_is_compared_once_and_what_cannot_b
             conn.exec_driver_sql("UPDATE messages SET metadata_json = '{' WHERE type = 'user' AND content_text LIKE 'Word %' AND id " + ('NOT LIKE' if broken == 'the shown one' else 'LIKE') + " 'topic:%'")
         whole = broken == 'none' or broken == 'the remembered one' and here == PERSON  # There is one row alone.
         assert [wait['name'] for wait in matters.he_wrote_since(conn, now)] == ['cards'] * whole and len(compared) == whole
-        assert matters.he_wrote_since(conn, now, 'sesk8m4q2p7x') == [] and len(compared) == whole  # Another Session: his words are not even read.
-        assert matters.user_is_awaited(conn, matters.waits(conn, PERSON)) is not whole
+        read.clear()
+        matters.ask_whether_it_came(conn, 'sesk8m4q2p7x', now)  # Another Session, under the lock: these words are not even read.
+        assert read == []
+        assert matters.user_is_awaited(conn, matters.waits(conn, PERSON)) is not whole and len(read) == whole  # The first one says it.
 
 
 async def test_the_look_for_his_words_goes_by_the_waits(talk):  # noqa: F811
