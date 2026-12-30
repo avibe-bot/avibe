@@ -469,13 +469,13 @@ class EngineLifecycle:
                 # execution to an older packaged B. Only a genuinely newer
                 # shipped baseline changes this required identity below: an
                 # owner transition, for which the predecessor serves on while
-                # the baseline has to be fetched, or once it has failed here.
+                # the baseline has to be fetched, or once it failed here or was withdrawn.
                 # One that only has to be installed takes a second.
                 candidates = [target]
                 if self.package_transition_required(value):
                     if (
                         not self.manager.packaged_archive_is_here() if bundled is None
-                        else self._quarantined(bundled.document(), value)
+                        else self._packaged_engine_is_refused(bundled, value)
                     ):
                         self.predecessor = target.document()
                     else:
@@ -491,11 +491,23 @@ class EngineLifecycle:
         return None
 
     def packaged_engine_is_due(self, value=None) -> bool:
-        """Whether a predecessor serves only until the packaged engine is here. One that failed is not waited for."""
+        """Whether a predecessor serves only until the packaged engine is here, and that one may take over."""
         if self.predecessor is None:
             return False
         value = (self._load() or self.journal.empty()) if value is None else value
-        return self.manager.bundled_manifest().payload.get("asset_release_tag") not in value["quarantine"]
+        return not self._packaged_engine_is_refused(self._existing_bundled(), value)
+
+    def _packaged_engine_is_refused(self, bundled: EngineGeneration | None, value: dict[str, Any]) -> bool:
+        """It failed on this machine, or was withdrawn."""
+        from core.model_hub_engine_channel import ResolutionAction
+
+        tag = self.manager.bundled_manifest().payload.get("asset_release_tag")
+        return (
+            tag in value["quarantine"]
+            or bundled is not None and self._quarantined(bundled.document(), value)
+            or self.channel.resolve(current=tag, allow_adoption=False).action
+            in {ResolutionAction.WITHDRAW, ResolutionAction.BLOCKED}
+        )
 
     def _package_of(self, generation: EngineGeneration, value: dict[str, Any]) -> str | None:
         """The package an engine runs for. A predecessor keeps its own, so that the transition stays due."""

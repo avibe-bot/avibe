@@ -560,6 +560,28 @@ def test_the_packaged_engine_is_no_update_to_offer_or_adopt_while_it_is_on_its_w
     assert (decision.action, decision.target, decision.offered) == (ResolutionAction.KEEP, None, None)
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_a_withdrawn_packaged_engine_is_not_waited_for(tmp_path, monkeypatch, installed):
+    from core.model_hub_engine_channel import Resolution, ResolutionAction
+
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    fix = SimpleNamespace(asset_release_tag="model-hub-engine-v8.0.41-1", runtime_version="v8.0.41", min_avibe_version="3.2.14")
+
+    def resolve(*, current, **_kwargs):
+        if current == NEW_ENGINE:
+            return Resolution(ResolutionAction.BLOCKED, "engine_withdrawn_without_fallback")
+        return Resolution(ResolutionAction.ADOPT, "newer_release", fix)
+
+    if installed:
+        _the_net_is_back(away)
+        assert owner.manager.stage_manifest(owner.manager.bundled_manifest_bytes())["ok"]
+    monkeypatch.setattr(owner.channel, "resolve", resolve)
+    owner.recover()
+    owner.ensure_running()
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE and not owner.packaged_engine_is_due()
+    assert owner.check(refresh=False).target is fix
+
+
 @pytest.mark.parametrize("inspection_failure", ["provenance_unavailable", "binary_changed"])
 def test_recovered_start_reports_the_verified_launch_not_a_later_disk_inspection(
     tmp_path, monkeypatch, inspection_failure,
