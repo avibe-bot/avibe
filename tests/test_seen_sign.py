@@ -482,6 +482,24 @@ async def test_what_a_stop_puts_back_waits_again_also_when_it_had_been_read(chat
     assert _eyes(engine, topic) == ("one", "read")
 
 
+async def test_the_next_turn_may_begin_before_the_end_of_the_last_is_told(chats, ends):
+    """He pressed Stop, and the partner is at the message again at once. The list shows the eyes too, not only the chat."""
+    engine, topic = chats  # noqa: F811
+    turn, [mid] = await _heard(engine, [(topic, "one")])
+    await seen.inputs_went_out(engine, [mid], _now())
+    with engine.begin() as conn:
+        store.insert_delivery(conn, delivery_id=heard_id(topic, mid) + "~carry", session_id=ANA, priority="p3", state="queued", dispatch_text="one",
+                              snapshot=store.message_snapshot(scope_id=None, session_id=ANA, platform="avibe", author="user", source="user", text="one",
+                                                              message_type="agent_initiated", room_id=topic))
+    assert end(engine, turn, outcome="canceled", settled_by="stopped")
+    with engine.connect() as conn:
+        copy = store.get_delivery(conn, heard_id(topic, mid) + "~carry")
+    await begin(engine, copy, "turn_later")
+    assert not ends(turn=turn)
+    await seen.inputs_went_out(engine, [copy["id"]], _now())
+    assert _eyes(engine, topic) == ("one", "read") and topic in _standing(engine)
+
+
 @pytest.mark.parametrize("read", [True, False])
 async def test_a_message_that_is_put_back_after_its_turn_was_called_over_has_the_eyes_again(chats, ends, read):
     """The bus can say that a Turn has ended before the store carries what it left. Where no request had left with the message,
