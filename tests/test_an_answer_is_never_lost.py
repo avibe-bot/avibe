@@ -15,7 +15,7 @@ from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from storage import message_deliveries as store, turn_speech
 from tests.agent_core.fakes import assistant
-from tests.test_closing_slip import ASKED, FROM_A_TASK, ON_HIS_PAGE, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
+from tests.test_closing_slip import ASKED, FROM_A_TASK, _Held, _in_a_room, _joins, _sent, slip  # noqa: F401
 from tests.test_one_slip_for_all import world  # noqa: F401
 from tests.test_other_backends_speak import chat  # noqa: F401
 from tests.test_partner_topic_talk import create, end, send, start, talk  # noqa: F401
@@ -231,48 +231,59 @@ async def test_a_text_that_can_answer_two_rooms_stands_where_fewer_read(talk, pa
     assert history(engine, topic) == [('user', 'What do we pay Zebrafink?'), ('result', both)]
 
 
-async def test_a_topic_comes_before_the_direct_chat_of_an_administrator(talk, partner):  # noqa: F811
-    """He can be somebody else, and what stands in Telegram cannot be taken back."""
+DIRECT, GROUP = 'telegram::user::7', 'telegram::channel::-100123'
+
+
+@pytest.mark.parametrize('asked, place', [
+    (['main'], 'main'), (['topic'], 'topic'), (['in a Project'], 'in a Project'), ([DIRECT], DIRECT),
+    # The narrowest place that asked, wherever he wrote last.
+    ([DIRECT, 'main'], DIRECT), (['main', DIRECT], DIRECT), ([DIRECT, 'topic'], DIRECT), ([DIRECT, GROUP], DIRECT),
+    (['topic', 'main'], 'topic'), (['in a Project', 'main'], 'in a Project'), (['topic', GROUP], 'topic'),
+    (['topic', 'in a Project'], 'topic'), (['in a Project', 'topic'], 'topic'), (['main', 'in a Project', 'topic', 'main'], 'topic'),
+    # Of two alike the one he wrote in last.
+    (['telegram::user::8', DIRECT], DIRECT), (['in a Project', 'in another'], 'in another'), (['topic', 'in a Project', 'another topic'], 'another topic'),
+    # In a group strangers read what cannot be taken back.
+    ([GROUP], 'main'), ([GROUP, 'main'], 'main'),
+    # An emoji asks nothing.
+    (['topic', 'an emoji in another topic'], 'topic'), (['main', 'an emoji in the direct chat'], 'main'),
+])
+async def test_they_stand_in_the_narrowest_place_that_asked(talk, partner, management_http, tmp_path, asked, place):  # noqa: F811
+    from storage import projects_service
     from tests.two_rooms import begin, hear
 
     engine, owner, wakes = talk  # noqa: F811
     bot, _ = partner
-    topic = create(owner)
-    send(owner, topic, 'What do we pay Zebrafink?')
-    tid = await begin(engine, wakes[-1], 'turn_both')
-    his = _in_a_room('admin', 'telegram::user::7')
-    with engine.begin() as conn:
-        his = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, state='queued', priority='p1', dispatch_text='Lunch?', snapshot=store.message_snapshot(
-            scope_id=None, session_id=bot.session_id, platform='avibe', author='harness', source='harness', message_type='harness', text='Lunch?', metadata=his['metadata']))
-    await hear(engine, tid, his)
+    rooms = {'main': bot.session_id}
+
+    def room(name):
+        if name not in rooms:
+            (folder := tmp_path / name.replace(' ', '_')).mkdir()
+            with engine.begin() as conn:
+                project = projects_service.create_project(conn, str(folder), name)['id'] if name.startswith('in ') else None
+            rooms[name] = owner('POST', '/api/sessions', payload={'partner': bot.handle, 'project_id': project}).get_json()['id']
+        return rooms[name]
+
+    tid = None
+    for n, where in enumerate(asked):
+        emoji, where = where.startswith('an emoji'), where.removeprefix('an emoji in ').replace('the direct chat', DIRECT)
+        if '::' in where:
+            with engine.begin() as conn:
+                wake = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, state='queued', priority='p1', dispatch_text='And?', snapshot=store.message_snapshot(
+                    scope_id=None, session_id=bot.session_id, platform='avibe', author='harness', source='harness', message_type='harness', text='And?',
+                    metadata={**_in_a_room('admin', where)['metadata'], **({'reaction': True} if emoji else {})}))
+        else:
+            send(owner, room(where), f'What is it, {n}?', key=f'q{n}')
+            wake = wakes[-1]
+        if tid:
+            await hear(engine, tid, wake)
+        else:
+            tid = await begin(engine, wake, 'turn_all')
+        if emoji:
+            with engine.begin() as conn:
+                conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.reaction',json('true')) WHERE id=(SELECT message_id FROM message_deliveries WHERE id=?)", (wake['id'],))
     with engine.connect() as conn:
-        assert closing_slip._among_fewest(conn, bot.session_id, [tid], closing_slip._heard_last(conn, tid))[::2] == (topic, False)
-
-
-@pytest.mark.parametrize('first', ['on the page', 'in the direct chat', 'in another direct chat', 'only there', 'a comment on its page', 'an emoji'])
-async def test_a_direct_chat_has_them_only_where_all_was_asked_there(engine, slip, tmp_path, monkeypatch, first):  # noqa: F811
-    """It is one administrator's. Who asked on the page would see nothing, and that one the answer to another. An emoji asks nothing."""
-    carried = AsyncMock(return_value={'ok': True})
-    monkeypatch.setattr(speech, 'send_to_room', carried)
-    monkeypatch.setattr('core.im_reply.answered', lambda *_: '7')
-    monkeypatch.setattr('modules.agents.vibey.agent.has_bound_room', lambda *_: True)
-    direct = _in_a_room('admin', 'telegram::user::7')
-    working = _Held(Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),))))
-    harness = _Harness(engine, tmp_path, 'avibe', [working, [Done(assistant('You owe 4,000.'))], [Done(assistant('Said.'))]], session_id=SID)
-    begins = {'on the page': ASKED, 'in another direct chat': _in_a_room('admin', 'telegram::user::8'), 'a comment on its page': ON_HIS_PAGE,
-              'an emoji': {**ASKED, 'metadata': {'reaction': True}}}.get(first, direct)
-    request = harness.request('What do I owe?', **begins)
-    running = asyncio.create_task(harness.agent.handle_message(request))
-    await asyncio.wait_for(working.begun.wait(), 10)
-    later = ASKED if first == 'in the direct chat' else direct
-    await _joins(harness, request, 'And when?', **{key: value for key, value in later.items() if key != 'author_name'})
-    working.go.set()
-    await asyncio.wait_for(running, 20)
-    if first in ('only there', 'an emoji'):
-        [call] = carried.await_args_list
-        assert _shown(harness) == [] and call.args[4].to_key() == 'telegram::user::7'
-    else:
-        assert _shown(harness) == ['You owe 4,000.'] and not carried.await_count
+        address, _number, app = closing_slip._among_fewest(conn, bot.session_id, [tid], closing_slip._heard_last(conn, tid))
+    assert (address, app) == ((place, True) if '::' in place else (bot.handle if place == 'main' else rooms[place], False))
 
 
 async def test_a_chat_app_that_does_not_answer_holds_no_turn_up(engine, slip, tmp_path, monkeypatch, caplog):  # noqa: F811
