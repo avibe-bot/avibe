@@ -21,6 +21,7 @@ MOST, BYTES = 100, LARGEST
 _HEAD = "-- \nIf you can read this line, the files of this letter did not come. Update this Avibe, then ask for them again:\n"
 _LINE = re.compile(r"- (0|[1-9][0-9]{0,9}) ([A-Za-z0-9_-]{43}) ([^\n]+)")
 _BLOCK = re.compile(r"(?:\A|\n\n)" + re.escape(_HEAD) + r"((?:" + _LINE.pattern + r")(?:\n" + _LINE.pattern + r")*)\Z")
+_TO_THE_END = re.compile(r"(?:- [^\n]*\n)*(?:-(?: [^\n]*)?)?")  # Nothing but files behind that line, the last of them perhaps cut short.
 
 
 @dataclass(frozen=True)
@@ -102,19 +103,26 @@ def of(body: str, enclosed: str | None) -> tuple[str, list[Enclosed]]:
 
 
 def beginning(start: str, enclosed: str | None) -> str:
-    """For a line that shows how a letter begins. ``start``: some hundred signs of it. A letter of files alone begins with their names."""
-    if not enclosed:
+    """For a line that shows how a letter begins. ``start``: all of it or some hundred signs. A letter of files alone begins with their names. Who quotes such an
+    end in his text has written text: after the real one there are files to the last line."""
+    text, head, rest = start.rpartition(_HEAD) if enclosed else ("", "", "")
+    if not head or not _TO_THE_END.fullmatch(rest):
         return start
-    text, _, rest = start.partition(_HEAD)
     return text.rstrip() or ", ".join(name for _, _, name in _LINE.findall(rest))
 
 
+def told(c):
+    """In SQL: which files of a letter of ours nobody fetched in seven days, as it stands there, or null."""
+    return func.json_extract(case((func.json_valid(c.enclosed), c.enclosed)), "$.unfetched")
+
+
 def unfetched(c):
-    """In SQL: a letter of ours with files that nobody fetched in seven days."""
-    return func.json_extract(case((func.json_valid(c.enclosed), c.enclosed)), "$.unfetched").is_not(None)
+    return told(c).is_not(None)
 
 
 def words(c):
-    """The text of a letter without that end, in SQL, for whoever looks for words: a sum is none."""
+    """The text of a letter without that end, in SQL, for whoever looks for words: a sum is none. SQL finds only the first such line. Where somebody quotes one in
+    his text there are two, and then all of it is looked through: a sum too many is found there, but no word is lost."""
     at = func.instr(c.body, _HEAD)
-    return case((c.enclosed.is_not(None) & (at > 0), func.substr(c.body, 1, at - 1)), else_=c.body)
+    alone = func.instr(func.substr(c.body, at + len(_HEAD)), _HEAD) == 0
+    return case((c.enclosed.is_not(None) & (at > 0) & alone, func.substr(c.body, 1, at - 1)), else_=c.body)

@@ -323,7 +323,7 @@ _RESTS = {
 }
 
 
-_AFTER = {"not_now": " after that", "store_unknown": " once it does"}
+_AFTER = {"not_now": "They go on by themselves after that.", "store_unknown": "The files go on by themselves after such an update."}
 
 
 def _going_up(up: dict[str, Any]) -> str:
@@ -334,7 +334,7 @@ def _going_up(up: dict[str, Any]) -> str:
     if why == "no_such_file":
         said = f"its files stopped at {at}: {_quote_subject(str(up.get('name') or ''))} is not where it was. Once it is back there, or its disk is connected, they go on by themselves."
     elif why:
-        said = f"its files stopped at {at}{': ' + _RESTS[why] if why in _RESTS else ''}. They go on by themselves{_AFTER.get(why, ', there is nothing to do')}."
+        said = f"its files stopped at {at}{': ' + _RESTS[why] if why in _RESTS else ''}. {_AFTER.get(why, 'They go on by themselves, there is nothing to do.')}"
     else:
         said = f"its files go to avibe.bot first, {at} so far. Then the letter goes by itself."
     return f"Not sent yet: {said}" + (f" If they are not all there by {_local_time(up['until'])}, it is not sent." if up.get("until") else "")
@@ -351,7 +351,7 @@ def _letter_reason(item: dict[str, Any]) -> str | None:
         it = "it" if len(names) == 1 else "them"
         # What avibe.bot knows is that nobody said "it is here". A line that broke at that very moment is no proof that it is not.
         lost = (f"avibe.bot has not heard within seven days that {', '.join(names[:5])}{more} arrived, and has deleted {it} there. "
-                + ("The letter itself still waits there. " if item.get("state") == "waiting" else "")
+                + ("The letter itself is not confirmed yet either. " if item.get("state") == "waiting" else "")
                 + f"Ask whether they have {it} before you send {it} again.")
         return " ".join(filter(None, (_outcome_reason(item), lost)))
     said = _outcome_reason(item)

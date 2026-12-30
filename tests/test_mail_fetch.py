@@ -327,7 +327,7 @@ def test_the_partner_is_told_and_brings_them(homes, shell, post, large, lane, mo
     code, said = shell("Two", "inbox", "fetch", f"x@other.example/{number}")
     path = _facts(homes, row.id)["files"][0]["path"]
     assert code == 0 and said == f'files, as the sender named them; nobody has checked what is in them:\n  "photo 1.jpg"  1.5 KB  {path}\n'
-    assert "larger files" not in shell("Two", "inbox", "read", number)[1]
+    assert "files that are not here" not in shell("Two", "inbox", "read", number)[1]
     assert shell("Two", "inbox", "fetch", "999")[0] == 1
 
 

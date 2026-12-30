@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from core import mail_box, mail_enclosed, mail_list
+from core.mail_store import Answer
 from storage import models
 from tests.test_mail_comes_down import _came, down as down
 from tests.test_mail_exchange import homes as homes
@@ -74,6 +75,24 @@ def test_no_list_shows_the_end_of_it_and_no_search_finds_a_sum(down, small, body
         assert thread["files"] is True and "up" not in thread["newest"]  # It has left.
         found = [len(_api(homes, name, "letters", q=q)["letters"]) for q in ("they", mail_enclosed.apart(_came(down.up)[0].body)[1][0].sha256[5:12])]
         assert found == [int(bool(body)), 0]
+
+
+def test_who_quotes_such_an_end_in_his_text_loses_no_word_of_it(down, shell, small):
+    """An older Avibe showed that end as text, so people will send it on. Before and behind it stand their own words."""
+    old = mail_enclosed.written("", [mail_enclosed.Enclosed("old.pdf", 5, mail_enclosed.sum43(bytes(32)))])
+    down.write(("new.mov", _data(small)), body=f"What does this mean?\n\n{old}\n\nTell me about the zebra.")
+    homes, row = down.up.homes, _came(down.up)[0]  # noqa: F811
+    assert mail_enclosed.of(row.body, row.enclosed)[0].endswith("Tell me about the zebra.")
+    for name in ("One", "Two"):
+        for word in ("mean", "zebra"):
+            assert len(_api(homes, name, "letters", q=word)["letters"]) == 1, (name, word)
+    assert "new.mov" not in shell("One", "outbox", "--q", "zebra")[1] and "bob@two" in shell("One", "outbox", "--q", "zebra")[1]
+    whole = f"{old}\n\nTell me.\n\n{old.replace('old.pdf', 'new.mov')}"
+    assert mail_enclosed.beginning(whole, "{}") == f"{old}\n\nTell me." and mail_enclosed.beginning(old, "{}") == "old.pdf"
+    assert mail_enclosed.beginning(f"{old}\n\nTell", "{}") == f"{old}\n\nTell"  # Of a long letter only this much is looked at: no name of an old file is given out as one of this letter.
+    for cut in range(len(mail_enclosed._HEAD), len(old)):  # Anywhere in the line of the file.
+        assert "If you can" not in mail_enclosed.beginning(f"Hello.\n\n{old[:cut]}", "{}")
+    assert mail_enclosed.beginning(whole, None) == whole
 
 
 def test_the_partners_lists_and_reading(down, small):
@@ -206,6 +225,12 @@ def test_what_comes_and_does_not_move_says_so_too(down, small):
         "on its way, 50%; nothing has come for some minutes, because avibe.bot cannot be reached, or other files come first, or this computer asks your user for "
         "something on its screen; after that it goes on by itself")
     assert _thread(homes, "Two", uid)["later"][0]["rests"] is True
+    down.up.gives = [Answer.UNKNOWN]
+    down.run(steps=1)
+    assert down.up.gives == [] and down.states()["later"][0]["rests"] is True  # A try that brings nothing is no news.
+    homes.relay.advance(3600)
+    for path in (down.files / uid, *(down.files / uid).iterdir()):
+        os.utime(path, (past, past))
     down.run(steps=1)  # The next piece ends it.
     file, = down.states()["later"]
     assert "rests" not in file and file["here"] == 3 * small
@@ -222,7 +247,7 @@ def test_every_reason_for_a_rest_has_its_words(up, shell, small):
     assert "its files stopped at 0% of 98 KB: as much already waits at avibe.bot for that Avibe as may. They go on by themselves, there is nothing to do." in shell("One", "outbox")[1]
     assert cli_box._going_up(dict(gone=1, size=4, why="of a later version")) == "Not sent yet: its files stopped at 25% of 4 B. They go on by themselves, there is nothing to do."
     newer = cli_box._going_up(dict(gone=1, size=4, why="store_unknown"))
-    assert "an update may help. Tell your user. They go on by themselves once it does." in newer and "nothing to do" not in newer
+    assert "an update may help. Tell your user. The files go on by themselves after such an update." in newer and "nothing to do" not in newer
     assert ", 99% of 4 B so far" in cli_box._going_up(dict(gone=4, size=4))  # All of it is only there when avibe.bot has said so.
 
 
@@ -237,8 +262,8 @@ def test_what_is_said_of_its_files_fits_what_became_of_the_letter():
     from vibe.cli_box import _letter_reason
 
     of = lambda state, reason=None: _letter_reason(dict(letter=True, address="bob@two", state=state, reason=reason, unfetched=["a.pdf"])) or ""  # noqa: E731
-    assert "has not heard" in of("delivered") and "still waits" not in of("delivered")
-    assert "The letter itself still waits there. Ask whether they have it" in of("waiting")
+    assert "has not heard" in of("delivered") and "not confirmed" not in of("delivered")
+    assert "The letter itself is not confirmed yet either. Ask whether they have it" in of("waiting")
     assert of("not_delivered", "refused").startswith("Not delivered: bob@two") and "has not heard" not in of("not_delivered", "refused")
 
 
@@ -283,6 +308,31 @@ def test_what_nobody_fetched_is_told_once_and_by_a_letter_that_has_long_arrived(
     homes.relay.advance()
     homes.tick("One")
     assert homes.relay.calls["notes"] == asked  # Nobody asks for ever.
+
+
+def test_what_is_noted_between_the_look_and_its_end_is_told_the_next_time(down, shell, small, monkeypatch):
+    """A letter that may not have arrived is in the list, and in that very moment avibe.bot says that nobody fetched its files."""
+    from core import mail_failures
+
+    letter = down.up.write(("film.mov", _data(small)))
+    down.up.run()
+    homes = down.up.homes  # noqa: F811
+    homes.tick("One")
+    homes.relay.advance(15 * 86_400)
+    homes.tick("One")
+    count = lambda: mail_failures.count(homes.services["One"].engine.connect(), "alice")  # noqa: E731
+    assert homes.outcome("One", letter.letter_id) in ("expired", "not_confirmed") and count() == 1
+    settle = mail_box.settle
+
+    def raced(*args):
+        homes.store("One").unfetched(letter.letter_id, (0,))
+        settle(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mail_box, "settle", raced)
+        assert "has not heard" not in shell("One", "outbox")[1]
+    assert count() == 1
+    assert "has not heard within seven days that" in shell("One", "outbox")[1] and count() == 0
 
 
 def test_that_somebody_fetched_them_is_never_told(down, shell, small):

@@ -509,7 +509,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         query = query.add_columns(c.read_at, c.quiet, c.stranger)
     else:
         query = query.add_columns(o.state, o.reason, o.attempted_at, o.accepted_at, o.queued_at, o.stranger, numbers.c.ended_at,
-                                  select(mail_sending.c.reason).where(mail_sending.c.row_id == c.id).scalar_subquery().label("why"))
+                                  select(mail_sending.c.reason).where(mail_sending.c.row_id == c.id).scalar_subquery().label("why"), mail_enclosed.told(c).label("told"))
     if words:
         query = query.add_columns(case((c.read_at.is_not(None), mail_enclosed.words(c))).label("body") if incoming else mail_enclosed.words(c).label("body"))
     debts = {}
@@ -536,7 +536,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         if reason:
             item["reason"] = reason
         if not incoming and notice:
-            debts[row.number] = (row.id, row.reason, row.ended_at)
+            debts[row.number] = (row.id, row.reason, row.ended_at, row.told)
         if row.stranger:
             item["stranger"] = row.stranger
         priority = (not row.quiet, not row.stranger) if incoming else not history and notice
@@ -591,9 +591,10 @@ def settle(engine, sid, bot, owed):
             rows = conn.exec_driver_sql("""
                 SELECT o.row_id FROM json_each(?) AS seen
                 JOIN mail_outbox o ON o.row_id=json_extract(seen.value,'$[0]')
-                JOIN mail_numbers n ON n.row_id=o.row_id JOIN mail_letters l ON l.id=o.row_id
-                WHERE l.from_bot=? AND l.route='outgoing' AND (o.state='failed' OR json_extract(CASE WHEN json_valid(l.enclosed) THEN l.enclosed END,'$.unfetched') IS NOT NULL)
-                  AND o.reason IS json_extract(seen.value,'$[1]') AND n.ended_at IS json_extract(seen.value,'$[2]')
+                JOIN mail_numbers n ON n.row_id=o.row_id JOIN (SELECT id, from_bot, route,
+                    json_extract(CASE WHEN json_valid(enclosed) THEN enclosed END,'$.unfetched') AS told FROM mail_letters) l ON l.id=o.row_id
+                WHERE l.from_bot=? AND l.route='outgoing' AND (o.state='failed' OR l.told IS NOT NULL)
+                  AND o.reason IS json_extract(seen.value,'$[1]') AND n.ended_at IS json_extract(seen.value,'$[2]') AND l.told IS json_extract(seen.value,'$[3]')
             """, (json.dumps(owed), bot)).scalars().all()
             mail_failures.forget(conn, bot, rows, listed=True)
     except SQLAlchemyError:
