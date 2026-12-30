@@ -17,7 +17,7 @@ from tests.test_reactions import clock, teller  # noqa: F401
 from tests.test_rooms import PERSON, here, page  # noqa: F401
 from tests.test_todos_partner import _one, change, turn  # noqa: F401
 from tests.test_topic_commands import vibe  # noqa: F401
-from tests.two_rooms import hear
+from tests.two_rooms import hear, open_topic
 
 pytestmark = pytest.mark.asyncio
 
@@ -76,7 +76,7 @@ async def test_that_it_waits_for_him_stands_on_its_page_until_he_has_written(tal
 
     [seen] = page_of()
     assert seen.pop('since') and seen == {'name': 'cards', 'message': 'merge it, see', 'answer': {'session_id': here, 'message_id': row['id']}}
-    who, where = management_http('member') if answers == 'a member does' else owner, create(owner) if answers == 'elsewhere' else here
+    who, where = management_http('member') if answers == 'a member does' else owner, open_topic(PERSON) if answers == 'elsewhere' else here  # Another topic of the same partner.
     _say(who, where, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if answers == 'with a quote' else {}))
     await takes(engine, _wakes[-1], 'turn_yes')
     assert len(page_of()) == (answers in ('elsewhere', 'a member does'))
@@ -118,7 +118,7 @@ async def test_a_wait_he_has_answered_in_plain_words_is_asked_about_once(talk, h
         _say(management_http('member'), here, 'Yes, do it', 'theirs')
         await takes(engine, wakes[-1], 'turn_theirs')
     if case not in ('he wrote nothing', 'a member wrote'):
-        _say(owner, create(owner) if case == 'he wrote elsewhere' else here, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if case == 'with a quote' else {}))
+        _say(owner, open_topic(PERSON) if case == 'he wrote elsewhere' else here, 'Yes, do it', 'yes', **({'quote': {'message_id': row['id']}} if case == 'with a quote' else {}))
         await takes(engine, wakes[-1], 'turn_yes')
     if case == 'still at what he said last':
         _say(owner, here, 'And this', 'and')
