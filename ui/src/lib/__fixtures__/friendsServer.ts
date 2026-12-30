@@ -41,7 +41,6 @@ export type FakeFriendsAction =
   | 'answer'
   | 'remove'
   | 'block'
-  | 'report'
   | 'unblock'
   | 'letters'
   | 'quiet'
@@ -490,12 +489,6 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       state.blocked = [blocked, ...state.blocked.filter((b) => b.id !== id)];
       rt.emitMutated();
     },
-    reportLetter: async (id) => {
-      rt.checkRefusal('report', makeError);
-      // A stranger's letter, also once its writer is blocked. He may report one twice.
-      const his = [...(state.strangerLetters ?? []), ...(state.quietLetters ?? []).filter((l) => l.senderId === `blocked-${l.address}`)];
-      if (!his.some((l) => l.id === id)) throw makeError(409, { error: 'changed' });
-    },
     unblockFriend: async (id) => {
       rt.checkRefusal('unblock', makeError);
       const entry = state.blocked.find((b) => b.id === id);
@@ -659,7 +652,6 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       }
       if (action === 'remove') return rt.execute('remove', async () => { await client.removeFriend(String(body.id ?? '')); return {}; });
       if (action === 'block') return rt.execute('block', async () => { await client.blockFriend(String(body.id ?? '')); return {}; });
-      if (action === 'report') return rt.execute('report', async () => { await client.reportLetter(String(body.id ?? '')); return { reported: true }; });
       if (action === 'unblock') return rt.execute('unblock', async () => { await client.unblockFriend(String(body.id ?? '')); return {}; });
     }
     return null;
