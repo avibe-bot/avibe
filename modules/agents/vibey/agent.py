@@ -1818,7 +1818,11 @@ class VibeyAgent(BaseAgent):
         def preview_policy():
             tid = (request.context.platform_specific or {}).get('turn_token')
             with self._engine.connect() as conn:
-                return turn_speech.marked(conn, tid) if tid else turn_speech.snapshot(conn, session_id, BACKEND) != '{}'
+                return (
+                    turn_speech.marked(conn, tid)
+                    if tid
+                    else turn_speech.speaks_in_snapshot(turn_speech.snapshot(conn, session_id, BACKEND))
+                )
 
         speaks_by_send = await asyncio.to_thread(preview_policy)
         folder = await self._prompt_inputs(

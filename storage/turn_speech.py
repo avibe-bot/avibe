@@ -314,9 +314,17 @@ def as_it_goes_on(before: dict) -> str:
     return json.dumps(kept, separators=(',', ':'))
 
 
+def speaks_in_snapshot(raw: str) -> bool:
+    """Whether a ``snapshot()`` payload actually enables ``speaks_by_send`` (not privacy-only ``partner_private``)."""
+    try:
+        return json.loads(raw).get('speaks_by_send') is True
+    except (TypeError, ValueError):
+        return False
+
+
 def speaks(conn: Connection, session_id: str) -> bool:
     """What the next Turn will do. A live Turn keeps the policy it started with (``marked``)."""
-    return json.loads(snapshot(conn, session_id, _backend(conn, session_id))).get('speaks_by_send') is True
+    return speaks_in_snapshot(snapshot(conn, session_id, _backend(conn, session_id)))
 
 
 def speaks_otherwise(conn: Connection, session_id: str) -> bool:

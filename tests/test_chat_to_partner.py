@@ -1693,5 +1693,96 @@ def test_remove_bot_fences_queued_topic_deliveries_and_preserves_topic_privacy(s
         assert turn_speech.speaks(conn, sid) is False
 
 
+def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rendering(service, home):
+    """GPT P1: a retry_owner_only quota continuation from a partner topic is retired, never rendered, after return."""
+    from storage import message_deliveries, quota_continuations, turn_speech, workbench_sessions_service
+    from tests.test_quota_continuation import _evidence
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / "proj-quota-priv")
+    (home / "proj-quota-priv").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, "proj-quota-priv", "Quota Priv", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Quota priv chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="QuotaBot", authorization_context=owner)
+    with service.engine.begin() as conn:
+        # Open a root (no-Project) partner topic, queue & start a private owner-only topic turn, then cut on quota.
+        topic_id = workbench_sessions_service.create_partner_topic(
+            conn, agent_id=bot.agent.id, title="Private Topic", project_id=None, opened_from=None,
+        )
+        delivery = message_deliveries.insert_delivery(
+            conn,
+            delivery_id=f"topic:{topic_id}:msg_q1",
+            session_id=sid,
+            priority="p1",
+            state="queued",
+            snapshot=message_deliveries.message_snapshot(
+                scope_id=None,
+                session_id=sid,
+                platform="avibe",
+                author="user",
+                source="user",
+                text="ZZprivateQ",
+                author_id="local",
+                message_kind="original",
+                room_id=topic_id,
+            ),
+            dispatch_text="ZZprivateQ",
+        )
+        turn_id = message_deliveries.new_turn_id()
+        claimed = message_deliveries.claim_start_batch(
+            conn,
+            turn_id=turn_id,
+            session_id=sid,
+            backend="vibey",
+            dispatch_text="ZZprivateQ",
+            deliveries=[delivery],
+        )
+        assert claimed is not None
+        turn_row = message_deliveries.get_turn(conn, turn_id)
+        assert turn_row is not None
+        bound = message_deliveries.bind_native_start(
+            conn,
+            turn_id,
+            expected_version=int(turn_row["version"]),
+            runtime_key="rt_q",
+            runtime_turn_id="rtt_q",
+            native_turn_id="nat_q",
+        )
+        assert bound is not None
+        assert message_deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "test"})
+        res = message_deliveries.terminalize_turn(
+            conn,
+            turn_id,
+            outcome="failed",
+            settled_by="result",
+            evidence_kind="terminal_result",
+            evidence=_evidence(backend="vibey"),
+        )
+        assert res["changed"] is True
+        pending = message_deliveries.get_delivery_by_dedupe(conn, f"quota:{sid}")
+        assert pending is not None and pending["state"] == "queued"
+        assert any(ev.get("retry_owner_only") for ev in quota_continuations.cuts(pending))
+
+    # Return the partner back to the shared Project.
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    # Rendering the private quota continuation must NOT treat {"partner_private": true} as speaks_by_send:
+    # it must return None and retire the queued ~quota_ delivery with reason quota_participant_lost.
+    with service.engine.begin() as conn:
+        pending_after = message_deliveries.get_delivery(conn, pending["id"])
+        assert pending_after is not None
+        rendered = quota_continuations.render(conn, pending_after, "en")
+        assert rendered is None
+        retired = message_deliveries.get_delivery(conn, pending["id"])
+        assert retired is not None and retired["state"] == "retired"
+        assert turn_speech.speaks_in_snapshot(
+            turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[pending["id"]])
+        ) is False
+
+
+
 
 
