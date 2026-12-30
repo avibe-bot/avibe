@@ -120,7 +120,8 @@ os._exit(73)
     assert h.counts() == before
     with h.engine.connect() as conn:
         data = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == setting.PENDING_KEY))
-        assert '42.' not in data and 'Original question' not in data
+        # Words no timestamp can contain: '42.' also matches a record written in second 42.
+        assert 'The count is' not in data and 'Original question' not in data
 
 
 def test_expiry_uses_terminal_time_across_reopen_and_reconnect(receipt_owner, monkeypatch):
