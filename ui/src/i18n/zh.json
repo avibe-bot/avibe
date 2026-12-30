@@ -10615,6 +10615,7 @@
       "damagedBeforeAction": "地址会换新的，旧地址可以试着领回。工作区和对话都在。",
       "damagedBeforeActionOrganization": "工作区和对话都在。",
       "signInOtherAvibe": "在 avibe.bot 上确认的不是这台电脑原来的 Avibe，什么都没有改变。请再试一次。",
+      "signInOtherAccountPlain": "这台电脑原来的 Avibe 不在你登录的这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
       "nameBack": {

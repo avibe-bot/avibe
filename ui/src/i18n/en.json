@@ -10615,6 +10615,7 @@
       "damagedBeforeAction": "You will get a new address; you can try to take the old one back. Your workspace and chats stay.",
       "damagedBeforeActionOrganization": "Your workspace and chats stay.",
       "signInOtherAvibe": "A different Avibe was confirmed on avibe.bot, so nothing changed. Try again.",
+      "signInOtherAccountPlain": "The Avibe this computer used is not under the account you signed in with. Sign in to avibe.bot with the account that owns it, then try again.",
       "resetDoneTitle": "This computer is no longer bound",
       "resetDone": "Done. This computer is no longer bound to any Avibe. Everything on it is as it was.",
       "nameBack": {

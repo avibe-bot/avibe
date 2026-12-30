@@ -33,7 +33,7 @@ import { ConnectionPage } from './ConnectionPage';
 import { DevicesPage } from './DevicesPage';
 import { said } from './testText';
 import type { Device, RebindState, SignInAttempt } from './types';
-import { rebindFromWire } from './wire';
+import { rebindFromWire, rebindRefusal, signInAttemptFromWire } from './wire';
 
 const HOST = 'max-app.avibe.bot';
 const USER_URL = 'https://avibe.bot/connect/ABCD-1234';
@@ -147,6 +147,29 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
       attempt: null,
     })).toEqual({
       state: 'damaged',
+    });
+
+    // signInAttemptFromWire preserves confirming_account_email for other_account, and rebindRefusal validates it.
+    expect(signInAttemptFromWire({
+      claim_id: 'c_other',
+      state: 'error',
+      code: 'other_account',
+      confirming_account_email: 'wrong@example.test',
+    })).toEqual({
+      claimId: 'c_other',
+      state: 'error',
+      code: 'other_account',
+      confirmingEmail: 'wrong@example.test',
+    });
+    expect(rebindRefusal('other_account', undefined, { confirmingEmail: 'wrong@example.test' })).toEqual({
+      code: 'other_account',
+      email: 'wrong@example.test',
+    });
+    expect(rebindRefusal('other_account', undefined, { confirmingEmail: 'not an email' })).toEqual({
+      code: 'other_account',
+    });
+    expect(rebindRefusal('other_account')).toEqual({
+      code: 'other_account',
     });
   });
 
@@ -684,5 +707,58 @@ describe('Damaged binding sign-in recovery (can_sign_in: true)', () => {
 
     await waitFor(() => expect(pwaNav.openLinkInNewContext).toHaveBeenCalledWith(USER_URL, 'noopener,noreferrer'));
     expect(pwaNav.openLinkInNewContext).not.toHaveBeenCalledWith('about:blank');
+  });
+
+  it('shows devices.claim.problem.otherAccount with the confirming email when sign-in ends with other_account, keeping 重新登录 offered', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_other_email', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockResolvedValue({
+      claimId: 'c_other_email',
+      state: 'error',
+      code: 'other_account',
+      confirmingEmail: 'wrong@example.test',
+    } as SignInAttempt);
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    expect(await screen.findByText(said('这台电脑原来的 Avibe 不在 wrong@example.test 这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。'))).toBeTruthy();
+    expect(screen.queryByText(/代码：other_account/)).toBeNull();
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '登不上原来的账号？清除绑定，当作一台新电脑' })).toBeTruthy();
+  });
+
+  it('shows the plain wrong-account sentence when sign-in ends with other_account without an email, keeping 重新登录 offered', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true, enabled: true, paired: true, running: false, pid_state: 'none', public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'remoteCredentialsDamaged').mockResolvedValue(true);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'damaged', canSignIn: true });
+    vi.spyOn(devicesApi, 'startDamagedSignIn').mockResolvedValue({ claimId: 'c_other_plain', userUrl: USER_URL });
+    vi.spyOn(devicesApi, 'damagedSignInState').mockResolvedValue({
+      claimId: 'c_other_plain',
+      state: 'error',
+      code: 'other_account',
+    });
+
+    mountDevices('personal');
+    const signInBtn = await screen.findByRole('button', { name: '重新登录' });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(signInBtn);
+    expect(await screen.findByText(zh.devices.reach.waiting)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+
+    expect(await screen.findByText(said('这台电脑原来的 Avibe 不在你登录的这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。'))).toBeTruthy();
+    expect(screen.queryByText(/代码：other_account/)).toBeNull();
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '登不上原来的账号？清除绑定，当作一台新电脑' })).toBeTruthy();
   });
 });
