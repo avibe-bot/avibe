@@ -166,7 +166,8 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
 ])
 async def test_who_asked_and_was_told_nothing_is_asked_about_once(engine, slip, tmp_path, published, how, said, final, comes_back, switched_on):  # noqa: F811
     """With the switch of the slip and without it. Then what looks like one is an answer: this Session never wrote any, and an
-    end without words says that there is nothing to say. Here it answers the line with words again, so he is shown the first ones."""
+    end without words says that there is nothing to say. Here it answers the line with words again, so he is shown the first ones; and
+    none where the first end had none: that was silence, and the later words are its reasons (Product, 2026-12-31)."""
     comes_back = comes_back is True or comes_back == 'slip' and switched_on
     with engine.begin() as conn:
         turn_speech.set_slip(conn, switched_on)
@@ -188,7 +189,7 @@ async def test_who_asked_and_was_told_nothing_is_asked_about_once(engine, slip, 
     [terminal] = harness.controller.terminals
     assert not terminal['is_error'] and not harness.rows('notify') and not harness.rows('error')
     words = closing_slip.last_words(final, slip=True) if switched_on else final
-    assert [row['content_text'] for row in harness.rows('result')] == ([words or 'I said it is 42.'] if comes_back else [])
+    assert [row['content_text'] for row in harness.rows('result')] == ([words] if comes_back and words else [])
     # Neither a slip nor the line stands in the chat, on the page or in any event.
     assert not (switched_on and '"doing"' in repr(published)) and 'nobody reads' not in repr(published)
 
