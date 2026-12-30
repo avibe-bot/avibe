@@ -43,6 +43,16 @@ def _width(text: str) -> float:
     return sum(1 if ord(char) >= 0x2E80 else _LETTER for char in text)
 
 
+def _fits(text: str) -> int:
+    """How many characters of it one piece can hold."""
+    room = _ROOM[-1]
+    for n, char in enumerate(text[:MAX_SPEECH_CHARS]):
+        room -= 1 if ord(char) >= 0x2E80 else _LETTER
+        if room < 0:
+            return n
+    return min(len(text), MAX_SPEECH_CHARS)
+
+
 def _sayable(text: str) -> str:
     """Without pictures and arrows, which a voice names or stumbles over."""
     kept = (" " if ord(char) >= 0x2190 and unicodedata.category(char) in {"So", "Sk", "Sm", "Cf", "Mn"} else char for char in text)
@@ -53,19 +63,19 @@ def _sentences(block: str) -> Iterator[str]:
     """A heading or a list item without a full stop gets one, so that the voice pauses after it."""
     if not _CLOSED.search(block):
         block += "。" if any(ord(char) >= 0x2E80 for char in block) else "."
-    start = 0
+    at = 0
     for end in [*(match.end() for match in _END.finditer(block)), len(block)]:
-        sentence = block[start:end].strip()
-        start = end
-        # Too long for one piece: at the last comma that fits, else between two words, else in the middle of the run.
-        while _width(sentence) > _ROOM[-1] or len(sentence) > MAX_SPEECH_CHARS:
-            fits = next((n for n in range(len(sentence), 0, -1) if n <= MAX_SPEECH_CHARS and _width(sentence[:n]) <= _ROOM[-1]), 1)
-            cut = next((max(ends) for each in (_PAUSE, _GAP) if (ends := [match.end() for match in each.finditer(sentence, 0, fits)])
-                        and max(ends) > fits // 3), fits)
-            yield sentence[:cut].strip()
-            sentence = sentence[cut:].strip()
-        if any(char.isalnum() for char in sentence):
-            yield sentence
+        while at < end:
+            # Too long for one piece: at the last comma that fits, else between two words, else in the middle of the run.
+            fits = _fits(block[at:min(end, at + MAX_SPEECH_CHARS)])
+            if at + fits < end:
+                head = block[at:at + fits]
+                fits = next((ends[-1] for each in (_PAUSE, _GAP) if (ends := [match.end() for match in each.finditer(head)])
+                             and ends[-1] > fits // 3), fits)
+            sentence = block[at:at + fits].strip()
+            at += fits
+            if any(char.isalnum() for char in sentence):
+                yield sentence
 
 
 def pieces(text: str) -> list[str]:
@@ -118,10 +128,15 @@ def _said_path():
 
 
 def heard(instance_id: str, offered: bool) -> None:
-    """avibe.bot has answered a report of this instance; a word that is missing is a no."""
-    if instance_id and offered != _said(instance_id):
+    """avibe.bot has answered a report of this instance; a word that is missing is a no, and of a no nothing is kept."""
+    if not instance_id:
+        return
+    if not offered or not _said(instance_id):
         try:
-            write_atomic(_said_path(), json.dumps({"instance_id": instance_id, "offered": offered}))
+            if offered:
+                write_atomic(_said_path(), json.dumps({"instance_id": instance_id}))
+            else:
+                _said_path().unlink(missing_ok=True)
         except OSError as error:
             logger.warning("Could not keep whether messages can be read aloud: %s", error)
 
@@ -131,10 +146,11 @@ def _said(instance_id: str | None) -> bool:
         said = json.loads(_said_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return bool(instance_id) and isinstance(said, dict) and said.get("instance_id") == instance_id and said.get("offered") is True
+    return bool(instance_id) and isinstance(said, dict) and said.get("instance_id") == instance_id
 
 
 def offers(config) -> bool:
-    """Whether messages can be read aloud on this Avibe: avibe.bot has a voice for it, and its owner has not switched voice
-    off. That one switch is about both ways, what is said to it and what it says."""
-    return config.audio_asr.enabled and _said(config.remote_access.vibe_cloud.instance_id)
+    """Whether messages can be read aloud on this Avibe: it is joined to avibe.bot, which has a voice for it, and its owner
+    has not switched voice off. That one switch is about both ways, what is said to it and what it says."""
+    cloud = config.remote_access.vibe_cloud
+    return config.audio_asr.enabled and cloud.is_runtime_paired() and _said(cloud.instance_id)

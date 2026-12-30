@@ -108,13 +108,16 @@ def speech_prose(text: str) -> str:
 
 #: A name or a command inside a sentence, short enough to be said; anything like a program is not.
 _SAYABLE_CODE = re.compile(r"[^{}<>$|\\=;@]{1,40}")
+#: A run without a space and without Chinese, which stands right beside an address: ``请看https://…，谢谢``.
+_RUN = re.compile(r"[^\s\u2e80-\uffff]+")
 
 
 def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
     """The paragraphs, headings and list items that can be spoken, each on its own, without tables, code and addresses.
 
     A spoken answer ends at the first rule and leaves out words set as code. ``whole`` is for a message read from
-    beginning to end: it goes on after a rule, and says a short name set as code, for without it the sentence has a hole.
+    beginning to end and loses none of its words: it goes on after a rule, an HTML tag or a lone backtick, says a short name
+    set as code, and of an address leaves out no more than the address. A bare name like ``avibe.bot`` is a word there.
     """
     class HTMLScope(HTMLParser):
         """Track HTML across inline tokens/paragraphs without rendering it."""
@@ -138,21 +141,27 @@ def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
         def handle_startendtag(self, tag, attrs):
             pass
 
+    def is_address(word: str) -> bool:
+        candidate = word.strip(".,;:!?。！？，、()[]{}<>\"'")
+        if "://" in candidate or "@" in candidate or candidate.casefold().startswith(("//", "www.", "mailto:")):
+            return True
+        if whole and "/" not in candidate:
+            return False
+        try:
+            host = urlsplit("//" + candidate).hostname or ""
+        except ValueError:
+            host = ""
+        labels = host.split(".")
+        return (len(labels) > 1 and len(labels[-1]) >= 2 and labels[-1].isalpha()
+                and all(label and all(c.isalnum() or c == "-" for c in label) for label in labels))
+
     def without_addresses(value: str) -> str:
         # CommonMark recognizes angle-bracket autolinks, not bare addresses.
         # Filter only text leaves here; Markdown structure is already parsed.
+        if whole:
+            return _RUN.sub(lambda run: "" if is_address(run[0]) else run[0], value)
         for word in value.split():
-            candidate = word.strip(".,;:!?。！？，、()[]{}<>\"'")
-            address = "://" in candidate or "@" in candidate or candidate.casefold().startswith(("//", "www.", "mailto:"))
-            if not address:
-                try:
-                    host = urlsplit("//" + candidate).hostname or ""
-                except ValueError:
-                    host = ""
-                labels = host.split(".")
-                address = (len(labels) > 1 and len(labels[-1]) >= 2 and labels[-1].isalpha()
-                           and all(label and all(c.isalnum() or c == "-" for c in label) for label in labels))
-            if address:
+            if is_address(word):
                 value = value.replace(word, "")
         return value
 
@@ -170,16 +179,18 @@ def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
         elif token.nesting == -1:
             parents.pop()
         elif token.type == "html_block":
-            html.feed(token.content)
+            if not whole:
+                html.feed(token.content)
         elif token.type == "inline" and parents and all(parent in allowed for parent in parents):
             # CommonMark treats an indented continuation without a blank line as
             # prose. Withhold that ambiguous paragraph instead of speaking code.
-            ambiguous_indent = any(line.startswith("    ") for line in token.content.expandtabs(4).splitlines())
+            ambiguous_indent = not whole and any(line.startswith("    ") for line in token.content.expandtabs(4).splitlines())
             parts: list[str] = []
             autolink = False
             for child in token.children or []:
                 if child.type == "html_inline":
-                    html.feed(child.content)
+                    if not whole:
+                        html.feed(child.content)
                 elif child.type == "link_open":
                     autolink = child.markup == "autolink"
                 elif child.type == "link_close":
@@ -189,8 +200,8 @@ def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
                         # An unmatched backtick is a CommonMark text token. The
                         # remainder is withheld, including subsequent emphasis.
                         prefix, marker, _ = child.content.partition("`")
-                        parts.append(without_addresses(prefix))
-                        if marker:
+                        parts.append(without_addresses(child.content.replace("`", " ") if whole else prefix))
+                        if marker and not whole:
                             break
                     elif whole and child.type == "code_inline" and _SAYABLE_CODE.fullmatch(child.content) and "://" not in child.content:
                         parts.append(child.content)
