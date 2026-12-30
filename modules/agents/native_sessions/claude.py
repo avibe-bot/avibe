@@ -60,6 +60,7 @@ def completed_answer(session_id: str, route: dict) -> str | None:
 def _primary_answer(rows, anchor, session_id, cwd):
     parent, answer = None, None
     seen, opened, calls = set(), set(), set()
+    batch, batch_key, split = {}, None, False
     for raw in rows:
         row = json.loads(raw)
         uid, kind = row.get("uuid"), row.get("type")
@@ -72,12 +73,21 @@ def _primary_answer(rows, anchor, session_id, cwd):
             return None
         if not uid and kind not in ("user", "assistant", "attachment"):
             continue
-        if not uid or uid in seen or (parent and row.get("parentUuid") != parent):
+        if not uid or uid in seen:
+            return None
+        if parent and row.get("parentUuid") != parent and not split:
+            # Claude Code can write one assistant row per parallel call, then
+            # hang each result off its call instead of the preceding row.
+            if len(batch) < 2 or len(batch) != len(opened):
+                return None
+            split = True
+        if split and kind != "user":
             return None
         seen.add(uid)
         parent = uid
         # Bookkeeping links may omit location but cannot contradict the chain.
         if kind not in ("user", "assistant"):
+            batch.clear()
             if kind == "attachment" and "sessionId" not in row:
                 return None
             if row.get("sessionId", session_id) != session_id or row.get("cwd", cwd) != cwd:
@@ -96,12 +106,32 @@ def _primary_answer(rows, anchor, session_id, cwd):
         if not isinstance(parts, list) or not parts:
             return None
         if kind == "user":
+            if split:
+                source = row.get("parentUuid")
+                if (len(parts) != 1 or source not in batch or row.get("sourceToolAssistantUUID") != source
+                        or batch[source] != parts[0].get("tool_use_id")):
+                    return None
+                del batch[source]
+                split = bool(batch)
+            else:
+                batch.clear()
             for part in parts:
                 # A failed tool still returned. Only a later clean end_turn proves the answer.
                 if part["type"] != "tool_result" or not isinstance(part.get("is_error", False), bool):
                     return None
                 opened.remove(part["tool_use_id"])
             continue
+        # Only consecutive single calls from one identified response can
+        # form a batch. All other histories still require a linear chain.
+        key = (row.get("requestRef"), msg.get("id"))
+        if key != batch_key:
+            batch.clear()
+            batch_key = key
+        if (msg.get("stop_reason") == "tool_use" and len(parts) == 1 and parts[0]["type"] == "tool_use"
+                and all(isinstance(value, str) and value.strip() for value in (*key, uid, parts[0]["id"]))):
+            batch[uid] = parts[0]["id"]
+        else:
+            batch.clear()
         if msg.get("stop_reason") == "end_turn":
             if opened or len(parts) != 1 or parts[0]["type"] != "text":
                 return None
