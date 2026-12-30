@@ -355,7 +355,7 @@ async function newDeviceWalk() {
   await part('signed out from the list, and the passkey', async () => {
     // He signs it out in its detail: the sentence there says what coming back takes now.
     await known.locator('button:has-text("Safari · iPhone")').first().click();
-    seen.wayOutSentence = await known.evaluate(() => document.querySelector('[role="dialog"] p')?.textContent ?? null);
+    seen.wayOutSentence = await known.evaluate(() => [...document.querySelectorAll('[role="dialog"] p')].pop()?.textContent ?? null);
     await known.locator('[role="dialog"] button:has-text("退出这台设备")').click();
     await fresh.locator('[data-new-device="idle"]').waitFor({ timeout: 8000 });
     seen.signedOut = { devices: await names(known), newDevice: (await text(fresh, '[data-new-device]'))?.slice(0, 60) };
