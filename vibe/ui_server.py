@@ -126,6 +126,7 @@ from vibe.ui_workspace_routes import (
 )
 from vibe.ui_agents_bots_routes import register_agents_bots_routes
 from vibe.ui_asr_routes import register_asr_routes
+from vibe.ui_read_aloud_routes import register_read_aloud_routes
 from vibe.ui_chat_open_routes import register_chat_open_routes
 from vibe.ui_media_preview_routes import register_media_preview_routes
 from vibe.ui_backend_routes import register_backend_routes
@@ -432,6 +433,7 @@ register_backend_routes(app)
 register_agents_bots_routes(app)
 register_web_push_routes(app)
 register_asr_routes(app)
+register_read_aloud_routes(app)
 register_chat_open_routes(app)
 register_media_preview_routes(app)
 
@@ -8894,14 +8896,14 @@ def _voice_consent_user_key() -> str | None:
     return _web_push_user_key()
 
 
-def _voice_consent_for(user_key: str | None) -> str | None:
+def _voice_consent_for(user_key: str | None, about: str = "voice") -> str | None:
     """The account's answer, or ``None`` (not asked, or unreadable: never a yes)."""
     from core.voice_consent import get_voice_consent
 
     if user_key is None:
         return None
     try:
-        return get_voice_consent(user_key)
+        return get_voice_consent(user_key, about=about)
     except Exception:
         logger.warning("voice consent: could not read the stored answer", exc_info=True)
         return None

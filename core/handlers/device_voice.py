@@ -48,6 +48,19 @@ def _failure(controller, code: str, key: str) -> dict:
 
 def speech_prose(text: str) -> str:
     """Project complete plain prose without code, HTML or addresses."""
+    return " ".join(" ".join(prose_blocks(text)).split())
+
+
+#: A name or a command inside a sentence, short enough to be said; anything like a program is not.
+_SAYABLE_CODE = re.compile(r"[^{}<>$|\\=;@]{1,40}")
+
+
+def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
+    """The paragraphs, headings and list items that can be spoken, each on its own, without tables, code and addresses.
+
+    A spoken answer ends at the first rule and leaves out words set as code. ``whole`` is for a message read from
+    beginning to end: it goes on after a rule, and says a short name set as code, for without it the sentence has a hole.
+    """
     class HTMLScope(HTMLParser):
         """Track HTML across inline tokens/paragraphs without rendering it."""
 
@@ -95,7 +108,7 @@ def speech_prose(text: str) -> str:
     allowed = {"paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open",
                "list_item_open", "blockquote_open"}
     for token in MarkdownIt("commonmark").enable("table").parse(text):
-        if token.type == "hr":
+        if token.type == "hr" and not whole:
             break
         if token.nesting == 1:
             parents.append(token.type)
@@ -124,11 +137,13 @@ def speech_prose(text: str) -> str:
                         parts.append(without_addresses(prefix))
                         if marker:
                             break
+                    elif whole and child.type == "code_inline" and _SAYABLE_CODE.fullmatch(child.content) and "://" not in child.content:
+                        parts.append(child.content)
                     elif child.type in {"softbreak", "hardbreak", "code_inline", "image"}:
                         parts.append(" ")
             if not html.tags and not html.invalid and not ambiguous_indent:
                 prose.append("".join(parts))
-    return " ".join(" ".join(prose).split())
+    return prose
 
 
 def speech_projection(text: str) -> str:
@@ -229,11 +244,12 @@ def _wav(data: bytes, *, input_audio: bool) -> None:
         raise ValueError("invalid_audio") from exc
 
 
-async def cloud_audio(config, action: str, value: str, *, voice: str | None = None) -> dict:
+async def cloud_audio(config, action: str, value: str, *, voice: str | None = None, use: str | None = None) -> dict:
     """Host-only paired-instance proxy. No credentials or upstream bodies escape.
 
     ``voice`` is whose voice reads ``value`` aloud (``core.bots.bot_voice``); without one, or where the
-    configured model has no such voice, the cloud's configured voice speaks.
+    configured model has no such voice, the cloud's configured voice speaks. ``use`` says what the speech is for where
+    the cloud holds that to a share of the month's limit; one that does not know it ignores it.
     """
     from core.audio_asr import AudioAsrService
 
@@ -263,6 +279,7 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
     headers = {
         "X-Vibe-Instance-Id": runtime.instance_id,
         "X-Vibe-Device-Secret": runtime.device_secret,
+        **({"X-Avibe-Speech-Use": use} if use else {}),
     }
     until = time.monotonic() + 60
 
