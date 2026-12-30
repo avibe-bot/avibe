@@ -81,7 +81,7 @@ class _DamagedSource(_Source):
 
     @classmethod
     def load(cls):
-        with config_file_lock():
+        with config_file_lock(fresh=True):
             config, pending = local._config(), local._pending()
             cloud = config.remote_access.vibe_cloud
             if resolve_remote_access(config)[1].state != "needs_reentry" or not cloud.instance_id:
@@ -834,7 +834,7 @@ class RedirectClaims:
                 return view
         with config_file_lock():
             record = _journal_for(claim_id)
-            if record and ("binding_disposition" in record["personal_claim"]) == self.flow_type.constrained:
+            if record and not unanswered(record) and ("binding_disposition" in record["personal_claim"]) == self.flow_type.constrained:
                 code = 'issuer_replay_refused' if remote_access._issuer_replay_refused(record) else 'pairing_recovery_required'
                 return {"state": "error", "code": code}
             saved = _outcome(self.flow_type.constrained)

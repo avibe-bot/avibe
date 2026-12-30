@@ -95,12 +95,17 @@ def retire_every_binding(name, *, now):
 
     ``name`` stands for it, so that remote endpoints which no session accounts for are stopped too.
     """
-    with get_cached_sqlite_engine().connect() as conn:
-        filed = set(conn.scalars(select(sessions.c.binding).distinct()))
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        filed = {binding for column in (sessions.c.binding, links.c.binding, account_refs.c.cookie_binding)
+                 for binding in conn.scalars(select(column).distinct())}
         if device_channel_release.SHIPS_V1:
-            from storage import device_channel_registry as channel
+            from storage import browser_channel_lifecycle, device_channel_registry as channel
 
             filed |= set(conn.scalars(select(channel.links.c.binding).where(channel.links.c.revoked_at.is_(None)).distinct()))
+            if account := browser_channel_lifecycle.read(conn):
+                filed.add(account.scope[1])
+        device_proofs.end(conn, now)
     for binding in sorted(filed) + [name]:
         retire_binding(binding, now=now)
 

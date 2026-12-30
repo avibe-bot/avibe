@@ -63,12 +63,15 @@ def damaged(claim_peer, custody, monkeypatch):
             models.device_health_links, binding=before, subject="owner-id", linked_at=now, code_hash=None, cleanup_pending=None)))
     store = system.SystemSecretStore(allow_remote_access_sealing=True)
     store.put_and_commit({item.key: getattr(_cloud(), item.field) for item in system.REMOTE_FIELDS})
-    for envelope in (store.root / "remote.vibe_cloud").iterdir():
+    secret = system.require_remote_access(V2Config.load()).session_secret
+    envelopes = {path: path.read_bytes() for path in (store.root / "remote.vibe_cloud").iterdir()}
+    for envelope in envelopes:
         envelope.unlink()
     assert _state() == "needs_reentry"
     answer.sent.clear()
     return SimpleNamespace(peer=claim_peer, answer=answer, binding=before, installation=installation,
-                           settings=paths.get_config_path().read_bytes())
+                           settings=paths.get_config_path().read_bytes(), secret=secret,
+                           back=lambda: [path.write_bytes(content) for path, content in envelopes.items()] and None)
 
 
 def _row(table, **known):
@@ -150,20 +153,36 @@ def test_a_person_at_a_terminal_is_still_asked(damaged):
 
 
 def test_a_binding_that_can_be_opened_again_is_not_replaced(damaged, monkeypatch):
-    """The key file came back from a backup while he was signing in."""
+    """The key file came back from a backup while he was signing in, a moment after it was last looked at."""
     _grants(damaged.peer)
-    monkeypatch.setattr(remote_access, "_pairing_local_write_preflight", lambda: monkeypatch.setattr(
-        system, "_open_remote", lambda *a, **k: ({}, system.RemoteAccessCredentialStatus())) or system.invalidate_remote_access_cache())
+    monkeypatch.setattr(remote_access, "_pairing_local_write_preflight", damaged.back)
 
     assert _run()["code"] == "local_binding_changed" and not damaged.answer.sent
-    assert paths.get_config_path().read_bytes() == damaged.settings
+    assert paths.get_config_path().read_bytes() == damaged.settings and _state() == "ok"
+
+
+def test_a_key_file_that_comes_back_too_late_does_not_stop_the_new_binding(damaged, monkeypatch):
+    """The key is redeemed: avibe.bot has ended the old credentials, whether they can be opened again or not."""
+    _grants(damaged.peer)
+    redeem = remote_access._json_request
+    monkeypatch.setattr(remote_access, "_json_request", lambda *a, **k: (damaged.back(), system.invalidate_remote_access_cache()) and redeem(*a, **k))
+
+    assert _run()["state"] == "bound" and _state() == "ok"
+    assert system.require_remote_access(V2Config.load()).session_secret != damaged.secret
 
 
 def test_a_lost_answer_leaves_both_ways_open(damaged, monkeypatch):
     monkeypatch.setattr("storage.mobile_store.has_synced_health_data", lambda: False)
     _grants(damaged.peer)
     damaged.answer.body = OSError("cut off")
-    assert _run()["state"] == "error" and _state() == "needs_reentry"
+    claim = claims.sign_in_claims.start("zh")["claim_id"]
+    until = time.monotonic() + 10
+    while (ended := claims.sign_in_claims.state(claim))["state"] not in ("error", "bound"):
+        assert time.monotonic() < until
+        time.sleep(0.01)
+    assert ended["code"] == "fresh_claim_required" and _state() == "needs_reentry"
+    monkeypatch.setattr(claims, "sign_in_claims", claims.SignInClaims())
+    assert claims.sign_in_claims.state(claim)["code"] == "fresh_claim_required"  # After a restart too.
     assert paths.get_config_path().read_bytes() == damaged.settings
 
     overview = claims.rebind_claims.overview()
@@ -173,6 +192,29 @@ def test_a_lost_answer_leaves_both_ways_open(damaged, monkeypatch):
     damaged.answer.body = _response()
     _grants(damaged.peer)
     assert _run()["state"] == "bound" and _state() == "ok"
+
+
+def test_nothing_stays_filed_under_a_binding_without_sessions(damaged):
+    """All sign-ins had run out. What else was filed under the old name is retired all the same."""
+    from storage import browser_channel_lifecycle as lifecycle
+
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(models.remote_device_sessions.delete())
+        conn.execute(insert(models.remote_account_refs).values(_row(models.remote_account_refs, cookie_binding=damaged.binding)))
+        conn.execute(insert(models.remote_device_push_links).values(_row(models.remote_device_push_links, binding="c" * 64)))
+        lifecycle._write(conn, lifecycle.Transition("d" * 32, "on", ("inst_A", "e" * 64, "f" * 64)))
+        columns = conn.exec_driver_sql("SELECT name, type FROM pragma_table_info('remote_device_proofs') WHERE \"notnull\"").all()
+        conn.exec_driver_sql(f"INSERT INTO remote_device_proofs ({', '.join(name for name, _ in columns)}) VALUES ("
+                             + ", ".join("7" if kind == "INTEGER" else "'x'" for _, kind in columns) + ")")
+    _grants(damaged.peer)
+
+    assert _run()["state"] == "bound"
+
+    with get_cached_sqlite_engine().connect() as conn:
+        assert all(device_registry.binding_retired(conn, name) for name in (damaged.binding, "c" * 64, "e" * 64))
+        assert conn.scalar(select(models.remote_account_refs)) is None and conn.scalar(select(models.remote_device_push_links)) is None
+        assert conn.exec_driver_sql("SELECT count(*) FROM remote_device_proofs WHERE revoked_at IS NULL").scalar() == 0
+        assert lifecycle.read(conn).phase == "off"
 
 
 @pytest.mark.parametrize("settled", [True, False])
@@ -263,6 +305,7 @@ def test_who_left_the_page_finds_the_link_again(damaged, monkeypatch):
     until = time.monotonic() + 10
     while claims.sign_in_claims.state(started["claim_id"])["state"] != "declined":
         assert time.monotonic() < until
+        time.sleep(0.01)
     assert claims.rebind_claims.overview()["attempt"] is None and "user_url" not in claims.sign_in_claims.state(started["claim_id"])
     _untouched(damaged)
 
@@ -288,6 +331,7 @@ async def test_the_page_at_this_computer_starts_it_and_reads_how_it_ends(damaged
         until = time.monotonic() + 10
         while (ended := (await client.get(route + "/" + started.json()["claim_id"])).json())["state"] not in ("bound", "error", "declined"):
             assert time.monotonic() < until
+            time.sleep(0.01)
         assert ended["state"] == "bound" and ended["health_reconnect"] is True, ended
         assert (await client.get("/api/remote-access/rebind")).json()["binding_state"] == "bound"
     assert json.loads(paths.get_config_path().read_bytes())["remote_access"]["vibe_cloud"]["instance_id"] == "inst_A"

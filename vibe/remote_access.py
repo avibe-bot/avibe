@@ -6131,11 +6131,11 @@ def _check_pairing_home() -> None:
 
 
 @contextmanager
-def _pairing_persist_lock():
-    """Enter the existing config lock while preserving body exceptions."""
+def _pairing_persist_lock(*, fresh: bool = False):
+    """Enter the existing config lock while preserving body exceptions. ``fresh``: open the credentials anew for it."""
 
     _check_pairing_home()
-    lock = config_file_lock()
+    lock = config_file_lock(fresh=True) if fresh else config_file_lock()
     try:
         lock.__enter__()
     except Exception as exc:
@@ -6210,8 +6210,10 @@ def _pairing_identity_from_cloud(cloud: Any) -> dict[str, Any]:
 
 def _source_identity(cloud: Any) -> dict[str, Any]:
     """The binding that another one may replace. One whose credentials are gone is known by its references to them."""
-    if resolve_remote_access(cloud)[1].state != "needs_reentry":
-        return _pairing_identity_from_cloud(cloud)
+    return (_identity_by_reference if resolve_remote_access(cloud)[1].state == "needs_reentry" else _pairing_identity_from_cloud)(cloud)
+
+
+def _identity_by_reference(cloud: Any) -> dict[str, Any]:
     named = {field: f"{getattr(cloud, field + '_ref', None)}:{getattr(cloud, field + '_generation', None)}"
              for field in ("tunnel_token", "instance_secret", "session_secret")}
     return {
@@ -6637,7 +6639,7 @@ def _new_pairing_claim(
     config: V2Config, backend_url: str, device_name: str, *, pairing_key: str = "", damaged: bool = False,
 ) -> dict[str, Any]:
     cloud = config.remote_access.vibe_cloud
-    source_identity = _source_identity(cloud) if damaged else _pairing_identity_from_cloud(cloud)
+    source_identity = _identity_by_reference(cloud) if damaged else _pairing_identity_from_cloud(cloud)
     claim = {
         "schema_version": _PENDING_PAIRING_SCHEMA_VERSION,
         "operation_id": secrets.token_hex(16),
@@ -7093,7 +7095,7 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
     _run_pending_deferred_context_migration()
     _check_pairing_home()
     ensure_sqlite_state()
-    with _pairing_persist_lock():
+    with _pairing_persist_lock(fresh=damaged):
         config, identity, pending = local._config(), local._installation_id(), local._pending()
         if identity != installation or local.claim_revision(config, identity, pending) != revision:
             return {"ok": False, "error": "local_binding_changed"}
@@ -7363,9 +7365,12 @@ def _redeem_pairing_claim(
 
 
 def _identity_for(record: Mapping[str, Any], config: V2Config) -> dict[str, Any]:
-    """This computer's binding as the journal's own claim saw it."""
+    """This computer's binding as the journal's own claim saw it.
+
+    Credentials that can be opened again once the key is redeemed change nothing: avibe.bot has ended them.
+    """
     cloud = config.remote_access.vibe_cloud
-    return _source_identity(cloud) if record.get("source_damaged") else _pairing_identity_from_cloud(cloud)
+    return _identity_by_reference(cloud) if record.get("source_damaged") else _pairing_identity_from_cloud(cloud)
 
 
 def _persist_pairing_impl(
