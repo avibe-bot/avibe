@@ -44,6 +44,44 @@ jobs:
           uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" new/*.whl
       - name: Write while it loads
         run: LIMIT=${{ matrix.limit }} PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/write_while_loading.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" "${{ matrix.line }}"
+  serve-on:
+    name: ${{ matrix.old }} to the new one, ${{ matrix.line }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {old: "3.2.14", line: "5000"}
+          - {old: "3.2.14", line: fast}
+          - {old: "3.2.14", line: off600}
+          - {old: "3.3.0rc1", line: "1000"}
+          - {old: "3.3.0rc1", line: fast}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: The old version, and the wheel of avibe-bot/avibe#7189
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.old }}" = 3.2.14 ]; then
+            mkdir base; W=base/avibe_os-3.2.14-py3-none-any.whl
+            curl -fsSLo $W https://github.com/avibe-bot/avibe/releases/download/v3.2.14/avibe_os-3.2.14-py3-none-any.whl
+            echo "60baa8f7961ed1895dee3c61d48244918662c8c653eec2af8142f91c45881718  $W" | sha256sum -c -
+            uv venv -q --python 3.12 "$RUNNER_TEMP/v331"; uv pip install -q --python "$RUNNER_TEMP/v331/bin/python" $W
+          else halfb/wheel.sh v331; fi
+          gh run download 52778019825 -R "$GITHUB_REPOSITORY" -n vibe-wheel-linux -D ci
+          diag/first-starts/renumber.sh ci new
+          uv venv -q --python 3.12 "$RUNNER_TEMP/new"; uv pip install -q --python "$RUNNER_TEMP/new/bin/python" new/*.whl
+      - name: Somebody goes on writing
+        run: PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/new/bin/python" diag/first-starts/serve_on.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v331" "$RUNNER_TEMP/new" "${{ matrix.line }}"
   old-engine:
     if: false  # run 52775963114
     name: rc4 with the engine of ${{ matrix.engine }}, ${{ matrix.part }}
@@ -92,6 +130,7 @@ jobs:
           if [ "${{ matrix.part }}" = wire ]; then T="$W"; else T="tests/e2e $(printf -- '--ignore=%s ' $W)"; fi
           bash scripts/ci_loopback_only.sh python -m pytest -m e2e_model_hub $T -p no:cacheprovider -q -rfE --tb=line --basetemp="$RUNNER_TEMP/e2e"
   windows-app:
+    if: false  # run 52776799421
     name: Windows, the signed App of rc1, a rehearsal of row 17a
     runs-on: windows-latest
     timeout-minutes: 45
@@ -142,6 +181,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   windows-command:
+    if: false  # run 52776799421
     name: Windows, vibe upgrade from 3.2.14 (row 17b)
     runs-on: windows-latest
     timeout-minutes: 45

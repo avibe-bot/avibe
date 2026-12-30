@@ -19,8 +19,11 @@ try:
         try:
             if not page:
                 page.append(Window())  # noqa: F821
-                page[0].read(f"location.assign('/chat/{chat}')")
-                time.sleep(3)  # noqa: F821
+                for _ in range(8):  # The App's own first navigation may come after ours.
+                    page[0].read(f"location.pathname.startsWith('/chat/{chat}') || location.assign('/chat/{chat}')")
+                    time.sleep(3)  # noqa: F821
+                    if "CASE-M-N1" in (page[0].read("document.body.innerText") or ""):
+                        break
             page[0].picture(name)
             return " ".join((page[0].read("document.querySelector('main')?.innerText ?? document.body.innerText") or "").split())
         except (SystemExit, Exception) as error:  # noqa: BLE001

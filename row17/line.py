@@ -6,10 +6,13 @@ import time
 
 SLOW_HOSTS = ("dl.avibe.bot", "github.com", "githubusercontent.com")
 RATE, passed = [0], []  # bytes a second; 0 is as it comes
+OFF_UNTIL = [0.0]  # no net before this moment
 
 
 class Line(socketserver.BaseRequestHandler):
     def handle(self):
+        if time.monotonic() < OFF_UNTIL[0]:
+            return
         head = b""
         while b"\r\n\r\n" not in head:
             piece = self.request.recv(4096)
