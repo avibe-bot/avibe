@@ -998,7 +998,7 @@ describe('DevicesPage · an instance without binding again', () => {
     mount();
     await waitFor(() => expect(devicesApi.rebindOffered).toHaveBeenCalled());
     fireEvent.click(await screen.findByRole('button', { name: '开启远程访问' }));
-    expect(await screen.findByText(said('服务器上没有浏览器的话，在它的终端运行 vibe remote login。'))).toBeTruthy();
+    expect(await screen.findByText(said('服务器上没有浏览器的话，在它的终端运行 vibe remote rebind。'))).toBeTruthy();
   });
 
   it('lists no signed-out devices, even with sign-out receipts at hand: they are in 最近活动 only', async () => {

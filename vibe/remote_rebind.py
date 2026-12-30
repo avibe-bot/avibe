@@ -547,8 +547,15 @@ TEXT.update({
 })
 
 
+def words(key: str) -> str:
+    """While ``vibe remote login`` sleeps, the way on after a link is the command that everybody has."""
+    from vibe import remote_login_release
+
+    return TEXT[key] if remote_login_release.awake() else TEXT[key].replace(LOGIN, COMMAND)
+
+
 def _say(key: str, **values) -> None:
-    print(TEXT[key].format(**values))
+    print(words(key).format(**values))
 
 
 def _interactive() -> bool:
