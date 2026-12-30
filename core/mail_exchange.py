@@ -87,7 +87,9 @@ class Outcome(str, Enum):
     FILES_MISSING = "files_missing"
     FILES_FULL = "files_full"
     FILE_CHANGED = "file_changed"
+    FILE_IS_OURS = "file_is_ours"
     TAKES_NO_FILES = "takes_no_files"
+    NOT_UP = "not_up"
 
 
 @dataclass(frozen=True)

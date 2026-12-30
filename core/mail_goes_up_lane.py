@@ -32,7 +32,7 @@ _PAUSES, _LONG, _LONGEST = (5, 30, 120, 600), 600, 3600
 #: There is no room now, and nothing is wrong with the letter.
 FULL = frozenset({"account_full", "too_many_letters", "receiver_full", "store_full", "day_full"})
 #: Nothing that anybody waits for would change it.
-ENDS = frozenset({"no_mailbox", "takes_no_files", "files_too_large", "file_changed", "file_is_ours"})
+ENDS = frozenset({"no_mailbox", "takes_no_files", "file_changed", "file_is_ours"})
 #: What the page says of an answer of the store, and how long it rests at least.
 _WHY = {mail_store.Answer.TOO_SLOW: ("too_slow", _LONG), mail_store.Answer.NOT_NOW: ("store_refuses", 0), mail_store.Answer.NO_WAY: ("store_unknown", _LONGEST)}
 _dials = threading.BoundedSemaphore(2)
@@ -164,7 +164,7 @@ class GoesUp(Beside):
             self._forget(row.uid, under)
             return
         if row.said["until"] <= mail._now().isoformat():
-            self._end(scope, row, under, "given_up")
+            self._end(scope, row, under, "not_up")
             return
         relay, turn = self._line(hand)
         key_id = turn.snapshot.current.key_id
@@ -243,6 +243,9 @@ class GoesUp(Beside):
         if word in ENDS:
             self._end(scope, row, under, word, name=getattr(exc, "details", {}).get("name"))
             return
+        if word in ("files_too_large", "other_files"):  # Not by an honest hand: what the letter names was looked at before it was written.
+            self._end(scope, row, under, "failed")
+            return
         if word in FULL:
             why, wait = word, max(_LONG, getattr(exc, "retry_after", 0))
         elif word == "no_such_file":  # Deleted, or on a disk that is not there now. Nobody can tell.
@@ -293,7 +296,7 @@ class GoesUp(Beside):
             mine = work.c.kind == KIND, work.c.slot == row.uid, *(work.c[key] == value for key, value in scope.items())
             why = row.said.get("why") if row.state == "failed" else None
             if why and conn.scalar(select(letters.c.id).where(letters.c.id == row.uid)):  # For its page: which file it was.
-                conn.execute(work.update().where(*mine).values(due_at=None, payload_json=json.dumps(dict(why=why))))
+                conn.execute(work.update().where(*mine).values(due_at=None, payload_json=json.dumps(dict(why=why, gone=row.said["gone"]))))
             else:
                 conn.execute(work.delete().where(*mine))
 

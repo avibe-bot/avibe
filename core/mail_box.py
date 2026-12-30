@@ -425,7 +425,7 @@ _REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_re
             "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed",
             # Ordinary mail.
             "not_out", "not_offered", "declined", "undecided", "contact_blocked", "day_full", "address_full", "stopped", "stopped_still", "label_changed",
-            "file_changed", "file_is_ours", "takes_no_files", "files_full", "files_missing", "not_yours", "kind_refused", "too_many_avibes", "too_large_there", "file_refused_there"} | mail.SENDING_NOTES - {"complained"}
+            "file_changed", "file_is_ours", "takes_no_files", "files_full", "files_missing", "not_up", "not_yours", "kind_refused", "too_many_avibes", "too_large_there", "file_refused_there"} | mail.SENDING_NOTES - {"complained"}
 
 
 def _state(row, now):
