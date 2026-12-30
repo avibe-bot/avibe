@@ -183,6 +183,9 @@ def _notes_git_fixture(tmp_path, *, annotation, existing_body, tag="gh-v3.1.0rc1
         encoding="utf-8",
     )
     gh.chmod(0o755)
+    sleep = binaries / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep.chmod(0o755)
     env = {
         **os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
         "TAG": tag, "GITHUB_RUN_ID": "42", "GITHUB_REPOSITORY": "avibe-bot/avibe",

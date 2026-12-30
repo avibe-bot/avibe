@@ -1774,13 +1774,25 @@ def test_hosted_wire_gate_judges_a_pull_requests_engine_change_and_blocks_merge(
         git("-c", "user.name=CI Fixture", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
         return git("rev-parse", "HEAD")
 
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sleep_stub = bin_dir / "sleep"
+    sleep_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep_stub.chmod(0o755)
+
     def changed(base: str, head: str, event: str = "pull_request") -> tuple[int, str]:
         git("checkout", "-q", head)
         output = tmp_path / "output"
         output.write_text("")
         result = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", steps[detect]["run"]], cwd=repo,
-            env={**os.environ, "BASE_SHA": base, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)},
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "BASE_SHA": base,
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_OUTPUT": str(output),
+            },
             capture_output=True, text=True,
         )
         return result.returncode, output.read_text()
