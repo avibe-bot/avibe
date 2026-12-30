@@ -579,6 +579,7 @@ uv_tool_install() {
     # durable generation and activate its launcher only after uv exits
     # successfully, so an interrupted copy cannot damage the active install.
     local generation_root="$AVIBE_RUNTIME_HOME/runtime/install-generations/$(date +%s)-$$-${RANDOM}"
+    VIBE_CANDIDATE_BIN_PATH=""
     # 3.0.13 identifies uv-managed installs from the executable's /uv/tools/
     # path. Keep that released contract in every generation so the old binary
     # can hand the first upgrade to uv instead of falling through to pip.
@@ -2073,13 +2074,55 @@ uninstall_avibe() {
     return "$failed"
 }
 
+# Narrow, read-only check for whether this home already has a running service.
+# Runs only the Python interpreter inside the generation activated by this run,
+# only when this home's service.lock already exists, and fails closed so errors
+# never block installation or print internal details.
+avibe_service_is_running() {
+    if [ "${RESTART_AFTER_INSTALL:-}" = "1" ] || [ "${AVIBE_LAUNCHED:-}" = "1" ] || [ "${REMOTE_ACCESS_PAIRED:-}" = "1" ]; then
+        return 1
+    fi
+    local candidate="${VIBE_CANDIDATE_BIN_PATH:-}"
+    local launcher="${VIBE_TOOL_BIN_DIR:+$VIBE_TOOL_BIN_DIR/vibe}"
+    if [ -z "$launcher" ] || [ ! -x "$candidate" ] || [ ! -x "$launcher" ] || [ ! "$launcher" -ef "$candidate" ]; then
+        return 1
+    fi
+    if [ -z "${AVIBE_RUNTIME_HOME:-}" ] || [ ! -f "$AVIBE_RUNTIME_HOME/runtime/service.lock" ] || [ -L "$AVIBE_RUNTIME_HOME/runtime/service.lock" ]; then
+        return 1
+    fi
+    local gen_root="" gen_python=""
+    gen_root="$(dirname "$(dirname "$candidate")")"
+    if [ -x "$gen_root/uv/tools/avibe-os/bin/python" ]; then
+        gen_python="$gen_root/uv/tools/avibe-os/bin/python"
+    elif [ -x "$gen_root/uv/tools/avibe-os/bin/python3" ]; then
+        gen_python="$gen_root/uv/tools/avibe-os/bin/python3"
+    else
+        return 1
+    fi
+    (
+        cd "$AVIBE_RUNTIME_HOME" 2>/dev/null || exit 1
+        exec env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV \
+            AVIBE_HOME="$AVIBE_RUNTIME_HOME" \
+            "$gen_python" -I -B -c \
+            'import sys; from vibe.runtime import verified_service_running; sys.exit(0 if verified_service_running() else 1)'
+    ) >/dev/null 2>&1 </dev/null
+}
+
 # Print next steps
 print_next_steps() {
     local vibe_dir
     vibe_dir="$(dirname "${VIBE_BIN_PATH:-$HOME/.local/bin/vibe}")"
+    local service_running=0
+    if avibe_service_is_running; then
+        service_running=1
+    fi
 
     echo ""
     echo -e "${GREEN}Installation complete!${NC}"
+    if [ "$service_running" -eq 1 ]; then
+        echo ""
+        warn "Avibe is still running. Run 'vibe restart' to switch to the newly installed version; work in progress will be interrupted."
+    fi
     echo ""
     echo -e "${BLUE}Next steps:${NC}"
     if [ "${REMOTE_ACCESS_PAIRED:-}" = "1" ]; then

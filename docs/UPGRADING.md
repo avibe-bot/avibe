@@ -36,7 +36,9 @@ run the older build on purpose. Bare `vibe`, which systemd and launchd use, and
 the desktop app only warn, so a supervised service still comes up. While the
 running service is older than the last activation, `vibe status` includes a
 `generation_downgrade` object and `vibe doctor` warns; restart through the named
-launcher to run the new version.
+launcher to run the new version. Rerunning `install.sh` or `install.ps1`
+without `--restart` while Avibe is running updates the launcher without
+restarting the service and prompts you to run `vibe restart`.
 
 ## Upgrading a pip install to a higher Python version
 
