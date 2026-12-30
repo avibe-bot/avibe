@@ -662,7 +662,7 @@ vibe remote
 - 启动 Avibe Cloud 远程访问的引导式配置
 - 先解释远程访问的作用，再请求 pairing key
 - 引导用户打开 `https://avibe.bot`，创建 remote-access bot，领取个人域名，并复制一次性 pairing key
-- 配对后保存远程访问凭证，并启动安全 tunnel
+- 绑定后保存远程访问凭证，并启动安全 tunnel
 
 常用后续命令：
 

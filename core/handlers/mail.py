@@ -15,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.engine import Engine
 
 from config.v2_config import V2Config
-from core import mail, mail_box, mail_names
+from core import mail, mail_box, mail_goes_up, mail_names
 from core.mail import (
     MAX_HOPS,
     Address,
@@ -35,6 +35,9 @@ _UNQUEUED = frozenset({
     "too_large", "reply_name_closed", "unproven_answer", "unread_answer", "hop_limit", "rate_limited", "blocked", "key_changed",
     "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden", "too_many_waiting", "contact_blocked",
     "not_your_address",
+    # With files.
+    "too_many_files", "files_too_large", "no_such_file", "file_is_ours", "file_changed", "mentions", "ends_like_files", "no_room_for_files", "vault_too_old",
+    "takes_no_files", "program_to_stranger",
 })
 
 
@@ -149,14 +152,23 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(N
     return dict(ok=True, outcome=state, **fields, **(dict(answers=answer) if answer else {}), **(dict(attempted_at=attempted) if attempted else {}))
 
 
-def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lambda: (None, None), sends_as=None, *, queued_at=None, queue_budget=None):
+def _packed(store, config, args):
+    """The files of a letter, looked at and set down before the letter is written. None: it has none."""
+    files = getattr(args, "files", None)
+    return mail_goes_up.pack(store, config, files, args.message, getattr(args, "folder", None) or "") if files else (None, args.message, {})
+
+
+def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lambda: (None, None), sends_as=None, packed=None, *, queued_at=None, queue_budget=None):
     # Runs on the mail-send worker, including the read after the exchange commit.
     address = str(target)
     if exchange is None or (queued_at is not None and _monotonic() - queued_at >= queue_budget):
         return dict(ok=False, code="no_exchange", avibe=target.label, address=address.removesuffix(mail._SUFFIX))
-    uid = None
+    uid = parcel = None
+    beside: dict = {}
     try:
-        result = exchange.send(sid, target, "", body, reply_to=parent, topic=lambda: place()[0], sends_as=sends_as)
+        if packed:
+            parcel, body, beside = packed()
+        result = exchange.send(sid, target, "", body, reply_to=parent, topic=lambda: place()[0], sends_as=sends_as, **(dict(parcel=parcel) if parcel else {}))
     except (MailError, LookupError) as exc:
         reply = _error_response(exc)
         code = reply["code"]
@@ -173,12 +185,19 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lam
             reply["attempted_at"] = result.attempted_at
     address = address.removesuffix(mail._SUFFIX)
     fields = dict(address=address)
+    if parcel and not uid:
+        mail_goes_up.unpack(parcel.uid)  # No letter came of it.
+    elif parcel:
+        size = sum(source.size for source in parcel.sources)
+        fields.update(beside, files=len(parcel.sources), size=size, stay=size > mail_goes_up.COPIED)
     if uid:
         try:
             with store._connection(history=True) as conn:
                 bot = mail._sender(conn, sid)
                 receipt = mail.numbered(bot, False).where(mail.letters.c.id == uid)
                 number = conn.scalar(receipt.with_only_columns(mail.mail_numbers.c.number))
+                if parcel:
+                    fields["programs"] = mail_goes_up.programs(conn, uid, parcel.names)
         except (MailError, SQLAlchemyError):
             number = None
         if number is None:
@@ -191,10 +210,10 @@ def _send_numbered(exchange, store, sid, target, body, parent, answer, place=lam
         return dict(ok=False, code="wrong_answer", address=address, number=answer)
     elif code not in _UNQUEUED:
         code = "no_exchange"
-    if code not in ("accepted", "taken", "waiting", "asks", "not_confirmed", "unknown"):
+    if code not in ("accepted", "taken", "waiting", "files", "asks", "not_confirmed", "unknown"):
         if answer and code == "unread_answer":
             return dict(ok=False, code=code, address=address, number=answer)
-        for key in ("hops", "max_hops", "retry_after", "name", "names", "stranger", "limit"):
+        for key in ("hops", "max_hops", "retry_after", "name", "names", "stranger", "limit", "places", "left"):
             if key in reply:
                 fields[key] = reply[key]
         return dict(ok=False, code=code, avibe=target.label, **fields)
@@ -235,7 +254,8 @@ def _execute(
             if "." in label:
                 deliver = functools.partial(_send_ordinary, exchange, store, config, session_id, f"{name}@{label}", answer, args, _topic(store, session_id, begun))
                 return _submit(deliver, f"{name}@{label}", defer_remote, send_executor)
-            if getattr(args, "subject", None) or getattr(args, "files", None):
+            files = getattr(args, "files", None)
+            if getattr(args, "subject", None) or files and not (mail_goes_up.OPEN and all(isinstance(each, dict) for each in files)):
                 raise MailError("only_ordinary")
             target, parent, answer = _numbered(store, config, bot, name, label, answer)
         except MailError as exc:
@@ -245,7 +265,8 @@ def _execute(
             return {**_error_response(exc), "address": address, "avibe": address.partition("@")[2].removesuffix(mail._SUFFIX)}
         # Only a letter to an Avibe that is no friend gets a card. All others go their way without this, as whoever calls is known only here.
         place = functools.cache(functools.partial(contextvars.copy_context().run, _topic, store, session_id, begun))
-        deliver = functools.partial(_send_numbered, exchange, store, session_id, target, args.message, parent, answer, place, getattr(args, "sends_as", None))
+        packed = functools.partial(contextvars.copy_context().run, _packed, store, config, args) if files else None
+        deliver = functools.partial(_send_numbered, exchange, store, session_id, target, args.message, parent, answer, place, getattr(args, "sends_as", None), packed)
         return _submit(deliver, str(target), defer_remote, send_executor)
     if verb not in ("log", "purge"):
         raise MailError("invalid_arguments")

@@ -2121,3 +2121,26 @@ def test_a_letter_that_only_lacks_its_answer_waits_for_no_limit(homes, monkeypat
     assert homes.tick("Two", restart=True) == State.READY
     assert not homes.relay.rows and homes.tick("One") == State.READY and homes.outcome("One", sent.letter_id) == "taken"
     assert len(homes.received()) == 1
+
+
+def test_turn_manager_mail_lanes_keep_remote_access_and_custody_lazy():
+    """Importing the controller's mail lanes must not eagerly pull remote_access/api/custody into startup."""
+    import subprocess
+    import sys
+
+    probe = (
+        "import json, sys\n"
+        "from core.mail_exchange_work import ExchangeWork\n"
+        "from core.mail_fetch import LargeFiles\n"
+        "from core.mail_goes_up_lane import GoesUp\n"
+        "from core.mail_junk import JunkJudge\n"
+        "from core.mail_notice import MailNoticeHandler\n"
+        "from core.mail_sending_lane import OutgoingMail\n"
+        "forbidden = ['vibe.remote_access', 'vibe.api', 'core.mail_relay', 'core.mail_store', 'vibe.mail_custody']\n"
+        "loaded = [name for name in forbidden if name in sys.modules]\n"
+        "print(json.dumps(loaded))\n"
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    proc = subprocess.run([sys.executable, "-c", probe], cwd=repo_root, capture_output=True, text=True, check=True)
+    assert json.loads(proc.stdout) == []
+

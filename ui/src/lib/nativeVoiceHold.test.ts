@@ -633,4 +633,23 @@ describe('the hold surfaces the iOS App follows', () => {
     expect(named().at(-1)).toEqual({ surfaces: [] });
     expect(listeners).toHaveLength(0);
   });
+
+  it('re-measures hold surfaces when returning from background so a previously closed surface is followed again', async () => {
+    let open = false;
+    const element = box(0, 700, 390, 60);
+    registerHoldSurface('composer', surface(null, { element: () => (open ? element : null) }));
+    await settle();
+    expect(holdMissReason('composer', 100, 720)).toBe('closed');
+
+    // Page goes to background, surface becomes ready while away, then returns to foreground.
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    visibility.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    open = true;
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await settle();
+    expect(holdMissReason('composer', 100, 720)).toBeUndefined();
+    visibility.mockRestore();
+  });
 });

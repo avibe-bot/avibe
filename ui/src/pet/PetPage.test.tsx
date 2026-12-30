@@ -1638,7 +1638,7 @@ describe('desktop mini v2 interaction contract', () => {
     });
   });
 
-  it('uses macOS Desktop native voice capture in Desktop Mini even without navigator.mediaDevices', async () => {
+  it('uses macOS Desktop native voice capture in Desktop Mini even without navigator.locks or navigator.mediaDevices', async () => {
     const captures: Array<{
       input: { nativeCapture?: unknown; onPreview: (text: string) => void };
       ready: Deferred<void>;
@@ -1664,6 +1664,7 @@ describe('desktop mini v2 interaction contract', () => {
     try {
       await withVoiceEnv(() => true, Dictation, async () => {
         Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+        Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
         mainSession('S');
         render(<PetPage />);
         tapHotkey();
