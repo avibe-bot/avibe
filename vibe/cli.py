@@ -14981,9 +14981,9 @@ def cmd_remote_login(args):
 
 def cmd_remote_setup(args):
     """Bare `vibe remote`: the guided pairing. Awake, it finishes a saved pairing and otherwise signs in."""
-    from vibe import remote_access, remote_login_release
+    from vibe import remote_access, remote_login, remote_login_release
 
-    if remote_login_release.awake() and not remote_access.pending_pairing_record_exists():
+    if remote_login_release.awake() and (not remote_access.pending_pairing_record_exists() or remote_login.state() == "unanswered"):
         return cmd_remote_login(args)
     return _run_remote_pair(args, guided=True)
 

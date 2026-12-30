@@ -1,4 +1,4 @@
-"""AUTH-SETUP-963 in a file of its own: its subject is a process that outlives the command that started it,
+"""AUTH-SETUP-963 and 964 in a file of their own: their subject is a process that outlives the command that started it,
 and ``test_auth_setup_scenarios.py`` forbids every real process. Nothing here reaches a network, a native
 credential store or a service: see ``tests/helpers/remote_login_child.py``."""
 import json
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -16,15 +17,17 @@ from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import messages
 from tests.test_pairing_recovery import pairing_host as pairing_host
+from vibe import remote_access, remote_login
 from vibe.launcher_path import CURRENT_VIBE_EXECUTABLE_ENV
 from vibe.ui_server import app
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the stand-in launcher is a POSIX script; the command is covered in test_remote_login_agent")
-def test_an_agent_outside_avibe_binds_a_server_for_the_account_it_named(pairing_host, tmp_path_factory):
-    """AUTH-SETUP-963: an Agent in a server's shell -> a link at once -> the waiting process -> a stranger's sign-in
-    declined -> the named account bound -> the owner told of it when he first opens his main chat. Commands and the
-    waiting half are processes of their own, and nothing but files and exit codes passes between them."""
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="the stand-in launcher is a POSIX script; the command is covered in test_remote_login_agent")
+
+
+@pytest.fixture
+def server(pairing_host, tmp_path_factory):
+    """A computer whose ``vibe`` runs as processes of its own, and what somebody at avibe.bot does meanwhile."""
     stage, repo = tmp_path_factory.mktemp("server"), Path(__file__).resolve().parents[3]
     launcher = stage / "vibe"
     launcher.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(repo)!r})\n"
@@ -44,6 +47,14 @@ def test_an_agent_outside_avibe_binds_a_server_for_the_account_it_named(pairing_
     def bound():
         return V2Config.load().remote_access.vibe_cloud.instance_id
 
+    return SimpleNamespace(stage=stage, vibe=vibe, confirm=confirm, bound=bound)
+
+
+def test_an_agent_outside_avibe_binds_a_server_for_the_account_it_named(server):
+    """AUTH-SETUP-963: an Agent in a server's shell -> a link at once -> the waiting process -> a stranger's sign-in
+    declined -> the named account bound -> the owner told of it when he first opens his main chat. Commands and the
+    waiting half are processes of their own, and nothing but files and exit codes passes between them."""
+    stage, vibe, confirm, bound = server.stage, server.vibe, server.confirm, server.bound
     named = ("login", "--account", "Actual@fixture.test")
 
     # Inside Avibe there is no such road, and avibe.bot hears nothing of it.
@@ -72,3 +83,28 @@ def test_an_agent_outside_avibe_binds_a_server_for_the_account_it_named(pairing_
                 if (number or "").startswith("binding:")]
     assert len(told) == 1 and "actual@fixture.test" in told[0] and "https://fixture.avibe.bot" in told[0]
     assert "stranger" not in "".join(path.read_text() for path in paths.get_state_dir().glob("*.json"))
+
+
+def test_a_server_goes_into_an_organisation_although_the_first_answer_is_lost(server):
+    """AUTH-SETUP-964: he chooses his organisation at avibe.bot -> the ordinary key is redeemed and its answer lost ->
+    the Agent is told to have him confirm once more -> a new link takes the place of the record -> bound, and the
+    result says where it belongs."""
+    stage, vibe = server.stage, server.vibe
+    named = ("login", "--account", "owner@fixture.test")
+    (stage / "organization").write_text("Example Studio")
+    (stage / "lose-answer").touch()
+
+    assert vibe(*named)[0] == 0
+    server.confirm("owner-id", "owner@fixture.test")
+    code, _, said = vibe("login", "--wait")
+    assert code == 1 and "confirm once more" in said and not server.bound() and not (stage / "started").exists()
+    # A state in which nobody but a new link or key helps, told apart from an attempt that can be continued.
+    assert remote_login.state() == "unanswered"
+
+    assert vibe(*named)[0] == 0
+    code, said, _ = vibe("login", "--wait")
+    assert code == 0 and "belongs to the organization Example Studio" in said and "open https://fixture.avibe.bot" in said
+    assert server.bound() == "inst_A" and remote_login.state() == "bound" and not remote_access.pending_pairing_record_exists()
+    # Two keys, each sent once, as one from the Console would be: without a request id.
+    sent = [json.loads(line) for line in (stage / "paired.jsonl").read_text().splitlines()]
+    assert len(sent) == 2 and not any("redeem_request_id" in fields for fields in sent)

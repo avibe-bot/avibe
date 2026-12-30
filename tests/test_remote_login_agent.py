@@ -248,6 +248,18 @@ def test_a_clock_that_is_set_while_the_link_waits_does_not_hide_it(pairing_host)
         assert agent.waiting()["id"] == "x" and agent.end_waiting(seconds=0) is False and agent._read()["state"] == "withdrawn"
 
 
+@pytest.mark.parametrize("state", ["asking", "waiting", "withdrawn", "starting"])
+def test_without_a_start_token_a_link_is_believed_only_as_long_as_one_can_take(pairing_host, monkeypatch, state):
+    """No token now and none then are not the same process: another program may have the number, and `stop` waited for it."""
+    monkeypatch.setattr(runtime, "process_start_token", lambda _pid: None)
+    agent._write(state=state, id="x", account=OWNER, url=LINK, expires_at="2999-01-01T00:00:00Z", **agent._me())
+    assert agent.end_waiting(seconds=0) is False
+
+    later = agent.time.time() + agent._AT_MOST
+    monkeypatch.setattr(agent.time, "time", lambda: later + 1)
+    assert agent.waiting() is None and agent.end_waiting(seconds=0) is None
+
+
 @pytest.mark.parametrize("left", ["nothing", "another program with its number", "no birth"])
 @pytest.mark.parametrize("state", ["waiting", "withdrawn", "starting"])
 def test_a_link_whose_process_died_is_said_to_be_lost(claim_peer, monkeypatch, capsys, left, state):

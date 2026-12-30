@@ -102,6 +102,18 @@ class _BoundSource(_Source):
         return ConstrainedClaimsClient(self.backend, self.instance, self.secret)
 
 
+def unanswered(record) -> bool:
+    """An ordinary key was sent and its answer never came. It cannot be sent again; a new link or key takes its place."""
+    return bool(record and record["phase"] == "prepared" and not record.get("redeem_request") and not record.get("desktop_enrollment"))
+
+
+def login_may_replace() -> bool:
+    """This computer is unbound but for such a record: the one unfinished state in which a new link loses nothing."""
+    with config_file_lock():
+        cloud, pending = local._config().remote_access.vibe_cloud, local._pending()
+        return unanswered(pending) and not any((cloud.instance_id, cloud.client_id, cloud.has_any_credential()))
+
+
 def _recover_before_start(on_bound, home):
     """Return the *exact* still-prepared record an explicit new claim may supersede."""
     with _claim_config_lock(home):
@@ -123,7 +135,7 @@ def _recover_before_start(on_bound, home):
         if phase == "prepared":
             if pending.get("desktop_enrollment"):
                 raise ClaimError("local_instance_conflict")
-            if not pending.get("redeem_request"):
+            if unanswered(pending):
                 return pending
             if not pending.get("personal_claim"):
                 raise ClaimError("local_instance_conflict")
@@ -424,7 +436,9 @@ class _Flow:
                             approved = _names(self.expected_account, result)
                             mismatch = not approved
                         else:
-                            approved = self.mode == "link" and self.confirm is not None and self.confirm(result.email, result.hostname) is True
+                            approved = self.mode in ("link", "login") and self.confirm is not None and self.confirm(
+                                result.email, result.hostname, **({"organization": result.organization} if result.organization else {}),
+                                **({"shared": True} if result.shared else {})) is True
                         if not approved:
                             self.cancelled = True
                             continue
@@ -465,12 +479,15 @@ class _Flow:
                             installation=source.installation, subject=grant.subject, claim_id=ticket.id,
                             instance_id=result.instance_id, hostname=grant.hostname,
                             **({"binding_disposition": result.binding_disposition} if self.constrained else {}),
+                            **({"plain": True} if result.plain else {}),
                         )
                         self._check_home()
                         if not paired.get("ok"):
                             if paired.get("error") in ("local_binding_changed", "pairing_superseded_after_redeem"):
                                 raise ClaimError("local_binding_changed")
-                            raise ClaimError("pairing_recovery_required" if _journal_for(ticket.id, self._home) else "fresh_claim_required")
+                            left = _journal_for(ticket.id, self._home)
+                            # Without a saved request there is nothing to continue: only a new link, which may replace it.
+                            raise ClaimError("pairing_recovery_required" if left and not unanswered(left) else "fresh_claim_required")
                         if self.mode == "desktop":
                             # Private only: retain the actual redeemed target, not just the
                             # hostname in the public flow view or a later catalog row.
@@ -478,6 +495,7 @@ class _Flow:
                         if self.on_bound:
                             self.on_bound()
                         self.update("bound", account={"email": grant.email}, hostname=grant.hostname,
+                                    **({"organization": grant.organization} if grant.organization else {}),
                                     **({"binding_disposition": paired["binding_disposition"]} if self.constrained else {}))
                         return
                 delay = max(ticket.interval, result.delay)
@@ -549,7 +567,7 @@ def recover_pairing(claim_id: str) -> dict:
     """Retry only the existing guarded pairing request, not the one-shot claim acceptance."""
     with MigrationFileLock(paths.get_state_dir() / "personal-claim.lock", timeout_seconds=0):
         record = _journal_for(claim_id)
-        if not record or "binding_disposition" in record["personal_claim"]:
+        if not record or "binding_disposition" in record["personal_claim"] or unanswered(record):
             raise ClaimError("fresh_claim_required")
         if record["phase"] == "prepared":
             result = remote_access._retry_installation_pairing(record)
@@ -568,6 +586,13 @@ def _names(named: str, grant: Grant) -> bool:
     return hmac.compare_digest(named.translate(fold).encode(), grant.email.translate(fold).encode())
 
 
+def _link_mode() -> str:
+    """A link from a command that can also redeem an ordinary key. Asleep nobody says so: an older avibe.bot refuses the word."""
+    from vibe import remote_login_release
+
+    return "login" if remote_login_release.awake() else "link"
+
+
 def link_claim(*, begin: Callable[[], None], show_link: Callable[[str], None], expected_account: str,
                admit: Callable[[str, Grant], bool], locale="en") -> _Flow:
     """A link claim whose account was named beforehand; its caller runs it, and may cancel it from another thread.
@@ -576,7 +601,7 @@ def link_claim(*, begin: Callable[[], None], show_link: Callable[[str], None], e
     """
     if not text(expected_account, 254) or not callable(begin) or not callable(show_link) or not callable(admit):
         raise ClaimError("link_confirmation_required")
-    return _Flow("link", locale, expected_account=expected_account, admit=admit, begin=begin, show=show_link)
+    return _Flow(_link_mode(), locale, expected_account=expected_account, admit=admit, begin=begin, show=show_link)
 
 
 def binding_from(claim_id: str) -> bool | None:
@@ -592,12 +617,12 @@ def binding_from(claim_id: str) -> bool | None:
 
 
 def run_link(*, show_link: Callable[[str], None], expected_subject: str | None = None,
-             confirm: Callable[[str, str], bool] | None = None, locale="en") -> dict:
+             confirm: Callable[..., bool] | None = None, locale="en") -> dict:
     """Supply either a predeclared stable subject or a trusted interactive confirmation adapter."""
     if ((expected_subject is None) == (confirm is None) or expected_subject is not None and not text(expected_subject, 200)
             or confirm is not None and not callable(confirm) or not callable(show_link)):
         return {"state": "error", "code": "link_confirmation_required"}
-    return _Flow("link", locale, expected=expected_subject, confirm=confirm, show=show_link).run()
+    return _Flow(_link_mode(), locale, expected=expected_subject, confirm=confirm, show=show_link).run()
 
 
 @dataclass(frozen=True, repr=False)

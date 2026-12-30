@@ -33,6 +33,10 @@ TEXT = {
         "A person runs this in a terminal on this computer; an SSH session works:\n" + COMMAND
     ),
     "link_ended": "An earlier link that was still waiting has been ended.",
+    "unanswered": (
+        "An earlier attempt was cut off before the answer of avibe.bot arrived. This computer\n"
+        "is not bound. A new link takes its place."
+    ),
     "elsewhere": (
         "This command cannot bind the computer as it stands, and changed nothing. To see\n"
         "what can be done, or to finish what was started:\n"
@@ -45,6 +49,7 @@ TEXT = {
         "  vibe start"
     ),
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
+    "belongs": "This Avibe belongs to the organization {organization}.",
     "tunnel_not_running": (
         "The tunnel is not running yet, so the address does not open. Start it with:\n"
         "  vibe remote start"
@@ -54,18 +59,26 @@ TEXT = {
 }
 
 
+def state() -> str:
+    """As ``read_state`` says it, but for the one unfinished attempt that a new link may replace: "unanswered"."""
+    from vibe import personal_claims
+
+    now = remote_rebind.read_state()[0]
+    return "unanswered" if now == "pairing_recovery_required" and personal_claims.login_may_replace() else now
+
+
 def standing() -> int | None:
-    """Say how a computer stands that this command does not bind, and the exit code; None for an unbound one."""
+    """Say how a computer stands that this command does not bind, and the exit code; None for one it can bind."""
     from vibe import cli, remote_access
 
-    state, tunnel, reason = remote_rebind.read_state()
-    if state == "unpaired":
+    if state() in ("unpaired", "unanswered"):
         return None
-    if state == "bound":
+    now, tunnel, reason = remote_rebind.read_state()
+    if now == "bound":
         cli._print_remote_already_configured(remote_access.status())
         return 0
     # An unfinished attempt, a refused or a damaged binding: what is done about it can delete, so it is not done here.
-    remote_rebind._print_state(state, tunnel, remote_rebind._context(), reason)
+    remote_rebind._print_state(now, tunnel, remote_rebind._context(), reason)
     print()
     print(TEXT["elsewhere"])
     return 1
@@ -96,6 +109,8 @@ def run() -> int:
     if ended:
         print(TEXT["link_ended"])
         print()
+    if state() == "unanswered":
+        print(TEXT["unanswered"])
     return remote_rebind._link(remote_rebind._context(), after_reset=False, may_offer_reset=False, finish=_finish)
 
 
@@ -128,8 +143,11 @@ def _finish(host: str, email: str) -> int:
     return say_standing(host, email, started=start_avibe())
 
 
-def say_standing(host: str, email: str, *, started: bool) -> int:
+def say_standing(host: str, email: str, *, started: bool, organization: str = "") -> int:
     from vibe import cli
+
+    if organization:  # For an Agent, which was not asked. A person has read it in the question.
+        print(TEXT["belongs"].format(organization=organization))
 
     if not started:
         print(TEXT["start_failed"], file=sys.stderr)

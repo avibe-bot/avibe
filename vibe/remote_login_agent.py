@@ -129,23 +129,29 @@ def _read() -> dict:
 
 #: What the waiting half writes while it runs: a link is being asked for, waits, was withdrawn, or Avibe is being started.
 _RUNS = ("asking", "waiting", "withdrawn", "starting")
+#: Longer than one link and the start after it can take, in seconds.
+_AT_MOST = 20 * 60
 
 
 def _me() -> dict:
     from vibe import runtime
 
-    return {"pid": os.getpid(), "born": runtime.process_start_token(os.getpid())}
+    return {"pid": os.getpid(), "born": runtime.process_start_token(os.getpid()), "until": time.time() + _AT_MOST}
 
 
 def _lives(saved: dict) -> bool:
     """Whether the waiting half still runs. Its number alone does not tell: another program may have it by now.
-    Nor does the time it started: a server sets its clock while the link waits."""
+    Nor does the time it started: a server sets its clock while the link waits. Where the system gives no
+    token there is nothing to compare, and the record is believed only as long as a link can take."""
     from vibe import runtime
 
     pid = saved.get("pid")
     if saved.get("state") not in _RUNS or type(pid) is not int or not runtime.pid_alive(pid):
         return False
-    return runtime.process_start_token(pid) == saved.get("born")
+    if (born := saved.get("born")) is None:
+        until = saved.get("until")
+        return isinstance(until, (int, float)) and time.time() < until
+    return runtime.process_start_token(pid) == born
 
 
 def waiting() -> dict | None:
@@ -229,8 +235,8 @@ def _say_waiting(saved: dict, wanted: str) -> int:
 
 def _standing() -> int | None:
     """What an Agent is told of a computer that is not free to be bound; None for one that is."""
-    state = remote_rebind.read_state()[0]
-    if state == "unpaired":
+    state = remote_login.state()
+    if state in ("unpaired", "unanswered"):
         return None
     if state == "bound":
         print(TEXT["already_bound"].format(url=remote_rebind._context().url))
@@ -353,7 +359,7 @@ def _carry(wanted: str, announce: Callable[[dict], None], *, tick: float = 1) ->
     started = remote_login.start_avibe(open_browser=False)
     if started:
         binding_notice.deliver_now()
-    _write(state="bound", id=mine, claim=claim_id, host=host, email=email, started=started)
+    _write(state="bound", id=mine, claim=claim_id, host=host, email=email, started=started, organization=view.get("organization") or "")
     return 0 if started else 1
 
 
@@ -376,12 +382,14 @@ def wait() -> int:
                 continue
             if _read() != saved:
                 continue
-            if remote_rebind.read_state()[0] == "unpaired":
+            if remote_login.state() == "unpaired":
                 return _refuse("lost")
         break
     if state == ENDED:
         return _say_end(saved, str(saved.get("account") or "<email>"))
-    now = remote_rebind.read_state()[0]
+    now = remote_login.state()
+    if now == "unanswered":
+        return _say_end({"code": "fresh_claim_required"}, str(saved.get("account") or "<email>"))
     if now == "unpaired":
         return _refuse("nothing_waits")
     try:
@@ -389,19 +397,20 @@ def wait() -> int:
     except Exception:
         ours = None  # The binding's secret cannot be read just now.
     if ours:
-        return remote_login.say_standing(saved["host"], saved["email"], started=bool(saved.get("started")))
+        return remote_login.say_standing(saved["host"], saved["email"], started=bool(saved.get("started")),
+                                         organization=str(saved.get("organization") or ""))
     return _standing() or 0
 
 
 def cancel() -> int:
     if _inside_avibe():
         return _refuse("inside")
-    ended, now = end_waiting(), remote_rebind.read_state()[0]
-    if ended is False and now == "unpaired":
+    ended, now = end_waiting(), remote_login.state()
+    if ended is False and now in ("unpaired", "unanswered"):
         return _refuse("not_ended")
     if now == "bound" and ended is not None:
         return _refuse("too_late")
-    if now != "unpaired":
+    if now not in ("unpaired", "unanswered"):
         return _standing() or 0
     if not ended:
         return _refuse("nothing_waits")
