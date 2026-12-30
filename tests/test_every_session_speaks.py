@@ -216,6 +216,39 @@ async def test_a_comment_on_its_show_page_is_answered_on_the_page_and_in_its_cha
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('where', ['its chat', 'a partner'])
+async def test_who_may_read_an_ordinary_chat_reads_what_began_its_turns(chat, where):
+    """What a partner was woken with is between it and who manages it. A chat a team shares shows each of them all of it, as it
+    did while its answers were final messages: the comment one of them wrote, and what a Task or another Session sent."""
+    from storage import messages_service
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+    from vibe.ui_server import _workbench_payload_for_delivery
+
+    engine, owner, wakes, sid = chat
+    sid = sid if where == 'its chat' else 'ses_main'
+    for kind in ('annotation', 'harness'):
+        with engine.begin() as conn:
+            wake = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=sid, state='queued', priority='p1', dispatch_text='Quagga', snapshot=store.message_snapshot(
+                scope_id=None, session_id=sid, platform='avibe', author='harness', source='harness', message_type=kind, text=f'Quagga {kind}'))
+        tid = await begin(engine, wake, f'turn_{kind}')
+        with engine.connect() as conn:
+            assert turn_speech.marked(conn, tid)
+        assert end(engine, tid, text='')
+    whole = ['Quagga annotation', 'Quagga harness']
+    for role in ('owner', 'editor', 'viewer'):
+        reader = instance_owner_context() if role == 'owner' else AuthorizationContext(instance_role=role, is_remote=True, subject='v1')
+        sees = whole if role == 'owner' or where == 'its chat' else ['', '']
+        with engine.connect() as conn:
+            page = messages_service.list_session_messages(conn, session_id=sid, authorization_context=reader)['messages']
+            found = messages_service.find_in_session(conn, session_id=sid, query='Quagga', authorization_context=reader)['total']
+        assert ([row['text'] for row in page], found) == (sees, len([each for each in sees if each])), role
+        for text, row in zip(whole, page, strict=True):
+            frame = json.dumps({'type': 'message.new', 'data': {**row, 'text': text}})
+            seen = _workbench_payload_for_delivery(reader, 'message.new', frame)
+            assert json.loads(seen)['data']['text'] == (text if sees == whole else ''), role
+
+
+@pytest.mark.asyncio
 async def test_there_it_changes_a_message_and_puts_an_emoji_by_its_own_id_too(chat, monkeypatch):
     """The command line and the service take both of its names. A partner's full id stays a letter to itself."""
     from tests.test_room_revisions import _call

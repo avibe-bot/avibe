@@ -25,6 +25,7 @@ from sqlalchemy.exc import DatabaseError
 
 from config.json_time import utc_now_iso_z
 from storage.agent_session_rows import (
+    BOT_SESSION_ID_PREFIX,
     INBOX_SESSION_VISIBILITIES,
     WORKSPACE_NOTICE_SESSION_ID,
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
@@ -451,14 +452,17 @@ def _attach_harness_provenance(
 
 
 def _marked_trigger(rows):
+    """What a partner was woken with is between it and who manages it. An ordinary chat shows everybody who may read it all of it."""
     # Probe the durable acceptance, not today's switch. A merged Delivery and
     # a steer both resolve through ix_message_deliveries_message. In a topic every
     # Turn speaks so, and a mark stands there on its own.
+    from storage.rooms import MAIN_CHATS_SQL
+
     d, t = message_deliveries, session_turns
-    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), select(1).select_from(
-        d.join(t, t.c.id == d.c.turn_id)
-    ).where(d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1
-            ).correlate(rows).exists()))
+    return and_(rows.c.type.in_((HARNESS_TYPE, 'annotation')), or_(rows.c.session_id.like('top%'), and_(
+        rows.c.session_id.op('GLOB')(BOT_SESSION_ID_PREFIX + '*'), rows.c.session_id.op('IN')(literal_column(f'({MAIN_CHATS_SQL})')),
+        select(1).select_from(d.join(t, t.c.id == d.c.turn_id)).where(
+            d.c.message_id == rows.c.id, func.json_extract(t.c.terminal_evidence_json, '$.speaks_by_send') == 1).correlate(rows).exists())))
 
 
 def _search_visibility(rows, context):
