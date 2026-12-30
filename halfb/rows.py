@@ -890,6 +890,8 @@ def restarts(s, way):
             down = [t for t, ok in self.seen if not ok]
             return round(max(down) - min(down), 1) if down else 0.0
 
+    tape.THERE[0] = lambda word: any(word in t.split() for t in told())
+
     def runs(pid):
         return Path(f"/proc/{pid}").exists()
 
@@ -1034,6 +1036,8 @@ def restarts(s, way):
     L = looks(s, room)
     seen = json.dumps([L["page"], L["activity"], L["details"], L["inbox"]], ensure_ascii=False)
     must(not SLIP.search(seen) and not [w for w in (*SECRET, "nobody reads the final message") if w in seen], "no slip, no line of the machinery and no raw error is shown")
+    for word, words in tape.CUTS:
+        print("CUT", word, words, flush=True)
     for row in table:
         print("TABLE", " | ".join(str(x) for x in row), flush=True)
 

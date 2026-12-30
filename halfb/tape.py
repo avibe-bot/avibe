@@ -50,6 +50,8 @@ def _posted(handler):
 rp.Handler.note, rp.Handler.do_POST = _noted, _posted
 rp.CASE = re.compile(rp.CASE.pattern[:-1] + "|TWEEN-ZH|TWEEN-EN|SEND-ARGS|SEND-DONE|TOOLS|M-[A-Z0-9]+|W-[A-Z0-9]+)")
 MUTED, ENDS = set(), ["{}"]  # W-MUTE…: these end once with words nobody reads; ENDS: the last text where nothing is owed
+CUT = re.compile(r"cut off; no result recorded|interrupted|did not finish|was stopped", re.I)
+CUTS, THERE = [], [lambda word: False]  # what it was told of a send that was cut off; whether the words stand on the page (rows.py)
 COUNTED = []  # how often each CASE-W-… stood in the memory, request by request
 SCRIPT = {}  # CASE-M-…: what the model answers after so many results: ("call", command) or ("text", words); written by rows.py
 rp.time = types.SimpleNamespace(sleep=lambda _: time.sleep(PACE[0]), strftime=time.strftime)
@@ -65,6 +67,18 @@ def answers_all(items):
     a command of half a minute first. What stands twice in its memory was delivered twice: SEEN keeps the count."""
     calls = " ".join(json.dumps(x.get("arguments") or "") for x in items if x.get("type") == "function_call")
     met, count = {}, {}
+    said = {x.get("call_id"): x.get("arguments") or "" for x in items if x.get("type") == "function_call"}
+    lost = []  # sends whose result says that they were cut off: it looks whether the words are there, as it is told to, and sends them again if not
+    for x in items:
+        if x.get("type") == "function_call_output" and CUT.search(json.dumps(x.get("output"), ensure_ascii=False)):
+            for word in re.findall(r"DONE-(W-[A-Z0-9]+)", said.get(x.get("call_id"), "")):
+                if said[x["call_id"]] != "again" and not THERE[0](f"DONE-{word}"):
+                    lost.append(word)
+    for word in lost:
+        cut = max(i for i, x in enumerate(items) if x.get("type") == "function_call_output" and f"DONE-{word}" in said.get(x.get("call_id"), "") and CUT.search(json.dumps(x.get("output"))))
+        if not any(x.get("type") == "function_call" and f"DONE-{word}" in (x.get("arguments") or "") for x in items[cut + 1:]):
+            calls = calls.replace(f"DONE-{word}", "CUT-OFF")
+            CUTS.append((word, next(json.dumps(x.get("output"), ensure_ascii=False)[:400] for x in items[cut:cut + 1])))
     for x in items:
         if x.get("role") != "user":
             continue
@@ -131,7 +145,7 @@ def plan(body):
         step = (case, "the backup, whole", ("text", rp.PARTS["CLOSE-ZH"][-1]), "whole") if _here.port == BACKUP[0] else (case, "broken off", ("text", rp.PARTS["CLOSE-ZH"][0]), "break")
     else:
         step = _base(body)
-    SEEN.append(dict(t=time.time(), port=getattr(_here, "port", None), case=step[0], step=step[1], ends=step[3], said=words[-400:], asked_to_go_on=done, tail=[(x.get("role") or x.get("type"), rp.words(x)[-160:]) for x in items[-4:]]))
+    SEEN.append(dict(t=time.time(), port=getattr(_here, "port", None), case=step[0], step=step[1], ends=step[3], said=words[-400:], asked_to_go_on=done, tail=[(x.get("role") or x.get("type"), rp.words(x)[-160:] or json.dumps(x.get("output") or x.get("arguments") or "", ensure_ascii=False)[:260]) for x in items[-4:]]))
     if "HOLD-SECOND" in words and done:
         HELD.set()
         GO.wait(90)
