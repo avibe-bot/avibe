@@ -102,6 +102,9 @@ export function DevicesPage() {
   const [statusRead, setStatusRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const [credentialsDamaged, setCredentialsDamaged] = useState(false);
   const [damagedRebind, setDamagedRebind] = useState<Extract<RebindState, { state: 'damaged' }> | null>(null);
+  /** Tracks whether `GET /api/remote-access/rebind` has answered since credentials became damaged,
+   *  so the old clearing fallback never flashes while the overview is still in flight or unreachable. */
+  const [damagedOverviewMode, setDamagedOverviewMode] = useState<'pending' | 'signIn' | 'clearOnly'>('pending');
   const [damagedResetDialog, setDamagedResetDialog] = useState<RebindDialog | undefined>();
   const [damagedResetBusy, setDamagedResetBusy] = useState(false);
   const damagedResetConfirmation = useRef<string | null>(null);
@@ -167,14 +170,29 @@ export function DevicesPage() {
           setCredentialsDamaged(next);
           if (!next) {
             setDamagedRebind(null);
+            setDamagedOverviewMode('pending');
             return;
           }
           void api.rebind()
             .then((rebindState) => {
               if (!current()) return;
-              setDamagedRebind((prev) => keepIfEqual(prev, rebindState.state === 'damaged' ? rebindState : null));
+              if (rebindState.state === 'damaged') {
+                setDamagedRebind((prev) => keepIfEqual(prev, rebindState));
+                setDamagedOverviewMode(rebindState.canSignIn === true ? 'signIn' : 'clearOnly');
+              } else {
+                setDamagedRebind(null);
+                setDamagedOverviewMode('pending');
+              }
             })
-            .catch(() => undefined);
+            .catch((error) => {
+              if (!current()) return;
+              // Only an older server without the overview route (404) falls back to the clearing row;
+              // a transient error leaves the previous mode (or pending) without flashing wrong copy.
+              if (error instanceof DevicesApiError && error.status === 404) {
+                setDamagedRebind(null);
+                setDamagedOverviewMode('clearOnly');
+              }
+            });
         })
         .catch(() => undefined);
     }
@@ -278,6 +296,19 @@ export function DevicesPage() {
     navigate({ pathname: location.pathname, search: search ? `?${search}` : '' }, { replace: true, state: location.state });
   }, [location.pathname, location.search, location.state, navigate, rebindReturn, returned]);
 
+  // Consume the one-shot health-reconnect navigation flag so dismissing and returning from
+  // Connection never brings the notice back.
+  useEffect(() => {
+    const state = location.state as Record<string, unknown> | null;
+    if (!state || !(HEALTH_RECONNECT_AFTER_SIGN_IN in state)) return;
+    const rest = { ...state };
+    delete rest[HEALTH_RECONNECT_AFTER_SIGN_IN];
+    navigate(
+      { pathname: location.pathname, search: location.search, hash: location.hash },
+      { replace: true, state: Object.keys(rest).length > 0 ? rest : null },
+    );
+  }, [location.hash, location.pathname, location.search, location.state, navigate]);
+
   useEffect(() => {
     alive.current = true;
     if (rebindReturn) return () => { alive.current = false; };
@@ -301,11 +332,12 @@ export function DevicesPage() {
   const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
   const damaged = localOwner && credentialsDamaged;
-  const damagedCanSignIn = damaged && damagedRebind?.canSignIn === true;
+  const damagedCanSignIn = damaged && damagedOverviewMode === 'signIn';
   const handleDamagedSignInBound = useCallback((healthReconnect: boolean) => {
     reportRemoteAuthorizationState('changed');
     setCredentialsDamaged(false);
     setDamagedRebind(null);
+    setDamagedOverviewMode('pending');
     if (healthReconnect) setHealthReconnectNotice(true);
     void load();
   }, [load]);
@@ -485,10 +517,15 @@ export function DevicesPage() {
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
     const organization = instanceKind === 'organization';
     const damagedSignInProp = damagedCanSignIn
-      ? { ...damagedSignIn.view, ...(damagedResetBusy ? { clearing: true } : {}) }
+      ? (damagedResetBusy ? { ...damagedSignIn.view, clearing: true } : damagedSignIn.view)
       : undefined;
     const damagedFlags = damaged
-      ? { damaged: true, ...(organization ? { organization: true } : {}), ...(damagedSignInProp ? { damagedSignIn: damagedSignInProp } : {}) }
+      ? {
+        damaged: true,
+        ...(damagedOverviewMode === 'pending' ? { damagedActionReady: false } : {}),
+        ...(organization ? { organization: true } : {}),
+        ...(damagedSignInProp ? { damagedSignIn: damagedSignInProp } : {}),
+      }
       : undefined;
     if (statusRunning || statusPidState === 'unknown') {
       return {
@@ -509,6 +546,7 @@ export function DevicesPage() {
     claimRequest.requested,
     damaged,
     damagedCanSignIn,
+    damagedOverviewMode,
     damagedResetBusy,
     damagedSignIn.view,
     desktopClient,

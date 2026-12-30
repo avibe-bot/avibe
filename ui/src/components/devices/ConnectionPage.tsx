@@ -696,6 +696,7 @@ export function ConnectionPage() {
       if (asNewAbort.current) return;
       setRebindBusy(true);
       setRebindRefused(undefined);
+      damagedSignInRef.current.setRefusal(undefined);
       const controller = new AbortController();
       asNewAbort.current = controller;
       void (async () => {
@@ -767,7 +768,7 @@ export function ConnectionPage() {
         }
       }
     })();
-  }, [addressRef, flowRef, organization, readHasOpenMailbox, readRebind, rebindStateRef, unbindReportRef]);
+  }, [addressRef, damagedSignInRef, flowRef, organization, readHasOpenMailbox, readRebind, rebindStateRef, unbindReportRef]);
 
   const confirmAsNew = useCallback(() => {
     const confirmation = resetConfirmation.current;
