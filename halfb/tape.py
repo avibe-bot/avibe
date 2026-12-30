@@ -15,7 +15,7 @@ import time
 import types
 
 HERE = Path(__file__).resolve().parent
-SUM = "b59593e34440054387b71c10b88d58e11ce841177fa7298fa378f6e4937d8660"
+SUM = "c5e0da747c465f913f1418100f6eae77d01fa3324607c1066c345b565352a3bf"
 assert hashlib.sha256((HERE / "replay6972.py").read_bytes()).hexdigest() == SUM
 _spec = importlib.util.spec_from_file_location("replay6972", HERE / "replay6972.py")
 rp = importlib.util.module_from_spec(_spec)

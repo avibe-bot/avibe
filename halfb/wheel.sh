@@ -15,7 +15,9 @@ case $1 in
   v332) RUN=52763866657 NAME=dry-run-release-dist-1 SUM=fa744b2ce335a13b1944be23f48f3adf00f538e8df6103f41ea6003756c8c15e LIKE='avibe_os-3.3.0rc2-*.whl' ;;  # the frozen commit 053b6e50
   old) RUN=52597668648 NAME=dry-run-release-dist-1 SUM=6e3a00716c6dd497ec58ff74ecbfbeca31fb6cb1769125ed2c80e6801b1c1eda LIKE='avibe_os-3.2.15rc44-*.whl' ;;
   src-*) C=${1#src-}; git init -q "$1" && git -C "$1" fetch -q --depth 1 https://github.com/avibe-bot/avibe.git $C && git -C "$1" checkout -q FETCH_HEAD  # a rehearsal before there is a wheel: the commit itself, without its pages
-    mkdir -p "$1/ui/dist"; echo '<!doctype html><html><body></body></html>' > "$1/ui/dist/index.html"; uv venv -q --python 3.12 "$RUNNER_TEMP/$1"; uv pip install -q --python "$RUNNER_TEMP/$1/bin/python" "./$1"; echo "$1: $("$RUNNER_TEMP/$1/bin/python" -c 'import importlib.metadata as m; print(m.version("avibe-os"))')"; exit 0 ;;
+    "$0" v332; cp -r "$RUNNER_TEMP/v332" "$RUNNER_TEMP/$1"; grep -rlI "$RUNNER_TEMP/v332" "$RUNNER_TEMP/$1/bin" "$RUNNER_TEMP/$1/pyvenv.cfg" | xargs sed -i "s#$RUNNER_TEMP/v332#$RUNNER_TEMP/$1#g"
+    P=$(ls -d "$RUNNER_TEMP/$1"/lib/python3*/site-packages); for d in core vibe config modules storage; do [ -d "$P/$d" ] && cp -r "$1/$d/." "$P/$d/"; done; find "$P" -name __pycache__ -prune -exec rm -rf {} +
+    grep -q "managed_restart" "$P/core/session_turns.py"; echo "$1: rc2's wheel with the files of the commit over it, $("$RUNNER_TEMP/$1/bin/vibe" --version 2>&1 | head -1)"; exit 0 ;;
 esac
 gh run download $RUN --repo "$GITHUB_REPOSITORY" --name $NAME --dir "$1-all"
 mkdir "$1-wheel" && find "$1-all" -name "$LIKE" -exec cp {} "$1-wheel/" \;
