@@ -6083,12 +6083,15 @@ def _origin_host_for_pairing(config: V2Config) -> str:
 
 
 def origin_service_for_pairing(config: V2Config | None = None) -> str:
-    if config is None:
-        try:
-            config = V2Config.load()
-        except FileNotFoundError:
-            config = V2Config.default()  # A server that is bound before its first start has none yet.
+    config = config or V2Config.load()
     return f"http://{_origin_host_for_pairing(config)}:{_effective_ui_port(config)}"
+
+
+def _origin_service_to_bind() -> str:
+    try:
+        return origin_service_for_pairing()
+    except FileNotFoundError:  # A server that is bound before its first start has no settings yet.
+        return origin_service_for_pairing(V2Config.default())
 
 
 _PAIRING_REQUIRED_FIELDS = (
@@ -7088,7 +7091,7 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
         "request_fingerprint": _pairing_request_fingerprint(backend_url, key, claim["session_secret"]),
         "redeem_request": {
             "pairing_key": key, "redeem_request_id": secrets.token_urlsafe(32), "device_name": device_name,
-            "local_version": _reported_local_version(), "origin_service": origin_service_for_pairing(),
+            "local_version": _reported_local_version(), "origin_service": _origin_service_to_bind(),
         },
     }
 
@@ -7143,7 +7146,7 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
     if plain:
         return _redeem_pairing_claim(claim, backend, {
             "pairing_key": key, "device_name": device, "local_version": _reported_local_version(),
-            "origin_service": origin_service_for_pairing(),
+            "origin_service": _origin_service_to_bind(),
         })
     return _retry_installation_pairing(claim)
 
