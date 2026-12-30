@@ -527,7 +527,7 @@ async function aloudWalk() {
   });
   await part('his own', async () => {
     const page = await opened(phone, 'try-small');
-    await page.locator(bubble('u_weather')).click();
+    await page.locator('[data-message-id="u_weather"] [data-own-bubble]').click();
     await page.locator('[data-message-bar]').waitFor({ timeout: 10_000 });
     await page.waitForTimeout(300);
     seen.hisOwn = { ...(await bar(page)), readItems: await page.locator('[data-bar-read]').count() };
@@ -573,9 +573,9 @@ async function aloudWalk() {
     await page.waitForTimeout(200);
     seen.deskStopped = await mark(page);
     // His own bubble has two small buttons, as today.
-    await page.locator(bubble('u_weather')).hover();
+    await page.locator('[data-message-id="u_weather"] [data-own-bubble]').hover();
     await page.waitForTimeout(400);
-    seen.besideHisOwn = await page.evaluate(() => ({ read: document.querySelectorAll('[data-beside-read]').length }));
+    seen.besideHisOwn = await page.evaluate(() => ({ read: document.querySelectorAll('[data-beside-read]').length, small: document.querySelectorAll('button[aria-label="引用"]').length }));
     await page.close();
   });
   await desk.close();

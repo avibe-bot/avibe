@@ -184,7 +184,7 @@ const designFrames = frames([
   // The pictures, each reached by the taps a person makes.
   shot('bar-small', '375 宽 · 点一下伙伴的气泡：一行五个，「念出来」在最后', SMALL, [WEATHER]),
   shot('bar', '390 宽 · 同一条：前四个的间距和今天一样', PHONE, [WEATHER]),
-  shot('bar-own', '375 宽 · 他自己的话：没有「念出来」', SMALL, [bubble('u_weather')]),
+  shot('bar-own', '375 宽 · 他自己的话：没有「念出来」', SMALL, ['[data-message-id="u_weather"] [data-own-bubble]']),
   shot('tap-waiting', '点了「念出来」，还没出声：气泡角上四个小点', SMALL, [WEATHER, READ]),
   shot('speaking', '出声了：四根薄荷色的条在动；点它就停', SMALL, [WEATHER, READ]),
   shot('bar-speaking', '正在念的那条再点一下：最后一个成了「停下」', SMALL, [WEATHER, READ, WEATHER]),
