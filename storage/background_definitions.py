@@ -843,14 +843,13 @@ class _BackgroundDefinitionsMixin:
             ).first()
             if unsettled is not None:
                 return False
-            suppress_private_job_hook = False
             job_target = bg.watch_job_target(payload.get("metadata"))
             sid = values.get("session_id")
             if job_target is not None and job_target.get("speaks_by_send") is True and sid:
                 import json
 
                 from storage.agent_session_rows import is_bot_session
-                from storage.job_watch_privacy import origin_turn_is_partner_private
+                from storage.job_watch_privacy import only_that_it_ended, origin_turn_is_partner_private
 
                 stored_private = (
                     conn.exec_driver_sql(
@@ -874,16 +873,15 @@ class _BackgroundDefinitionsMixin:
                         parsed_meta[bg.WATCH_TARGET_METADATA_KEY]["partner_private"] = True
                         values["metadata_json"] = json.dumps(parsed_meta, ensure_ascii=False, separators=(",", ":"))
                     if not is_bot_session(conn, sid):
-                        suppress_private_job_hook = True
+                        run_values = only_that_it_ended(run_values, values["id"])
             if not bg.upsert_definition_in_connection(
                 conn, values, expect=expect, definition_type="watch", extra_predicates=extra_predicates,
             ):
                 return False
-            if not suppress_private_job_hook:
-                bg._pin_run_to_definition_agent(
-                    conn, run_values, agent_name=values.get("agent_name")
-                )
-                bg.enqueue_run_in_connection(conn, run_values)
+            bg._pin_run_to_definition_agent(
+                conn, run_values, agent_name=values.get("agent_name")
+            )
+            bg.enqueue_run_in_connection(conn, run_values)
             _reconcile_browser_successors(conn, values["id"])
             if receipt is not None:
                 receipt.capture(conn, values["id"])

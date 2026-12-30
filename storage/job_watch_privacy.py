@@ -14,6 +14,15 @@ def without_command(metadata):
     return {**metadata, WATCH_TARGET_METADATA_KEY: public}
 
 
+def only_that_it_ended(run_values, watch_id):
+    """The chat was a partner when this command began, and whoever reads it now may not read the command. It must still hear the end:
+    it waits for it."""
+    metadata = json.loads(run_values.get('metadata_json') or '{}')
+    metadata.pop('watch_failure_detail', None)
+    return {**run_values, 'message': None, 'message_payload_json': None, 'metadata_json': json.dumps(metadata, ensure_ascii=False),
+            'prompt': f'A command that you started while you were a Bot has ended. `vibe watch show {watch_id}` says how.'}
+
+
 def _owner(context):
     from storage.project_access_service import manages
     from vibe.authorization import default_authorization_context

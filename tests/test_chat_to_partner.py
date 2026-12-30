@@ -2010,8 +2010,8 @@ def test_quoted_message_references_use_promoted_partner_handle(service, home):
     assert all(f"{sid}/{number}" not in line for line in quoted_lines)
 
 
-def test_partner_private_job_watch_completion_hook_suppressed_after_return(service, home):
-    """Codex P1 (#5103856474): partner-private job Watch completion hooks cannot enter a returned shared chat."""
+def test_after_the_return_a_private_command_says_only_that_it_ended(service, home):
+    """Its words stay out of the shared chat (Codex P1 #5103856474), but the chat that waits for its end is still woken."""
     from core.watches import ManagedWatchStore
     from storage.background import SQLiteBackgroundTaskStore
     from storage.background_failure_notices import WATCH_TARGET_METADATA_KEY
@@ -2081,16 +2081,30 @@ def test_partner_private_job_watch_completion_hook_suppressed_after_return(servi
             )
         )
 
-    # Return partner to the shared Project -> watch2's queued completion run is atomically canceled.
+        # One stands in the chat's queue already, with its words in the Delivery.
+        from storage import message_deliveries
+
+        waiting = message_deliveries.enqueue_queued(
+            conn, scope_id=None, session_id=sid, text="PRIVATE_IN_THE_QUEUE", author_id="local", message_kind="original",
+        )
+        conn.execute(agent_runs.insert().values(
+            id="run_priv_job_in_queue", run_type="watch", definition_id=watch2_id, session_id=sid, status="queued", delivery_id=waiting["id"],
+            prompt="PRIVATE_IN_THE_QUEUE", metadata_json='{"watch_failure_detail": "PRIVATE_DETAIL"}', created_at=now, updated_at=now,
+        ))
+
+    # Return partner to the shared Project: the queued run keeps its place and loses the words.
     service.remove_bot(bot.handle, authorization_context=owner)
+    with service.engine.connect() as conn:
+        assert message_deliveries.get_delivery(conn, waiting["id"])["state"] == "retired"
+        runs = conn.execute(select(agent_runs).where(agent_runs.c.definition_id == watch2_id)).mappings().all()
+        assert sorted(run["status"] for run in runs) == ["canceled", "queued", "queued"]
+        assert all("PRIVATE" not in str(dict(run)) and run["delivery_id"] is None for run in runs if run["status"] == "queued")
 
     with service.engine.connect() as conn:
-        r2_status = conn.execute(
-            select(agent_runs.c.status).where(agent_runs.c.id == "run_priv_job_before_rm")
-        ).scalar_one()
-        assert r2_status == "canceled"
+        before = conn.execute(select(agent_runs).where(agent_runs.c.id == "run_priv_job_before_rm")).mappings().one()
+        assert before["status"] == "queued" and watch2_id in before["prompt"] and "PRIVATE" not in str(dict(before))
 
-    # Now watch1 finishes AFTER removal -> Watch is retired, partner_private is preserved, and NO hook run is enqueued!
+    # Now watch1 finishes AFTER the removal: the Watch is retired, stays private, and the chat hears only that it ended.
     ok = bg_store.upsert_watch_with_queued_run(
         stale_w1_finish,
         expect=None,
@@ -2107,10 +2121,8 @@ def test_partner_private_job_watch_completion_hook_suppressed_after_return(servi
     )
     assert ok is True
     with service.engine.connect() as conn:
-        after_run = conn.execute(
-            select(agent_runs.c.id).where(agent_runs.c.id == "run_priv_job_after_rm")
-        ).scalar_one_or_none()
-        assert after_run is None
+        after_run = conn.execute(select(agent_runs).where(agent_runs.c.id == "run_priv_job_after_rm")).mappings().one()
+        assert after_run["status"] == "queued" and watch1_id in after_run["prompt"] and "PRIVATE" not in str(dict(after_run))
         w1_row = conn.execute(
             select(run_definitions.c.enabled, run_definitions.c.metadata_json).where(run_definitions.c.id == watch1_id)
         ).one()
