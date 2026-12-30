@@ -281,6 +281,8 @@ PEOPLE_SHOWN = 50
 def _contacts(conn, config, bot, words=()) -> dict:
     """Contacts as a partner reads them. `called` is his own name for them, `note` his own words about them, `display` what they call themselves.
     `items` are on other Avibes, `people` have an ordinary address, the newest first: with ``words`` whoever has one of them, looked for among all."""
+    from core import mail_sending
+
     origin, local = config.remote_access.vibe_cloud.runtime_credentials()[:2]
     scope = dict(backend_origin=origin, local_instance_id=local)
 
@@ -305,8 +307,17 @@ def _contacts(conn, config, bot, words=()) -> dict:
     if words:
         there = lambda one: any(word in " ".join(one.get(key, "") for key in ("address", "called", "note", "display")).casefold() for word in words)  # noqa: E731
         items, people = list(filter(there, items)), list(filter(there, people))
-    more = len(people) - PEOPLE_SHOWN
-    return dict(can_write=writes, items=sorted(items, key=lambda each: each["address"]), **(dict(people=people[:PEOPLE_SHOWN]) if people else {}), **(dict(people_more=more) if more > 0 else {}))
+    shown = dict(can_write=writes, items=sorted(items, key=lambda each: each["address"]))
+    if words:
+        shown["searched"] = True  # Whoever is not in it may stand in Contacts all the same.
+    if people:
+        shown["people"] = people[:PEOPLE_SHOWN]
+        if (more := len(people) - PEOPLE_SHOWN) > 0:
+            shown["people_more"] = more
+        # Whom a mail reaches from here, for the example: not everybody has a mailbox, and not every Avibe sends ordinary mail.
+        if writes and mail_sending.open_by_word(conn) and (to := next((one["address"] for one in shown["people"] if one["state"] != "blocked" and mail_names.sending_released(conn, one["address"])), None)):
+            shown["people_example"] = to
+    return shown
 
 
 def found(conn, bot, words) -> dict | None:
