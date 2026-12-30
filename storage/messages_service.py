@@ -328,7 +328,10 @@ def _attach_harness_provenance(
             select(
                 agent_runs.c.id, agent_runs.c.source_kind,
                 agent_runs.c.source_actor, agent_runs.c.parent_run_id,
-                func.json_extract(agent_runs.c.metadata_json, "$.matter.written_at").label("own_plan"),
+                case((
+                    func.json_valid(agent_runs.c.metadata_json) == 1,
+                    func.json_extract(agent_runs.c.metadata_json, "$.matter.written_at"),
+                )).label("own_plan"),
             ).where(agent_runs.c.id.in_(set(exec_by_msg.values())))
         ).mappings()
     }

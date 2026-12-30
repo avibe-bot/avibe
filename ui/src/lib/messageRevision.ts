@@ -239,6 +239,7 @@ const RECONCILE_METADATA_KEYS = [
   'source_actor',
   'vault_request_type',
   'vault_request_status',
+  'matter',
 ] as const;
 
 function mergeReconcileMetadata(
