@@ -33,13 +33,16 @@ _PAUSES, _LONG, _LONGEST = (5, 30, 120, 600), 600, 3600
 FULL = frozenset({"account_full", "too_many_letters", "receiver_full", "store_full", "day_full"})
 #: Nothing that anybody waits for would change it.
 ENDS = frozenset({"no_mailbox", "takes_no_files", "files_too_large", "file_changed", "file_is_ours"})
+#: What the page says of an answer of the store, and how long it rests at least.
+_WHY = {mail_store.Answer.TOO_SLOW: ("too_slow", _LONG), mail_store.Answer.NOT_NOW: ("store_refuses", 0), mail_store.Answer.NO_WAY: ("store_unknown", _LONGEST)}
 _dials = threading.BoundedSemaphore(2)
 
 
 class _Break(Exception):
-    """It is tried again. ``why`` is for the page, and None where it says nothing that lasts."""
+    """It is tried again. ``why`` is for the page, and None where it says nothing that lasts; ``words`` are for the log."""
 
-    def __init__(self, why: str | None = None, wait: float = 0):
+    def __init__(self, why: str | None = None, wait: float = 0, words: str = ""):
+        super().__init__(words)
         self.why, self.wait = why, wait
 
 
@@ -199,7 +202,7 @@ class GoesUp(Beside):
             with self.guard:
                 under.missing = set(no.missing)
             if not first:
-                raise _Break() from None  # We believed that all of it is there.
+                raise _Break(words="the store has not all that it took") from None
             return
         turn.commit(self._write, lambda conn: store.all_there(conn, scope, row.uid, under.peer.key_id, mail._now()))
         self._forget(row.uid, under)
@@ -216,12 +219,8 @@ class GoesUp(Beside):
             sealed = identity.seal_piece(turn.snapshot, recipient=turn._recipient(under.peer), piece=piece, data=data, config=turn.config)
             del data
             said = mail_store.put(address, sealed, self.stops[hand])
-            if said == mail_store.Answer.TOO_SLOW:
-                raise _Break("too_slow", _LONG)
-            if said == mail_store.Answer.NOT_NOW:
-                raise _Break("store_refuses")
-            if said != mail_store.Answer.ASK:
-                raise _Break()  # Nobody knows. The next try begins with the question whether it lies there.
+            if said.answer != mail_store.Answer.ASK:  # Unknown: the next try begins with the question whether it lies there.
+                raise _Break(*_WHY.get(said.answer, (None, 0)), said.why)
         with self.guard:
             under.hands.discard(job)
         self._note(scope, row.uid, arrived=piece.length)
@@ -254,8 +253,6 @@ class GoesUp(Beside):
             wait = exc.retry_after
         elif isinstance(exc, custody.MailCustodyError):
             wait = _LONG if exc.authorization_required else 0
-        elif not isinstance(exc, NoFiles):
-            logger.warning("The files of a letter wait: %s", type(exc).__name__)
         with self.guard:
             if isinstance(job, tuple) and not isinstance(exc, NoFiles):
                 under.hands.discard(job)
@@ -267,6 +264,9 @@ class GoesUp(Beside):
                     del self.known[row.uid]
         with self.engine.connect() as conn:
             tries = (store.payload(conn, scope, row.uid) or row.said)["tries"]
+        if not tries:  # Once in a row of failures, and never of which letter or where.
+            words = str(exc) if isinstance(exc, _Break) else f"avibe.bot, {exc.code.value} {exc.why}".strip() if isinstance(exc, RelayError) else type(exc).__name__
+            logger.info("The files of a letter wait: %s", word or words)
         self._note(scope, row.uid, wait=min(max(wait, _PAUSES[min(tries, len(_PAUSES) - 1)]), _LONGEST), tries=tries + 1, why=why and dict(word=why, **(dict(name=name) if name else {})))
 
     def _end(self, scope, row, under, reason: str, *, name: str | None = None) -> None:

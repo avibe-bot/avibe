@@ -5,7 +5,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from core import mail_goes_up, mail_store
-from core.mail_store import Answer
+from core.mail_store import Answer, Said
 from vibe import mail_identity as identity
 from vibe.mail_pieces import PIECE
 
@@ -45,6 +45,10 @@ class Files:
     # The store
 
     def _put(self, address, sealed, stop):
+        said = self._answer(address, sealed)
+        return Said(said, "" if said == Answer.ASK else f"a stand-in says {said.value}")
+
+    def _answer(self, address, sealed):
         assert mail_store._ADDRESS.fullmatch(address)
         key, length = re.fullmatch(rf"https://{re.escape(_HOST)}/files/(\S+)\?length=(\d+)", address).groups()
         self.puts.append(key)

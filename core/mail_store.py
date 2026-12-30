@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from enum import Enum
+from typing import NamedTuple
 
 from core.mail_relay import RelayError, RelayStop, _connection, _interrupt, _reach
 from vibe import remote_access
@@ -26,6 +27,12 @@ class Answer(Enum):
     NOT_NOW = "not now"  # It takes nothing by this address. Not the other side's fault.
     TOO_SLOW = "too slow"
     UNKNOWN = "unknown"  # It may lie there, or not.
+    NO_WAY = "no way"  # The address is of a form that this version does not know. Nothing was dialled, and trying again changes nothing.
+
+
+class Said(NamedTuple):
+    answer: Answer
+    why: str = ""  # A few words for the log: what broke, never where.
 
 
 class _TooSlow(OSError):
@@ -65,16 +72,16 @@ def _dial(origin: str, deadline: float, handoff):
     return _reach(target, proxy, deadline, handoff)
 
 
-def put(address: str, sealed: bytes, stop: RelayStop) -> Answer:
+def put(address: str, sealed: bytes, stop: RelayStop) -> Said:
     """One sealed piece to the one address that is made for it. No redirect is followed, and nothing is tried twice here."""
     where = _ADDRESS.fullmatch(address)
     if not where or len(address) > 2048:
-        return Answer.UNKNOWN  # Not a word of avibe.bot that we know. Nothing goes there.
+        return Said(Answer.NO_WAY, "an address that this version does not know")
     host, path = where.groups()
     try:
         conn, _ = _connection(f"https://{host}", time.monotonic() + _CONNECT, stop, slots=_DIALS, dial=_dial)
-    except RelayError:
-        return Answer.UNKNOWN
+    except RelayError as exc:
+        return Said(Answer.UNKNOWN, f"no line: {exc.why or 'stopped'}")
     try:
         stop.on_stop(lambda sock=conn.sock: _interrupt(sock))
         conn.sock.settimeout(_STILL)
@@ -88,10 +95,11 @@ def put(address: str, sealed: bytes, stop: RelayStop) -> Answer:
         finally:
             late.cancel()
     except _TooSlow:
-        return Answer.TOO_SLOW
-    except (OSError, ValueError, http.client.HTTPException):
-        return Answer.UNKNOWN
+        return Said(Answer.TOO_SLOW, "fifty minutes for one piece")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return Said(Answer.UNKNOWN, f"broken line: {type(exc).__name__}")
     finally:
         stop.on_stop(None)
         conn.close()
-    return {200: Answer.ASK, 412: Answer.ASK, 403: Answer.NOT_NOW}.get(status, Answer.UNKNOWN)
+    # 401: the key that the address was signed with has ended. So the steward stops all of it at once.
+    return Said({200: Answer.ASK, 412: Answer.ASK, 401: Answer.NOT_NOW, 403: Answer.NOT_NOW}.get(status, Answer.UNKNOWN), f"the store says {status}")

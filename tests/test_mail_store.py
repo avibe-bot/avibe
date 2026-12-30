@@ -11,13 +11,21 @@ import pytest
 
 from core import mail_relay, mail_store
 from core.mail_relay import Failure, NoFiles, RelayError, RelayStop
-from core.mail_store import Answer, put
+from core.mail_store import Answer
 from tests.test_mail_exchange import homes as homes
 from tests.test_own_backend_reached import world as world
 
 HOST = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com"
 ADDRESS = f"https://{HOST}/files/0b6e/{'c' * 32}/3?X-Amz-Expires=600&X-Amz-SignedHeaders=content-length%3Bhost%3Bif-none-match&X-Amz-Signature=5ec7e7"
 SEALED = bytes(range(256)) * 1024  # Four blocks.
+
+
+def put(address, sealed, stop):
+    """The answer. What broke is in ``put.why``, and never where."""
+    said = mail_store.put(address, sealed, stop)
+    put.why = said.why
+    assert "r2.cloudflare" not in said.why and "Signature" not in said.why
+    return said.answer
 
 
 def _says(monkeypatch, server, answer, *, after=len(SEALED)):
@@ -57,12 +65,13 @@ def test_a_piece_goes_whole_and_once_with_the_condition(world, monkeypatch):
         f"host: {HOST}", f"content-length: {len(SEALED)}", "if-none-match: *", "connection: close"])
 
 
-@pytest.mark.parametrize("answer, means", [("412 Precondition Failed", Answer.ASK), ("403 Forbidden", Answer.NOT_NOW), ("500 Oh", Answer.UNKNOWN), ("503 Slow Down", Answer.UNKNOWN),
+@pytest.mark.parametrize("answer, means", [("412 Precondition Failed", Answer.ASK), ("403 Forbidden", Answer.NOT_NOW), ("401 Unauthorized", Answer.NOT_NOW), ("500 Oh", Answer.UNKNOWN), ("503 Slow Down", Answer.UNKNOWN),
                                            ("307 Elsewhere\r\nLocation: https://evil.example/", Answer.UNKNOWN), ("", Answer.UNKNOWN), ("no answer at all", Answer.UNKNOWN)])
 def test_only_a_clear_answer_is_one(world, monkeypatch, answer, means):
     server = world.serve(name=HOST)
     _says(monkeypatch, server, answer)
     assert put(ADDRESS, SEALED, RelayStop()) == means and len(server.heard) == 1
+    assert put.why == (f"the store says {answer[:3]}" if answer[:3].isdigit() else f"broken line: {'RemoteDisconnected' if not answer else 'BadStatusLine'}")
 
 
 def test_a_line_that_is_cut_before_all_is_read_says_nothing(world, monkeypatch):
@@ -113,7 +122,7 @@ def test_a_slow_line_is_told_from_a_computer_that_slept(world, monkeypatch, cloc
     ADDRESS + "#x", ADDRESS + "\n", ADDRESS.partition("?")[0], ADDRESS + "a" * 2048, ""])
 def test_no_other_address_is_dialled(world, address):
     world.serve(name=HOST)
-    assert put(address, SEALED, RelayStop()) == Answer.UNKNOWN and not world.dialled
+    assert put(address, SEALED, RelayStop()) == Answer.NO_WAY and not world.dialled
 
 
 @pytest.mark.parametrize("more", [dict(trusted=False), dict(name="another.example"), dict(name="avibe.bot")])
@@ -121,7 +130,7 @@ def test_no_other_address_is_dialled(world, address):
 def test_whoever_is_not_the_store_gets_not_a_byte(world, more, proxy):
     server = world.serve(("127.0.0.1",), **dict(dict(name=HOST), **more))
     world.proxies = {"all": proxy} if proxy else {}
-    assert put(ADDRESS, SEALED, RelayStop()) == Answer.UNKNOWN and not server.heard
+    assert put(ADDRESS, SEALED, RelayStop()) == Answer.UNKNOWN and not server.heard and put.why.startswith("no line: ")
 
 
 @pytest.mark.parametrize("proxy", ["http://127.0.0.1:7890", "socks5://127.0.0.1:7890"])

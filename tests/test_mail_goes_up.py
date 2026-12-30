@@ -195,6 +195,26 @@ def test_the_pauses_grow_and_end_when_something_arrives(up, small):
     assert up.state(letter) == "waiting" and up.said(letter)["tries"] == 0
 
 
+def test_what_broke_stands_in_the_log_once_and_never_where(up, small, caplog):
+    caplog.set_level("INFO", logger=lane.__name__)
+    letter = up.write(("secret name.mov", _data(2 * small)))
+    up.says = [Answer.NOT_NOW] * 3 + [Answer.ASK, Answer.NO_WAY]
+    for _ in range(5):
+        up.run()
+        up.homes.relay.advance(700)
+    said = [line for line in caplog.messages if line.startswith("The files of a letter wait")]
+    assert said == ["The files of a letter wait: a stand-in says not now", "The files of a letter wait: a stand-in says no way"]
+    assert up.said(letter)["why"] == {"word": "store_unknown"} and up.waits[-1] == 3600 and "secret" not in caplog.text
+
+
+def test_an_error_that_nobody_expected_says_its_kind_alone(up, small, monkeypatch, caplog):
+    caplog.set_level("INFO", logger=lane.__name__)
+    letter = up.write(("a.bin", _data(small)))
+    monkeypatch.setattr(lane.mail_sources, "read", lambda *a: (_ for _ in ()).throw(RuntimeError("/Users/li/secret")))
+    up.run()
+    assert "The files of a letter wait: RuntimeError" in caplog.messages and "secret" not in caplog.text and up.state(letter) == "files"
+
+
 def test_after_a_restart_it_is_asked_what_lies_there(up, small):
     letter = up.write(("film.mov", _data(4 * small)))
     for _ in range(3):
