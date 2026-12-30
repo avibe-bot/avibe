@@ -29,7 +29,7 @@ def _inbox(platform, monkeypatch):
         bot._bot_user_id, bot._bot_id, bot._bot_team_id = "UBOT", "B1", "T1"
         bot.send_slash_response = AsyncMock()
 
-        async def send(text, user=1, thread=10):
+        async def send(text, user=1, thread=10, chat="C1"):
             mid = str(next(ids))
             if thread is None and text.startswith("/"):
                 payload = dict(command=text, user_id=str(user), channel_id="C1", trigger_id=mid,
@@ -40,7 +40,7 @@ def _inbox(platform, monkeypatch):
                 socket.send_socket_mode_response.assert_awaited_once()
             else:
                 kind = "app_mention" if text.startswith("<@") else "message"
-                event = dict(type=kind, user=str(user), channel="C1", thread_ts=thread, ts=mid, text=text)
+                event = dict(type=kind, user=str(user), channel=chat, thread_ts=thread, ts=mid, text=text)
                 await bot._handle_event(dict(event=event, team_id="T1"))
     elif platform == "discord":
         bot = DiscordBot(DiscordConfig(require_mention=False))
@@ -56,10 +56,11 @@ def _inbox(platform, monkeypatch):
     elif platform == "lark":
         bot = FeishuBot(LarkConfig(require_mention=False))
 
-        async def send(text, user=1, thread=10):
+        async def send(text, user=1, thread=10, chat="group"):
+            mentions = [{"key": "@_user_1", "id": {"open_id": "ou_bot"}}] if text.startswith("@_user_1") else []
             await bot._async_handle_message({
                 "sender": {"sender_type": "user", "sender_id": {"open_id": str(user)}},
-                "message": {"chat_id": "C1", "chat_type": "group", "message_id": str(next(ids)),
+                "message": {"chat_id": "C1", "chat_type": chat, "message_id": str(next(ids)), "mentions": mentions,
                             "root_id": thread, "message_type": "text", "content": json.dumps({"text": text})},
             })
     else:
@@ -179,7 +180,8 @@ def controller():
     """What really stands between an adapter and the message handler, on a loop of its own. A message with "stop" in it is at
     work until ``release``; ``seen`` is what the handler was done with, by the last word."""
     owner, loop = Controller.__new__(Controller), asyncio.new_event_loop()
-    owner._loop = loop
+    owner._loop, owner._delivery_recovery_complete = loop, asyncio.Event()
+    owner._delivery_recovery_complete.set()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
     held = SimpleNamespace(entered=[], seen=[], release=threading.Event())
@@ -190,9 +192,13 @@ def controller():
             await asyncio.to_thread(held.release.wait, 10)
         held.seen.append(text.split()[-1])
 
-    held.on_message = owner._dispatch_im_message_to_controller_loop(handle)
+    async def over():
+        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+
+    held.on_message = owner._dispatch_im_message_to_controller_loop(handle, wait_for_owner_recovery=True)
     yield held
     held.release.set()
+    asyncio.run_coroutine_threadsafe(over(), loop).result(10)
     loop.call_soon_threadsafe(loop.stop)
     thread.join(5)
     loop.close()
@@ -205,14 +211,17 @@ async def _until(test):
     await asyncio.wait_for(look(), 5)
 
 
-@pytest.mark.parametrize("platform,stop", [
-    ("slack", "stop"), ("slack", "<@UBOT> stop"), ("discord", "stop"), ("discord", "<@7> stop"), ("lark", "stop"),
+@pytest.mark.parametrize("platform,stop,same", [
+    ("slack", "stop", {}), ("slack", "<@UBOT> stop", {}), ("discord", "stop", {}), ("discord", "<@7> stop", {}), ("lark", "stop", {}),
+    ("slack", "stop", dict(thread=None, chat="D1")), ("slack", "<@UBOT> stop", dict(thread=None)), ("slack", "stop", dict(thread=None)),
+    ("lark", "stop", dict(thread=None, chat="p2p")), ("lark", "@_user_1 stop", dict(thread=None)), ("lark", "stop", dict(thread=None)),
 ])
-async def test_the_next_message_waits_until_the_controller_has_stopped(platform, stop, controller, monkeypatch):
-    """The adapter is rid of both at once. Somebody else, another thread, and a sentence with the word in it wait for nothing."""
+async def test_the_next_message_waits_until_the_controller_has_stopped(platform, stop, same, controller, monkeypatch):
+    """The adapter is rid of both at once. Somebody else, another thread, and a sentence with the word in it wait for nothing.
+    At the top of a channel or in a direct chat each message has its own id for a thread: a partner hears them all as one."""
     bot, send = _inbox(platform, monkeypatch)
     bot.register_callbacks(on_message=controller.on_message)
-    for words, more in ((stop, {}), ("next", {}), ("after", {}), ("elsewhere", dict(thread=11)), ("somebody", dict(user=2)), ("please stop here", dict(user=3))):
+    for words, more in ((stop, same), ("next", same), ("after", same), ("elsewhere", dict(thread=11)), ("somebody", dict(user=2)), ("please stop here", dict(user=3))):
         await asyncio.wait_for(send(words, **more), 5)
     await _until(lambda: len(controller.entered) == 4)
     await asyncio.sleep(0.2)
@@ -245,6 +254,30 @@ async def test_a_stop_that_hangs_in_the_controller_holds_the_next_message_not_fo
         await send(words)
     await _until(lambda: controller.entered == ["stop", "stop", "next"])
     assert controller.seen in ([], ["next"])
+
+
+@pytest.mark.parametrize("next_comes", ["before it is over", "in the step in which it ends"])
+async def test_a_stop_that_waits_for_the_start_of_the_service_is_not_passed(next_comes):
+    """The next message can come just as the recovery ends, and find it done while the Stop is only being woken."""
+    owner, seen = Controller.__new__(Controller), []
+    owner._loop, owner._delivery_recovery_complete = None, asyncio.Event()
+
+    async def handle(ctx, text):
+        await asyncio.sleep(0.05 if text == "stop" else 0)
+        seen.append(text)
+
+    on_message = owner._dispatch_im_message_to_controller_loop(handle, wait_for_owner_recovery=True)
+    context = MessageContext("U1", "C1", "slack", "10")
+    await on_message(context, "stop")
+    await asyncio.sleep(0.05)
+    assert not seen
+    await on_message(context, "next")
+    if next_comes == "before it is over":
+        await asyncio.sleep(0.05)
+        assert not seen
+    owner._delivery_recovery_complete.set()
+    await _until(lambda: len(seen) == 2)
+    assert seen == ["stop", "next"]
 
 
 async def test_a_message_behind_two_stops_waits_for_both():

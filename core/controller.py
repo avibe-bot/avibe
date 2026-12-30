@@ -26,6 +26,7 @@ from config.v2_config import (
     enabled_agent_backends,
 )
 from modules.im import BaseIMClient, MessageContext, IMFactory
+from modules.im.base import INBOUND_ROOM
 from modules.im.multi import MultiIMClient
 from modules.agent_router import AgentRouter
 from modules.agents.service import AgentService
@@ -1276,31 +1277,31 @@ class Controller:
 
         return _wrapped
 
-    def _behind_stops(self, callback):
-        """Keep a message behind a Stop said just before it in the same thread by the same person: taken into the Turn that is
+    @staticmethod
+    def _behind_stops():
+        """Keep a message behind a Stop said just before it in the same room by the same person: taken into the Turn that is
         being stopped, it could be lost. The adapter hands both over in their order and returns, so the order is kept here,
         where neither hangs on the app's connection."""
-        stopping: dict[tuple[str, ...], set[asyncio.Future]] = {}
+        stopping: dict[tuple[str, str], set[asyncio.Future]] = {}
 
-        async def _ordered(context, text, *args, **kwargs):
+        async def _in_order(room, is_stop, work):
             from core.session_turns import SessionTurnManager
 
-            room = tuple(str(each) for each in (context.platform, context.channel_id, context.thread_id, context.user_id))
-            if not BaseIMClient.is_stop_word(context, text):
+            if not is_stop:
                 if ahead := stopping.get(room):
                     await asyncio.wait(tuple(ahead), timeout=SessionTurnManager.END_ANSWER_SECONDS)
-                return await callback(context, text, *args, **kwargs)
+                return await work()
             stopped = asyncio.get_running_loop().create_future()
             stopping.setdefault(room, set()).add(stopped)
             try:
-                return await callback(context, text, *args, **kwargs)
+                return await work()
             finally:
                 stopped.set_result(None)
                 stopping[room].discard(stopped)
                 if not stopping[room]:
                     del stopping[room]
 
-        return _ordered
+        return _in_order
 
     def _dispatch_im_message_to_controller_loop(
         self,
@@ -1309,20 +1310,20 @@ class Controller:
         wait_for_owner_recovery: bool = False,
     ):
         tracked_platforms = {"telegram", "wechat"}  # Their adapters wait for each message, and so keep the order themselves.
-        ordered = self._behind_stops(callback)
+        in_order = self._behind_stops()
 
-        async def _wrapped(context, *args, **kwargs):
-            platform = self._platform_for_im_callback_context(context)
-            handler = callback if platform in tracked_platforms else ordered
-
+        async def _wrapped(context, text, *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    return await self._invoke_inbound(handler, context, *args, **kwargs)
-                return await handler(context, *args, **kwargs)
+                    return await self._invoke_inbound(callback, context, text, *args, **kwargs)
+                return await callback(context, text, *args, **kwargs)
 
+            platform = self._platform_for_im_callback_context(context)
             if platform in tracked_platforms:
                 return await self._run_on_controller_loop(_invoke)
-            self._schedule_controller_callback(_invoke)
+            room = INBOUND_ROOM.get() or f"{context.channel_id}:{context.thread_id or ''}:{context.user_id}"
+            # The Stop is noted at its first step, before it waits for a recovery that the next message may find done.
+            self._schedule_controller_callback(in_order, (platform, room), BaseIMClient.is_stop_word(context, text), _invoke)
             return None
 
         return _wrapped

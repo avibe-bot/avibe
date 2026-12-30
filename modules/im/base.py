@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from typing import Optional, Callable, Dict, Any, List, Tuple, Literal, cast
 from dataclasses import dataclass, field
 
@@ -12,6 +13,10 @@ from .connected_account import AccountStatus
 from .download_target import open_download_target
 
 logger = logging.getLogger(__name__)
+
+#: Where a message came in, as its adapter orders it: the channel, the thread the app itself names or none, and the person.
+#: ``MessageContext.thread_id`` is no such name: it is the message's own id where the answer is to open a thread.
+INBOUND_ROOM: ContextVar[Optional[str]] = ContextVar("inbound_room", default=None)
 
 
 class SendRejected(RuntimeError):
@@ -347,6 +352,7 @@ class BaseIMClient(ABC):
         Each event already has its own task. Keep it responsible for draining its
         Stop; only ordinary messages wait for earlier Stops in the same scope.
         """
+        INBOUND_ROOM.set(scope_key)
         command = self.extract_command_action(text)
         if command == "stop" or self._is_inline_stop(text, threaded):
             await self._spawn_scoped_stop(scope_key, dispatch(*args))
