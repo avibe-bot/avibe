@@ -32,7 +32,7 @@ import { isBotSessionId } from '../../lib/bots';
 export const WORKSPACE_NOTICE_SESSION_ID = 'ses-workspace-notices';
 
 /** A topic with a partner that was ended. Its box stays open: who writes in it brings it back. Only an archived
- *  Project keeps it shut. */
+ *  Project keeps it shut (and its Show Page stays online too unless the Project is archived). */
 export const isEndedTopic = (session: WorkbenchSession | null): boolean =>
   session?.status === 'archived' && session.visibility === 'topic' && session.restorable !== false;
 

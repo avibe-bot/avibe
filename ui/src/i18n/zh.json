@@ -10732,6 +10732,7 @@
     }
   },
   "topics": {
+    "partnerGone": "这位伙伴已经不在了，这里只能看。",
     "partnerGoneUnsent": "这位伙伴已经不在了，没有发出。",
     "title": "话题",
     "unreadCount": "{{count}} 条未读",
