@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from config import paths
 from config.v2_config import V2Config
 from tests.test_pairing_recovery import _response, pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
@@ -23,6 +24,16 @@ def _chosen(peer, *, shared=False):
            "instance": {"id": "inst_A", "hostname": peer.hostname, "slug": "fixture-app", "public_url": "https://" + peer.hostname},
            "pairing": {"pairing_key": KEY, "expires_at": peer.expiry, "plain": True}}
     peer.outcomes += [(200, seen, None), (200, key, None)]
+
+
+def test_an_ordinary_key_is_redeemed_where_there_are_no_settings_yet(claim_peer, sent):
+    paths.get_config_path().unlink()
+    _chosen(claim_peer)
+
+    result = personal_claims.run_link(show_link=lambda _: None, confirm=lambda *_a, **_k: True)
+
+    assert result["state"] == "bound" and _bound() == "inst_A"
+    assert [body["origin_service"] for body in sent.bodies] == ["http://127.0.0.1:5123"]
 
 
 def _bound():
