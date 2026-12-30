@@ -7406,6 +7406,8 @@
       "activityRecovery": "Recovered activity",
       "showIntent": "Page action",
       "harness": "From agent",
+      "matterAsked": "Asked by Avibe",
+      "matterEnded": "Awaited result",
       "from": "From",
       "vault": "From Vault",
       "vaultProvided": "Secret provided",

@@ -294,7 +294,8 @@ def _attach_harness_provenance(
     triggered the callback) → that session's title, so the Chat chip can name the
     source and deep-link to ``/chat/<source_session_id>``. Vault callbacks additionally
     resolve their ``vault:<request_id>`` actor into stable request type/status metadata
-    so the transcript can label the callback as coming from Vault. Batched: at most
+    so the transcript can label the callback as coming from Vault, and the news of a
+    matter says of itself what it is (``matter_says``). Batched: at most
     two extra queries per page, only when such a message is present.
     """
     exec_by_msg: dict[str, str] = {}
@@ -327,6 +328,7 @@ def _attach_harness_provenance(
             select(
                 agent_runs.c.id, agent_runs.c.source_kind,
                 agent_runs.c.source_actor, agent_runs.c.parent_run_id,
+                case((agent_runs.c.source_actor == "matter", func.json_extract(agent_runs.c.metadata_json, "$.matter.kind"))).label("matter"),
             ).where(agent_runs.c.id.in_(set(exec_by_msg.values())))
         ).mappings()
     }
@@ -379,7 +381,9 @@ def _attach_harness_provenance(
             exec_id: (request_id, request_rows.get(request_id))
             for exec_id, (request_id, _row) in vault_by_exec.items()
         }
-    if not source_by_exec and not vault_by_exec:
+    # No Agent wrote these (``core.handlers.matter_news``): Avibe asks, or what the Session waits for has ended.
+    matter_by_exec = {exec_id: "asked" if run["matter"] in ("ask", "his", "circle") else "ended" for exec_id, run in runs.items() if run["matter"]}
+    if not source_by_exec and not vault_by_exec and not matter_by_exec:
         return payloads
 
     meta_by_session: dict[str, dict[str, Optional[str]]] = {}
@@ -445,6 +449,8 @@ def _attach_harness_provenance(
             payload["source_session_id"] = source_id
             payload["source_session_title"] = meta.get("title")
             payload["source_session_agent_name"] = meta.get("agent_name")
+        if exec_id in matter_by_exec:
+            payload["metadata"] = {**(payload.get("metadata") or {}), "matter_says": matter_by_exec[exec_id]}
         vault_info = vault_by_exec.get(exec_id)
         if vault_info is not None:
             request_id, request = vault_info

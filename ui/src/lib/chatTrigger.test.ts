@@ -132,6 +132,13 @@ describe('harnessChipLabelKey (leading-label key by source presence)', () => {
     expect(key({ author_name: null, source_session_id: null })).toBe('chat.source.harness');
   });
 
+  it('says of what Avibe itself wrote that no Agent did', () => {
+    expect(key({ author_name: 'agent_run', metadata: { matter_says: 'asked' } })).toBe('chat.source.matterAsked');
+    expect(key({ author_name: 'agent_run', metadata: { matter_says: 'ended' } })).toBe('chat.source.matterEnded');
+    // The end of what began with a letter names whoever it came from.
+    expect(key({ author_name: 'agent_run', source_session_id: 'ses_src', metadata: { matter_says: 'ended' } })).toBe('chat.source.from');
+  });
+
   it('labels Vault callbacks separately from Agent callbacks', () => {
     const metadata = {
       source_kind: 'callback',

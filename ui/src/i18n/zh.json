@@ -7406,6 +7406,8 @@
       "activityRecovery": "活动恢复",
       "showIntent": "页面操作",
       "harness": "来自 Agent",
+      "matterAsked": "Avibe 自动询问",
+      "matterEnded": "等的事有了结果",
       "from": "来自",
       "vault": "来自 Vault",
       "vaultProvided": "填写完成",

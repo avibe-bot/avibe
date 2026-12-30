@@ -79,6 +79,17 @@ class MatterNews:
         self.service._wake_runtime_work(RuntimeWorkLane.MATTER_NEWS)
         return False
 
+    def _words(self, facts: Mapping[str, Any]) -> str:
+        """Below the line, where the Session wrote nothing for itself: with the very slip that answers a question. Of several waits
+        it names one: copied as it stands, it must end none that still waits."""
+        if facts["kind"] == "his":
+            key, slip = "harness.matterHis", {"next": {facts["waits"][0]["name"]: None}}
+        elif facts["kind"] == "ask":
+            key, slip = "harness.matterAsk", {"doing": {facts["matter"]: {"done": "what came of it"}}}
+        else:
+            return self.service._t("harness.matterNobodyWaits")
+        return self.service._t(key, slip=json.dumps(slip, ensure_ascii=False))
+
     def _tell(self, observation: Mapping[str, Any]) -> bool:
         from core.message_priority import delivery_intent_for_trigger
         from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
@@ -116,7 +127,7 @@ class MatterNews:
                 "session_policy": "existing", "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
                 "agent_id": target.agent_id, "agent_name": target.agent_name, "agent_backend": target.agent_backend,
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
-                "prompt": own["message"] if own else self.service._t({"ask": "harness.matterAsk", "his": "harness.matterHis"}.get(facts["kind"], "harness.matterNobodyWaits")),
+                "prompt": own["message"] if own else self._words(facts),
                 "metadata_json": json.dumps(metadata, ensure_ascii=False), "created_at": now, "updated_at": now,
             })
         return True
