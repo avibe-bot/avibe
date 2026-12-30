@@ -1053,6 +1053,7 @@ def test_reserve_forked_session_clears_stale_fork_boundaries(
                             "fork_opencode_fork_empty_history": True,
                             "fork_opencode_boundary_from_active_run": True,
                             "fork_source_context_seq": 7,
+                            "slip_news": True,
                         }
                     ),
                 )
@@ -1077,6 +1078,7 @@ def test_reserve_forked_session_clears_stale_fork_boundaries(
     assert "fork_opencode_fork_empty_history" not in metadata
     assert "fork_opencode_boundary_from_active_run" not in metadata
     assert "fork_source_context_seq" not in metadata
+    assert "slip_news" not in metadata  # The child hears it itself: its source may have been told after the fork point.
 
 
 def test_reserve_forked_opencode_missing_boundary_preserves_trim_intent(

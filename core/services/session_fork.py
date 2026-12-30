@@ -472,6 +472,7 @@ def reserve_forked_session(
             metadata.pop("fork_source_context_seq", None)
             metadata.pop("fork_handoff_mode", None)
             metadata.pop("fork_handoff_pending", None)
+            metadata.pop("slip_news", None)  # What it was told may lie behind the point where the child begins.
             metadata.update(
                 {
                     "created_via": "session_fork",

@@ -26,7 +26,8 @@ more; a slip from an older memory that has it is still a slip.
 
 **Who ends a Turn as ever.** The habit of a long memory outweighs the prompt. The first time a Session that was asked for a
 slip ends with other words, `<silent>` ones too, its next input says so (`closing_slip.NEWS`), once in its life (`slip_news`
-of the Session). Nothing is counted, and it costs no step. The empty slip and an empty text are not told.
+of the Session, set when an input has taken the line; a fork hears it for itself). Nothing is counted, and it costs no
+step. The empty slip and an empty text are not told.
 
 ## Words that reached nobody
 

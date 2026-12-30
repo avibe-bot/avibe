@@ -458,11 +458,18 @@ def ended_as_ever(conn: Connection, row_id: str) -> bool:
     return bool(said.strip()) and not _SAYS_NOTHING.fullmatch(said)
 
 
+#: Not read as JSON where it is none; who has such a record hears nothing, for nothing could keep that it did.
+_NOT_HEARD = "id = :sid AND CASE WHEN json_valid(coalesce(metadata_json, '{}')) THEN json_extract(coalesce(metadata_json, '{}'), '$.slip_news') IS NULL ELSE 0 END"
+
+
+def heard_the_news(conn: Connection, session_id: str) -> bool:
+    return conn.execute(sql(f"SELECT 1 FROM agent_sessions WHERE {_NOT_HEARD}"), {"sid": session_id}).first() is None
+
+
 def tell_news(conn: Connection, session_id: str, row_id: str) -> None:
-    """Once in the life of a Session, whatever it does then: it is news, and no reminder (the owner, 2026-12-25)."""
-    if conn.execute(sql("UPDATE agent_sessions SET metadata_json = json_set(coalesce(metadata_json, '{}'), '$.slip_news', json('true')) "
-                        "WHERE id = :sid AND json_extract(coalesce(metadata_json, '{}'), '$.slip_news') IS NULL"), {"sid": session_id}).rowcount:
-        _mark(conn, session_id, row_id, {"told": [NEWS]})
+    """Once in the life of a Session, whatever it does then: it is news, and no reminder (the owner, 2026-12-25). It counts as
+    told when an input has taken it (``told_with``): where the next Turn is read by a script, it comes after the one behind it."""
+    _mark(conn, session_id, row_id, {"told": [NEWS]})
 
 
 def left_out(conn: Connection, session_id: str, row_id: str) -> None:
@@ -625,7 +632,8 @@ def _writes_before(conn: Connection, session_id: str) -> bool:
     # Under the writer's lock, so only its newest answers: through all of a long Session this took 3 to 15 s (owner's data, 2026-12-29).
     return conn.execute(sql(
         "SELECT 1 FROM (SELECT metadata_json FROM messages WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 400) "
-        f"WHERE json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL LIMIT 1 OFFSET 1"), {"sid": session_id}).first() is not None
+        f"WHERE json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL AND coalesce(json_extract(metadata_json, '$.{TAKEN}.told[0]'), '') <> :news "
+        "LIMIT 1 OFFSET 1"), {"sid": session_id, "news": NEWS}).first() is not None  # The news stands on a text that was no slip.
 
 
 def _who(conn: Connection, session_id: str, facts: Mapping[str, Any], now: datetime) -> None:
@@ -656,6 +664,9 @@ def untold(conn: Connection, session_id: str, message_id: str | None) -> list[st
 
 def told_with(conn: Connection, session_id: str, message_id: str) -> None:
     """In the transaction that accepts the input as this message."""
+    if untold(conn, session_id, None) == [NEWS]:
+        conn.execute(sql(f"UPDATE agent_sessions SET metadata_json = json_set(coalesce(metadata_json, '{{}}'), '$.slip_news', json('true')) WHERE {_NOT_HEARD}"),
+                     {"sid": session_id})
     conn.execute(sql(
         f"UPDATE messages SET metadata_json = json_set(metadata_json, '$.{TAKEN}.told_with', :input) WHERE id = ("
         " SELECT id FROM messages WHERE session_id = :sid AND author = 'agent' AND context_seq IS NOT NULL ORDER BY context_seq DESC LIMIT 1"

@@ -243,3 +243,26 @@ async def test_what_it_strikes_itself_waits_no_more(talk, here, turn):  # noqa: 
         await vibe('send', '--done', ref, words='He said it by voice')
     with engine.connect() as conn:
         assert not matters.waits(conn, PERSON)
+
+
+async def test_the_news_of_the_slip_stands_above_his_next_input_and_counts_once_it_was_taken(talk, here):  # noqa: F811
+    """By the real road, before the input is taken and after. Said on a text that no input took, it is said again."""
+    from core import closing_slip
+
+    engine, owner, wakes = talk
+
+    def ends_as_ever(n):
+        with engine.begin() as conn:
+            seq = conn.exec_driver_sql('SELECT coalesce(max(context_seq), 0) + 1 FROM messages WHERE session_id=?', (PERSON,)).scalar()
+            conn.exec_driver_sql("INSERT INTO messages (id, session_id, platform, author, type, content_text, content_json, metadata_json, created_at, updated_at, context_seq) "
+                                 "VALUES (?, ?, 'avibe', 'agent', 'assistant', '', '{}', '{}', ?, ?, ?)", (f'msg_ever_{n}', PERSON, stamp := datetime.now(timezone.utc).isoformat(), stamp, seq))
+            if not closing_slip.heard_the_news(conn, PERSON):
+                closing_slip.tell_news(conn, PERSON, f'msg_ever_{n}')
+            return closing_slip.untold(conn, PERSON, None) == [closing_slip.NEWS]
+
+    assert ends_as_ever(1) and ends_as_ever(2)  # Between them a Turn whose final message a script reads: it takes no line.
+    _say(owner, here, 'How far are you?', 'ask')
+    assert f'[{closing_slip.NEWS}]' in (await takes(engine, wakes[-1], 'turn_first'))[1]
+    assert not ends_as_ever(3)
+    _say(owner, here, 'And now?', 'again')
+    assert not any(closing_slip.NEWS in line for line in (await takes(engine, wakes[-1], 'turn_second'))[1])

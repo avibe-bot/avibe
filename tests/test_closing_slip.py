@@ -514,6 +514,21 @@ async def test_the_line_of_the_old_command_goes_with_the_first_slip(engine, slip
         assert conn.exec_driver_sql('SELECT count(*) FROM session_who_lines').scalar() == 0
 
 
+async def test_the_news_is_no_slip_and_keeps_no_old_line(engine, slip, tmp_path):  # noqa: F811
+    """A Turn as ever, which is told of the slip, and then the first slip: that takes away what the old command said."""
+    from core.services import who
+
+    with engine.begin() as conn:
+        who.set_line(conn, SID, 'as of yesterday', datetime.now(timezone.utc))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('As ever.'))], [Done(assistant('{"next": {"x": null}}'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT line FROM session_who_lines').scalar() == 'as of yesterday'
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT count(*) FROM session_who_lines').scalar() == 0
+
+
 @pytest.mark.parametrize('broken', ['take', 'read', 'reached_nobody'])
 async def test_a_fault_of_ours_never_costs_the_turn_its_end(engine, slip, tmp_path, monkeypatch, broken):  # noqa: F811
     def fault(*args, **kwargs):
@@ -567,6 +582,46 @@ async def test_who_ends_a_turn_as_ever_is_told_of_the_slip_once_in_its_life(engi
     news = [closing_slip.NEWS]
     assert lines == ([news, [], []] if told else [[], news, []])
     assert len(harness.provider.requests) == 3 and not any(t['is_error'] for t in harness.controller.terminals)  # It costs no step.
+
+
+def test_a_damaged_record_of_the_session_costs_no_input_its_way(engine, session):  # noqa: F811
+    with engine.begin() as conn:
+        assert not closing_slip.heard_the_news(conn, SID)
+        conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json = '{' WHERE id = ?", (SID,))
+        assert closing_slip.heard_the_news(conn, SID)  # Nothing could keep that it did, so it is not told without end.
+        closing_slip.told_with(conn, SID, 'msg_1')
+
+
+@pytest.mark.parametrize('heard', [True, False])
+async def test_the_news_takes_the_writers_lock_once_and_a_busy_database_makes_no_other_line_of_it(engine, slip, tmp_path, monkeypatch, heard):  # noqa: F811
+    """Whoever keeps his habit ends so for ever. He waits for no lock then, and hears of no slip that he never wrote."""
+    from modules.agents.vibey import agent as vibey
+
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('As ever.'))], [Done(assistant('As ever.'))]], session_id=SID)
+    if heard:
+        await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+        with engine.begin() as conn:
+            closing_slip.told_with(conn, SID, 'msg_1')
+    asked, take_slip, lock = [], vibey.VibeyAgent._take_slip, vibey.reserve_write_lock
+
+    def busy(conn):
+        asked.append(1)
+        if len(asked) == 1:  # And free again for whatever comes next.
+            raise RuntimeError('database is locked')
+        return lock(conn)
+
+    def taking(self, run):
+        monkeypatch.setattr(vibey, 'reserve_write_lock', busy)
+        try:
+            return take_slip(self, run)
+        finally:
+            monkeypatch.setattr(vibey, 'reserve_write_lock', lock)
+
+    monkeypatch.setattr(vibey.VibeyAgent, '_take_slip', taking)
+    await harness.agent.handle_message(harness.request('Go on', **FROM_A_TASK))
+    with engine.connect() as conn:
+        assert closing_slip.untold(conn, SID, None) == [] and len(asked) == (0 if heard else 1)
+    assert not harness.controller.terminals[-1]['is_error']
 
 
 async def test_the_news_comes_only_to_who_is_asked_for_a_slip(engine, slip, tmp_path, monkeypatch):  # noqa: F811
