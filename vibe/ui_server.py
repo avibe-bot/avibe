@@ -1920,6 +1920,7 @@ _REMOTE_ACCESS_STATUS_PUBLIC_FIELDS = (
     "paired",
     "running",
     "pid_state",
+    "connector_presence",
     "transport_protocol",
     "settings",
     "direct",
@@ -11404,10 +11405,15 @@ def _owner_proxy_fields():
 
 
 def _device_owner_fields():
-    from vibe import binding_unbind
+    from vibe import binding_unbind, personal_claims
     fields = _owner_proxy_fields()
-    state = binding_unbind.device_state(_load_remote_access_config())
-    return {**fields, 'unbind': state} if state is not None else fields
+    config = _load_remote_access_config()
+    state = binding_unbind.device_state(config)
+    if state is not None:
+        fields = {**fields, 'unbind': state}
+    if personal_claims.tunnel_renewed_elsewhere(config):
+        fields = {**fields, 'tunnel_renewed_elsewhere': True}
+    return fields
 
 
 @app.route('/api/devices', methods=['GET'])
@@ -11990,6 +11996,7 @@ def _tell_devices_waiting() -> None:
 
 
 def _somebody_waits() -> bool:
+    """Whether a page that connects is told to ask. Not readable just now counts as yes: that costs one question, a no would lose the card."""
     from sqlalchemy.exc import SQLAlchemyError
     from storage import device_guard
     from storage.db import get_cached_sqlite_engine
@@ -12002,7 +12009,8 @@ def _somebody_waits() -> bool:
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
             return bool(device_guard.waiting(conn, remote_access.device_binding(config), None, int(time.time())))
     except (OSError, RuntimeError, SQLAlchemyError):
-        return False
+        logger.warning('could not read who waits', exc_info=True)
+        return True
 
 
 def _waiting_row(row, viewer, owner, owner_email):

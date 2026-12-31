@@ -34,10 +34,11 @@ def test_instance_policy_projects_only_eligible_registrations_without_changing_o
                                     sources=[first, second], state_store=store, **kwargs)
 
     baseline = render()
+    monkeypatch.setattr(supervisor_module, "SEND_ONLY_WHAT_IS_NEW", False)
     off = supervisor()
     off._generation = SimpleNamespace(manifest_sha256="a" * 64)
     assert not off.native_responses_enabled
-    monkeypatch.setattr(supervisor_module, "SEND_ONLY_WHAT_IS_NEW", True)
+    monkeypatch.undo()
     on = supervisor()
     assert not on.native_responses_enabled  # override/unknown running identity
     on._generation = SimpleNamespace(manifest_sha256="a" * 64)

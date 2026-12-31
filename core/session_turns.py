@@ -4438,12 +4438,13 @@ class SessionTurnManager:
                 run_ids = list(dict.fromkeys([*run_ids, *(str(spec.get("task_execution_id") or "") for spec in harness_sources)]))
                 if any(spec.get("task_trigger_kind") == "scheduled" for spec in harness_sources):
                     late = late_facts(conn, run_ids, warn_for=warn_for)
-                    whose = whose_note(conn, run_ids, receiver_session_id)
                 else:
                     # Quota re-entry owns Runs too, but is not a fresh dispatch.
                     trigger = harness_sources[0].get("task_trigger_kind")
                     if trigger in ("watch", "agent_run"):
                         late = late_facts(conn, run_ids, trigger=trigger, warn_for=warn_for)
+                if any(spec.get("task_trigger_kind") in ("scheduled", "watch") for spec in harness_sources):
+                    whose = whose_note(conn, run_ids, receiver_session_id)
             old = {str(spec.get("task_execution_id")): old_send_fact(command) for spec in harness_sources if (command := spec.get("old_command"))}
             read = turn_speech.final_is_read(conn, target_sid, harness_sources) if leader_turn_id and not speaks_by_send else {}
             harness_members = [(harness_source(spec, speaks_by_send=speaks_by_send), hint,

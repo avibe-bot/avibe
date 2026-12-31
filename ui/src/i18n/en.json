@@ -3278,7 +3278,18 @@
           "opencode": "OpenCode configuration"
         },
         "detailsLabel": "What an import does",
-        "details": "Subscription sign-ins move into Model Hub. API keys are copied as saved, with the originals kept by default. An import does not test keys online or fetch model lists; whether a key works shows when a model is first called."
+        "details": "Subscription sign-ins move into Model Hub. API keys are copied as saved, with the originals kept by default. An import does not test keys online or fetch model lists; whether a key works shows when a model is first called.",
+        "silentProjects": {
+          "one": "\"{{name}}\" didn't respond, so the keys in it weren't imported this time. They will be listed again once it is back.",
+          "many_one": "{{count}} project didn't respond, so the keys in it weren't imported this time. They will be listed again once it is back.",
+          "many_other": "{{count}} projects didn't respond, so the keys in them weren't imported this time. They will be listed again once they are back.",
+          "scanMany_one": "Avibe can't read the folder of {{count}} project right now.",
+          "scanMany_other": "Avibe can't read the folders of {{count}} projects right now.",
+          "shellKeptOne": "The key in your shell startup file was left in place, because that project may still use it. Once the project is back, both are listed again and you can clean them up then.",
+          "shellKeptMany": "The key in your shell startup file was left in place, because those projects may still use it. Once those projects are back, all of them are listed again and you can clean them up then.",
+          "show": "Show projects",
+          "hide": "Hide projects"
+        }
       },
       "sourceTest": {
         "open": "Test",
@@ -10147,6 +10158,7 @@
       "optimizing": "Connected; optimizing the route",
       "connecting": "Connecting…",
       "connected": "Connected",
+      "refused": "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it.",
       "held": {
         "statusDamaged": "Stopped: this computer's binding can't be read",
         "damagedLead": "This computer needs to be bound again",
@@ -10641,6 +10653,14 @@
       "body": "{{host}} was not set from this computer; someone may have its device key. Bind remote access again first, then take your old name back under Change the domain.",
       "action": "Go to Bind again",
       "bodySupport": "{{host}} was not set from this computer; someone may have its device key. Contact <mail>{{email}}</mail>."
+    },
+    "renewedElsewhere": {
+      "title": "The remote access key here is out of date",
+      "body": "This Avibe's key has been renewed, and the one here is the old one. There are two usual reasons: an earlier backup was restored here, or the same Avibe is also on another computer. Once remote access here disconnects, it cannot come back.",
+      "atComputer": "To go on using this computer, bind again here. If the copy on another computer was not made by you, bind again right away too: its remote access then stops.",
+      "fromElsewhere": "To go on using this one, go to the computer it runs on, open Connection under Devices, and bind again. If the copy on another computer was not made by you, do this right away too: its remote access then stops.",
+      "organization": "To go on using this one, the owner of this Avibe opens a terminal on the computer it runs on, runs vibe remote login, and binds it again. If the copy on another computer was not made by you, do this right away too: its remote access then stops.",
+      "rebindLine": "The remote access key here is out of date; once it disconnects it cannot come back. Bind again; if there is another copy, its remote access stops."
     },
     "rebind": {
       "title": "Bind remote access again",

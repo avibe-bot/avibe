@@ -29,7 +29,7 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
         let gone = XCTNSPredicateExpectation(
             predicate: NSPredicate { [self] _, _ in
-                !springboard.images["AvibeMark"].exists && !springboard.images["VibeyMascot"].exists
+                cardElements().isEmpty
             },
             object: nil
         )
@@ -45,19 +45,23 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
 
         // The first card waits on the extension's cold start (about 30 s on CI).
         requireOnScreen("compact island", timeout: 90) { elements in
-            elements.contains { $0.label == "AvibeMark" } && elements.contains { $0.isClock }
+            elements.contains { $0.label == self.partnerName } && elements.contains { $0.isClock }
         }
 
         springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.035)).press(forDuration: 1.5)
         requireOnScreen("expanded island", timeout: 30) { elements in
-            elements.contains { $0.label == self.title } && elements.contains { $0.isClock }
+            elements.contains { $0.label == self.partnerName }
+                && !elements.contains { $0.label == self.title }
+                && elements.contains { $0.isClock }
         }
 
         springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap()
         XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton"))
         XCUIDevice.shared.press(.home)
         requireOnScreen("Lock Screen", timeout: 30) { elements in
-            elements.contains { $0.label == self.title } && elements.contains { $0.isClock }
+            elements.contains { $0.label == self.partnerName }
+                && !elements.contains { $0.label == self.title }
+                && elements.contains { $0.isClock }
         }
     }
 
@@ -67,7 +71,7 @@ final class TurnLiveActivityLayoutUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
 
         requireOnScreen("partner compact island", timeout: 90) { elements in
-            elements.contains { $0.label == "VibeyMascot" } && !elements.contains { $0.isClock }
+            elements.contains { $0.label == self.partnerName } && !elements.contains { $0.isClock }
         }
         let compactShot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         compactShot.name = "partner compact island"

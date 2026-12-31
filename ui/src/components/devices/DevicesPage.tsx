@@ -42,7 +42,7 @@ import { useDamagedSignIn } from './useDamagedSignIn';
 import { useNow } from './useNow';
 import { useOptimizeRoute } from './useOptimizeRoute';
 import { useRebindOffered } from './useRebindOffered';
-import { claimProblem, rebindRefusal, tunnelFromStatus, type DevicesSnapshot } from './wire';
+import { claimProblem, connectorConfirmedStopped, connectorPresenceNotStopped, rebindRefusal, rebindUnavailable, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
 const REFRESH_MS = 30_000;
 /** A follow reads again this long after the read before it answered: soon at first, then less often. */
@@ -104,6 +104,7 @@ export function DevicesPage() {
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null);
   const [statusRead, setStatusRead] = useState<'loading' | 'known' | 'unknown'>('loading');
   const [credentialsDamaged, setCredentialsDamaged] = useState(false);
+  const [bindingRejected, setBindingRejected] = useState(false);
   const [damagedRebind, setDamagedRebind] = useState<Extract<RebindState, { state: 'damaged' }> | null>(null);
   /** Tracks whether `GET /api/remote-access/rebind` has answered since credentials became damaged,
    *  so the old clearing fallback never flashes while the overview is still in flight or unreachable. */
@@ -171,6 +172,18 @@ export function DevicesPage() {
     const mine = ++readCount.current;
     const current = () => alive.current && mine === readCount.current;
     if (localOwner) {
+      const rebindPromise = api.rebind();
+      void rebindPromise
+        .then((rebindState) => {
+          if (!current()) return;
+          setBindingRejected('rejected' in rebindState && rebindState.rejected === true);
+        })
+        .catch((error) => {
+          if (!current()) return;
+          if (error instanceof DevicesApiError && (error.status === 404 || rebindUnavailable(error.code) !== null)) {
+            setBindingRejected(false);
+          }
+        });
       void api.remoteCredentialsDamaged()
         .then((next) => {
           if (!current() || next === null) return;
@@ -180,7 +193,7 @@ export function DevicesPage() {
             setDamagedOverviewMode('pending');
             return;
           }
-          void api.rebind()
+          void rebindPromise
             .then((rebindState) => {
               if (!current()) return;
               if (rebindState.state === 'damaged' && rebindState.canSignIn === true) {
@@ -242,7 +255,9 @@ export function DevicesPage() {
         setStatusRead('known');
         // Read again through a tunnel that was supposed to be gone: it was not turned off after
         // all. What is known is only that the answer was lost.
-        if (nextStatus.running) setProblem((current) => (current === 'offFromAfar' || current === 'closedFromAfar' ? 'lost' : current));
+        if (nextStatus.running || connectorPresenceNotStopped(nextStatus)) {
+          setProblem((current) => (current === 'offFromAfar' || current === 'closedFromAfar' ? 'lost' : current));
+        }
       } else if (!closingFromAfar.current && !restrictingFromAfar.current) {
         setStatusRead('unknown');
       }
@@ -347,6 +362,12 @@ export function DevicesPage() {
   const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
   const damaged = localOwner && credentialsDamaged;
+  const connectorStopped = statusRead === 'known' && connectorConfirmedStopped(status);
+  const refused = localOwner && bindingRejected && !damaged && connectorStopped;
+  const connectorUnconfirmed = statusRead === 'known'
+    && status !== null
+    && !status.running
+    && (connectorPresenceNotStopped(status) || (localOwner && bindingRejected && !damaged && !connectorStopped));
   const damagedCanSignIn = damaged && damagedOverviewMode === 'signIn';
   const handleDamagedSignInBound = useCallback((healthReconnect: boolean) => {
     reportRemoteAuthorizationState('changed');
@@ -363,10 +384,10 @@ export function DevicesPage() {
     onBound: handleDamagedSignInBound,
   });
   const startingStill = justStarted && Boolean(status) && (!status?.paired || !hostOf(status) || !(status.running || status.pid_state === 'unknown'));
-  const connecting = startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting');
-  // An unbinding the instance carries on with is followed too, until it settles.
+  const connecting = !refused && (startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting'));
+  // An unbinding the instance carries on with, or a passing unknown connector presence, is followed too.
   const unbinding = snapshot.unbind?.state === 'unbinding';
-  const following = recovering || connecting || unbinding;
+  const following = recovering || connecting || unbinding || connectorUnconfirmed;
   useEffect(() => {
     if (!following) return undefined;
     // One read at a time, the next timed from the answer. On a fixed 2 s interval a list that
@@ -530,6 +551,7 @@ export function DevicesPage() {
     if (unbound && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
     if (unbound && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
     if (unbound) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
+    if (refused) return { state: 'refused', host, account: owner ? selfAccount : undefined };
     const organization = instanceKind === 'organization';
     // Show the sign-in row only while sign-in is offered or a claim is actively running. If the
     // overview stops offering sign-in after a refusal, fall back to the Connection row with the
@@ -548,14 +570,14 @@ export function DevicesPage() {
         ...(damagedSignInProp ? { damagedSignIn: damagedSignInProp } : {}),
       }
       : undefined;
-    if (statusRunning || statusPidState === 'unknown') {
+    if (statusRunning || statusPidState === 'unknown' || connectorUnconfirmed) {
       return {
         state: 'on',
         host,
         // The owner's own account, where this session carries one (at the computer itself it does not).
         account: owner ? selfAccount : undefined,
-        tunnel: liveTunnelState ?? 'unknown',
-        ms: liveTunnelMs,
+        tunnel: connectorUnconfirmed ? 'unknown' : (liveTunnelState ?? 'unknown'),
+        ms: connectorUnconfirmed ? undefined : liveTunnelMs,
         direct: statusDirectOn,
         busy: switching,
         ...damagedFlags,
@@ -565,6 +587,7 @@ export function DevicesPage() {
   }, [
     claimIssue,
     claimRequest.requested,
+    connectorUnconfirmed,
     damaged,
     damagedCanSignIn,
     damagedOverviewMode,
@@ -579,6 +602,7 @@ export function DevicesPage() {
     liveTunnelMs,
     liveTunnelState,
     owner,
+    refused,
     selfAccount,
     startingStill,
     statusDirectOn,
@@ -644,7 +668,7 @@ export function DevicesPage() {
       setSwitching(false);
       setConfirm(undefined);
       if (!read.readable) setProblem(outcome === 'done' ? 'closedFromAfar' : 'offFromAfar');
-      else if (!read.status?.running) setProblem('closedFromAfar');
+      else if (!(read.status?.running || connectorPresenceNotStopped(read.status))) setProblem('closedFromAfar');
       else if (outcome === 'done') setProblem('closedFromAfar');
       else if (outcome === 'refused') refused();
       else setProblem('lost');
@@ -1087,6 +1111,9 @@ export function DevicesPage() {
       unlinkedHealth={snapshot.unlinkedHealth}
       healthHistory={snapshot.healthHistory}
       unrecognizedChange={unrecognizedChange}
+      tunnelRenewedElsewhere={snapshot.tunnelRenewedElsewhere}
+      remote={remote}
+      organization={instanceKind === 'organization'}
       // 「解除绑定」 as the instance reports it: running, or done, with the name it had and its day
       // (30 days where the instance gives none).
       unbind={unbindProp}

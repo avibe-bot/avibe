@@ -8,7 +8,8 @@ import logging
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Collection, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
 
 from sqlalchemy import func, literal_column, select
 
@@ -60,6 +61,7 @@ from .migration import (
     MigrationPausedError,
     MigrationCredentialsInvalidError,
     MigrationReauthorizationRequiredError,
+    silent_projects,
 )
 from .migration_journal import TakeoverStateError
 from .provenance import PROVENANCE_SETTLEMENT_WAIT_SECONDS
@@ -329,6 +331,26 @@ def _is_disk_full_error(error: Exception) -> bool:
     return isinstance(code, int) and code in DISK_FULL_ERRNOS
 
 
+def _engine_down(exc: Exception, reason: Any) -> ModelHubError:
+    """``engine_down`` with the given reason and the closed-list download failure cause; never the exception's text."""
+    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
+
+    failure_cause = getattr(exc, "download_failure_cause", None)
+    if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
+        failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
+    data: dict[str, Any] = {}
+    if isinstance(reason, str) and reason:
+        data["reason"] = reason
+    if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
+        data["download_failure_cause"] = failure_cause
+    return ModelHubError(
+        "engine_down",
+        status=503,
+        data=data or None,
+        local_error_detail=local_error_detail(exc),
+    )
+
+
 async def ensure_runtime_dependency(
     adapter: EngineAdapter,
     *,
@@ -336,8 +358,6 @@ async def ensure_runtime_dependency(
     offline: bool = False,
 ) -> EngineEnsureResult:
     """Converge the pinned engine through a controller-owned adapter."""
-
-    from core.dependency_network import DOWNLOAD_FAILURE_CAUSES, classify_download_failure_cause
 
     ensure = getattr(adapter, "ensure_installed", None)
     if not callable(ensure):
@@ -347,44 +367,13 @@ async def ensure_runtime_dependency(
     except RuntimePlatformUnsupportedError:
         raise ModelHubError("runtime_platform_unsupported", status=422) from None
     except EngineUnavailableError as exc:
-        reason = getattr(exc, "reason", None)
-        failure_cause = getattr(exc, "download_failure_cause", None)
-        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
-            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
-        data: dict[str, Any] = {}
-        if isinstance(reason, str) and reason:
-            data["reason"] = reason
-        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
-            data["download_failure_cause"] = failure_cause
-        raise ModelHubError(
-            "engine_down",
-            status=503,
-            data=data or None,
-            local_error_detail=local_error_detail(exc),
-        ) from None
+        raise _engine_down(exc, getattr(exc, "reason", None)) from None
     except ModelHubError:
         raise
     except Exception as exc:
+        # Any other error names only an engine reason of ours.
         reason = getattr(exc, "reason", None)
-        safe_reason = (
-            reason
-            if isinstance(reason, str) and reason.startswith("model_hub_engine_")
-            else None
-        )
-        failure_cause = getattr(exc, "download_failure_cause", None)
-        if not (isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES):
-            failure_cause = classify_download_failure_cause(os_errno=local_os_errno(exc))
-        data = {}
-        if safe_reason:
-            data["reason"] = safe_reason
-        if isinstance(failure_cause, str) and failure_cause in DOWNLOAD_FAILURE_CAUSES:
-            data["download_failure_cause"] = failure_cause
-        raise ModelHubError(
-            "engine_down",
-            status=503,
-            data=data or None,
-            local_error_detail=local_error_detail(exc),
-        ) from None
+        raise _engine_down(exc, reason if isinstance(reason, str) and reason.startswith("model_hub_engine_") else None) from None
 
 
 def runtime_dependency_payload(
@@ -2412,23 +2401,23 @@ class _ModelHubUsageAndProbeMixin:
                 for row in pending["items"]
             ]}
         config = self.store.load()
+        roots = self.migration_project_roots()
+        items = _service().scan_native_configs(
+            config,
+            mask_credential=_service()._mask_credential,
+            home=self.migration_home,
+            validate_base_url=_service()._validated_base_url,
+            project_roots=roots,
+            clean_native_stores=(self.migration_journal.completed() or {}).get("clean_native_stores"),
+            retained_native_ids=(self.migration_journal.completed() or {}).get("retained_native_ids"),
+            legacy_auth=(
+                self.store.native_auth_snapshot(tuple(sorted(MODEL_HUB_NATIVE_BACKENDS)))
+                if isinstance(self.store, V2ModelHubConfigStore) else None
+            ),
+        )
         return {
-            "items": [
-                item.to_payload()
-                for item in _service().scan_native_configs(
-                    config,
-                    mask_credential=_service()._mask_credential,
-                    home=self.migration_home,
-                    validate_base_url=_service()._validated_base_url,
-                    project_roots=self.migration_project_roots(),
-                    clean_native_stores=(self.migration_journal.completed() or {}).get("clean_native_stores"),
-                    retained_native_ids=(self.migration_journal.completed() or {}).get("retained_native_ids"),
-                    legacy_auth=(
-                        self.store.native_auth_snapshot(tuple(sorted(MODEL_HUB_NATIVE_BACKENDS)))
-                        if isinstance(self.store, V2ModelHubConfigStore) else None
-                    ),
-                )
-            ]
+            "items": [item.to_payload() for item in items],
+            "silent_projects": self._project_names(silent_projects(items, roots)),
         }
 
     async def migration_apply(self, item_ids: object, clean_api_keys: object = False) -> dict:
@@ -2455,7 +2444,7 @@ class _ModelHubUsageAndProbeMixin:
                 ), name="model-hub-native-takeover")
                 self._migration_task = task
                 self._migration_item_ids = selection
-            applied, added_to = await await_owned_task(task)
+            applied, added_to, left_out = await await_owned_task(task)
             self._settle_absent_later()
         except MigrationCredentialsInvalidError:
             raise ModelHubError("migration_credentials_invalid", status=409) from None
@@ -2493,7 +2482,17 @@ class _ModelHubUsageAndProbeMixin:
             "applied": applied,
             "sources": self.list_sources(),
             "added_to": added_to,
+            "silent_projects": await asyncio.to_thread(self._project_names, left_out.projects),
+            "shell_kept": left_out.shell_kept,
         }
+
+    def _project_names(self, roots: Collection[Path]) -> list[str]:
+        """An import that is done is not reported as failed because a name cannot be looked up."""
+        try:
+            return self.migration_project_names(roots)
+        except Exception:
+            logger.warning("Model Hub could not look up the names of projects", exc_info=True)
+            return [root.name or str(root) for root in roots]
 
 
 __all__ = [

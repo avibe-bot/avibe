@@ -371,6 +371,7 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT, required: bool = False):
     tick repeats, and record cleanups that nothing repeats wait
     ``CLEANUP_LOCK_WAIT_SECONDS``. A lock file that cannot be opened leaves
     only the per-process locks unless the caller requires the shared lock.
+    The yielded flag says whether cross-process exclusion was obtained.
     """
 
     # Import lazily because storage's package initializer imports V2Config.
@@ -388,10 +389,10 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT, required: bool = False):
         if required:
             raise
         logger.warning("Tunnel connector lifecycle lock is unavailable", exc_info=True)
-        yield
+        yield False
         return
     try:
-        yield
+        yield True
     finally:
         lock.release()
 
@@ -740,7 +741,7 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
 
 
 def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, candidate: bool = False) -> int:
-    return runtime.spawn_background(
+    pid = runtime.spawn_background(
         command,
         _candidate_pid_path() if candidate else _pid_path(),
         _candidate_cloudflared_stdout_path().name if candidate else "remote_access_cloudflared_stdout.log",
@@ -748,6 +749,15 @@ def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, can
         env=_connector_environment(config, protocol),
         bind_process_home=True,
     )
+    # Linux can briefly expose an empty command line after exec. Give only
+    # this new child time to become identifiable before its first readiness check.
+    deadline = time.monotonic() + 2.0
+    while _cloudflared_pid_state(pid) == "unknown":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
+    return pid
 
 
 def _connector_command(binary: str, metrics_url: str) -> list[str]:
@@ -1423,6 +1433,44 @@ def _live_network_edge_locations(active: dict[str, Any], pid: int | None) -> lis
     return list(sample.edge_locations)
 
 
+def _connector_presence(pid: int | None, pid_state: str) -> str:
+    """Any tracked connector can serve during handover. This is not a readiness check."""
+    if pid_state == 'cloudflared':
+        return 'running'
+    try:
+        # Do not infer absence between spawn and publication. The ordinary
+        # best-effort readers conflate unreadable records with missing ones.
+        with _connector_lifecycle(timeout=0, required=True):
+            recorded = []
+            for path in (_pid_path(), _candidate_pid_path()):
+                try:
+                    recorded.append(int(path.read_text(encoding='utf-8')))
+                except FileNotFoundError:
+                    pass
+            try:
+                state = json.loads(_state_path().read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                state = {}
+            if not isinstance(state, dict):
+                return 'unknown'
+            if 'pid' in state:  # Also covers records predating the active slot.
+                recorded.append(state['pid'])
+            for slot in ('active', 'candidate', 'draining'):
+                record = state.get(slot)
+                if record is not None:
+                    recorded.append(record['pid'])
+            if any(type(value) is not int or value <= 0 for value in recorded):
+                return 'unknown'
+            states = {pid_state}
+            for other in set(recorded) - {pid}:
+                states.add(_cloudflared_pid_state(other))
+            if 'cloudflared' in states:
+                return 'running'
+            return 'stopped' if states <= {'dead', 'other'} else 'unknown'
+    except (_ConnectorLifecycleBusy, OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return 'unknown'
+
+
 def status(
     config: V2Config | None = None,
     *,
@@ -1437,6 +1485,7 @@ def status(
     pid = _read_pid()
     pid_state = _cloudflared_pid_state(pid)
     running = pid_state == "cloudflared"
+    presence = _connector_presence(pid, pid_state)
     if pid and pid_state in {"dead", "other"}:
         _discard_exited_connector_records(pid)
     cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None) if config else None
@@ -1450,6 +1499,7 @@ def status(
         "running": running,
         "pid": pid if running or pid_state == "unknown" else None,
         "pid_state": pid_state,
+        "connector_presence": presence,
         "binary_found": bool(binary),
         "binary_path": binary,
         "binary_version": _version(binary) if binary else None,
@@ -5095,11 +5145,42 @@ def _reconcile_pending_tail_rollback() -> None:
     _finish_reconciled_recovery("failed", result_protocol=previous_protocol)
 
 
+def _reconcile_exited_candidate() -> None:
+    """Release a candidate left behind when its cleanup couldn't take the lock.
+
+    A settings change can be testing a live child outside the lock with no
+    recovery thread. Unlike startup reconciliation, never stop or adopt it.
+    """
+    candidate = _state_connector('candidate')
+    if not candidate or 'pin_attempt' in candidate:
+        return
+    pid = candidate.get('pid')
+    if type(pid) is not int or pid <= 0 or _cloudflared_pid_state(pid) not in {'dead', 'other'}:
+        return
+
+    from vibe.connection_settings import journal
+    with _connector_lifecycle(timeout=0, required=True), _RECOVERY_LOCK, _CONNECTOR_LOCK:
+        if _RECOVERY_THREAD is not None or (tunnel_renewal.ENABLED and tunnel_renewal.lane_busy(unknown_is_busy=True)):
+            return
+        if journal.owns_connector_lane():
+            return
+        state = _read_state()
+        if not state or state.get('candidate') != candidate or _cloudflared_pid_state(pid) not in {'dead', 'other'}:
+            return
+        path = _candidate_pid_path()
+        if _read_pid_file(path) == pid:
+            path.unlink(missing_ok=True)
+        state['candidate'] = None
+        runtime.write_json(_state_path(), state)
+
+
 def _reconcile_connector_lifecycle() -> None:
     try:
         _reconcile_pending_tail_rollback()
         if _pending_tail_rollback() is None:
             _reconcile_draining_connector()
+        # Only this step requires the shared lock even when opening it fails.
+        _reconcile_exited_candidate()
     except _ConnectorLifecycleBusy:
         logger.debug("Tunnel connector lifecycle is busy; reconciling on a later tick")
     except Exception:
@@ -5376,12 +5457,30 @@ def _write_device_access_switch(config, enabled):
                                binding=binding,subject=subject,device=device,now=int(time.time()))
 
 
+def _discard_invalid_pid_marker() -> None:
+    """Under the lifecycle lock, distinguish a torn PID from a failed read."""
+    path = _pid_path()
+    try:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return
+    try:
+        int(text.strip())
+    except ValueError:
+        # An interrupted write can leave an empty file. Never infer anything
+        # about a process from it; the independent slot records still count.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning('Could not remove invalid tunnel PID marker', exc_info=True)
+
+
 def stop(config: V2Config | None = None) -> dict[str, Any]:
     """Stop the connector and withdraw the request that keeps one running."""
 
     from vibe import binding_admission as gate
     try:
-        with _connector_lifecycle():
+        with _connector_lifecycle() as locked:
             if gate.reset_in_progress() and not gate.owns_reset_admission():
                 return {'ok': False, 'error': 'reset_in_progress', 'status': 409}
             requested = _connector_requested_path().is_file()
@@ -5394,6 +5493,8 @@ def stop(config: V2Config | None = None) -> dict[str, Any]:
                 logger.warning("Could not withdraw the tunnel connector request", exc_info=True)
                 result = _stop_connector(config)
                 return {**result, "ok": False, "error": "remote_access_request_withdraw_failed", "detail": str(exc)}
+            if locked:
+                _discard_invalid_pid_marker()
             result = _stop_connector(config)
             if requested and result.get('ok'):
                 _record_device_access_switch(config, False)
@@ -7702,8 +7803,11 @@ def _persist_pairing_impl(
     if prepared:
         try:
             prepared = store.prepare_live(prepared)
-        except Exception:
-            return {'ok': False, 'error': 'pairing_save_failed_after_redeem', 'pairing': {'recoverable': True}}
+        except Exception as exc:
+            # As without avault: a computer that keeps nothing sealed is bound all the same, and the service seals it
+            # once that works. In place of sealed credentials the publication below refuses this.
+            logger.warning('Remote access credentials could not be sealed while binding: %s', type(exc).__name__)
+            prepared = {}
     with _pairing_persist_lock():
         if _read_pending_pairing_record() != (record, None):
             return {'ok': False, 'error': 'pairing_superseded_after_redeem', 'status': 409}

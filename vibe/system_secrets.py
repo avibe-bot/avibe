@@ -287,7 +287,8 @@ class SystemSecretStore:
                     # (possibly years-earlier) publication of the old envelope.
                     if previous is not None:
                         try:
-                            os.utime(previous, follow_symlinks=False)
+                            # Windows refuses the call outright when asked not to follow links.
+                            os.utime(previous, follow_symlinks=os.utime not in os.supports_follow_symlinks)
                         except FileNotFoundError:
                             pass
                     path = self.path(key, update.generation)
@@ -763,11 +764,10 @@ def controller_health(health) -> dict:
         cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
     except (OSError, ValueError):
         return health.summary()
-    key = _remote_key(cloud)
+    # What failed at the start, or since, is kept with the credentials it failed for. Binding again puts others in their
+    # place, in the page's process: about those this one knows nothing bad.
     with _metadata:
-        status = _incidents.get(key)
-        if key and not status and key not in _cache:
-            return health.summary()
+        status = _incidents.get(_remote_key(cloud))
     return replace(health, remote_access=status.state if status else 'ok',
                    remote_access_since=status.since if status else None).summary()
 

@@ -79,7 +79,12 @@ export function RebindRow({ state, canReset, needsBrowser, open, damagedSignIn, 
       lines = (
         <>
           <Line>{t('devices.rebind.hint')}</Line>
-          {state.rejected && <Line tone="warning">{t(state.tunnelRunning ? 'devices.rebind.rejectedTunnelRunning' : 'devices.rebind.rejected')}</Line>}
+          {state.rejected ? (
+            <Line tone="warning">{t(state.tunnelRunning ? 'devices.rebind.rejectedTunnelRunning' : 'devices.rebind.rejected')}</Line>
+          ) : !state.organization && state.tunnelRenewedElsewhere ? (
+            /* ui/design: settings/devices-rename/rebind-renewed-elsewhere */
+            <Line tone="warning">{t('devices.renewedElsewhere.rebindLine')}</Line>
+          ) : null}
           {state.replayRefused && <Line tone="warning">{t('devices.rebind.replayRefused')}</Line>}
           {state.refusal && <Line tone="warning">{rebindRefusalText(t, state.refusal)}</Line>}
           {state.organization && <Line>{t('devices.rebind.organization')}</Line>}
@@ -243,6 +248,7 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
   const close = (open: boolean) => { if (!open) actions.onRebindClose?.(); };
   const domain = host ?? t('devices.rebind.currentDomain');
   if (dialog.kind === 'confirm') {
+    const renewedElsewhere = state.state === 'ready' && !state.rejected && !state.organization && Boolean(state.tunnelRenewedElsewhere);
     return (
       <Dialog open onOpenChange={close}>
         <DialogContent className="max-w-md" closeLabel={t('common.close')}>
@@ -252,7 +258,9 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
               <KeptTail text={t('devices.rebind.confirmBody')} />
             </DialogDescription>
           </DialogHeader>
-          <p className="text-[13px] leading-relaxed text-foreground"><KeptTail text={t('devices.rebind.copiedData')} /></p>
+          {!renewedElsewhere && (
+            <p className="text-[13px] leading-relaxed text-foreground"><KeptTail text={t('devices.rebind.copiedData')} /></p>
+          )}
           <DialogFooter>
             <Button variant="ghost" onClick={actions.onRebindClose}>{t('common.cancel')}</Button>
             <Button variant="destructive" disabled={busy} onClick={actions.onRebindConfirm}>{t('devices.rebind.action')}</Button>

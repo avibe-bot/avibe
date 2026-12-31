@@ -144,6 +144,14 @@ def codex_config_paths(home: Path | None, projects: tuple[Path, ...]) -> tuple[P
     return tuple(dict.fromkeys([config_path.absolute(), *(root / ".codex/config.toml" for root in projects)]))
 
 
+def project_config_paths(project: Path, home: Path | None) -> tuple[Path, ...]:
+    """Every file in which an assistant looks for its settings in this project."""
+    return tuple(
+        path for listed in (claude_settings_paths, codex_config_paths, opencode_config_paths)
+        for path in listed(home, (project,)) if path.is_relative_to(project)
+    )
+
+
 def is_project_config(path: Path, home: Path | None) -> bool:
     """Whether a project owns this file. Never a login, a shell file or a file of the home folder, also where that folder
     is a project itself. Told by its name, so it holds for a project he has removed from Avibe meanwhile."""

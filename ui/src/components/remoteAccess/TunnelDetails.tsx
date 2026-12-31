@@ -10,6 +10,7 @@ import type { TranslationKey } from '@/i18n/types';
 import type { DirectMeasurement, MeasureLeg } from '@/lib/nativeDirectMeasure';
 import { getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import { timeParts } from '../devices/format';
+import { connectorPresenceNotStopped } from '../devices/wire';
 import { KeptTail } from '../ui/kept-tail';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -38,7 +39,13 @@ const diagnosticKeys = {
 function NetworkPath({ status, now }: { status: RemoteAccessStatus; now: number }) {
   const { t } = useTranslation();
   const networkPath = status.network_path;
-  if (!status.running || !networkPath) return <p className="text-[12px] text-muted">{t('devices.connection.noNetworkPath')}</p>;
+  if (!status.running || !networkPath) {
+    return (
+      <p className="text-[12px] text-muted">
+        {t(!status.running && connectorPresenceNotStopped(status) ? 'devices.reach.tunnelUnknown' : 'devices.connection.noNetworkPath')}
+      </p>
+    );
+  }
   const place = (location: CloudflareEdgeLocation) => (
     location.location ? t('devices.connection.edgePlace', { place: location.location, colo: location.colo }) : location.colo
   );

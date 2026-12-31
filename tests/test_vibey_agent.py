@@ -1031,10 +1031,10 @@ async def test_stalled_models_scan_does_not_hold_another_folders_chat(
     monkeypatch.setattr(Path, "open", park)
 
     async def scan():
-        # Named, never left out: a row with a config blocker holds back the switch of its backend.
-        rows = (await dispatch_model_hub_rpc(service, "migration_scan", {}))["items"]
-        [lost] = [row for row in rows if str(settings) in row["source_paths"]]
-        assert lost["config_blocker"] and lost["proposed_action"] != "import"
+        # Named, never left out; and it holds nothing up.
+        found = await dispatch_model_hub_rpc(service, "migration_scan", {})
+        [lost] = [row for row in found["items"] if str(settings) in row["source_paths"]]
+        assert not lost["config_blocker"] and lost["proposed_action"] != "import" and found["silent_projects"] == ["project"]
 
     first = asyncio.create_task(scan())
     try:
