@@ -1294,6 +1294,8 @@
     "onboarding.providers.gatewayStarting",
     "onboarding.providers.gatewayNotReady",
     "onboarding.providers.gatewayDownloadStopped",
+    "onboarding.providers.gatewayDownloadDiskFull",
+    "onboarding.providers.gatewayDownloadFailedOther",
     "onboarding.providers.cardKeyDetected",
     "onboarding.providers.cardKeyAdded",
     "onboarding.providers.cardImported",

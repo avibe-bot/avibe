@@ -73,11 +73,6 @@ TEXT = {
         "  vibe remote rebind"
     ),
     "starting": "Starting Avibe on this computer.",
-    "start_failed": (
-        "This computer is bound, but Avibe is not running yet, so the address does not\n"
-        "open. Start it with:\n"
-        "  vibe start"
-    ),
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
     "belongs": "This Avibe belongs to the organization {organization}.",
     "moved": "Its address opened {computer} before. That computer can no longer be opened remotely.",
@@ -277,7 +272,7 @@ def say_standing(host: str, email: str, *, started: bool) -> int:
     from vibe import cli
 
     if not started:
-        print(TEXT["start_failed"], file=sys.stderr)
+        print(remote_rebind.TEXT["avibe_not_running"], file=sys.stderr)
         return 1
     print()
     if not remote_rebind.read_state()[1] and remote_rebind._remote_access_disabled():
