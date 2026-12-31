@@ -566,6 +566,24 @@ def asr_telemetry():
         # the applied hold-start threshold came from.
         "holdSurface": _VOICE_HOLD_SURFACES,
         "holdStartSource": _VOICE_HOLD_START_SOURCES,
+        "realtimeError": {
+            "realtime_timeout",
+            "realtime_closed",
+            "realtime_socket_error",
+            "upstream_timeout",
+            "upstream_finish_timeout",
+            "upstream_buffer_overflow",
+            "upstream_unavailable",
+            "upstream_closed",
+            "client_idle_timeout",
+            "client_start_timeout",
+            "finish_hedged",
+            "liveness_timeout",
+            "queue_overflow",
+            "empty",
+            "cloud_unavailable",
+            "other",
+        },
     }
     outcome = payload.get("outcome")
     if not isinstance(outcome, str) or outcome not in enum_fields["outcome"]:
@@ -616,6 +634,8 @@ def asr_telemetry():
         "stopToInsertionMs",
         "firstPreviewMs",
         "stopToFinalMs",
+        "wsOpenMs",
+        "readyMs",
         "voicedReadings",
         "micMs",
         "pressMs",
@@ -652,6 +672,17 @@ def asr_telemetry():
             return jsonify({"error": "invalid_field", "field": key}), 400
         sanitized[key] = value
 
+    # Accept legacy `tokenMs` from clients without changing their wire contract,
+    # but persist it under `mintMs` so the log redactor never treats the key as
+    # a credential and truncates the JSON line.
+    for key in ("tokenMs", "mintMs"):
+        if key not in payload:
+            continue
+        value = payload[key]
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 10**12:
+            return jsonify({"error": "invalid_field", "field": key}), 400
+        sanitized["mintMs"] = value
+
     if "peakDbfs" in payload:
         peak_dbfs = payload["peakDbfs"]
         if (
@@ -682,6 +713,11 @@ def asr_telemetry():
             return jsonify({"error": "invalid_field", "field": "realtime"}), 400
         sanitized["realtime"] = payload["realtime"]
 
+    if "realtimeHedged" in payload:
+        if not isinstance(payload["realtimeHedged"], bool):
+            return jsonify({"error": "invalid_field", "field": "realtimeHedged"}), 400
+        sanitized["realtimeHedged"] = payload["realtimeHedged"]
+
     if "pageStalled" in payload:
         if not isinstance(payload["pageStalled"], bool):
             return jsonify({"error": "invalid_field", "field": "pageStalled"}), 400
@@ -702,6 +738,7 @@ def asr_telemetry():
 def asr_status():
     """Whether voice transcription is available (Vibe Cloud paired + enabled) so
     the composer can show/hide the mic button instead of guessing."""
+    from core import read_aloud
     from core.audio_asr import AudioAsrService
     from core.services import settings as settings_service
     from storage import message_deliveries
@@ -726,6 +763,8 @@ def asr_status():
                 # This account's answer to the voice disclosure: "granted",
                 # "declined", or null when it has not been asked.
                 "consent": ui_server._voice_consent_for(ui_server._voice_consent_user_key()),
+                # Whether a partner's message can be read aloud here (``core/read_aloud.py``), under the same answer.
+                "read_aloud": read_aloud.offers(config),
                 # Whether, in the iOS App, the App recognises holds and records
                 # every take (``audio_asr.app_hold``); false is the off switch.
                 "app_hold": getattr(audio_asr_config, "app_hold", True) is not False,

@@ -128,16 +128,17 @@ def _new_record(config):
 
 
 def _damaged_candidate():
+    from vibe import personal_claims
     from vibe.binding_unbind import root_stamp
     if gate.reset_in_progress():
         raise ClaimError('operation_in_progress')
-    gate.check_rename_admission()
+    gate.check_rename_admission(clearing_damaged=True)
     cfg = local._config()
     _, status = resolve_remote_access(cfg)
     if status.state != 'needs_reentry' or not cfg.remote_access.vibe_cloud.instance_id:
         raise ClaimError(status.error or 'local_binding_changed')
     pending, error = remote._read_pending_pairing_record()
-    if error or (pending and not remote._issuer_replay_refused(pending)):
+    if error or (pending and not remote._issuer_replay_refused(pending) and not personal_claims.unanswered(pending)):
         raise ClaimError('pairing_recovery_required')
     from storage.mobile_store import has_synced_health_data
     try:

@@ -238,7 +238,7 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
             when = ""
             with suppress(Exception):  # Without a time that can be read, the writer alone.
                 when = f" {datetime.fromisoformat(words['at'].replace('Z', '+00:00')).astimezone():%m-%d %H:%M}"
-            result[run_id] = f"written by {'you' if words['by'] == receiver else address_of(words['by'])}{when}, not by the user"
+            result[run_id] = f"written by {'you' if words['by'] == receiver else address_of(words['by'], conn=conn)}{when}, not by the user"
         except Exception:
             # What nobody can read must never keep a Task from starting.
             logging.getLogger(__name__).warning("The writer of Run=%s could not be read", run_id, exc_info=True)

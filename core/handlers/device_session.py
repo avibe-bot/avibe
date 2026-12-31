@@ -8,20 +8,22 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import threading
 import time
+import unicodedata
 from uuid import uuid4
 
 from sqlalchemy import select
 
 from core import async_timeouts
 from core import surface_v1 as wire
-from core.bots import bot_from_agent, bot_session_id, bot_voice, voice_target_refusal
+from core.bots import bot_from_agent, bot_voice, voice_target_refusal
+from core.device_farewell import is_quiet_handoff
 from core.handlers.device_chat import identifier
 from core.handlers.device_idle import QuietHours, quiet_settings, resolve_quiet_hours
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
 from core.handlers.surface_text import sentences, spoken_text, transcript
 from core.runtime_work import land_step
 from storage import device_pending, surface_text, voice_hardware_setting
-from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.agent_session_rows import bot_session_id_for_handle, visible_bot_session_agent_id
 from storage.db import get_cached_sqlite_engine
 from storage.models import agents
 from vibe.i18n import t
@@ -144,7 +146,7 @@ class DeviceSessions:
     def _agent(self, conn, bot):
         from core.vibe_agents import VibeAgentStore
 
-        aid = visible_bot_session_agent_id(conn, bot_session_id(bot))
+        aid = visible_bot_session_agent_id(conn, bot_session_id_for_handle(conn, bot))
         row = conn.execute(select(agents).where(agents.c.id == aid)).mappings().one_or_none() if aid else None
         agent = VibeAgentStore._from_row(row) if row else None
         if agent is None or voice_target_refusal(agent) is not None or bot_from_agent(agent) is None:
@@ -493,7 +495,12 @@ class DeviceSessions:
         # Handoff is synchronous after the atomic reservation, including when
         # disconnect arrived during that reservation. It owns no audio waiter.
         if state["dispatch_pending"]:
-            if not self.wakes.submit(bot_session_id(conversation.binding.bot), state["delivery_id"]):
+            def resolve_sid():
+                with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                    return bot_session_id_for_handle(conn, conversation.binding.bot)
+
+            target_sid = await asyncio.to_thread(resolve_sid)
+            if not self.wakes.submit(target_sid, state["delivery_id"]):
                 raise ValueError("device_session_busy")
         conversation.requests.add(rid)
         if cancelled:
@@ -581,6 +588,9 @@ class DeviceSessions:
                 return {"request_id": rid, "outcome": "silent"}
             if state["state"] == "retired" or state["completed"]:
                 reply = self._copy("sessionNotFinished")
+            elif is_quiet_handoff(text):
+                # The original words are already admitted; only omit the acknowledgment.
+                return {"request_id": rid, "outcome": "silent"}
             else:
                 name = " ".join(conversation.display_name.split())
                 reply = self._copy("sessionHandoff", name=name)
@@ -749,10 +759,16 @@ class DeviceSessions:
 
     def before_terminal(self, session_id):
         """Snapshot a positively online epoch before the terminal write."""
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            from storage.agent_session_rows import bot_handle_for_session
+
+            handle = bot_handle_for_session(conn, session_id)
+        if not handle:
+            return None
         with self._owners_lock:
             for conversation in self.conversations.values():
                 if (conversation.online and not conversation.closed
-                        and bot_session_id(conversation.binding.bot) == session_id):
+                        and conversation.binding.bot == handle):
                     return conversation, self._daytime(conversation)
         return None
 
@@ -840,6 +856,18 @@ class DeviceSessions:
         # before taking its snapshot, so a racing commit or wake cannot lose it.
         return conversation.signal.is_set() or self._badge_delay(conversation) <= 0
 
+    @staticmethod
+    def _fits_daytime_notification(part: str) -> bool:
+        if len(part) <= 12:
+            return True
+        # Keep mixed and other scripts in the short tier. Punctuation and spaces
+        # count toward the length without determining the script.
+        return len(part) <= 55 and all(
+            char.isascii() or not char.isalnum()
+            or unicodedata.name(char, "").startswith(("LATIN ", "FULLWIDTH LATIN "))
+            for char in part
+        )
+
     async def idle_status(self, peer, cid, *, allow_offer=True):
         conversation = self._conversation(cid)
         if not conversation.online or (allow_offer and not conversation.idle) or conversation.envelope is not None:
@@ -866,7 +894,8 @@ class DeviceSessions:
         if selected is None:
             return {"count": len(results)}
         rid = str(uuid4())
-        if selected_recent and not selected.over_budget and len(selected.parts) == 1:
+        if (selected_recent and not selected.over_budget and len(selected.parts) == 1
+                and (day is None or self._fits_daytime_notification(selected.parts[0]))):
             envelope = Envelope(rid, selected.request_id, selected.outputs, selected.parts, result=selected,
                                 notify=True, requires_recent=True)
         else:

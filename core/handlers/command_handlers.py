@@ -1147,7 +1147,8 @@ class CommandHandlers(BaseHandler):
 
     async def handle_partner_stop(self, context: MessageContext, handle: str) -> bool:
         from core.partner_stop import log_partner_stop
-        from core.bots import bot_session_id
+        from storage.agent_session_rows import bot_session_id_for_handle
+        from storage.db import get_cached_sqlite_engine
         from .im_delivery import partner_stop_target, RemovedBotNotice
 
         if not context.message_id or context.message_id == "None":
@@ -1157,7 +1158,12 @@ class CommandHandlers(BaseHandler):
             return False
         if not await asyncio.to_thread(self._partner_admin, context):
             return await self._deny_partner_stop(context)
-        press = _PartnerStop(bot_session_id(handle))
+
+        def _resolve_sid() -> str:
+            with get_cached_sqlite_engine().connect() as conn:
+                return bot_session_id_for_handle(conn, handle)
+
+        press = _PartnerStop(await asyncio.to_thread(_resolve_sid))
         try:
             target = await asyncio.to_thread(partner_stop_target, context, handle)
             if isinstance(target, RemovedBotNotice):

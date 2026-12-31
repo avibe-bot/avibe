@@ -25,16 +25,21 @@ const READONLY_PROJECT = '只读项目';
 const surface = (page: Page) =>
   page.getByTestId('desktop-tree').or(page.getByTestId('mobile-tree')).filter({ visible: true });
 
-/** The row's own navigation control — the dot and the name live inside it. */
-const rowButton = (page: Page, title: string) =>
-  surface(page).getByRole('button').filter({ hasText: title }).first();
-
-const dotOf = (button: Locator) => button.locator('span').first();
-const labelOf = (button: Locator, title: string) => button.getByText(title, { exact: true });
-
-/** The desktop row container: the element that carries the selected accent. */
+/** The row container (`div[data-topic]` on desktop, `a[data-topic]` on mobile). */
 const rowOf = (page: Page, title: string) =>
-  surface(page).locator('div:has(> button > span[title])').filter({ hasText: title }).first();
+  surface(page).locator('[data-topic]').filter({ hasText: title }).first();
+
+/** The row's own navigation control (inner `<button>` on desktop, the `<Link>` itself on mobile). */
+const rowButton = (page: Page, title: string) =>
+  surface(page).locator('a[data-topic], div[data-topic] > button').filter({ hasText: title }).first();
+
+/** The TopicFace container inside a row (fixed width; holds the avatar and status mark). */
+const faceOf = (row: Locator) => row.locator('span[aria-hidden="true"]').first();
+/** The pulsing ring on a running TopicFace, and the solid status dot beside it. */
+const pingOf = (row: Locator) => row.locator('[data-topic-running] .animate-ping').first();
+const solidDotOf = (row: Locator) =>
+  row.locator('[data-topic-running] span.relative.block, [data-topic-failed] span.relative.block').first();
+const labelOf = (row: Locator, title: string) => row.getByText(title, { exact: true });
 
 const expectSelectedRow = async (row: Locator) => {
   await expect(row).toHaveClass(/\bsession-row-selected\b/);
@@ -58,30 +63,30 @@ const boxOf = async (locator: Locator, what: string) => {
   return box!;
 };
 
-/** What the user sees line up (or not): the dot's centre and the name's left edge. */
+/** What the user sees line up (or not): the face's centre and the name's left edge. */
 const geometry = async (page: Page, title: string) => {
   const button = rowButton(page, title);
-  const dot = await boxOf(dotOf(button), `${title} dot`);
+  const face = await boxOf(faceOf(button), `${title} face`);
   const label = await boxOf(labelOf(button, title), `${title} name`);
-  return { dotCentreX: dot.x + dot.width / 2, nameLeft: label.x };
+  return { dotCentreX: face.x + face.width / 2, nameLeft: label.x };
 };
 
 /**
- * Reads the dot's real CSS animation, then walks its timeline by hand to sample
+ * Reads the running ping's real CSS animation, then walks its timeline by hand to sample
  * the whole cycle — including a second and third period, which is what "keeps
  * blinking" and "never disappears" actually mean.
  */
-const motionOf = (dot: Locator) =>
-  dot.evaluate((el) => {
-    const animations = el.getAnimations().filter((a): a is CSSAnimation => 'animationName' in a);
+const motionOf = (el: Locator) =>
+  el.evaluate((node) => {
+    const animations = node.getAnimations().filter((a): a is CSSAnimation => 'animationName' in a);
     if (animations.length === 0) return { animated: false as const };
     const [animation] = animations;
     const timing = animation.effect?.getTiming();
     animation.pause();
     const opacityAt: Record<string, number> = {};
-    for (const ms of [0, 250, 500, 1000, 1500, 2000, 2500, 3000, 4000]) {
+    for (const ms of [0, 250, 500, 750, 1000, 1750, 2000]) {
       animation.currentTime = ms;
-      opacityAt[String(ms)] = Number(getComputedStyle(el).opacity);
+      opacityAt[String(ms)] = Number(getComputedStyle(node).opacity);
     }
     animation.play();
     return {
@@ -94,25 +99,20 @@ const motionOf = (dot: Locator) =>
   });
 
 /** Untouched wall-clock evidence that the declared animation is really running. */
-const opacityOf = (dot: Locator) => dot.evaluate((el) => Number(getComputedStyle(el).opacity));
+const opacityOf = (el: Locator) => el.evaluate((node) => Number(getComputedStyle(node).opacity));
 
-const expectGentleTwoSecondPulse = (motion: Awaited<ReturnType<typeof motionOf>>) => {
-  expect(motion.animated, 'the running dot should carry a CSS animation').toBe(true);
+const expectContinuousPing = (motion: Awaited<ReturnType<typeof motionOf>>) => {
+  expect(motion.animated, 'the running mark should carry a CSS animation').toBe(true);
   if (!motion.animated) return;
-  expect(motion.name).toBe('pulse');
-  expect(motion.durationMs).toBe(2000);
-  expect(motion.endless, 'the pulse should not stop on its own').toBe(true);
-  // Cycle boundaries: full at the ends, half-lit at the middle, and the same
-  // again one and two periods later.
-  expect(motion.opacityAt['0']).toBeCloseTo(1, 2);
-  expect(motion.opacityAt['1000']).toBeCloseTo(0.5, 2);
-  expect(motion.opacityAt['2000']).toBeCloseTo(1, 2);
-  expect(motion.opacityAt['3000']).toBeCloseTo(0.5, 2);
-  expect(motion.opacityAt['4000']).toBeCloseTo(1, 2);
-  // Gentle: the dot dims, it never goes out.
-  const samples = Object.values(motion.opacityAt);
-  expect(Math.min(...samples)).toBeGreaterThanOrEqual(0.5);
-  expect(Math.max(...samples)).toBeLessThanOrEqual(1);
+  expect(motion.name).toBe('ping');
+  expect(motion.durationMs).toBe(1000);
+  expect(motion.endless, 'the ping should not stop on its own').toBe(true);
+  // Cycle boundaries: lit at period starts (0, 1000, 2000), faded by 75% (750, 1750).
+  expect(motion.opacityAt['0']).toBeGreaterThan(0.5);
+  expect(motion.opacityAt['750']).toBeLessThan(0.1);
+  expect(motion.opacityAt['1000']).toBeGreaterThan(0.5);
+  expect(motion.opacityAt['1750']).toBeLessThan(0.1);
+  expect(motion.opacityAt['2000']).toBeGreaterThan(0.5);
 };
 
 test.beforeEach(async ({ page }) => {
@@ -123,60 +123,62 @@ test.beforeEach(async ({ page }) => {
 });
 
 test('a running session keeps pulsing and an idle or failed one stays still', async ({ page }) => {
-  expectGentleTwoSecondPulse(await motionOf(dotOf(rowButton(page, RUNNING))));
+  const ping = pingOf(rowButton(page, RUNNING));
+  expectContinuousPing(await motionOf(ping));
 
-  // The same claim without touching the timeline: left alone, the dot's opacity
-  // is somewhere else half a period later.
-  const first = await opacityOf(dotOf(rowButton(page, RUNNING))); // resumed at ~0
-  await page.waitForTimeout(700);
-  const second = await opacityOf(dotOf(rowButton(page, RUNNING)));
-  expect(Math.abs(second - first), 'the dot should visibly change on its own').toBeGreaterThan(0.05);
-
-  for (const still of [IDLE, FAILED]) {
-    expect((await motionOf(dotOf(rowButton(page, still)))).animated, `${still} should not pulse`).toBe(false);
+  // The same claim without touching the timeline: left alone, the ping's opacity
+  // moves across its 1s cycle on its own.
+  const samples: number[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    samples.push(await opacityOf(ping));
+    if (i < 3) await page.waitForTimeout(220);
   }
+  expect(Math.max(...samples) - Math.min(...samples), 'the ping should visibly change on its own').toBeGreaterThan(0.2);
+
+  await expect(rowButton(page, IDLE).locator('[data-topic-running], [data-topic-failed]')).toHaveCount(0);
+  await expect(rowButton(page, FAILED).locator('[data-topic-failed]')).toBeVisible();
+  await expect(pingOf(rowButton(page, FAILED))).toHaveCount(0);
+  expect((await motionOf(solidDotOf(rowButton(page, FAILED)))).animated, `${FAILED} should not pulse`).toBe(false);
 });
 
 test('the pulse follows the runtime status alone, not selection or the surface', async ({ page }) => {
   // Selecting the row must neither start nor stop the motion.
   await rowButton(page, IDLE).click();
-  expect((await motionOf(dotOf(rowButton(page, IDLE)))).animated, 'a selected idle row').toBe(false);
-  expectGentleTwoSecondPulse(await motionOf(dotOf(rowButton(page, RUNNING))));
+  await expect(pingOf(rowButton(page, IDLE))).toHaveCount(0);
+  expectContinuousPing(await motionOf(pingOf(rowButton(page, RUNNING))));
 
   await rowButton(page, RUNNING).click();
-  expectGentleTwoSecondPulse(await motionOf(dotOf(rowButton(page, RUNNING))));
+  expectContinuousPing(await motionOf(pingOf(rowButton(page, RUNNING))));
 
-  // A read-only project's rows are the same dot.
+  // A read-only project's rows carry the same mark.
   await expand(page, READONLY_PROJECT);
   await expect(surface(page).getByText(READONLY_RUNNING, { exact: true })).toBeVisible();
-  expectGentleTwoSecondPulse(await motionOf(dotOf(rowButton(page, READONLY_RUNNING))));
+  expectContinuousPing(await motionOf(pingOf(rowButton(page, READONLY_RUNNING))));
 });
 
 test('a live status change starts and stops the pulse without a reload', async ({ page }) => {
-  const dot = dotOf(rowButton(page, RUNNING));
-  expect((await motionOf(dot)).animated).toBe(true);
+  const runningRow = rowButton(page, RUNNING);
+  expect((await motionOf(pingOf(runningRow))).animated).toBe(true);
 
   await page.evaluate((id) => window.setSessionStatus(id, 'idle'), 'writable-running');
-  await expect.poll(async () => (await motionOf(dot)).animated, {
-    message: 'the pulse should stop when the session stops running',
-  }).toBe(false);
+  await expect(pingOf(runningRow)).toHaveCount(0);
 
   await page.evaluate((id) => window.setSessionStatus(id, 'running'), 'writable-idle');
-  const revived = dotOf(rowButton(page, IDLE));
-  await expect.poll(async () => (await motionOf(revived)).animated, {
-    message: 'the pulse should start when the session starts running',
-  }).toBe(true);
-  expectGentleTwoSecondPulse(await motionOf(revived));
+  const revived = pingOf(rowButton(page, IDLE));
+  await expect(revived).toBeAttached();
+  expectContinuousPing(await motionOf(revived));
 });
 
 test('reduced motion keeps the static status dot', async ({ page }) => {
-  const dot = dotOf(rowButton(page, RUNNING));
-  expect((await motionOf(dot)).animated, 'the dot pulses before the preference changes').toBe(true);
+  const runningRow = rowButton(page, RUNNING);
+  const ping = pingOf(runningRow);
+  const dot = solidDotOf(runningRow);
+  expect((await motionOf(ping)).animated, 'the mark pulses before the preference changes').toBe(true);
   const lit = await dot.evaluate((el) => getComputedStyle(el).backgroundColor);
 
   await page.emulateMedia({ reducedMotion: 'reduce' });
 
-  expect((await motionOf(dot)).animated, 'reduced motion should not animate').toBe(false);
+  expect((await motionOf(ping)).animated, 'reduced motion should not animate').toBe(false);
   expect(await opacityOf(dot), 'the static dot stays fully lit').toBeCloseTo(1, 2);
   expect((await boxOf(dot, 'reduced-motion dot')).width).toBeGreaterThan(0);
   // Same green, same size: reduced motion drops the animation, not the status.
@@ -188,10 +190,10 @@ test.describe('desktop row alignment', () => {
   test.skip(({ isMobile }) => Boolean(isMobile), 'the selected-row accent is a desktop-tree affordance');
 
   test('selecting a row leaves its dot and name where they were', async ({ page }) => {
-    // The localized status description the dot carries survives the change.
-    await expect(dotOf(rowButton(page, RUNNING))).toHaveAttribute('title', 'Running');
-    await expect(dotOf(rowButton(page, IDLE))).toHaveAttribute('title', 'Idle');
-    await expect(dotOf(rowButton(page, FAILED))).toHaveAttribute('title', 'Last turn failed');
+    // The localized status description survives on the row for assistive tech.
+    await expect(rowButton(page, RUNNING).locator('.sr-only')).toHaveText('Running');
+    await expect(rowButton(page, IDLE).locator('.sr-only')).toHaveCount(0);
+    await expect(rowButton(page, FAILED).locator('.sr-only')).toHaveText('Last turn failed');
 
     const before = await geometry(page, RUNNING);
     const sibling = await geometry(page, RUNNING_SIBLING);
@@ -203,7 +205,7 @@ test.describe('desktop row alignment', () => {
     await expectSelectedRow(rowOf(page, RUNNING));
 
     const selected = await geometry(page, RUNNING);
-    expect(selected.dotCentreX, 'the selected dot must not shift right').toBeCloseTo(before.dotCentreX, 1);
+    expect(selected.dotCentreX, 'the selected face must not shift right').toBeCloseTo(before.dotCentreX, 1);
     expect(selected.nameLeft, 'the selected name must not shift right').toBeCloseTo(before.nameLeft, 1);
     // ... and against the row beside it, which is what the user compares it to.
     expect(selected.dotCentreX).toBeCloseTo((await geometry(page, RUNNING_SIBLING)).dotCentreX, 1);
@@ -237,29 +239,29 @@ test.describe('desktop row alignment', () => {
 
     // The action rail only exists where metadata is writable, and that is a
     // right-hand affordance: it must not change the left indent either way.
-    await expect(rowOf(page, RUNNING).getByRole('button', { name: 'Session actions' })).toBeAttached();
-    await expect(rowOf(page, READONLY_RUNNING).getByRole('button', { name: 'Session actions' })).toHaveCount(0);
+    await expect(rowOf(page, RUNNING).getByRole('button', { name: 'Conversation actions' })).toBeAttached();
+    await expect(rowOf(page, READONLY_RUNNING).getByRole('button', { name: 'Conversation actions' })).toHaveCount(0);
 
     // Selecting a read-only row has to hold the indent too — it has no action
     // rail, so it is the row where a right-hand compensation would show up.
     await rowButton(page, READONLY_RUNNING).click();
     await expectSelectedRow(rowOf(page, READONLY_RUNNING));
     const readOnlySelected = await geometry(page, READONLY_RUNNING);
-    expect(readOnlySelected.dotCentreX, 'a selected read-only dot must not shift').toBeCloseTo(readOnly.dotCentreX, 1);
+    expect(readOnlySelected.dotCentreX, 'a selected read-only face must not shift').toBeCloseTo(readOnly.dotCentreX, 1);
     expect(readOnlySelected.nameLeft).toBeCloseTo(readOnly.nameLeft, 1);
     expect(readOnlySelected.dotCentreX).toBeCloseTo(writable.dotCentreX, 1);
 
     // Inline rename replaces the row, accent and all, so the strict case is a
-    // SELECTED row: the dot has to stay put while the user types.
+    // SELECTED row: the face has to stay put while the user types.
     await rowButton(page, RUNNING).click();
     await expectSelectedRow(rowOf(page, RUNNING));
-    const dotBefore = await boxOf(dotOf(rowButton(page, RUNNING)), 'dot before rename');
+    const faceBefore = await boxOf(faceOf(rowButton(page, RUNNING)), 'face before rename');
     await rowOf(page, RUNNING).click({ button: 'right' });
-    await page.getByRole('group', { name: 'Session actions' }).getByRole('button', { name: 'Rename' }).click();
-    const renameRow = surface(page).locator('div:has(> input)').first();
-    await expect(renameRow.getByPlaceholder('Session name')).toBeVisible();
-    const renameDot = await boxOf(renameRow.locator('span').first(), 'dot while renaming');
-    expect(renameDot.x + renameDot.width / 2).toBeCloseTo(dotBefore.x + dotBefore.width / 2, 1);
+    await page.getByRole('group', { name: 'Conversation actions' }).getByRole('button', { name: 'Rename' }).click();
+    const renameRow = surface(page).locator('[data-topic="writable-running"]:has(input)').first();
+    await expect(renameRow.getByPlaceholder('Topic name')).toBeVisible();
+    const renameFace = await boxOf(faceOf(renameRow), 'face while renaming');
+    expect(renameFace.x + renameFace.width / 2).toBeCloseTo(faceBefore.x + faceBefore.width / 2, 1);
     await page.keyboard.press('Escape');
   });
 });

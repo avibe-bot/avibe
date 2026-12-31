@@ -40,9 +40,14 @@ export function beginVoiceConsentRead(): number {
   return sequence;
 }
 
-const set = (next: VoiceConsent | undefined) => {
-  if (next === known) return;
+// Whether a partner's message can be read aloud on this Avibe (`core/read_aloud.py`). Its text goes to the same service,
+// under the same answer: one question is about both ways, and nobody is asked twice.
+let aloud = false;
+
+const set = (next: VoiceConsent | undefined, readAloud = aloud) => {
+  if (next === known && readAloud === aloud) return;
   known = next;
+  aloud = readAloud;
   emit();
 };
 
@@ -69,7 +74,7 @@ export function rereadVoiceConsent(): void {
 // The answer belongs to the reader it was read for: a new reader reads its own (`setVoiceReader`).
 subscribeLocalSnapshotPrincipal(() => {
   applied = beginVoiceConsentRead();
-  set(undefined);
+  set(undefined, false);
 });
 if (typeof window !== 'undefined') {
   window.addEventListener(VOICE_CONSENT_REQUIRED_EVENT, () => {
@@ -90,17 +95,21 @@ export function noteVoiceStatus(data: unknown, read: number = beginVoiceConsentR
   // Superseded by a newer read or a saved answer.
   if (read <= applied) return;
   applied = read;
+  const { read_aloud: readAloud } = data as { read_aloud?: unknown };
   if (!('consent' in data)) {
-    set('granted');
+    set('granted', readAloud === true);
     return;
   }
   const consent = (data as { consent?: unknown }).consent;
-  set(consent === 'granted' || consent === 'declined' ? consent : null);
+  set(consent === 'granted' || consent === 'declined' ? consent : null, readAloud === true);
 }
 
 export function knownVoiceConsent(): VoiceConsent | undefined {
   return known;
 }
+
+/** Whether a partner's message can be read aloud on this Avibe. */
+export const readAloudOffered = (): boolean => aloud;
 
 /** Whether the question is up. */
 export function voiceConsentAsking(): boolean {
@@ -191,6 +200,9 @@ export async function answerVoiceConsent(choice: 'granted' | 'declined'): Promis
 /** This account's answer as the page knows it (undefined: not read yet). */
 export const useVoiceConsent = (): VoiceConsent | undefined =>
   useSyncExternalStore(subscribeVoiceConsent, knownVoiceConsent, knownVoiceConsent);
+
+export const useReadAloudOffered = (): boolean =>
+  useSyncExternalStore(subscribeVoiceConsent, readAloudOffered, readAloudOffered);
 
 /** Whether the question is up. */
 export const useVoiceConsentAsking = (): boolean =>

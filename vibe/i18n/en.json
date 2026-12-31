@@ -55,6 +55,10 @@
       "title": "How to report (GPT models)",
       "hint": "Only added for OpenAI GPT models: report plainly with its own judgment, treat uncertainty as information, and own conclusions instead of hedging."
     },
+    "deepseek-news-prompt": {
+      "title": "News is not a request (DeepSeek models)",
+      "hint": "Only added for DeepSeek models: when you just mention that something is done, it is asked to say what does not match, and to change, publish, send or delete only what you asked for."
+    },
     "bot-identity-prompt": {
       "title": "You are a Bot",
       "hint": "For a Bot only: tells it its name, its handle and its one permanent conversation, and that other Agents' messages are not yours."
@@ -190,6 +194,7 @@
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "storageWaiting": "Restart Avibe once to use phone features.",
     "storageLowSpace": "Not enough disk space for phone features. Free up space, then restart Avibe once.",
+    "storageWindowsUnavailable": "Alarms, reminders and Health on your iPhone don't work with Avibe on Windows yet. We're fixing it. Opening Avibe and chatting work as usual.",
     "storageUnusable": "The device data on this Avibe can't be used. Clear it, then link your phone again.",
     "expired": "Device voice request expired.",
     "localOnly": "Device voice requires the local host.",
@@ -249,6 +254,16 @@
     "applyOnStart": "Configuration will apply on next start.",
     "applyUnacknowledged": "Backend refresh was not acknowledged by the controller.",
     "restartAccepted": "{agent} restarted. Running work finishes where it started; new turns use the new runtime."
+  },
+  "readAloud": {
+    "invalid_piece": "The part to read is a number from 0.",
+    "voice_unavailable": "Messages cannot be read aloud on this Avibe.",
+    "session_send_forbidden": "Only people who can write in this chat can have a message read aloud.",
+    "not_found": "There is no such message to read.",
+    "voice_consent_required": "Allow voice first, then tap again.",
+    "nothing_to_read": "Nothing here to read aloud.",
+    "voice_used_up": "Reading aloud is used up for this month.",
+    "voice_failed": "It was not read. Tap again."
   },
   "errors": {
     "agentModelRequired": "Select a model for the {backend} Agent or Session in Avibe before running it.",
@@ -831,6 +846,10 @@
       "bot_agent_backend": "Only Vibey Agents can be set as Bots.",
       "bot_agent_disabled": "Enable the Agent before setting it as a Bot.",
       "bot_agent_is_bot": "This Agent is already a Bot.",
+      "bot_chat_not_found": "That topic was not found.",
+      "bot_chat_not_eligible": "This topic cannot become a Bot.",
+      "bot_chat_already_bot": "This topic is already a Bot.",
+      "bot_chat_backend": "Only a Vibey topic can become a Bot.",
       "bot_limit_reached": "You can have up to {limit} Bots, not counting {main}. Remove one to add another; its conversation and memory are kept.",
       "mainBotDefaultName": "Vibey",
       "bot_agent_builtin": "The built-in Vibey Agent stays an Agent and cannot be set as a Bot.",
@@ -1705,6 +1724,7 @@
     },
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
+      "engine_missing": "What the models need is still downloading. This message is answered by itself afterwards.",
       "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",

@@ -12,8 +12,10 @@ avault keeps the tunnel token, the instance secret and the session secret. `conf
 
 ## The move
 
-- `REMOTE_ACCESS_SEALING_ENABLED` switches it, and it is off. Switched off, no credential moves and nothing is written beside `config.json`; a binding that a later release has moved is opened, saved and copied as below.
+- `REMOTE_ACCESS_SEALING_ENABLED` switches it: on for macOS and Linux, off for Windows until a damaged binding can be cleared there. Switched off, no credential moves and nothing is written beside `config.json`; a binding that a later release has moved is opened, saved and copied as below.
 - After a start the service has confirmed, it seals all three credentials of a plaintext binding in one transaction, or none. It draws a new signing key; the old session secret stays as the filing key and verifies sign-ins for 30 more days, the time after which an unused sign-in ends anyway.
+- A home that an earlier version may have used waits seven days from the first confirmed start of a version that moves (`state/remote-access-move.json`): a version older than this form starts on a moved binding and keeps it, but Remote Access stays closed there until Avibe is updated again. The service lock says whether the version that ran last knows the form; after one that does not, the seven days begin anew. A new home, also one that a command made before the first start, and a binding that has moved already do not wait. A binding made during the wait stays in plain text until it ends.
+- Once a later start has opened the moved credentials, the three values are blanked in the copies of `config.json` that Avibe itself wrote (`config.json.bak-<label>-<time>`); the rest of a copy stays as it is. Copies that somebody else made are not touched, so an old one still holds working credentials. A settings file that names an Avibe without all three credentials, as such a copy does when somebody puts it back, takes that Avibe's binding from `binding.json`.
 - It waits while a pairing, a reset or a restart is under way, and needs no login session. Without avault it stays as it is and is tried again.
 - The release before this one reads the form, so going back one version keeps Remote Access, sign-ins and linked devices.
 

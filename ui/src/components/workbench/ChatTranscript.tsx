@@ -2227,6 +2227,7 @@ export const Transcript = memo(function Transcript({
         onPickFor={setPickEmojiFor}
         onQuote={!readOnly ? onQuoteMessage : undefined}
         onReact={react}
+        aloud={!readOnly}
         todoPlace={todoPlace}
       />
       <div

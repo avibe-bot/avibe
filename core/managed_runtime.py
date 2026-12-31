@@ -1914,18 +1914,25 @@ class ManagedRuntimeManager:
         return cached, cached.with_suffix(cached.suffix + ".tmp")
 
     def download_progress(self) -> dict[str, int] | None:
-        """Read the partial archive for a live install of the selected target."""
+        """Read archive progress for a live install of the selected target."""
         if probe_lock_holder(self._install_file_lock_path) != "held":
             return None
         manifest = self._load_manifest(allow_network=False)
         archive = self._manifest_archive_for_platform(manifest) if manifest else None
         if archive is None:
             return None
-        _, partial = self._archive_download_paths(archive)
+        cached, partial = self._archive_download_paths(archive)
         try:
-            if not _is_regular_file(partial):
+            if _is_regular_file(partial):
+                downloaded = partial.stat().st_size
+            elif _is_regular_file(cached):
+                # After the partial archive is renamed into cache, the installer
+                # lock stays held through unpacking, binary verification, and
+                # durable flush. Keep reporting the active fetch until the lock
+                # releases so callers do not treat the unpack window as failure.
+                downloaded = archive.size if archive.size is not None else cached.stat().st_size
+            else:
                 return None
-            downloaded = partial.stat().st_size
         except OSError:
             return None
         progress = {"downloaded_bytes": downloaded}

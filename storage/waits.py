@@ -8,7 +8,7 @@ import re
 from sqlalchemy import and_, case, func, or_, select
 
 from storage import background as bg
-from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, is_bot_session_id
+from storage.agent_session_rows import hidden_bot_session_ids
 from storage.models import agent_runs, agent_sessions, run_definitions
 from storage.pagination import PageRequest
 
@@ -32,6 +32,7 @@ def _bots(conn):
 def _owners(conn, ids, bots):
     if not ids:
         return {}
+    hidden_bots = hidden_bot_session_ids(conn, can_read=True)
     sid = _owner_id()
     stmt = select(d.id, sid, s.title, s.status).select_from(
         run_definitions.outerjoin(agent_sessions, s.id == sid)
@@ -40,20 +41,22 @@ def _owners(conn, ids, bots):
     for key, session_id, title, status in conn.execute(stmt):
         bot = bots.get(session_id)
         deleted = bool(session_id and (not status or status == "archived"))
-        hidden = deleted or (is_bot_session_id(session_id) and not bot)
+        hidden = deleted or (session_id in hidden_bots and not bot)
         result[key] = dict(session_id=session_id, title=None if hidden else title,
                            handle=bot.handle if bot and not hidden else None, deleted=deleted)
     return result
 
 
-def _matches(store, query, bots):
+def _matches(store, query, bots, *, conn=None):
     pattern = bg._like_contains_pattern(query)
     matches = [sid for sid, bot in bots.items() if query.casefold() in bot.display_name.casefold()
                or query.casefold() in bot.handle.casefold()]
+    hidden_bots = hidden_bot_session_ids(conn, can_read=True) if conn is not None else set()
+    not_hidden_bot = s.id.not_in(sorted(hidden_bots)) if hidden_bots else True
     names = select(s.id).where(s.status != "archived", or_(
         s.id.in_(matches),
         and_(s.title.like(pattern, escape=bg._LIKE_ESCAPE),
-             or_(~s.id.startswith(BOT_SESSION_ID_PREFIX, autoescape=True), s.id.in_(bots))),
+             or_(not_hidden_bot, s.id.in_(bots))),
     ))
     return or_(
         _owner_id().in_(names),
@@ -246,7 +249,7 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
                 and_(d.definition_type == "watch", bg.definition_bound_to_session_expression(owner)),
             ))
         if query:
-            filters.append(_matches(store, query, bots))
+            filters.append(_matches(store, query, bots, conn=conn))
         filtered = bool(owner or query)
         if filtered:
             # Evaluate the full-text and provenance predicates only once per snapshot.

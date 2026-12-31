@@ -103,6 +103,25 @@ def _voice_failure(controller, action: str, error: Exception) -> dict:
 
 def speech_prose(text: str) -> str:
     """Project complete plain prose without code, HTML or addresses."""
+    return " ".join(" ".join(prose_blocks(text)).split())
+
+
+#: A name or a command inside a sentence, short enough to be said; anything like a program is not.
+_SAYABLE_CODE = re.compile(r"[^{}<>$|\\=;@]{1,40}")
+#: An address and no more than the address, whatever stands right beside it: ``请看https://…，谢谢``, ``See(https://…)``.
+_REST = r"""[^\s\u2e80-\uffff<>"'()\[\]{},;]*[^\s\u2e80-\uffff<>"'()\[\]{},;.:!?]"""
+_ADDRESS = re.compile(
+    rf"(?<![\w+.-])(?:[a-z][a-z0-9+.-]*://{_REST}|www\.{_REST}|(?:mailto:)?[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+    rf"|(?:[\w-]+\.)+(?:com|org|net|io|ai|dev|app|bot|cn|co|me|edu|gov)/(?:{_REST})?)", re.ASCII | re.IGNORECASE)
+
+
+def prose_blocks(text: str, *, whole: bool = False) -> list[str]:
+    """The paragraphs, headings and list items that can be spoken, each on its own, without tables, code and addresses.
+
+    A spoken answer ends at the first rule and leaves out words set as code. ``whole`` is for a message read from
+    beginning to end and loses none of its words: it goes on after a rule, an HTML tag or a lone backtick, says a short name
+    set as code, and of an address leaves out no more than the address. A bare name like ``avibe.bot`` is a word there.
+    """
     class HTMLScope(HTMLParser):
         """Track HTML across inline tokens/paragraphs without rendering it."""
 
@@ -128,6 +147,8 @@ def speech_prose(text: str) -> str:
     def without_addresses(value: str) -> str:
         # CommonMark recognizes angle-bracket autolinks, not bare addresses.
         # Filter only text leaves here; Markdown structure is already parsed.
+        if whole:
+            return _ADDRESS.sub("", value)
         for word in value.split():
             candidate = word.strip(".,;:!?。！？，、()[]{}<>\"'")
             address = "://" in candidate or "@" in candidate or candidate.casefold().startswith(("//", "www.", "mailto:"))
@@ -150,23 +171,25 @@ def speech_prose(text: str) -> str:
     allowed = {"paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open",
                "list_item_open", "blockquote_open"}
     for token in MarkdownIt("commonmark").enable("table").parse(text):
-        if token.type == "hr":
+        if token.type == "hr" and not whole:
             break
         if token.nesting == 1:
             parents.append(token.type)
         elif token.nesting == -1:
             parents.pop()
         elif token.type == "html_block":
-            html.feed(token.content)
+            if not whole:
+                html.feed(token.content)
         elif token.type == "inline" and parents and all(parent in allowed for parent in parents):
             # CommonMark treats an indented continuation without a blank line as
             # prose. Withhold that ambiguous paragraph instead of speaking code.
-            ambiguous_indent = any(line.startswith("    ") for line in token.content.expandtabs(4).splitlines())
+            ambiguous_indent = not whole and any(line.startswith("    ") for line in token.content.expandtabs(4).splitlines())
             parts: list[str] = []
             autolink = False
             for child in token.children or []:
                 if child.type == "html_inline":
-                    html.feed(child.content)
+                    if not whole:
+                        html.feed(child.content)
                 elif child.type == "link_open":
                     autolink = child.markup == "autolink"
                 elif child.type == "link_close":
@@ -176,14 +199,16 @@ def speech_prose(text: str) -> str:
                         # An unmatched backtick is a CommonMark text token. The
                         # remainder is withheld, including subsequent emphasis.
                         prefix, marker, _ = child.content.partition("`")
-                        parts.append(without_addresses(prefix))
-                        if marker:
+                        parts.append(without_addresses(child.content.replace("`", " ") if whole else prefix))
+                        if marker and not whole:
                             break
+                    elif whole and child.type == "code_inline" and _SAYABLE_CODE.fullmatch(child.content) and "://" not in child.content:
+                        parts.append(child.content)
                     elif child.type in {"softbreak", "hardbreak", "code_inline", "image"}:
                         parts.append(" ")
             if not html.tags and not html.invalid and not ambiguous_indent:
                 prose.append("".join(parts))
-    return " ".join(" ".join(prose).split())
+    return prose
 
 
 def speech_projection(text: str) -> str:
@@ -284,11 +309,14 @@ def _wav(data: bytes, *, input_audio: bool) -> None:
         raise ValueError("invalid_audio") from exc
 
 
-async def cloud_audio(config, action: str, value: str, *, voice: str | None = None) -> dict:
+async def cloud_audio(config, action: str, value: str, *, voice: str | None = None, use: str | None = None,
+                      mp3: bool = False) -> dict:
     """Host-only paired-instance proxy. No credentials or upstream bodies escape.
 
     ``voice`` is whose voice reads ``value`` aloud (``core.bots.bot_voice``); without one, or where the
-    configured model has no such voice, the cloud's configured voice speaks.
+    configured model has no such voice, the cloud's configured voice speaks. ``use`` says what the speech is for where
+    the cloud holds that to a share of the month's limit; one that does not know it ignores it. ``mp3`` asks for speech as
+    MP3, which the answer's ``type`` then names; a cloud or a model that cannot give it answers with WAV as ever.
     """
     from core.audio_asr import AudioAsrService
 
@@ -318,6 +346,8 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
     headers = {
         "X-Vibe-Instance-Id": runtime.instance_id,
         "X-Vibe-Device-Secret": runtime.device_secret,
+        **({"X-Avibe-Speech-Use": use} if use else {}),
+        **({"Accept": "audio/mpeg"} if mp3 else {}),
     }
     until = time.monotonic() + 60
 
@@ -344,10 +374,15 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
                     if len(data) > MAX_AUDIO_BYTES:
                         raise ValueError("voice_response_too_large")
                 if action == "speech":
+                    spoken = {"audio": base64.b64encode(data).decode("ascii"), "first_audio_at_ns": first_audio_at_ns}
+                    if mp3 and response.content_type == "audio/mpeg":
+                        if not data.startswith((b"ID3", b"\xff")):
+                            raise ValueError("invalid_audio")
+                        return {**spoken, "type": "audio/mpeg"}
                     if response.content_type != "audio/wav":
                         raise ValueError("invalid_audio")
                     _wav(bytes(data), input_audio=False)
-                    return {"audio": base64.b64encode(data).decode("ascii"), "first_audio_at_ns": first_audio_at_ns}
+                    return spoken
                 payload = json.loads(data)
                 text = payload.get("text") if isinstance(payload, dict) else None
                 if not isinstance(text, str) or len(text) > 4000:

@@ -13,6 +13,7 @@ import { RouteSurfaceActiveContext, useRouteSurfaceActive } from '@/lib/routeSur
 import { modelHubEnabledFromConfig } from './settings/models/featureFlags';
 import { loadingRegion, readyRegion, beginRegionRead, failRegionRead } from './settings/models/regionRead';
 import { modelsApi } from './settings/models/modelsApi';
+import type { RuntimeDependency } from './settings/models/types';
 import { apiFetch } from '@/lib/apiFetch';
 import { INITIAL_SETUP_FLOW_STATE, setupBackTarget, setupCapability, setupNavigationReady, type SetupAction, type SetupCapability, type SetupScreenId, type SetupScreenHandle, type SetupScreenProps } from './onboarding/setupFlow';
 import { captureSetupCards, mediaQuery, playSetupHandoff, setupHandoffAllowed, type SetupSnapshot } from './onboarding/setupHandoff';
@@ -413,6 +414,11 @@ export function Wizard() {
     setEntryTicket((previous) => previous + 1);
     void load();
   }, [load]);
+  const handleRuntimeObserved = useCallback((nextRuntime: RuntimeDependency) => {
+    if (bootstrapped.current) {
+      setRuntimeRead(readyRegion(nextRuntime));
+    }
+  }, []);
   useEffect(() => {
     if (entryTicket === 0 || loading) return;
     // C2's boundary, read from the shell's own config state rather than assumed: a
@@ -647,6 +653,7 @@ export function Wizard() {
               onNext={(next) => { setData((previous) => ({ ...previous, ...Object(next) })); props.onNavigate(SETUP_REGISTERED_SCREENS[1]); }} />
           : id === 'providers'
           ? <ProvidersEntry ref={ref} {...props} agentReads={setupAgentReads} onEnter={enterProviders}
+              onRuntimeObserved={handleRuntimeObserved}
               onLater={() => void later()} laterPending={laterPending} />
           : <AssistantsEntry ref={ref} data={data ?? {}} active={props.active} onEnter={load} onActionChange={props.onActionChange}
               flowState={props.flowState} setFlowState={props.setFlowState} onNavigate={props.onNavigate} agentReads={setupAgentReads}

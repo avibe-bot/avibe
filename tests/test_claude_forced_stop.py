@@ -7,6 +7,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import psutil
 import pytest
 from sqlalchemy import select
 
@@ -31,7 +32,7 @@ from tests.test_workbench_stop_wait import SID, _active, _press, _row
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', [
     'term', 'caught', 'code0', 'code1', 'code15', 'stall', 'kill', 'chat', 'late',
-    'missed', 'survived', 'cancel', 'crash', 'eof', 'refresh', 'unbound', 'subagent', 'changed', 'reset', 'queued',
+    'missed', 'survived', 'cancel', 'crash', 'eof', 'refresh', 'unbound', 'subagent', 'changed', 'reset', 'queued', 'frozen',
 ])
 async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monkeypatch, tmp_path, case):
     engine, pushes = episode
@@ -98,9 +99,13 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
         'signal.set_wakeup_fd(w, warn_on_full_buffer=False)\n'
         'if sys.argv[1] == "kill": signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
         'elif sys.argv[1] not in ("term", "crash"): signal.signal(signal.SIGTERM, lambda *_: sys.exit(int(sys.argv[2])))\n'
+        'if sys.argv[1] == "frozen":\n'
+        '    import subprocess\n'
+        '    print(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)", os.environ["HOME"]], start_new_session=True, stdout=subprocess.DEVNULL).pid, flush=True)\n'
+        '    os.kill(os.getpid(), signal.SIGSTOP)\n'
         'print("ready", flush=True)\n'
         'select.select([r], [], [], 20)', case, case[4:] if case.startswith('code') else '1' if case == 'eof' else '143',
-        cwd=tmp_path, env={'HOME': str(tmp_path)}, stdout=asyncio.subprocess.PIPE,
+        cwd=tmp_path, env={'HOME': str(tmp_path), 'AVIBE_SESSION_ID': 'ses-claude'}, stdout=asyncio.subprocess.PIPE,
     )
 
     async def interrupt():
@@ -145,7 +150,9 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
 
         monkeypatch.setattr(reaper, '_signal_pid', then_block)
     try:
-        assert await asyncio.wait_for(child.stdout.readline(), 5) == b'ready\n'
+        said = await asyncio.wait_for(child.stdout.readline(), 5)
+        assert said == b'ready\n' or case == 'frozen'
+        command = psutil.Process(int(said)) if case == 'frozen' else None  # Claude Code gives each command a group of its own.
         if case in ('crash', 'eof', 'refresh', 'unbound', 'subagent', 'changed', 'reset', 'queued'):
             if case == 'refresh':
                 handler._mark_claude_teardown_intentional(key, client)
@@ -179,10 +186,12 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
                     release.set()
                 else:
                     assert result['ok'] and result['process_killed'], result
+        if command is not None:
+            assert not command.is_running() or command.status() == psutil.STATUS_ZOMBIE
         await asyncio.wait_for(asyncio.gather(*tasks), 5)
         assert child.returncode == {
             'crash': -signal.SIGTERM, 'eof': 1,
-            'term': -signal.SIGTERM, 'kill': -signal.SIGKILL, 'code0': 0, 'code1': 1, 'code15': 15,
+            'term': -signal.SIGTERM, 'kill': -signal.SIGKILL, 'frozen': -signal.SIGKILL, 'code0': 0, 'code1': 1, 'code15': 15,
         }.get(case, 143)
         with engine.connect() as conn:
             turn = store.get_turn(conn, tid)

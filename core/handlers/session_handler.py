@@ -18,6 +18,8 @@ from modules.agents.native_sessions.base import build_resume_preview
 from modules.agents.claude_process_reaper import (
     AVIBE_CLAUDE_PROCESS_OWNER_ENV,
     AVIBE_CLAUDE_SESSION_OWNER,
+    claude_commands,
+    end_commands_of_killed_claude,
     get_claude_client_pid,
     get_claude_client_returncode,
     claude_stderr_tail_section,
@@ -2449,10 +2451,16 @@ class SessionHandler(BaseHandler):
         *,
         reason: str,
     ) -> None:
+        process = get_claude_client_process(client)
+        commands = []
         try:
-            await client.disconnect()
-        except Exception as e:
-            logger.error(f"Error disconnecting Claude session {composite_key}: {e}")
+            commands = await claude_commands(process)
+        finally:  # Whoever cancels the look must not leave the CLI running.
+            try:
+                await client.disconnect()
+            except Exception as e:
+                logger.error(f"Error disconnecting Claude session {composite_key}: {e}")
+        await end_commands_of_killed_claude(process, commands, logger=logger)
         logger.info(
             "Cleaned up Claude session %s reason=%s client_identity=%s",
             composite_key,

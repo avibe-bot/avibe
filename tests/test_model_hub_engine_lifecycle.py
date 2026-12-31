@@ -7,16 +7,20 @@ survive channel history loss, but must never recreate that history.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from pathlib import Path
 import shutil
 import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from vibe.model_hub_runtime import journal
+from vibe.model_hub_runtime.journal import JournalError
 from vibe.model_hub_runtime.lifecycle import EngineGeneration, EngineJournal
 
 
@@ -347,6 +351,283 @@ def owner_fixture(tmp_path, monkeypatch, *, bundled_version="v8.0.30"):
     monkeypatch.setattr(owner, "preflight", lambda target: supervisor.events.append(("preflight", target.asset_release_tag)))
     owner.recover()
     return owner, supervisor, staged
+
+
+OLD_ENGINE, NEW_ENGINE = "model-hub-engine-v8.0.30-2", "model-hub-engine-v8.0.40-2"
+
+
+def _avibe(tmp_path, monkeypatch, version):
+    """An Avibe of its own process over the same home; its package names the engine of ``version``."""
+    from vibe import __version__
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
+    from vibe.model_hub_runtime.lifecycle import EngineLifecycle
+
+    raw = tmp_path / f"{version}.json"
+    if not raw.exists():
+        raw.write_bytes(fixture_manifest(tmp_path / version, version=version))
+    manager = EngineRuntimeManager(runtime_dir=tmp_path / "runtime")
+    monkeypatch.setattr(manager, "bundled_manifest_bytes", raw.read_bytes)
+    monkeypatch.setattr(manager, "package_identity", lambda: hashlib.sha256(__version__.encode() + raw.read_bytes()).hexdigest())
+    supervisor = RecordingSupervisor()
+    owner = EngineLifecycle(manager, supervisor)
+    monkeypatch.setattr(owner, "preflight", lambda target: supervisor.events.append(("preflight", target.asset_release_tag)))
+    return owner, supervisor
+
+
+def _updated_without_a_net(tmp_path, monkeypatch):
+    """The older Avibe ran with its engine. The newer one starts, and its engine cannot be fetched."""
+    old, supervisor = _avibe(tmp_path, monkeypatch, "v8.0.30")
+    old.manager.ensure()
+    old.recover()
+    old.ensure_running()
+    supervisor.running = None
+    new, supervisor = _avibe(tmp_path, monkeypatch, "v8.0.40")
+    away = tmp_path / "v8.0.40" / "away"
+    away.mkdir()
+    for archive in (tmp_path / "v8.0.40").glob("engine.*"):
+        archive.rename(away / archive.name)
+    return new, supervisor, away
+
+
+def _the_net_is_back(away):
+    for archive in away.iterdir():
+        archive.rename(away.parent / archive.name)
+
+
+def test_the_engine_of_the_avibe_before_serves_until_the_new_one_is_here(tmp_path, monkeypatch):
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    owner.recover()
+    assert owner.ensure_running() and supervisor.running["asset_release_tag"] == OLD_ENGINE
+    owner.restart_running()  # A changed setting restarts it as itself.
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE and owner.package_transition_required()
+    with pytest.raises(JournalError):
+        owner.stage_package_baseline()
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE
+
+    _the_net_is_back(away)
+    owner.activate(owner.stage_package_baseline(), reason="package")
+    assert supervisor.running["asset_release_tag"] == NEW_ENGINE
+    assert owner.predecessor is None and not owner.package_transition_required()
+    supervisor.running = None
+    owner.recover()
+    assert owner.predecessor is None
+    owner.ensure_running()
+    assert supervisor.running["asset_release_tag"] == NEW_ENGINE
+
+
+def test_a_second_start_without_a_net_and_the_way_back_find_the_same_engine(tmp_path, monkeypatch):
+    owner, supervisor, _away = _updated_without_a_net(tmp_path, monkeypatch)
+    for _start in range(2):
+        owner.recover()
+        owner.ensure_running()
+        assert supervisor.running["asset_release_tag"] == OLD_ENGINE
+        supervisor.running = None
+    back, supervisor = _avibe(tmp_path, monkeypatch, "v8.0.30")
+    back.recover()
+    assert back.predecessor is None
+    back.ensure_running()
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE
+
+
+@pytest.mark.parametrize("why", ["the new one only has to be installed", "it is damaged", "it is withdrawn"])
+def test_the_engine_of_the_avibe_before_does_not_serve_when(tmp_path, monkeypatch, why):
+    from core.model_hub_engine_channel import ResolutionAction
+
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    if why == "the new one only has to be installed":
+        _the_net_is_back(away)
+        assert owner.manager.fetch_packaged_archive() == "ready"
+    elif why == "it is damaged":
+        active = owner.journal.load()["active"]
+        (Path(active["install_dir"]) / active["bin_path"]).write_bytes(b"damaged")
+    else:
+        withdrawn = SimpleNamespace(action=ResolutionAction.WITHDRAW, target=None)
+        monkeypatch.setattr(owner.channel, "resolve", lambda **_kwargs: withdrawn)
+    owner.recover()
+    assert owner.predecessor is None and owner.journal.load()["blocked"] == "engine_no_authorized_recovery_target"
+    with pytest.raises(JournalError):
+        owner.ensure_running()
+    assert supervisor.running is None
+
+
+def _adapter(tmp_path, monkeypatch, supervisor):
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.state import EngineStateStore
+
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=EngineStateStore(tmp_path / "state"))
+    monkeypatch.setattr(adapter, "status", AsyncMock())
+    monkeypatch.setattr(adapter, "_routine_adoption", lambda: True)
+    monkeypatch.setattr(adapter.lifecycle.channel, "refresh", lambda: None)
+    return adapter
+
+
+def test_nobody_waits_for_the_new_engine_and_it_takes_over_in_a_quiet_moment(tmp_path, monkeypatch):
+    import asyncio
+
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    supervisor.installer = owner.manager
+    adapter = _adapter(tmp_path, monkeypatch, supervisor)
+    fetching, arrives = threading.Event(), threading.Event()
+    fetch = supervisor.installer.fetch_packaged_archive
+
+    def over_a_slow_line():
+        fetching.set()
+        assert arrives.wait(10)
+        return fetch()
+
+    async def exercise():
+        await asyncio.wait_for(adapter.ensure_installed(), 5)
+        assert adapter.predecessor_serves
+        owner.ensure_running()
+        speaking, _ = adapter._engine_admission.acquire()
+        monkeypatch.setattr(supervisor.installer, "fetch_packaged_archive", over_a_slow_line)
+        await asyncio.wait_for(adapter._reconcile_engine(explicit=False), 5)
+        takes_over = asyncio.create_task(adapter._succeed_predecessor())
+        assert await asyncio.to_thread(fetching.wait, 5)
+        # Switching the Model Hub off needs this lock, with the lock of every conversation in hand.
+        await asyncio.wait_for(adapter._engine_update_lock.acquire(), 5)
+        adapter._engine_update_lock.release()
+        _the_net_is_back(away)
+        arrives.set()
+        for _ in range(500):
+            if owner._preflight_passed:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(adapter._engine_update_lock.acquire(), 5)
+        adapter._engine_update_lock.release()
+        assert supervisor.running["asset_release_tag"] == OLD_ENGINE
+        other, _ = adapter._engine_admission.acquire()  # Another conversation is served meanwhile, not refused.
+        for lease in (other, speaking):
+            adapter._engine_admission.release(lease)
+        await asyncio.wait_for(takes_over, 5)
+        assert supervisor.running["asset_release_tag"] == NEW_ENGINE and not adapter.predecessor_serves
+        assert adapter._engine_admission.reason is None
+
+    asyncio.run(exercise())
+
+
+def test_a_new_engine_that_does_not_start_leaves_the_one_before_running(tmp_path, monkeypatch):
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    owner.recover()
+    owner.ensure_running()
+    _the_net_is_back(away)
+    supervisor.fail_tag = NEW_ENGINE
+    with pytest.raises(EngineUnavailableError):
+        owner.activate(owner.stage_package_baseline(), reason="package")
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE
+    owner.restart_running()
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE
+    supervisor.running = None
+    owner.recover()  # So does the next start of this Avibe, with the one that failed on the disk.
+    owner.ensure_running()
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE
+    assert owner.predecessor is not None and not owner.packaged_engine_is_due()
+
+
+@pytest.mark.parametrize("why", ["did not start", "was cut twice", "fails again", "is withdrawn"])
+@pytest.mark.parametrize("road", ["repair", "check now"])
+def test_a_person_can_bring_the_packaged_engine_after_it_was_refused(tmp_path, monkeypatch, why, road):
+    import asyncio
+
+    from core.model_hub_engine_channel import Resolution, ResolutionAction
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    supervisor.installer = owner.manager
+    owner.recover()
+    owner.ensure_running()
+    _the_net_is_back(away)
+    generation = owner.stage_package_baseline()
+    if why == "was cut twice":
+        value = owner.journal.load()
+        value["quarantine"][NEW_ENGINE], value["interrupted"][NEW_ENGINE] = "activation_interrupted", 2
+        owner._save(value)
+    else:
+        supervisor.fail_tag = NEW_ENGINE
+        with pytest.raises(EngineUnavailableError):
+            owner.activate(generation, reason="package")
+    supervisor.running = None
+    owner.recover()
+    owner.ensure_running()
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE and owner.predecessor is not None
+
+    supervisor.fail_tag = NEW_ENGINE if why == "fails again" else None
+    if why == "is withdrawn":
+        monkeypatch.setattr(owner.channel, "resolve", lambda *, current, **_kwargs: Resolution(
+            ResolutionAction.BLOCKED if current == NEW_ENGINE else ResolutionAction.KEEP, "engine_withdrawn",
+        ))
+    adapter = _adapter(tmp_path, monkeypatch, supervisor)
+    act = adapter.ensure_installed(force=True) if road == "repair" else adapter._reconcile_engine(explicit=True)
+    refused = why in {"fails again", "is withdrawn"}
+
+    async def pressed():
+        with pytest.raises((EngineUnavailableError, JournalError)) if refused else contextlib.nullcontext():
+            await asyncio.wait_for(act, 20)
+
+    asyncio.run(pressed())
+    assert supervisor.running["asset_release_tag"] == (OLD_ENGINE if refused else NEW_ENGINE)
+    assert owner.journal.load()["blocked"] is None and adapter._engine_admission.reason is None
+
+
+@pytest.mark.parametrize("cut", ["the process ends", "avault does not answer"])
+def test_a_takeover_that_is_cut_short_stays_due(tmp_path, monkeypatch, cut):
+    from vibe.model_hub_runtime.supervisor import EngineCredentialHelperUnavailableError
+
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    owner.recover()
+    owner.ensure_running()
+    _the_net_is_back(away)
+    generation = owner.stage_package_baseline()
+    failure = KeyboardInterrupt if cut == "the process ends" else EngineCredentialHelperUnavailableError
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor, "ensure_running", MagicMock(side_effect=failure()))
+        with pytest.raises(failure):
+            owner.activate(generation, reason="package")
+    assert owner.package_transition_required()
+    supervisor.running = None
+    owner.recover()
+    owner.ensure_running()
+    assert supervisor.running["asset_release_tag"] == NEW_ENGINE and not owner.package_transition_required()
+
+
+def test_the_packaged_engine_is_no_update_to_offer_or_adopt_while_it_is_on_its_way(tmp_path, monkeypatch):
+    from core.model_hub_engine_channel import Resolution, ResolutionAction
+
+    owner, _supervisor, _away = _updated_without_a_net(tmp_path, monkeypatch)
+    owner.recover()
+    listed = SimpleNamespace(asset_release_tag=NEW_ENGINE, runtime_version="v8.0.40")
+    monkeypatch.setattr(
+        owner.channel, "resolve", lambda **_kwargs: Resolution(ResolutionAction.ADOPT, "newer", target=listed, offered=listed),
+    )
+    decision = owner.check(refresh=False)
+    assert (decision.action, decision.target, decision.offered) == (ResolutionAction.KEEP, None, None)
+
+
+@pytest.mark.parametrize("packaged", ["is not here", "is on the disk", "is installed"])
+def test_a_withdrawn_packaged_engine_is_not_waited_for(tmp_path, monkeypatch, packaged):
+    from core.model_hub_engine_channel import Resolution, ResolutionAction
+
+    owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
+    fix = SimpleNamespace(asset_release_tag="model-hub-engine-v8.0.41-1", runtime_version="v8.0.41", min_avibe_version="3.2.14")
+
+    def resolve(*, current, **_kwargs):
+        if current == NEW_ENGINE:
+            return Resolution(ResolutionAction.BLOCKED, "engine_withdrawn_without_fallback")
+        return Resolution(ResolutionAction.ADOPT, "newer_release", fix)
+
+    if packaged != "is not here":
+        _the_net_is_back(away)
+        assert owner.manager.fetch_packaged_archive() == "ready"
+    if packaged == "is installed":
+        assert owner.manager.stage_manifest(owner.manager.bundled_manifest_bytes())["ok"]
+    monkeypatch.setattr(owner.channel, "resolve", resolve)
+    owner.recover()
+    owner.ensure_running()
+    assert supervisor.running["asset_release_tag"] == OLD_ENGINE and not owner.packaged_engine_is_due()
+    assert owner.check(refresh=False).target is fix
 
 
 @pytest.mark.parametrize("inspection_failure", ["provenance_unavailable", "binary_changed"])

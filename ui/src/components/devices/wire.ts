@@ -8,7 +8,7 @@ import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '
 import type {
   AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DeviceKind,
   DeviceStorageState, DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
-  SignedOutDevice, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
+  SignedOutDevice, SignInAttempt, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
 
 const HEALTH: readonly HealthData[] = ['steps', 'activity', 'workouts', 'sleep', 'heart_rate', 'resting_heart_rate', 'hrv'];
@@ -537,9 +537,38 @@ export function addressFromWire(raw: unknown): AddressState | null {
 const REBIND_CODES = new Set([
   'active_pairing_recent', 'binding_unavailable', 'issuer_replay_refused', 'expired', 'declined',
   'local_binding_changed', 'operation_in_progress', 'claim_in_progress', 'confirmation_expired', 'invalid_return',
+  'other_avibe',
 ]);
 
-export function rebindRefusal(code: string | undefined, seconds?: number): RebindRefusal {
+const SIGN_IN_ENDED = new Set(['bound', 'declined', 'error']);
+
+export function signInAttemptFromWire(raw: unknown, fallbackClaimId?: string): SignInAttempt | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const body = record(raw);
+  const state = text(body.state);
+  const claimId = text(body.claim_id) ?? fallbackClaimId;
+  if (!state || !claimId) return null;
+  return {
+    claimId,
+    state,
+    ...(text(body.user_url) ? { userUrl: text(body.user_url) } : {}),
+    ...(text(body.expires_at) ? { expiresAt: text(body.expires_at) } : {}),
+    ...(text(body.code) ? { code: text(body.code) } : {}),
+    ...(text(body.confirming_account_email) ? { confirmingEmail: text(body.confirming_account_email) } : {}),
+    ...(typeof body.retry_after_seconds === 'number' ? { retryAfterSeconds: body.retry_after_seconds } : {}),
+    ...(body.health_reconnect === true ? { healthReconnect: true } : {}),
+  };
+}
+
+export function rebindRefusal(
+  code: string | undefined,
+  seconds?: number,
+  extra: { confirmingEmail?: string } = {},
+): RebindRefusal {
+  if (code === 'other_account') {
+    const email = confirmingEmail(extra.confirmingEmail);
+    return email ? { code, email } : { code };
+  }
   if (code === 'rate_limited') return { code, seconds };
   if (code === 'control_plane_unreachable') return { code: 'unreachable' };
   if (code === 'cancelled') return { code: 'declined' };
@@ -563,8 +592,17 @@ export function rebindFromWire(raw: unknown): RebindState {
       return { state: 'resetting' };
     case 'reset_repair_required':
       return { state: 'needsTerminal' };
-    case 'needs_reentry':
-      return body.next_action === 'confirm_as_new' ? { state: 'damaged' } : { state: 'unknown' };
+    case 'needs_reentry': {
+      if (body.next_action !== 'confirm_as_new') return { state: 'unknown' };
+      const canSignIn = body.can_sign_in === true;
+      const parsedAttempt = signInAttemptFromWire(body.attempt);
+      const activeAttempt = parsedAttempt && !SIGN_IN_ENDED.has(parsedAttempt.state) ? parsedAttempt : null;
+      return {
+        state: 'damaged',
+        ...(canSignIn ? { canSignIn: true } : {}),
+        ...(activeAttempt ? { attempt: activeAttempt } : {}),
+      };
+    }
     case 'bound':
     case 'binding_rejected': {
       if (body.next_action === 'confirm_as_new' && (reason === 'predecessor_unrecoverable' || reason === 'other_account')) {

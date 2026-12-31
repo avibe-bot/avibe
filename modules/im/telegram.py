@@ -1600,6 +1600,9 @@ class TelegramBot(BaseIMClient):
         except Exception:
             logger.debug("Failed to delete Telegram interaction message %s", message_id, exc_info=True)
 
+    def shows_title(self, title: str, file_path: str, *, is_image: bool) -> bool:
+        return True
+
     async def upload_file_from_path(
         self,
         context: MessageContext,
