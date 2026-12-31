@@ -16,6 +16,7 @@ import requests
 
 from config import paths
 from vibe import runtime
+from vibe.tunnel_quality import local_get
 
 
 logger = logging.getLogger(__name__)
@@ -236,7 +237,7 @@ def tunnel_edge_ips(metrics_url: str | None, *, now: float | None = None) -> lis
         if cached is not None and current_time - cached[0] < DIAG_CACHE_TTL_SECONDS:
             return list(cached[1])
     try:
-        response = requests.get(f"{base_url}/diag/tunnel", timeout=DIAG_TIMEOUT_SECONDS)
+        response = local_get(f"{base_url}/diag/tunnel", timeout=DIAG_TIMEOUT_SECONDS)
         response.raise_for_status()
         addresses = parse_tunnel_diag(response.json())
     except Exception:
