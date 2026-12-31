@@ -60,6 +60,8 @@ function mount({
       <InstanceAuthorizationProvider
         session={{
           remote: authorId !== 'local',
+          authenticated: authorId !== 'local' ? true : undefined,
+          authorization_state: authorId !== 'local' ? 'current' : undefined,
           instance_kind: authorId !== 'local' ? 'personal' : null,
           instance_role: nextRole,
           capabilities: capabilitiesFor(nextRole),
@@ -199,22 +201,24 @@ describe('BotsProvider offline local snapshot', () => {
     const state = mount({ reader: 'remote:alice', role: 'viewer' });
     await settle();
 
-    // 403 dropped painted bots and degraded viewer to enabled=false.
+    // 403 dropped painted bots, deleted the stored snapshot, and degraded viewer to enabled=false.
     expect(state.current!.bots).toEqual([]);
     expect(state.current!.enabled).toBe(false);
+    expect(await readLocalSnapshot('bots:roster', 1, (v) => v)).toBeNull();
 
     // Subsequent offline error does not resurrect painted bots.
     await act(async () => { await state.current!.refresh(); });
     await settle();
     expect(state.current!.bots).toEqual([]);
 
-    // authorization.changed clears refusal and re-reads live.
+    // authorization.changed resets loaded while the replacement read is out, then loads live.
     await act(async () => { for (const h of handlers) h.onAuthorizationChanged?.(); });
     await settle();
     expect(state.current!.bots.map((b) => b.handle)).toEqual(['main']);
+    expect(state.current!.loaded).toBe(true);
   });
 
-  it('drops one reader’s painted and live partner strip immediately when another reader is named', async () => {
+  it('drops one reader’s painted and live partner strip on reader switch and fetches the new reader’s partners', async () => {
     setLocalSnapshotPrincipal('remote:alice');
     await writeLocalSnapshot('bots:roster', 1, {
       bots: [MAIN, PARTNER],
@@ -223,7 +227,11 @@ describe('BotsProvider offline local snapshot', () => {
     });
     setLocalSnapshotPrincipal(null);
 
-    const listBots = vi.fn(() => new Promise(() => {}));
+    const BOB_PARTNER: Bot = { ...PARTNER, handle: 'bobbot', display_name: 'Bob Bot', session_id: 'ses_bobbot' };
+    let answerBob: ((res: { bots: Bot[]; limit: { count: number; max: number } }) => void) | null = null;
+    const listBots = vi.fn(() => new Promise((resolve) => {
+      answerBob = resolve;
+    }));
     apiRef.current = {
       listBots,
       getSession: vi.fn(async () => ({ agent_status: 'idle' })),
@@ -234,9 +242,24 @@ describe('BotsProvider offline local snapshot', () => {
     await settle();
     expect(state.current!.bots.map((b) => b.handle)).toEqual(['main', 'product']);
 
+    // Switch Alice -> Bob (InstanceAuthorizationProvider passes through null before naming Bob):
+    // Alice's bots vanish immediately, loaded resets while Bob's read is out, and Bob's own read starts.
+    const callsBeforeSwitch = listBots.mock.calls.length;
     state.switchReader('remote:bob', 'owner');
     await settle();
     expect(state.current!.bots).toEqual([]);
     expect(state.current!.limit).toBeNull();
+    expect(state.current!.loaded).toBe(false);
+    expect(listBots.mock.calls.length).toBeGreaterThan(callsBeforeSwitch);
+
+    // Bob's live read lands and populates Bob's partners + marks roster known.
+    await act(async () => {
+      answerBob?.({ bots: [MAIN, BOB_PARTNER], limit: { count: 1, max: 5 } });
+    });
+    await settle();
+    expect(state.current!.listed).toBe(true);
+    expect(state.current!.loaded).toBe(true);
+    expect(state.current!.bots.map((b) => b.handle)).toEqual(['main', 'bobbot']);
+    expect(state.published.at(-1)?.known).toBe(true);
   });
 });

@@ -28,6 +28,7 @@ import {
   type MainBotUnavailableCode,
 } from '../lib/bots';
 import {
+  deleteLocalSnapshot,
   getLocalSnapshotEpoch,
   getLocalSnapshotPrincipal,
   readLocalSnapshot,
@@ -105,6 +106,8 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   // The list's own order, as the last read returned it.
   const orderRef = useRef<string[]>([]);
   const readRef = useRef(0);
+  const refreshScheduledRef = useRef(false);
+  const inFlightPrincipalRef = useRef<string | null | undefined>(undefined);
   const pendingStatusReconcileRef = useRef(false);
   const sessionIdsRef = useRef<Set<string>>(new Set());
   const streamLiveRef = useRef(false);
@@ -130,6 +133,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
     setLimit(null);
     setMainBotUnavailable(null);
     setStatusBySession({});
+    setLoaded(false);
     setListed(false);
     setPainted(false);
     liveCommittedRef.current = false;
@@ -157,11 +161,13 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   );
 
   const refresh = useCallback(async (options?: { refreshStatuses?: boolean }) => {
+    refreshScheduledRef.current = false;
     if (!canRead) return;
     if (options?.refreshStatuses) pendingStatusReconcileRef.current = true;
     const read = ++readRef.current;
     const readOrder = nextBotActivityReadOrder();
     const principalAtStart = getLocalSnapshotPrincipal();
+    inFlightPrincipalRef.current = principalAtStart;
     const snapshotEpochAtStart = getLocalSnapshotEpoch();
     try {
       const { bots: next, limit, main_bot_unavailable: unavailable } = await api.listBots({ cache: false });
@@ -238,11 +244,17 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
         refusedRef.current = true;
         pendingStatusReconcileRef.current = false;
         clearRosterState();
+        if (principalAtStart && principalAtStart === getLocalSnapshotPrincipal()) {
+          void deleteLocalSnapshot(BOTS_SNAPSHOT_KEY);
+        }
         if (!canManage && err.status === 403) setDenied(true);
       }
       // Keep the last list (live or painted) on transient errors: a failed refetch is not "no Bots".
     } finally {
-      if (read === readRef.current) setLoaded(true);
+      if (read === readRef.current) {
+        inFlightPrincipalRef.current = undefined;
+        setLoaded(true);
+      }
     }
   }, [api, canRead, canManage, clearRosterState, readStatuses]);
 
@@ -251,6 +263,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   useEffect(() => {
     let cancelled = false;
     let lastPrincipal: string | null = getLocalSnapshotPrincipal();
+    let needsRefreshOnNextReader = false;
 
     const seed = async (principal: string | null) => {
       if (!principal || !canReadRef.current || liveCommittedRef.current || refusedRef.current) return;
@@ -278,22 +291,37 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
 
     void seed(lastPrincipal);
     const unsubscribe = subscribeLocalSnapshotPrincipal((principal) => {
-      if (principal !== lastPrincipal) {
-        lastPrincipal = principal;
+      if (principal === lastPrincipal) return;
+      lastPrincipal = principal;
+      refusedRef.current = false;
+      if (principal === null) {
         readRef.current += 1;
+        inFlightPrincipalRef.current = undefined;
         snapshotEpochRef.current += 1;
-        refusedRef.current = false;
-        const hadOtherReaderData =
-          (seededPrincipalRef.current !== null && seededPrincipalRef.current !== principal)
-          || (authoritativePrincipalRef.current !== null && authoritativePrincipalRef.current !== principal)
-          || principal === null;
+        needsRefreshOnNextReader = true;
+        clearRosterState();
+        setDenied(false);
+        return;
+      }
+      const hadOtherReaderData =
+        (seededPrincipalRef.current !== null && seededPrincipalRef.current !== principal)
+        || (authoritativePrincipalRef.current !== null && authoritativePrincipalRef.current !== principal);
+      const anonymousReadInFlight = inFlightPrincipalRef.current === null;
+      if (hadOtherReaderData || anonymousReadInFlight) {
+        readRef.current += 1;
+        inFlightPrincipalRef.current = undefined;
+        snapshotEpochRef.current += 1;
         if (hadOtherReaderData) {
           clearRosterState();
           setDenied(false);
         }
-        if (principal && canReadRef.current) {
-          void seed(principal);
-          if (hadOtherReaderData) void refresh();
+      }
+      const shouldRefresh = needsRefreshOnNextReader || hadOtherReaderData || anonymousReadInFlight;
+      needsRefreshOnNextReader = false;
+      if (canReadRef.current) {
+        void seed(principal);
+        if (shouldRefresh && !refreshScheduledRef.current) {
+          void refresh();
         }
       }
     });
@@ -308,12 +336,23 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
       // A reader who cannot read the instance gets nothing (the value below withholds
       // it), and a read still in flight for an earlier session is dropped.
       readRef.current += 1;
+      inFlightPrincipalRef.current = undefined;
+      refreshScheduledRef.current = false;
       snapshotEpochRef.current += 1;
       pendingStatusReconcileRef.current = false;
-      clearRosterState();
+      notePartnerSessions([]);
+      orderRef.current = [];
+      sessionIdsRef.current = new Set();
+      liveCommittedRef.current = false;
+      seededPrincipalRef.current = null;
+      authoritativePrincipalRef.current = null;
+      queueMicrotask(() => {
+        if (!canReadRef.current) clearRosterState();
+      });
       return;
     }
     // Reset any prior server refusal when authorization changes, then read.
+    refreshScheduledRef.current = true;
     queueMicrotask(() => {
       refusedRef.current = false;
       setDenied(false);
