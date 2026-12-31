@@ -8099,6 +8099,7 @@
         "reset": "Reset",
         "resetBadge": "Reset",
         "addSecond": "Add a second one",
+        "addSecondRollbackNote": "Once you add a second passkey, you can no longer go back to 3.2.14: that version cannot open a Vault with two.",
         "statusNone": "Not set up yet",
         "statusEmpty": "Set up · No Protected items",
         "statusProtected_one": "Set up · Protecting {{count}} item",

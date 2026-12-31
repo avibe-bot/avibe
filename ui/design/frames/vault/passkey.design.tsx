@@ -44,6 +44,10 @@ const PASSKEY_NONE: VaultPasskeyStatus = {
 const PASSKEY_PROTECTED: VaultPasskeyStatus = {
   configured: true,
   protected_count: N,
+  key_count: 1,
+  max_keys: 2,
+  can_add: true,
+  add_blocked_reason: null,
   can_reset: false,
   reset_blocked_reason: 'protected_items_exist',
   can_change: true,
@@ -55,6 +59,10 @@ const PASSKEY_PROTECTED: VaultPasskeyStatus = {
 const PASSKEY_EMPTY: VaultPasskeyStatus = {
   configured: true,
   protected_count: 0,
+  key_count: 1,
+  max_keys: 2,
+  can_add: true,
+  add_blocked_reason: null,
   can_reset: true,
   reset_blocked_reason: null,
   can_change: false,
@@ -66,6 +74,10 @@ const PASSKEY_EMPTY: VaultPasskeyStatus = {
 const PASSKEY_LEGACY: VaultPasskeyStatus = {
   configured: true,
   protected_count: 3,
+  key_count: 1,
+  max_keys: 2,
+  can_add: true,
+  add_blocked_reason: null,
   can_reset: false,
   reset_blocked_reason: 'protected_items_exist',
   can_change: true,
@@ -77,6 +89,9 @@ const PASSKEY_LEGACY: VaultPasskeyStatus = {
 const PASSKEY_MEMBER: VaultPasskeyStatus = {
   configured: true,
   protected_count: N,
+  key_count: 1,
+  can_add: false,
+  add_blocked_reason: 'not_owner',
   can_reset: false,
   reset_blocked_reason: 'not_owner',
   can_change: false,

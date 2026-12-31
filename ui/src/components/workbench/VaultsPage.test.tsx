@@ -1974,7 +1974,7 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
     },
   };
 
-  it('stays hidden in Stage 1 (default unset gate false) and ?passkey_add=1 does not launch 2nd-key add', async () => {
+  it('routes single-key banner and ?passkey_add=1 into Settings showing the 3.2.14 rollback warning in default add-only mode, and hides them when Stage-1 kill switch is set', async () => {
     vi.unstubAllEnvs();
     apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
     apiRecord.saveVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
@@ -1984,13 +1984,65 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
     const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow');
 
     try {
-      renderPage(remoteOwner, '/vaults?passkey_add=1');
+      // Default add-only mode: clicking single-key banner opens Settings (never bypasses the rollback warning).
+      const bannerView = renderPage(remoteOwner);
+      expect(await screen.findByText(en.vaults.settings.passkey.notice.oneText)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByText(en.vaults.settings.passkey.addSecondRollbackNote)).toBeTruthy();
+      expect(within(dialog).getByRole('button', { name: en.vaults.settings.passkey.addSecond })).toBeTruthy();
+      expect(flowSpy).not.toHaveBeenCalled();
+      bannerView.unmount();
+
+      // ?passkey_add=1 opens Settings with rollback warning + button ready (does not auto-launch).
+      const handoffView = renderPage(remoteOwner, '/vaults?passkey_add=1');
+      const handoffDialog = await screen.findByRole('dialog');
+      expect(within(handoffDialog).getByText(en.vaults.settings.passkey.addSecondRollbackNote)).toBeTruthy();
+      expect(within(handoffDialog).getByRole('button', { name: en.vaults.settings.passkey.addSecond })).toBeTruthy();
+      expect(flowSpy).not.toHaveBeenCalled();
+      handoffView.unmount();
+
+      // Default add-only mode with 0 Protected items (can_add true): clicking the single-key banner
+      // opens Settings with the 3.2.14 rollback warning and an enabled Add button (not a dead end).
+      vi.stubGlobal('isSecureContext', true);
+      vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+      apiRecord.getVaultSettings = vi.fn().mockResolvedValue({
+        ...singleKeySettings,
+        passkey: {
+          ...singleKeySettings.passkey,
+          protected_count: 0,
+          can_add: true,
+          can_change: false,
+          can_reset: true,
+        },
+      });
+      const zeroItemView = renderPage(remoteOwner);
+      expect(await screen.findByText(en.vaults.settings.passkey.notice.oneText)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+      const zeroDialog = await screen.findByRole('dialog');
+      expect(within(zeroDialog).getByText(en.vaults.settings.passkey.addSecondRollbackNote)).toBeTruthy();
+      const zeroAddBtn = within(zeroDialog).getByRole('button', {
+        name: en.vaults.settings.passkey.addSecond,
+      }) as HTMLButtonElement;
+      expect(zeroAddBtn.disabled).toBe(false);
+      expect(within(zeroDialog).getByRole('button', { name: en.vaults.settings.passkey.reset })).toBeTruthy();
+      expect(flowSpy).not.toHaveBeenCalled();
+      zeroItemView.unmount();
+      vi.unstubAllGlobals();
+
+      // Explicit Stage-1 kill switch hides banner, rollback warning, and Add button.
+      apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+      vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+      const stage1View = renderPage(remoteOwner, '/vaults?passkey_add=1');
       await waitFor(() => expect(apiRecord.getVaultSettings).toHaveBeenCalled());
       expect(await screen.findByRole('dialog')).toBeTruthy();
       expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
       expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.addSecond })).toBeNull();
+      expect(screen.queryByText(en.vaults.settings.passkey.addSecondRollbackNote)).toBeNull();
       expect(flowSpy).not.toHaveBeenCalled();
+      stage1View.unmount();
     } finally {
+      vi.unstubAllEnvs();
       flowSpy.mockRestore();
     }
   });
