@@ -3,19 +3,25 @@
 // history, log or report keeps it; a reload finds it in the tab's own history entry.
 import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { LoaderCircle } from 'lucide-react';
 
-import { apiFetch } from '@/lib/apiFetch';
+import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
 import { Button } from '../ui/button';
 import { StrikePage, type NewDevice, type StrikeState } from './NewDevice';
 import { deviceKindFromWire, recordFromWire } from './wire';
 
-type Answer = { state: StrikeState; device: NewDevice | null };
+type Answer = { state: StrikeState; device: NewDevice | null; other?: boolean };
+type Kept = { newDevice?: string; pressed?: boolean };
+/** Then the page says that nobody answered, and can be asked again. */
+const DEADLINE_MS = 20_000;
 const STATES: readonly StrikeState[] = ['ask', 'done', 'used', 'expired', 'gone'];
 
 async function ask(path: string, token: string, unnamed: string): Promise<Answer> {
-  const response = await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
-  if (!response.ok) throw new Error(`new device link: ${response.status}`);
-  const body = await response.json() as { state?: StrikeState; device?: Record<string, unknown> | null };
+  const body = await withApiDeadline(DEADLINE_MS, undefined, async (signal) => {
+    const response = await apiFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }), signal });
+    if (!response.ok) throw new Error(`new device link: ${response.status}`);
+    return await response.json() as { state?: StrikeState; device?: Record<string, unknown> | null };
+  });
   if (!body.state || !STATES.includes(body.state)) throw new Error('new device link: unknown answer');
   const record = recordFromWire(body.device);
   return {
@@ -23,15 +29,31 @@ async function ask(path: string, token: string, unnamed: string): Promise<Answer
     device: body.device && record
       ? { name: String(body.device.name || unnamed), kind: deviceKindFromWire(body.device.kind), account: String(body.device.account ?? ''), record }
       : null,
+    other: body.device?.other === true,
   };
 }
 
+const kept = () => (window.history.state ?? {}) as Kept;
+const keep = (what: Kept) => window.history.replaceState({ ...window.history.state, ...what }, '', window.location.pathname);
+
+/** Another mail's link opened in the same tab changes only what stands behind the `#`: it is another page. */
 export function NewDeviceLinkPage() {
+  const [opened, setOpened] = useState(0);
+  useEffect(() => {
+    const again = () => { if (window.location.hash) setOpened((before) => before + 1); };
+    window.addEventListener('hashchange', again);
+    return () => window.removeEventListener('hashchange', again);
+  }, []);
+  return <LinkPage key={opened} />;
+}
+
+function LinkPage() {
   const { t } = useTranslation();
-  const [token] = useState<string>(() => window.location.hash.slice(1) || (window.history.state as { newDevice?: string } | null)?.newDevice || '');
+  const [token] = useState<string>(() => window.location.hash.slice(1) || kept().newDevice || '');
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [unread, setUnread] = useState(false);
   const [pressed, setPressed] = useState<'busy' | 'failed' | null>(null);
+  const [slow, setSlow] = useState(false);
   const unnamed = t('devices.kindName.other');
 
   const look = useCallback(async () => {
@@ -45,12 +67,19 @@ export function NewDeviceLinkPage() {
 
   // Before the effect that asks.
   useLayoutEffect(() => {
-    if (window.location.hash) window.history.replaceState({ ...window.history.state, newDevice: token }, '', window.location.pathname);
+    if (window.location.hash) keep({ newDevice: token, pressed: false });
   }, [token]);
   useEffect(() => { void look(); }, [look]);
+  useEffect(() => {
+    if (answer || unread) return undefined;
+    setSlow(false);
+    const timer = window.setTimeout(() => setSlow(true), 1_000);
+    return () => window.clearTimeout(timer);
+  }, [answer, unread]);
 
   const strike = async () => {
     setPressed('busy');
+    keep({ pressed: true });
     try {
       setAnswer(await ask('/auth/new-device/end', token, unnamed));
       setPressed(null);
@@ -69,6 +98,14 @@ export function NewDeviceLinkPage() {
       </main>
     );
   }
-  if (!answer) return <main aria-busy="true" className="min-h-screen bg-background" />;
-  return <StrikePage device={answer.device} host={window.location.host} state={pressed ?? answer.state} onStrike={() => void strike()} />;
+  if (!answer) {
+    return (
+      <main aria-busy="true" className="flex min-h-screen items-center justify-center bg-background">
+        {slow && <span role="status" aria-label={t('common.loading')}><LoaderCircle className="size-5 text-muted motion-safe:animate-spin" /></span>}
+      </main>
+    );
+  }
+  // Pressed here before, and the answer was lost on its way: it is out, and he reads that.
+  const state = answer.state === 'used' && kept().pressed ? 'done' : answer.state;
+  return <StrikePage device={answer.device} other={answer.other} host={window.location.host} state={pressed ?? state} onStrike={() => void strike()} />;
 }

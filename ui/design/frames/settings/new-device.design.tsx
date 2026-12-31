@@ -11,7 +11,7 @@ const device: NewDevice = {
 };
 const page = (name: string, title: string, state: StrikeState, size = { width: 390, height: 844 }): FrameSpec => ({
   name, title, ...size, status: 'shipped',
-  render: () => <StrikePage device={state === 'gone' ? null : device} host="max-app.avibe.bot" state={state} />,
+  render: () => <StrikePage device={device} host="max-app.avibe.bot" state={state} />,
 });
 
 export default frames([

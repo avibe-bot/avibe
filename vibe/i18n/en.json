@@ -210,7 +210,8 @@
   },
   "newDevice": {
     "signedIn": "A new device signed in",
-    "line": "{device}, {time}",
+    "line": "{device}, {country}, {time}",
+    "linePlain": "{device}, {time}",
     "unknown": "Unknown device"
   },
   "systemSchedule": {

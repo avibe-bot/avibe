@@ -11678,6 +11678,7 @@ def new_device_link():
     was given is answered like one whose device is gone.
     """
     from sqlalchemy.exc import SQLAlchemyError
+    from core.handlers.mobile_health import remembered_owner
     from core.mobile_health_contract import MobileError
     from storage import device_registry, known_devices
     from storage.db import get_cached_sqlite_engine
@@ -11697,10 +11698,19 @@ def new_device_link():
     ensure_sqlite_state()
     binding = remote_access.device_binding(config)
 
+    def of_another(row):
+        """The mail goes to the owner for everybody's devices: what to do about an account is said to him only about his own."""
+        try:
+            owner = remembered_owner(config)[0]
+        except MobileError:
+            return False
+        subject = owner['owner_subject']
+        return row['subject'] != subject if subject else row['email'].casefold() != owner['owner']
+
     def said(state, row):
         return {'state': state, 'device': row and {
             'name': row['display_name'], 'kind': row['kind'], 'account': row['email'], 'at': row['first_at'],
-            'ip': row['ip'], 'country': row['country'], 'via': row['via'],
+            'ip': row['ip'], 'country': row['country'], 'via': row['via'], 'other': of_another(row),
         }}
 
     engine = get_cached_sqlite_engine()

@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '../../i18n';
 import { NewDeviceLinkPage } from './NewDeviceLinkPage';
 
 const apiFetch = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/apiFetch', () => ({ apiFetch }));
+vi.mock('@/lib/apiFetch', async (real) => ({ ...await real<object>(), apiFetch }));
 
 const TOKEN = 'T'.repeat(43);
 const device = { name: 'Safari · iPhone', kind: 'browser', account: 'sara@example.test', at: 1_798_704_000, ip: '203.0.113.24', country: 'CN', via: 'tunnel' };
@@ -38,6 +38,61 @@ describe('the page behind the link in the mail about a new device', () => {
     expect(await screen.findByText('已退出。')).toBeTruthy();
     expect(screen.getByRole('link', { name: '账号安全' }).getAttribute('href')).toBe('https://avibe.bot/app/account/security');
     expect(screen.queryByRole('button')).toBeNull();
+    await waitFor(() => expect(document.activeElement?.textContent).toBe('已退出。'));
+  });
+
+  it('says nothing about his own account when the device is somebody else’s', async () => {
+    apiFetch.mockImplementation(() => says({ state: 'ask', device }));
+    open();
+    apiFetch.mockImplementation(() => says({ state: 'done', device: { ...device, other: true } }));
+    fireEvent.click(await screen.findByRole('button', { name: '让它退出' }));
+    expect(await screen.findByText('已退出。')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it('says that it is out when the answer to the press was lost, also after a reload', async () => {
+    let ended = false;
+    apiFetch.mockImplementation((path: string) => {
+      if (!path.endsWith('/end') || ended) return says({ state: ended ? 'used' : 'ask', device });
+      ended = true;
+      return Promise.reject(new Error('lost'));
+    });
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: '让它退出' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '让它退出' }));
+    expect(await screen.findByText('已退出。')).toBeTruthy();
+    cleanup();
+    render(<NewDeviceLinkPage />);
+    expect(await screen.findByText('已退出。')).toBeTruthy();
+  });
+
+  it('shows that it is loading, and can be asked again when no answer comes at all', async () => {
+    vi.useFakeTimers();
+    try {
+      apiFetch.mockImplementation((_path: string, init: RequestInit) => new Promise((_, reject) => {
+        init.signal!.addEventListener('abort', () => reject(init.signal!.reason));
+      }));
+      open();
+      expect(screen.queryByRole('status')).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(screen.getByRole('status')).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('goes on to another mail’s link opened in the same tab', async () => {
+    apiFetch.mockImplementation((_path: string, init: RequestInit) => says({
+      state: 'ask', device: { ...device, name: String(init.body).includes('T') ? 'Safari · iPhone' : 'Chrome · Windows' },
+    }));
+    open();
+    expect(await screen.findByText('Safari · iPhone')).toBeTruthy();
+    window.location.hash = 'u'.repeat(43);
+    expect(await screen.findByText('Chrome · Windows')).toBeTruthy();
+    expect(window.location.hash).toBe('');
   });
 
   it('keeps the button when it did not go through', async () => {
@@ -48,9 +103,11 @@ describe('the page behind the link in the mail about a new device', () => {
     expect((screen.getByRole('button', { name: '让它退出' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it.each([['used', '这个链接已经用过了。'], ['expired', '这个链接已经过期。'], ['gone', '这台设备已经不在了。']])(
-    'says %s, with nothing to press', async (state, words) => {
-      apiFetch.mockImplementation(() => says({ state, device: state === 'gone' ? null : device }));
+  it.each([['used', '这个链接已经用过了。', device], ['expired', '这个链接已经过期。', device], ['gone', '这台设备已经不在了。', device],
+    // Cut by the mail program, or the device was here again since: nobody can say that it is out.
+    ['gone', '这个链接已经过期。', null]] as const)(
+    'says %s (%s), with nothing to press', async (state, words, named) => {
+      apiFetch.mockImplementation(() => says({ state, device: named }));
       open();
       expect(await screen.findByText(words)).toBeTruthy();
       expect(screen.queryByRole('button')).toBeNull();

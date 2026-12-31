@@ -210,7 +210,8 @@
   },
   "newDevice": {
     "signedIn": "一台新设备登录了",
-    "line": "{device}，{time}",
+    "line": "{device}，{country}，{time}",
+    "linePlain": "{device}，{time}",
     "unknown": "未知设备"
   },
   "systemSchedule": {
