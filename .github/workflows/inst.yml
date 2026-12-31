@@ -1,0 +1,23 @@
+name: probe-install-330-public
+on: { push: { branches: [scratch/install-330-public] } }
+permissions: { contents: read }
+jobs:
+  unix:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-24.04, macos-26], mode: [fresh, over] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    name: ${{ matrix.os }} ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - run: bash go.sh ${{ matrix.mode }}
+  windows:
+    strategy: { fail-fast: false, matrix: { ps: [powershell, pwsh], mode: [fresh, over] } }
+    runs-on: windows-2025
+    timeout-minutes: 30
+    name: windows ${{ matrix.ps }} ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - shell: cmd
+        run: ${{ matrix.ps }} -NoProfile -ExecutionPolicy Bypass -File go.ps1 ${{ matrix.mode }}
