@@ -1,0 +1,26 @@
+name: row3-rc13
+on: { push: { branches: [check/row3-rc13-sesk4] } }
+permissions: { contents: read }
+jobs:
+  row3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy: { fail-fast: false, matrix: { load: [0, 12], round: [1, 2, 3] } }
+    name: row3 rc13 load ${{ matrix.load }} round ${{ matrix.round }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with: { version: "0.13.7", enable-cache: false }
+      - env: { GH_TOKEN: "${{ github.token }}", LOAD: "${{ matrix.load }}" }
+        run: |
+          gh release download gh-v3.3.0rc13 -R avibe-bot/avibe -p '*.whl' -D "$RUNNER_TEMP/w"
+          echo "04d2abe6fd5a998d7789eeb3599c11cbb631254af03c3b26b4267315b84c31e6  $(ls $RUNNER_TEMP/w/avibe_os-*.whl)" | sha256sum -c
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" "$(ls $RUNNER_TEMP/w/avibe_os-*.whl)"
+          for i in $(seq 1 $LOAD); do (while :; do :; done) & done
+          PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" halfb/rows.py waiting "$RUNNER_TEMP/work" "$RUNNER_TEMP/v"; r=$?; uptime; exit $r
+      - if: always()
+        run: tar czf "$RUNNER_TEMP/ev.tgz" -C "$RUNNER_TEMP/work" --exclude=runtime avibe/logs avibe/state/vibe.sqlite avibe/state/vibe.sqlite-wal out.json 2>/dev/null || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with: { name: "row3-${{ matrix.load }}-${{ matrix.round }}", path: "${{ runner.temp }}/ev.tgz", if-no-files-found: warn, retention-days: 7 }
