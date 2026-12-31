@@ -338,6 +338,48 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
       </SettingsPanel>
     );
   }
+  if (reach.state === 'refused') {
+    return (
+      <SettingsPanel>
+        {/* ui/design: settings/devices/binding-refused */}
+        <div className="flex flex-col gap-3 px-5 py-4 md:flex-row md:items-center md:gap-3.5">
+          <div className="flex min-w-0 flex-1 items-center gap-3.5">
+            <IconTile tone="plain"><Globe size={18} /></IconTile>
+            <div className="min-w-0 flex-1">
+              <div className="break-all font-mono text-[14px] font-semibold text-foreground md:truncate">{reach.host}</div>
+              {reach.account && (
+                <div className="mt-0.5 truncate text-[11px] leading-relaxed text-muted">{reach.account}</div>
+              )}
+            </div>
+          </div>
+        </div>
+        <div
+          role="alert"
+          className="flex flex-col gap-3 border-t border-destructive/25 bg-destructive/[0.07] px-5 py-3.5 md:flex-row md:items-center md:gap-4"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-3.5">
+            <span className="flex w-9 shrink-0 justify-center pt-0.5 text-destructive-ink [&_svg]:size-4"><TriangleAlert /></span>
+            <p className="min-w-0 flex-1 max-w-2xl text-pretty text-[12px] leading-relaxed text-foreground">
+              <KeptTail text={t('devices.reach.refused')} />
+            </p>
+          </div>
+          <div className="shrink-0 max-md:pl-[50px]">
+            <Button type="button" variant="secondary" size="sm" onClick={actions.onOpenRebind ?? actions.onOpenConnection}>
+              {t('devices.rebind.action')}
+            </Button>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={actions.onOpenConnection}
+          className="flex items-center justify-between border-t border-border px-5 py-2.5 text-left text-[12px] text-muted transition-colors hover:bg-field/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span>{t('devices.reach.connection')}</span>
+          <ChevronRight className="size-4" />
+        </button>
+      </SettingsPanel>
+    );
+  }
   const on = reach.state === 'on';
   const damaged = reach.damaged === true;
   const down = on && reach.tunnel === 'down';

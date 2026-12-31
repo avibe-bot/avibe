@@ -569,10 +569,132 @@ def test_a_reset_is_replaced_only_where_its_scope_can_be_verified(bound_terminal
 def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkeypatch, capsys):
     json_off = SimpleNamespace(json=False)
     monkeypatch.setattr(remote_rebind, "read_state", lambda: ("binding_rejected", True, None))
+    refused_line = "Remote access isn't connected: this computer's binding is no longer valid. Bind again to restore it."
+    direct_block = {
+        "enabled": True,
+        "state": "running",
+        "reason": "published",
+        "transport_running": True,
+    }
+
+    # Refused AND running: address can still open this Avibe, so keep running status + Binding refusal line.
+    monkeypatch.setattr(
+        remote_access,
+        "status",
+        lambda config=None: {
+            "ok": True,
+            "provider": "vibe_cloud",
+            "enabled": True,
+            "public_url": "https://fixture-app.avibe.bot",
+            "paired": True,
+            "running": True,
+            "pid": 1234,
+            "pid_state": "cloudflared",
+            "binary_found": True,
+        },
+    )
+    monkeypatch.setattr(remote_access, "connector_requested", lambda: True)
+    monkeypatch.setattr(remote_access, "_running_connector_has_metrics", lambda pid: True)
+    monkeypatch.setattr(remote_access, "connector_connects", lambda **_kw: True)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_kw: "running")
+    monkeypatch.setattr(remote_access, "live_direct_status", lambda _cfg: dict(direct_block))
     assert cli.cmd_remote_status(json_off) == 0
-    assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in capsys.readouterr().out
+    running_out = capsys.readouterr().out
+    assert "  Status: running" in running_out
+    assert "  Tunnel: connected" in running_out
+    assert "  Direct paths: enabled" in running_out
+    assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in running_out
+    assert refused_line not in running_out
+    assert "  Next: vibe remote login" not in running_out
+
     assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
-    assert json.loads(capsys.readouterr().out)["binding_state"] == "binding_rejected"
+    running_payload = json.loads(capsys.readouterr().out)
+    assert running_payload["binding_state"] == "binding_rejected"
+    assert running_payload["running"] is True
+    assert running_payload["tunnel_connected"] is True
+    assert running_payload["direct"] == direct_block
+
+    # Refused AND unknown process state (`pid_state == "unknown"`): never claim "not connected".
+    monkeypatch.setattr(
+        remote_access,
+        "status",
+        lambda config=None: {
+            "ok": True,
+            "provider": "vibe_cloud",
+            "enabled": True,
+            "public_url": "https://fixture-app.avibe.bot",
+            "paired": True,
+            "running": False,
+            "pid": None,
+            "pid_state": "unknown",
+            "binary_found": True,
+        },
+    )
+    assert cli.cmd_remote_status(json_off) == 0
+    unknown_out = capsys.readouterr().out
+    assert refused_line not in unknown_out
+    assert "  Next: vibe remote login" not in unknown_out
+    assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in unknown_out
+
+    # Refused AND stopped: short refused result, probes skipped in human mode, raw JSON preserved.
+    monkeypatch.setattr(
+        remote_access,
+        "status",
+        lambda config=None: {
+            "ok": True,
+            "provider": "vibe_cloud",
+            "enabled": True,
+            "public_url": "https://fixture-app.avibe.bot",
+            "paired": True,
+            "running": False,
+            "pid": None,
+            "pid_state": "none",
+            "binary_found": True,
+            "direct": dict(direct_block),
+        },
+    )
+    monkeypatch.setattr(remote_access, "connector_connects", lambda **_kw: pytest.fail("probed tunnel on refused stopped human output"))
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_kw: pytest.fail("probed avibe on refused stopped human output"))
+    monkeypatch.setattr(remote_access, "live_direct_status", lambda *_a, **_kw: pytest.fail("probed live direct on refused stopped human output"))
+    assert cli.cmd_remote_status(json_off) == 0
+    out = capsys.readouterr().out
+    assert f"  Status: {refused_line}" in out
+    assert "  Next: vibe remote login" in out
+    assert "  Bound: yes" in out
+    assert "  Enabled: yes" in out
+    assert "  Status: running" not in out
+    assert "  Status: bound" not in out
+    assert "  Tunnel:" not in out
+    assert "  Avibe:" not in out
+    assert "  Direct " not in out
+    assert "  Binding: refused by avibe.bot" not in out
+
+    # Even when a caller already holds `avibe` or `direct` in the dict, `_print_remote_status` suppresses both when stopped.
+    cli._print_remote_status({
+        "ok": True,
+        "paired": True,
+        "enabled": True,
+        "running": False,
+        "binding_state": "binding_rejected",
+        "avibe": "not_running",
+        "direct": dict(direct_block),
+    })
+    direct_out = capsys.readouterr().out
+    assert "  Avibe:" not in direct_out
+    assert "  Direct " not in direct_out
+
+    monkeypatch.setattr(remote_access, "connector_connects", lambda **_kw: False)
+    monkeypatch.setattr(remote_access, "avibe_state", lambda **_kw: "not_running")
+    monkeypatch.setattr(remote_access, "live_direct_status", lambda _cfg: dict(direct_block))
+    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["binding_state"] == "binding_rejected"
+    assert payload["running"] is False
+    assert payload["paired"] is True
+    assert payload["enabled"] is True
+    assert payload["connector_requested"] is True
+    assert payload["avibe"] == "not_running"
+    assert payload["direct"] == direct_block
 
     for error, sentence in (("binding_rejected", "avibe.bot is refusing this computer's binding."),
                             ("reset_in_progress", "a reset of this computer's binding has not finished.")):

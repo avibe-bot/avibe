@@ -10147,6 +10147,7 @@
       "optimizing": "已连接，正在优化线路",
       "connecting": "正在连接…",
       "connected": "已连接",
+      "refused": "远程访问没有连上：这台电脑的绑定已经失效。重新绑定就能恢复。",
       "held": {
         "statusDamaged": "已停止，绑定信息读不出来",
         "damagedLead": "需要重新绑定这台电脑",
@@ -10422,7 +10423,7 @@
       "changeDomain": "更改域名",
       "unavailable": "现在读不准连接方式的状态，先不显示这些设置。稍后再试。",
       "stateUnknown": "未知",
-      "notConnected": "没连上",
+      "notConnected": "未连接",
       "directOffWarning": "关掉直连后，只能靠直连连上的手机会断开，换到能连 Cloudflare 的网络才恢复。",
       "refusedDirect": "没有改：现在确认不了 Cloudflare 隧道是通的，关掉可能让你断开。稍后再试。",
       "refusedRelay": "没有改：现在确认不了 Cloudflare 隧道是通的，改了可能让你断开。稍后再试。",
