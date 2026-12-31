@@ -668,6 +668,13 @@ class LocalJobHost:
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if _WINDOWS else {}
         )
         try:
+            if _WINDOWS:
+                from vibe.runtime import _owned_python_options
+
+                # In a virtual environment, where ``install.ps1`` puts Avibe, ``python.exe`` only starts the real one: the
+                # wrapper was another process than the one started here, and no command ever began (2026-12-31). It needs nothing
+                # of the environment (``-I -S``), and the command must not hear of it: a Python it starts would take itself for Avibe's.
+                windows["executable"] = _owned_python_options(argv, child_env).get("executable")
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
