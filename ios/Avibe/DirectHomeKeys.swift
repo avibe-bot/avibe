@@ -215,9 +215,22 @@ final class DirectHomeKeys {
         case .signedOut(explicit: false), .authorizationUnavailable:
             return
         case .authenticated(let accountID, let instanceIDs):
-            var lists = defaults.array(forKey: Self.owedListsKey) as? [[String]] ?? []
-            lists.append([accountID] + instanceIDs)
-            defaults.set(lists, forKey: Self.owedListsKey)
+            // What is owed stays one list, however long the Keychain stays
+            // locked. Two lists of one account keep what both list. A list
+            // of another account after one that is still owed leaves
+            // nothing of either: the first ends every key that is not its
+            // account's, the second every key that is.
+            let owed = (defaults.array(forKey: Self.owedListsKey) as? [[String]])?.last
+            var listed = instanceIDs
+            if let owed, let owedAccount = owed.first {
+                if owedAccount == accountID {
+                    let before = Set(owed.dropFirst())
+                    listed = instanceIDs.filter(before.contains)
+                } else {
+                    defaults.set(true, forKey: Self.owedEraseKey)
+                }
+            }
+            defaults.set([[accountID] + listed], forKey: Self.owedListsKey)
         }
         _ = settled()
     }

@@ -110,9 +110,21 @@ final class DirectHomeKeysTests: XCTestCase {
         keychain.status = errSecInteractionNotAllowed
         again.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_1"]))
         again.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_1", "inst_2"]))
+        // What is owed stays one list, however often avibe.bot answers while the iPhone is locked.
+        XCTAssertEqual(defaults.array(forKey: "bot.avibe.direct.home.owedLists")?.count, 1)
         XCTAssertNil(again.key(for: other))
         keychain.status = nil
         XCTAssertNotEqual(try XCTUnwrap(launch().key(for: other)).endpointID, unlisted.endpointID)
+
+        // Another account's list while one is still owed leaves nothing of either account.
+        let last = launch()
+        let mine = try XCTUnwrap(last.key(for: home))
+        keychain.status = errSecInteractionNotAllowed
+        last.accountEvent(.authenticated(accountID: "acct_1", instanceIDs: ["inst_1"]))
+        last.accountEvent(.authenticated(accountID: "acct_2", instanceIDs: ["inst_1"]))
+        XCTAssertEqual(defaults.array(forKey: "bot.avibe.direct.home.owedLists")?.count, 1)
+        keychain.status = nil
+        XCTAssertNotEqual(try XCTUnwrap(launch().key(for: home)).endpointID, mine.endpointID)
     }
 
     func testAKeyThatOutlivedTheAppsDeletionIsErasedUnread() throws {
