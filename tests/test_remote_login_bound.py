@@ -131,7 +131,8 @@ def test_a_refusal_after_his_yes_says_that_he_is_still_bound(bound, terminal, ca
     assert _login() == 1
 
     said = capsys.readouterr().out
-    assert remote_rebind.TEXT[says] in said and said.rstrip().endswith(remote_rebind.TEXT["held_unchanged"])
+    assert remote_rebind.TEXT[says] in said
+    assert (remote_rebind.TEXT["held_unchanged"] in said) is (says != "sign_in_unavailable")  # That one says it itself.
     _unchanged(bound)
 
 
@@ -149,13 +150,17 @@ def test_a_computer_unbound_while_he_is_asked_gets_no_link(bound, terminal, monk
     assert _login() == 1 and remote_rebind.TEXT["binding_changed"] in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("kind", ["personal", "organization"])
-def test_rebind_leads_an_organization_here_and_not_to_a_page_that_is_refused(bound, capsys, kind):
+@pytest.mark.parametrize("kind,state", [("personal", "bound"), ("organization", "bound"), ("organization", "binding_rejected")])
+def test_rebind_leads_an_organization_here_and_not_to_a_page_that_is_refused(bound, monkeypatch, capsys, kind, state):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = kind
     config.save()
 
-    remote_rebind._print_two_ways(remote_rebind._context())
+    for offer in ("_offer_reset", "_offer_unbind"):
+        monkeypatch.setattr(remote_rebind, offer, lambda *_a, **_k: "declined")
+    remote_rebind._from_state(remote_rebind._context(), state, True, None)
 
     said = capsys.readouterr().out
     assert ("vibe remote login" in said, "go to Devices" in said) == (kind == "organization", kind == "personal")
+    # What avibe.bot refuses may be deleted by now: nothing is promised of it.
+    assert ("The address, who can open it, the\n   workspace and the chats stay" in said) is (kind == "organization" and state == "bound")

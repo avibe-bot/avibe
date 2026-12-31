@@ -69,6 +69,11 @@ TEXT = {
         "workspace and the chats stay. Phones and browsers have to sign in once more:\n"
         "  vibe remote login"
     ),
+    "way_login_refused_body": (
+        "This says first what clearing the old binding costs here, and asks. If the Avibe still\n"
+        "exists, you can use its address on this computer again:\n"
+        "  vibe remote login"
+    ),
     "way_browser_effects": (
         "After binding again, devices that are signed in reconnect by themselves.\n"
         "Pages open on this computer are not affected.\n"
@@ -738,13 +743,13 @@ def _print_state(state: str, tunnel: bool, ctx: _Context, reason: str | None = N
         _say("attempt_refused")
 
 
-def _print_two_ways(ctx: _Context) -> None:
+def _print_two_ways(ctx: _Context, *, refused: bool = False) -> None:
     print()
     _say("two_ways")
     print()
     # avibe.bot does not take an organization's Avibe from that page.
     _say("way_login_title" if ctx.organization else "way_browser_title")
-    for key in (("way_login_body",) if ctx.organization else ("way_browser_body", "way_browser_effects")) + ("copied_warning",):
+    for key in (("way_login_refused_body" if refused else "way_login_body",) if ctx.organization else ("way_browser_body", "way_browser_effects")) + ("copied_warning",):
         print(indent(TEXT[key].format(port=ctx.port), "   "))
         print()
     _say("way_new_title")
@@ -1298,9 +1303,10 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         seconds = view.get("retry_after_seconds")
         _say(LINK_REFUSALS.get(code) or OFFER_NEW_AFTER.get(code, ("link_failed",))[0], port=ctx.port,
              seconds=seconds if type(seconds) is int and seconds > 0 else 60, code=code if _CODE.fullmatch(code) else "unknown")
-        if code != "local_binding_changed":
+        stands = _where_held()
+        if code != "local_binding_changed" and (code, stands) != ("sign_in_unavailable", "held_unchanged"):  # Both say so themselves.
             print()
-            _say(_where_held())
+            _say(stands)
         return 1
     if code in LINK_REFUSALS:
         seconds = view.get("retry_after_seconds")
@@ -1460,7 +1466,7 @@ def _from_state(ctx: _Context, state: str, tunnel: bool, reason: str | None, *, 
         _say("continue_busy")  # It reappeared under another writer; never a second step here.
         return 1
     if state in ("bound", "binding_rejected"):
-        _print_two_ways(ctx)
+        _print_two_ways(ctx, refused=state == "binding_rejected")
         # A refused key cannot delete anything: that computer keeps the local-only question.
         return _after_reset_offer(ctx, _offer_unbind(ctx) if state == "bound" else _offer_reset(ctx))
     if state == "damaged":
