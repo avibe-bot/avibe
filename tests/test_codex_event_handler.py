@@ -1,9 +1,11 @@
+import asyncio
 import base64
 import importlib.util
 import os
 import sys
 import re
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -791,6 +793,68 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
             level="process",
         )
 
+    async def test_a_silent_image_folder_cannot_hold_the_loop_or_attach_an_old_picture(self):
+        for stalled in ('before', 'after', 'superseded'):
+            with self.subTest(stalled=stalled), tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+                os.environ, {'CODEX_HOME': tmpdir},
+            ):
+                agent = _StubAgent()
+                handler = CodexEventHandler(agent)
+                request = SimpleNamespace(base_session_id='session', context=object(), started_at=0)
+                state = agent._turn_registry.register_turn('turn', request)
+                state.pending_assistant = ('text only', 'markdown')
+                folder = Path(tmpdir) / 'generated_images' / 'thread'
+                folder.mkdir(parents=True)
+                (folder / 'old.png').write_bytes(b'old')
+                loop = asyncio.get_running_loop()
+                loop_thread = threading.current_thread()
+                entered, release = asyncio.Event(), threading.Event()
+                workers = []
+                original = Path.iterdir
+
+                def park(path):
+                    if path == folder:
+                        assert threading.current_thread() is not loop_thread, 'Codex image list on the controller loop'
+                        workers.append(threading.current_thread())
+                        loop.call_soon_threadsafe(entered.set)
+                        release.wait(8)
+                    return original(path)
+
+                async def complete():
+                    await handler._on_turn_completed(
+                        {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}, request,
+                    )
+
+                if stalled != 'before':
+                    await handler.snapshot_generated_images('thread', 'session')
+                    (folder / 'new.png').write_bytes(b'new')
+                with patch.object(Path, 'iterdir', park):
+                    job = asyncio.create_task(
+                        handler.snapshot_generated_images('thread', 'session') if stalled == 'before' else complete()
+                    )
+                    try:
+                        await asyncio.wait_for(entered.wait(), 2)
+                        assert not job.done() and workers[0] is not threading.current_thread()
+                        if stalled == 'superseded':
+                            agent._turn_registry.hide_turn('turn')
+                            release.set()
+                        await asyncio.wait_for(job, 5)
+                        if stalled != 'superseded':
+                            assert len(workers) == 1 and workers[0].is_alive()
+                    finally:
+                        release.set()
+                        await asyncio.gather(job, return_exceptions=True)
+                        for worker in workers:
+                            if worker is not threading.current_thread():
+                                await asyncio.to_thread(worker.join, 2)
+                if stalled == 'before':
+                    await complete()  # The disk now answers; the old file is not a new drawing.
+                if stalled == 'superseded':
+                    agent.emit_result_message.assert_not_awaited()
+                else:
+                    agent.emit_result_message.assert_awaited_once()
+                    assert agent.emit_result_message.await_args.args[1] == 'text only'
+
     async def test_empty_success_result_falls_back_to_new_thread_generated_images(self):
         agent = _StubAgent()
         handler = CodexEventHandler(agent)
@@ -802,7 +866,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
             thread_dir.mkdir(parents=True)
             old_image = thread_dir / "old.png"
             old_image.write_bytes(b"old")
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
             handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
 
             new_image = thread_dir / "new image.png"
@@ -831,7 +895,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
                 handler = CodexEventHandler(agent)
                 request = SimpleNamespace(base_session_id="session-1", context=object(), started_at=0)
                 agent._turn_registry.register_turn("turn-1", request)
-                handler.snapshot_generated_images("thread-1", "session-1")
+                await handler.snapshot_generated_images("thread-1", "session-1")
                 handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
                 folder = Path(tmpdir) / ("elsewhere" if kept == "elsewhere" else "generated_images/thread-1")
                 folder.mkdir(parents=True)
@@ -860,7 +924,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
                 agent._turn_registry.get_turn("turn-1").pending_assistant = ("Here it is.", "markdown")
                 thread_dir = Path(tmpdir) / "generated_images" / "thread-1"
                 thread_dir.mkdir(parents=True)
-                handler.snapshot_generated_images("thread-1", "session-1")
+                await handler.snapshot_generated_images("thread-1", "session-1")
                 handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
                 if draws:
                     (thread_dir / "cat.png").write_bytes(b"new")
@@ -883,7 +947,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
             thread_dir.mkdir(parents=True)
             image = thread_dir / "image.png"
             image.write_bytes(b"old")
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
             handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
 
             image.write_bytes(b"new-content")
@@ -912,11 +976,11 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
             before_second_turn = thread_dir / "before-second-turn.png"
             before_second_turn.write_bytes(b"old")
 
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
             handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
 
             agent._turn_registry.register_turn("turn-2", request)
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
 
             await handler._on_turn_completed(
                 {
@@ -953,7 +1017,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
             thread_dir = Path(tmpdir) / "generated_images" / "thread-1"
             thread_dir.mkdir(parents=True)
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
 
             await handler._on_turn_started(
                 {
@@ -1012,7 +1076,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
             thread_dir = Path(tmpdir) / "generated_images" / "thread-1"
             thread_dir.mkdir(parents=True)
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
             handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
             image = thread_dir / "new.png"
             image.write_bytes(b"new")
@@ -1041,7 +1105,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
             "+A8AAQUBAScY42YAAAAASUVORK5CYII="
         )
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
             handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
             items = []
             for item_id in ("image-call-1", "image-call-2"):
@@ -1101,7 +1165,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
             "result": base64.b64encode(image).decode(),
         }
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
             handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
             await handler._on_turn_completed(
                 {
@@ -1137,7 +1201,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
             "+A8AAQUBAScY42YAAAAASUVORK5CYII="
         )
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
             handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
             await handler._on_turn_completed(
                 {
@@ -1181,7 +1245,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
                 state.pending_assistant = (f"Here is your chart.\n\n{placeholder}", "markdown")
 
                 with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
-                    handler.snapshot_generated_images("thread-1", "session-1")
+                    await handler.snapshot_generated_images("thread-1", "session-1")
                     handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
                     await handler._on_turn_completed(
                         {
@@ -1215,7 +1279,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         agent._turn_registry.register_turn("turn-1", request)
 
         with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"CODEX_HOME": tmpdir}):
-            handler.snapshot_generated_images("thread-1", "session-1")
+            await handler.snapshot_generated_images("thread-1", "session-1")
             handler.bind_generated_image_snapshot("thread-1", "turn-1", "session-1")
             for result in ("not-base64", base64.b64encode(b"plain text").decode()):
                 await handler._on_item_completed(

@@ -5066,7 +5066,6 @@ class CodexAgent(BaseAgent):
             )
 
         self._write_caller_env_script(request, await self._folder_call(request, self._caller_env_for_request, request))
-        self._turn_registry.begin_turn_start(request, thread_id)
         event_handler = getattr(self, "_event_handler", None)
         snapshot_generated_images = getattr(
             event_handler,
@@ -5074,7 +5073,9 @@ class CodexAgent(BaseAgent):
             None,
         )
         if callable(snapshot_generated_images):
-            snapshot_generated_images(thread_id, request.base_session_id)
+            await snapshot_generated_images(thread_id, request.base_session_id)
+        # Do not admit early notifications for this request during the folder read.
+        self._turn_registry.begin_turn_start(request, thread_id)
         turn_params["input"] = self._build_input(request)
         windows = getattr(transport, "quota_windows", None)
         if windows is not None:
