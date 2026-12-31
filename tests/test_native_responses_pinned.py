@@ -184,11 +184,11 @@ async def test_search_rechecks_authority_and_preserves_handback_pin(engine, tmp_
                 return ready
             monkeypatch.setattr(wire, 'negotiate', changed)
         else:
-            async def changed(work, event_id, ready, parent, emit, check):
+            async def changed(work, event_id, ready, parent, emit, check, **more):
                 async def after_receipt():
                     withdraw()
                     await check()
-                return await observe(work, event_id, ready, parent, emit, after_receipt)
+                return await observe(work, event_id, ready, parent, emit, after_receipt, **more)
             monkeypatch.setattr(wire, 'observe', changed)
         headers = {'Authorization': 'Bearer ' + hop['token'], **hop['request_headers'], 'x-avibe-pin-source': source.id}
         body = dict(model=gw.MODEL, stream=True, store=False, tools=[{'type': 'web_search'}],

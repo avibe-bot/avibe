@@ -35,6 +35,9 @@ _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 # How long a Source that failed here one, two, three ... times in a row is served over HTTP only. Many relays speak
 # Responses but no WebSocket: without this every request would first try, and a silent one would cost 30 s each time.
 _REST_SECONDS = (60, 600, 3600, 21600)
+# How long a Source that has not answered here yet may stay silent after the first write. An answer begins at once
+# (``response.created``); a proxy that takes the connection and knows nothing of it would hold a person for 600 s.
+_FIRST_SIGN_SECONDS = 90
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +97,7 @@ class NativeGateway:
         self.launches: dict[str, _Launch] = {}
         self.pending: set[str] = set()
         self.resting: dict[str, tuple[int, float]] = {}  # Source identity: failures in a row, and until when.
+        self.proven: set[str] = set()  # Source identities whose last call here was answered.
         self.closed = False
 
     def _live(self, token, turn):
@@ -264,6 +268,7 @@ class NativeGateway:
         """Rest a Source whose connection failed, and forget it with the next answer. An ended parent is no failure."""
         if kind == "committed":
             self.resting.pop(identity, None)
+            self.proven.add(identity)
             if parent is not None:
                 logger.info(
                     "Model Hub sent only what is new: source=%s model=%s bytes=%s",
@@ -272,6 +277,7 @@ class NativeGateway:
             return
         if not sent or not (failed or kind == "unknown" or (parent is None and kind in ("not_sent", "not_begun"))):
             return
+        self.proven.discard(identity)
         failures = self.resting.get(identity, (0, 0.0))[0] + 1
         seconds = _REST_SECONDS[min(failures, len(_REST_SECONDS)) - 1]
         self.resting[identity] = (failures, self.gateway.service.recovery.monotonic() + seconds)
@@ -524,7 +530,10 @@ class NativeGateway:
                     }
                 )
                 await response.prepare(request)
-                result = await wire.observe(work, event_id, work.ready, parent, emit, commit_check)
+                result = await wire.observe(
+                    work, event_id, work.ready, parent, emit, commit_check,
+                    **({} if grant.identity in self.proven else {"first_wait": _FIRST_SIGN_SECONDS}),
+                )
                 if isinstance(result, ReceivedUpstreamError):
                     received = result
                     disposition = received.disposition()

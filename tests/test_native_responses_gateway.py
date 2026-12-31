@@ -386,12 +386,12 @@ async def test_changed_projection_at_a_native_boundary_never_mints_parent(engine
         else:
             observe = wire.observe
 
-            async def changed(work, event_id, ready, parent, emit, check):
+            async def changed(work, event_id, ready, parent, emit, check, **more):
                 async def after_receipt():
                     rotate()
                     await check()
 
-                return await observe(work, event_id, ready, parent, emit, after_receipt)
+                return await observe(work, event_id, ready, parent, emit, after_receipt, **more)
 
             monkeypatch.setattr(wire, "observe", changed)
         result = (await exchange(client, hop))[-1]
@@ -637,6 +637,38 @@ async def test_a_source_that_does_not_take_this_road_rests(engine, tmp_path, mon
             now[0] += 1
         assert len(hub.frames) == 5
         assert [r.args[0] for r in caplog.records if "whole conversations" in r.message] == [60, 600, 3600, 21600, 21600]
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_takes_the_connection_and_stays_silent_holds_nobody_for_long(engine, tmp_path, monkeypatch):
+    from core.handlers.model_hub import native_gateway
+
+    async def silent(sock, event):
+        if len(hub.frames) == 1:
+            return False  # The first answer comes.
+        await sock.wait_closed()
+        return True
+
+    monkeypatch.setattr(native_gateway, "_FIRST_SIGN_SECONDS", 0.3)
+    async with fixture_hub(tmp_path, monkeypatch, mode=silent) as hub, aiohttp.ClientSession() as client:
+        native = hub.gateway._native
+        for n in range(2):
+            hop = await launch(hub, claim(engine, f"ses_silent_{n}", f"turn_silent_{n}"))
+            accept(engine, f"turn_silent_{n}")
+            answer = asyncio.create_task(exchange(client, hop))
+            if n == 0:
+                assert (await answer)[-1]["disposition"] == "committed" and len(native.proven) == 1
+            else:  # Once proven it has the ordinary time: a long thought is no fault.
+                assert not (await asyncio.wait({answer}, timeout=1))[0]
+                native.pool.invalidate("ses_silent_1")
+                await asyncio.gather(answer, return_exceptions=True)
+            await settle(engine, hub.controller.model_hub_runtime, f"turn_silent_{n}")
+        assert not native.resting
+        native.proven.clear()
+        hop = await launch(hub, claim(engine, "ses_silent_2", "turn_silent_2"))
+        accept(engine, "turn_silent_2")
+        assert await asyncio.wait_for(exchange(client, hop), 5) == [{"disposition": "unknown"}]
+        assert [failures for failures, _ in native.resting.values()] == [1]
 
 
 @pytest.mark.asyncio

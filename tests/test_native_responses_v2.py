@@ -90,11 +90,11 @@ async def test_managed_version_is_pinned_through_the_write_and_commit(engine, tm
             monkeypatch.setattr(wire, 'negotiate', rotated)
         else:
             observe = wire.observe
-            async def rotated(work, event, ready, parent, emit, check):
+            async def rotated(work, event, ready, parent, emit, check, **more):
                 async def checked():
                     replace_running_version()
                     await check()
-                return await observe(work, event, ready, parent, emit, checked)
+                return await observe(work, event, ready, parent, emit, checked, **more)
             monkeypatch.setattr(wire, 'observe', rotated)
         outcome = (await gw.exchange(client, hop))[-1]
         if when == 'before-commit':

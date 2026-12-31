@@ -15,7 +15,9 @@ from websockets.exceptions import WebSocketException
 
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.native_error import ReceivedUpstreamError
-from core.handlers.model_hub.responses_sockets import AmbiguousWrite, CommittedResponse, NATIVE_PROTOCOL, NotSent
+from core.handlers.model_hub.responses_sockets import (
+    AmbiguousWrite, CommittedResponse, NATIVE_PROTOCOL, NotSent, PROVIDER_SILENCE_TIMEOUT_S,
+)
 
 
 class _NoRedirect(connect):
@@ -145,12 +147,12 @@ async def submit(work, body, ready: Ready, parent, recheck):
     return event_id
 
 
-async def observe(work, event_id, ready: Ready, parent, emit, recheck):
+async def observe(work, event_id, ready: Ready, parent, emit, recheck, first_wait=PROVIDER_SILENCE_TIMEOUT_S):
     visible = False
     terminal = None
     try:
         while True:
-            frame = await decode(await work.receive())
+            frame = await decode(await work.receive(PROVIDER_SILENCE_TIMEOUT_S if visible else first_wait))
             if frame["event_id"] != event_id:
                 raise ValueError
             kind = frame["type"]
