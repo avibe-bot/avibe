@@ -335,6 +335,10 @@ export type UpdateControlResult =
   | { ok: true; request_id?: string; snapshot?: VersionInfo }
   | { ok: false; error: string };
 
+export type ProgramUpdateResult =
+  | { ok: true; restart?: unknown }
+  | { ok: false; error: string };
+
 
 export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'

@@ -92,7 +92,10 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   const managed = info?.managed_by === 'desktop';
   // The install being reported, by what tells it from the next one.
   const reported = enabled && installRunning(info)
-    ? info?.install?.started_at ?? info?.remote_request?.request_id ?? 'install' : null;
+    ? info?.install?.started_at
+      ?? info?.remote_request?.request_id
+      ?? (info?.program_layer?.change === 'changing' ? 'program-layer' : 'install')
+    : null;
   // Following one install stops after its limit (or after a bounded outage without an answer);
   // another install is followed afresh.
   const [gaveUp, setGaveUp] = useState<{ id: string; reason: 'limit' | 'outage' } | null>(null);

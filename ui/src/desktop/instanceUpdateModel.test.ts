@@ -391,4 +391,37 @@ describe('every combination of what the shell can report', () => {
       if (!c.can_manage && shown.model) expect(shown.model, where).toMatchObject({ prereleases: null });
     }
   });
+
+  it('treats a completed app remote_request as settled when the host runs a program layer over that sealed app (finding 1)', () => {
+    const shown = instanceSection(state({
+      snapshot: {
+        current: '3.3.0rc12.post7400',
+        latest: '3.3.0rc12',
+        has_update: false,
+        error: null,
+        managed_by: 'desktop',
+        phase: 'current',
+        desktop_version: '3.3.0rc12',
+        checked_at: '2026-11-20T07:55:00Z',
+        host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+        remote_request: {
+          request_id: 'req-1',
+          target: '3.3.0-rc.12',
+          phase: 'completed',
+          progress: null,
+          error_code: null,
+          updated_at: '2026-11-20T07:00:00Z',
+        },
+        program_layer: {
+          active: '7400-aaaa11112222',
+          sealed_version: '3.3.0rc12',
+          ready: null,
+          left: null,
+          change: null,
+        },
+      },
+    }), NOW);
+    expect(shown.busy).toBe(false);
+    expect(shown.model?.status).toEqual({ kind: 'current' });
+  });
 });
