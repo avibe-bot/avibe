@@ -32,6 +32,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { stubVoiceWorklet } from '../support/browserTest';
 
 type Part2Ready = {
   base_url: string;
@@ -134,12 +135,20 @@ async function ctrlGet<T = Record<string, unknown>>(controlUrl: string, route: s
   return j;
 }
 
-async function makeContext(browser: Browser, device: 'desktop' | 'phone', opts: { theme?: 'light' | 'dark'; fakeMic?: boolean } = {}): Promise<BrowserContext> {
+async function makeContext(
+  browser: Browser,
+  device: 'desktop' | 'phone',
+  opts: { theme?: 'light' | 'dark'; fakeMic?: boolean; voiceWorklet?: 'stub' | 'real' } = {},
+): Promise<BrowserContext> {
   const ctx = await browser.newContext(
     device === 'desktop'
       ? { viewport: DESKTOP, locale: 'zh-CN', colorScheme: opts.theme ?? 'light' }
       : { viewport: PHONE, hasTouch: true, isMobile: true, locale: 'zh-CN', colorScheme: opts.theme ?? 'light' },
   );
+  // UI lead 60173 #2: stub Linux WebKit voice worklet everywhere except c (where mic is under test)
+  if ((opts.voiceWorklet ?? 'stub') === 'stub') {
+    await stubVoiceWorklet(ctx);
+  }
   await ctx.addInitScript(({ theme, fakeMic }) => {
     if (theme) {
       try {
@@ -643,7 +652,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
     const rec: Record<string, unknown> = { case: 'c', ok: false, steps: {} as Record<string, unknown> };
     const steps = rec.steps as Record<string, unknown>;
     const pageErrors: string[] = [];
-    const ctx = await makeContext(browser, device, { theme: 'light', fakeMic: true });
+    const ctx = await makeContext(browser, device, { theme: 'light', fakeMic: true, voiceWorklet: 'real' });
     const page = await ctx.newPage();
     page.on('pageerror', (e) => pageErrors.push(e.message));
 
@@ -955,78 +964,96 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
           const startBtn = sPage.getByRole('button', { name: /立即开始|Get started/i }).first();
           await expect(startBtn).toBeVisible({ timeout: 15_000 });
 
-          // e1: Install per-frame requestAnimationFrame border sampler BEFORE clicking startBtn!
-          await sPage.evaluate(() => {
-            type SideBorders = { top: string; right: string; bottom: string; left: string };
-            type RowWidths = { top: number; right: number; bottom: number; left: number; textColor: string };
-            type FrameSample = { tMs: number; cards: Array<{ idx: number; borders: SideBorders }> };
-            const state = {
-              startedAt: 0,
-              seenLayer: false,
-              done: false,
-              restingRows: [] as RowWidths[],
-              frames: [] as FrameSample[],
-            };
-            (window as unknown as { __p2Flight: typeof state; __p2StartFlightWatch: () => void }).__p2Flight = state;
-            (window as unknown as { __p2StartFlightWatch: () => void }).__p2StartFlightWatch = () => {
-              state.startedAt = performance.now();
-              const tick = () => {
-                const now = performance.now() - state.startedAt;
-                const layer = document.querySelector('.onboarding-handoff-layer');
-                if (layer) {
-                  if (!state.seenLayer) {
-                    state.seenLayer = true;
-                    const targets = Array.from(document.querySelectorAll<HTMLElement>('[data-handoff-target="true"]'));
-                    state.restingRows = targets.map((t) => {
-                      const cs = getComputedStyle(t);
-                      return {
-                        top: Number.parseFloat(cs.borderTopWidth) || 0,
-                        right: Number.parseFloat(cs.borderRightWidth) || 0,
-                        bottom: Number.parseFloat(cs.borderBottomWidth) || 0,
-                        left: Number.parseFloat(cs.borderLeftWidth) || 0,
-                        textColor: cs.color,
-                      };
-                    });
-                  }
-                  const surfaces = Array.from(layer.querySelectorAll<HTMLElement>('.onboarding-handoff-surface'));
-                  if (surfaces.length > 0) {
-                    state.frames.push({
-                      tMs: Math.round(now),
-                      cards: surfaces.map((s, idx) => {
-                        const cs = getComputedStyle(s);
+          // e1: Install reusable per-frame requestAnimationFrame border sampler for BOTH flights:
+          //   Flight 1: intro -> providers (.setup-destination)
+          //   Flight 2: providers -> assistants (.onboarding-assistant-row, which has border:none / border-top:1px — the #7292 target!)
+          const installFlightWatch = async () => {
+            await sPage.evaluate(() => {
+              type SideBorders = { top: string; right: string; bottom: string; left: string };
+              type RowWidths = { top: number; right: number; bottom: number; left: number; textColor: string };
+              type FrameSample = { tMs: number; cards: Array<{ idx: number; borders: SideBorders }> };
+              const state = {
+                startedAt: 0,
+                seenLayer: false,
+                done: false,
+                restingRows: [] as RowWidths[],
+                frames: [] as FrameSample[],
+              };
+              (window as unknown as { __p2Flight: typeof state; __p2StartFlightWatch: () => void }).__p2Flight = state;
+              (window as unknown as { __p2StartFlightWatch: () => void }).__p2StartFlightWatch = () => {
+                state.startedAt = performance.now();
+                const tick = () => {
+                  const now = performance.now() - state.startedAt;
+                  const layer = document.querySelector('.onboarding-handoff-layer');
+                  if (layer) {
+                    if (!state.seenLayer) {
+                      state.seenLayer = true;
+                      const targets = Array.from(document.querySelectorAll<HTMLElement>('[data-handoff-target="true"]'));
+                      state.restingRows = targets.map((t) => {
+                        const cs = getComputedStyle(t);
                         return {
-                          idx,
-                          borders: {
-                            top: cs.borderTopColor,
-                            right: cs.borderRightColor,
-                            bottom: cs.borderBottomColor,
-                            left: cs.borderLeftColor,
-                          },
+                          top: Number.parseFloat(cs.borderTopWidth) || 0,
+                          right: Number.parseFloat(cs.borderRightWidth) || 0,
+                          bottom: Number.parseFloat(cs.borderBottomWidth) || 0,
+                          left: Number.parseFloat(cs.borderLeftWidth) || 0,
+                          textColor: cs.color,
                         };
-                      }),
-                    });
+                      });
+                    }
+                    const surfaces = Array.from(layer.querySelectorAll<HTMLElement>('.onboarding-handoff-surface'));
+                    if (surfaces.length > 0) {
+                      state.frames.push({
+                        tMs: Math.round(now),
+                        cards: surfaces.map((s, idx) => {
+                          const cs = getComputedStyle(s);
+                          return {
+                            idx,
+                            borders: {
+                              top: cs.borderTopColor,
+                              right: cs.borderRightColor,
+                              bottom: cs.borderBottomColor,
+                              left: cs.borderLeftColor,
+                            },
+                          };
+                        }),
+                      });
+                    }
+                    requestAnimationFrame(tick);
+                    return;
+                  }
+                  if (state.seenLayer || now > 2500) {
+                    state.done = true;
+                    return;
                   }
                   requestAnimationFrame(tick);
-                  return;
-                }
-                if (state.seenLayer || now > 2500) {
-                  state.done = true;
-                  return;
-                }
+                };
                 requestAnimationFrame(tick);
               };
-              requestAnimationFrame(tick);
-            };
-          });
+            });
+          };
 
+          // Flight 1: intro -> providers
+          await installFlightWatch();
           await sPage.evaluate(() => (window as unknown as { __p2StartFlightWatch: () => void }).__p2StartFlightWatch());
           await startBtn.click();
           await sPage.waitForTimeout(300);
-          await shot(sPage, outDir, `e-${theme}-mid-flight`);
-          await sPage.waitForTimeout(500);
-          await shot(sPage, outDir, `e-${theme}-landing`);
+          await shot(sPage, outDir, `e-${theme}-f1-intro-to-providers-mid`);
           await expect.poll(() => sPage.evaluate(() => (window as unknown as { __p2Flight: { done: boolean } }).__p2Flight.done), { timeout: 6_000 }).toBe(true);
-          await shot(sPage, outDir, `e-${theme}-after-flight`);
+          await shot(sPage, outDir, `e-${theme}-f1-intro-to-providers-after`);
+
+          // Flight 2: providers -> assistants (where .onboarding-assistant-row has border: none / border-top: 1px!)
+          const nextBtn = sPage.locator('.onboarding-step[data-setup-screen="providers"] .onboarding-primary-action, button.onboarding-primary-action').locator('visible=true').first();
+          await expect(nextBtn, `#7292 (${theme}): Providers Continue button must be visible`).toBeVisible({ timeout: 20_000 });
+          await expect(nextBtn, `#7292 (${theme}): Providers Continue button must be enabled`).toBeEnabled({ timeout: 20_000 });
+          await installFlightWatch();
+          await sPage.evaluate(() => (window as unknown as { __p2StartFlightWatch: () => void }).__p2StartFlightWatch());
+          await nextBtn.click();
+          await sPage.waitForTimeout(300);
+          await shot(sPage, outDir, `e-${theme}-f2-providers-to-assistants-mid`);
+          await sPage.waitForTimeout(500);
+          await shot(sPage, outDir, `e-${theme}-f2-providers-to-assistants-landing`);
+          await expect.poll(() => sPage.evaluate(() => (window as unknown as { __p2Flight: { done: boolean } }).__p2Flight.done), { timeout: 6_000 }).toBe(true);
+          await shot(sPage, outDir, `e-${theme}-f2-providers-to-assistants-after`);
 
           const flight = await sPage.evaluate(() => (window as unknown as {
             __p2Flight: {
@@ -1036,12 +1063,12 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
             };
           }).__p2Flight);
 
-          expect(flight.seenLayer, `#7292 (${theme}): .onboarding-handoff-layer must have been observed`).toBe(true);
-          expect(flight.frames.length, `#7292 (${theme}): At least 3 animation frames of flying cards must be sampled`).toBeGreaterThanOrEqual(3);
+          expect(flight.seenLayer, `#7292 (${theme}): Flight 2 .onboarding-handoff-layer must have been observed`).toBe(true);
+          expect(flight.frames.length, `#7292 (${theme}): At least 3 animation frames of Flight 2 flying cards must be sampled`).toBeGreaterThanOrEqual(3);
           const lastFrame = flight.frames[flight.frames.length - 1];
-          expect(lastFrame.cards.length, `#7292 (${theme}): At least 1 flying card must be read`).toBeGreaterThanOrEqual(1);
+          expect(lastFrame.cards.length, `#7292 (${theme}): At least 1 Flight 2 flying card must be read`).toBeGreaterThanOrEqual(1);
 
-          // For every flying card that matches a resting row, every side with resting borderWidth === 0 MUST end transparent!
+          // For every flying card matched with a resting row, every side with resting borderWidth === 0 MUST end transparent!
           const violations: Array<{ cardIdx: number; side: string; color: string; alpha: number; tMs: number }> = [];
           const sideKeys = ['top', 'right', 'bottom', 'left'] as const;
           let zeroBorderSidesChecked = 0;
@@ -1067,7 +1094,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
             zeroBorderSidesChecked,
             violations,
           };
-          expect(zeroBorderSidesChecked, `#7292 (${theme}): At least one zero-border side on a resting row must be checked`).toBeGreaterThan(0);
+          expect(zeroBorderSidesChecked, `#7292 (${theme}): At least one zero-border side on a resting .onboarding-assistant-row must be checked`).toBeGreaterThan(0);
           expect(violations, `[NEGCTRL_E_7292_TRANSPARENT_LANDING] #7292 (${theme}): Zero-border sides on resting row must end transparent (alpha < 0.2), got ${JSON.stringify(violations)}`).toEqual([]);
         } finally {
           await sCtx.close().catch(() => {});

@@ -435,6 +435,28 @@ class Part2Controller:
     def start_and_seed(self) -> dict[str, Any]:
         self.standin.start()
         env = self._env(self.avibe_home)
+        # Pre-write config.json BEFORE vibe start so UI server loads setup_completed=True & audio_asr.enabled=True into memory!
+        (self.avibe_home / "config").mkdir(parents=True, exist_ok=True)
+        pre_cfg_code = f"""
+import json, os, sys
+from pathlib import Path
+os.chdir('/tmp')
+sys.path = [p for p in sys.path if p not in ('', '.', '/home/runner/work/avibe/avibe')]
+from config.v2_config import V2Config
+cfg = V2Config.default()
+cfg.ui.setup_port = {self.port}
+cfg.ui.setup_completed = True
+cfg.save()
+cfg_path = Path(os.environ['AVIBE_HOME']) / 'config' / 'config.json'
+raw = json.loads(cfg_path.read_text(encoding='utf-8'))
+raw.setdefault('ui', {{}})['setup_completed'] = True
+raw.setdefault('audio_asr', {{}})['enabled'] = True
+vc = raw.setdefault('remote_access', {{}}).setdefault('vibe_cloud', {{}})
+vc.update({{'enabled': True, 'backend_url': {json.dumps(self.standin.base_url)}, 'instance_id': 'inst_p2_loopback', 'instance_secret': 'p2-loopback-secret'}})
+cfg_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding='utf-8')
+"""
+        subprocess.run([self.vibe_python, "-c", pre_cfg_code], cwd="/tmp", env=env, check=True, timeout=30)
+
         p = subprocess.run([self.vibe_bin, "start"], cwd="/tmp", env=env, capture_output=True, text=True, timeout=90)
         if p.returncode != 0:
             raise RuntimeError(f"vibe start failed ({p.returncode}): {p.stdout} {p.stderr}")
@@ -447,14 +469,6 @@ class Part2Controller:
             "protocol": "anthropic", "supply_channel": "hub", "billing": "metered",
         })
         assert st in (200, 201) and created.get("source"), f"create_source failed: {st} {created}"
-
-        cfg_path = self.avibe_home / "config" / "config.json"
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cfg.setdefault("ui", {})["setup_completed"] = True
-        cfg.setdefault("audio_asr", {})["enabled"] = True
-        vc = cfg.setdefault("remote_access", {}).setdefault("vibe_cloud", {})
-        vc.update({"enabled": True, "backend_url": self.standin.base_url, "instance_id": "inst_p2_loopback", "instance_secret": "p2-loopback-secret"})
-        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
             api("PUT", "/api/asr/consent", {"choice": "granted"})
         except Exception:
@@ -559,6 +573,14 @@ cfg.save()
             raise RuntimeError(f"setup_e start failed: {p.stdout} {p.stderr}")
         url = f"http://127.0.0.1:{port}"
         ver = self._wait_api(url, timeout=60.0)
+        # Register loopback Anthropic source (while keeping setup_completed=False!) so Step 2 (providers) -> Step 3 (assistants) Continue button is enabled!
+        s_api = self._api_client(url)
+        st, created = s_api("POST", "/api/models/sources", {
+            "kind": "api_key", "vendor": "custom", "display_name": "p2-setup-e-loopback",
+            "base_url": self.standin.base_url, "key": _STANDIN_KEY,
+            "protocol": "anthropic", "supply_channel": "hub", "billing": "metered",
+        })
+        assert st in (200, 201) and created.get("source"), f"setup_e create_source failed: {st} {created}"
         self.setup_e_dir = sdir
         self.setup_e_port = port
         return {"url": url, "version": ver}
