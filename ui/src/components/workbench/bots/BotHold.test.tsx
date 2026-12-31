@@ -508,5 +508,13 @@ describe('the hold every Bot avatar shares', () => {
       hold.options!.send!('Retired bot send', { input: 'voice', client_message_id: 'cid-bot-502' }),
     ).resolves.toBe(false);
     expect(consumeCertainSendRefusal('cid-bot-502')).toBe(true);
+
+    hold.sendSessionMessage.mockRejectedValueOnce(
+      new ApiError('Conflict', 409, null, { state: 'retired', duplicate: true, dispatch_error: 'dispatch_failed' }),
+    );
+    await expect(
+      hold.options!.send!('Duplicate retired bot send', { input: 'voice', client_message_id: 'cid-bot-409-dup' }),
+    ).resolves.toBe(true);
+    expect(consumeCertainSendRefusal('cid-bot-409-dup')).toBe(false);
   });
 });

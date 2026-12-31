@@ -420,5 +420,13 @@ describe('WorkbenchMobileTabBar', () => {
       hold.options!.send('Refused center send', { input: 'voice', client_message_id: 'cid-tab-409' }),
     ).resolves.toBe(false);
     expect(consumeCertainSendRefusal('cid-tab-409')).toBe(true);
+
+    api.sendSessionMessage.mockRejectedValueOnce(
+      new ApiError('Conflict', 409, null, { state: 'retired', duplicate: true, dispatch_error: 'dispatch_failed' }),
+    );
+    await expect(
+      hold.options!.send('Duplicate retired center send', { input: 'voice', client_message_id: 'cid-tab-409-dup' }),
+    ).resolves.toBe(true);
+    expect(consumeCertainSendRefusal('cid-tab-409-dup')).toBe(false);
   });
 });

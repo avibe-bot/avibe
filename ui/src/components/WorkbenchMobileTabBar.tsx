@@ -17,7 +17,7 @@ import { loadVoiceContext, type VoiceContext } from '../lib/voiceContext';
 import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
 import { ApiError } from '../lib/apiClient/transport';
-import { isCertainSendRefusal, noteCertainSendRefusal } from '../lib/voiceSendIdentity';
+import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../lib/voiceSendIdentity';
 import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
 
 function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
@@ -135,8 +135,11 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
         return true;
       } catch (err) {
         const clientId = typeof metadata.client_message_id === 'string' ? metadata.client_message_id : undefined;
-        if (clientId && err instanceof ApiError && isCertainSendRefusal(err.status, err.body)) {
-          noteCertainSendRefusal(clientId);
+        if (clientId && err instanceof ApiError) {
+          if (isRetiredDuplicateReplay(err.status, err.body)) return true;
+          if (isCertainSendRefusal(err.status, err.body)) {
+            noteCertainSendRefusal(clientId);
+          }
         }
         return false;
       }

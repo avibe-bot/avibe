@@ -122,6 +122,7 @@ type FakeDictation = {
 
 const pipeline = vi.hoisted(() => ({
   takes: [] as FakeDictation[],
+  seq: 0,
 }));
 
 const mocks = vi.hoisted(() => ({
@@ -198,7 +199,7 @@ vi.mock('../../lib/showPageVoiceDictation', () => ({
     private readonly onAudio?: () => void;
 
     constructor(input: { keep?: { target: string; intent: 'send' | 'insert' }; onAudio?: () => void }) {
-      this.id = `take-${pipeline.takes.length + 1}`;
+      this.id = `take-${++pipeline.seq}`;
       this.onAudio = input.onAudio;
       this.keeper = input.keep ? new VoiceTakeKeeper(this.id, input.keep) : null;
       let res!: (text: string) => void;
@@ -540,7 +541,7 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
     mocks.api.waitForAgentActivityConfigMutations.mockResolvedValue(undefined);
     mocks.api.probeShowPageAccess.mockResolvedValue({ allowed: false });
     mocks.api.onSessionArchived.mockReturnValue(() => undefined);
-    mocks.api.connectWorkbenchEvents.mockImplementation((_sessionId, handlers) => {
+    mocks.api.connectWorkbenchEvents.mockImplementation((handlers) => {
       mocks.events = handlers;
       return () => undefined;
     });
@@ -731,6 +732,7 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
     await act(async () => {
       posts[0]!.reply.resolve(Response.json({ error: 'proxy_503' }, { status: 503 }));
     });
+    await waitFor(() => expect(ownBubblesWith('503 then 409 words')).toHaveLength(0));
     view.unmount();
     await openChat();
     await waitFor(() => expect(keptCardsWith('503 then 409 words')).toHaveLength(1));
@@ -749,6 +751,13 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
     act(() => clickCardSend('503 then 409 words'));
     await waitFor(() => expect(posts).toHaveLength(3));
     expect(posts[2]!.body.metadata.client_message_id).not.toBe(firstClientId);
+
+    const row3 = serverRow(posts[2]!, 'm-503-409-ok');
+    serverMessages.push(row3);
+    await act(async () => {
+      posts[2]!.reply.resolve(Response.json(row3, { status: 201 }));
+    });
+    await waitFor(() => expect(ownBubblesWith('503 then 409 words')).toHaveLength(1));
   });
 
   it('never sends two messages when Send on the kept card is pressed twice quickly', async () => {
@@ -815,5 +824,149 @@ describe('ChatPage spoken message failure and kept-card Send', () => {
     await waitFor(() => expect(ownBubblesWith('already stored before 503')).toHaveLength(1));
     await waitFor(() => expect(keptCardsWith('already stored before 503')).toHaveLength(0));
     expect(visibleCopiesOf('already stored before 503')).toBe(1);
+  });
+
+  it('retires the kept card and resyncs the queue on a 409 retired duplicate replay (unconfirmed/stopped) instead of duplicating', async () => {
+    const view = await openChat();
+
+    await holdAndSpeak('unconfirmed retired words', 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const firstClientId = String(posts[0]!.body.metadata.client_message_id);
+
+    // First POST gets an uncertain 503 after the home actually committed it and later retired it
+    // as an unconfirmed row waiting in the queue.
+    await act(async () => {
+      posts[0]!.reply.resolve(Response.json({ error: 'proxy_503' }, { status: 503 }));
+    });
+    await waitFor(() => expect(ownBubblesWith('unconfirmed retired words')).toHaveLength(0));
+    view.unmount();
+    await openChat();
+    await waitFor(() => expect(keptCardsWith('unconfirmed retired words')).toHaveLength(1));
+
+    // When the user presses Send on the card before the queue has refreshed, the server replays
+    // 409 { duplicate: true, state: 'retired', dispatch_error: 'dispatch_failed' }.
+    const unconfirmedRow = makeMsg('d-unconf', 'unconfirmed retired words', {
+      type: null as never,
+      author: 'user',
+      source: 'user',
+      state: 'retired',
+      unconfirmed: true,
+      unsent: true,
+      metadata: { input: 'voice', client_message_id: firstClientId },
+    });
+    serverQueue = [unconfirmedRow];
+
+    act(() => clickCardSend('unconfirmed retired words'));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]!.body.metadata.client_message_id).toBe(firstClientId);
+
+    await act(async () => {
+      posts[1]!.reply.resolve(
+        Response.json(
+          { id: 'd-unconf', state: 'retired', delivery_state: 'retired', duplicate: true, dispatch_error: 'dispatch_failed' },
+          { status: 409 },
+        ),
+      );
+    });
+
+    // The kept card retires cleanly, the queue resyncs to show the unconfirmed row once, and no
+    // extra POST is sent.
+    await waitFor(() => expect(keptCardsWith('unconfirmed retired words')).toHaveLength(0));
+    await waitFor(() => expect(document.querySelector('[data-unconfirmed-row]')).toBeTruthy());
+    expect(posts).toHaveLength(2);
+    expect(await readVoiceTakes(SESSION)).toHaveLength(0);
+  });
+
+  it('never opens the voice take store when messages arrive without a matching kept take, and opens readwrite only on a match', async () => {
+    await openChat();
+    // Wait for the one-time initial readonly prime to settle.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const txSpy = vi.spyOn(IDBDatabase.prototype, 'transaction');
+    const callsForTakes = () =>
+      txSpy.mock.calls.filter(([storeNames]) =>
+        Array.isArray(storeNames) ? storeNames.includes('takes') : storeNames === 'takes',
+      );
+
+    // 1. Many streamed messages and queue updates arrive while there is no kept take with a clientMessageId:
+    //    zero IndexedDB transactions (neither readonly nor readwrite).
+    for (let i = 1; i <= 12; i += 1) {
+      const incoming = makeMsg(`m-stream-${i}`, `streamed line ${i}`, {
+        author: i % 2 === 0 ? 'user' : 'agent',
+        type: i % 2 === 0 ? 'user' : 'result',
+        source: i % 2 === 0 ? 'user' : 'agent',
+        metadata: i % 2 === 0 ? { client_message_id: `other-cid-${i}` } : {},
+      });
+      serverMessages.push(incoming);
+      act(() => mocks.events?.onMessageNew?.(incoming));
+    }
+    await act(async () => {
+      mocks.events?.onQueueUpdated?.({ session_id: SESSION });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mocks.events?.onMessageNew).toBeTypeOf('function');
+    expect(screen.getByText('streamed line 12')).toBeTruthy();
+    expect(callsForTakes()).toHaveLength(0);
+
+    // 2. Store a kept take with a clientMessageId, then stream unrelated messages: still zero IDB opens.
+    await saveVoiceTake({
+      id: 'take-indexed',
+      target: SESSION,
+      intent: 'send',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      status: 'transcribed',
+      text: 'waiting for match',
+      clientMessageId: 'cid-match-me',
+      segments: [{ sequence: 0, final: true, durationMs: 2_000 }],
+    });
+    await waitFor(() => expect(keptCardsWith('waiting for match')).toHaveLength(1));
+    txSpy.mockClear();
+
+    for (let i = 1; i <= 5; i += 1) {
+      const unrelated = makeMsg(`m-unrelated-${i}`, `unrelated ${i}`, {
+        author: 'user',
+        type: 'user',
+        source: 'user',
+        metadata: { client_message_id: `unrelated-cid-${i}` },
+      });
+      serverMessages.push(unrelated);
+      act(() => mocks.events?.onMessageNew?.(unrelated));
+    }
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(callsForTakes()).toHaveLength(0);
+
+    // 3. When the matching client_message_id arrives, exactly one readwrite transaction retires it,
+    //    and further messages open zero transactions again.
+    const matched = makeMsg('m-matched', 'waiting for match', {
+      author: 'user',
+      type: 'user',
+      source: 'user',
+      metadata: { input: 'voice', client_message_id: 'cid-match-me' },
+    });
+    serverMessages.push(matched);
+    act(() => mocks.events?.onMessageNew?.(matched));
+
+    await waitFor(() => expect(keptCardsWith('waiting for match')).toHaveLength(0));
+    const matchRwCalls = callsForTakes().filter(([, mode]) => mode === 'readwrite');
+    expect(matchRwCalls).toHaveLength(1);
+
+    txSpy.mockClear();
+    const afterMatch = makeMsg('m-after-match', 'afterwards', {
+      author: 'user',
+      type: 'user',
+      source: 'user',
+      metadata: { client_message_id: 'cid-after' },
+    });
+    serverMessages.push(afterMatch);
+    act(() => mocks.events?.onMessageNew?.(afterMatch));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(callsForTakes()).toHaveLength(0);
   });
 });

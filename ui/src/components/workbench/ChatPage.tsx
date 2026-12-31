@@ -147,8 +147,13 @@ import { Skeleton } from '../ui/skeleton';
 import { clientMessageIdOf, clientMessageMetadata, newClientMessageId, STEERING_STATES, type PendingSendPlace, usePendingSends } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
 import { claimUnacknowledgedSends, forgetUnacknowledgedSend, rememberSend, settleSend, unacknowledgedSends, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
-import { isCertainSendRefusal, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
-import { retireLandedVoiceTakes } from '../../lib/voiceTakeStore';
+import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../lib/voiceSendIdentity';
+import {
+  getPendingVoiceTakeClientIds,
+  primeVoiceTakeClientIdIndex,
+  retireLandedVoiceTakes,
+  subscribeVoiceTakes,
+} from '../../lib/voiceTakeStore';
 import { AttachmentDownloadAnchor } from '../ui/attachment-downloads';
 import { ImageViewerProvider } from '../ui/image-viewer';
 import { FileViewerProvider } from '../ui/file-viewer';
@@ -1794,22 +1799,33 @@ export const ChatPage: React.FC = () => {
   useEffect(() => { queueRowsRef.current = queue; }, [queue]);
   // If an uncertain spoken send (5xx / lost connection) turned out to have landed on the home,
   // retire its kept voice take as soon as the server row appears in messages or the queue so the
-  // words never stand twice as both a chat row and a pending voice card.
+  // words never stand twice as both a chat row and a pending voice card. Kept takes carrying a
+  // `clientMessageId` are indexed in memory (read once readonly per reader), so ordinary chats
+  // and streamed messages open zero IndexedDB transactions when nothing matches.
+  const voiceTakeTarget = sessionId && !isPendingTopicId(sessionId) ? sessionId : null;
+  const pendingVoiceClientIds = useSyncExternalStore(
+    subscribeVoiceTakes,
+    () => getPendingVoiceTakeClientIds(voiceTakeTarget),
+  );
   useEffect(() => {
-    if (!sessionId || isPendingTopicId(sessionId)) return;
-    const confirmed = new Set<string>();
+    if (!voiceTakeTarget || !readerPrincipal) return;
+    void primeVoiceTakeClientIdIndex();
+  }, [voiceTakeTarget, readerPrincipal]);
+  useEffect(() => {
+    if (!voiceTakeTarget || pendingVoiceClientIds.size === 0) return;
+    let matched: Set<string> | null = null;
     for (const row of messages) {
       const cid = clientMessageIdOf(row);
-      if (cid) confirmed.add(cid);
+      if (cid && pendingVoiceClientIds.has(cid)) (matched ??= new Set()).add(cid);
     }
     for (const row of queue) {
       if (row.state === 'retired' && !isUnconfirmedRow(row)) continue;
       const cid = clientMessageIdOf(row);
-      if (cid) confirmed.add(cid);
+      if (cid && pendingVoiceClientIds.has(cid)) (matched ??= new Set()).add(cid);
     }
-    if (confirmed.size === 0) return;
-    void retireLandedVoiceTakes(sessionId, confirmed);
-  }, [sessionId, messages, queue]);
+    if (!matched) return;
+    void retireLandedVoiceTakes(voiceTakeTarget, matched);
+  }, [voiceTakeTarget, messages, queue, pendingVoiceClientIds]);
   const bootstrapRequestGenerationRef = useRef(0);
   // Bootstrap, recovery, and jump-to-latest all return authoritative live-tail
   // snapshots. Order their successful commits through one generation so an
@@ -3987,10 +4003,11 @@ export const ChatPage: React.FC = () => {
           return false;
         }
         if (!response.ok) {
-          // A stale tab clicked Send again on an unsent row whose resend was already
-          // created by another page and has since retired (e.g. stopped again, now its
-          // own newer row): treat the old row as already handled and resync the queue.
-          if (fixedClientId && body?.duplicate === true && body?.state === 'retired') {
+          // A stale tab clicked Send again on an unsent row, OR a kept voice card replayed a
+          // client_message_id whose Delivery already landed and later retired (e.g. unconfirmed
+          // in `<UnconfirmedRows>` or stopped): treat as already handled and resync the queue so
+          // the card retires instead of clearing the id and sending a duplicate.
+          if ((fixedClientId || metadataClientId) && body?.duplicate === true && body?.state === 'retired') {
             onAccepted?.();
             if (sessionId === sessionIdRef.current) {
               void syncTurnStateRef.current?.();
@@ -5805,6 +5822,10 @@ export const ChatPage: React.FC = () => {
           if (body?.draft_advanced === true && body?.draft && typeof body.draft === 'object') {
             void api.reconcileSessionDraftAfterSend(targetId, body.draft);
           }
+          return true;
+        }
+        if (isRetiredDuplicateReplay(response.status, body)) {
+          if (keepUntilAnswered) settleSend(targetId, clientId);
           return true;
         }
         if (isCertainSendRefusal(response.status, body)) {

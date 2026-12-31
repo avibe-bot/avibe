@@ -11,9 +11,21 @@
 export type SendRefusalBody = {
   state?: unknown;
   dispatch_error?: unknown;
+  duplicate?: unknown;
   code?: unknown;
   error?: unknown;
 } | null | undefined;
+
+/** Whether a failed `POST /api/sessions/<id>/messages` response is a duplicate replay of a
+ *  Delivery that already landed and later retired (for example, an unconfirmed row waiting in
+ *  `<UnconfirmedRows>` or a delivery stopped/removed after admission). Treating it as a certain
+ *  refusal would clear the id and let the next Send duplicate the message. */
+export function isRetiredDuplicateReplay(
+  status: number | null | undefined,
+  body?: SendRefusalBody,
+): boolean {
+  return status === 409 && body?.duplicate === true && body?.state === 'retired';
+}
 
 /** Whether a failed `POST /api/sessions/<id>/messages` response proves the server did not store
  *  the send (or explicitly retired its `client_message_id` for good). */
@@ -22,6 +34,7 @@ export function isCertainSendRefusal(
   body?: SendRefusalBody,
 ): boolean {
   if (typeof status !== 'number' || !Number.isFinite(status)) return false;
+  if (isRetiredDuplicateReplay(status, body)) return false;
   if (status < 500) return true;
   if (
     body?.state === 'retired'

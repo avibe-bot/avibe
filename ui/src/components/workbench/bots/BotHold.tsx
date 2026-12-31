@@ -16,7 +16,7 @@ import { ErrorBoundary } from '../../ui/error-boundary';
 import type { HoldPointer } from '../../voice/ComposerHold';
 import { MainBotVoiceToast, type HoldView } from '../../voice/MainBotVoice';
 import { ApiError } from '../../../lib/apiClient/transport';
-import { isCertainSendRefusal, noteCertainSendRefusal } from '../../../lib/voiceSendIdentity';
+import { isCertainSendRefusal, isRetiredDuplicateReplay, noteCertainSendRefusal } from '../../../lib/voiceSendIdentity';
 import { MOUSE_HOLD_GESTURE, useHoldToTalk } from '../../voice/useHoldToTalk';
 import { BotHoldContext, type BotAvatarHold, type BotHoldValue, type HeldBot } from './BotHoldContext';
 
@@ -122,8 +122,11 @@ function ActiveBotHold({
       return true;
     } catch (err) {
       const clientId = typeof metadata.client_message_id === 'string' ? metadata.client_message_id : undefined;
-      if (clientId && err instanceof ApiError && isCertainSendRefusal(err.status, err.body)) {
-        noteCertainSendRefusal(clientId);
+      if (clientId && err instanceof ApiError) {
+        if (isRetiredDuplicateReplay(err.status, err.body)) return true;
+        if (isCertainSendRefusal(err.status, err.body)) {
+          noteCertainSendRefusal(clientId);
+        }
       }
       return false;
     }
