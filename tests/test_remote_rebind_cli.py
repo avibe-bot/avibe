@@ -614,6 +614,28 @@ def test_status_start_and_pair_say_what_the_binding_needs(bound_terminal, monkey
     assert running_payload["tunnel_connected"] is True
     assert running_payload["direct"] == direct_block
 
+    # Refused AND unknown process state (`pid_state == "unknown"`): never claim "not connected".
+    monkeypatch.setattr(
+        remote_access,
+        "status",
+        lambda config=None: {
+            "ok": True,
+            "provider": "vibe_cloud",
+            "enabled": True,
+            "public_url": "https://fixture-app.avibe.bot",
+            "paired": True,
+            "running": False,
+            "pid": None,
+            "pid_state": "unknown",
+            "binary_found": True,
+        },
+    )
+    assert cli.cmd_remote_status(json_off) == 0
+    unknown_out = capsys.readouterr().out
+    assert refused_line not in unknown_out
+    assert "  Next: vibe remote login" not in unknown_out
+    assert "  Binding: refused by avibe.bot. Bind again, with the same address if you like: vibe remote login" in unknown_out
+
     # Refused AND stopped: short refused result, probes skipped in human mode, raw JSON preserved.
     monkeypatch.setattr(
         remote_access,

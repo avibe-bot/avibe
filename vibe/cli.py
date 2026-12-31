@@ -14713,6 +14713,7 @@ def _is_refused_and_stopped(result: dict) -> bool:
         bool(result.get("ok"))
         and result.get("binding_state") == "binding_rejected"
         and result.get("running") is False
+        and result.get("pid_state") != "unknown"
     )
 
 
