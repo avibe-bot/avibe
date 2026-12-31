@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from aiohttp import web
 import pytest
@@ -66,6 +66,9 @@ ANSWERS = {
     "odd": (_error(USED_UP, _retry("tomorrow")), "quota_exhausted", None),
     "not_a_string": (_error(USED_UP, _retry({"seconds": 60})), "quota_exhausted", None),
     "past_the_window": (_error(USED_UP, _retry("604800000s")), "quota_exhausted", None),
+    "past_the_window_falls_to_metadata": (
+        _error(_info("QUOTA_EXHAUSTED", quotaResetDelay="2h"), _retry("604800000s")), "quota_exhausted", 7200,
+    ),
     "huge": (_error(USED_UP, _retry("9" * 400 + "s")), "quota_exhausted", None),
     "capacity": (_error(_info("MODEL_CAPACITY_EXHAUSTED"), _retry("8765s")), "rate_limited", None),
     "rate_limit": (_error(_info("RATE_LIMIT_EXCEEDED"), _retry("8765s")), "rate_limited", None),
@@ -74,6 +77,11 @@ ANSWERS = {
     "reason_of_another_type": (
         _error({"@type": RPC + "Help", "reason": "QUOTA_EXHAUSTED"}, _retry("8765s")), "rate_limited", None,
     ),
+    "more_details_than_are_kept": (
+        _error(USED_UP, _retry("8765s"), *[{"@type": RPC + "Help"}] * 60, _info("RATE_LIMIT_EXCEEDED")),
+        "rate_limited", None,
+    ),
+    "star_key": ({"error": {**_error()["error"], "details": {"*": USED_UP}}}, "rate_limited", None),
     # What an AI Studio key past its free quota answers: no ErrorInfo, some seconds of RetryInfo.
     "studio_key": (_error({"@type": RPC + "QuotaFailure", "violations": []}, _retry("34s")), "rate_limited", None),
     "message_only": (_error(), "rate_limited", None),
@@ -102,8 +110,8 @@ async def test_a_google_429_is_used_up_only_by_its_reason_and_keeps_its_reset(pr
 
     assert (outcome.kind, outcome.http_status) == (RawOutcomeKind.HTTP_ERROR, 429)
     assert _verdict(outcome) == (reason, reset)
-    if reason == "rate_limited":
-        assert outcome.retry_after is None  # Exactly today's answer: no advice from the body.
+    # No advice from the body but the reset it proves.
+    assert outcome.retry_after == (str(reset) if reset else None)
     assert len(requests) == 1
 
 
@@ -157,6 +165,38 @@ async def test_a_stream_that_breaks_with_the_429_keeps_its_reason_and_reset(prot
         reason = "unclassified_error"  # As before: only Google's own stream reads a bare number for a code.
     assert (outcome.http_status, outcome.stream_started) == (200, after_output)
     assert _verdict(outcome) == (reason, reset)
+
+
+async def test_a_stream_reset_counts_from_the_frame_that_named_it():
+    body, _reason, reset = ANSWERS["retry_info"]
+    output, frame = BREAKS["google"]
+    named = []
+
+    async def respond(request):
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(output + frame(body))
+        named.append(datetime.now(timezone.utc))
+        await asyncio.sleep(1.5)  # The connection lingers behind its error.
+        return response
+
+    async with _engine(respond) as (client, _requests):
+        outcome, _ = await _invoke(client, "google", True)
+    assert _verdict(outcome) == ("quota_exhausted", reset)
+    assert abs((outcome.response_received_at - named[0]).total_seconds()) < 1
+
+
+async def test_envelopes_of_one_event_that_disagree_are_no_proof():
+    used_up, limited = ANSWERS["retry_info"][0]["error"], ANSWERS["rate_limit"][0]["error"]
+
+    async def respond(_request):
+        event = {"type": "error", **used_up, "error": limited}
+        return web.Response(body=b"event: error\n" + _sse(event), content_type="text/event-stream")
+
+    async with _engine(respond) as (client, _requests):
+        outcome, _ = await _invoke(client, "openai_responses", True)
+    assert _verdict(outcome)[0] != "quota_exhausted"
+    assert outcome.quota_reset_advice is None
 
 
 def _road(tmp_path, monkeypatch, sources):

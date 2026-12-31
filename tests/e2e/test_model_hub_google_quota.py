@@ -45,8 +45,8 @@ def _used_up(delay: str) -> dict:
 
 @contextmanager
 def _google(answer):
-    """Google on loopback. ``answer(path)`` gives the status, type and body of one generation."""
-    asked: list[tuple[float, str]] = []
+    """Google on loopback. ``answer()`` gives the status, type and body of one generation."""
+    asked: list[tuple[float, str]] = []  # When, and with which key.
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status, kind, body):
@@ -66,8 +66,8 @@ def _google(answer):
             if "fetchAvailableModels" in self.path:
                 self._send(200, "application/json", json.dumps({"models": {MODEL: {}}}).encode())
                 return
-            asked.append((time.time(), self.path))
-            self._send(*answer(self.path))
+            asked.append((time.time(), self.headers.get("x-goog-api-key") or self.path))
+            self._send(*answer())
 
         def log_message(self, *args):
             return
@@ -94,7 +94,7 @@ async def test_the_engine_hands_on_a_used_up_subscription(tmp_path, monkeypatch,
     prefix, name = "avibe-" + "a" * 24, "antigravity-quota-fixture.json"
     body = json.dumps(_used_up("8765s")).encode()
     with (
-        _google(lambda path: (429, "application/json", body)) as (root, asked),
+        _google(lambda: (429, "application/json", body)) as (root, asked),
         _isolated_engine_adapter(
             tmp_path, monkeypatch, extra_engine_env={"ANTIGRAVITY_MODEL_ENDPOINT_URL": root},
         ) as adapter,
@@ -130,7 +130,7 @@ def test_a_chat_with_every_google_source_used_up_goes_on_by_itself(tmp_path, mod
     """MH-RETRY-ADVICE-006: one waiting line with Google's time, no request until then, and then the answer."""
     reset_at: list[float] = []
 
-    def answer(_path):
+    def answer():
         if not reset_at:
             reset_at.append(time.time() + RESET_SECONDS)
         left = reset_at[0] - time.time()
@@ -173,7 +173,6 @@ def test_a_chat_with_every_google_source_used_up_goes_on_by_itself(tmp_path, mod
 
         _ok(client.post(f"/api/sessions/{chat}/messages", {"text": "hello"}), 202)
         wait = _await(waiting, what="the chat to wait for its quota", seconds=60)
-        time.sleep(3)  # A late title request or a repeat would still show.
         named = datetime.fromisoformat(wait["reset_at"].replace("Z", "+00:00")).astimezone(timezone.utc).timestamp()
         assert abs(named - reset_at[0]) < 5, wait
         assert len(rows("notify")) == 1 and not rows("result"), app.diagnostics()
@@ -181,10 +180,13 @@ def test_a_chat_with_every_google_source_used_up_goes_on_by_itself(tmp_path, mod
         states = [source["state"] for source in _ok(client.get("/api/models/sources"))["sources"]]
         assert [state["detail_key"] for state in states] == ["models.source.cooldown.quota_exhausted"] * 2, states
         assert all(abs(datetime.fromisoformat(state["retry_at"]).timestamp() - reset_at[0]) < 5 for state in states)
-        before = len(asked)
-        assert before >= 2
 
         _await(lambda: rows("result"), what="the chat to go on by itself", seconds=RESET_SECONDS + 120)
-        assert all(at >= reset_at[0] - 1 for at, _path in asked[before:]), asked
+        # Each key was refused once. Only a title request already on its way may still follow at once.
+        first = {}
+        for at, key in asked:
+            first.setdefault(key, at)
+        assert len(first) == 2, asked
+        assert all(at < first[key] + 2 or at >= reset_at[0] - 1 for at, key in asked), asked
         assert [row["text"] for row in rows("result")] == ["Answer: 上海"], app.diagnostics()
         assert len(rows("notify")) == 1, app.diagnostics()

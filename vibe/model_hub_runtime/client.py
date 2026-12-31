@@ -2709,9 +2709,10 @@ def _reduce_protocol_observation(
         )
         if observation.quota_reset_advice is None:
             return outcome
-        # An error inside an accepted response has no receipt of its own; the reset counts from now.
+        # An error inside an accepted response has no header receipt: its reset counts from the frame that named it.
         return replace(
-            outcome, quota_reset_advice=observation.quota_reset_advice, response_received_at=datetime.now(timezone.utc),
+            outcome, quota_reset_advice=observation.quota_reset_advice,
+            response_received_at=observation.quota_observed_at or datetime.now(timezone.utc),
         )
     return _outcome(
         kind=RawOutcomeKind.PROTOCOL_ERROR,
