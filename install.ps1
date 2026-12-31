@@ -1456,7 +1456,11 @@ function Test-Installation {
     $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
     $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
     $persistedPath = (@($machinePath, $userPath) | Where-Object { $_ }) -join ";"
-    $env:Path = if ($persistedPath) { "$stableBin;$persistedPath" } else { $stableBin }
+    if ($persistedPath) {
+        $env:Path = "$stableBin;$persistedPath"
+    } else {
+        $env:Path = $stableBin
+    }
 
     if ($pathState.Status -eq "added") {
         $hint = if ($pathState.ShadowedBy) { "" } else { " (open a new terminal to use 'vibe')" }
