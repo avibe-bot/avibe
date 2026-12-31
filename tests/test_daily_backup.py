@@ -16,10 +16,15 @@ from storage import daily_backup
 NOW = datetime(2026, 12, 31, 18, 0, 0)
 
 
+def free(monkeypatch, gigabytes):
+    monkeypatch.setattr(daily_backup.shutil, "disk_usage", lambda path: type("Usage", (), {"free": gigabytes << 30}))
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(daily_backup.paths, "get_state_backups_dir", lambda: tmp_path / "backups")
     monkeypatch.setattr(daily_backup.sys, "platform", "linux")
+    free(monkeypatch, 100)
     if sys.platform != "darwin":
         # Hosted runners' disks cannot clone; the order of the two copies is what is tested.
         monkeypatch.setattr(daily_backup, "_clone_file", lambda source, target: shutil.copyfile(source, target))
@@ -70,23 +75,32 @@ def test_a_copy_made_under_writes_and_checkpoints_is_one_committed_moment(home):
     assert not list(copy.parent.glob(".*")) and not list(copy.parent.glob("*-wal"))
 
 
-def test_one_copy_a_day_and_seven_are_kept(home):
+def test_one_copy_a_day_and_the_last_two_are_kept(home):
     for day in range(10):
         daily_backup.make_copy(now=NOW + timedelta(days=day), source=home)
     names = sorted(path.name for path in daily_backup.daily_backup_dir().iterdir())
-    assert names == [f"{(date(2026, 12, 31) + timedelta(days=day)).isoformat()}.sqlite" for day in range(3, 10)]
+    assert names == [f"{(date(2026, 12, 31) + timedelta(days=day)).isoformat()}.sqlite" for day in range(8, 10)]
     assert daily_backup.has_copy_of(date(2027, 1, 9)) and not daily_backup.has_copy_of(date(2027, 1, 10))
     first = daily_backup.make_copy(now=NOW + timedelta(days=9), source=home)
     written = first.stat().st_mtime_ns
     assert daily_backup.make_copy(now=NOW + timedelta(days=9), source=home).stat().st_mtime_ns == written
 
 
-def test_a_nearly_full_disk_drops_the_oldest_and_keeps_the_new_one(home, monkeypatch):
+def test_a_disk_that_fills_up_gets_its_space_back_and_a_full_one_gets_no_copy(home, monkeypatch):
+    kept = lambda: sorted(path.name for path in daily_backup.daily_backup_dir().iterdir())  # noqa: E731
+    daily_backup.keep_room()  # No copy yet, and nothing to do.
     for day in range(3):
-        daily_backup.make_copy(now=NOW + timedelta(days=day), source=home)
-    monkeypatch.setattr(daily_backup.shutil, "disk_usage", lambda path: type("Usage", (), {"free": 1}))
-    newest = daily_backup.make_copy(now=NOW + timedelta(days=3), source=home)
-    assert list(daily_backup.daily_backup_dir().iterdir()) == [newest]
+        newest = daily_backup.make_copy(now=NOW + timedelta(days=day), source=home)
+    daily_backup.keep_room()
+    assert len(kept()) == 2
+    free(monkeypatch, 15)
+    daily_backup.keep_room()
+    assert kept() == [newest.name]
+    free(monkeypatch, 5)
+    daily_backup.keep_room()
+    assert kept() == []
+    with pytest.raises(daily_backup.DailyBackupError, match="less than 10 GB"):
+        daily_backup.make_copy(now=NOW, source=home)
 
 
 def test_no_copy_leaves_nothing_behind_and_says_why(home, monkeypatch):

@@ -395,6 +395,7 @@ def copies(monkeypatch):
     made = []
     monkeypatch.setattr(daily_backup, "has_copy_of", lambda day: bool(made))
     monkeypatch.setattr(daily_backup, "make_copy", lambda **kwargs: made.append(kwargs))
+    monkeypatch.setattr(daily_backup, "keep_room", lambda: None)
     return made
 
 

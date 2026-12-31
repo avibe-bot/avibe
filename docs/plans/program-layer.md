@@ -133,17 +133,23 @@ Everything it reads is in `<app data>/program/`:
 in every interpreter. Each Python file is compared with the list as it is
 imported; bytecode the list does not name is not used, and native modules are
 not looked for. A start of the service, the Web UI, the restart supervisor or
-`vibe start` first compares the whole directory, so a page, a migration or a
-script for Node is covered too, and one added file refuses the layer. With a
+`vibe start`, and of any script of the layer by whatever path it is named, first
+compares the whole directory, so a page, a migration or a script for Node is
+covered too, and one added file refuses the layer. With a
 real layer (3,588 files) this costs an ordinary command 9 ms and one of those
 starts 137 ms on an M-series Mac.
+
+One kind of start is not covered: an interpreter with `-S` does not load the
+loader. The wrapper around each command of an Agent and the guard of a Watch
+start so. The service starts them, from files it compared when it started
+itself, and they are not compared again.
 
 The service is started with a script of its own program. That script decides,
 not the pointer: a process that began before the pointer moved starts a service
 of its own program, never one program's script over another's packages. When the
 script's layer must not run, the interpreter is replaced by the sealed service
 before the script is read (on Windows that start fails instead, and the next
-one is sealed throughout).
+one is sealed throughout). Any other script of such a layer ends with 78.
 
 This does not defend against a program that already runs as the user and can
 write there: the sealed tree's own files are as writable. It keeps a damaged,
@@ -211,8 +217,14 @@ sign-in registry and the Vault's state can be read. No session is used or
 kept. Without all three within two minutes the program that ran before returns
 by itself.
 
-No layer is installed without a database backup of the same day; one is made
-every day and seven are kept.
+No layer is installed without a copy of the database of the same day. One is
+made every day and one more right before each change; the last two of each are
+kept. They are file-system clones beside the database. Measured with a copy of
+27 GB: 8 ms to 0.8 s for one copy, under a second of waiting for a writer, no
+space at first, and about 3.5 GB a day for what changes afterwards. Below 20 GB
+of free space the oldest go; below 10 GB all go, none is made, and no layer is
+installed. They lead back from a bad program; a broken disk
+needs a backup on another one.
 
 ## Pieces
 

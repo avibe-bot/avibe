@@ -1,9 +1,11 @@
 """One copy of the database a day, made while Avibe runs, and one right before the program changes.
 
 A program layer (docs/plans/program-layer.md) is installed only over a day's
-copy. The copy is a clone of the file system: it takes no time and, at first,
-no space, and the live database keeps working. Where the file system cannot
-clone there is no copy, and so no layer; an ordinary app update is unaffected.
+copy. The copy is a clone of the file system, beside the database: 27 GB take
+under a second and, at first, no space, and the live database keeps working. It
+is a way back from a bad program, not from a broken disk. Where the file system
+cannot clone there is no copy, and so no layer; an ordinary app update is
+unaffected.
 
 `restore_sqlite_backup` and the migration backups are separate: nothing here
 restores anything, and pruning those does not touch these.
@@ -26,13 +28,16 @@ from storage.lock import MigrationFileLock
 
 logger = logging.getLogger(__name__)
 
-KEEP_DAYS = 7
+KEEP_DAYS = 2
 _LOCK_SECONDS = 60.0
 #: Clones of the last program changes, beside the daily ones.
 KEEP_CHANGES = 2
-#: A clone shares its blocks until the live file changes them, so a week of
-#: clones grows by what a week rewrites. Below this the oldest go first.
+#: A clone keeps every block the live file changes since: about 3.5 GB a day on
+#: a database of 27 GB, and all of it when the database is rewritten whole.
+#: Below this much free space the oldest go first, down to the newest.
 KEEP_FREE_BYTES = 20 * 1024 * 1024 * 1024
+#: Below this not even the newest is kept and none is made: the disk is worth more to the live database.
+MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
 _NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-(\d{6})-before-[0-9a-z-]+)?\.sqlite")
 
 
@@ -103,9 +108,21 @@ def make_copy(*, before: str | None = None, now: datetime | None = None, source:
     # The service's daily copy and a change of program can want the same one at the same moment.
     with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
         if not target.exists():
+            prune()
+            if shutil.disk_usage(directory).free < MIN_FREE_BYTES:
+                raise DailyBackupError(f"less than {MIN_FREE_BYTES >> 30} GB of the disk are free")
             clone_live_database(source or paths.get_sqlite_state_path(), target)
         prune(protect=target)
     return target
+
+
+def keep_room() -> None:
+    """Give space back before the disk is full. Asked every minute, and nearly free while there is room."""
+
+    directory = daily_backup_dir()
+    if directory.is_dir() and shutil.disk_usage(directory).free < KEEP_FREE_BYTES:
+        with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
+            prune()
 
 
 def prune(*, protect: Path | None = None) -> None:
@@ -117,7 +134,7 @@ def prune(*, protect: Path | None = None) -> None:
     for path in drop:
         if path != protect:
             path.unlink(missing_ok=True)
-    while len(kept) > 1 and shutil.disk_usage(kept[0].parent).free < KEEP_FREE_BYTES:
+    while kept and shutil.disk_usage(kept[0].parent).free < (KEEP_FREE_BYTES if len(kept) > 1 else MIN_FREE_BYTES):
         oldest = kept.pop(0)
         if oldest != protect:
             logger.warning("Dropping the database copy %s: the disk is nearly full", oldest.name)

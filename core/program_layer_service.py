@@ -120,6 +120,7 @@ class ProgramLayerService:
         from storage import daily_backup
 
         if daily_backup.has_copy_of(date.today()):
+            daily_backup.keep_room()
             return
         try:
             daily_backup.make_copy()
