@@ -11813,6 +11813,7 @@ def api_session():
                 "instance_role": "owner",
                 **_session_experiments(context),
                 "capabilities": context.capability_projection(),
+                "owns_instance": context.owns_instance,
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
                 # UI can recognise them as its own. Only a direct loopback
@@ -11877,6 +11878,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
+                        "owns_instance": context.owns_instance,
                         **_session_experiments(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
