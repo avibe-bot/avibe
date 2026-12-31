@@ -134,3 +134,8 @@ class Once:
             return sent
 
         return once
+
+
+def beside(client: Any) -> Any:
+    """The adapter for a line about such a word. It goes only where the word may go, but what became of the line is not the word's."""
+    return Once(client._client, OneTry(may_go=client._word.may_go)) if isinstance(client, Once) else client

@@ -9,7 +9,7 @@ from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.reply_enhancer import FileLink
 from modules.im import MessageContext
 from modules.im.base import SendRejected
-from modules.im.one_try import ONE_TRY, OneTry
+from modules.im.one_try import ONE_TRY, Once, OneTry
 from tests.test_message_dispatcher_file_uploads import _StubController
 
 
@@ -99,6 +99,20 @@ def test_whoever_speaks_by_command_hears_it_and_the_room_does_not(files):
     finally:
         ONE_TRY.reset(token)
     assert app.there == [] and word.files_lost() == {"lost_files": ["报告.pdf (too large)"]}
+
+
+@pytest.mark.parametrize("says", [None, TimeoutError()])
+@pytest.mark.parametrize("platform", ["slack", "wechat"])
+def test_what_became_of_the_line_is_not_what_became_of_the_word(files, platform, says):
+    """An answer Avibe carries over, whose text the app has refused: it is not there, and the next file still has its try."""
+    app, word = App({"报告": SendRejected("too large")}, says=says), OneTry(heard=False, refused="no_text")
+    token = ONE_TRY.set(word)
+    try:
+        _send(Once(app, word), *((name, files[name]) for name in ("报告.pdf", "gut.txt")), platform=platform)
+    finally:
+        ONE_TRY.reset(token)
+    assert ("file", "gut.txt") in app.there and len(app.there) == (1 if says else 2)
+    assert (word.sent, word.silent, word.stopped) == (["F1"], False, None)
 
 
 def test_avibes_own_page_gets_no_line(tmp_path):

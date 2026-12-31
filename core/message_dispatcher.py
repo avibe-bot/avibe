@@ -29,7 +29,7 @@ from modules.agents.catalog import AGENT_BACKENDS
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
-from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, Once, OneTry, refusal
+from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, Once, OneTry, beside, refusal
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
@@ -5044,9 +5044,10 @@ class ConsolidatedMessageDispatcher:
         notify_wechat_failure = self._is_wechat_context(context) and not heard
 
         unsaid: list[str] = []  # What failed without a word about it yet.
-        for fl, item in files:
-            if one_try.over:
-                return
+        for index, (fl, item) in enumerate(files):
+            if one_try.over:  # Nothing more of the word goes out.
+                unsaid.extend(_file_name_said(*rest) for rest in files[index:])
+                break
             upload_title = item.name
             try:
                 resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
@@ -5156,7 +5157,7 @@ class ConsolidatedMessageDispatcher:
                 lines[-1] += (separator if lines[-1] else "") + name
             try:
                 for names in lines:
-                    await im_client.send_message(context, self._t("error.filesNotSent", names=names), parse_mode="markdown")
+                    await beside(im_client).send_message(context, self._t("error.filesNotSent", names=names), parse_mode="markdown")
             except Exception:
                 logger.warning("Failed to say that %d file(s) were not sent", len(unsaid), exc_info=True)
 
@@ -5272,6 +5273,6 @@ class ConsolidatedMessageDispatcher:
         key = "error.fileAttachmentUploadFailedWithLink" if public_url else "error.fileAttachmentUploadFailedNoLink"
         message = self._t(key, filename=file_name, url=public_url or "")
         try:
-            await im_client.send_message(context, message, parse_mode="plain")
+            await beside(im_client).send_message(context, message, parse_mode="plain")
         except Exception:
             logger.warning("Failed to send file upload failure notice for %s", file_path, exc_info=True)
