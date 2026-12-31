@@ -11175,7 +11175,7 @@
         "end": {
           "fileChanged": "Not sent: {{name}} was changed before it was all sent. The letter has to be written again",
           "fileIsOurs": "Not sent: {{name}} is Avibe’s own data, which goes to nobody",
-          "takesNoFiles": "Not sent: the other Avibe is not updated yet, or avibe.bot takes no files right now",
+          "takesNoFiles": "Not sent: the other Avibe may not be updated yet, or files are switched off there or at avibe.bot",
           "filesFull": "Not sent: there are too many files for the other side",
           "filesMissing": "Not sent: not all files got through. The letter has to be written again",
           "notUp": "Not sent: the files did not get through in seven days"

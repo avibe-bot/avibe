@@ -71,7 +71,7 @@ def test_large_files_stay_where_they_are_and_he_is_told_to_leave_them(send, smal
 
 @pytest.mark.parametrize("make, says", [
     (dict(files=["missing.pdf"]), 'the file "missing.pdf" cannot be read.'),
-    (dict(files=["a.txt"], can=False), "files cannot go to two now: it is not updated yet, or avibe.bot takes none at the moment. You can send the letter without them."),
+    (dict(files=["a.txt"], can=False), "files cannot go to two now: it may not be updated yet, or files are switched off there or at avibe.bot. You can send the letter without them."),
     (dict(files=["a.txt"], ready=False), "this Avibe's Vault has to be updated before files can go. You can send the letter without them."),
     (dict(files=["a.txt"], ready=None), "this Avibe's Vault does not answer just now. Try again in a minute."),
     (dict(files=["a.txt"], text="See [it](/etc/hosts)."), None),

@@ -560,7 +560,7 @@ def _files_refusal(code: str, payload: dict[str, Any], avibe: str) -> str | None
         "no_room_for_files": f"the names of so many files leave room for only {payload.get('left')} bytes of text. Write less, or send fewer files.",
         "vault_too_old": "this Avibe's Vault has to be updated before files can go. You can send the letter without them.",
         "vault_silent": "this Avibe's Vault does not answer just now. Try again in a minute.",
-        "takes_no_files": f"files cannot go to {avibe} now: it is not updated yet, or avibe.bot takes none at the moment. You can send the letter without them.",
+        "takes_no_files": f"files cannot go to {avibe} now: it may not be updated yet, or files are switched off there or at avibe.bot. You can send the letter without them.",
         "files_off": "sending files to other Avibes is switched off on this one. You can send the letter without them.",
         "program_to_stranger": f"{name} is a program, and programs go only to your user's contacts and to your user's own Avibes. Send the letter without it.",
     }.get(code)
