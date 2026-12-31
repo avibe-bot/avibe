@@ -423,6 +423,77 @@ describe('1Password .1pux parser', () => {
       ['Empty Note', 'empty'],
     ]);
   });
+
+  it('reads an email field in both its shapes, keeps one plain value of a kind it does not know, and says which fields it could not read', async () => {
+    const archive = build1puxArchive({
+      accounts: [
+        {
+          attrs: { name: 'Demo Account' },
+          vaults: [
+            {
+              attrs: { name: 'Personal' },
+              items: [
+                {
+                  state: 'active',
+                  categoryUuid: '001',
+                  overview: { title: 'Mail Demo' },
+                  details: {
+                    loginFields: [{ designation: 'password', value: 'SYNTH_PW', fieldType: 'P' }],
+                    sections: [
+                      {
+                        title: 'More',
+                        fields: [
+                          { title: 'Recovery email', id: 'f1', value: { email: { email_address: 'recovery@example.test', provider: 'example' } } },
+                          { title: 'Old email', id: 'f2', value: { email: 'old@example.test' } },
+                          { title: 'No provider', id: 'f3', value: { email: { email_address: 'plain@example.test', provider: null } } },
+                          { title: 'Later kind', id: 'f4', value: { somethingNew: 'kept-as-it-stands' } },
+                          { title: 'Later number', id: 'f5', value: { somethingCounted: 42 } },
+                          { title: 'Sign in with', id: 'f6', value: { ssoLogin: { provider: 'example', item: { vault: 'v', id: 'i' } } } },
+                          { title: 'Contract', id: 'f7', value: { file: { fileName: 'contract.pdf', documentId: 'doc1', decryptedSize: 10 } } },
+                          { title: 'Related', id: 'f8', value: { reference: 'someitemuuid' } },
+                          { title: 'Empty', id: 'f9', value: { string: '' } },
+                          { title: 'Empty email', id: 'f10', value: { email: { email_address: '', provider: null } } },
+                          { title: 'Born', id: 'f11', value: { date: 946728000 } },
+                        ],
+                      },
+                    ],
+                  },
+                },
+                {
+                  state: 'active',
+                  categoryUuid: '005',
+                  overview: { title: 'Plain One' },
+                  details: { password: 'SYNTH_PLAIN_PW' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    const parsed = await parsePasswordManagerImportBytes('kinds.1pux', archive);
+    const item = parsed.items[0];
+    expect(item.fields.map((f) => [f.fieldName, f.value])).toEqual([
+      ['password', 'SYNTH_PW'],
+      // The address under the field's own name, its provider beside it.
+      ['recovery_email', 'recovery@example.test'],
+      ['recovery_email_provider', 'example'],
+      ['old_email', 'old@example.test'],
+      ['no_provider', 'plain@example.test'],
+      ['later_kind', 'kept-as-it-stands'],
+      ['later_number', '42'],
+      // Seconds as the export has them: the day depends on a time zone it does not name.
+      ['born', '946728000'],
+    ]);
+    // An attachment and a kind that is no plain value are named, not dropped; a pointer to another item
+    // and empty fields are passed over. Labels only: nothing of their content.
+    expect(item.unreadFields).toEqual(['Sign in with', 'Contract']);
+    expect(item.warnings).toContain('fields_unread');
+
+    expect(parsed.items[1].unreadFields).toEqual([]);
+    expect(parsed.items[1].warnings).not.toContain('fields_unread');
+  });
 });
 
 describe('1Password .csv parser', () => {
@@ -597,6 +668,10 @@ describe('Bitwarden .json parser', () => {
     // Only a linked field has no value of its own; a kind this reader does not know yet keeps its value.
     expect(gh.fields.find((f) => f.fieldName === 'later_kind')?.value).toBe('kept-all-the-same');
     expect(gh.fields.some((f) => f.fieldName === 'linked_with_value' || f.fieldName === 'object_value')).toBe(false);
+    // A value that is no plain value is not what Bitwarden writes: the item says that it was not imported.
+    expect(gh.unreadFields).toEqual(['Object Value']);
+    expect(gh.warnings).toContain('fields_unread');
+    expect(parsed.items[1].unreadFields).toEqual([]);
 
     expect(parsed.items[1].category).toBe('secure_note');
     expect(parsed.items[1].defaultField).toBe('notes');

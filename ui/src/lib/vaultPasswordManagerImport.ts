@@ -15,6 +15,9 @@
  * - An item that cannot be imported is always reported in `skipped[]`. The one exception is an item
  *   deleted in its source: nobody expects it back, so it is left out and not counted in `totalCount`.
  *   An archived item is not deleted: it is listed like any other and carries the tag `archived`.
+ * - Of an item that comes in, no field with content is lost without a word: it is imported, or the item
+ *   says so (`passkey_skipped`; `fields_unread` with the labels in `unreadFields`, for an attachment or a
+ *   kind of value this reader does not know). Only a pointer to another item or field is passed over.
  * - An SSH key is an ordinary item with the fields `private_key`, `public_key` and `fingerprint`; a
  *   payment card is one with `number`, `expiry`, `cvv` and `holder`.
  * - A secret's name is not sealed. It comes from the item's title; only when the title has no Latin
@@ -70,6 +73,7 @@ export type ImportSkipReason =
 export type ImportItemWarning =
   | 'passkey_skipped'
   | 'fields_truncated'
+  | 'fields_unread'
   | 'totp_fallback';
 
 export type ImportParseErrorCode =
@@ -128,6 +132,11 @@ export type ParsedImportItem = {
   defaultField: string;
   fieldTypes: Record<string, 'totp'>;
   truncatedFieldCount: number;
+  /**
+   * The source's labels of fields that hold something and were not imported: an attachment, or a kind of
+   * value this reader does not know. Labels only, never the content.
+   */
+  unreadFields: string[];
   warnings: ImportItemWarning[];
 };
 
@@ -555,6 +564,7 @@ function finalizeParsedItem(params: {
   rawTags: readonly string[];
   rawFields: readonly RawFieldCandidate[];
   hasSkippedPasskey: boolean;
+  unreadFields?: readonly string[];
   batchNames: BatchNames;
 }): { item: ParsedImportItem } | { skipped: SkippedImportItem } {
   const nonEmpty = params.rawFields.filter((field) => field.value.length > 0);
@@ -617,6 +627,10 @@ function finalizeParsedItem(params: {
   if (truncatedFieldCount > 0) {
     warnings.add('fields_truncated');
   }
+  const unreadFields = [...(params.unreadFields ?? [])];
+  if (unreadFields.length > 0) {
+    warnings.add('fields_unread');
+  }
 
   const firstAddress = nonEmpty.find((candidate) => candidate.coreField && candidate.rawKey === 'url');
   const suggestedName = suggestBatchSecretName(
@@ -642,6 +656,7 @@ function finalizeParsedItem(params: {
       defaultField,
       fieldTypes,
       truncatedFieldCount,
+      unreadFields,
       warnings: [...warnings],
     },
   };
@@ -707,9 +722,29 @@ function resolveOnePasswordCategory(rawCategory: string): CategoryResolution {
   }
 }
 
-function extractOnePasswordSectionFieldValue(
-  rawValue: unknown,
-): { kind: 'value'; value: string; explicitTotp?: boolean } | { kind: 'passkey' } | { kind: 'skip' } {
+type OnePasswordFieldValue =
+  /** `also` is a second value the same field carries: the provider of an email address. */
+  | { kind: 'value'; value: string; explicitTotp?: boolean; also?: { label: string; value: string } }
+  | { kind: 'passkey' }
+  /** Nothing in it, or a pointer to another item. */
+  | { kind: 'skip' }
+  /** It holds something this reader cannot take: an attachment, or a kind of value it does not know. */
+  | { kind: 'unread' };
+
+/** Whether an unknown value object holds anything at all, however deep. */
+function holdsContent(value: unknown): boolean {
+  if (value == null || value === '') return false;
+  if (Array.isArray(value)) return value.some(holdsContent);
+  if (isRecord(value)) return Object.values(value).some(holdsContent);
+  return true;
+}
+
+/**
+ * The value of a section field. A 1PUX field's value is an object with one key that says its kind
+ * (`string`, `concealed`, `totp`, `email`, `monthYear`, `address`, ...). Every kind is either read here,
+ * or reported as `unread`: none is dropped silently.
+ */
+function extractOnePasswordSectionFieldValue(rawValue: unknown): OnePasswordFieldValue {
   if (typeof rawValue === 'string') {
     return rawValue.length > 0 ? { kind: 'value', value: rawValue } : { kind: 'skip' };
   }
@@ -718,8 +753,13 @@ function extractOnePasswordSectionFieldValue(
   if ('passkey' in rawValue && rawValue.passkey != null) {
     return { kind: 'passkey' };
   }
-  if ('file' in rawValue || 'reference' in rawValue) {
+  // A reference points at another item; it is no value of this one.
+  if ('reference' in rawValue) {
     return { kind: 'skip' };
+  }
+  // An attachment lies in the archive's `files` folder, which is never opened.
+  if ('file' in rawValue) {
+    return holdsContent(rawValue.file) ? { kind: 'unread' } : { kind: 'skip' };
   }
 
   if (typeof rawValue.totp === 'string' && rawValue.totp.length > 0) {
@@ -734,6 +774,18 @@ function extractOnePasswordSectionFieldValue(
     }
   }
 
+  // An email field's value is an object: the address, and the provider it belongs to.
+  if (isRecord(rawValue.email)) {
+    const address = asNonEmptyString(rawValue.email.email_address);
+    const provider = asNonEmptyString(rawValue.email.provider);
+    if (address) {
+      return { kind: 'value', value: address, ...(provider ? { also: { label: 'provider', value: provider } } : {}) };
+    }
+    if (provider) return { kind: 'value', value: provider };
+    return holdsContent(rawValue.email) ? { kind: 'unread' } : { kind: 'skip' };
+  }
+
+  // Seconds since 1970, kept as the export has them: which day that is depends on a time zone it does not name.
   if (typeof rawValue.date === 'number' && Number.isFinite(rawValue.date)) {
     return { kind: 'value', value: String(rawValue.date) };
   }
@@ -742,15 +794,23 @@ function extractOnePasswordSectionFieldValue(
   }
 
   if (isRecord(rawValue.address)) {
-    const parts = ['street', 'city', 'state', 'zip', 'country']
-      .map((part) => asTrimmedString(rawValue.address && isRecord(rawValue.address) ? rawValue.address[part] : ''))
-      .filter(Boolean);
+    const address = rawValue.address;
+    const parts = ['street', 'city', 'state', 'zip', 'country'].map((part) => asTrimmedString(address[part])).filter(Boolean);
     if (parts.length > 0) {
       return { kind: 'value', value: parts.join(', ') };
     }
+    return holdsContent(address) ? { kind: 'unread' } : { kind: 'skip' };
   }
 
-  return { kind: 'skip' };
+  // A kind this reader does not know by name. One plain value is kept as it stands; anything else that
+  // holds something is reported, so that it is not lost without a word.
+  const filled = Object.values(rawValue).filter(holdsContent);
+  if (filled.length === 0) return { kind: 'skip' };
+  const [only] = filled;
+  if (filled.length === 1 && (typeof only === 'string' || typeof only === 'number' || typeof only === 'boolean')) {
+    return { kind: 'value', value: String(only) };
+  }
+  return { kind: 'unread' };
 }
 
 function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
@@ -804,6 +864,7 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
         }
 
         const rawFields: RawFieldCandidate[] = [];
+        const unreadFields: string[] = [];
         let hasPassword = false;
         let hasSkippedPasskey = false;
 
@@ -872,15 +933,19 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
                 }));
                 continue;
               }
+              const rawTitle = asTrimmedString(secField.title);
+              const rawId = asTrimmedString(secField.id);
               const extracted = extractOnePasswordSectionFieldValue(secField.value);
               if (extracted.kind === 'passkey') {
                 hasSkippedPasskey = true;
                 continue;
               }
+              if (extracted.kind === 'unread') {
+                unreadFields.push(rawTitle || rawId || 'field');
+                continue;
+              }
               if (extracted.kind === 'skip') continue;
 
-              const rawTitle = asTrimmedString(secField.title);
-              const rawId = asTrimmedString(secField.id);
               const titleLower = rawTitle.toLowerCase();
               const idLower = rawId.toLowerCase();
               const cardFieldName =
@@ -909,6 +974,10 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
                 value: extracted.value,
                 explicitTotp: extracted.explicitTotp,
               });
+              if (extracted.also) {
+                const alsoLabel = `${rawTitle || rawId || rawKey} ${extracted.also.label}`;
+                rawFields.push({ rawKey: alsoLabel, sourceLabel: alsoLabel, value: extracted.also.value });
+              }
             }
           }
         }
@@ -927,6 +996,7 @@ function parseOnePassword1puxJson(text: string): ParsedPasswordManagerImport {
           rawTags,
           rawFields: categoryResolution.category === 'payment_card' ? orderCardFields(rawFields) : rawFields,
           hasSkippedPasskey,
+          unreadFields,
           batchNames,
         });
 
@@ -1038,6 +1108,7 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
     }
 
     const rawFields: RawFieldCandidate[] = [];
+    const unreadFields: string[] = [];
     let hasSkippedPasskey = false;
 
     if (typeNum === 1 && isRecord(rawItem.login)) {
@@ -1111,10 +1182,14 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
         // another field and has no value of its own; any other kind that carries a value is kept.
         if (customField.type === 3) continue;
         const rawValue = customField.value;
-        if (typeof rawValue !== 'string' && typeof rawValue !== 'number' && typeof rawValue !== 'boolean') continue;
+        const label = asTrimmedString(customField.name) || 'field';
+        if (typeof rawValue !== 'string' && typeof rawValue !== 'number' && typeof rawValue !== 'boolean') {
+          // Not a value Bitwarden writes; if it holds something, the item says that it was not imported.
+          if (holdsContent(rawValue)) unreadFields.push(label);
+          continue;
+        }
         const value = String(rawValue);
         if (!value) continue;
-        const label = asTrimmedString(customField.name) || 'field';
         rawFields.push({ rawKey: label, sourceLabel: label, value });
       }
     }
@@ -1142,6 +1217,7 @@ function parseBitwardenJson(text: string): ParsedPasswordManagerImport {
       rawTags,
       rawFields,
       hasSkippedPasskey,
+      unreadFields,
       batchNames,
     });
 
