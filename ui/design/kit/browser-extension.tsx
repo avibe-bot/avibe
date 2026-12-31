@@ -168,7 +168,7 @@ export function BrowserKeyChangePopup({ expanded }: { expanded: boolean }) {
 export function BrowserWaitsPopup() {
   const { t } = useTranslation();
   return <Popup>
-    <Title sub={t('browserExtensionPopup.noInstanceHelp')}>{t('browserExtensionPopup.noInstance')}</Title>
+    <Title>{t('browserExtensionPopup.noInstance')}</Title>
     <div className="flex flex-col gap-2">
       <div className="text-2xs font-medium uppercase tracking-wide text-muted">{t('browserExtensionPopup.instances')}</div>
       <div className="overflow-hidden rounded-xl border border-edge bg-surface">
