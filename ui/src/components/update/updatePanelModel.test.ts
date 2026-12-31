@@ -3,7 +3,8 @@ import type { VersionInfo } from '../../context/ApiContext';
 import type { DesktopUpdateState } from '../../lib/desktopShell';
 import { modelFromDesktopRelay, modelFromDesktopState, modelFromRuntime, programLayerCompareUrl, withProgramLayer } from './updatePanelModel';
 import type { ProgramLayerStatus } from './types';
-import { activeSelfUpdateBlock, selfUpdateBlockFromUpgradeResult } from './versions';
+import { activeSelfUpdateBlock, relayAppOfferState, selfUpdateBlockFromUpgradeResult } from './versions';
+import type { DesktopRemoteUpdatePhase, DesktopRemoteUpdateRequest, UpdateControlRequest } from './types';
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
 import windowsPipFixture from './__fixtures__/windows_pip_self_update.json';
 
@@ -629,6 +630,135 @@ describe('program layers (withProgramLayer)', () => {
     expect(layerNewer.latest).toBe('3.3.0rc11.post7305');
     expect(layerNewer.status?.kind).toBe('available');
     expect(layerNewer.programOffer).toEqual(ready);
+  });
+});
+
+describe('relayAppOfferState parity with modelFromDesktopRelay', () => {
+  const CHECKED_AT = '2026-11-13T07:00:00Z';
+  const OLDER = '2026-11-13T06:00:00Z';
+  const MIDDLE = '2026-11-13T07:30:00Z';
+  const NEWER = '2026-11-13T08:00:00Z';
+
+  const INSTALLING_KINDS = new Set([
+    'requesting',
+    'awaiting-host',
+    'downloading',
+    'installing',
+    'restarting',
+    'verifying',
+    'database-migrating',
+  ]);
+
+  function assertParity(info: VersionInfo, view: {
+    requesting: boolean;
+    error: string | null;
+    timedOut: boolean;
+    disconnected: boolean;
+    installTimedOut?: boolean;
+    migrating?: boolean;
+  }) {
+    const model = modelFromDesktopRelay(info, view);
+    const offer = relayAppOfferState(info, view);
+    const kind = model.status?.kind;
+    const expected = kind && INSTALLING_KINDS.has(kind)
+      ? { appInstallActive: true, appUpdateFailed: false, appAvailableVersion: null }
+      : kind === 'update-failed'
+        ? { appInstallActive: false, appUpdateFailed: true, appAvailableVersion: null }
+        : kind === 'available'
+          ? { appInstallActive: false, appUpdateFailed: false, appAvailableVersion: model.latest }
+          : { appInstallActive: false, appUpdateFailed: false, appAvailableVersion: null };
+    expect(offer, JSON.stringify({ info, view, status: model.status })).toEqual(expected);
+  }
+
+  it('matches modelFromDesktopRelay across all combinations of offer, phase, install, remote_request, control_request, and view flags', () => {
+    const offers: Array<Pick<VersionInfo, 'has_update' | 'latest'>> = [
+      { has_update: false, latest: null },
+      { has_update: true, latest: '3.2.8' },
+      { has_update: true, latest: '3.2.6' },
+    ];
+    const phases: Array<VersionInfo['phase']> = [null, 'current', 'available', 'disabled', 'error', 'checking'];
+    const installs: Array<VersionInfo['install']> = [
+      null,
+      { phase: 'installing', target: '3.2.8', started_at: MIDDLE },
+      { phase: 'restarting', target: '3.2.8', started_at: MIDDLE },
+    ];
+    const allRemotePhases: DesktopRemoteUpdatePhase[] = [
+      'requested', 'acknowledged', 'checking', 'awaiting_host', 'downloading',
+      'installing', 'restarting', 'completed', 'failed', 'declined', 'expired',
+    ];
+    const remoteRequests: Array<DesktopRemoteUpdateRequest | null> = [
+      null,
+      ...allRemotePhases.flatMap((phase) => [
+        { request_id: 'r1', target: phase === 'completed' ? '3.2.6' : '3.2.8', phase, progress: phase === 'downloading' ? 50 : null, error_code: phase === 'failed' ? 'install_failed' : null, updated_at: OLDER },
+        { request_id: 'r1', target: phase === 'completed' ? '3.2.6' : '3.2.8', phase, progress: phase === 'downloading' ? 50 : null, error_code: phase === 'failed' ? 'install_failed' : null, updated_at: MIDDLE },
+      ]),
+      // Unsettled completed receipt (target does not match current).
+      { request_id: 'r1', target: '3.2.8', phase: 'completed', progress: null, error_code: null, updated_at: MIDDLE },
+    ];
+    const controlActions: Array<UpdateControlRequest['action']> = ['check', 'prereleases', 'auto_update'];
+    const controlPhases: Array<UpdateControlRequest['phase']> = ['checking', 'completed', 'failed', 'expired'];
+    const controlErrors: Array<string | null> = [null, 'update_in_progress', 'desktop_shell_unavailable', 'request_failed'];
+    const controlRequests: Array<UpdateControlRequest | null> = [
+      null,
+      ...controlActions.flatMap((action) => controlPhases.flatMap((phase) => (
+        phase === 'failed' || phase === 'expired'
+          ? controlErrors.flatMap((error_code) => [
+            { request_id: 'c1', action, enabled: action === 'check' ? null : true, phase, error_code, updated_at: OLDER },
+            { request_id: 'c1', action, enabled: action === 'check' ? null : true, phase, error_code, updated_at: NEWER },
+          ])
+          : [
+            { request_id: 'c1', action, enabled: action === 'check' ? null : true, phase, error_code: null, updated_at: OLDER },
+            { request_id: 'c1', action, enabled: action === 'check' ? null : true, phase, error_code: null, updated_at: NEWER },
+          ]
+      ))),
+    ];
+    const views = [
+      { requesting: false, error: null, timedOut: false, disconnected: false, installTimedOut: false, migrating: false },
+      { requesting: true, error: null, timedOut: false, disconnected: false, installTimedOut: false, migrating: false },
+      { requesting: false, error: 'update_in_progress', timedOut: false, disconnected: false, installTimedOut: false, migrating: false },
+      { requesting: false, error: null, timedOut: true, disconnected: false, installTimedOut: false, migrating: false },
+      { requesting: false, error: null, timedOut: false, disconnected: true, installTimedOut: false, migrating: false },
+      { requesting: false, error: null, timedOut: false, disconnected: false, installTimedOut: true, migrating: false },
+      { requesting: false, error: null, timedOut: false, disconnected: false, installTimedOut: false, migrating: true },
+      { requesting: false, error: 'request_failed', timedOut: true, disconnected: true, installTimedOut: true, migrating: false },
+    ];
+
+    let checked = 0;
+    // Sweep 1: all offers × phases × installs × all 11 remote_request phases (older/newer/unsettled) × all view flags.
+    for (const offer of offers) {
+      for (const phase of phases) {
+        for (const install of installs) {
+          for (const remote_request of remoteRequests) {
+            for (const v of views) {
+              assertParity(relay({ ...offer, phase, install, remote_request, checked_at: CHECKED_AT }), v);
+              checked += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // Sweep 2: all control_request actions/phases/errors/timestamps × representative remote_requests × offers × phases × views.
+    const repRemotes: Array<DesktopRemoteUpdateRequest | null> = [
+      null,
+      { request_id: 'r1', target: '3.2.8', phase: 'downloading', progress: 40, error_code: null, updated_at: MIDDLE },
+      { request_id: 'r1', target: '3.2.6', phase: 'completed', progress: null, error_code: null, updated_at: MIDDLE },
+      { request_id: 'r1', target: '3.2.8', phase: 'failed', progress: null, error_code: 'install_failed', updated_at: MIDDLE },
+      { request_id: 'r1', target: '3.2.8', phase: 'checking', progress: null, error_code: null, updated_at: MIDDLE },
+    ];
+    for (const control_request of controlRequests) {
+      for (const remote_request of repRemotes) {
+        for (const offer of offers) {
+          for (const phase of phases) {
+            for (const v of [views[0], views[1], views[2], views[4], views[6]]) {
+              assertParity(relay({ ...offer, phase, remote_request, control_request, checked_at: CHECKED_AT }), v);
+              checked += 1;
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(20_000);
   });
 });
 

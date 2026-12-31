@@ -159,7 +159,8 @@ export function isProgramLayerOffered({
 }
 
 /** Summarizes the desktop-relay app-update state so VersionBadge makes the exact same offer decision
- *  as `modelFromDesktopRelay` without eagerly importing `updatePanelModel.ts` on the first screen. */
+ *  as `modelFromDesktopRelay` without eagerly importing `updatePanelModel.ts` on the first screen.
+ *  The parity table test in `updatePanelModel.test.ts` holds this helper in lockstep with `modelFromDesktopRelay`. */
 export function relayAppOfferState(
   info: UpdateSnapshot,
   view: {

@@ -209,7 +209,8 @@ function remoteStatus(info: VersionInfo, view: RemoteRequestView): UpdatePanelSt
   return null;
 }
 
-/** A desktop-managed host as its Runtime relays it: the same result its desktop app shows. */
+/** A desktop-managed host as its Runtime relays it: the same result its desktop app shows.
+ *  The parity table test in `updatePanelModel.test.ts` holds this mapping in lockstep with `relayAppOfferState` in `versions.ts`. */
 export function modelFromDesktopRelay(
   info: VersionInfo,
   view: RemoteRequestView,
