@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 from unittest.mock import Mock
 
@@ -13,6 +14,7 @@ from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import agent_sessions, messages
 from storage.settings_service import upsert_scope
+from tests.test_folder_monitor import start as start_monitor, until
 from vibe import remote_access
 from vibe.authorization import AuthorizationContext, context_from_session_payload
 
@@ -899,6 +901,41 @@ def test_folder_alert_all_stale_uses_backoff_not_sent(workspace_push):
         conn.execute(remote_device_push_links.delete())
     assert web_push_notifications.push_folder_alert('folder', lambda: True) is None
     assert not workspace_push.sent
+
+
+@pytest.mark.asyncio
+async def test_silent_folder_warns_the_owner_while_the_mac_is_still_waiting(
+    workspace_push, start_monitor, tmp_path, monkeypatch,
+):
+    """A confirmed outage must reach the phone transport before the disk answers."""
+    from types import SimpleNamespace
+    from core import folder_health, folder_monitor
+
+    project = tmp_path / 'project'
+    project.mkdir()
+    mac = SimpleNamespace(platform='darwin', executable=folder_monitor.sys.executable)
+    monkeypatch.setattr(folder_monitor, 'sys', mac)
+    monkeypatch.setattr(folder_health, 'sys', mac)
+    killed = asyncio.Event()
+    child = SimpleNamespace(communicate=asyncio.Event().wait, kill=killed.set, returncode=None)
+
+    async def launch(*args, **kwargs):
+        return child
+
+    monkeypatch.setattr(folder_monitor.asyncio, 'create_subprocess_exec', launch)
+    async with start_monitor(project) as monitor:
+        await asyncio.wait_for(killed.wait(), 5)
+        await until(lambda: monitor.snapshot)
+        assert not workspace_push.sent
+        since = monitor.snapshot[0]['since']
+        monkeypatch.setattr(folder_monitor, 'time', SimpleNamespace(time=lambda: since + 11))
+        monitor.wake.set()
+        await until(lambda: str(project) in monitor.alerted)
+        [delivery] = workspace_push.sent
+        assert delivery['subscription']['user_key'] == 'remote:alice'
+        body = delivery['payload']['body']
+        assert 'project' in body and "Check your Mac's screen: macOS may be waiting for an answer." in body
+        assert folder_health.folder_silence(project).reason == 'hang' and child.returncode is None
 
 
 def test_folder_alert_goes_only_to_the_live_owner(workspace_push, monkeypatch):

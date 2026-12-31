@@ -146,7 +146,7 @@ describe('a mail thread, open', () => {
     expect(document.querySelector('[data-thread-act="notjunkall"]')).not.toBeNull();
     cleanup();
     render(view(strange([letter(false, zhou)], { ...junk, reason: 'blocked' }), { onNotJunk: nothing }));
-    expect(status()).toBe('你拉黑的');
+    expect(status()).toBe('已拉黑');
     expect(document.querySelector('[data-thread-act="notjunk"]')?.textContent).toBe('交给Vibey');
     expect(document.querySelector('[data-thread-act="notjunkall"]')).toBeNull();
     cleanup();

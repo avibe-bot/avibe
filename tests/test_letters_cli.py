@@ -967,8 +967,8 @@ def test_who_add_and_remove_wire_table(monkeypatch, capsys, argv, op, expected_a
 def test_who_help_hides_add_and_remove_without_open_mailbox(monkeypatch, capsys):
     import json
 
-    assert cli._CLI_COMMAND_FLOORS[("who", "add")] == "owner"
-    assert cli._CLI_COMMAND_FLOORS[("who", "remove")] == "owner"
+    assert cli._CLI_COMMAND_FLOORS[("who", "add")] == "member"
+    assert cli._CLI_COMMAND_FLOORS[("who", "remove")] == "member"
     parser = cli.build_parser()
     who_parser = next(a.choices["who"] for a in parser._actions if isinstance(a.choices, dict) and "who" in a.choices)
     who_sub = next(a for a in who_parser._actions if isinstance(a, cli.argparse._SubParsersAction))
@@ -1392,10 +1392,22 @@ def test_caller_has_mailbox_requires_direct_owner_and_non_org_and_fails_closed(h
     monkeypatch.setattr(remote_access_authorization_service, "binding_is_ready_for_pairing", lambda **kw: True)
     assert caller_has_mailbox(direct_owner_env) is True
 
-    # Member, viewer, delegated owner, wrong instance, and Task/remote without provenance: refused.
+    # Personal Member with subject is allowed; viewer, delegated owner, no-subject member,
+    # public_instance, wrong instance, organization, and Task/remote without provenance: refused.
+    assert caller_has_mailbox({
+        "AVIBE_SESSION_ID": "ses_alice",
+        "AVIBE_CALLER_REMOTE": "1",
+        "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps({
+            **direct_owner,
+            "vibe_instance_role": "member",
+            "vibe_instance_access_source": "email",
+        }),
+    }) is True
     for bad_env in (
         {"AVIBE_SESSION_ID": "ses_alice", "AVIBE_CALLER_REMOTE": "1",
-         "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps({**direct_owner, "vibe_instance_role": "member"})},
+         "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps({**direct_owner, "vibe_instance_role": "member", "sub": ""})},
+        {"AVIBE_SESSION_ID": "ses_alice", "AVIBE_CALLER_REMOTE": "1",
+         "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps({**direct_owner, "vibe_instance_role": "member", "vibe_instance_access_source": "public_instance"})},
         {"AVIBE_SESSION_ID": "ses_alice", "AVIBE_CALLER_REMOTE": "1",
          "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps({**direct_owner, "vibe_instance_role": "viewer"})},
         {"AVIBE_SESSION_ID": "ses_alice", "AVIBE_CALLER_REMOTE": "1",
@@ -1409,9 +1421,11 @@ def test_caller_has_mailbox_requires_direct_owner_and_non_org_and_fails_closed(h
     ):
         assert caller_has_mailbox(bad_env) is False, bad_env
 
-    # Ambient non-owner invocation authority also fails closed.
+    # Ambient remote member without subject and viewer invocation authority fail closed.
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_alice")
     with invocation_authority(AuthorizationContext(is_remote=True, instance_role="member")):
+        assert caller_has_mailbox() is False
+    with invocation_authority(AuthorizationContext(is_remote=True, instance_role="viewer", subject="viewer-1")):
         assert caller_has_mailbox() is False
 
     # Organization instance fails closed even for local caller.

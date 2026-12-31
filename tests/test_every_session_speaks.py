@@ -18,11 +18,11 @@ from tests.two_rooms import begin, hear, step
 
 
 @pytest.fixture
-def chat(talk, tmp_path):  # noqa: F811
+def chat(talk, tmp_project_folder):  # noqa: F811
     """An ordinary Session of a Project, and the switch that lets it speak."""
     engine, owner, wakes = talk
     with engine.begin() as conn:
-        project = projects_service.create_project(conn, str(tmp_path), 'Work')
+        project = projects_service.create_project(conn, str(tmp_project_folder), 'Work')
     made = owner('POST', '/api/sessions', payload={'agent_backend': 'vibey', 'project_id': project['id']})
     assert made.status_code in (200, 201), made.text
     sid = made.get_json()['id']
@@ -45,17 +45,6 @@ def _react(engine, sid, ref):
 
     return room_reaction(SimpleNamespace(emoji='👍', ref=ref),
                          SimpleNamespace(caller_env={'AVIBE_SESSION_ID': sid}, stores=SimpleNamespace(session_engine=engine)))
-
-
-def test_on_windows_only_a_partner_speaks_until_it_is_switched_on(chat, monkeypatch):
-    """Nobody has seen yet what the PowerShell of each program makes of a Chinese answer that is piped to the command."""
-    engine, _, _, sid = chat[:4]
-    monkeypatch.setattr(turn_speech, '_ONLY_WHERE_ASKED', True)
-    with engine.begin() as conn:
-        conn.exec_driver_sql("DELETE FROM state_meta WHERE key=?", (turn_speech._EVERY_SESSION,))
-        assert not turn_speech.speaks(conn, sid) and turn_speech.speaks(conn, 'ses_main')
-        turn_speech.set_every_session(conn, True)
-        assert turn_speech.speaks(conn, sid)
 
 
 @pytest.mark.asyncio
@@ -664,12 +653,13 @@ async def test_what_it_said_is_its_own_to_change_whatever_agent_it_has(chat, age
 
 
 @pytest.mark.asyncio
-async def test_what_is_only_shown_as_code_does_not_hold_a_message_and_a_real_picture_does(chat, tmp_path):
+async def test_what_is_only_shown_as_code_does_not_hold_a_message_and_a_real_picture_does(chat, tmp_project_folder):
     from tests.test_room_revisions import _call
 
     engine, owner, wakes, sid = chat
-    (tmp_path / 'a.txt').write_text('a')
-    link = f'[a]({(tmp_path / "a.txt").as_uri()})'
+    path = tmp_project_folder / 'a.txt'
+    path.write_text('a')
+    link = f'[a]({path.as_uri()})'
     send(owner, sid, 'How do you send a file?')
     tid = await begin(engine, wakes[-1])
     _, example = await step(engine, tid, 'a', address=sid, words=f'Write `{link}` and it is there', person=sid)

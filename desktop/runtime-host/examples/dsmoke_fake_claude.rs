@@ -40,11 +40,7 @@ fn expected_agent_reply(turn_seq: u64, prompt: &str) -> String {
 }
 
 /// As a real Claude speaks: with `vibe send`, from its own shell. What is left for the final message is an empty closing slip.
-/// On Windows an ordinary chat still answers in its final message (``storage/turn_speech.py``).
 fn say(state_dir: &Path, words: &str) -> String {
-    if cfg!(windows) {
-        return words.to_owned();
-    }
     let vibe: Vec<String> = std::env::var("AVIBE_FAKE_CLAUDE_VIBE")
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())

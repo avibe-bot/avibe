@@ -320,6 +320,22 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
         false
     }
 
+    /// Private forward-update preflight. Older launchers do not implement it.
+    fn managed_restart_drain(
+        &self,
+        _args: &[&str],
+        _home: &Path,
+    ) -> (
+        crate::update_drain::DrainOutcome,
+        Option<crate::update_drain::ControllerReceipt>,
+    ) {
+        (crate::update_drain::DrainOutcome::Unsupported, None)
+    }
+
+    fn update_drain_runtime_paths(&self) -> Option<(&Path, &Path)> {
+        None
+    }
+
     /// Stops the Runtime whose identity is `runtime_id`, and nothing else.
     fn stop(&self, _runtime_id: &str) -> CliOutcome {
         CliOutcome::Unrunnable
@@ -867,6 +883,50 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
 
     fn wants_runtime_replaced(&self) -> bool {
         self.wants_runtime_replaced.load(Ordering::SeqCst)
+    }
+
+    fn managed_restart_drain(
+        &self,
+        args: &[&str],
+        home: &Path,
+    ) -> (
+        crate::update_drain::DrainOutcome,
+        Option<crate::update_drain::ControllerReceipt>,
+    ) {
+        let mut command = lifecycle_command(&self.command, &["__desktop-update-drain"], None);
+        command.args(args);
+        command.env(AVIBE_HOME_ENV, home);
+        let operation = args[0];
+        // The Controller caps grace at 30 seconds. Leave enough time for cold
+        // Python and the private HTTP timeout to finish; never stop here.
+        let result = crate::update_drain::run_receipt_helper(
+            &mut command,
+            if operation == "prepare" {
+                Duration::from_secs(38)
+            } else {
+                Duration::from_secs(4)
+            },
+        );
+        self.log.record(
+            "update.drain",
+            &[
+                ("operation", operation.into()),
+                (
+                    "outcome",
+                    if result.0 == crate::update_drain::DrainOutcome::Prepared {
+                        "confirmed".into()
+                    } else {
+                        format!("not confirmed ({:?})", result.0)
+                    },
+                ),
+            ],
+        );
+        result
+    }
+
+    fn update_drain_runtime_paths(&self) -> Option<(&Path, &Path)> {
+        let pointer = self.pointer.as_ref()?;
+        Some((&pointer.python, &pointer.runtime_root))
     }
 
     fn stop(&self, runtime_id: &str) -> CliOutcome {
@@ -2285,6 +2345,9 @@ fn spawn_detached_with_receipt(
     }
     if hand_over {
         command.arg(HAND_OVER_ARG);
+        if let Some(cut_context) = crate::update_drain::successor_cut_context() {
+            command.env(crate::update_drain::HANDOFF_ENV, cut_context);
+        }
     }
     command.spawn()
 }
@@ -2388,6 +2451,7 @@ fn lifecycle_command(runtime: &RuntimeCommand, args: &[&str], inherited_path: Op
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .env_remove(crate::update_drain::HANDOFF_ENV)
         .env(DESKTOP_SHELL_ENV, "1");
 
     #[cfg(unix)]
@@ -3391,6 +3455,46 @@ mod tests {
 
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_drain_uses_the_frozen_launcher_and_explicit_owned_home() {
+        let dir = scratch_dir("update-drain");
+        let recording = dir.join("argv");
+        let executable = write_fake_runtime(
+            &dir,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" \"home=$AVIBE_HOME\" \"shell=$AVIBE_DESKTOP_SHELL\" > \"{}\"\nprintf '%s\\n' '{{\"instance\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"owner_pid\":101,\"owner_start_token\":\"30.0\"}}'\n",
+                recording.display()
+            ),
+        );
+        let resolved = identified(executable);
+        assert_eq!(
+            resolved.managed_restart_drain(&["prepare", "token", "owned", "holder"], &dir),
+            (
+                crate::update_drain::DrainOutcome::Prepared,
+                Some(crate::update_drain::ControllerReceipt {
+                    instance: "a".repeat(32),
+                    owner_pid: 101,
+                    owner_start_token: "30.0".to_owned(),
+                })
+            )
+        );
+        let recorded = std::fs::read_to_string(&recording).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "__desktop-update-drain",
+                "prepare",
+                "token",
+                "owned",
+                "holder",
+                &format!("home={}", dir.display()),
+                "shell=1"
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

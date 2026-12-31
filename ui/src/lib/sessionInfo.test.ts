@@ -20,6 +20,13 @@ describe('canCreateLocalProject', () => {
 });
 
 describe('normalizeSessionInfo', () => {
+  it('keeps what the server says about whose Avibe it is, and says nothing where it does not', () => {
+    const session = { remote: true, authenticated: true, email: 'guest@example.com', instance_role: 'owner', capabilities: {} };
+    expect(normalizeSessionInfo({ ...session, owns_instance: false })).toMatchObject({ owns_instance: false });
+    expect(normalizeSessionInfo({ ...session, owns_instance: true })).toMatchObject({ owns_instance: true });
+    expect(normalizeSessionInfo(session)).not.toHaveProperty('owns_instance');
+  });
+
   it('preserves legacy authenticated remote sessions as owners', () => {
     expect(
       normalizeSessionInfo({

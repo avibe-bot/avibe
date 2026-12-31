@@ -9,7 +9,9 @@ import {
   parseFriendsRefusal,
   parseLetterFriendProposal,
 } from '@/components/workbench/letters/friendsApi';
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import i18n from '@/i18n';
+import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { AddFriendDialog } from './AddFriendDialog';
 import { ProposedContact } from './ContactQuestions';
@@ -65,6 +67,23 @@ describe('a name that went to somebody else', () => {
     expect(formatFriendsRefusal(parseFriendsRefusal(409, { error: 'confirm', key_changed_on: '2026-12-26' }), i18n.getFixedT('zh')))
       .not.toContain('harbor');
     expect(parseFriendsRefusal(409, { error: 'confirm' })).toEqual({ error: 'unknown' });
+  });
+
+  it.each([
+    [true, '这是你的另一台 Avibe。'],
+    [false, '这是所有者的另一台 Avibe。'],
+  ])('distinguishes own other Avibe copy for owner vs manager (owner=%s)', async (isOwner, expected) => {
+    const found = parseFriendFindResult({ result: 'found', avibe: 'studio2', same_owner: true })!;
+    const capabilities = { ...OWNER_INSTANCE_CAPABILITIES, is_instance_owner: isOwner, can_manage_instance: true };
+    render(
+      <InstanceAuthorizationContext.Provider value={{ capabilities } as never}>
+        <MemoryRouter>
+          <AddFriendDialog open onOpenChange={() => {}} onFindFriend={async () => ({ ok: true, data: found })} onAddFriend={vi.fn()} />
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'main@studio2' } });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(expected), { timeout: 3000 });
   });
 
   it('is asked too before somebody a partner proposes comes in', async () => {

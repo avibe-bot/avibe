@@ -398,6 +398,7 @@ def test_the_engine_of_the_avibe_before_serves_until_the_new_one_is_here(tmp_pat
     owner, supervisor, away = _updated_without_a_net(tmp_path, monkeypatch)
     owner.recover()
     assert owner.ensure_running() and supervisor.running["asset_release_tag"] == OLD_ENGINE
+    assert owner.older_engine_serves
     owner.restart_running()  # A changed setting restarts it as itself.
     assert supervisor.running["asset_release_tag"] == OLD_ENGINE and owner.package_transition_required()
     with pytest.raises(JournalError):
@@ -407,12 +408,30 @@ def test_the_engine_of_the_avibe_before_serves_until_the_new_one_is_here(tmp_pat
     _the_net_is_back(away)
     owner.activate(owner.stage_package_baseline(), reason="package")
     assert supervisor.running["asset_release_tag"] == NEW_ENGINE
-    assert owner.predecessor is None and not owner.package_transition_required()
+    assert owner.predecessor is None and not owner.package_transition_required() and not owner.older_engine_serves
     supervisor.running = None
     owner.recover()
     assert owner.predecessor is None
     owner.ensure_running()
     assert supervisor.running["asset_release_tag"] == NEW_ENGINE
+
+
+def test_the_way_back_after_a_withdrawal_is_an_older_engine_too(tmp_path, monkeypatch):
+    """It is not the engine of the Avibe before, and lacks the same things."""
+    from tests.engine_channel_support import release_entry, signed, tombstone
+
+    owner, supervisor, _baseline = owner_fixture(tmp_path, monkeypatch)
+    owner.ensure_running()
+    back, signer, manifest, _envelope = signed_candidate(owner, tmp_path)
+    withdrawn = signed(signer, sequence=2, releases=[release_entry(manifest)], revoked=[tombstone(OLD_ENGINE, back.asset_release_tag)])
+    owner.channel._fetch = lambda: withdrawn
+    assert owner.channel.refresh().state == "accepted"
+    packaged = fixture_manifest(tmp_path / "packaged", version="v8.0.70")
+    monkeypatch.setattr(owner.manager, "bundled_manifest_bytes", lambda: packaged)
+    assert not owner.is_older("model-hub-engine-v8.0.70-2") and not owner.is_older("model-hub-engine-v8.0.71-1")
+    owner.activate(back, reason="withdrawal")
+    assert supervisor.running["asset_release_tag"] == back.asset_release_tag
+    assert owner.predecessor is None and owner.older_engine_serves
 
 
 def test_a_second_start_without_a_net_and_the_way_back_find_the_same_engine(tmp_path, monkeypatch):

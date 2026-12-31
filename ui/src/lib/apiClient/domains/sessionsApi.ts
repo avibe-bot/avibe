@@ -550,7 +550,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       sessionId: string,
       messageId: string,
       options?: { quiet?: boolean; recall?: boolean },
-    ): Promise<{ removed: boolean; taken?: boolean }> => {
+    ): Promise<{ removed: boolean }> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}${options?.recall ? '?recall=1' : ''}`;
       if (!options?.quiet) return deleteJson(path);
       const { res, payloadJson } = await requestJson<{ removed: boolean }>(path, { method: 'DELETE' }, path, { handleError: false });

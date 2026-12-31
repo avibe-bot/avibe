@@ -206,6 +206,9 @@ export function AccountApp() {
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [completedSignIn, setCompletedSignIn] = useState<number | null>(null);
+  // Only a sign-in in this document whose persistence actually failed with `credentials_unavailable`
+  // earns the "signed in, not remembered" message (scoped to its generation).
+  const [signInNotSaved, setSignInNotSaved] = useState<number | null>(null);
   const [localUpgrade, setLocalUpgrade] = useState<'running' | 'failed' | undefined>();
   // When the last action was one sent to the selected instance's updater: the time of that click.
   const [instanceAction, setInstanceAction] = useState<number | null>(null);
@@ -310,6 +313,7 @@ export function AccountApp() {
     if (retry) retryRequest.current = { ticket, generation };
     const finalization = action.type === 'finish_totp_enrollment' ? { generation } : null;
     if (finalization) recoveryProtection.current = finalization;
+    const prevEnrollmentError = state?.enrollment.error_code ?? null;
     const selectedId = action.type === 'select_instance' ? action.instance_id
       : retry ? state?.instance_switch?.instance_id
       : action.type === 'decide_consent' && action.approve ? state?.consent?.instance_id : null;
@@ -328,6 +332,10 @@ export function AccountApp() {
             ? null
             : { id: selectedId, generation: reply.state.generation, error: reply.error.code });
         }
+        if (action.type === 'finish_totp_enrollment' && reply?.error.code === 'credentials_unavailable'
+          && reply.state.account.status === 'signed_in') {
+          setSignInNotSaved(reply.state.generation);
+        }
         if (action.type === 'finish_totp_enrollment' && reply?.error.code === 'stale_generation'
           && reply.state.account.status === 'second_factor_required' && reply.state.account.gate === 'enroll') {
           setEnrollNotice({ generation: reply.state.generation });
@@ -340,6 +348,11 @@ export function AccountApp() {
       } else if (action.type === 'finish_totp_enrollment' && reply.result?.type === 'totp_enrolled') {
         recoveryProtection.current = reply.result.recoveryCodes?.length ? { generation: reply.state.generation } : null;
         setMaterial({ generation: reply.state.generation, result: reply.result });
+        if (reply.state.account.status === 'signed_in') {
+          const persistFailed = reply.state.enrollment.error_code === 'credentials_unavailable'
+            && prevEnrollmentError !== 'credentials_unavailable';
+          setSignInNotSaved(persistFailed ? reply.state.generation : null);
+        }
         if (!reply.result.recoveryCodes?.length && reply.state.account.status === 'signed_in') {
           setCompletedSignIn(reply.state.generation);
         }
@@ -353,7 +366,7 @@ export function AccountApp() {
         setBusy(false);
       }
     }
-  }, [send, state?.generation, state?.consent?.instance_id, state?.instance_switch?.instance_id]);
+  }, [send, state?.generation, state?.enrollment.error_code, state?.consent?.instance_id, state?.instance_switch?.instance_id]);
   const leave = useCallback(async (type: 'cancel' | 'return_home' | 'return_local' | 'sign_out', recoveryAcknowledged = false) => {
     // Only the saved-codes action acknowledges; native invalidation remains independent.
     if ((recoveryProtection.current || claimCodesShown.current) && !recoveryAcknowledged) return null;
@@ -363,6 +376,7 @@ export function AccountApp() {
     epoch.current += 1;
     recoveryProtection.current = null;
     setCompletedSignIn(null);
+    setSignInNotSaved(null);
     setSignOutRetryable(null);
     if (type !== 'return_local') setReturningLocal(false);
     setEnrollNotice(null);
@@ -378,8 +392,13 @@ export function AccountApp() {
     const reply = await send(action);
     if (['verify_otp', 'sign_in_password', 'sign_in_with_provider', 'sign_in_with_passkey',
       'verify_second_factor', 'verify_passkey'].includes(action.type)
-      && reply && 'ok' in reply && reply.ok && reply.state.account.status === 'signed_in') {
-      setCompletedSignIn(reply.state.generation);
+      && reply && 'ok' in reply && reply.state.account.status === 'signed_in') {
+      if (reply.ok) {
+        setSignInNotSaved(null);
+        setCompletedSignIn(reply.state.generation);
+      } else if (reply.error.code === 'credentials_unavailable') {
+        setSignInNotSaved(reply.state.generation);
+      }
     }
     return reply;
   }, [send]);
@@ -531,7 +550,22 @@ export function AccountApp() {
     // Upgraded: native cleared runtime_too_old with the state it answered with; the row is as usual.
     setLocalUpgrade(answer === 'upgraded' ? undefined : 'failed');
   };
-  const explainError = (error: string) => t(error === 'bridge_unavailable' || error === 'bridge_incompatible' ? 'desktopAccount.errors.bridge' : error === 'instance_upgrade_required' ? 'desktopAccount.errors.upgrade' : error === 'invalid_credentials' ? 'desktopAccount.errors.credentials' : error === 'rate_limited' ? 'desktopAccount.errors.rateLimit' : error === 'invalid_otp' || error === 'invalid_code' ? 'desktopAccount.errors.code' : 'desktopAccount.errors.request');
+  const thisSignInNotSaved = signInNotSaved !== null && signInNotSaved === state?.generation && state.account.status === 'signed_in';
+  const explainError = (error: string, context: 'page' | 'switch' | 'forget' = 'page') => {
+    if (error === 'credentials_unavailable') {
+      if (context === 'switch') return t('desktopAccount.errors.credentialsSwitchNotSaved');
+      if (context === 'page') {
+        if (view === 'sign-out') {
+          return t(state?.account.status === 'signed_in'
+            ? 'desktopAccount.errors.credentialsSwitchNotSaved'
+            : 'desktopAccount.errors.credentialsNotCleared');
+        }
+        if (thisSignInNotSaved) return t('desktopAccount.errors.credentialsNotSaved');
+        if (state && state.account.status !== 'signed_in') return t('desktopAccount.errors.credentialsSignInBlocked');
+      }
+    }
+    return t(error === 'bridge_unavailable' || error === 'bridge_incompatible' ? 'desktopAccount.errors.bridge' : error === 'instance_upgrade_required' ? 'desktopAccount.errors.upgrade' : error === 'new_device_waits' ? 'desktopAccount.errors.newDevice' : error === 'invalid_credentials' ? 'desktopAccount.errors.credentials' : error === 'rate_limited' ? 'desktopAccount.errors.rateLimit' : error === 'invalid_otp' || error === 'invalid_code' ? 'desktopAccount.errors.code' : 'desktopAccount.errors.request');
+  };
   // An install the instance refused or failed is told by its section (the shell's receipt says `failed`). Any
   // other failed action there, a check or a switch, has no such place, and keeps this page's notice.
   // A refusal that leaves no receipt (the shell busy, a selection under way, the offer changed) keeps it too.
@@ -539,7 +573,19 @@ export function AccountApp() {
   const toldBySection = instanceAction !== null && instanceRequest?.action === 'install' && instanceRequest.phase === 'failed'
     && Date.parse(instanceRequest.updated_at) >= instanceAction - 1000;
   // The update views, the popup included, are not where an enrollment failure is told.
-  const displayedError = (toldBySection || (error && LOCAL_UPGRADE_CODES.has(error)) ? null : error) ?? (popover || view === 'updates' || view === 'setup-complete' ? null : state?.enrollment.error_code);
+  // Native keeps `enrollment.error_code` across later actions until escape/sign-out: a stale
+  // `credentials_unavailable` from startup restore or an instance switch must not appear on the
+  // Account page as if the current sign-in failed to save.
+  const activeError = toldBySection || (error && LOCAL_UPGRADE_CODES.has(error)) ? null : error;
+  const rawEnrollmentError = popover || view === 'updates' || view === 'setup-complete' ? null : state?.enrollment.error_code ?? null;
+  const enrollmentError = rawEnrollmentError === 'credentials_unavailable' && view !== 'sign-out' && !state?.consent && !thisSignInNotSaved
+    ? null
+    : rawEnrollmentError;
+  const rawDisplayedError = activeError ?? enrollmentError;
+  const displayedError = rawDisplayedError === 'credentials_unavailable' && view !== 'sign-out' && !state?.consent
+    && state?.account.status === 'signed_in' && !thisSignInNotSaved
+    ? null
+    : rawDisplayedError;
   const errorMessage = displayedError ? explainError(displayedError) : null;
   const enrollResetMessage = enrollNotice?.generation === state?.generation ? t('desktopAccount.errors.enrollReset') : null;
   const activeSelection = selection?.generation === state?.generation ? selection : null;
@@ -551,13 +597,13 @@ export function AccountApp() {
   const thisComputer = (state?.local.runtime_too_old && !state.local.instance_id) || localUpgrade ? { line: <LocalTooOldLine phase={localUpgrade} onUpgrade={() => void upgradeLocal()} /> } : null;
   const switcher = state && <InstanceSwitcherView state={state} localInstanceId={state.local.instance_id ?? null} thisComputer={thisComputer}
     busy={busy} pendingId={returningLocal ? 'local' : nativeSwitch ? pendingRemote ?? null : failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
-    failure={activeSelection?.error && !nativeSwitch ? { instanceId: activeSelection.id, message: explainError(activeSelection.error) } : null}
-    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' ? explainError(nativeSwitch.error_code) : null}
+    failure={activeSelection?.error && !nativeSwitch ? { instanceId: activeSelection.id, message: explainError(activeSelection.error, activeSelection.id === 'local' ? 'page' : 'switch') } : null}
+    switchError={nativeSwitch?.error_code === 'instance_upgrade_required' || nativeSwitch?.error_code === 'new_device_waits' || nativeSwitch?.error_code === 'credentials_unavailable' ? explainError(nativeSwitch.error_code, 'switch') : null}
     onRetrySwitch={() => void act({ type: 'retry_instance_switch' })}
     returningLocal={returningLocal}
     onSignOut={signOut} onAdd={() => setView('add')} onSelect={(instance_id) => void act({ type: 'select_instance', instance_id })}
     onLocal={returnLocal} onCancel={() => void leave('cancel')} onRefresh={() => void act({ type: 'refresh_instances' })}
-    onConsent={(approve) => void act({ type: 'decide_consent', approve })} consentError={state.consent ? errorMessage : null} />;
+    onConsent={(approve) => void act({ type: 'decide_consent', approve })} consentError={state.consent && rawDisplayedError ? explainError(rawDisplayedError, 'switch') : null} />;
   const failure = errorMessage && (popover || view === 'updates' || view === 'setup-complete'
     ? <Notice warning>{errorMessage}</Notice>
     : <p role="alert" className="mt-4 text-sm leading-6 text-destructive-ink">{errorMessage}</p>);
@@ -583,7 +629,7 @@ export function AccountApp() {
         onCodeChange={setCode}
         onVerify={() => void act({ type: 'finish_totp_enrollment', code })}
         onEnroll={() => void act({ type: 'begin_totp_enrollment' })} onLocal={() => { if (inClaim) exitClaim(); else void leave('return_local'); }} exitLabel={inClaim ? t('common.cancel') : undefined} />} />
-      {forgetFailure?.generation === state.generation && <p role="alert" className="mx-auto mt-4 w-full max-w-md text-sm leading-6 text-destructive-ink">{explainError(forgetFailure.code)}</p>}</>;
+      {forgetFailure?.generation === state.generation && <p role="alert" className="mx-auto mt-4 w-full max-w-md text-sm leading-6 text-destructive-ink">{explainError(forgetFailure.code, 'forget')}</p>}</>;
   let content: ReactNode;
   let centerLogin = false;
   if (!state) {

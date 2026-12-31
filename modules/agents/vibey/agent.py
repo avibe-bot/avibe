@@ -1610,7 +1610,7 @@ class VibeyAgent(BaseAgent):
             session_id, turn_id = run.session_id, run.turn_id
             with self._engine.connect() as conn:  # Nearly always it was told: no Turn takes the writer's lock for that.
                 words = closing_slip.words_left(conn, session_id, said, slip=run.slip)
-                gone = (bool(words) or run.slip) and closing_slip.lost(conn, turn_id, len(words))[0]  # Also behind a bare slip: he waits.
+                gone = (bool(words) or run.slip) and closing_slip.to_be_asked(conn, turn_id, len(words))[0]  # Also behind a bare slip: he waits.
                 plans, unread = closing_slip.waits_of(conn, session_id, turn_id, said) if run.slip else ({}, False)
             if not (gone or plans or unread):
                 return None

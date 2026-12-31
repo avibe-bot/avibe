@@ -632,7 +632,7 @@ vibe doctor
 - 检查 runtime home 迁移状态
 - 检查 runtime 进程、安装来源和重启元数据状态
 - 稳定 `vibe` 启动器选中了不同的已安装版本时报失败并列出每个路径和版本；正在运行的服务比最近一次激活的安装更旧时给出警告
-- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js
+- 通过统一依赖诊断组检查 askill、avault、Git Runtime、Model Hub 引擎（CPA）、Show Runtime、tmux 和 Node.js（在受支持的 `x64`/`arm64` macOS、Windows 及 `glibc >= 2.28` Linux 平台上使用默认打包 Show 清单时，仅在首次使用 Show Page 或显式 `vibe runtime prepare` 时私有下载 Node.js 22.24.0 到 `runtime/node` 仅供 Show 使用，不改 `PATH`，无需 `npm`，不含 Ubuntu 18.04、CentOS 7 和 `musl`；详见 [SHOW_PAGES.md](SHOW_PAGES.md#managed-nodejs-runtime) 与 [Node.js LICENSE](https://github.com/nodejs/node/blob/v22.24.0/LICENSE)）
 - `vibe doctor --deep` 会在不下载正文的情况下探测缺失依赖的地址
 - 托管下载会对临时 HTTP、DNS、超时和连接故障执行有界退避重试
 
@@ -677,6 +677,12 @@ vibe remote stop
 
 ```bash
 vibe remote rebind
+```
+
+确认一台在等的新设备，在运行 Avibe 的电脑的终端里手动运行：
+
+```bash
+vibe remote allow
 ```
 
 ### `vibe screenshot`
