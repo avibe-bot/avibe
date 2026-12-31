@@ -214,7 +214,7 @@ async function typeAndSend(page: Page, text: string): Promise<void> {
   await expect(ed).toBeVisible({ timeout: 20_000 });
   await ed.click();
   await page.keyboard.type(text);
-  const sendBtn = page.getByRole('button', { name: /^(发送|Send)$/ }).locator('visible=true').last();
+  const sendBtn = page.getByRole('button', { name: /^(发送|排队发送|Send|Queue message|Queue)$/ }).locator('visible=true').last();
   await expect(sendBtn, 'Send button must be visible and enabled after typing').toBeEnabled({ timeout: 8_000 });
   // Wait for POST /api/sessions/*/messages to finish so pendingRef clears before any immediate next typeAndSend!
   const postDone = page.waitForResponse(
@@ -692,18 +692,17 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
             items.push({ where: 'transcript', tag: row.tagName, cls: String(row.className).slice(0, 60), snip: txt.slice(0, 80) });
           }
         }
-        // 2. Pending / kept voice cards & queue rows outside main [data-message-id]
-        const cards = Array.from(document.querySelectorAll('[data-voice-take-card], [data-pending-voice-take], [data-queue-row="true"], [role="dialog"], [role="region"], article, li, div'));
+        // 2. Pending / kept voice cards & queue rows outside main [data-message-id] (count each distinct card/dialog/row unit ONCE)
+        const cards = Array.from(document.querySelectorAll('[role="dialog"], [data-voice-take-card], [data-pending-voice-take], [data-queue-row="true"]'));
         const countedEls: Element[] = [];
         for (const el of cards) {
           if (el.closest('main [data-message-id]') || el.querySelector('[data-message-id]')) continue;
           if (!isVis(el)) continue;
           const txt = el.textContent || '';
           if (!txt.includes(tok) || /P2_(?:PARTNER_)?REPLY::/.test(txt)) continue;
-          const hasMatchingChild = Array.from(el.children).some((ch) => isVis(ch) && (ch.textContent || '').includes(tok));
-          if (!hasMatchingChild && !countedEls.some((prev) => prev.contains(el) || el.contains(prev))) {
+          if (!countedEls.some((prev) => prev.contains(el) || el.contains(prev))) {
             countedEls.push(el);
-            items.push({ where: 'outside', tag: el.tagName, cls: String(el.className).slice(0, 60), snip: txt.slice(0, 80) });
+            items.push({ where: 'card_or_queue', tag: el.tagName, cls: String(el.className).slice(0, 60), snip: txt.slice(0, 80) });
           }
         }
         return { count: items.length, items };
