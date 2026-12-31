@@ -265,7 +265,7 @@ def a_person_wrote(conn: Connection, turn: str) -> bool:
     of a chat app, also merged behind another input. Whom an answer is owed is another question (``core.closing_slip``)."""
     return any(_person_row(*row) for each in work_of(conn, turn) for row in conn.exec_driver_sql(
         "SELECT m.author, m.author_name, coalesce(m.metadata_json, '{}') FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
-        "WHERE d.turn_id = ? AND +d.state = 'accepted'", (each,)))
+        "WHERE d.turn_id = ? AND +d.state = 'accepted'", (each,)).all())
 
 
 def _input_parents(did, history, spec, facts, *, carried=True):
