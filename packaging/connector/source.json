@@ -1,0 +1,7 @@
+{
+  "version": "2026.10.3-avibe.1",
+  "upstream_version": "2026.10.3",
+  "upstream_ref": "de6376c5af4a67cbc65258682e5a01781827643d",
+  "upstream_tree": "9abfeaf1da3a8fa672dd924ee2a26ebe0b6bce2f",
+  "go_version": "1.27.3"
+}

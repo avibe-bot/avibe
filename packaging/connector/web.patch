@@ -1,0 +1,681 @@
+diff --git a/connection/connection.go b/connection/connection.go
+index 24ae9b54c4758ae49ecb3618834d79d4883d86d4..106a2df0ad7fc7ce4f8686959b4abd9051a962a9 100644
+--- a/connection/connection.go
++++ b/connection/connection.go
+@@ -1,3 +1,4 @@
++// Modified by Avibe for the web connector.
+ package connection
+ 
+ import (
+@@ -50,6 +51,7 @@ type TunnelConnection interface {
+ }
+ 
+ type Orchestrator interface {
++	UpdateEnvelope(io.Reader) *pogs.UpdateConfigurationResponse
+ 	UpdateConfig(version int32, config []byte) *pogs.UpdateConfigurationResponse
+ 	GetConfigJSON() ([]byte, error)
+ 	GetOriginProxy() (OriginProxy, error)
+diff --git a/connection/control.go b/connection/control.go
+index a9f4f2a200defd5396fad411622733dce2b811f4..5ad2838abca086dbb4804ff94519b0a1da0486b2 100644
+--- a/connection/control.go
++++ b/connection/control.go
+@@ -1,3 +1,4 @@
++// Modified by Avibe for the web connector.
+ package connection
+ 
+ import (
+@@ -8,7 +9,6 @@ import (
+ 
+ 	"github.com/pkg/errors"
+ 
+-	"github.com/cloudflare/cloudflared/management"
+ 	"github.com/cloudflare/cloudflared/tunnelrpc"
+ 	"github.com/cloudflare/cloudflared/tunnelrpc/pogs"
+ )
+@@ -105,19 +105,6 @@ func (c *controlStream) ServeControlStream(
+ 	c.observer.sendConnectedEvent(c.connIndex, c.protocol, registrationDetails.Location, c.edgeAddress)
+ 	c.connectedFuse.Connected()
+ 
+-	// if conn index is 0 and tunnel is not remotely managed, then send local ingress rules configuration
+-	if c.connIndex == 0 && !registrationDetails.TunnelIsRemotelyManaged {
+-		if tunnelConfig, err := tunnelConfigGetter.GetConfigJSON(); err == nil {
+-			if err := registrationClient.SendLocalConfiguration(ctx, tunnelConfig); err != nil {
+-				c.observer.metrics.localConfigMetrics.pushesErrors.Inc()
+-				c.observer.log.Err(err).Msg("unable to send local configuration")
+-			}
+-			c.observer.metrics.localConfigMetrics.pushes.Inc()
+-		} else {
+-			c.observer.log.Err(err).Msg("failed to obtain current configuration")
+-		}
+-	}
+-
+ 	return c.waitForUnregister(ctx, registrationClient)
+ }
+ 
+@@ -139,7 +126,6 @@ func (c *controlStream) waitForUnregister(ctx context.Context, registrationClien
+ 		return errors.Wrap(err, "Error shutting down control stream")
+ 	}
+ 	c.observer.log.Info().
+-		Int(management.EventTypeKey, int(management.Cloudflared)).
+ 		Uint8(LogFieldConnIndex, c.connIndex).
+ 		IPAddr(LogFieldIPAddress, c.edgeAddress).
+ 		Msg("Unregistered tunnel connection")
+diff --git a/connection/http2.go b/connection/http2.go
+index c7e14c67625bf9dd4e67ddb88268c1393b15332a..f66d97e0e1c121e3e7dea954dd215e83cb3e46bd 100644
+--- a/connection/http2.go
++++ b/connection/http2.go
+@@ -1,3 +1,4 @@
++// Modified by Avibe for the web connector.
+ package connection
+ 
+ import (
+@@ -128,8 +129,7 @@ func (c *HTTP2Connection) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 
+ 	case TypeWebsocket, TypeHTTP:
+ 		stripWebsocketUpgradeHeader(r)
+-		// Check for tracing on request
+-		tr := tracing.NewTracedHTTPRequest(r, c.connIndex, c.log)
++		tr := &tracing.TracedHTTPRequest{Request: r, ConnIndex: c.connIndex}
+ 		if err := originProxy.ProxyHTTP(respWriter, tr, connType == TypeWebsocket); err != nil {
+ 			requestErr = fmt.Errorf("Failed to proxy HTTP: %w", err)
+ 		}
+@@ -155,7 +155,7 @@ func (c *HTTP2Connection) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	if requestErr != nil {
+-		c.log.Error().Err(requestErr).Msg("failed to serve incoming request")
++		c.log.Debug().Msg("request not completed")
+ 
+ 		// WriteErrorResponse will return false if status was already written. we need to abort handler.
+ 		if !respWriter.WriteErrorResponse(requestErr) {
+@@ -172,11 +172,7 @@ type ConfigurationUpdateBody struct {
+ }
+ 
+ func (c *HTTP2Connection) handleConfigurationUpdate(respWriter *http2RespWriter, r *http.Request) error {
+-	var configBody ConfigurationUpdateBody
+-	if err := json.NewDecoder(r.Body).Decode(&configBody); err != nil {
+-		return err
+-	}
+-	resp := c.orchestrator.UpdateConfig(configBody.Version, configBody.Config)
++	resp := c.orchestrator.UpdateEnvelope(r.Body)
+ 	bdy, err := json.Marshal(resp)
+ 	if err != nil {
+ 		return err
+diff --git a/connection/observer.go b/connection/observer.go
+index eab712e3ec719a91a7d0cb9cce69b3e4e15c93a2..767edc219f149d3e60908d8793aaea695f2cb041 100644
+--- a/connection/observer.go
++++ b/connection/observer.go
+@@ -1,3 +1,4 @@
++// Modified by Avibe for the web connector.
+ package connection
+ 
+ import (
+@@ -6,8 +7,6 @@ import (
+ 
+ 	"github.com/google/uuid"
+ 	"github.com/rs/zerolog"
+-
+-	"github.com/cloudflare/cloudflared/management"
+ )
+ 
+ const (
+@@ -46,7 +45,6 @@ func (o *Observer) RegisterSink(sink EventSink) {
+ 
+ func (o *Observer) logConnecting(connIndex uint8, address net.IP, protocol Protocol) {
+ 	o.log.Debug().
+-		Int(management.EventTypeKey, int(management.Cloudflared)).
+ 		Uint8(LogFieldConnIndex, connIndex).
+ 		IPAddr(LogFieldIPAddress, address).
+ 		Str(LogFieldProtocol, protocol.String()).
+@@ -55,7 +53,6 @@ func (o *Observer) logConnecting(connIndex uint8, address net.IP, protocol Proto
+ 
+ func (o *Observer) logConnected(connectionID uuid.UUID, connIndex uint8, location string, address net.IP, protocol Protocol) {
+ 	o.log.Info().
+-		Int(management.EventTypeKey, int(management.Cloudflared)).
+ 		Str(LogFieldConnectionID, connectionID.String()).
+ 		Uint8(LogFieldConnIndex, connIndex).
+ 		Str(LogFieldLocation, location).
+diff --git a/connection/quic_connection.go b/connection/quic_connection.go
+index b0a0ac2158bcb50396ce5659f663902484c1e09b..27f9bd78d9883425c7bf34b33cf6725b49152b34 100644
+--- a/connection/quic_connection.go
++++ b/connection/quic_connection.go
+@@ -1,3 +1,4 @@
++// Modified by Avibe for the web connector.
+ package connection
+ 
+ import (
+@@ -207,7 +208,7 @@ func (q *quicConnection) handleDataStream(ctx context.Context, stream *rpcquic.R
+ 	}
+ 
+ 	if err, connectResponseSent := q.dispatchRequest(ctx, stream, request); err != nil {
+-		q.logger.Err(err).Str("type", request.Type.String()).Str("dest", request.Dest).Msg("Request failed")
++		q.logger.Debug().Msg("request not completed")
+ 
+ 		// if the connectResponse was already sent and we had an error, we need to propagate it up, so that the stream is
+ 		// closed with an RST_STREAM frame
+@@ -406,8 +407,7 @@ func buildHTTPRequest(
+ 	}
+ 	stripWebsocketUpgradeHeader(req)
+ 
+-	// Check for tracing on request
+-	tracedReq := tracing.NewTracedHTTPRequest(req, connIndex, log)
++	tracedReq := &tracing.TracedHTTPRequest{Request: req, ConnIndex: connIndex}
+ 	return tracedReq, err
+ }
+ 
+diff --git a/connection/quic_datagram_v2.go b/connection/quic_datagram_v2.go
+index 37b829a1ebe0e2afbb9fda6712d405df52289b4c..9421ab8e902693797e77543f1e8802a576e97771 100644
+--- a/connection/quic_datagram_v2.go
++++ b/connection/quic_datagram_v2.go
+@@ -1,3 +1,6 @@
++// Modified by Avibe for the web connector.
++//go:build !avibe
++
+ package connection
+ 
+ import (
+@@ -18,7 +21,7 @@ import (
+ 
+ 	"github.com/cloudflare/cloudflared/datagramsession"
+ 	"github.com/cloudflare/cloudflared/ingress"
+-	"github.com/cloudflare/cloudflared/management"
++
+ 	"github.com/cloudflare/cloudflared/packet"
+ 	cfdquic "github.com/cloudflare/cloudflared/quic"
+ 	"github.com/cloudflare/cloudflared/tracing"
+diff --git a/connection/quic_datagram_v3.go b/connection/quic_datagram_v3.go
+index 8bda4f8f4f42924b808fc17d675d1dc4f0cd4c5d..6ad044137364f2847141921f5085e29630084de2 100644
+--- a/connection/quic_datagram_v3.go
++++ b/connection/quic_datagram_v3.go
+@@ -1,3 +1,6 @@
++// Modified by Avibe for the web connector.
++//go:build !avibe
++
+ package connection
+ 
+ import (
+@@ -10,7 +13,7 @@ import (
+ 	"github.com/rs/zerolog"
+ 
+ 	"github.com/cloudflare/cloudflared/ingress"
+-	"github.com/cloudflare/cloudflared/management"
++
+ 	cfdquic "github.com/cloudflare/cloudflared/quic"
+ 	v3 "github.com/cloudflare/cloudflared/quic/v3"
+ 	"github.com/cloudflare/cloudflared/tunnelrpc/pogs"
+diff --git a/edgediscovery/allregions/discovery.go b/edgediscovery/allregions/discovery.go
+index 52699229b0c6c340f5bdd6522d9c5a5728292c09..32af91586e81541197b3e614962a11be24b01901 100644
+--- a/edgediscovery/allregions/discovery.go
++++ b/edgediscovery/allregions/discovery.go
+@@ -1,16 +1,13 @@
++// Modified by Avibe for the web connector.
+ package allregions
+ 
+ import (
+-	"context"
+-	"crypto/tls"
+ 	"fmt"
+ 	"net"
+-	"time"
++	"strings"
+ 
+ 	"github.com/pkg/errors"
+ 	"github.com/rs/zerolog"
+-
+-	"github.com/cloudflare/cloudflared/management"
+ )
+ 
+ const (
+@@ -19,12 +16,6 @@ const (
+ 	srvProto   = "tcp"
+ 	srvName    = "argotunnel.com"
+ 
+-	// Used to fallback to DoT when we can't use the default resolver to
+-	// discover HA origintunneld servers (GitHub issue #75).
+-	dotServerName = "cloudflare-dns.com"
+-	dotServerAddr = "1.1.1.1:853"
+-	dotTimeout    = 15 * time.Second
+-
+ 	logFieldAddress = "address"
+ )
+ 
+@@ -83,54 +74,17 @@ type EdgeAddr struct {
+ 	IPVersion EdgeIPVersion
+ }
+ 
+-// If the call to net.LookupSRV fails, try to fall back to DoT from Cloudflare directly.
+-//
+-// Note: Instead of DoT, we could also have used DoH. Either of these:
+-//   - directly via the JSON API (https://1.1.1.1/dns-query?ct=application/dns-json&name=_origintunneld._tcp.argotunnel.com&type=srv)
+-//   - indirectly via `tunneldns.NewUpstreamHTTPS()`
+-//
+-// But both of these cases miss out on a key feature from the stdlib:
+-//
+-//	"The returned records are sorted by priority and randomized by weight within a priority."
+-//	(https://golang.org/pkg/net/#Resolver.LookupSRV)
+-//
+-// Does this matter? I don't know. It may someday. Let's use DoT so we don't need to worry about it.
+-// See also: Go feature request for stdlib-supported DoH: https://github.com/golang/go/issues/27552
+-var fallbackLookupSRV = lookupSRVWithDOT
+-
+-var friendlyDNSErrorLines = []string{
+-	`Please try the following things to diagnose this issue:`,
+-	`  1. ensure that argotunnel.com is returning "origintunneld" service records.`,
+-	`     Run your system's equivalent of: dig srv _origintunneld._tcp.argotunnel.com`,
+-	`  2. ensure that your DNS resolver is not returning compressed SRV records.`,
+-	`     See GitHub issue https://github.com/golang/go/issues/27546`,
+-	`     For example, you could use Cloudflare's 1.1.1.1 as your resolver:`,
+-	`     https://developers.cloudflare.com/1.1.1.1/setting-up-1.1.1.1/`,
+-}
+-
+ // EdgeDiscovery implements HA service discovery lookup.
+ func EdgeDiscovery(log *zerolog.Logger, srvService string) ([][]*EdgeAddr, error) {
+-	logger := log.With().Int(management.EventTypeKey, int(management.Cloudflared)).Logger()
++	logger := log.With().Logger()
+ 	logger.Debug().
+-		Int(management.EventTypeKey, int(management.Cloudflared)).
+ 		Str("domain", "_"+srvService+"._"+srvProto+"."+srvName).
+ 		Msg("edge discovery: looking up edge SRV record")
+ 
+ 	_, addrs, err := netLookupSRV(srvService, srvProto, srvName)
+ 	if err != nil {
+-		_, fallbackAddrs, fallbackErr := fallbackLookupSRV(srvService, srvProto, srvName)
+-		if fallbackErr != nil || len(fallbackAddrs) == 0 {
+-			// use the original DNS error `err` in messages, not `fallbackErr`
+-			logger.Err(err).Msg("edge discovery: error looking up Cloudflare edge IPs: the DNS query failed")
+-			for _, s := range friendlyDNSErrorLines {
+-				logger.Error().Msg(s)
+-			}
+-			return nil, errors.Wrapf(err, "Could not lookup srv records on _%v._%v.%v", srvService, srvProto, srvName)
+-		}
+-		// Accept the fallback results and keep going
+-		addrs = fallbackAddrs
++		return nil, err
+ 	}
+-
+ 	var resolvedAddrPerCNAME [][]*EdgeAddr
+ 	for _, addr := range addrs {
+ 		edgeAddrs, err := resolveSRV(addr)
+@@ -150,26 +104,10 @@ func EdgeDiscovery(log *zerolog.Logger, srvService string) ([][]*EdgeAddr, error
+ 	return resolvedAddrPerCNAME, nil
+ }
+ 
+-func lookupSRVWithDOT(srvService string, srvProto string, srvName string) (cname string, addrs []*net.SRV, err error) {
+-	// Inspiration: https://github.com/artyom/dot/blob/master/dot.go
+-	r := &net.Resolver{
+-		PreferGo: true,
+-		Dial: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+-			var dialer net.Dialer
+-			conn, err := dialer.DialContext(ctx, "tcp", dotServerAddr)
+-			if err != nil {
+-				return nil, err
+-			}
+-			tlsConfig := &tls.Config{ServerName: dotServerName}
+-			return tls.Client(conn, tlsConfig), nil
+-		},
+-	}
+-	ctx, cancel := context.WithTimeout(context.Background(), dotTimeout)
+-	defer cancel()
+-	return r.LookupSRV(ctx, srvService, srvProto, srvName)
+-}
+-
+ func resolveSRV(srv *net.SRV) ([]*EdgeAddr, error) {
++	if srv == nil || srv.Port != 7844 || !strings.HasSuffix(strings.ToLower(srv.Target), ".argotunnel.com.") {
++		return nil, errors.New("unexpected edge endpoint")
++	}
+ 	ips, err := netLookupIP(srv.Target)
+ 	if err != nil {
+ 		return nil, errors.Wrapf(err, "Couldn't resolve SRV record %v", srv)
+@@ -179,6 +117,9 @@ func resolveSRV(srv *net.SRV) ([]*EdgeAddr, error) {
+ 	}
+ 	addrs := make([]*EdgeAddr, len(ips))
+ 	for i, ip := range ips {
++		if !ip.IsGlobalUnicast() || ip.IsPrivate() || (ip.To4() != nil && (ip.To4()[0] == 0 || ip.To4()[0] >= 224 || (ip.To4()[0] == 100 && ip.To4()[1]&192 == 64))) {
++			return nil, errors.New("unexpected edge address")
++		}
+ 		version := V6
+ 		if ip.To4() != nil {
+ 			version = V4
+@@ -198,14 +139,14 @@ func ResolveAddrs(addrs []string, log *zerolog.Logger) (resolved []*EdgeAddr) {
+ 	for _, addr := range addrs {
+ 		tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
+ 		if err != nil {
+-			log.Error().Int(management.EventTypeKey, int(management.Cloudflared)).
++			log.Error().
+ 				Str(logFieldAddress, addr).Err(err).Msg("edge discovery: failed to resolve to TCP address")
+ 			continue
+ 		}
+ 
+ 		udpAddr, err := net.ResolveUDPAddr("udp", addr)
+ 		if err != nil {
+-			log.Error().Int(management.EventTypeKey, int(management.Cloudflared)).
++			log.Error().
+ 				Str(logFieldAddress, addr).Err(err).Msg("edge discovery: failed to resolve to UDP address")
+ 			continue
+ 		}
+diff --git a/edgediscovery/edgediscovery.go b/edgediscovery/edgediscovery.go
+index 59091bc7e94e07c1d14ddd5066be0e0785b9a71b..cd3bdc9737969a84d6dc37430a04627f3b79b8ae 100644
+--- a/edgediscovery/edgediscovery.go
++++ b/edgediscovery/edgediscovery.go
+@@ -1,3 +1,4 @@
++// Modified by Avibe for the web connector.
+ package edgediscovery
+ 
+ import (
+@@ -6,7 +7,6 @@ import (
+ 	"github.com/rs/zerolog"
+ 
+ 	"github.com/cloudflare/cloudflared/edgediscovery/allregions"
+-	"github.com/cloudflare/cloudflared/management"
+ )
+ 
+ const (
+@@ -77,7 +77,6 @@ func (ed *Edge) GetAddrForRPC() (*allregions.EdgeAddr, error) {
+ func (ed *Edge) GetAddr(connIndex int) (*allregions.EdgeAddr, error) {
+ 	log := ed.log.With().
+ 		Int(LogFieldConnIndex, connIndex).
+-		Int(management.EventTypeKey, int(management.Cloudflared)).
+ 		Logger()
+ 	ed.Lock()
+ 	defer ed.Unlock()
+@@ -102,7 +101,6 @@ func (ed *Edge) GetAddr(connIndex int) (*allregions.EdgeAddr, error) {
+ func (ed *Edge) GetDifferentAddr(connIndex int, hasConnectivityError bool) (*allregions.EdgeAddr, error) {
+ 	log := ed.log.With().
+ 		Int(LogFieldConnIndex, connIndex).
+-		Int(management.EventTypeKey, int(management.Cloudflared)).
+ 		Logger()
+ 	ed.Lock()
+ 	defer ed.Unlock()
+@@ -137,7 +135,6 @@ func (ed *Edge) GiveBack(addr *allregions.EdgeAddr, hasConnectivityError bool) b
+ 	ed.Lock()
+ 	defer ed.Unlock()
+ 	ed.log.Debug().
+-		Int(management.EventTypeKey, int(management.Cloudflared)).
+ 		IPAddr(LogFieldIPAddress, addr.UDP.IP).
+ 		Msg("edge discovery: gave back address to the pool")
+ 	return ed.regions.GiveBack(addr, hasConnectivityError)
+diff --git a/metrics/metrics.go b/metrics/metrics.go
+index abc6250497006dbf98a92fb0e58b8f38444b20c3..8f41ca56269d8a45fc91f46b6f5b98f7e6623c73 100644
+--- a/metrics/metrics.go
++++ b/metrics/metrics.go
+@@ -1,3 +1,6 @@
++// Modified by Avibe for the web connector.
++//go:build !avibe
++
+ package metrics
+ 
+ import (
+diff --git a/quic/datagram.go b/quic/datagram.go
+index 5f7dde6ecb2ef7101f4165036c25fc64428da586..021bab048e021b23a54e5e9c1281764b61257699 100644
+--- a/quic/datagram.go
++++ b/quic/datagram.go
+@@ -1,3 +1,6 @@
++// Modified by Avibe for the web connector.
++//go:build !avibe
++
+ package quic
+ 
+ import (
+diff --git a/quic/datagramv2.go b/quic/datagramv2.go
+index a19ed45cd2a58401554bba57e15cd60550a43f6e..c1068e3674077bc458c8a76f486da8d5e8b49ebb 100644
+--- a/quic/datagramv2.go
++++ b/quic/datagramv2.go
+@@ -1,3 +1,6 @@
++// Modified by Avibe for the web connector.
++//go:build !avibe
++
+ package quic
+ 
+ import (
+diff --git a/quic/param_unix.go b/quic/param_unix.go
+index 8e376925f74863b26d1aac30e163cd2724d3762e..272c5571e7d1c7a0c279d8ee5c9011b260bb990f 100644
+--- a/quic/param_unix.go
++++ b/quic/param_unix.go
+@@ -1,4 +1,5 @@
+-//go:build !windows
++// Modified by Avibe for the web connector.
++//go:build !windows && !avibe
+ 
+ package quic
+ 
+diff --git a/quic/param_windows.go b/quic/param_windows.go
+index fc12bc566fc110e64f0b1e443d5e15bd079092ec..483d64ca196ef11591e185086eb21a303d4fca80 100644
+--- a/quic/param_windows.go
++++ b/quic/param_windows.go
+@@ -1,4 +1,5 @@
+-//go:build windows
++// Modified by Avibe for the web connector.
++//go:build windows && !avibe
+ 
+ package quic
+ 
+diff --git a/supervisor/supervisor.go b/supervisor/supervisor.go
+index b2c19e79f28f507e63f73ecd20e6ac4126a52279..1f347a5e3a354f412626959a720daca66c0eabbe 100644
+--- a/supervisor/supervisor.go
++++ b/supervisor/supervisor.go
+@@ -1,3 +1,4 @@
++// Modified by Avibe for the web connector.
+ package supervisor
+ 
+ import (
+@@ -6,13 +7,10 @@ import (
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/prometheus/client_golang/prometheus"
+ 	"github.com/quic-go/quic-go"
+ 
+ 	"github.com/cloudflare/cloudflared/connection"
+ 	"github.com/cloudflare/cloudflared/edgediscovery"
+-	"github.com/cloudflare/cloudflared/orchestration"
+-	v3 "github.com/cloudflare/cloudflared/quic/v3"
+ 	"github.com/cloudflare/cloudflared/retry"
+ 	"github.com/cloudflare/cloudflared/signal"
+ 	"github.com/cloudflare/cloudflared/tunnelstate"
+@@ -29,7 +27,7 @@ const (
+ // reconnects them if they disconnect.
+ type Supervisor struct {
+ 	config                  *TunnelConfig
+-	orchestrator            *orchestration.Orchestrator
++	orchestrator            connection.Orchestrator
+ 	edgeIPs                 *edgediscovery.Edge
+ 	edgeTunnelServer        TunnelServer
+ 	tunnelErrors            chan tunnelError
+@@ -52,7 +50,7 @@ type tunnelError struct {
+ 	err   error
+ }
+ 
+-func NewSupervisor(config *TunnelConfig, orchestrator *orchestration.Orchestrator, gracefulShutdownC <-chan struct{}) (*Supervisor, error) {
++func NewSupervisor(config *TunnelConfig, orchestrator connection.Orchestrator, gracefulShutdownC <-chan struct{}) (*Supervisor, error) {
+ 	isStaticEdge := len(config.EdgeAddrs) > 0
+ 
+ 	var err error
+@@ -72,15 +70,9 @@ func NewSupervisor(config *TunnelConfig, orchestrator *orchestration.Orchestrato
+ 	edgeAddrHandler := NewIPAddrFallback(config.MaxEdgeAddrRetries)
+ 	edgeBindAddr := config.EdgeBindAddr
+ 
+-	datagramMetrics := v3.NewMetrics(prometheus.DefaultRegisterer)
+-
+-	sessionManager := v3.NewSessionManager(datagramMetrics, config.Log, config.OriginDialerService, orchestrator.GetFlowLimiter())
+-
+ 	edgeTunnelServer := EdgeTunnelServer{
+ 		config:            config,
+ 		orchestrator:      orchestrator,
+-		sessionManager:    sessionManager,
+-		datagramMetrics:   datagramMetrics,
+ 		edgeAddrs:         edgeIPs,
+ 		edgeAddrHandler:   edgeAddrHandler,
+ 		edgeBindAddr:      edgeBindAddr,
+@@ -106,17 +98,6 @@ func (s *Supervisor) Run(
+ 	ctx context.Context,
+ 	connectedSignal *signal.Signal,
+ ) error {
+-	if s.config.ICMPRouterServer != nil {
+-		go func() {
+-			if err := s.config.ICMPRouterServer.Serve(ctx); err != nil && ctx.Err() == nil {
+-				s.log.Logger().Err(err).Msg("icmp router terminated")
+-			}
+-		}()
+-	}
+-
+-	// Setup DNS Resolver refresh
+-	go s.config.OriginDNSService.StartRefreshLoop(ctx)
+-
+ 	if err := s.initialize(ctx, connectedSignal); err != nil {
+ 		if err == errEarlyShutdown {
+ 			return nil
+diff --git a/supervisor/tunnel.go b/supervisor/tunnel.go
+index 3aaf97fdb878214696e7dcc400847cee5c084e65..08d8dfb55fce9076d3ee1e81e765f7b1f443ce9b 100644
+--- a/supervisor/tunnel.go
++++ b/supervisor/tunnel.go
+@@ -1,3 +1,4 @@
++// Modified by Avibe for the web connector.
+ package supervisor
+ 
+ import (
+@@ -12,7 +13,6 @@ import (
+ 	"sync"
+ 	"time"
+ 
+-	"github.com/getsentry/sentry-go"
+ 	"github.com/quic-go/quic-go"
+ 	"github.com/rs/zerolog"
+ 
+@@ -23,12 +23,8 @@ import (
+ 	"github.com/cloudflare/cloudflared/edgediscovery"
+ 	"github.com/cloudflare/cloudflared/edgediscovery/allregions"
+ 	"github.com/cloudflare/cloudflared/features"
+-	"github.com/cloudflare/cloudflared/ingress"
+-	"github.com/cloudflare/cloudflared/ingress/origins"
+-	"github.com/cloudflare/cloudflared/management"
+-	"github.com/cloudflare/cloudflared/orchestration"
++
+ 	quicpogs "github.com/cloudflare/cloudflared/quic"
+-	v3 "github.com/cloudflare/cloudflared/quic/v3"
+ 	"github.com/cloudflare/cloudflared/retry"
+ 	"github.com/cloudflare/cloudflared/signal"
+ 	"github.com/cloudflare/cloudflared/tunnelrpc/pogs"
+@@ -63,13 +59,9 @@ type TunnelConfig struct {
+ 	// NoPrechecks disables connectivity pre-checks at startup.
+ 	NoPrechecks bool
+ 
+-	NamedTunnel         *connection.TunnelProperties
+-	ProtocolSelector    connection.ProtocolSelector
+-	EdgeTLSConfigs      map[connection.Protocol]*tls.Config
+-	ICMPRouterServer    ingress.ICMPRouterServer
+-	OriginDNSService    *origins.DNSResolverService
+-	OriginDialerService *ingress.OriginDialerService
+-
++	NamedTunnel        *connection.TunnelProperties
++	ProtocolSelector   connection.ProtocolSelector
++	EdgeTLSConfigs     map[connection.Protocol]*tls.Config
+ 	RPCTimeout         time.Duration
+ 	WriteStreamTimeout time.Duration
+ 
+@@ -92,7 +84,7 @@ func (c *TunnelConfig) connectionFeatures() features.FeatureSnapshot {
+ func StartTunnelDaemon(
+ 	ctx context.Context,
+ 	config *TunnelConfig,
+-	orchestrator *orchestration.Orchestrator,
++	orchestrator connection.Orchestrator,
+ 	connectedSignal *signal.Signal,
+ 	graceShutdownC <-chan struct{},
+ ) error {
+@@ -186,9 +178,7 @@ func (f *IpAddrFallback) ShouldGetNewAddress(connIndex uint8, err error) (needsN
+ 
+ type EdgeTunnelServer struct {
+ 	config            *TunnelConfig
+-	orchestrator      *orchestration.Orchestrator
+-	sessionManager    v3.SessionManager
+-	datagramMetrics   v3.Metrics
++	orchestrator      connection.Orchestrator
+ 	edgeAddrHandler   EdgeAddrHandler
+ 	edgeAddrs         *edgediscovery.Edge
+ 	edgeBindAddr      net.IP
+@@ -226,7 +216,6 @@ func (e *EdgeTunnelServer) Serve(ctx context.Context, connIndex uint8, protocolF
+ 	}
+ 
+ 	logger := e.config.Log.With().
+-		Int(management.EventTypeKey, int(management.Cloudflared)).
+ 		IPAddr(connection.LogFieldIPAddress, addr.UDP.IP).
+ 		Uint8(connection.LogFieldConnIndex, connIndex).
+ 		Logger()
+@@ -590,7 +579,7 @@ func (e *EdgeTunnelServer) serveQUIC(
+ 		KeepAlivePeriod:            quicpogs.MaxIdlePingPeriod,
+ 		MaxIncomingStreams:         quicpogs.MaxIncomingStreams,
+ 		MaxIncomingUniStreams:      quicpogs.MaxIncomingStreams,
+-		EnableDatagrams:            true,
++		EnableDatagrams:            false,
+ 		Tracer:                     quicpogs.NewClientTracer(connLogger.Logger(), connIndex),
+ 		DisablePathMTUDiscovery:    e.config.DisableQUICPathMTUDiscovery,
+ 		MaxConnectionReceiveWindow: e.config.QUICConnectionLevelFlowControlLimit,
+@@ -617,42 +606,16 @@ func (e *EdgeTunnelServer) serveQUIC(
+ 		}
+ 		connLogger.ConnAwareLogger().Err(err).Msgf("Failed to dial a quic connection")
+ 
+-		e.reportErrorToSentry(err, connOptions.FeatureSnapshot.PostQuantum)
+ 		return err, true
+ 	}
+ 
+-	var datagramSessionManager connection.DatagramSessionHandler
+-	if connOptions.FeatureSnapshot.DatagramVersion == features.DatagramV3 {
+-		datagramSessionManager = connection.NewDatagramV3Connection(
+-			ctx,
+-			conn,
+-			e.sessionManager,
+-			e.config.ICMPRouterServer,
+-			connIndex,
+-			e.datagramMetrics,
+-			connLogger.Logger(),
+-		)
+-	} else {
+-		datagramSessionManager = connection.NewDatagramV2Connection(
+-			ctx,
+-			conn,
+-			e.config.OriginDialerService,
+-			e.config.ICMPRouterServer,
+-			connIndex,
+-			e.config.RPCTimeout,
+-			e.config.WriteStreamTimeout,
+-			e.orchestrator.GetFlowLimiter(),
+-			connLogger.Logger(),
+-		)
+-	}
+-
+ 	// Wrap the [quic.Connection] as a TunnelConnection
+ 	tunnelConn := connection.NewTunnelConnection(
+ 		ctx,
+ 		conn,
+ 		connIndex,
+ 		e.orchestrator,
+-		datagramSessionManager,
++		webSessions{},
+ 		controlStreamHandler,
+ 		connOptions,
+ 		e.config.RPCTimeout,
+@@ -665,25 +628,6 @@ func (e *EdgeTunnelServer) serveQUIC(
+ 	return tunnelConn.Serve(ctx), false
+ }
+ 
+-// The reportErrorToSentry is an helper function that handles
+-// verifies if an error should be reported to Sentry.
+-func (e *EdgeTunnelServer) reportErrorToSentry(err error, pqMode features.PostQuantumMode) {
+-	dialErr, ok := err.(*connection.EdgeQuicDialError)
+-	if ok {
+-		// The TransportError provides an Unwrap function however
+-		// the err MAY not always be set
+-		transportErr, ok := dialErr.Cause.(*quic.TransportError)
+-		if ok &&
+-			transportErr.ErrorCode.IsCryptoError() &&
+-			pqMode == features.PostQuantumStrict {
+-			// Only report to Sentry when using strict PQ and the error
+-			// is a Crypto error reported by
+-			// an EdgeQuicDialError
+-			sentry.CaptureException(err)
+-		}
+-	}
+-}
+-
+ type connectedFuse struct {
+ 	fuse    *booleanFuse
+ 	backoff *protocolFallback
