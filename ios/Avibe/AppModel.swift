@@ -3358,6 +3358,10 @@ final class AppModel: ObservableObject {
     /// The cache as the runtime controller for `runtime` uses it: its page
     /// for this account and origin, and storing a new one while `runtime`
     /// is still the account's selected instance.
+    /// How often stored pages were removed for what they may hold
+    /// (`RuntimePageCacheAccess.epoch`).
+    private var pageCleanings = 0
+
     func runtimePageCacheAccess(for runtime: MobileRuntimeContext) -> RuntimePageCacheAccess? {
         guard let origin = WebOrigin(url: runtime.instance.url)?.serialized else {
             return nil
@@ -3391,7 +3395,8 @@ final class AppModel: ObservableObject {
             },
             remove: {
                 cache.removePage(accountID: accountID, origin: origin)
-            }
+            },
+            epoch: { [weak self] in self?.pageCleanings ?? 0 }
         )
     }
 
@@ -4682,6 +4687,88 @@ final class AppModel: ObservableObject {
         }
         return runtimeController.livePrimaryWebView
     }
+
+    /// The public name said no for an endpoint a path of `selection` had
+    /// carried to (`DirectIrohMemory.notHome`). The path is closed already.
+    /// Everything in the page's store that can hold code goes (the HTTP
+    /// caches, fetch caches, service workers), and the App's own stored copy
+    /// of the page; then the page, if it is the one shown, is loaded again
+    /// where it is, which can only go by the public name. What he wrote
+    /// stays: local storage and databases are not touched.
+    func reloadPageAfterFormerEndpoint(for selection: DirectIrohSelection) {
+        guard
+            let target = directPathController?.selectedTarget,
+            DirectIrohSelection(target) == selection,
+            target.storeIdentifier == websiteDataStore.identifier
+        else {
+            return
+        }
+        // The App's own copy of the page, which a cold start would show
+        // before any load. A capture that is under way is fenced first, so
+        // that it cannot bring back what is removed here.
+        pageCleanings += 1
+        let pages = runtimePageCacheAccess(for: target.runtime)
+        pages?.remove()
+        let store = websiteDataStore.dataStore
+        Task { @MainActor [weak self] in
+            let removal = Task { @MainActor in
+                await store.removeData(ofTypes: AppModel.codeHoldingWebsiteData, modifiedSince: .distantPast)
+            }
+            // A removal WebKit is slow to confirm does not keep him on the
+            // old page: after two seconds it is loaded anyway.
+            let early = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else {
+                    return
+                }
+                self?.reloadShownPage(of: selection)
+            }
+            await removal.value
+            early.cancel()
+            // The fence once more, and the stored copy once more: a page
+            // that was loaded while the removal was under way may have been
+            // served by what was still there. Its capture is not kept if it
+            // is under way, and removed if it was already written.
+            self?.pageCleanings += 1
+            pages?.remove()
+            // Always after the removal, also when the page was loaded
+            // meanwhile.
+            self?.reloadShownPage(of: selection)
+        }
+    }
+
+    /// Loads the shown page again if it is still that instance's, of that
+    /// account, on that store. Not by the selection's number: that advances
+    /// with every return from the background, and the page that was shown
+    /// then is still the one to load again.
+    private func reloadShownPage(of selection: DirectIrohSelection) {
+        guard
+            let target = directPathController?.selectedTarget,
+            target.storeIdentifier == websiteDataStore.identifier,
+            route.runtime == target.runtime,
+            sessionCoordinator.isCurrentRuntime(target.runtime)
+        else {
+            return
+        }
+        let shown = DirectIrohSelection(target)
+        guard
+            shown.instanceID == selection.instanceID, shown.host == selection.host,
+            shown.storeIdentifier == selection.storeIdentifier, shown.accountID == selection.accountID
+        else {
+            return
+        }
+        runtimeController?.reloadInstancePage(reason: .other)
+    }
+
+    /// The kinds of website data that can hold code or answers of the
+    /// instance's origin; never the page's own storage.
+    static let codeHoldingWebsiteData: Set<String> = [
+        WKWebsiteDataTypeDiskCache,
+        WKWebsiteDataTypeMemoryCache,
+        WKWebsiteDataTypeFetchCache,
+        WKWebsiteDataTypeOfflineWebApplicationCache,
+        WKWebsiteDataTypeServiceWorkerRegistrations,
+    ]
 
     /// Whether the shell's own reload of `runtime` (Retry) may be offered
     /// now. Synchronous and without side effects, for the view: only when
