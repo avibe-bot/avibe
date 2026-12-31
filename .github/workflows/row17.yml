@@ -311,12 +311,13 @@ jobs:
           retention-days: 3
   compaction:
     if: contains(github.event.head_commit.message, '[compact]')
-    name: A GPT turn is compacted in its middle, rehearsal, ${{ matrix.ref }}
+    name: A GPT turn is compacted in its middle, rehearsal, ${{ matrix.on }}, ${{ matrix.ref }}
     strategy:
       fail-fast: false
       matrix:
-        ref: [5ba03aa97efe879c9e1f6d1af0957931277a5917, 9c849dae8b07a0abec00f518da6ddb56dbf04347]
-    runs-on: ubuntu-latest
+        include:
+          - {on: macos-15, ref: 5ba03aa97efe879c9e1f6d1af0957931277a5917}
+    runs-on: ${{ matrix.on }}
     timeout-minutes: 40
     env:
       GH_TOKEN: ${{ github.token }}

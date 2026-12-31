@@ -122,7 +122,7 @@ async def test_compacted_in_the_middle(tmp_path, monkeypatch, engine, session, p
         vibey.models = [ModelHubBackendModelConfig(id=MODEL, context_window=size, max_output_tokens=OUTPUT, supports_tools=True)]
 
     window(400_000)
-    supervisor = EngineSupervisor(installer=manager, state_store=store, process_factory=_spawn_engine)
+    supervisor = EngineSupervisor(installer=manager, state_store=store, process_factory=subprocess.Popen if os.environ.get("TRIAL_FENCED") else _spawn_engine)
     service.adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
     await service._ensure_engine_synced()
     await service.adapter.ensure_installed()

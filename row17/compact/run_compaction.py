@@ -28,6 +28,9 @@ RELAY = "https://ai-relay.chainbot.io"
 KEY = os.environ.pop("PROBE_KEY", "")
 MOST_REQUESTS = 45  # of one run; at the limit the forwarder closes and the run is over
 MODEL = "gpt-6.3-astra"
+# On a Mac the child and everything it starts reach this computer only; the forwarder is the one way out. A fence cannot stand
+# inside another, so the scene starts the engine without its own (TRIAL_FENCED).
+FENCE = ["/usr/bin/sandbox-exec", "-p", '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(allow network-outbound (remote ip "localhost:*"))'] if sys.platform == "darwin" else []
 HOP = {"host", "authorization", "content-length", "connection", "upgrade", "transfer-encoding", "accept-encoding", "keep-alive", "te", "trailer"}
 
 
@@ -240,12 +243,12 @@ async def once(tree: Path, out: Path, live: bool, number: int) -> dict:
     report, log = out / f"run{number}.json", out / f"run{number}.log"
     keep = {k: os.environ[k] for k in ("PATH", "LANG", "TMPDIR", "VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH", "SYSTEMROOT") if k in os.environ}
     env = {**keep, "HOME": str(home), "AVIBE_HOME": str(home / ".avibe"), "PYTHONDONTWRITEBYTECODE": "1", "TRIAL_URL": f"http://127.0.0.1:{port}/v1",
-           "TRIAL_GUEST": guest, "TRIAL_MODEL": MODEL, "TRIAL_NUMBERS": json.dumps(numbers), "TRIAL_REPORT": str(report)}
+           "TRIAL_GUEST": guest, "TRIAL_MODEL": MODEL, "TRIAL_NUMBERS": json.dumps(numbers), "TRIAL_REPORT": str(report), "TRIAL_FENCED": "1" if FENCE else ""}
     assert not live or KEY not in json.dumps(env)
     report.unlink(missing_ok=True)
     try:
         with log.open("wb") as sink:
-            child = await asyncio.create_subprocess_exec(sys.executable, "-m", "pytest", "-q", "-s", "-m", "e2e_model_hub", "-p", "no:cacheprovider", f"--basetemp={home}/t",
+            child = await asyncio.create_subprocess_exec(*FENCE, sys.executable, "-m", "pytest", "-q", "-s", "-m", "e2e_model_hub", "-p", "no:cacheprovider", f"--basetemp={home}/t",
                                                          "tests/e2e/test_zz_compaction.py", cwd=tree, env=env, stdout=sink, stderr=sink, start_new_session=True)
             ends = time.monotonic() + 15 * 60
             while child.returncode is None and time.monotonic() < ends and not forwarder.stopped:
