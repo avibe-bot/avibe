@@ -98,3 +98,28 @@ def test_no_copy_leaves_nothing_behind_and_says_why(home, monkeypatch):
     with pytest.raises(daily_backup.DailyBackupError, match="not supported"):
         daily_backup.make_copy(now=NOW, source=home)
     assert list(daily_backup.daily_backup_dir().iterdir()) == []
+
+
+def test_two_that_want_the_same_copy_at_once_get_one_whole_copy(home, monkeypatch):
+    clone, inside, most = daily_backup.clone_live_database, [0], [0]
+
+    def slow(source, target):
+        inside[0] += 1
+        most[0] = max(most[0], inside[0])
+        clone(source, target)
+        inside[0] -= 1
+
+    monkeypatch.setattr(daily_backup, "clone_live_database", slow)
+    made, together = [], threading.Barrier(4)
+
+    def one(before):
+        together.wait()
+        made.append(daily_backup.make_copy(before=before, now=NOW, source=home))
+
+    threads = [threading.Thread(target=one, args=(before,)) for before in (None, None, "7301-a", None)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert (len(made), len(set(made)), most) == (4, 2, [1])
+    assert all(rows(path) for path in set(made))

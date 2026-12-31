@@ -22,10 +22,12 @@ from pathlib import Path
 
 from config import paths
 from storage.backups import _clone_file
+from storage.lock import MigrationFileLock
 
 logger = logging.getLogger(__name__)
 
 KEEP_DAYS = 7
+_LOCK_SECONDS = 60.0
 #: Clones of the last program changes, beside the daily ones.
 KEEP_CHANGES = 2
 #: A clone shares its blocks until the live file changes them, so a week of
@@ -98,9 +100,11 @@ def make_copy(*, before: str | None = None, now: datetime | None = None, source:
     target = directory / f"{name}.sqlite"
     if sys.platform == "win32":
         raise DailyBackupError("this file system cannot clone")
-    if not target.exists():
-        clone_live_database(source or paths.get_sqlite_state_path(), target)
-    prune(protect=target)
+    # The service's daily copy and a change of program can want the same one at the same moment.
+    with MigrationFileLock(directory.with_name(".daily.lock"), timeout_seconds=_LOCK_SECONDS):
+        if not target.exists():
+            clone_live_database(source or paths.get_sqlite_state_path(), target)
+        prune(protect=target)
     return target
 
 

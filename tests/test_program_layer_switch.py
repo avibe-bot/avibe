@@ -193,7 +193,7 @@ class Web:
         return SimpleNamespace(status_code=302 if self.login else 503, headers={"Location": self.login} if self.login else {})
 
 
-def outside(switch, monkeypatch, web, *, inside=None):
+def outside(switch, monkeypatch, web, *, inside=None, address="https://alex.avibe.bot/health", enabled=True):
     from config.v2_config import V2Config
     from vibe import remote_access
 
@@ -204,9 +204,9 @@ def outside(switch, monkeypatch, web, *, inside=None):
     now = [0.0]
     monkeypatch.setattr(program_layer_switch.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(program_layer_switch.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
-    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(enabled=True)))
+    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(enabled=enabled)))
     monkeypatch.setattr(V2Config, "load", classmethod(lambda cls: config))
-    monkeypatch.setattr(remote_access, "_public_health_url", lambda loaded: "https://alex.avibe.bot/health")
+    monkeypatch.setattr(remote_access, "_public_health_url", lambda loaded: address)
     monkeypatch.setattr(remote_access, "_public_probe_session", lambda: nullcontext(web))
     monkeypatch.setattr(ProgramSwitch, "_inside", lambda self: inside)
     if web.secret == "right":
@@ -221,6 +221,14 @@ def test_a_layer_that_touches_sign_in_is_kept_once_it_answers_from_outside(switc
     assert [record[0] for record in layers.records] == ["commit"]
     assert [url for url, _ in web.asked] == ["https://alex.avibe.bot/health", "https://alex.avibe.bot/auth/login?next=%2F"]
     assert all("cookie" not in {name.lower() for name in headers or {}} for _, headers in web.asked)
+
+
+def test_without_remote_access_there_is_no_outside_and_with_it_an_address_is_needed(switch, monkeypatch):
+    web = Web("right")
+    change, _, _ = outside(switch, monkeypatch, web, address=None, enabled=False)
+    assert change.ready() is None and web.asked == []
+    change, _, now = outside(switch, monkeypatch, Web("right"), address=None)
+    assert change.ready() == "not reachable from outside: there is no public address" and now[0] >= 120
 
 
 @pytest.mark.parametrize(
