@@ -66,6 +66,8 @@ type Options = {
   /** Withdraw everything seeded from the snapshot: the painted rows (if still
    *  on screen) and the chrome state. The cache no longer speaks for this page. */
   drop: (rows: ReadonlySet<WorkbenchMessage> | null) => void;
+  /** Settles once the reader is not moving the page (Transcript ``readerRestRef``). */
+  whenReaderRests: () => Promise<void> | undefined;
 };
 
 const timeOf = (iso: string | null | undefined): number => {
@@ -89,17 +91,19 @@ const seedSnapshot = (seed: ChatListSeed): ChatSnapshot => ({
   chat_message_font_size: null,
 });
 
-export function useChatSnapshot({ sessionId, paint, knownFromLists, unpaint, drop }: Options) {
+export function useChatSnapshot({ sessionId, paint, knownFromLists, unpaint, drop, whenReaderRests }: Options) {
   const paintRef = useRef(paint);
   const knownFromListsRef = useRef(knownFromLists);
   const unpaintRef = useRef(unpaint);
   const dropRef = useRef(drop);
+  const whenReaderRestsRef = useRef(whenReaderRests);
   const routeRef = useRef(sessionId);
   useLayoutEffect(() => {
     paintRef.current = paint;
     knownFromListsRef.current = knownFromLists;
     unpaintRef.current = unpaint;
     dropRef.current = drop;
+    whenReaderRestsRef.current = whenReaderRests;
     routeRef.current = sessionId;
   });
 
@@ -193,7 +197,9 @@ export function useChatSnapshot({ sessionId, paint, knownFromLists, unpaint, dro
     let cancelled = false;
     // The composer renders its voice control from the last known status, so
     // that status is in memory before the chat paints (lib/voiceAvailability).
-    const read = Promise.all([readChatSnapshot(sessionId), loadKnownVoiceStatus()]).then(([snapshot]) => {
+    const read = Promise.all([readChatSnapshot(sessionId), loadKnownVoiceStatus()]).then(async ([snapshot]) => {
+      // What takes the place of the one message on screen puts rows above it: not under a moving reader.
+      if (snapshot && partialRef.current) await whenReaderRestsRef.current();
       if (cancelled) return;
       if (!snapshot || liveRef.current || getLocalSnapshotPrincipal() !== principal) return;
       // A full window already on screen stays. One painted from the lists gives

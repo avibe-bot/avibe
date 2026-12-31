@@ -200,6 +200,7 @@ async def test_what_he_asked_in_a_chat_app_goes_to_him_alone(engine, slip, tmp_p
     if dm:
         [call] = carried.await_args_list
         assert (call.args[2]['text'], call.args[4].to_key(), call.args[5]) == ('It is 42.', room, '7')
+        assert call.kwargs == {'heard': False}  # No command waits to hear what became of a file.
     else:
         assert not carried.await_count
 
