@@ -146,10 +146,15 @@ def move(conn, *, binding: str, key: str, from_browser: str, to_browser: str, no
     row = conn.execute(select(known).where(known.c.key == key, known.c.binding == binding)).mappings().first()
     if row is None or row["browser"] != from_browser or not still_known(conn, {**row, "session_id": None}, now):
         return False
-    other = conn.scalar(select(known.c.key).where(known.c.binding == binding, known.c.subject == row["subject"],
-                                                  known.c.browser == to_browser, known.c.key != key))
+    other = conn.execute(select(known.c.key, known.c.session_id).where(
+        known.c.binding == binding, known.c.subject == row["subject"], known.c.browser == to_browser, known.c.key != key)).first()
     if other:
-        drop(conn, other)
+        from storage.device_guard import holds
+
+        if conn.scalar(select(sessions.c.session_id).where(
+                sessions.c.session_id == other.session_id, sessions.c.cookie_exp > now, sessions.c.expires_at > now)) and holds(conn, other.session_id):
+            return False  # It is signed in there already, as a device of its own.
+        drop(conn, other.key)
     conn.execute(known.update().where(known.c.key == key).values(browser=to_browser, last_seen=now))
     return True
 

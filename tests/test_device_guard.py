@@ -344,6 +344,17 @@ def test_an_address_change_locks_nobody_out(install, monkeypatch, his):  # noqa:
     assert answer(there, waiting(there)[0]["id"], True).get_json() == {"state": "yes"}
 
 
+def test_a_pass_takes_no_device_away_that_is_signed_in(install, monkeypatch, his):  # noqa: F811
+    sid = next(row["session_id"] for row in rows(remote_known_devices) if row["session_id"])
+    pass_here = ui_server._device_pass_now(ui_server._device_of_session(sid))
+    other = knock(install, monkeypatch)
+    answer(his, waiting(his)[0]["id"], True)
+    sign_in(monkeypatch, install, other)
+    before = sorted((row["key"], row["session_id"]) for row in rows(remote_known_devices))
+    other.get("/auth/login?next=/&carry=" + pass_here, base_url=ORIGIN)
+    assert sorted((row["key"], row["session_id"]) for row in rows(remote_known_devices)) == before and is_in(other) and is_in(his)
+
+
 def test_a_pass_brings_back_nobody_who_was_signed_out(install, monkeypatch, his):  # noqa: F811
     other = knock(install, monkeypatch)
     answer(his, waiting(his)[0]["id"], True)
