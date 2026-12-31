@@ -19684,7 +19684,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
     ("topic",): None,
     **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "end", "archive", "restore")},
-    ("mail", "send"): "member",
     ("mail", "log"): "member",
     ("mail", "purge"): "member",
     ("room",): None,
