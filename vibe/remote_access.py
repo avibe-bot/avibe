@@ -218,6 +218,10 @@ class BackendRequestError(Exception):
         self.payload = payload
 
 
+class _DeviceWithdrawn(BackendRequestError):
+    """Explicit withdrawal from the validated revision reader."""
+
+
 class _CompletedInvalidBackendReply(RuntimeError):
     """The pinned peer's whole response was read; its success body was not a JSON object."""
 
@@ -354,7 +358,7 @@ _USER_WAIT = object()
 
 
 @contextmanager
-def _connector_lifecycle(*, timeout: Any = _USER_WAIT):
+def _connector_lifecycle(*, timeout: Any = _USER_WAIT, required: bool = False):
     """Hold the cross-process connector lifecycle lock (L).
 
     The UI server, its monitor and recovery threads, and the ``vibe remote`` CLI
@@ -366,7 +370,7 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT):
     a user start or stop does; ``timeout=0`` is a try-lock for steps a later
     tick repeats, and record cleanups that nothing repeats wait
     ``CLEANUP_LOCK_WAIT_SECONDS``. A lock file that cannot be opened leaves
-    only the per-process locks.
+    only the per-process locks unless the caller requires the shared lock.
     """
 
     # Import lazily because storage's package initializer imports V2Config.
@@ -381,6 +385,8 @@ def _connector_lifecycle(*, timeout: Any = _USER_WAIT):
     except MigrationLockTimeout as exc:
         raise _ConnectorLifecycleBusy(str(exc)) from exc
     except OSError:
+        if required:
+            raise
         logger.warning("Tunnel connector lifecycle lock is unavailable", exc_info=True)
         yield
         return
@@ -2599,6 +2605,9 @@ def sync_authorization_revision_once(
             observe = True
             try:
                 result = read_revision(config)
+                # Break a withdrawal run even if storing the watermark fails.
+                # Only the completed update below clears a persisted rejection.
+                observation = "accepted_pending_write"
             except BackendRequestError:
                 # The validated reader raises this only for the exact device rejection.
                 raise
@@ -2632,7 +2641,7 @@ def sync_authorization_revision_once(
     except BackendRequestError as exc:
         error = exc.payload.get("error")
         if not fallback and exc.status == 401 and exc.payload == {"error": "invalid_device_secret"}:
-            observation = "rejected"
+            observation = "withdrawn" if isinstance(exc, _DeviceWithdrawn) else "rejected"
         return {
             "ok": False,
             "error": error if isinstance(error, str) and error else "authorization_revision_sync_failed",
@@ -2649,8 +2658,8 @@ def sync_authorization_revision_once(
         return {"ok": False, "error": error}
     finally:
         try:
-            if observe:
-                monitor.observe(config, observation, time.monotonic())
+            if observe and monitor.observe(config, observation, time.monotonic()):
+                _stop_withdrawn_connector(monitor.epoch)
         except Exception:
             logger.warning("Binding health observation could not be recorded")
         finally:
@@ -2734,7 +2743,7 @@ def start_authorization_revision_polling(
     def loop() -> None:
         from vibe.binding_health import RevisionMonitor
         from vibe.binding_admission import reset_in_progress
-        monitor = RevisionMonitor()
+        monitor = RevisionMonitor(interval_seconds=interval_seconds)
         retry_delay = 1
         retry_at = 0.
         while True:
@@ -5313,6 +5322,29 @@ def stop(config: V2Config | None = None) -> dict[str, Any]:
         return {"ok": False, "error": "remote_access_busy", "stopped": False}
 
 
+def _stop_withdrawn_connector(epoch: str) -> None:
+    """Recheck the observed pairing under the same lock as connector publication."""
+    from vibe import binding_health
+    from vibe.binding_admission import reset_in_progress
+
+    if (_read_pid() is None and not _state_connector('candidate') and not _state_connector('draining')
+            and _read_pid_file(_candidate_pid_path()) is None):
+        return
+    try:
+        with _connector_lifecycle(timeout=0, required=True):
+            config = V2Config.load()
+            if (runtime.database_migration_in_progress() or reset_in_progress()
+                    or not config.remote_access.vibe_cloud.enabled or binding_health.pairing_epoch(config) != epoch
+                    or binding_health.withdrawn_at_epoch(epoch) is None):
+                return
+            journal, error = _read_pending_pairing_record()
+            if error or (journal and not _issuer_replay_refused(journal)):
+                return
+            _stop_connector(config, withdrawn=True)
+    except _ConnectorLifecycleBusy:
+        return  # Retry on the next confirmed observation.
+
+
 def stop_connector() -> dict[str, Any]:
     """Stop the process for shutdown, retaining the user's request and activity."""
     try:
@@ -5322,7 +5354,8 @@ def stop_connector() -> dict[str, Any]:
         return {"ok": False, "error": "remote_access_busy", "stopped": False}
 
 
-def _stop_connector(config: V2Config | None = None) -> dict[str, Any]:
+def _stop_connector(config: V2Config | None = None, *, withdrawn: bool = False) -> dict[str, Any]:
+    reason = 'Stopped tunnel connector: device registration withdrawn' if withdrawn else None
     try:
         config = config or V2Config.load()
     except Exception:
@@ -5332,6 +5365,8 @@ def _stop_connector(config: V2Config | None = None) -> dict[str, Any]:
         for connector_name in ("candidate", "draining"):
             connector = _state_connector(connector_name) or {}
             connector_pid = connector.get("pid")
+            if withdrawn and connector_name == 'candidate' and not isinstance(connector_pid, int):
+                connector_pid = _read_pid_file(_candidate_pid_path())
             connector_state = _cloudflared_pid_state(connector_pid)
             if connector_state == "unknown":
                 result = {**status(config), "ok": False, "error": "cloudflared_process_unknown", "stopped": False}
@@ -5341,6 +5376,9 @@ def _stop_connector(config: V2Config | None = None) -> dict[str, Any]:
                 result = {**status(config), "ok": False, "error": "cloudflared_stop_failed", "stopped": False}
                 _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_stop_failed")
                 return result
+            if connector_state == 'cloudflared' and reason:
+                logger.info(reason)
+                reason = None  # Only one line even if several slots were running.
             if _state_path().exists():
                 _replace_state_connector(connector_name, None)
             if connector_name == "candidate":
@@ -5362,6 +5400,8 @@ def _stop_connector(config: V2Config | None = None) -> dict[str, Any]:
                 result = {**status(config), "ok": False, "error": "cloudflared_stop_failed", "stopped": False}
                 _report_runtime_status_async(config, event="stop_failed", last_error="cloudflared_stop_failed")
                 return result
+            if reason:
+                logger.info(reason)
             _pid_path().unlink(missing_ok=True)
             _state_path().unlink(missing_ok=True)
         if pid is not None and not stopped and _is_cloudflared_pid(pid):
