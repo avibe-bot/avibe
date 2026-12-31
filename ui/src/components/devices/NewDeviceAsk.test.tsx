@@ -5,11 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '../../i18n';
 import { announceDevicesWaiting } from '../../lib/devicesWaiting';
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
+import { DevicesApiError } from './api';
 import { NewDeviceAsk, NO_ANSWER_MS } from './NewDeviceAsk';
 import type { Device } from './types';
 
 const api = vi.hoisted(() => ({ waiting: vi.fn(), answerWaiting: vi.fn() }));
-vi.mock('./api', () => ({ devicesApi: api }));
+vi.mock('./api', async (original) => ({ ...await original<typeof import('./api')>(), devicesApi: api }));
 
 const knock = (id: string, more: Partial<Device> = {}): Device => ({
   id, group: 'mine', kind: 'browser', name: `Safari ${id}`, client: { kind: 'browser' }, functions: [], account: 'max@example.test',
@@ -53,6 +54,15 @@ describe('the question about a new device, on whatever page is open', () => {
     expect(card()).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
     expect(api.waiting).toHaveBeenCalledTimes(3);
+  });
+
+  it('takes a refusal for an answer', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api.waiting.mockRejectedValue(new DevicesApiError(403, 'device_access_forbidden', {}));
+    render(<NewDeviceAsk />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect([api.waiting.mock.calls.length, card()]).toEqual([1, null]);
   });
 
   it('keeps what to do next after a no until it is put away', async () => {

@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
 import { DEVICES_WAITING_EVENT } from '@/lib/devicesWaiting';
-import { devicesApi } from './api';
+import { devicesApi, DevicesApiError } from './api';
 import { deviceName } from './format';
 import { KnockCard, KnockPlace, type KnockAnswer } from './NewDevice';
 import { knockTitle } from './rules';
@@ -15,8 +15,9 @@ import type { Device } from './types';
 const LET_IN_STANDS_MS = 2_600;
 /** The card comes by itself, maybe under a finger that is on its way to something else: no answer is taken so soon. */
 export const NO_ANSWER_MS = 700;
-/** Who waits could not be read: asked again until it can, for nobody else says it a second time. */
+/** Who waits could not be read: asked again until it can, for nobody else says it a second time. A refusal is an answer. */
 const READ_AGAIN_MS = 3_000;
+const mayPass = (error: unknown) => !(error instanceof DevicesApiError) || error.status === 429 || error.status >= 500;
 
 export function NewDeviceAsk() {
   const { t } = useTranslation();
@@ -33,12 +34,13 @@ export function NewDeviceAsk() {
     const mine = ++read.current;
     devicesApi.waiting().then(
       (next) => { if (mine === read.current) { setWaiting(next); setUnread(0); } },
-      () => { if (mine === read.current) setUnread(mine); },
+      (error) => { if (mine === read.current) setUnread(mayPass(error) ? mine : 0); },
     );
   }, []);
   useEffect(() => {
     if (!unread) return undefined;
-    const timer = window.setTimeout(load, READ_AGAIN_MS);
+    // Out of sight it rests: the look at the page asks again.
+    const timer = window.setTimeout(() => { if (document.visibilityState === 'visible') load(); }, READ_AGAIN_MS);
     return () => window.clearTimeout(timer);
   }, [load, unread]);
 

@@ -269,17 +269,21 @@ function OptionalChromeSlot({
   onReset,
   fallback = null,
   errorFallback = null,
+  resetKeys,
   children,
 }: {
   onReset: () => void;
   fallback?: React.ReactNode;
   errorFallback?: React.ReactNode;
+  /** A change tries again what could not be loaded. */
+  resetKeys?: unknown[];
   children: React.ReactNode;
 }) {
   return (
     <ErrorBoundary
       variant="inline"
       onError={onReset}
+      resetKeys={resetKeys}
       fallback={() => errorFallback}
     >
       <Suspense fallback={fallback}>{children}</Suspense>
@@ -917,8 +921,8 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       </OptionalChromeSlot>
     )}
     <NativeDeviceReporter />
-    {deviceWaits && (
-      <OptionalChromeSlot onReset={LazyNewDeviceAsk.reset}>
+    {deviceWaits > 0 && (
+      <OptionalChromeSlot onReset={LazyNewDeviceAsk.reset} resetKeys={[deviceWaits]}>
         <LazyNewDeviceAsk />
       </OptionalChromeSlot>
     )}

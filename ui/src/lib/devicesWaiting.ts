@@ -4,15 +4,15 @@ import { useSyncExternalStore } from 'react';
 
 export const DEVICES_WAITING_EVENT = 'avibe.devices-waiting';
 
-let announced = false;
+let announced = 0;
 const listen = (heard: () => void) => {
   window.addEventListener(DEVICES_WAITING_EVENT, heard);
   return () => window.removeEventListener(DEVICES_WAITING_EVENT, heard);
 };
-/** Whether it was ever said on this page: also before, or while, the first of those who ask was being drawn. */
-export const useDevicesWaitingAnnounced = (): boolean => useSyncExternalStore(listen, () => announced);
+/** How often it was said on this page: also before, or while, the first of those who ask was being drawn. */
+export const useDevicesWaitingAnnounced = (): number => useSyncExternalStore(listen, () => announced);
 
 export function announceDevicesWaiting(): void {
-  announced = true;
+  announced += 1;
   window.dispatchEvent(new Event(DEVICES_WAITING_EVENT));
 }
