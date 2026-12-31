@@ -18,6 +18,11 @@ const guard = en.devices.guard;
 const SESSION = '__Host-vibe_remote_session';
 
 const card = (page: Page) => page.locator('[data-knock-card]');
+/** He reads first: the card takes no answer in its first moment (`NO_ANSWER_MS`). */
+const press = async (page: Page, which: 'yes' | 'no') => {
+  await page.waitForTimeout(1_000);
+  await page.locator(`[data-knock-${which}]`).click();
+};
 const waitPage = (page: Page, state = 'waiting') => page.locator(`[data-wait-page="${state}"]`);
 /** What this page's own browser may read of the Avibe: 200 only for who is in. */
 const mayRead = (page: Page) => page.evaluate(async () => (await fetch('/api/sessions', { cache: 'no-store' })).status);
@@ -94,7 +99,7 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
     const laptop = await knock();
     await expect(laptop.getByText(guard.wait.knownHow).first()).toBeVisible();
     await expect(card(phone)).toContainText(guard.card.title, { timeout: 15_000 });
-    await phone.locator('[data-knock-yes]').click();
+    await press(phone, 'yes');
     await expect(card(phone)).toContainText(guard.card.letIn);
     // Nothing is pressed on the new device.
     await isIn(laptop);
@@ -106,7 +111,7 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
   test('a no keeps it out, and what was open meanwhile stays shut', async () => {
     const other = await knock();
     await expect(card(phone)).toBeVisible({ timeout: 15_000 });
-    await phone.locator('[data-knock-no]').click();
+    await press(phone, 'no');
     await expect(card(phone)).toContainText(guard.card.keptOut);
     await expect(waitPage(other, 'refused')).toBeVisible({ timeout: 15_000 });
     await expect(other.getByText(guard.wait.refused)).toBeVisible();
@@ -152,7 +157,7 @@ test.describe.serial('a new device waits until a confirmed one, or the computer,
     const screen = await open(browser);
     await screen.goto(`${atHome}/`);
     await expect(card(screen)).toContainText(guard.card.title, { timeout: 20_000 });
-    await screen.locator('[data-knock-yes]').click();
+    await press(screen, 'yes');
     await expect(card(screen)).toContainText(guard.card.letIn);
     await isIn(travelled);
     evidence.push({ id: 'BSMOKE-010', kind: 'positive', engine: 'chromium+webkit', status: 'passed', observed: { screen_lets_in: true } });
