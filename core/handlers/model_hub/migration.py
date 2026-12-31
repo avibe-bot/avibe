@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -2168,10 +2169,7 @@ async def _prepare_takeover(
             },
             # For a project that is away when its key should be cleaned (``_leave_absent_out``). No secret in either.
             "copies": {
-                identity: {
-                    **copy, "backend": item.backend, "source_paths": sorted({*stood_in.get(identity, ()), *item.source_paths}),
-                    "clean_in": kept.get(identity, {}).get("clean_in", []),  # Of an earlier import, still away.
-                }
+                identity: {**copy, "backend": item.backend, "source_paths": sorted({*stood_in.get(identity, ()), *item.source_paths})}
                 for item in [*selected, *retained_keys] if item.secret and item.kind != "oauth_native"
                 for identity in (_retained_key_identity(item),)
                 if (copy := item_sources.get(identity) or kept.get(identity))
@@ -2299,9 +2297,9 @@ def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path], home: Path 
             if here or shell & set(copy["source_paths"]):
                 projects = {str(root) for path in here if (root := next((r for r in roots if Path(path).is_relative_to(r)), None))}
                 # One key can stand in several projects, and they need not be away at the same time.
-                projects |= {*copy["clean_in"], *record["retained_native_ids"].get(identity, {}).get("clean_in", ())}
+                projects |= {*record["retained_native_ids"].get(identity, {}).get("clean_in", ())}
                 record["retained_native_ids"][identity] = {
-                    **{key: value for key, value in copy.items() if key not in {"source_paths", "clean_in"}},
+                    **{key: value for key, value in copy.items() if key != "source_paths"},
                     **({"clean_in": sorted(projects)} if projects else {}),
                 }
                 if record.get("writing"):
@@ -2369,15 +2367,18 @@ async def settle_absent(
         for copy in owed:
             for project in copy["clean_in"]:
                 places.setdefault((project, copy["backend"]), []).append(copy)
-        changed, offered = False, set()
+        changed, offered, failed = False, set(), None
         for (project, backend), copies in places.items():
             # He removed the project or the copy, or that assistant signs in for itself again: the file is his.
             wanted = [copy for copy in copies if _retained_copy_live(copy, live)]
             if wanted and project in roots and config.agents[backend].mode == "hub":
-                cleaned = await run_owned_in_thread(
-                    _clean_project, host, config, Path(project), backend, {copy["key_fingerprint"] for copy in wanted},
-                    mask_credential, validate_base_url,
-                )
+                try:
+                    cleaned = await run_owned_in_thread(
+                        _clean_project, host, config, Path(project), backend, {copy["key_fingerprint"] for copy in wanted},
+                        mask_credential, validate_base_url,
+                    )
+                except Exception as exc:  # This one stays owed. The others do not wait for it.
+                    failed, cleaned = exc, None
                 if cleaned is None:
                     continue
                 edits, left = cleaned
@@ -2403,6 +2404,8 @@ async def settle_absent(
                 del receipt["retained_native_ids"][identity]  # We could not clean it, so it is a find again, and he sees it.
         if changed:
             NativeTakeoverJournal(host.migration_journal.path.with_name("last-completed.json")).save(receipt)
+        if failed is not None:
+            raise failed
         return any(copy.get("clean_in") for copy in receipt["retained_native_ids"].values())
 
 
@@ -2430,12 +2433,20 @@ def _clean_project(
     copied = [replace(item, required_backends=()) for item in here if not his & set(item.source_paths)]
     done: list[NativeFileEdit] = []
     try:
-        for edit in plan_native_cleanup(copied, home=host.migration_home, project_roots=(project,), _include_shell=False):
-            if edit.before != edit.after and edit.path.is_relative_to(project):
-                edit.apply()
-                done.append(edit)
+        edits = plan_native_cleanup(copied, home=host.migration_home, project_roots=(project,), _include_shell=False)
     except TakeoverStateError:
-        pass  # Not a file we can change without him.
+        edits = []  # Not files we can change without him.
+    for edit in edits:
+        if edit.before != edit.after and edit.path.is_relative_to(project):
+            try:
+                edit.apply()
+            except TakeoverStateError:
+                continue
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
+                    raise
+                continue  # A drive or a folder that can only be read.
+            done.append(edit)
     clean = {str(edit.path) for edit in done}
     return done, {_retained_key_fingerprint(item) for item in here if any(
         Path(path).is_relative_to(project) and path not in clean for path in item.source_paths
