@@ -43,25 +43,12 @@ const subscribe = (listener: () => void) => {
 
 // ----- The player -----
 
-/** A quarter of a second of nothing, 8 kHz and 8 bit. */
-function nothing(): string {
-  const bytes = new Uint8Array(44 + 2000).fill(128);
-  const view = new DataView(bytes.buffer);
-  const word = (at: number, text: string) => Array.from(text).forEach((letter, i) => view.setUint8(at + i, letter.charCodeAt(0)));
-  word(0, 'RIFF');
-  view.setUint32(4, 36 + 2000, true);
-  word(8, 'WAVEfmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, 8000, true);
-  view.setUint32(28, 8000, true);
-  view.setUint16(32, 1, true);
-  view.setUint16(34, 8, true);
-  word(36, 'data');
-  view.setUint32(40, 2000, true);
-  return URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
-}
+/** A third of a second of nothing. MP3, as the pieces are: under Apple's Lockdown Mode a player refuses WAV. */
+const NOTHING = '//MUxAAAAANIAAAAAExBTUU0LjBVVVVV//MUxAsAAANIAAAAAFVVVVVVVVVVVVVV//MUxBYAAANIAAAAAFVVVVVVVVVVVVVV//MUxCEA'
+  + 'AANIAAAAAFVVVVVVVVVVVVVV//MUxCwAAANIAAAAAFVVVVVVVVVVVVVV//MUxDcAAANIAAAAAFVVVVVVVVVVVVVV//MUxEIAAANIAAAA'
+  + 'AFVVVVVVVVVVVVVV//MUxE0AAANIAAAAAFVVVVVVVVVVVVVV//MUxFgAAANIAAAAAFVVVVVVVVVVVVVV//MUxGMAAANIAAAAAFVVVVVV'
+  + 'VVVVVVVV//MUxG4AAANIAAAAAFVVVVVVVVVVVVVV//MUxHkAAANIAAAAAFVVVVVVVVVVVVVV//MUxIQAAANIAAAAAFVVVVVVVVVVVVVV';
+const nothing = () => URL.createObjectURL(new Blob([Uint8Array.from(atob(NOTHING), (byte) => byte.charCodeAt(0))], { type: 'audio/mpeg' }));
 let silence: string | null = null;
 
 // One element for every piece. A phone lets a sound out a second after the tap only from a player that the tap itself has

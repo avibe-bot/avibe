@@ -178,19 +178,27 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
 
     # What a partner says with ``vibe send`` is no row of its context. Its place there is the step that said it.
     step = "CASE WHEN m.author = 'agent' THEN n.call_seq END" if numbered else "NULL"
-    # The form of the id first: the partners are not looked up for the many Sessions that cannot be one.
-    main_chat = f"(m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' AND m.session_id IN ({MAIN_CHATS_SQL}))"
+    main_chat = f"(m.session_id IN ({MAIN_CHATS_SQL}))"
+    main_handle = (
+        "coalesce("
+        "(SELECT json_extract(a.metadata_json, '$.bot.handle') "
+        "FROM agent_sessions b JOIN agents a ON a.id = b.agent_id "
+        "WHERE b.id = m.session_id AND json_valid(a.metadata_json) = 1), "
+        f"CASE WHEN m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' "
+        f"THEN substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1}) END)"
+    )
     # CROSS JOIN keeps the order: the words, the message that says them, the topic it stands in. What the message says decides.
     said = ("main.message_search_words w CROSS JOIN messages m ON m.id = w.message_id AND m.content_text = w.text"
             if by_words else "messages m")
     in_topic = (f"{said} CROSS JOIN ({TOPICS_SQL}) r ON r.topic = m.session_id" if by_words
                 else f"({TOPICS_SQL}) r CROSS JOIN messages m ON m.session_id = r.topic")
     everywhere = f"({_each_session(by_time)}) s CROSS JOIN messages m ON m.session_id IS s.id" if by_time and not by_words else said
+    in_main = f"({MAIN_CHATS_SQL}) r CROSS JOIN messages m ON m.session_id IS r.person" if by_time and not by_words else said
+    main_where = f"NOT {IS_COPY_SQL}" if by_time and not by_words else f"{main_chat} AND NOT {IS_COPY_SQL}"
     return " UNION ALL ".join((
         words("m.session_id", "NULL", "m.context_seq", everywhere,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
-        words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", said,
-              f"{main_chat} AND NOT {IS_COPY_SQL}"),
+        words("m.session_id", main_handle, f"coalesce(m.context_seq, {step})", in_main, main_where),
         words(listed, "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
               in_topic, f"TRUE {forgotten}"),
     ))

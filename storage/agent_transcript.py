@@ -576,8 +576,8 @@ class SQLiteTranscriptStore:
             alt_models = [model]
             if rendered is not None and rendered.unnumbered_room_header and row["type"] == "user":
                 from core.agent_input import stamp_room_number
-                from core.bots import bot_handle_for_session_id
                 from storage import room_numbers
+                from storage.agent_session_rows import bot_handle_for_session
                 from storage.rooms import room_of, shown_id
 
                 try:
@@ -588,7 +588,7 @@ class SQLiteTranscriptStore:
 
                     logging.getLogger(__name__).warning("Could not read room number for %s", message_id, exc_info=True)
                 else:
-                    active_message = stamp_room_number(message, bot_handle_for_session_id(room) or room, number)
+                    active_message = stamp_room_number(message, bot_handle_for_session(conn, room) or room, number)
                     if active_message is not message:
                         active_model = _canonical(
                             {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"

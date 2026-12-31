@@ -113,6 +113,10 @@ _MODEL_MISSING_ANSWER = re.compile(
     r"(?:\[1211\]\[)?模型不存在，请检查模型代码。?(?:\](?:\[\w+\])?)?"
 )
 
+# Google's whole answer when its own server loses a request for a moment: it names nothing, and the same request is
+# served seconds later. What is really missing there is named: "models/... is not found for API version ...".
+_PASSING_NOT_FOUND = "requested entity was not found."
+
 
 @dataclass(frozen=True)
 class _MachineErrorRule:
@@ -331,6 +335,17 @@ def _model_is_what_was_not_found(outcome: RawCallOutcome) -> bool:
     )
 
 
+def _is_passing_not_found(outcome: RawCallOutcome) -> bool:
+    return (
+        outcome.kind is RawOutcomeKind.HTTP_ERROR and outcome.http_status == 404 and not outcome.stream_started
+        and all(
+            code in ("404", "invalid_request_error") or _NOT_FOUND_KIND.fullmatch(code)
+            for code in machine_error_codes(outcome)
+        )
+        and (outcome.upstream_detail or "").strip().casefold() == _PASSING_NOT_FOUND
+    )
+
+
 def machine_codes_name_model(outcome: RawCallOutcome) -> bool:
     """Whether a machine code itself names the model as not served (``model_not_found``, ``unknown_model``)."""
 
@@ -513,6 +528,15 @@ def classify_outcome(
         # relay encodes a model refusal as a server error. Named auth/quota
         # failures retain their taxonomy; actual transport failures do too.
         return ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
+    if inventory_member and decision.action == "surface" and _is_passing_not_found(outcome):
+        # The Source lists the model, so this is a fault of the moment and says nothing about the Source.
+        return ResolutionDecision(
+            "fallback",
+            reason="server_error",
+            cooldown_seconds=_DROPPED_STREAM_RETRY_DELAYS[0],
+            retry_delays=_DROPPED_STREAM_RETRY_DELAYS,
+            write_health=False,
+        )
     if decision.reason == "server_error" and outcome.dropped_stream:
         # A dropped connection is not a provider outage: rest the Source only as after any other lost
         # connection, briefly before output and not at all after it (``_settle_fallback_source``).

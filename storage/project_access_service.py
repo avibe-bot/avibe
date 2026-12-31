@@ -414,7 +414,7 @@ def chat_visibility_role(
 
     if not context or not context.can_read_instance or not session_id:
         return None
-    if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
+    if bot_conversation and is_bot_session(conn, session_id):
         return bot_conversation_roles(conn, context, [session_id]).get(session_id)
 
     row = conn.execute(

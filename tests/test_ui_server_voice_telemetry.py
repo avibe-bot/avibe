@@ -719,7 +719,8 @@ def test_voice_telemetry_accepts_realtime_handshake_and_hedge_fields(caplog):
         )
     assert response.status_code == 200
     _record, metric = _logged_metric(caplog)
-    assert metric["tokenMs"] == 14
+    assert metric["mintMs"] == 14
+    assert "tokenMs" not in metric
     assert metric["wsOpenMs"] == 420
     assert metric["readyMs"] == 310
     assert metric["realtimeHedged"] is True
@@ -730,6 +731,7 @@ def test_voice_telemetry_rejects_malformed_handshake_and_hedge_fields():
     client = app.test_client()
     for key, value in (
         ("tokenMs", -1),
+        ("mintMs", -1),
         ("wsOpenMs", True),
         ("readyMs", "310"),
         ("realtimeHedged", "yes"),
