@@ -529,15 +529,16 @@ class RecoveryPolicy:
         if state is not None and state.failed_generation is not None and generation <= state.failed_generation:
             return state.retry_at, False
         failures = state.failures + 1 if state is not None else 1
-        asked = state is not None and state.asked_generation == generation and state.eligible_at > self.monotonic()
+        question = state is not None and state.asked_generation == generation
         deadline, eligible_at = self.failure_deadline(
             reason, failures, retry_after=retry_after, retry_after_ms=retry_after_ms,
             # A question's new time replaces the old one, so it is the one the cut names.
-            response_received_at=response_received_at, upstream_retry_at=provider_reset if asked else upstream_retry_at,
+            response_received_at=response_received_at,
+            upstream_retry_at=(provider_reset if question else None) or upstream_retry_at,
             retry_delays=retry_delays, quota_reset_advice=quota_reset_advice,
         )
         now, mono = self.now(), self.monotonic()
-        if state is not None and asked:
+        if state is not None and question and state.eligible_at > mono:
             # Asked while at rest. Only a new time from the provider moves the wait, earlier or later; any other
             # failure says nothing about the quota and must not relabel or lengthen what everybody waits for.
             if reason != "quota_exhausted" or provider_reset is None:

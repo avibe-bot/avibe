@@ -336,15 +336,23 @@ async def test_a_turn_asks_once_whatever_the_provider_says(hub):
 
 
 @pytest.mark.parametrize("hub", [[_source("src_claude001", "Claude", vendor="anthropic", protocol="anthropic")]], indirect=True)
-async def test_the_new_wait_is_the_time_the_cut_names(hub):
+@pytest.mark.parametrize("late", [False, True], ids=["during_the_rest", "after_it"])
+async def test_the_new_wait_is_the_time_the_cut_names(hub, late):
     """A quota named by its code still takes its time from Claude's own window headers."""
-    await hub.use_up()
+    await hub.use_up(400 if late else DAYS)
     reset = (hub.clock.now() + timedelta(hours=4)).replace(microsecond=0)
     prefix = "anthropic-ratelimit-unified-"
     hub.script.append((*_refusal("quota_exhausted"), {
         f"{prefix}status": "rejected", f"{prefix}5h-status": "rejected", f"{prefix}5h-reset": str(int(reset.timestamp())),
     }))
-    assert (await hub.say("person-1"))[1].reset_at == reset
+    if late:
+        hub.release.clear()
+    question = asyncio.create_task(hub.say("person-1"))
+    if late:
+        await asyncio.wait_for(hub.arrived.wait(), 5)
+        hub.clock.advance(400)
+        hub.release.set()
+    assert (await question)[1].reset_at == reset
     assert datetime.fromisoformat(hub.saved().retry_at) == reset
 
 
