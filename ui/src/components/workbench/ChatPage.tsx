@@ -90,7 +90,12 @@ import type { TopicPlace } from '../../lib/topicList/types';
 import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
 import { isMovableTopicSession } from './topics/topicMenuPolicy';
 import { usePartnerRoute } from './bots/usePartnerRoute';
-import { takeCarriedKeyboard } from '../../lib/softKeyboard';
+import {
+  abandonCarriedKeyboard,
+  isKeyboardCarried,
+  isTouchCapableDevice,
+  takeCarriedKeyboard,
+} from '../../lib/softKeyboard';
 import { uploadWorkbenchAttachment } from '../../lib/workbenchUpload';
 import {
   sessionDraftAttachmentsCache,
@@ -390,6 +395,9 @@ const isQueueDeliveryFenced = (item: WorkbenchMessage) =>
 const scheduledEmptyTopicDiscards = new Map<string, number>();
 const emptyTopicDiscardGeneration = new Map<string, number>();
 
+const noopPendingSubscribe = () => () => {};
+const zeroPendingVersion = () => 0;
+
 export const ChatPage: React.FC = () => {
   const { sessionId } = useParams<{ sessionId: string }>();
   const { t, i18n } = useTranslation();
@@ -425,8 +433,15 @@ export const ChatPage: React.FC = () => {
   const botsState = useBots();
   const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = botsState;
   const botForHandleRef = useLatestRef(botForHandle);
-  const pendingStoreVersion = useSyncExternalStore(subscribePendingTopic, pendingTopicVersion, () => 0);
   const isPendingCreate = isPendingTopicId(sessionId);
+  // Subscribe to pending-topic updates only while rendering a pending topic so starting a new
+  // topic from `+` never triggers a wasted full re-render of the outgoing ChatPage.
+  const pendingStoreVersion = useSyncExternalStore(
+    isPendingCreate ? subscribePendingTopic : noopPendingSubscribe,
+    isPendingCreate ? pendingTopicVersion : zeroPendingVersion,
+    zeroPendingVersion,
+  );
+  const composerKey = composerKeyForSession(sessionId);
   const pendingTopic = isPendingCreate ? readPendingTopic(sessionId) : null;
   const pendingPartner = pendingTopic?.partner ? botForHandle(pendingTopic.partner) ?? null : null;
   const pendingPartnerRoute = usePartnerRoute(isPendingCreate && pendingPartner ? pendingPartner.session_id : null);
@@ -735,7 +750,9 @@ export const ChatPage: React.FC = () => {
   // visible Chat surface; once recording, Composer still accepts the chord as
   // Finish after focus moves elsewhere in this document.
   const voiceShortcutCanStart = routeSurfaceActive && pageActive && canSend && !showPageActive;
+  // The single capture-phase chat keydown listener: skip while a carried-keyboard shield stands.
   useRouteSurfaceWindowEvent('keydown', (event) => {
+    if (isKeyboardCarried()) return;
     composerRef.current?.handleVoiceShortcut(event, voiceShortcutCanStart);
   }, true, true);
   // True while the share popover is open. The popover floats over the Show Page
@@ -3288,11 +3305,38 @@ export const ChatPage: React.FC = () => {
     sessionId,
   ]);
 
-  // Hand off a phone keyboard raised inside the `+` tap directly to the chat Composer.
+  const carriedCancelRef = useRef<(() => void) | null>(null);
+  const claimCarriedKeyboard = useCallback(() => {
+    const composer = composerRef.current;
+    if (!composer || !canSend) return;
+    const hadCarrier = isKeyboardCarried();
+    carriedCancelRef.current?.();
+    carriedCancelRef.current = null;
+    const result = takeCarriedKeyboard((text) => {
+      carriedCancelRef.current = null;
+      const target = composerRef.current;
+      if (typeof target?.receiveCarriedText === 'function') target.receiveCarriedText(text);
+      else target?.focusInput();
+    }, { targetKey: composerKey });
+    if (result.cancel) carriedCancelRef.current = result.cancel;
+    else if (hadCarrier && !result.taken && !isTouchCapableDevice()) composer.focusInput();
+  }, [canSend, composerKey]);
+
+  useEffect(() => () => { carriedCancelRef.current?.(); carriedCancelRef.current = null; }, [composerKey]);
+
+  const prevCarriedLocationKeyRef = useRef(location.key);
   useEffect(() => {
-    const focus = () => composerRef.current?.focusInput();
-    takeCarriedKeyboard(focus);
-  }, [location.key]);
+    const navigated = prevCarriedLocationKeyRef.current !== location.key;
+    prevCarriedLocationKeyRef.current = location.key;
+    if (!isKeyboardCarried() || (!navigated && !isPendingCreate)) return;
+    if (navigated) abandonCarriedKeyboard({ onlyIfOtherThan: composerKey });
+    if (!isKeyboardCarried()) return;
+    if (partnerGone || !canSend) { abandonCarriedKeyboard(); return; }
+    const composer = composerRef.current;
+    if (!carriedCancelRef.current && composer && (typeof composer.isInputReady !== 'function' || composer.isInputReady())) {
+      claimCarriedKeyboard();
+    }
+  }, [canSend, claimCarriedKeyboard, composerKey, isPendingCreate, location.key, partnerGone]);
 
   useEffect(() => clearGraceResync, [clearGraceResync]);
 
@@ -6809,8 +6853,9 @@ export const ChatPage: React.FC = () => {
             onRestore={() => void archivedRestore.restore()}
           />
         ) : (writable || (closed && readOnlyReason !== null)) && <Compose
-          key={composerKeyForSession(sessionId)}
+          key={composerKey}
           composerRef={composerRef}
+          onInputReady={claimCarriedKeyboard}
           readVoiceContext={readVoiceContext}
           readHeldRevisions={readHeldRevisions}
           onSend={handleComposerSend}
