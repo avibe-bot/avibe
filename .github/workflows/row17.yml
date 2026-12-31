@@ -222,6 +222,38 @@ jobs:
           W="tests/e2e/test_model_hub_engine_wire.py tests/e2e/test_model_hub_mock_upstream.py"
           if [ "${{ matrix.part }}" = wire ]; then T="$W"; else T="tests/e2e $(printf -- '--ignore=%s ' $W)"; fi
           bash scripts/ci_loopback_only.sh python -m pytest -m e2e_model_hub $T -p no:cacheprovider -q -rfE --tb=line --basetemp="$RUNNER_TEMP/e2e"
+  silent-disk:
+    if: contains(github.event.head_commit.message, '[disk]')
+    name: A disk that does not answer
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          source row17/disk.env; mkdir -p new
+          if [ -n "${WHEEL_RUN:-}" ]; then gh run download "$WHEEL_RUN" -R "$GITHUB_REPOSITORY" -n "$WHEEL_ARTIFACT" -D ci; cp "$(find ci -name '*.whl' | head -1)" new/
+          else (cd new && curl -fsSLO "$WHEEL_URL"); fi
+          echo "$WHEEL_SUM *$(ls new/*.whl)" | sha256sum -c -
+          uv venv -q --python 3.12 "$RUNNER_TEMP/v"; uv pip install -q --python "$RUNNER_TEMP/v/bin/python" new/*.whl playwright
+          "$RUNNER_TEMP/v/bin/playwright" install --with-deps chromium > /dev/null
+          PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/v/bin/python" row17/silent_disk.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/v" "$MUST"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: shots-disk
+          path: shots-disk
+          if-no-files-found: ignore
+          retention-days: 3
   mac-app:
     if: contains(github.event.head_commit.message, '[mac-app]')
     name: Mac, the signed App from 3.2.14 (row 17a)
