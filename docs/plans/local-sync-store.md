@@ -626,19 +626,23 @@ tables, not an existing home's `state_meta` or history. No backfill on upgrade.
 All are viewer-level reads. Each response carries:
 
 - `reader`: the `/api/session` `author_id`, and `instance_role`;
-- `incarnation` and `floor_seq`;
+- `incarnation` (a generation, not a change counter);
 - `access_digest` (section 5.5).
 
-Cursors are opaque strings of the form `<incarnation>.<seq>`. Both GETs
-return `changes`, `has_more` and `next_cursor`. The limit bounds the rows
-scanned, not those returned: follow `has_more` even on an empty page. The
+Cursors are randomized, fixed-length sealed strings. Pass them unchanged,
+never compare or construct them. The home derives a separate Fernet key
+with HKDF from the current pairing (the existing home event key on local
+loopback), bound to the reader, role, access digest and restore generation.
+A restart does not invalidate them. No journal number leaves the home.
+Both GETs return `changes`, `has_more` and `next_cursor`. The limit counts
+visible changes: follow `has_more` even on an empty page. The
 room is the `session_id`, including for a topic, not the partner who answers.
 Rights, private empty rooms and detail policy follow the live list and
 transcript, not a separate rule for sync.
 
 - **`GET /api/sync/sessions?cursor=<cursor>&limit=200`.** Sessions changed after
-  the cursor, coalesced per session, in `seq` order:
-  - `{session_id, op: 'upsert', session, last_seq, role, details_hidden}` for a
+  the cursor, coalesced per session, in journal order:
+  - `{session_id, op: 'upsert', session, role, details_hidden}` for a
     session the reader may read now and that is active;
   - `{session_id, op: 'remove', reason: 'archived'}` for an archived one.
   - A session the reader cannot read now never appears.
@@ -648,16 +652,16 @@ transcript, not a separate rule for sync.
     - the first snapshot request pins `resume_cursor`, the log head when the
       snapshot started, and every page repeats it;
     - `snapshot_after` is an opaque, reader-bound continuation. Even when
-      a page finishes on an unreadable room it reveals no id. A restart or
-      a change to reader or digest can reset an unfinished snapshot;
+      a page finishes on an unreadable room it reveals no id. A change
+      to the reader or digest resets an unfinished snapshot;
     - pass it until `has_more` is false. On that last page `next_cursor` is
       the pinned `resume_cursor`; only then switch to incremental mode.
 
     Changes made while the snapshot was paging come back in incremental mode,
     because the cursor was pinned before the first page.
 - **`GET /api/sessions/:id/changes?since=<cursor>&limit=200`.** Returns
-  `session_id`, `details_hidden` and changes `{message_id, seq, op, message?}`
-  in `seq` order:
+  `session_id`, `details_hidden` and changes `{message_id, op, message?}`
+  in journal order:
   - `op: 'upsert'` with the transcript payload, for a row now in this session
     with a transcript type;
   - `op: 'remove'` for a row that left the session or the transcript;
@@ -669,9 +673,10 @@ transcript, not a separate rule for sync.
   `{role, details_hidden}`. Unreadable and nonexistent ids are indistinguishable, so the
   endpoint reveals nothing about other sessions. Section 5.5 explains
   why this is a check and not a tombstone stream.
-- **`sync_seq` on existing reads.** The bootstrap and `GET .../messages` add
-  `reader`, `incarnation` and `sync_seq`, the numeric log head in the same
-  read transaction as the messages.
+- **`sync_cursor` on existing reads.** The bootstrap and `GET .../messages` add
+  `reader`, `instance_role`, `incarnation`, `access_digest` and `sync_cursor`,
+  a sealed position in the same read transaction as the messages. Pass it
+  directly as `since`.
   - The server reads the head before it reads the rows. A cursor that starts
     early only replays changes, and replaying is idempotent because changes
     carry current state. A cursor that starts late would skip changes.
@@ -690,7 +695,8 @@ transcript, not a separate rule for sync.
 
 - Pages are clamped to 200.
 - A cursor returns `reset: true` when any of these holds:
-  - its `seq` is below `floor_seq`;
+  - it cannot be opened, including a different reader, pairing or access digest;
+  - its internal position is below the retention floor;
   - its incarnation is not the current one, because the table was recreated;
   - its `seq` is above the log head. This is a cheap extra guard; rotating
     the incarnation on restore is what makes restores safe.
@@ -702,9 +708,14 @@ transcript, not a separate rule for sync.
 - SQLite has a single writer, so seqs become visible in commit order. A reader
   never sees seq n+1 before seq n, and advancing a cursor past the scanned
   rows skips nothing.
-- The server scans at most `limit` raw log rows per call, however many of them
-  the reader can see, and returns `next_cursor` past the scanned rows. Work is
-  bounded by the page, not by history.
+- Reads run off the event loop in their own pool (four in flight, one per
+  device binding or browser session; excess requests retry after a 429).
+  The server walks indexed batches of 200 up to 4,000 raw rows or a 250 ms
+  soft deadline, checked between batches, then finishes projecting this page.
+  A hidden row by itself does not consume a page slot. At the server budget,
+  `has_more` may still reveal that there was more work, even though nothing
+  readable was found. The sealed cursor advances past that work, so a sparse
+  reader never retries the same prefix.
 
 ### 5.3 Backfill
 
@@ -729,12 +740,9 @@ On a metered connection, only session rows and tails sync.
 - The event stream stays the low-latency path. Its rows are applied at once, as
   today.
 - **Only a sync read moves a cursor, never an event.** A bootstrap or
-  messages read can initialize it. Stored `message.new` and `message.updated`
-  get `seq` with the words they publish. `session.activity` can carry the
-  sequence of its current list projection, not the age of a lifecycle event.
-  A sequence can suggest a pull or identify a row already held. A synthetic
-  or legacy event without a sequence changes the screen as today and nothing
-  in the bookkeeping. Losing or doubling an event cannot skip a change.
+  messages read can initialize it. Events keep their existing shape. The
+  journal's global order would disclose activity in other rooms; it is not
+  an event hint. Losing or doubling an event cannot skip a change.
 - A session catches up by pulling `changes since`:
   - at `turn.end`;
   - on reconnect, replacing today's 50-row tail reconcile, so a gap of any size
@@ -1067,7 +1075,7 @@ falls back to today's behavior (invariant 2).
 - `sync_changes`, its triggers, and retention;
 - `touch_message` for derived-state publishers;
 - the three endpoints;
-- `sync_seq` on existing reads and `seq` on events;
+- `sync_cursor` on existing reads, no journal offsets on events;
 - non-renewing background reads.
 
 **Scope (client, about 1.5-2 weeks):**

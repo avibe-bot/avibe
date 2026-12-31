@@ -3051,6 +3051,9 @@ def enforce_remote_access_cookie():
         g.authorization_context = context
         g.remote_session_identity = identity
         g.remote_session_payload = payload
+        if request.path.startswith('/api/sync/') or request.path.startswith('/api/sessions/'):
+            g.sync_binding = hmac.digest(cloud.session_secret.encode(),
+                                         b'avibe:sync-pairing:v1\0' + cloud.instance_id.encode(), 'sha256')
         g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
@@ -13697,34 +13700,70 @@ def _sync_reader(context) -> str | None:
     return 'local' if _is_direct_loopback_connection() else None
 
 
-def _sync_stamp(conn, context):
-    from storage.room_journal import position
-    pos = position(conn)
-    return dict(sync_seq=pos.head, incarnation=pos.incarnation, reader=_sync_reader(context))
+_SYNC_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix='room-sync')
+_SYNC_GUARD = threading.Lock()
+_SYNC_ACTIVE = set()
 
 
-def _read_sync(operation, *args):
+def _sync_pull(conn, context, reader):
     from storage.room_sync import Pull
+    if context.is_remote:
+        key = g.sync_binding
+    else:
+        # The local-only home already has a persistent event key. Domain
+        # separation inside Pull keeps its cursor independent of Show tokens.
+        from core.show_pages import _load_or_create_show_event_secret
+        key = _load_or_create_show_event_secret().encode()
+    return Pull(conn, context, reader, key=key)
+
+
+def _sync_stamp(conn, context):
+    reader = _sync_reader(context)
+    if not reader or not context:
+        return {}
+    return _sync_pull(conn, context, reader).stamp()
+
+
+async def _read_sync(operation, *args):
     context = _request_authorization_context()
     reader = _sync_reader(context)
     if not context or not context.can_read_instance or not reader:
         return JSONResponse({'code': 'forbidden'}, status_code=403)
-    with _projects_engine().connect() as conn:
-        # The cursor, ACL, current room and projected rows must all agree.
-        conn.exec_driver_sql('BEGIN')
-        result = operation(Pull(conn, context, reader), *args)
-    return JSONResponse(result, headers={'Cache-Control': 'private, no-store'})
+    identity = getattr(g, 'remote_session_identity', None) or {}
+    device = (reader, identity.get('_device_binding') or identity.get('browser_session_id'))
+    with _SYNC_GUARD:
+        if device in _SYNC_ACTIVE or len(_SYNC_ACTIVE) >= 4:
+            return JSONResponse({'code': 'busy'}, status_code=429, headers={'Retry-After': '1'})
+        _SYNC_ACTIVE.add(device)
+
+    def read():
+        with _projects_engine().connect() as conn:
+            # The cursor, ACL, current room and projected rows must all agree.
+            conn.exec_driver_sql('BEGIN')
+            result = operation(_sync_pull(conn, context, reader), *args)
+        return JSONResponse(result, headers={'Cache-Control': 'private, no-store'})
+
+    def release(_):
+        with _SYNC_GUARD:
+            _SYNC_ACTIVE.discard(device)
+
+    try:
+        future = _SYNC_POOL.submit(contextvars.copy_context().run, read)
+    except Exception:
+        release(None)
+        raise
+    # A disconnected request does not end a running SQLite transaction.
+    future.add_done_callback(release)
+    return await asyncio.wrap_future(future)
 
 
 @app.get('/api/sync/sessions', include_in_schema=False)
 async def sync_sessions(starlette_request: FastAPIRequest):
     from storage.room_sync import Pull
 
-    def handler():
+    async def handler():
         after = request.args.get('snapshot_after')
-        if after and len(after) > 4096:
-            return JSONResponse({'code': 'bad_request'}, status_code=400)
-        return _read_sync(Pull.sessions, request.args.get('cursor'), after, _sync_limit())
+        return await _read_sync(Pull.sessions, request.args.get('cursor'), after, _sync_limit())
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -13740,9 +13779,9 @@ def _sync_limit():
 async def sync_messages(session_id: str, starlette_request: FastAPIRequest):
     from storage.room_sync import Pull, UnreadableRoom
 
-    def handler():
+    async def handler():
         try:
-            return _read_sync(Pull.messages, session_id, request.args.get('since') or '', _sync_limit())
+            return await _read_sync(Pull.messages, session_id, request.args.get('since') or '', _sync_limit())
         except UnreadableRoom:
             return jsonify({'ok': False, 'error': 'not_found'}), 404
 
@@ -13753,12 +13792,12 @@ async def sync_messages(session_id: str, starlette_request: FastAPIRequest):
 async def sync_visible(starlette_request: FastAPIRequest):
     from storage.room_sync import Pull
 
-    def handler():
+    async def handler():
         body = request.json
         ids = body.get('session_ids') if isinstance(body, dict) else None
         if not isinstance(ids, list) or len(ids) > 500 or not all(isinstance(s, str) and 0 < len(s) <= 256 for s in ids):
             return JSONResponse({'code': 'bad_request'}, status_code=400)
-        return _read_sync(Pull.visible, list(dict.fromkeys(ids)))
+        return await _read_sync(Pull.visible, list(dict.fromkeys(ids)))
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -18132,8 +18171,6 @@ def _workbench_payload_for_delivery(context, event_type, payload):
     card = None
     try:
         with _projects_engine().connect() as conn:
-            if event_type == 'session.activity':
-                conn.exec_driver_sql('BEGIN')
             projected = _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
             data = _workbench_event_data(projected) if projected else None
             if not data:
@@ -18144,13 +18181,6 @@ def _workbench_payload_for_delivery(context, event_type, payload):
                 answer=event_type == 'inbox.session.updated' or data.get('event') in ('user_message', 'show_event'),
                 archived=data.get('event') == 'archived',
             )
-            if event_type == 'session.activity' and fields:
-                from storage import room_journal
-                try:
-                    room_journal.stamp_activity(conn, data['session_id'], fields)
-                except Exception:
-                    # A failed hint is never a reason to lose a live list update.
-                    logger.debug('Room sequence unavailable', exc_info=True)
     except Exception:
         logger.warning('List projection unavailable', exc_info=True)
         # Placement is optional; a failed list read must not swallow a

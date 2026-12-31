@@ -1525,8 +1525,6 @@ def append(
         if turn := message_deliveries.get_turn(conn, wait["cut_turn_id"]):
             for previous in quota_notices._notice_ids(conn, turn)[1:2]:
                 touch_message(conn, previous)
-    from storage import room_journal
-    room_journal.stamp_insert(conn, row)
     return message_quotes.project(conn, [row], authorization_context)[0]
 
 
@@ -1544,28 +1542,12 @@ def get_message(
     query = select(messages).where(messages.c.id == message_id, messages.c.type != 'topic_removed')
     if session_id is not None:
         query = query.where(messages.c.session_id == session_id)
-    # Get the sequence with the actual message, not when its event finally
-    # leaves the queue. A single SELECT also covers autocommit read callers.
-    from storage.models import sync_changes
-
-    seq = select(sync_changes.c.seq).where(
-        sync_changes.c.session_id.is_(messages.c.session_id), sync_changes.c.entity_id == messages.c.id,
-        sync_changes.c.kind == 'message', sync_changes.c.message_type == messages.c.type,
-    ).scalar_subquery()
-    try:
-        row = conn.execute(query.add_columns(seq.label('_sync_seq'))).mappings().first()
-    except DatabaseError as error:
-        if 'no such table: sync_changes' not in str(error.orig):
-            raise
-        row = conn.execute(query).mappings().first()
+    row = conn.execute(query).mappings().first()
     if not row:
         return None
     # The ``message.new`` publisher loads the live row through here, so the
     # sender resolved on delivery is the one the following reload shows.
-    sequence = row.get('_sync_seq')
     row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail, plain_quota=plain_quota)
-    if sequence is not None:
-        row['seq'] = sequence
     room_numbers.attach(conn, [row])
     message_quotes.project(conn, [row], authorization_context)
     seen_messages.attach(conn, [row])
