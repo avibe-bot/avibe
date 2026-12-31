@@ -5,10 +5,12 @@ import asyncio
 import base64
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import lru_cache
 import hashlib
 import hmac
 import http.client
 import json
+import logging
 import math
 import os
 import re
@@ -57,18 +59,44 @@ def retire() -> None:
     _path().unlink(missing_ok=True)
 
 
+@lru_cache(maxsize=4)
+def _warn_invalid(path):
+    logging.getLogger(__name__).warning('Ignoring invalid tunnel renewal record')
+
+
+def _timestamp(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
 def _read(epoch):
     if not epoch:
         raise _Retry
+    path = _path()
     try:
-        doc = json.loads(_path().read_bytes())
+        doc = json.loads(path.read_bytes())
+        if doc['epoch'] != epoch:
+            return None
+        step = doc['step']
+        if not _timestamp(doc['started_at']):
+            raise ValueError
+        if step['name'] in (_BEFORE, _AFTER):
+            operation = doc['operation']
+            if operation['domain'] != 'system' or operation['key'] != _OPERATION or len(operation) < 3:
+                raise ValueError
+            if step['name'] == _AFTER and not (valid_generation(step['generation']) and _timestamp(step['at'])
+                    and type(step['misses']) is int and 0 <= step['misses'] <= 3):
+                raise ValueError
+        elif step['name'] == 'refused':
+            if step['reason'] not in ('closed', 'renewed_elsewhere'):
+                raise ValueError
+        elif step['name'] != 'renewed':
+            raise ValueError
+        return doc
     except FileNotFoundError:
         return None
-    if doc['epoch'] != epoch:
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        _warn_invalid(path)
         return None
-    if doc['step']['name'] not in (_BEFORE, _AFTER, 'renewed', 'refused'):
-        raise _Retry
-    return doc
 
 
 def _step(doc, config):
@@ -388,9 +416,9 @@ def _metrics(record, path):
         conn.close()
 
 
-def _ready(record):
+def _ready(record, minimum=1):
     body = json.loads(_metrics(record, '/ready'))
-    if body.get('status') != 200 or type(body.get('readyConnections')) is not int or body['readyConnections'] < 4:
+    if body.get('status') != 200 or type(body.get('readyConnections')) is not int or body['readyConnections'] < minimum:
         raise _Retry
     return str(UUID(body['connectorId']))
 
@@ -399,7 +427,19 @@ def _serving(record):
     if not record:
         return False
     body = json.loads(_metrics(record, '/ready'))
-    return body.get('status') == 200 and body.get('readyConnections', 0) > 0
+    lines = body.get('readyConnections')
+    if type(lines) is not int or lines < 0 or body.get('status') not in (200, 503):
+        raise _Retry
+    return lines > 0
+
+
+def _down(active):
+    from vibe import remote_access as remote
+    try:
+        return not _serving(active)
+    except Exception:
+        # No metrics is not proof of an outage. An exited process is.
+        return remote._cloudflared_pid_state(active['pid']) in ('dead', 'other')
 
 
 def _count(record):
@@ -409,7 +449,7 @@ def _count(record):
     return value
 
 
-def _prove(config, record, end):
+def _prove(config, active, record, end):
     from vibe import remote_access as remote
     url = remote._public_health_url(config)
     if not url:
@@ -426,6 +466,8 @@ def _prove(config, record, end):
                 pass  # A visitor's request also counts, even if our own probe failed.
             if _count(record) > baseline:
                 return True
+            if _down(active):
+                break  # Recheck under L before relaxing the promotion gate.
     return False
 
 
@@ -455,20 +497,47 @@ def promoted(state, signature=None) -> None:
         state[_HASH] = active[_HASH]
 
 
-def keep_running(config, signature, desired) -> bool:
+def keep_running(config, signature, desired, *, explicit: bool) -> bool:
     from vibe import remote_access as remote
-    if not signature or signature.get(_HASH) == desired.get(_HASH) or not _path().is_file():
+    if not signature or signature.get(_HASH) == desired.get(_HASH):
         return False
     try:
-        return (_step(_read(pairing_epoch(config)), config) == _AFTER
-                and _serving(remote._state_connector('active')))
+        epoch = pairing_epoch(config)
+        if not epoch or _step(_read(epoch), config) != _AFTER:
+            return False
+    except OSError:
+        pass  # A journal read failure says nothing about the running line.
+    try:
+        return _serving(remote._state_connector('active'))
     except Exception:
-        return True  # An inconclusive probe is not a reason to stop a working connector.
+        return not explicit  # A person can retry; automatic restore preserves an uncertain line.
 
 
 def _reachable(config):
     from vibe import remote_access as remote
     return remote._tcp_tunnel_reachable(remote._bounded_tunnel_addresses(), bind_address=remote._configured_edge_bind_address(config))
+
+
+def _trial(config, active, record):
+    """Protect a serving line. If it breaks mid-trial, the first registration wins."""
+    from vibe import remote_access as remote
+    end = time.monotonic() + remote.RECOVERY_READY_TIMEOUT_SECONDS
+    while time.monotonic() < end:
+        if not remote._is_cloudflared_pid(record['pid']) or remote._state_connector('candidate') != record:
+            raise _Retry
+        lost = _down(active)
+        try:
+            survivor = _ready(record, 1 if lost else 4)
+        except Exception:
+            time.sleep(min(.25, max(0, end - time.monotonic())))
+            continue
+        if lost:
+            return survivor, False
+        try:
+            return survivor, _bounded(_PROOF_SECONDS, lambda limit: _prove(config, active, record, limit))
+        except _Deadline:
+            return survivor, False
+    return None, False
 
 
 def _candidate(config, doc, request, active):
@@ -499,22 +568,19 @@ def _candidate(config, doc, request, active):
                         remote._discard_candidate_connector(orphan)
                     raise
                 record = remote._state_connector('candidate')
-            if not remote._wait_candidate_ready(pid, url):
-                raise _Retry
-            survivor = _ready(record)
-            try:
-                proved = _bounded(_PROOF_SECONDS, lambda end: _prove(config, record, end))
-            except _Deadline:
-                proved = False  # Unreachable public name, including a stuck resolver.
+            survivor, proved = _trial(config, active, record)
             with _admit(config, doc['epoch'], doc, request), remote._CONNECTOR_LOCK:
-                if (remote._state_connector('active') != active or remote._state_connector('candidate') != record
-                        or _ready(record) != survivor):
+                if remote._state_connector('active') != active or remote._state_connector('candidate') != record:
                     raise _Retry
-                if not proved:
+                lost = _down(active)
+                if not lost and not proved:
                     _write(doc, {**doc['step'], 'misses': doc['step']['misses'] + 1})
                     raise _Retry
+                current = _ready(record, 1 if lost else 4)
+                if survivor is not None and current != survivor:
+                    raise _Retry
                 try:
-                    old = remote._promote_candidate_connector(pid, runtime_signature=signature)
+                    old = remote._promote_candidate_connector(pid, runtime_signature=signature, registered_only=lost)
                 except OSError:
                     # State is published before the two PID files. Finish just
                     # that bookkeeping if the state swap already succeeded.
@@ -682,7 +748,8 @@ class Monitor:
             if answer == 'disabled':
                 if new:
                     retire()
-                return _DAY
+                    return _DAY
+                return 600
             if after and remote._state_connector('active') != active:
                 raise _Retry
             if answer == 'finished' or (after and answer == 'renewal_closed'):

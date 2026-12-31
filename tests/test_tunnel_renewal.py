@@ -33,6 +33,11 @@ from vibe import tunnel_renewal as renew
 from vibe.account_session_revoke import pairing_epoch
 
 FIXTURES = Path(__file__).parent / 'fixtures'
+class _Peer(SimpleNamespace):
+    def __repr__(self):
+        return '<loopback issuer>'
+
+
 def token():
     payload = dict(a='test-account', t='test-tunnel', s=base64.b64encode(secrets.token_bytes(32)).decode())
     return base64.b64encode(json.dumps(payload).encode()).decode()
@@ -83,7 +88,7 @@ def home(tmp_path, owner, paired, monkeypatch, caplog, capfd):
     cloud.tunnel_token = old
     system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
         {item.key: getattr(cloud, item.field) for item in system.REMOTE_FIELDS})
-    peer = SimpleNamespace(old=old, new=new, requests=[], responses=[], probes=0, visit='candidate', callback=None)
+    peer = _Peer(old=old, new=new, requests=[], responses=[], probes=0, visit='candidate', callback=None)
 
     class Peer(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -289,7 +294,7 @@ def test_first_404_is_quiet_but_later_404_keeps_an_uncertain_operation(live):
         with pytest.raises(renew._Retry):
             advance(live, answer)
         assert status() == 'open_before_token' and remote._RECOVERY_THREAD is None
-    assert advance(live, 'not_enabled') == 86400 and status() == 'open_before_token'
+    assert advance(live, 'not_enabled') == 600 and status() == 'open_before_token'
     assert advance(live, 'invalid_device_secret') == 600 and binding_health.rejected_at(V2Config.load()) is None
     assert advance(live, 'token') == 0 and len({r['operation_id'] for r in live.requests[1:]}) == 1
     assert live.requests[0]['operation_id'] != live.requests[1]['operation_id']
@@ -352,6 +357,92 @@ def test_live_but_refused_old_child_does_not_hold_up_a_new_one(live, monkeypatch
     advance(live, 'token')
     advance(live)
     assert not runtime.pid_alive(live.pid) and get('active', '/digest').text == digest(live.new)
+
+
+def test_partial_candidate_counts_as_a_miss_while_old_serves(live, monkeypatch):
+    advance(live, 'token')
+    monkeypatch.setenv('TEST_CONNECTOR_LINES', '2')
+    monkeypatch.setattr(remote, 'RECOVERY_READY_TIMEOUT_SECONDS', 1.25)
+    for n in range(1, 4):
+        with pytest.raises(renew._Retry):
+            advance(live)
+        assert json.loads(renew._path().read_bytes())['step']['misses'] == n
+        assert not remote._state_connector('candidate') and runtime.pid_alive(live.pid)
+    assert advance(live) == 15 and live.probes == 0
+
+
+def test_one_line_survivor_can_finish_after_ordinary_restart(live, monkeypatch):
+    advance(live, 'token')
+    assert remote.stop_connector()['ok']
+    monkeypatch.setenv('TEST_CONNECTOR_LINES', '1')
+    assert remote.restore_connector()['started']
+    survivor = get('active', '/ready').json()['connectorId']
+    advance(live, 'finished')
+    assert status() == 'renewed' and live.requests[-1]['connector_id'] == survivor
+
+
+@pytest.mark.parametrize('lines', ['1', '4'])
+def test_dead_bridge_needs_no_public_probe(live, monkeypatch, lines):
+    advance(live, 'token')
+    live.lines.write_text('0')
+    monkeypatch.setattr(remote, '_tcp_tunnel_reachable', lambda *a, **kw: True)
+    monkeypatch.setattr(remote, 'RECOVERY_READY_TIMEOUT_SECONDS', 1.5)
+    monkeypatch.setenv('TEST_CONNECTOR_LINES', lines)
+    advance(live)
+    assert not runtime.pid_alive(live.pid) and live.probes == 0
+    assert get('active', '/digest').text == digest(live.new)
+    advance(live, 'finished')
+    assert status() == 'renewed'
+
+
+@pytest.mark.parametrize('shape', ['truncated', 'missing_generation', 'bad_misses', 'operation'])
+def test_bad_journal_is_ignored_without_blocking_other_starts(live, caplog, shape):
+    advance(live, 'token')
+    doc = json.loads(renew._path().read_bytes())
+    if shape == 'missing_generation':
+        doc['step'].pop('generation')
+    elif shape == 'bad_misses':
+        doc['step']['misses'] = 'oops'
+    elif shape == 'operation':
+        doc['operation'] = []
+    raw = json.dumps(doc)
+    renew._path().write_text(raw[:-1] if shape == 'truncated' else raw)
+    assert status() == status() == 'none'
+    config = V2Config.load()
+    with remote._connector_lifecycle():
+        pid, url = remote._start_candidate_connector(config, remote._resolve_binary(config), 'auto')
+    remote._discard_candidate_connector(pid, expected_url=url)
+    assert len([r for r in caplog.records if r.name == renew.__name__]) == 1
+    assert doc['epoch'] not in caplog.text
+    live.lines.write_text('0')
+    assert remote.start()['started'] and get('active', '/digest').text == digest(live.new)
+
+
+def test_unreadable_journal_does_not_override_connector_health(live, monkeypatch):
+    advance(live, 'token')
+    read = Path.read_bytes
+
+    def refuse(path):
+        if path == renew._path():
+            raise PermissionError
+        return read(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'read_bytes', refuse)
+        with pytest.raises(PermissionError):
+            advance(live)
+        assert remote.start()['started'] is False and runtime.pid_alive(live.pid)
+        live.lines.write_text('0')
+        assert remote.start()['started'] and get('active', '/digest').text == digest(live.new)
+
+
+def test_explicit_start_can_replace_a_silent_bridge(live):
+    live.lines.write_text('silent')
+    assert not remote.start()['started']  # unchanged credentials: ordinary Start checks argv, not the port
+    live.lines.write_text('4')
+    advance(live, 'token')
+    live.lines.write_text('silent')
+    assert not remote.restore_connector()['started']  # uncertainty alone is not an automatic stop
+    assert remote.start()['started'] and get('active', '/digest').text == digest(live.new)
 
 
 def test_ready_timeout_and_mismatched_metrics_owner_keep_the_old_pid(live, monkeypatch):

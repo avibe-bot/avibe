@@ -5593,7 +5593,8 @@ def _start(
             desired_sig = _runtime_signature(config, binary)
             from vibe.connection_runtime import keep_temporary_connector
             if ((running_sig == desired_sig or keep_temporary_connector(config, binary, running_sig)
-                 or (tunnel_renewal.ENABLED and tunnel_renewal.keep_running(config, running_sig, desired_sig)))
+                 or (tunnel_renewal.ENABLED and tunnel_renewal.keep_running(
+                     config, running_sig, desired_sig, explicit=record_request)))
                     and _running_connector_has_metrics(current.get("pid"))):
                 _retire_legacy_cloudflared(config, binary)
                 _report_runtime_status_async(config, event="start")

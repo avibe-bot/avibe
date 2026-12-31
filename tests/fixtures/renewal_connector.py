@@ -18,7 +18,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         global count
         state = Path(f'{port}.lines')
-        lines = int(state.read_text()) if state.is_file() else 4
+        if state.is_file() and state.read_text() == 'silent':
+            return
+        lines = int(state.read_text()) if state.is_file() else int(os.environ.get('TEST_CONNECTOR_LINES', 4))
         status = 200
         if self.path == '/ready':
             status = 200 if lines else 503
