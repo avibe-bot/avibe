@@ -20,6 +20,7 @@ import {
   type LetterFriend,
   type LetterFriendProposal,
 } from '@/components/workbench/letters/friendsApi';
+import { changeContactLabels, parseContactLabels, type ContactLabelsChange } from '@/lib/contactLabels';
 import type { LettersUnavailableReason } from '@/components/workbench/letters/lettersWire';
 import {
   QuietMailApiError,
@@ -350,7 +351,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       }
       return takeIn(address, confirmed, name, { kind: 'owner', bot: null }, remark);
     },
-    editFriend: async ({ id, name, remark, partner }): Promise<FriendsEditOutcome> => {
+    editFriend: async ({ id, name, remark, labels, partner }): Promise<FriendsEditOutcome> => {
       rt.checkRefusal('edit', makeError);
       if (name !== undefined && (Array.from(name).length > FRIEND_NAME_MAX_LENGTH || hasControlChar(name))) {
         throw makeError(422, { error: 'invalid_request' });
@@ -365,6 +366,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
         if (!each) throw partner === undefined ? makeError(422, { error: 'invalid_request' }) : makeError(409, { error: 'changed' });
         if (name !== undefined) each.called = name.trim() || null;
         if (remark !== undefined) each.remark = remark.trim() || null;
+        if (labels !== undefined) each.labels = parseContactLabels(changeContactLabels(each.labels, labels));
         rt.emitMutated();
         return { kind: 'empty' };
       }
@@ -393,6 +395,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
           name: nextName,
           named: nextNamed,
           remark: nextRemark,
+          ...(labels !== undefined ? { labels: parseContactLabels(changeContactLabels(cur.labels, labels)) } : {}),
         };
         state.friends = state.friends.map((f, i) => (i === friendIndex ? updated : f));
         rt.emitMutated();
@@ -638,6 +641,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
             id: String(body.id ?? ''),
             ...(typeof body.name === 'string' ? { name: body.name } : {}),
             ...(typeof body.remark === 'string' ? { remark: body.remark } : {}),
+            ...(body.labels ? { labels: body.labels as ContactLabelsChange } : {}),
             ...(typeof body.partner === 'string' ? { partner: body.partner } : {}),
           });
           return outcome.kind === 'empty' ? {} : outcome.entry;

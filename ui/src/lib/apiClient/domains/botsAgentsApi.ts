@@ -13,6 +13,7 @@ import {
   type BotEmojiAvatarInput,
   type BotRemovalCounts,
 } from '../../bots';
+import type { ContactLabelsChange } from '../../contactLabels';
 import type { CustomAssistant, TrialProgressEvent, TrialResult } from '../../customAssistants';
 import { mcpPath } from '../../mcpPath';
 import { ApiError, type ApiTransport } from '../transport';
@@ -277,7 +278,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     })),
     updateBot: async (
       handle: string,
-      payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean; voice?: string },
+      payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean; voice?: string; labels?: ContactLabelsChange },
     ): Promise<Bot> => botFromResponse(await botRequest(`/api/bots/${encodeURIComponent(handle)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
