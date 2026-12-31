@@ -13724,6 +13724,9 @@ def cmd_start(
             service_pid = resolved_pid
         if service_ready:
             runtime.write_status("running", "pid={}".format(service_pid), service_pid, ui_pid)
+            from core.program_layer import ProgramLayers
+
+            ProgramLayers().started()
         elif desktop_receipt:
             alive = runtime.pid_alive(service_pid)
             detail = (

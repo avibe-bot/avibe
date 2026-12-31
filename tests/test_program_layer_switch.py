@@ -136,7 +136,7 @@ def test_a_full_disk_refuses_at_the_press_and_is_not_held_against_the_layer(swit
     monkeypatch.setattr(daily_backup, "has_room", lambda: False)
     asked = []
     monkeypatch.setattr(program_layer_switch, "request_change", lambda program, *, why: asked.append(program) or {"ok": None})
-    layers = SimpleNamespace(available=True, active=OLD, ready=lambda: {"name": NEW}, previous=lambda: SEALED)
+    layers = SimpleNamespace(available=True, active=OLD, ready=lambda: {"name": NEW}, way_back=lambda: SEALED)
     monkeypatch.setattr(program_layer, "ProgramLayers", lambda: layers)
     assert api.change_program(NEW) == {"ok": False, "error": "disk_full"}
     assert api.change_program("back") == {"ok": None} and asked == [SEALED]  # Going back needs no copy.
@@ -338,6 +338,25 @@ def test_the_job_starts_the_old_program_again_only_when_it_had_stopped_it(monkey
     assert code != 0 and len(jobs) == runs
     if stopped:
         assert (jobs[1]["trigger"], jobs[1]["delay_seconds"], jobs[1].get("switch")) == ("program-layer-back", 0.0, None)
+
+
+def test_a_change_does_not_start_beside_a_restart_that_is_under_way(monkeypatch, tmp_path):
+    import os
+
+    from vibe import runtime
+
+    started, path = [], tmp_path / "restart_status.json"
+    monkeypatch.setattr(runtime, "get_restart_status_path", lambda: path)
+    monkeypatch.setattr(restart_supervisor.subprocess, "Popen", lambda command, **_: started.append(command) or SimpleNamespace(pid=1))
+    monkeypatch.setattr(restart_supervisor, "remote_restart_refusal", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "outside_desktop_session", lambda: False)
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/app/bin/vibe")
+    running = {"state": "running", "supervisor_pid": os.getpid(), "supervisor_start_token": runtime.process_start_token(os.getpid())}
+    path.write_text(json.dumps(running))
+    assert restart_supervisor.schedule_restart(trigger="withdrawn", program=SEALED) == {"ok": False, "error": "update_in_progress"}
+    assert started == [] and json.loads(path.read_text()) == running
+    path.write_text(json.dumps({**running, "state": "succeeded"}))
+    assert restart_supervisor.schedule_restart(trigger="withdrawn", program=SEALED)["ok"] is None and len(started) == 1
 
 
 def test_the_restart_command_carries_the_program(monkeypatch, tmp_path):

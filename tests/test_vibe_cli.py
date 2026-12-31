@@ -1671,12 +1671,17 @@ def start_runtime(monkeypatch):
 def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     monkeypatch, capsys, start_runtime, reused, open_browser,
 ):
+    from core import program_layer
+
+    ready = []
+    monkeypatch.setattr(program_layer.ProgramLayers, "started", lambda self: ready.append(True))
     if reused:
         start_runtime.service_path.write_text("1234", encoding="utf-8")
         start_runtime.ui_path.write_text("5678", encoding="utf-8")
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: None if reused else 1234)
 
     assert cli.cmd_start(open_browser=open_browser) == 0
+    assert ready == [True]  # The loader counted this start of a layer, whoever started the service.
 
     output = capsys.readouterr().out
     assert start_runtime.spawned == ([] if reused else ["service", "ui"])

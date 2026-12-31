@@ -9610,7 +9610,7 @@ def change_program(program: str) -> dict:
     if not layers.available:
         return {"ok": False, "error": "not_available"}
     if program == "back":
-        target = layers.previous()
+        target = layers.way_back()
         if target == (layers.active or "sealed"):
             return {"ok": False, "error": "nothing_before"}
         return request_change(target, why="back")

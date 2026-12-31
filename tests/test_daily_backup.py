@@ -75,6 +75,18 @@ def test_a_copy_made_under_writes_and_checkpoints_is_one_committed_moment(home):
     assert not list(copy.parent.glob(".*")) and not list(copy.parent.glob("*-wal"))
 
 
+def test_a_copy_of_a_linked_database_has_what_is_only_in_its_wal(home, tmp_path):
+    link = tmp_path / "state" / "vibe.sqlite"
+    link.parent.mkdir()
+    link.symlink_to(home)
+    with closing(sqlite3.connect(home)) as conn:  # Open, so that the WAL stays.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA wal_autocheckpoint = 0")
+        conn.execute("INSERT INTO pairs VALUES (7, 7)")
+        conn.commit()
+        assert rows(daily_backup.make_copy(now=NOW, source=link)) == (1, 7, 7)
+
+
 def test_one_copy_a_day_and_the_last_two_are_kept(home):
     for day in range(10):
         daily_backup.make_copy(now=NOW + timedelta(days=day), source=home)
