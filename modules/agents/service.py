@@ -424,6 +424,11 @@ class AgentService:
         its next start. The chat says so once, before anything the new conversation answers.
         """
         await self.controller.message_handler._attach_backend_handoff(request.context, agent.name, request)
+        spec = dict(request.context.platform_specific or {})
+        for key in ("agent_session_target", "agent_run_target"):
+            if isinstance(spec.get(key), dict):  # Read before the Turn: a chat that was forked would be forked anew.
+                spec[key] = {**spec[key], "native_session_fork": None, "metadata": {}}
+        request.context.platform_specific = spec
         language = str(getattr(getattr(self.controller, "config", None), "language", "en") or "en")
         try:
             await emit_output(self.controller, request.context, Notice(

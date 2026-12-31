@@ -16,6 +16,7 @@ from core.handlers.session_handler import (
     ClaudeBackendDisabledError,
     ClaudeInputNotSentError,
     ClaudeSessionNotFoundError,
+    claude_holds_any,
 )
 from core.agent_output import (
     DeliveryReceipt,
@@ -860,7 +861,9 @@ class ClaudeAgent(BaseAgent):
                     self._release_service_runtime_turn(context)
             raise
         except Exception as e:
-            if isinstance(e, ClaudeSessionNotFoundError) and e.history_gone and await self.leave_lost_native(request, e.session_id):
+            if isinstance(e, ClaudeSessionNotFoundError) and e.history_gone and await self.leave_lost_native(
+                request, e.session_id, claude_holds_any,
+            ):
                 self._remove_pending_request(runtime_session_key, request)
                 self._mark_session_idle_if_no_pending_requests(runtime_session_key)
                 raise NativeHistoryLost from e

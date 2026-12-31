@@ -99,6 +99,19 @@ CLAUDE_REMOTE_SANDBOX = {"enabled": False}
 CLAUDE_ABANDONED_CONNECT_TIMEOUT_SECONDS = 10.0
 
 
+async def claude_holds_any(session_ids: list[str]) -> bool:
+    """Whether Claude Code's home, as this start used it, has the transcript of one of these."""
+    from vibe.claude_config import get_claude_home
+
+    projects = get_claude_home() / "projects"
+
+    def look() -> bool:
+        with os.scandir(projects) as folders:
+            return any(os.path.isfile(os.path.join(folder.path, f"{sid}.jsonl")) for folder in folders for sid in session_ids)
+
+    return await read_folder(projects, look)
+
+
 class ClaudeSessionNotFoundError(RuntimeError):
     """Claude Code could not resume a persisted session. ``history_gone``: its transcript is nowhere any more.
 
@@ -1898,7 +1911,10 @@ class SessionHandler(BaseHandler):
         except Exception as exc:
             router = getattr(self.controller, "model_hub_runtime", None)
             record_failure = getattr(router, "record_native_failure", None)
-            if callable(record_failure):
+            stderr_text = "\n".join(claude_stderr_lines)
+            match = CLAUDE_NO_CONVERSATION_RE.search(stderr_text) or CLAUDE_NO_CONVERSATION_RE.search(str(exc))
+            # A conversation that is not there was never put to a model: no fault of the source.
+            if callable(record_failure) and not match:
                 try:
                     await record_failure(context, str(exc))
                 except Exception:
@@ -1916,8 +1932,6 @@ class SessionHandler(BaseHandler):
                 composite_key,
                 terminal_turn_id=terminal_turn_id or None,
             )
-            stderr_text = "\n".join(claude_stderr_lines)
-            match = CLAUDE_NO_CONVERSATION_RE.search(stderr_text) or CLAUDE_NO_CONVERSATION_RE.search(str(exc))
             if match:
                 # FAIL LOUD: a session bound to a native id that no longer resumes
                 # (cleaned up by Claude Code, or gone) surfaces the error rather than

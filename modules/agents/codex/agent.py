@@ -266,6 +266,19 @@ class CodexResumeUnavailableError(RuntimeError):
         super().__init__(detail or f"thread {thread_id} was not opened")
 
 
+async def _holds_any(transport: CodexTransport, threads: list[str]) -> bool:
+    """Whether Codex knows one of these threads and its file is there."""
+    for thread_id in threads[:10]:
+        try:
+            stored = await transport.send_request("thread/read", {"threadId": thread_id, "includeTurns": False})
+        except CodexRPCError:
+            continue
+        path = (stored.get("thread") or {}).get("path")
+        if path and await read_folder(os.path.dirname(path), lambda path=path: os.path.isfile(path)):
+            return True
+    return False
+
+
 def _is_gone(path: str) -> bool:
     """Only what the system says is not there. A file it does not let us see may still be."""
     try:
@@ -906,7 +919,9 @@ class CodexAgent(BaseAgent):
                     except Exception as retry_err:
                         e = retry_err  # fall through to normal error handling
 
-            if isinstance(e, CodexResumeUnavailableError) and e.history_unreadable and await self.leave_lost_native(request, e.thread_id):
+            if isinstance(e, CodexResumeUnavailableError) and e.history_unreadable and await self.leave_lost_native(
+                request, e.thread_id, lambda threads: _holds_any(transport, threads),
+            ):
                 self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
                 raise NativeHistoryLost from e
             if isinstance(e, CodexRPCError) and (

@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from modules.im import MessageContext
 from modules.im.base import FileAttachment
@@ -153,11 +153,16 @@ class BaseAgent(ABC):
             return getter(context)
         return self.im_client
 
-    async def leave_lost_native(self, request: AgentRequest, native_session_id: str) -> bool:
-        """Whether the chat can go on from Avibe's record, now that the program is known to have lost its own.
+    async def leave_lost_native(
+        self, request: AgentRequest, native_session_id: str, holds_any: Callable[[list[str]], Awaitable[bool]],
+    ) -> bool:
+        """Whether the chat can go on from Avibe's record, now that the program does not have its own.
 
         The adapter then settles what it holds of this attempt and raises ``NativeHistoryLost``;
         else it reports the loss as before. Only for a chat's own conversation, never a subagent's.
+
+        ``holds_any`` tells whether the program has one of these other conversations of this Avibe. Where it has none,
+        it may be looking at another home, or at a disk that is not there: the lost one can come back, so its link stays.
         """
         payload = getattr(request.context, "platform_specific", None) or {}
         session_id = self._reserved_agent_session_id(request.context) or payload.get("agent_session_id")
@@ -166,15 +171,23 @@ class BaseAgent(ABC):
         ):
             return False
 
-        def leave() -> bool:
-            from storage.agent_session_rows import leave_lost_native
-            from storage.db import get_cached_sqlite_engine
+        from storage.agent_session_rows import leave_lost_native, other_natives
+        from storage.db import get_cached_sqlite_engine
 
+        def others() -> list[str]:
+            with get_cached_sqlite_engine().connect() as conn:
+                return other_natives(conn, str(session_id), self.name)
+
+        def leave() -> bool:
             with get_cached_sqlite_engine().begin() as conn:
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
                 return leave_lost_native(conn, str(session_id), backend=self.name, native_session_id=native_session_id)
 
         try:
+            known = await asyncio.to_thread(others)
+            if not known or not await holds_any(known):
+                logger.info("Session %s keeps its lost %s conversation: its store is not known to be the same", session_id, self.name)
+                return False
             return await asyncio.to_thread(leave)
         except Exception:
             logger.warning("Session %s could not leave its lost %s conversation", session_id, self.name, exc_info=True)

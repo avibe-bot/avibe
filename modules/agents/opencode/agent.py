@@ -1771,7 +1771,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # result emit during the poll. Defensive: tolerate controllers
                 # without streaming completion support.
                 _mark = getattr(self.controller, "mark_turn_complete", None)
-                if callable(_mark):
+                goes_on = task.done() and not task.cancelled() and isinstance(task.exception(), NativeHistoryLost)
+                if callable(_mark) and not goes_on:
                     # The first release wins, even if Stop's silent result is still pending.
                     if task.cancelled() and task in self._stopped_request_tasks:
                         _mark(request.context, settled_by=SETTLED_BY_STOPPED)
@@ -1882,7 +1883,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._finish_prestart_cancellation(request)
             raise
         except OpenCodeResumeUnavailableError as e:
-            if await self.leave_lost_native(request, e.session_id):
+            lost = e.session_id
+
+            async def holds_any(others: list[str]) -> bool:
+                # An older OpenCode does not see what a newer one has written, and answers as if it were gone.
+                await asyncio.to_thread(
+                    verify_session_not_downgraded, self.sessions, _target_agent_session_id(request), lost, server,
+                    backend=self.name,
+                )
+                for other in others[:10]:
+                    if await server.get_session(other, request.working_path):
+                        return True
+                return False
+
+            if await self.leave_lost_native(request, e.session_id, holds_any):
                 raise NativeHistoryLost from e
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             # The previous session is gone server-side — surface it as a terminal

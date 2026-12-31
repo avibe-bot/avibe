@@ -1465,7 +1465,7 @@ def leave_lost_native(conn: Connection, session_id: str, *, backend: str, native
         or row["status"] == "archived"
         or str(row["agent_backend"] or "") != backend
         or not native_session_id
-        or str(decode_session_value(row["native_session_id"]) or "") != native_session_id
+        or row["native_session_id"] != native_session_id
         or is_bot_session(conn, session_id)
     ):
         return False
@@ -1475,9 +1475,10 @@ def leave_lost_native(conn: Connection, session_id: str, *, backend: str, native
         binding={"active_session_id": str(session_id), "replaced_at": now, "reason": "native_history_gone", "to_backend": backend},
     )
     metadata = decode_metadata_object(row["metadata_json"])
-    # Spent when the lost native was bound; on a row without one they would fork again.
-    metadata.pop("fork_source_native_session_id", None)
-    metadata.pop("fork_source_backend", None)
+    # Spent when the lost native was bound; on a row without one they would fork again. And what Codex' old thread
+    # was told belongs to that thread.
+    for spent in ("fork_source_native_session_id", "fork_source_backend", "codex_prompt_strategy"):
+        metadata.pop(spent, None)
     metadata[BACKEND_HANDOFF_METADATA_KEY] = {
         "id": uuid.uuid4().hex, "from_backend": backend, "from_native": native_session_id, "to_backend": backend,
         "switched_at": now,
@@ -1489,6 +1490,29 @@ def leave_lost_native(conn: Connection, session_id: str, *, backend: str, native
                 metadata_json=json.dumps(metadata, separators=(",", ":"), ensure_ascii=False))
     )
     return True
+
+
+def not_left_behind(native_session_id: str) -> Any:
+    """For the UPDATE that binds: the row has not left this very native meanwhile. A read before it reserves nothing."""
+
+    metadata = agent_sessions.c.metadata_json
+    left = case(
+        (func.json_valid(metadata) == 1, func.json_extract(metadata, f"$.{BACKEND_HANDOFF_METADATA_KEY}.from_native")),
+        else_=None,
+    )
+    return func.coalesce(left, "") != native_session_id
+
+
+def other_natives(conn: Connection, session_id: str, backend: str, *, limit: int = 40) -> list[str]:
+    """The native conversations this Avibe's other sessions have in ``backend``, newest first."""
+
+    return [str(native) for native in conn.scalars(
+        select(agent_sessions.c.native_session_id)
+        .where(agent_sessions.c.agent_backend == backend, agent_sessions.c.id != str(session_id))
+        .where(func.coalesce(agent_sessions.c.native_session_id, "") != "", agent_sessions.c.status != "archived")
+        .order_by(agent_sessions.c.updated_at.desc())
+        .limit(limit)
+    ) if not str(native).startswith(JSON_VALUE_PREFIX)]
 
 
 def pending_backend_handoff(metadata: Any) -> dict[str, Any] | None:
