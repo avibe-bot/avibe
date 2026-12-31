@@ -1342,6 +1342,57 @@ async def test_partner_two_phones_late_put_clock_back_and_old_app_compatibility(
     assert future_ends[0]["dismiss_at"] == future_ends[0]["ended_at"]
     assert validate_relay_request(future_ends[0])
 
+    # Clock steps backwards BEFORE terminal_at (started at 02:00, Turn fails or person-stops at 01:00 < started):
+    # terminal outcome MUST still be preserved (failed -> failed 1h, person_stop -> immediate stopped),
+    # with outgoing relay timestamps clamped to started <= ended <= dismiss.
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pt-back-fail", delivery_id="pd-back-fail", created_at=iso(t_future), active=True)
+    now[0] = t_future
+    back_fail_token = "bf" * 32
+    assert (await service.handle("put", "local", "act-back-fail", {
+        "session_id": "ses_main", "turn_id": "partner:ses_main",
+        "push_registration_id": REGISTRATION, "activity_token": back_fail_token, "requested_at": t_future, "scope": "partner",
+    }))["status_code"] == 200
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pt-back-fail", outcome="failed", settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(session_turns.update().where(session_turns.c.id == "pt-back-fail").values(terminal_at=iso(t_fall)))
+    sent.clear()
+    now[0] = t_fall
+    await service.tick()
+    now[0] = t_fall + 20
+    await service.tick()
+    bf_ends = [p for p in sent if p["activity_token"] == back_fail_token and p["event"] == "end"]
+    assert len(bf_ends) == 1
+    assert bf_ends[0]["phase"] == "failed"
+    assert bf_ends[0]["dismiss_at"] == bf_ends[0]["ended_at"] + 3600
+    assert validate_relay_request(bf_ends[0])
+
+    # Same backward clock step for person_stop: immediate stopped (no 20s wait).
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pt-back-stop", delivery_id="pd-back-stop", created_at=iso(t_future + 10), active=True)
+    now[0] = t_future + 10
+    back_stop_token = "b5" * 32
+    assert (await service.handle("put", "local", "act-back-stop", {
+        "session_id": "ses_main", "turn_id": "partner:ses_main",
+        "push_registration_id": REGISTRATION, "activity_token": back_stop_token, "requested_at": t_future + 10, "scope": "partner",
+    }))["status_code"] == 200
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pt-back-stop", outcome="canceled", settled_by="user_stop", evidence_kind="test",
+            evidence={"ending": {"cause": "person_stop"}},
+        )
+        conn.execute(session_turns.update().where(session_turns.c.id == "pt-back-stop").values(terminal_at=iso(t_fall + 5)))
+    sent.clear()
+    now[0] = t_fall + 5
+    await service.tick()
+    bs_ends = [p for p in sent if p["activity_token"] == back_stop_token and p["event"] == "end"]
+    assert len(bs_ends) == 1
+    assert bs_ends[0]["phase"] == "stopped"
+    assert bs_ends[0]["dismiss_at"] == bs_ends[0]["ended_at"] + 3600
+    assert validate_relay_request(bs_ends[0])
+
     # Non-partner Session rejects scope="partner"; legacy 5-key PUT keeps turn scope & 1 h done;
     # temporary Agent starting Turn stays 409 before native acceptance.
     assert (await service.handle("put", "local", "act-bad", {**BODY, "scope": "partner"}))["status_code"] == 400

@@ -286,6 +286,14 @@ def partner_snapshot(
     if live is not None or queued is not None:
         since = unix(live["started_at"] or live["created_at"]) if live is not None else unix(queued["submitted_at"])
         started = started_at if started_at is not None else since
+        next_turn_id = last_turn_id
+        if mode == "put" and next_turn_id is None:
+            if live is not None:
+                next_turn_id = "pre:"
+            else:
+                prev = _latest_partner_turn(conn, person)
+                prev_id = prev["id"] if (prev is not None and prev["state"] == "terminal") else ""
+                next_turn_id = f"pre:{prev_id}"
         return {
             "turn_id": partner_turn_id,
             "phase": "needsYou" if needs_you else "working",
@@ -294,7 +302,7 @@ def partner_snapshot(
             "confirmed_at": max(started, now),
             "partner": True,
             "last_busy_at": now,
-            "last_turn_id": last_turn_id,
+            "last_turn_id": next_turn_id,
         }
 
     if mode == "offer":
@@ -347,14 +355,28 @@ def partner_snapshot(
     # Work completed between two ticks counts ONCE per terminal Turn: take min(terminal_at, now)
     # the first time that Turn is seen and remember its id so a future terminal_at after a
     # backward clock step never keeps moving last_busy_at forward on later ticks.
+    # Associate the terminal Turn independently of terminal_at >= started_at so a backward clock
+    # step while a Turn runs (making terminal_at < started_at) still preserves failed/stopped
+    # outcomes while excluding pre-existing terminal Turns recorded as "pre:<id>" at PUT time.
     recent_turn = None
-    if latest_terminal is not None and latest_end is not None and latest_end >= started:
-        recent_turn = latest_terminal
-        if latest_terminal["id"] != seen_turn_id:
-            clamped_latest_end = min(latest_end, now)
-            if clamped_latest_end > effective_busy:
-                effective_busy = clamped_latest_end
-            seen_turn_id = latest_terminal["id"]
+    if latest_terminal is not None and latest_end is not None:
+        latest_start = unix(latest_terminal["started_at"] or latest_terminal["created_at"])
+        is_preexisting = seen_turn_id == f"pre:{latest_terminal['id']}"
+        belongs_to_card = (
+            not is_preexisting
+            and (
+                (seen_turn_id is not None and (seen_turn_id == latest_terminal["id"] or seen_turn_id.startswith("pre:")))
+                or latest_end >= started
+                or latest_start >= started
+            )
+        )
+        if belongs_to_card:
+            recent_turn = latest_terminal
+            if latest_terminal["id"] != seen_turn_id:
+                clamped_latest_end = min(latest_end, now)
+                if clamped_latest_end > effective_busy:
+                    effective_busy = clamped_latest_end
+                seen_turn_id = latest_terminal["id"]
 
     # Person-pressed Stop with nothing else waiting: end immediately (no 20 s wait).
     if recent_turn is not None and latest_person_stop:
