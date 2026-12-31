@@ -414,20 +414,23 @@ it('falls back to localStore offline for root and uncached expanded projects, wi
 
   // Failed Load-more on a live root keeps server cursor/hasMore intact, never writes offline rows to topics:list, and recovers cleanly.
   const liveServer = fullServer();
-  for (let i = 2; i <= 15; i += 1) liveServer.put(`r${i + 10}`, { at: at(i) });
+  for (let i = 2; i <= 20; i += 1) liveServer.put(`r${i + 10}`, { at: at(i) });
   setLocalSnapshotPrincipal('local');
   await storeTopic('sesghostroot1', null, 200);
+  await storeTopic('r15', null, 5);
   setLocalSnapshotPrincipal(null);
-  const livePage = open(liveServer);
-  await settle();
-  expect(livePage.list.group(null).hasMore).toBe(true);
+  // Install the readTopicPage mock BEFORE open() copies server.api (finding C).
   const origReadPage = liveServer.api.readTopicPage;
   liveServer.api.readTopicPage = vi.fn()
     .mockRejectedValueOnce(new Error('500 transient'))
     .mockImplementation(origReadPage);
+  const livePage = open(liveServer);
+  await settle();
+  expect(livePage.list.group(null).hasMore).toBe(true);
   act(() => livePage.list.loadMore(null));
   await settle();
   expect(livePage.list.group(null).rows?.some((row) => row.id === 'sesghostroot1')).toBe(true);
+  expect(livePage.list.group(null).rows?.some((row) => row.id === 'r15')).toBe(true);
   expect(livePage.list.group(null).hasMore).toBe(true);
   // Persisting topics:list must NOT include synthetic offline row sesghostroot1.
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
@@ -436,9 +439,42 @@ it('falls back to localStore offline for root and uncached expanded projects, wi
   await settle();
   const rootSaved = await readLocalSnapshot('topics:list', 1, (value) => value as { pages: Record<string, { rows: Array<{ id: string }> }> });
   expect(rootSaved?.pages?.root?.rows.some((row) => row.id === 'sesghostroot1')).toBe(false);
-  // Next Load-more retries the server cursor and strips synthetic offline rows.
+
+  // Finding B: a live stream event in an offline-appended row (r15) promotes it out of
+  // offlineRowIds so the next Load-more never strips it when it sorts above the cursor.
+  act(() => {
+    liveServer.answer('r15', 500, 'live answer in r15')();
+  });
+  await settle(600);
   act(() => livePage.list.loadMore(null));
   await settle();
   expect(livePage.list.group(null).rows?.some((row) => row.id === 'sesghostroot1')).toBe(false);
+  expect(livePage.list.group(null).rows?.some((row) => row.id === 'r15')).toBe(true);
   expect(livePage.list.group(null).rows?.length).toBeGreaterThan(8);
+  cleanup();
+
+  // Finding A: a 403 on Load-more strips offline-appended rows from live groups so they
+  // neither remain on screen nor get persisted into topics:list.
+  const refuseMoreServer = fullServer();
+  for (let i = 2; i <= 15; i += 1) refuseMoreServer.put(`r${i + 10}`, { at: at(i) });
+  setLocalSnapshotPrincipal('local');
+  await storeTopic('sesghostrefuse1', null, 200);
+  setLocalSnapshotPrincipal(null);
+  refuseMoreServer.api.readTopicPage = vi.fn()
+    .mockRejectedValueOnce(new Error('502 transient'))
+    .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+  const refuseMorePage = open(refuseMoreServer);
+  await settle();
+  act(() => refuseMorePage.list.loadMore(null));
+  await settle();
+  expect(refuseMorePage.list.group(null).rows?.some((row) => row.id === 'sesghostrefuse1')).toBe(true);
+  act(() => refuseMorePage.list.loadMore(null));
+  await settle();
+  expect(refuseMorePage.list.group(null).rows?.some((row) => row.id === 'sesghostrefuse1')).toBe(false);
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  vi.restoreAllMocks();
+  await settle();
+  const afterRefuseSaved = await readLocalSnapshot('topics:list', 1, (value) => value as { pages: Record<string, { rows: Array<{ id: string }> }> });
+  expect(afterRefuseSaved?.pages?.root?.rows.some((row) => row.id === 'sesghostrefuse1')).toBe(false);
 });

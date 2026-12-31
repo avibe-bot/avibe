@@ -649,4 +649,26 @@ describe('conversation prefetch', () => {
     await runIdle(prefetch.CHAT_PREFETCH_PACE_MS);
     expect(requested()).toEqual(['ses_topic_1']);
   });
+
+  it('caps transient retries per chat so a failing main Bot cannot starve other chats (finding E) and fresh chats do not consume the cap (finding D)', async () => {
+    // 8 fresh stored chats whose session last_active_at is newer than their message time, plus 1 older unstored chat.
+    for (let i = 0; i < 8; i += 1) {
+      await storeAs(`ses_fresh_${i}`, `fresh ${i}`, '2026-12-31T09:00:00Z');
+    }
+    apiFetch.mockImplementation(async (path: string) => (
+      sessionOf(path) === 'ses_main'
+        ? Response.json({ error: 'internal' }, { status: 500 })
+        : bootstrapResponse(sessionOf(path))
+    ));
+    const freshInbox = Array.from({ length: 8 }, (_, i) => ({ sessionId: `ses_fresh_${i}`, lastActivityAt: '2026-12-31T09:00:00Z' }));
+    prefetch.prefetchChatSnapshots(freshInbox, { pinned: 'ses_main' });
+    prefetch.offerChatPrefetchSource('topics', [{ sessionId: 'ses_unstored_9', lastActivityAt: '2026-12-31T07:00:00Z' }]);
+    await runIdle();
+    expect(requested()).toEqual(['ses_main']);
+    // Re-offering while ses_main failed must NOT put ses_main back ahead of ses_unstored_9.
+    prefetch.prefetchChatSnapshots(freshInbox, { pinned: 'ses_main' });
+    await runIdle(prefetch.CHAT_PREFETCH_SLOW_BACKOFF_MS + 1000);
+    expect(requested()).toEqual(['ses_main', 'ses_unstored_9']);
+    expect(await titleOf('ses_unstored_9')).toBe('live ses_unstored_9');
+  });
 });

@@ -263,6 +263,22 @@ export function createTopicListSource() {
   const firstRows = () => FIRST_ROWS;
   const windowOf = (key: string) => list.windows.get(key) ?? 0;
   const windowChanged = (key: string) => list.windows.set(key, windowOf(key) + 1);
+  const clearOfflineRowId = (id: string): boolean => {
+    let removed = false;
+    for (const [key, ids] of list.offlineRowIds) {
+      if (!ids.delete(id)) continue;
+      removed = true;
+      if (ids.size === 0) list.offlineRowIds.delete(key);
+    }
+    return removed;
+  };
+
+  /** Promote an offline-appended row to live once the server speaks for it via
+   *  the stream, and read its full authoritative row so capabilities/fields match. */
+  const promoteOfflineRow = (id: string) => {
+    if (clearOfflineRowId(id)) dueRow(id, { provisional: true });
+  };
+
   const stripOfflineRows = (state: TopicState, keys?: Iterable<string>): TopicState => {
     const targets = keys ? [...keys] : [...list.offlineRowIds.keys()];
     let next = state;
@@ -368,19 +384,22 @@ export function createTopicListSource() {
       if (isAuthError(error)) {
         list.refused = true;
         list.storedPages = {};
-        list.offlineRowIds.clear();
-        // Drop any painted rows on auth refusal so stale cached rows never outlive a 401/403.
+        // Strip offline-appended rows from live groups AND drop painted groups
+        // BEFORE clearing offlineRowIds, so refused offline rows never stay on
+        // screen or get written into topics:list.
         tell((state) => {
-          let changed = false;
-          const nextGroups = { ...state.groups };
-          for (const [key, group] of Object.entries(state.groups)) {
+          const stripped = stripOfflineRows(state);
+          let changed = stripped !== state;
+          const nextGroups = { ...stripped.groups };
+          for (const [key, group] of Object.entries(stripped.groups)) {
             if (group.painted) {
               nextGroups[key] = { ...group, sessions: null, painted: false, loading: false, loadingMore: false, error: true };
               changed = true;
             }
           }
-          return changed ? { ...state, groups: nextGroups } : state;
+          return changed ? { ...stripped, groups: nextGroups } : state;
         });
+        list.offlineRowIds.clear();
         for (const key of open) {
           if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: false, error: true }));
         }
@@ -484,18 +503,20 @@ export function createTopicListSource() {
         if (status === 401) list.refused = true;
         list.refusedPlaces.add(key);
         delete list.storedPages[key];
-        list.offlineRowIds.delete(key);
+        // Strip offline-appended rows from this place BEFORE deleting its id set.
         tell((state) => {
-          const group = state.groups[key];
-          if (!group?.painted) return state;
+          const stripped = stripOfflineRows(state, [key]);
+          const group = stripped.groups[key];
+          if (!group?.painted) return stripped;
           return {
-            ...state,
+            ...stripped,
             groups: {
-              ...state.groups,
+              ...stripped.groups,
               [key]: { ...group, sessions: null, painted: false, loading: false, loadingMore: false, error: true },
             },
           };
         });
+        list.offlineRowIds.delete(key);
         tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
         return;
       }
@@ -568,6 +589,7 @@ export function createTopicListSource() {
       // Its place, or a page with the chat in it, has answered since: that is newer,
       // whether this one has a row or says there is none.
       else if (!chatOvertaken(id, read) && !(row && placeOvertaken(keyOf(row.project_id), read))) {
+        clearOfflineRowId(id);
         saysOf(read, null, [id]);
         change(sinceRead(read, row ? putTopic(row) : dropTopic(id)), { counts: true });
       }
@@ -689,6 +711,7 @@ export function createTopicListSource() {
       change(moveTopic(id, { from: data.previous_project_id, to: place, scopeId: data.scope_id ?? null }), {
         counts: true, moved: { id, to: place },
       });
+      promoteOfflineRow(id);
       // How many unread messages went with it is not known without its row; it matters
       // while the numbers are the answer's own.
       if (id in before.unreadPlaces && !heldRow(before, id) && !host.unreadKnown()) dueList();
@@ -709,6 +732,7 @@ export function createTopicListSource() {
         const pin = pinned ?? row.pinned;
         return title === row.title && pin === row.pinned ? row : { ...row, title, pinned: pin };
       }));
+      promoteOfflineRow(id);
       // Pinned rows come first, so one that is not held was pinned just now.
       if (pinned && listed && !heldRow(list.state, id)) isMissing(id, keyOf(place));
       return;
@@ -728,11 +752,13 @@ export function createTopicListSource() {
     // Input or a Show Page event, which may be the last words of the chat, or work that nobody sees: no ``sentence``.
     if (!listed || data.sorted_at === undefined) return;
     change(answerTopic(id, { sentence: data.sentence, sortedAt: data.sorted_at }));
+    promoteOfflineRow(id);
     spoke(id, keyOf(place), data.sorted_at);
   };
 
   /** A chat left the list, from ``place`` if the page is told. */
   const gone = (id: string, place: TopicPlace | undefined) => {
+    clearOfflineRowId(id);
     const counted = placeOf(list.state, id) !== undefined || id in list.state.arriving;
     change(dropTopic(id), { counts: true });
     // Told twice, as an archive made here is, it is counted off once.
@@ -754,6 +780,7 @@ export function createTopicListSource() {
     if (row.sorted_at === undefined) return;
     const { session_id: id, sorted_at: sortedAt, sentence } = row;
     change(answerTopic(id, { sentence, sortedAt }));
+    promoteOfflineRow(id);
     if (row.unread_count > 0) change(noteUnreadPlace(id, row.project_id));
     spoke(id, keyOf(row.project_id), sortedAt);
   };

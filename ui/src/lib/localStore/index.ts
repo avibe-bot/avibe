@@ -120,8 +120,16 @@ type Watermark = { low: OrderKey | null; high: OrderKey | null; observedAt: numb
 /** ``forgottenAt``: the session was forgotten then (in any tab). It stays on
  *  the record, through later writes, until no answer read before it can still
  *  land; ``ranges`` hold only what was written since. An answer read
- *  before it may not bring it back; the marker outlives every such answer. */
-type StoredRanges = { sessionId: string; ranges: CoverageRange[]; watermarks?: Watermark[]; forgottenAt?: number };
+ *  before it may not bring it back; the marker outlives every such answer.
+ *  ``tailGap``: true when a streamed row landed above the newest covered range
+ *  (e.g. after a stream disconnect) and no newer tail page has closed it yet. */
+type StoredRanges = {
+  sessionId: string;
+  ranges: CoverageRange[];
+  watermarks?: Watermark[];
+  forgottenAt?: number;
+  tailGap?: boolean;
+};
 type Tombstone = { id: string; sessionId: string; observedAt: number };
 
 // ---------------------------------------------------------------------------
@@ -727,6 +735,8 @@ export async function recordLocalStorePage(
       sessionId,
       ranges,
       watermarks: [...watermarks, { low: reach.low, high: reach.high, observedAt }],
+      // A tail page closes any tail gap; non-tail pages preserve an existing gap marker.
+      ...(reach.high !== null && current?.tailGap ? { tailGap: true } : {}),
       // Kept: an answer read before the forget may still be on its way.
       ...(current?.forgottenAt != null ? { forgottenAt: current.forgottenAt } : {}),
     } satisfies StoredRanges);
@@ -1058,12 +1068,21 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
         );
         if (!outcome.written) continue;
         if (outcome.movedFrom) movedOutSessions.add(outcome.movedFrom);
-        if (current && item.streamLiveAtArrival) {
-          rangesBySession.set(sessionId, {
-            ...current,
-            ranges: extendTailCoverage(current.ranges, orderKeyOf(row), streamToken),
-          });
-          dirtyRanges.add(sessionId);
+        if (current) {
+          const rowKey = orderKeyOf(row);
+          const nextRanges = item.streamLiveAtArrival
+            ? extendTailCoverage(current.ranges, rowKey, streamToken)
+            : current.ranges;
+          const covered = isCovered(nextRanges, rowKey, streamToken);
+          const nextTailGap = !covered ? true : current.tailGap;
+          if (nextRanges !== current.ranges || nextTailGap !== current.tailGap) {
+            rangesBySession.set(sessionId, {
+              ...current,
+              ranges: nextRanges,
+              ...(nextTailGap ? { tailGap: true } : {}),
+            });
+            dirtyRanges.add(sessionId);
+          }
         }
         let rows = writtenBySession.get(sessionId);
         if (!rows) {
@@ -2064,17 +2083,6 @@ function summaryForRow(row: WorkbenchMessage, reader: string): RowSummary | null
   return null;
 }
 
-/** Whether the stored ranges still cover the session's newest stored activity
- *  without a tail gap (e.g. a streamed row arriving after a stream disconnect). */
-function rangesCoverTailActivity(stored: StoredSession, ranges: readonly CoverageRange[]): boolean {
-  if (ranges.length === 0) return false;
-  const last = ranges[ranges.length - 1];
-  if (tailHolds(last, currentStreamToken())) return true;
-  if (last.to === null) return stored.bytes === 0;
-  if (!stored.lastActiveAt) return true;
-  return stored.lastActiveAt <= last.to.at;
-}
-
 /** Whether ``sessionId`` can paint from the store right now and how fresh it is,
  *  without touching or evicting the in-memory hot set. */
 export function readLocalStoreWarmState(sessionId: string): Promise<LocalStoreWarmState | null> {
@@ -2117,7 +2125,8 @@ export function readLocalStoreWarmIndex(): Promise<Map<string, LocalStoreWarmSta
       const paintable = Boolean(
         stored.chrome
         && rangeRecord
-        && rangesCoverTailActivity(stored, rangeRecord.ranges),
+        && rangeRecord.ranges.length > 0
+        && !rangeRecord.tailGap,
       );
       const lastActiveAt = laterTime(
         stored.lastActiveAt,

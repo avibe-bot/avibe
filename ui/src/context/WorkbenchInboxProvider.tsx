@@ -919,7 +919,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     }
     const candidates = stored
       .map((entry) => inboxSessionFromLocalStore(entry, unreadBySessionRef.current[entry.session.id] ?? 0))
-      .filter((row): row is InboxSession => row !== null);
+      .filter((row): row is InboxSession => row !== null)
+      .sort(byActivityDesc);
     if (candidates.length === 0) return;
     const existingIds = new Set(inboxSessionsRef.current.map((s) => s.session_id));
     if (existingIds.size === 0) {
@@ -1061,7 +1062,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       const remaining = stored
         .filter((entry) => !loaded.has(entry.session.id))
         .map((entry) => inboxSessionFromLocalStore(entry, unreadBySessionRef.current[entry.session.id] ?? 0))
-        .filter((row): row is InboxSession => row !== null);
+        .filter((row): row is InboxSession => row !== null)
+        .sort(byActivityDesc);
       if (remaining.length === 0) {
         if (!preserveServerCursor && cursorRef.current === OFFLINE_LOCAL_STORE_CURSOR) {
           applyNextCursor(null);
@@ -2258,7 +2260,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         }
         const candidates = stored
           .map((entry) => inboxSessionFromLocalStore(entry, unreadBySessionRef.current[entry.session.id] ?? 0))
-          .filter((row): row is InboxSession => row !== null);
+          .filter((row): row is InboxSession => row !== null)
+          .sort(byActivityDesc);
         if (candidates.length === 0) return;
         const existingIds = new Set(inboxSessionsRef.current.map((row) => row.session_id));
         if (existingIds.size === 0) {

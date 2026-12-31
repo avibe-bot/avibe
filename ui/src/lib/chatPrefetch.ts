@@ -52,6 +52,8 @@ const CHAT_PREFETCH_MAX_SLOW_BACKOFF_MS = 120_000;
 /** Quiet period after any touch/pointer/keyboard/wheel interaction. */
 export const CHAT_PREFETCH_INTERACTION_COOLDOWN_MS = 2000;
 const CHAT_PREFETCH_LOCK_RETRY_MS = 2000;
+/** Transient retries per chat per page opening before giving up on that chat. */
+const CHAT_PREFETCH_MAX_TRANSIENT_RETRIES = 2;
 const WARM_LOCK_NAME = 'avibe.local-store.warm';
 const IDLE_TIMEOUT_MS = 4000;
 const IDLE_FALLBACK_MS = 1500;
@@ -183,6 +185,7 @@ type Queued = {
 let activeReader: string | null = getLocalSnapshotPrincipal();
 const sourceCandidates = new Map<ChatPrefetchSource, readonly NormalizedCandidate[]>();
 const attempted = new Set<string>();
+const failureCounts = new Map<string, number>();
 const refreshed = new Set<string>();
 let fetchedInDocument = 0;
 let authStopped = false;
@@ -216,6 +219,7 @@ function resetForReader(nextReader: string | null): void {
   clearScheduledTimers();
   sourceCandidates.clear();
   attempted.clear();
+  failureCounts.clear();
   refreshed.clear();
   fetchedInDocument = 0;
   authStopped = false;
@@ -434,11 +438,14 @@ function buildQueue(
   unstored.sort(byNewest);
   stale.sort(byNewest);
 
-  const ranked = [...unstored, ...stale].slice(0, limit);
   const queuedIds = new Set(queue.map((item) => item.sessionId));
-  for (const candidate of ranked) {
+  const eligible = [...unstored, ...stale].filter((candidate) => {
     const key = attemptKeyOf(candidate.sessionId, candidate.lastActivityAt);
-    if (attempted.has(key) || queuedIds.has(candidate.sessionId)) continue;
+    return !attempted.has(key) && !queuedIds.has(candidate.sessionId);
+  });
+  const remainingBudget = Math.max(0, limit - fetchedInDocument - queue.length);
+  for (const candidate of eligible.slice(0, remainingBudget)) {
+    const key = attemptKeyOf(candidate.sessionId, candidate.lastActivityAt);
     attempted.add(key);
     queuedIds.add(candidate.sessionId);
     const warm = warmIndex.get(candidate.sessionId);
@@ -517,8 +524,9 @@ async function pump(): Promise<void> {
       if (getLocalSnapshotPrincipal() !== readerAtStart) return;
       if (warmIndex === null) {
         // Store cannot be read or claimed (e.g. IndexedDB blocked): never warm
-        // into a store that would drop every fetched response.
-        queue = [];
+        // into a store that would drop every fetched response, and give queued
+        // items back so they can warm if the store later becomes readable.
+        returnQueueToUntried();
         return;
       }
       if (!environmentAllowsPrefetch()) {
@@ -677,17 +685,20 @@ async function prefetchOne(item: Queued): Promise<boolean> {
         return;
       }
       // Every other failure (unreachable home / network error / 429 / 5xx / etc.):
-      // back off without consuming the per-open budget, and give the attempt back
-      // so warming resumes once the home recovers.
+      // back off without consuming the per-open budget, and retry up to a small
+      // per-chat limit at the back of the queue (never resetting `refreshed` so a
+      // failing main Bot cannot starve other chats).
       consecutiveSlow += 1;
       const backoff = Math.min(
         CHAT_PREFETCH_SLOW_BACKOFF_MS * (2 ** (consecutiveSlow - 1)),
         CHAT_PREFETCH_MAX_SLOW_BACKOFF_MS,
       );
       slowBackoffUntil = Date.now() + backoff;
-      attempted.delete(item.attemptKey);
-      if (isPinnedRefresh) refreshed.delete(sessionId);
-      queue.push(item);
+      const fails = (failureCounts.get(item.attemptKey) ?? 0) + 1;
+      failureCounts.set(item.attemptKey, fails);
+      if (fails <= CHAT_PREFETCH_MAX_TRANSIENT_RETRIES) {
+        queue.push(item);
+      }
     }
   });
 
