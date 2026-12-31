@@ -2053,9 +2053,8 @@ def restart_receipt(turn: dict[str, Any]) -> dict[str, Any]:
 
 
 def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
-    """The request a Vibey Turn's native start recorded (its Agent, model, effort, and
-    instructions), or ``{}``."""
-    execution = _start_receipt(turn).get("vibey_execution")
+    """Selection at acceptance; Vibey records its full request, native adapters their route."""
+    execution = _start_receipt(turn).get("vibey_execution" if turn.get("backend", "vibey") == "vibey" else "run_route")
     return dict(execution) if isinstance(execution, dict) else {}
 
 

@@ -13758,26 +13758,47 @@ class SessionTurnManager:
 
         return await asyncio.to_thread(_query)
 
-    def _codex_final(self, turn_id: str) -> tuple[str, str, str] | None:
-        """Off-loop read. The native Turn id alone does not identify its conversation."""
-        from modules.agents.codex.search_history import completed_answer
+    @staticmethod
+    def _claude_has_later_input(conn: Connection, turn_id: str) -> bool:
+        # The transcript proves only the primary input. Claude cannot reconcile an
+        # unknown write after restart; it can retire only once this Turn ends.
+        return any(
+            d["state"] in ("steering", "reconciling_steer")
+            or (d["state"] == "accepted" and d["turn_role"] == "steer")
+            for d in delivery_store.deliveries_for_turn(conn, turn_id)
+        )
 
+    def _native_final(self, turn_id: str, *, shutdown: bool = False) -> tuple[str, str, str] | None:
+        """Off-loop read. The native Turn id alone does not identify its conversation."""
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
-            if not turn or turn["backend"] != "codex" or turn["state"] != "active" or not turn["native_turn_id"]:
+            if not turn or turn["state"] != "active" or not turn["native_turn_id"]:
                 return None
-            thread = self._codex_thread(conn, turn["session_id"])
-        answer = completed_answer(thread, turn["native_turn_id"]) if thread else None
+            if shutdown and turn["backend"] == "claude" and self._claude_has_later_input(conn, turn_id):
+                return None
+            thread = self._native_thread(conn, turn["session_id"], turn["backend"])
+        if not thread:
+            return None
+        if turn["backend"] == "claude":
+            from modules.agents.native_sessions.claude import completed_answer as claude_answer
+
+            answer = claude_answer(thread, delivery_store.recorded_execution(turn))
+        elif turn["backend"] == "codex":
+            from modules.agents.codex.search_history import completed_answer
+
+            answer = completed_answer(thread, turn["native_turn_id"])
+        else:
+            return None
         return (thread, turn["native_turn_id"], answer) if answer else None
 
     @staticmethod
-    def _codex_thread(conn: Connection, session_id: str) -> str:
+    def _native_thread(conn: Connection, session_id: str, backend: str = "codex") -> str:
         return str(decode_session_value(conn.scalar(select(agent_sessions.c.native_session_id).where(
-            agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == "codex",
+            agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend,
             agent_sessions.c.status == "active",
         ))) or "")
 
-    async def _recover_codex_final(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
+    async def _recover_native_final(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
         """Use the live terminal dispatcher, including its delivery and Run receipts."""
         from core.agent_output import TurnEnd, emit_output
         from core.restart_resume import stop_requested
@@ -13787,7 +13808,7 @@ class SessionTurnManager:
             return True
         self._recovering_finals.add(turn_id)
         try:
-            found = await asyncio.to_thread(self._codex_final, turn_id)
+            found = await asyncio.to_thread(self._native_final, turn_id)
             if not found:
                 return False
             thread, native, answer = found
@@ -13797,10 +13818,13 @@ class SessionTurnManager:
                 if not turn or turn["state"] != "active" or turn["start_attempt_id"] != attempt_id:
                     return True
                 if (turn["native_turn_id"] != native or turn["start_receipt_outcome"] != "accepted"
-                        or self._codex_thread(conn, session_id) != thread
+                        or self._native_thread(conn, session_id, turn["backend"]) != thread
                         or stop_requested(conn, turn) or turn_id in self._early_stops):
                     return False
-                if delivery_store.turn_has_unresolved_steer(conn, turn_id):
+                if turn["backend"] == "claude":
+                    if self._claude_has_later_input(conn, turn_id):
+                        return False
+                elif delivery_store.turn_has_unresolved_steer(conn, turn_id):
                     self._retry_restart_recovery(session_id, turn_id)
                     return True
                 initial = delivery_store.initial_deliveries_for_turn(conn, turn_id)
@@ -14458,8 +14482,8 @@ class SessionTurnManager:
                 try:
                     if self._start_is_live(target_session, turn_id, attempt_id):
                         continue  # a late restart pass can overlap a new live owner
-                    if (backend == "codex" and not is_outage_trial
-                            and await self._recover_codex_final(target_session, turn_id, attempt_id)):
+                    if (backend in ("codex", "claude") and not is_outage_trial
+                            and await self._recover_native_final(target_session, turn_id, attempt_id)):
                         recovered.append(target_session)
                         continue
                     if backend == "vibey" and not is_outage_trial:
@@ -16250,7 +16274,8 @@ class SessionTurnManager:
             )
             if not user_stopped and owner["backend"] == "vibey":
                 continue
-            if not user_stopped and owner["backend"] == "codex" and await asyncio.to_thread(self._codex_final, turn_id):
+            if (not user_stopped and owner["backend"] in ("codex", "claude")
+                    and await asyncio.to_thread(self._native_final, turn_id, shutdown=True)):
                 continue  # Preserve the accepted Turn and its Runs for startup delivery.
             settled_by = SETTLED_BY_STOPPED if user_stopped else SETTLED_BY_RESTARTED
             try:
