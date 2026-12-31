@@ -421,8 +421,14 @@ def test_conversation_prefetch_does_not_renew_remote_cookie(monkeypatch):
         ("GET", "/api/sessions/ses_a/bootstrap", {"X-Avibe-Prefetch": "1"}, False),
         # Opening the chat makes the same read without the header, and renews.
         ("GET", "/api/sessions/ses_a/bootstrap", {}, True),
-        # The declaration covers that one read only.
-        ("GET", "/api/sessions/ses_a/messages", {"X-Avibe-Prefetch": "1"}, True),
+        # LSYNC-013: the deeper idle pages are background reads too. The
+        # three catch-up reads never renew, even from an older worker.
+        ("GET", "/api/sessions/ses_a/messages", {"X-Avibe-Prefetch": "1"}, False),
+        ("GET", "/api/sessions/ses_a/messages", {}, True),
+        ("GET", "/api/sessions/ses_a/changes", {}, False),
+        ("GET", "/api/sync/sessions", {}, False),
+        ("POST", "/api/sync/visible", {}, False),
+        ("GET", "/api/sync/visible", {}, True),
         ("GET", "/api/sessions/ses_a/bootstrap/extra", {"X-Avibe-Prefetch": "1"}, True),
         ("POST", "/api/sessions/ses_a/bootstrap", {"X-Avibe-Prefetch": "1"}, True),
     ):

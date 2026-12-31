@@ -625,16 +625,21 @@ tables, not an existing home's `state_meta` or history. No backfill on upgrade.
 
 All are viewer-level reads. Each response carries:
 
-- `reader`: the `/api/session` `author_id`;
+- `reader`: the `/api/session` `author_id`, and `instance_role`;
 - `incarnation` and `floor_seq`;
 - `access_digest` (section 5.5).
 
-Cursors are opaque strings of the form `<incarnation>.<seq>`.
+Cursors are opaque strings of the form `<incarnation>.<seq>`. Both GETs
+return `changes`, `has_more` and `next_cursor`. The limit bounds the rows
+scanned, not those returned: follow `has_more` even on an empty page. The
+room is the `session_id`, including for a topic, not the partner who answers.
+Rights, private empty rooms and detail policy follow the live list and
+transcript, not a separate rule for sync.
 
 - **`GET /api/sync/sessions?cursor=<cursor>&limit=200`.** Sessions changed after
   the cursor, coalesced per session, in `seq` order:
-  - `{session_id, op: 'upsert', session, last_seq}` for a session the reader
-    may read now and that is active;
+  - `{session_id, op: 'upsert', session, last_seq, role, details_hidden}` for a
+    session the reader may read now and that is active;
   - `{session_id, op: 'remove', reason: 'archived'}` for an archived one.
   - A session the reader cannot read now never appears.
   - Without a cursor, the endpoint runs in snapshot mode. It pages the
@@ -642,15 +647,17 @@ Cursors are opaque strings of the form `<incarnation>.<seq>`.
     separate from the log cursor:
     - the first snapshot request pins `resume_cursor`, the log head when the
       snapshot started, and every page repeats it;
-    - each page returns `snapshot_after`, the last session id it covered, and
-      `has_more`;
-    - the client passes `snapshot_after` until `has_more` is false. Only then
-      does it switch to incremental mode with `resume_cursor`.
+    - `snapshot_after` is an opaque, reader-bound continuation. Even when
+      a page finishes on an unreadable room it reveals no id. A restart or
+      a change to reader or digest can reset an unfinished snapshot;
+    - pass it until `has_more` is false. On that last page `next_cursor` is
+      the pinned `resume_cursor`; only then switch to incremental mode.
 
     Changes made while the snapshot was paging come back in incremental mode,
     because the cursor was pinned before the first page.
-- **`GET /api/sessions/:id/changes?since=<seq>&limit=200`.** The current state
-  of every message in that session changed after `since`, in `seq` order:
+- **`GET /api/sessions/:id/changes?since=<cursor>&limit=200`.** Returns
+  `session_id`, `details_hidden` and changes `{message_id, seq, op, message?}`
+  in `seq` order:
   - `op: 'upsert'` with the transcript payload, for a row now in this session
     with a transcript type;
   - `op: 'remove'` for a row that left the session or the transcript;
@@ -658,11 +665,13 @@ Cursors are opaque strings of the form `<incarnation>.<seq>`.
   - Authorization is the same session check as `GET .../messages`.
 - **`POST /api/sync/visible {session_ids: [...]}`** (CSRF-protected, at most
   500 ids per call, so the client batches). Returns the subset the reader may
-  read now. Unreadable and nonexistent ids are indistinguishable, so the
+  read now as `session_ids`, with `room_access` keyed by those ids giving
+  `{role, details_hidden}`. Unreadable and nonexistent ids are indistinguishable, so the
   endpoint reveals nothing about other sessions. Section 5.5 explains
   why this is a check and not a tombstone stream.
 - **`sync_seq` on existing reads.** The bootstrap and `GET .../messages` add
-  `sync_seq`, the log head when the read ran.
+  `reader`, `incarnation` and `sync_seq`, the numeric log head in the same
+  read transaction as the messages.
   - The server reads the head before it reads the rows. A cursor that starts
     early only replays changes, and replaying is idempotent because changes
     carry current state. A cursor that starts late would skip changes.
@@ -673,9 +682,9 @@ Cursors are opaque strings of the form `<incarnation>.<seq>`.
   - An unverified range still paints at once. Online, it is revalidated by its
     page request, as in Phase 1, until backfill or a view replaces it. It is
     never read as local-only truth.
-- **Background requests do not renew the session.** Backfill and push-worker
-  reads send `X-Avibe-Prefetch: 1`, and `renew_remote_access_cookie` learns the
-  new paths. An unattended device must not keep a session alive.
+- **Background requests do not renew the session.** The three sync reads
+  never renew. Idle bootstrap and messages reads (including older pages)
+  send `X-Avibe-Prefetch: 1`. The same reads by a person still renew.
 
 **Limits.**
 
@@ -686,9 +695,10 @@ Cursors are opaque strings of the form `<incarnation>.<seq>`.
   - its `seq` is above the log head. This is a cheap extra guard; rotating
     the incarnation on restore is what makes restores safe.
 
-  On a reset, the client marks the affected ranges unverified, takes the
-  session list again in snapshot mode, and starts each held session over from
-  a fresh tail. Nothing is wiped.
+  A global reset invalidates old ranges and restarts the snapshot. A room
+  history rewrite (such as returning to a saved context) resets **only**
+  that room: the changes response names its `session_id`. Never serve a
+  replaced history as current. Rebuild from a fresh tail.
 - SQLite has a single writer, so seqs become visible in commit order. A reader
   never sees seq n+1 before seq n, and advancing a cursor past the scanned
   rows skips nothing.
@@ -718,11 +728,14 @@ On a metered connection, only session rows and tails sync.
 
 - The event stream stays the low-latency path. Its rows are applied at once, as
   today.
-- `message.new`, `message.updated`, and `session.activity` gain `seq`. The
-  publisher reads the change it wrote in its own transaction. This lets the
-  client tell whether a streamed row is newer than what it pulled.
-- Not every write publishes an event, so the log is the source of truth. A
-  session's cursor advances only by pulling `changes since`, which happens:
+- **Only a sync read moves a cursor, never an event.** A bootstrap or
+  messages read can initialize it. Stored `message.new` and `message.updated`
+  get `seq` with the words they publish. `session.activity` can carry the
+  sequence of its current list projection, not the age of a lifecycle event.
+  A sequence can suggest a pull or identify a row already held. A synthetic
+  or legacy event without a sequence changes the screen as today and nothing
+  in the bookkeeping. Losing or doubling an event cannot skip a change.
+- A session catches up by pulling `changes since`:
   - at `turn.end`;
   - on reconnect, replacing today's 50-row tail reconcile, so a gap of any size
     is recovered;
@@ -746,8 +759,8 @@ tell a reader about sessions they cannot see.
 **Gaining access.**
 
 - Every sync response carries `access_digest`, a hash of the reader's instance
-  role, readable project ids (`accessible_project_ids`), and hidden Bot
-  session ids. Its cost is bounded by the number of projects.
+  role, readable projects and roles for non-managers, and the visible partner
+  roster and effective detail policy. It does not enumerate conversations.
 - When the digest differs from `meta.accessDigest`, the client takes the
   readable session list again in snapshot mode and adds what it lacks.
 - `authorization.changed`, launch, and resume each trigger a feed pull. A group
@@ -762,8 +775,15 @@ tell a reader about sessions they cannot see.
   - on `authorization.changed` and whenever the access digest changes;
   - after a session moves to another project;
   - every 10 minutes while visible.
-- Archive arrives as `op: 'remove'`, and live through `session.activity`
-  `archived` as today.
+- Offline, a device cannot learn of a downgrade. While the known sign-in
+  remains valid it can still show what it held. On contact, check **before**
+  drawing from the store. An instance role change in either direction clears
+  the store. A changed room role or `details_hidden`, also in either direction,
+  drops that room's saved rows before reading it afresh. The digest is only
+  an alarm: compare `room_access` to find which rooms changed.
+- Archive arrives as `op: 'remove'` only for a reader who may still open the
+  room. Take it out of active lists, not necessarily off the device. A restore
+  arrives as `upsert`.
 
 This replaces the Phase 1 whole-store clear on `authorization.changed` for the
 message store (decision D8).
@@ -849,8 +869,9 @@ history on the device until each conversation was read live again.
     set stays the same (LSYNC-002, found on the next live read until the
     Phase 2 visibility check);
   - a removed Bot's session.
-  The Phase 2 `access_digest` (section 5.5) adds hidden Bot session ids, and
-  turns a mismatch into a visibility check instead of a clear.
+  The Phase 2 digest (section 5.5) includes visible partners and their detail
+  policy. The visibility check, not the digest alone, fences a room that moved
+  without changing the set of readable projects.
 
 ### 6.3 Threats by surface
 

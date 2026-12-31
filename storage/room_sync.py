@@ -20,6 +20,10 @@ def _continuations() -> Fernet:
     return Fernet(Fernet.generate_key())
 
 
+class UnreadableRoom(Exception):
+    """A missing room and a room outside the reader's scope have one refusal."""
+
+
 def _access(conn, context, sid):
     role = project_access_service.chat_visibility_role(conn, context, sid, bot_conversation=True)
     if not project_access_service.role_allows(role, "viewer"):
@@ -114,7 +118,10 @@ class Pull:
         return page
 
     def messages(self, sid: str, since: str, limit: int) -> dict:
-        workbench_sessions_service.get_session(self.conn, sid, authorization_context=self.context, bot_conversation=True)
+        try:
+            workbench_sessions_service.get_session(self.conn, sid, authorization_context=self.context, bot_conversation=True)
+        except LookupError as exc:
+            raise UnreadableRoom from exc
         start = self.position.resume(since)
         if start is None or self.conn.exec_driver_sql(
             "SELECT 1 FROM sync_changes WHERE session_id=? AND entity_id IS NULL AND kind='reset' "

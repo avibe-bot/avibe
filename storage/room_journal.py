@@ -7,6 +7,7 @@ from threading import Event
 import time
 
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import OperationalError
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,29 @@ def position(conn: Connection) -> Position:
         "SELECT incarnation, floor_seq, coalesce((SELECT max(seq) FROM sync_changes), floor_seq) "
         "FROM sync_state WHERE id=1"
     ).one())
+
+
+_MESSAGE_SEQ = ("SELECT seq FROM sync_changes WHERE session_id IS ? AND entity_id=? "
+                "AND kind='message' AND message_type=?")
+_ROOM_SEQ = "SELECT seq FROM sync_changes WHERE session_id=? ORDER BY seq DESC LIMIT 1"
+
+
+def stamp_insert(conn: Connection, row: dict) -> None:
+    """Before commit, never at publish time: the next edit may already be in flight."""
+    try:
+        seq = conn.exec_driver_sql(_MESSAGE_SEQ, (row['session_id'], row['id'], row['type'])).scalar()
+    except OperationalError as error:
+        if 'no such table: sync_changes' not in str(error.orig):
+            raise
+        return  # Generic message writes also run against pre-journal schemas.
+    if seq is not None:
+        row['seq'] = seq
+
+
+def stamp_activity(conn: Connection, session_id: str, fields: dict) -> None:
+    """Hint for the list row being projected, not a sequence for the lifecycle event."""
+    if seq := conn.exec_driver_sql(_ROOM_SEQ, (session_id,)).scalar():
+        fields['seq'] = seq
 
 
 def rotate_on_restore(staged: sqlite3.Connection) -> bool:

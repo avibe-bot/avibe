@@ -526,6 +526,18 @@ def accessible_project_ids(
     }
 
 
+def _digest_projects(conn: Connection, context: AuthorizationContext):
+    # Use the batched project-list projection, not a policy read per project
+    # for every 200 changes. Require the same canonical scope as _project_scope.
+    query = (select(scopes.c.id, scopes.c.native_id, scope_settings.c.enabled)
+             .select_from(scopes.outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
+             .where(scopes.c.platform == 'avibe', scopes.c.scope_type == 'project'))
+    ids = [str(r.native_id) for r in conn.execute(query) if r.enabled != 0 and r.id == project_scope_id(r.native_id)]
+    return {pid: role for start in range(0, len(ids), 500)
+            for pid, role in active_project_roles(conn, context, ids[start:start + 500]).items()
+            if role_allows(role, 'viewer')}
+
+
 def reader_access_digest(conn: Connection, context: AuthorizationContext) -> str:
     """A digest of what ``context`` may read.
 
@@ -534,7 +546,7 @@ def reader_access_digest(conn: Connection, context: AuthorizationContext) -> str
     event stream down) and clear what it stored, as that event would have
     (``docs/plans/local-sync-store.md``, access digest). A role that manages the
     instance reads every project and every Session outside one, so its role
-    alone decides, and a new project leaves it unchanged. Any other role reads
+    alone decides project access, and a new project leaves it unchanged. Any other role reads
     the active projects its policies admit, so their ids are part of it: losing
     one changes the digest, as gaining one does.
     """
@@ -543,10 +555,9 @@ def reader_access_digest(conn: Connection, context: AuthorizationContext) -> str
     # A partner may be hidden or change its detail policy without touching
     # any room. Use the same roster projection as the conversation reader;
     # never hash (or return) the ids of another reader's private rooms.
-    from storage.agent_session_rows import visible_bot_session_ids
-    from storage.messages_service import details_hidden
-    basis['partners'] = [(sid, details_hidden(conn, sid, context)) for sid in sorted(visible_bot_session_ids(conn))]
+    from storage.agent_session_rows import visible_bot_details
+    basis['partners'] = visible_bot_details(conn, can_manage=context.can_manage_instance)
     if not (context.can_manage_projects and context.can_manage_instance):
-        basis["projects"] = sorted(accessible_project_ids(conn, context))
+        basis["projects"] = _digest_projects(conn, context)
     encoded = json.dumps(basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:32]

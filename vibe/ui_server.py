@@ -3530,8 +3530,8 @@ def _project_access_resource(path: str) -> tuple[str, str] | None:
 
 
 # How one message read before it was rewritten is a read of the conversation too; who gets it, its route decides.
-_BOT_CONVERSATION_READS = re.compile(r"(?:/bootstrap|/messages(?:/find|/[^/]+/versions)?|/activity|/turn-state)?")
-_BOT_CONVERSATION = frozenset({"bootstrap", "messages", "activity", "turn-state", "mark-read", "mark-unread", "attachments", "queue", "draft"})
+_BOT_CONVERSATION_READS = re.compile(r"(?:/bootstrap|/changes|/messages(?:/find|/[^/]+/versions)?|/activity|/turn-state)?")
+_BOT_CONVERSATION = frozenset({"bootstrap", "changes", "messages", "activity", "turn-state", "mark-read", "mark-unread", "attachments", "queue", "draft"})
 
 
 @app.before_request
@@ -13712,7 +13712,8 @@ def _read_sync(operation, *args):
     with _projects_engine().connect() as conn:
         # The cursor, ACL, current room and projected rows must all agree.
         conn.exec_driver_sql('BEGIN')
-        return JSONResponse(operation(Pull(conn, context, reader), *args))
+        result = operation(Pull(conn, context, reader), *args)
+    return JSONResponse(result, headers={'Cache-Control': 'private, no-store'})
 
 
 @app.get('/api/sync/sessions', include_in_schema=False)
@@ -13737,13 +13738,13 @@ def _sync_limit():
 
 @app.get('/api/sessions/{session_id}/changes', include_in_schema=False)
 async def sync_messages(session_id: str, starlette_request: FastAPIRequest):
-    from storage.room_sync import Pull
+    from storage.room_sync import Pull, UnreadableRoom
 
     def handler():
         try:
             return _read_sync(Pull.messages, session_id, request.args.get('since') or '', _sync_limit())
-        except LookupError:
-            return JSONResponse({'code': 'not_found'}, status_code=404)
+        except UnreadableRoom:
+            return jsonify({'ok': False, 'error': 'not_found'}), 404
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -18131,6 +18132,8 @@ def _workbench_payload_for_delivery(context, event_type, payload):
     card = None
     try:
         with _projects_engine().connect() as conn:
+            if event_type == 'session.activity':
+                conn.exec_driver_sql('BEGIN')
             projected = _workbench_event_payload_for_context(context, event_type, payload, list_conn=conn)
             data = _workbench_event_data(projected) if projected else None
             if not data:
@@ -18141,6 +18144,9 @@ def _workbench_payload_for_delivery(context, event_type, payload):
                 answer=event_type == 'inbox.session.updated' or data.get('event') in ('user_message', 'show_event'),
                 archived=data.get('event') == 'archived',
             )
+            if event_type == 'session.activity' and fields:
+                from storage import room_journal
+                room_journal.stamp_activity(conn, data['session_id'], fields)
     except Exception:
         logger.warning('List projection unavailable', exc_info=True)
         # Placement is optional; a failed list read must not swallow a

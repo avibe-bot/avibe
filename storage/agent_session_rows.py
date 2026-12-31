@@ -809,6 +809,15 @@ def visible_bot_session_ids(conn: Connection) -> set[str]:
     return set(conn.execute(_visible_bot_sessions()).scalars())
 
 
+def visible_bot_details(conn: Connection, *, can_manage: bool) -> dict[str, bool]:
+    """The reader's detail policy for the whole visible roster, in one query."""
+    from storage.models import agents
+
+    hide = func.json_extract(agents.c.metadata_json, '$.bot.hide_details')
+    return {row.id: not can_manage or row.hide != 0
+            for row in conn.execute(_visible_bot_sessions().add_columns(hide.label('hide')))}
+
+
 def visible_bot_backends(conn: Connection, agent_ids: set[str]) -> dict[str, str]:
     """Backend by Agent id, using the same visible permanent Session as the topic list."""
     from storage.models import agents

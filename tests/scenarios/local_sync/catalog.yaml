@@ -7,12 +7,44 @@ capability:
     - ui/src/lib/localStore/localStore.test.ts
     - ui/src/context/ApiContext.localStore.test.tsx
     - tests/test_room_journal.py
+    - tests/test_room_sync.py
+    - tests/test_room_sync_signin.py
 status_legend:
   covered: automated scenario or contract coverage exists
   partial: focused coverage exists but a real-device dependency remains
   manual: validated on a real device or in Incus regression
   gap: not covered yet
 scenarios:
+  - id: LSYNC-001
+    name: Remote sign-ins see only their own projects and words
+    status: covered
+    kind: security
+    layer: integration
+    test: tests/test_room_sync_signin.py::test_LSYNC_001_003_009_real_login_sees_only_the_current_authorized_words
+  - id: LSYNC-002
+    name: A move beyond reach removes a room from the next check
+    status: partial
+    kind: security
+    layer: integration
+    test: tests/test_room_sync.py::test_LSYNC_002_003_014_move_narrow_and_grant_without_a_room_write
+  - id: LSYNC-003
+    name: Policy changes deny even previously readable words
+    status: partial
+    kind: security
+    layer: integration
+    test: tests/test_room_sync_signin.py::test_LSYNC_001_003_009_real_login_sees_only_the_current_authorized_words
+  - id: LSYNC-004
+    name: Visible partners, private empty chats and project rooms follow transcript rights
+    status: covered
+    kind: security
+    layer: integration
+    test: tests/test_room_sync.py::test_LSYNC_004_partner_rooms_private_empty_and_an_offline_downgrade
+  - id: LSYNC-005
+    name: Archive removes a readable room from lists and restore brings it back
+    status: covered
+    kind: correctness
+    layer: integration
+    test: tests/test_room_sync.py::test_LSYNC_005_archive_restore_and_room_scoped_reset
   - id: LSYNC-006
     name: A revoked reader's stored history is wiped
     status: covered
@@ -33,6 +65,12 @@ scenarios:
     test:
       - ui/src/lib/localStore/localStore.test.ts::LSYNC-008 shows a different reader on the same device nothing of the previous one
       - ui/src/lib/chatSnapshots.test.ts::LSYNC-019 is emptied at once when the store is cleared, and LSYNC-008 when another reader is named
+  - id: LSYNC-009
+    name: A device link cannot substitute for its owner’s browser session
+    status: partial
+    kind: security
+    layer: integration
+    test: tests/test_room_sync_signin.py::test_LSYNC_009_phone_link_is_not_its_owners_browser_session
   - id: LSYNC-010
     name: An expired cursor resets below the retained floor; the retained boundary is usable
     status: partial
@@ -49,6 +87,24 @@ scenarios:
       - tests/test_backend_failure_retry.py::test_LSYNC_011_retry_state_wakes_the_original_notice_only_after_a_successful_write
       - tests/test_agent_transcript.py::test_promoting_a_silent_assistant_starts_a_fresh_final_read_state
       - tests/test_model_hub_turn_mode_stamp.py::test_the_stamp_lands_on_every_row_of_its_turn_and_on_no_other
+  - id: LSYNC-012
+    name: Expired, signed-out and foreign cookies cannot read a page
+    status: partial
+    kind: security
+    layer: integration
+    test: tests/test_room_sync_signin.py::test_LSYNC_006_012_sync_refuses_an_invalidated_login
+  - id: LSYNC-013
+    name: Only interactive reads renew the cookie
+    status: covered
+    kind: security
+    layer: integration
+    test: tests/test_room_sync_signin.py::test_LSYNC_013_only_real_activity_extends_the_cookie
+  - id: LSYNC-014
+    name: A grant without a room write changes the digest and snapshot
+    status: partial
+    kind: correctness
+    layer: integration
+    test: tests/test_room_sync.py::test_LSYNC_002_003_014_move_narrow_and_grant_without_a_room_write
   - id: LSYNC-015
     name: Recreating or restoring the database invalidates old cursors even after the new head catches up
     status: covered
@@ -57,6 +113,18 @@ scenarios:
     test:
       - tests/test_room_journal.py::test_LSYNC_015_upgrade_old_writer_downgrade_and_recreate
       - tests/test_room_journal.py::test_LSYNC_015_staged_restore_invalidates_even_a_cursor_below_the_new_head
+  - id: LSYNC-016
+    name: A page stamps the beginning of catch-up, not older ranges
+    status: partial
+    kind: correctness
+    layer: integration
+    test: tests/test_room_sync.py::test_LSYNC_010_011_015_016_change_projection_and_progress_across_silent_writes
+  - id: LSYNC-017
+    name: A paged snapshot pins its handoff before its first page
+    status: covered
+    kind: correctness
+    layer: integration
+    test: tests/test_room_sync.py::test_LSYNC_001_009_017_snapshot_and_incremental_only_name_current_readable_rooms
   - id: LSYNC-018
     name: A sign-out in another tab, including an older build that does not know the store, wipes it and stops this tab storing for that reader
     status: covered

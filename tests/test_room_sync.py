@@ -1,4 +1,5 @@
 """A sync read is a conversation read by the same person, not a second ACL."""
+import json
 from urllib.parse import urlencode
 
 import pytest
@@ -134,3 +135,96 @@ def test_LSYNC_010_011_015_016_change_projection_and_progress_across_silent_writ
     assert _pull(alice, cursor=start)['reset']
     assert _pull(alice, cursor='another.1')['reset']
     assert _pull(alice, cursor=tail['incarnation'] + '.9999999999')['reset']
+
+
+def test_LSYNC_004_partner_rooms_private_empty_and_an_offline_downgrade(rooms):
+    """A roster or details change needs no message write. The next check must tell the page before replay."""
+    from tests.two_rooms import open_conversation, open_topic
+
+    config, ids, engine, alice = rooms
+    main = open_conversation('main')
+    topic = open_topic(main, project_id=ids['project_a'])
+    denied = open_topic(main, project_id=ids['project_b'])
+    root = open_topic(main)
+    private = ids['session_a']
+    held = [main, topic, denied, root, private]
+    manager = _remote_client(config, role='member', email='alice@example.com')
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE agent_sessions SET metadata_json=? WHERE id=?',
+                             (json.dumps({'opened_empty_by': 'remote:user-viewer-alice@example.com'}), private))
+        agent = conn.exec_driver_sql('SELECT agent_id FROM agent_sessions WHERE id=?', (main,)).scalar_one()
+        conn.exec_driver_sql("UPDATE agents SET metadata_json=json_set(metadata_json, '$.bot.hide_details', 0) WHERE id=?", (agent,))
+    before = _visible(manager, held).get_json()
+    assert set(before['session_ids']) == set(held) - {private}
+    assert before['instance_role'] == 'member'
+    assert _since(manager, private, '0').status_code == 404
+    check = _visible(alice, held).get_json()
+    assert check['instance_role'] == 'viewer' and check['access_digest'] != before['access_digest']
+    assert check['session_ids'] == [main, topic, private]
+    listing = _pull(alice)
+    rows = {row['session_id']: row for row in listing['changes']}
+    assert denied not in str(listing) and root not in str(listing)
+    assert _since(alice, denied, listing['next_cursor']).status_code == 404
+    for sid in (main, topic):
+        assert before['room_access'][sid]['details_hidden'] is False
+        assert check['room_access'][sid] == {'role': 'viewer', 'details_hidden': True}
+        assert rows[sid]['details_hidden'] and not rows[sid]['session']['workdir']
+        with engine.begin() as conn:
+            detail = messages_service.append(conn, session_id=sid, platform='avibe', scope_id=None,
+                                             message_type='harness', author='harness', text='not for a viewer')
+        page = _since(alice, sid, listing['next_cursor']).get_json()
+        assert page['details_hidden'] and detail['id'] not in str(page) and 'not for a viewer' not in str(page)
+        assert detail['id'] in str(_since(manager, sid, listing['next_cursor']).get_json())
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agents SET metadata_json=json_set(metadata_json, '$.bot.hide_details', 1) WHERE id=?", (agent,))
+    changed = _visible(manager, held).get_json()
+    assert changed['access_digest'] != before['access_digest']
+    assert all(changed['room_access'][sid]['details_hidden'] for sid in (main, topic))
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE agents SET enabled=0 WHERE id=?', (agent,))
+    for reader in (alice, manager):
+        assert main not in _visible(reader, held).get_json()['session_ids']
+        assert _since(reader, main, listing['next_cursor']).status_code == 404
+        assert main not in {c['session_id'] for c in _pull(reader)['changes']}
+
+
+def test_LSYNC_011_events_keep_the_sequence_of_their_own_words_and_projection(rooms):
+    from vibe import ui_server
+    from vibe.authorization import instance_owner_context
+
+    _, ids, engine, alice = rooms
+    sid = ids['session_a']
+    cursor = _pull(alice)['next_cursor']
+    with engine.begin() as conn:
+        original = messages_service.append(conn, session_id=sid, scope_id=None, platform='avibe', author='agent',
+                                            message_type='result', text='words since withdrawn', content={'revision': 1})
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE messages SET content_text=?, content_json=? WHERE id=?',
+                             ('', json.dumps({'withdrawn': True, 'revision': 2}), original['id']))
+        changed = messages_service.get_message(conn, original['id'])
+    page = _since(alice, sid, cursor).get_json()
+    assert 'words since withdrawn' not in str(page) and 'revision' not in page['changes'][0]['message']
+    assert original['seq'] < changed['seq'] == page['changes'][0]['seq']
+    context = instance_owner_context()
+    for name, data in [('message.new', original), ('message.updated', changed),
+                       ('session.activity', {'session_id': sid, 'event': 'updated'})]:
+        payload = json.dumps({'type': name, 'data': data})
+        delivered = json.loads(ui_server._workbench_payload_for_delivery(context, name, payload))['data']
+        assert delivered['seq'] == (original if name == 'message.new' else changed)['seq']
+
+
+def test_LSYNC_017_pages_and_event_tags_seek_by_their_own_key(rooms):
+    from storage import room_journal, room_sync
+
+    _, ids, engine, _ = rooms
+    sid = ids['session_a']
+    with engine.connect() as conn:
+        for sql, params, key in (
+            (room_sync._GLOBAL, (1, 10), 'INTEGER PRIMARY KEY'),
+            (room_sync._SNAPSHOT, (sid, 10), 'sqlite_autoindex_agent_sessions_1'),
+            (room_sync._SCOPED, (sid, 1, 10), 'ix_sync_session_seq'),
+            (room_journal._MESSAGE_SEQ, (sid, 'mid', 'user'), 'ix_sync_latest'),
+            (room_journal._ROOM_SEQ, (sid,), 'ix_sync_session_seq'),
+        ):
+            plan = [r[-1] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params)]
+            assert any('SEARCH' in r and key in r for r in plan) and not any('TEMP B-TREE' in r for r in plan), plan
