@@ -4539,7 +4539,7 @@
     "remoteCredentialsCorrupt": {
       "title": "远程访问已停止",
       "body": "运行 Avibe 的那台电脑读不出它的绑定信息，这个地址打不开。",
-      "hint": "在那台电脑上打开 Avibe，到「设置 · 设备」重新绑定；那台电脑上的工作区和对话都在。"
+      "hint": "在那台电脑上打开 Avibe，到「设置 · 设备」重新登录；那台电脑上的工作区和对话都在。"
     }
   },
   "errors": {
@@ -10125,8 +10125,16 @@
         "statusDamaged": "已停止，绑定信息读不出来",
         "damagedLead": "需要重新绑定这台电脑",
         "damagedBody": "绑定信息坏了或丢了。重新绑定后地址会换新的，旧地址可以试着领回。工作区和对话都在。",
-        "damagedBodyOrganization": "绑定信息坏了或丢了。清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
-        "damagedAction": "去重新绑定"
+        "damagedBodyOrganization": "绑定信息坏了或丢了。工作区和对话都在。",
+        "damagedAction": "去重新绑定",
+        "signInLead": "需要重新登录一次",
+        "signInBody": "这台电脑的绑定信息坏了或丢了。重新登录以后，地址、谁能打开、工作区和对话都不变；手机和浏览器要再登录一次。",
+        "signInBodyOrganization": "这台电脑的绑定信息坏了或丢了，要由这个 Avibe 的所有者重新登录。登录以后，地址、谁能打开、工作区和对话都不变；手机和浏览器要再登录一次。",
+        "signInAction": "重新登录",
+        "signInOpenAgain": "重新打开登录页",
+        "signInFinishing": "正在完成重新登录…",
+        "signInClearAction": "登不上原来的账号？清除绑定，当作一台新电脑",
+        "healthReconnect": "在 iPhone 上重新连接一次健康，之前的数据都在。"
       },
       "appDirectPageTunnel": "App 已连上{{path}} · {{ms}}；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。",
       "appRelayPageTunnel": "App 已连上中继 · {{ms}}；这个页面还走 Cloudflare 隧道。",
@@ -10625,14 +10633,16 @@
         "whosePlain": "这台电脑绑定的 Avibe 属于另一个账号。",
         "refusedLead": "avibe.bot 没有接受这次删除：这台电脑保存的钥匙已经不能用了。",
         "damagedLead": "这台电脑保存的绑定信息坏了或丢了，原来的绑定接不回来。",
+        "damagedSignInLead": "这台电脑保存的绑定信息坏了或丢了。清除以后，原来的地址还留在原来的账号里，登录那个账号才能接回来。",
         "localAction": "只清除这台电脑上的绑定"
       },
       "damagedReason": "这台电脑保存的绑定信息坏了或丢了，只能作为一台新电脑重新绑定。",
       "damagedBeforeAction": "地址会换新的，旧地址可以试着领回。工作区和对话都在。",
-      "damagedBeforeActionOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。工作区和对话都在。",
+      "damagedBeforeActionOrganization": "工作区和对话都在。",
+      "signInOtherAvibe": "在 avibe.bot 上确认的不是这台电脑原来的 Avibe，什么都没有改变。请再试一次。",
+      "signInOtherAccountPlain": "这台电脑原来的 Avibe 不在你登录的这个账号下。请用拥有它的账号登录 avibe.bot，再试一次。",
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
-      "resetDoneOrganization": "请组织的管理员再绑定一次这台电脑。",
       "nameBack": {
         "title": "把原来的名字拿回来",
         "kept": "放弃的名字会为原来的账号保留 30 天，这期间别人不能领取。",
@@ -10660,8 +10670,7 @@
       "asNewLocal": {
         "title": "只清除这台电脑上的绑定？",
         "untouched": "这一步不会动 avibe.bot 上的任何东西。",
-        "next": "清除以后，这台电脑会作为一台新电脑，绑定到你接下来在 avibe.bot 登录的账号。",
-        "nextOrganization": "清除以后，请组织的管理员再绑定一次这台电脑。"
+        "next": "清除以后，这台电脑会作为一台新电脑，绑定到你接下来在 avibe.bot 登录的账号。"
       }
     },
     "notice": {
