@@ -1339,6 +1339,7 @@ _DONE = {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "com
     pytest.param([_WORD], [_WORD, _WORD, _CLOSED, _WORD, _CLOSED], 3, id="it was writing"),
     pytest.param([], [_WORD, _CLOSED, _WORD, _CLOSED], 2, id="it was thinking"),
     pytest.param([], [_CLOSED, _TOOL, _DONE, _WORD, _CLOSED], 3, id="it was thinking, and then took a tool"),
+    pytest.param([_CLOSED, _TOOL, _DONE], [_WORD, _CLOSED, _WORD], 2, id="its tool had just ended"),
     pytest.param([_CLOSED, _TOOL], [_DONE, _CLOSED, {**_TOOL, "toolCallId": "t2"}], 1, id="the next request says no word"),
     pytest.param([_WORD], [_WORD, {**_CLOSED, "_meta": None}, _WORD], None, id="an agy that names no tokens"),
 ])
