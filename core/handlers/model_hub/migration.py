@@ -2250,9 +2250,10 @@ def _folder_is_there(folder: Path, edits: Iterable[NativeFileEdit] = ()) -> bool
 def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path]) -> bool:
     """A project that is away with its drive, or gone, keeps nobody waiting: the rest of the takeover goes on without it.
 
-    Its key is in the Hub already. Whether it still stands in the file is unknown, so nothing goes back from here, for
-    the Hub's copy may be the only one, and the receipt keeps the place to be cleaned (``settle_absent``). Returns
-    whether the record changed.
+    Its key is in the Hub already, and the receipt keeps the place to be cleaned (``settle_absent``). Two marks in the
+    record say which way is safe: before ``writing`` every file still has its key, so both are; from then on the Hub's
+    copy may be the only one, so only forward; and ``restored``, where the copies begin to go, is not asked here any
+    more. Returns whether the record changed.
     """
     edits = [NativeFileEdit.from_payload(raw) for raw in record["files"]]
     folders: dict[Path, list[NativeFileEdit]] = {}
@@ -2269,7 +2270,8 @@ def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path]) -> bool:
     if record["phase"] in {"prepared", "reverting"} and any(edit.before != edit.after for edit in left):
         if "copies" not in record:
             return False  # Of an older Avibe: it does not say whether the Hub still has its copies.
-        record.update(phase="prepared", forward_only=True)
+        if record.get("writing"):
+            record.update(phase="prepared", forward_only=True)
         paths = {str(edit.path) for edit in left if edit.before != edit.after}
         # The project may name a variable of a shell start file. It stays there until somebody cleans again.
         shell = {str(edit.path) for edit in edits if str(edit.path) in record.get("shell_files", ())}
@@ -2288,6 +2290,9 @@ def _leave_absent_out(record: dict[str, Any], roots: Iterable[Path]) -> bool:
                 record["retained_native_ids"][identity] = {
                     **{key: value for key, value in copy.items() if key != "source_paths"}, **({"clean_in": projects} if projects else {}),
                 }
+                if record.get("writing"):
+                    # An older Avibe that takes over from here would go back, and withdraw what stands in this list.
+                    record["credentials"] = [each for each in record["credentials"] if each["credential_ref"] != copy["credential_ref"]]
     gone = {edit.path for edit in left}
     record["files"] = [edit.to_payload() for edit in edits if edit.path not in gone]
     return True
@@ -2325,7 +2330,11 @@ async def _go_on_without_the_absent(host: MigrationHost, record: dict[str, Any])
     if record.get("restored"):
         return
     roots = await asyncio.to_thread(host.migration_project_roots)
+    listed = {(each["source_id"], each["credential_ref"]) for each in record["credentials"]}
     if await run_owned_in_thread(_leave_absent_out, record, roots):
+        for source_id, credential_ref in listed - {(each["source_id"], each["credential_ref"]) for each in record["credentials"]}:
+            # Its reservation goes first: once the journal no longer names the copy, the next request would withdraw it.
+            host.revocations.remove(source_id, credential_ref)
         host.migration_journal.save(record)
 
 
@@ -2505,6 +2514,9 @@ async def _resume_takeover(
             await run_owned_in_thread(_compare_files, record)  # Can take seconds, so before the look at who is running.
             await verify_idle()
             await _verify_clean_native_stores(host, record)
+            if not record.get("writing"):
+                record["writing"] = True  # Until here every file has its key, wherever it is.
+                host.migration_journal.save(record)
             for edit in record.get("keychain", []):
                 await asyncio.to_thread(apply_keychain_edit, edit)
             await run_owned_in_thread(_apply_files, record)

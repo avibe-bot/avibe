@@ -464,6 +464,65 @@ def test_what_he_did_while_the_project_was_away_counts(two_projects, monkeypatch
     assert _owed(service) == []
 
 
+@pytest.mark.parametrize("away", [False, True])
+@pytest.mark.parametrize("cut", ["before the first write", "while the files are written", "while the copies are withdrawn"])
+def test_each_mark_says_which_way_is_safe(two_projects, monkeypatch, tmp_path, cut, away):
+    """The engine cannot be made ready at the next start, so that start would like to go back. No key may be lost, and
+    where every file still has its own he gets everything back at once, absent folder or not."""
+    from core.handlers.model_hub import migration
+
+    service, adapter, good, gone = two_projects
+    files = [project / ".claude/settings.json" for project in (good, gone)]
+    before = [path.read_bytes() for path in files]
+    ids = [item["id"] for item in service.migration_scan()["items"]]
+
+    def ends(*_args, **_kwargs):
+        raise OSError("the process ends here")
+
+    with monkeypatch.context() as patch:
+        if cut == "before the first write":
+            patch.setattr(migration, "_revert_takeover", AsyncMock())
+            patch.setattr(migration, "_compare_files", ends)
+        elif cut == "while the files are written":
+            apply, patched = migration._apply_files, []
+            patch.setattr(migration, "_revert_takeover", AsyncMock())
+            patch.setattr(migration, "_apply_files", lambda record: (apply(record), patched.append(1), ends()))
+        else:
+            patch.setattr(migration, "_apply_files", ends)
+            patch.setattr(service, "_rollback_credential", ends)
+        with pytest.raises(ModelHubError):
+            asyncio.run(service.migration_apply(ids, clean_api_keys=True))
+    record = service.migration_journal.load()
+    assert (bool(record.get("writing")), bool(record.get("restored"))) == {
+        "before the first write": (False, False), "while the files are written": (True, False),
+        "while the copies are withdrawn": (True, True),
+    }[cut]
+    drawer = tmp_path / "in the drawer"
+    if away:
+        gone.rename(drawer)
+    if cut != "while the copies are withdrawn":
+        monkeypatch.setattr(service, "_ensure_runtime_dependency", ends)
+
+    async def scene():
+        _new_process(service)
+        with pytest.raises((ModelHubError, migration.MigrationConflictError)):
+            await service.recover_runtime_intent()
+
+    asyncio.run(scene())
+    if away:
+        drawer.rename(gone)
+    if cut == "while the files are written" and away:
+        # Forward only: its own key is out or in, the Hub has it, and 3.3.0 would not withdraw it either.
+        record = service.migration_journal.load()
+        assert record["forward_only"] and not adapter.revoked and files[1].read_bytes() != before[1]
+        kept = [copy["credential_ref"] for copy in record["retained_native_ids"].values()]
+        assert kept and not {each["credential_ref"] for each in record["credentials"]} & set(kept)
+        assert not {pending.credential_ref for pending in service.revocations.list()} & set(kept)
+    else:
+        assert [path.read_bytes() for path in files] == before
+        assert service.migration_journal.load() is None and not service.store.load().sources
+
+
 def test_one_key_in_two_projects_is_cleaned_in_the_one_that_is_there(two_projects, monkeypatch, tmp_path):
     from core.handlers.model_hub import service_usage_probe
 
@@ -738,7 +797,7 @@ def test_a_journal_that_cannot_be_read_for_a_while_opens_nothing_and_is_said_onc
 
 def _new_process(service):
     service._migration_lock = asyncio.Lock()
-    service._takeover_stopped = asyncio.Event()
+    service._takeover_stopped, service._absent_wake = asyncio.Event(), asyncio.Event()
     service._resume_runtime_later = lambda: None
 
 

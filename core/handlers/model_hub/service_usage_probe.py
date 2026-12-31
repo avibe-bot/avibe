@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Final, Literal, Mapping, NamedTuple, Optional, Sequence, cast
@@ -451,13 +452,16 @@ class _ModelHubUsageAndProbeMixin:
             self._resume_runtime_later()
 
     def _settle_absent_later(self) -> None:
+        self._absent_wake.set()  # One that sleeps looks at once.
         if not self._takeover_stopped.is_set() and (self._absent_task is None or self._absent_task.done()):
             self._absent_task = asyncio.create_task(self._settle_absent(), name="model-hub-takeover-absent")
 
     async def _settle_absent(self) -> None:
         """A project that was away during an import gets its own part once it is back. Nobody waits for it."""
 
-        while True:
+        since = time.monotonic()
+        while not self._takeover_stopped.is_set():
+            self._absent_wake.clear()
             try:
                 if not await _service().settle_absent(
                     self, mask_credential=_service()._mask_credential, validate_base_url=_service()._validated_base_url,
@@ -467,8 +471,9 @@ class _ModelHubUsageAndProbeMixin:
                 logger.warning("Model Hub could not look after a project that was away during an import", exc_info=True)
                 return  # The next start or import looks again.
             try:
-                await asyncio.wait_for(self._takeover_stopped.wait(), timeout=_ABSENT_LOOK_S)
-                return
+                # A network drive that sleeps should not be woken every minute for ever.
+                often = time.monotonic() - since < 3600
+                await asyncio.wait_for(self._absent_wake.wait(), timeout=_ABSENT_LOOK_S if often else 15 * _ABSENT_LOOK_S)
             except asyncio.TimeoutError:
                 pass
 
