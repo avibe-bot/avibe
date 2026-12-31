@@ -5135,10 +5135,11 @@ def _reconcile_exited_candidate() -> None:
 
 def _reconcile_connector_lifecycle() -> None:
     try:
-        _reconcile_exited_candidate()
         _reconcile_pending_tail_rollback()
         if _pending_tail_rollback() is None:
             _reconcile_draining_connector()
+        # Only this step requires the shared lock even when opening it fails.
+        _reconcile_exited_candidate()
     except _ConnectorLifecycleBusy:
         logger.debug("Tunnel connector lifecycle is busy; reconciling on a later tick")
     except Exception:

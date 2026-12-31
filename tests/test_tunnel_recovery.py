@@ -1652,7 +1652,8 @@ def test_failed_drain_remains_tracked_for_reconcile(monkeypatch, tmp_path) -> No
     assert active_pid not in alive
 
 
-def test_ra_tq_016_monitor_lifecycle_retries_failed_drain(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize('lock_open_error', [False, True])
+def test_ra_tq_016_monitor_lifecycle_retries_failed_drain(monkeypatch, tmp_path, lock_open_error) -> None:
     """RA-TQ-016: Failed old-connector drains are retried during monitor lifecycle reconciliation."""
 
     config, active_pid, candidate_pid, alive = _setup_recovery(monkeypatch, tmp_path, _quality(180))
@@ -1668,6 +1669,11 @@ def test_ra_tq_016_monitor_lifecycle_retries_failed_drain(monkeypatch, tmp_path)
         "metrics_url": "http://127.0.0.1:29001",
     }
     state["pid"] = candidate_pid
+    if lock_open_error:
+        # A dead candidate needs the shared lock. Draining can still proceed
+        # under the existing process-local fallback if open() fails.
+        remote_access._connector_lifecycle_lock_path().mkdir()
+        state['candidate'] = {'pid': 333, 'metrics_url': 'http://127.0.0.1:29003'}
     runtime.write_json(remote_access._state_path(), state)
     remote_access._pid_path().write_text(str(candidate_pid), encoding="utf-8")
     attempts = iter([False, True])
@@ -1686,6 +1692,8 @@ def test_ra_tq_016_monitor_lifecycle_retries_failed_drain(monkeypatch, tmp_path)
     remote_access._reconcile_connector_lifecycle()
     assert remote_access._state_connector("draining") is None
     assert active_pid not in alive
+    if lock_open_error:
+        assert remote_access._state_connector('candidate') == state['candidate']
 
 
 def test_monitor_lifecycle_preserves_pending_work_after_transient_error(
