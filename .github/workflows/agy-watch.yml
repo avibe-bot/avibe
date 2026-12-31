@@ -1,0 +1,28 @@
+name: The real agy, watched
+
+# Runs only on this branch: agy, a stand-in Gemini on the same machine, a dummy key.
+on:
+  push:
+    branches: [check/agy-watch]
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install agy, its checksum compared
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json" -o manifest.json
+          python3 -c "import json; d=json.load(open('manifest.json')); print('version', d['version']); open('url','w').write(d['url']); open('sum','w').write(d['sha512']+'  agy.tar.gz\n')"
+          curl -fsSL "$(cat url)" -o agy.tar.gz && sha512sum -c sum
+          mkdir -p out && tar -xzf agy.tar.gz -C out && tar -tzvf agy.tar.gz
+          install -m 0755 "$(find out -type f -size +5M -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2-)" agy && ./agy --version
+      - name: Watch
+        run: timeout 420 python3 watch.py "$PWD/agy"
