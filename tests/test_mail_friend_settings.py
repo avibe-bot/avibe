@@ -626,14 +626,19 @@ def test_contact_card_counts_only_late_undelivered_outgoing_letters(homes, monke
         card = next(each for each in _api(homes, "One")["friends"] if each["address"] == address)
         return next(each for each in card["with"] if each["bot"] == bot)
 
-    # 1. Accepted on avibe.bot (other computer off): not late at 9m, late at 10m, gone once taken.
+    # 1. Accepted on avibe.bot (other computer off): not late at 9m, late at 10m, gone once taken,
+    #    and receipt confirmation announces mail.friends.updated so an open card clears immediately.
+    events = []
+    monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: events.append(1))
     first = homes.send("bob")
     homes.relay.advance(9 * 60)
     assert "late" not in dealing()
     homes.relay.advance(60)
     assert dealing()["late"] == 1
+    events.clear()
     homes.tick("Two"), homes.tick("One")
     assert homes.outcome("One", first.letter_id) == "taken"
+    assert events
     assert "late" not in dealing()
 
     # 2. All other receipt states, clock threshold, and contact/partner isolation.

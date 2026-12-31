@@ -285,6 +285,7 @@ export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'sto
         now={NOW}
         resolveBotName={resolveBotName}
         botForHandle={(h) => bots.find((b) => b.handle === h)}
+        onOpenLetters={() => {}}
         onOpenAllLetters={() => {}}
         onEditFriend={noopAsync}
         onRemoveFriend={noopAsync}
