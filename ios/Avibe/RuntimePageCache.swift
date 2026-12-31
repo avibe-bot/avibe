@@ -238,6 +238,8 @@ struct PageSignIns {
     /// The turn of each instance's latest cleaning, and the last turn given.
     private var turn: [String: Int] = [:]
     private var turns = 0
+    /// Instances whose live load started while their removal still ran.
+    private var loadedEarly: Set<String> = []
 
     init(defaults: UserDefaults, key: String = "avibe.mobile.pageSignIns") {
         self.defaults = defaults
@@ -333,6 +335,7 @@ struct PageSignIns {
         turns += 1
         turn[name] = turns
         stage[name] = inFront ? 0 : nil
+        loadedEarly.remove(name)
         return turns
     }
 
@@ -356,9 +359,19 @@ struct PageSignIns {
     }
 
     mutating func liveLoadStarted(_ name: String) {
-        if stage[name] == 1 {
+        if stage[name] == 0 {
+            loadedEarly.insert(name)
+        } else if stage[name] == 1 {
             stage[name] = 2
         }
+    }
+
+    /// A live load of the instance started while the removal still ran (a
+    /// quick way back from a sign-in): it may have been served by what was
+    /// removed too late, so the page is opened anew after the removal even
+    /// where the cleaning itself loads nothing.
+    func loadedWhileRemoving(_ name: String) -> Bool {
+        loadedEarly.contains(name)
     }
 
     /// The live load failed or was given up: the removal stands, and the

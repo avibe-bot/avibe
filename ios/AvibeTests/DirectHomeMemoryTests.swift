@@ -464,11 +464,24 @@ final class DirectHomeMemoryTests: XCTestCase {
         XCTAssertEqual(signIns.asked(for: page), .nothing)
         XCTAssertTrue(signIns.removed(page, turn: turn))
         XCTAssertEqual(signIns.asked(for: page), .nothing)
+        XCTAssertFalse(signIns.loadedWhileRemoving(page))
         // Signed in again: the new tag is taken once the instance's page has loaded live.
         XCTAssertEqual(signIns.named("c", for: page), .nothing)
         XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
         load(&signIns, page)
         XCTAssertEqual(signIns.kept(page), "c")
+
+        // Back from the sign-in before WebKit has confirmed the removal: that load does not
+        // count and may have been served by what was still there, so the page is opened anew
+        // after the removal although the cleaning itself loads nothing.
+        XCTAssertEqual(signIns.asked(for: page), .clean(openingAgain: false))
+        let quick = signIns.begin(page, inFront: true)
+        load(&signIns, page)
+        XCTAssertTrue(signIns.loadedWhileRemoving(page))
+        XCTAssertTrue(signIns.removed(page, turn: quick))
+        XCTAssertEqual(signIns.kept(page), PageSignIns.notClean)
+        load(&signIns, page)
+        XCTAssertNil(signIns.kept(page))
     }
 
     func testTwoAccountsOnOnePhoneKeepTheirOwnSignIns() {

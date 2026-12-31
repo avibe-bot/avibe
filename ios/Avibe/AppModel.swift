@@ -4811,7 +4811,10 @@ final class AppModel: ObservableObject {
             guard self.pageSignIns.removed(name, turn: turn) else {
                 return
             }
-            guard openingAgain else {
+            // A cleaning for a sign-in that is asked for loads nothing,
+            // unless the instance's page was loaded while the removal ran
+            // (he was back from the sign-in before WebKit had confirmed it).
+            guard openingAgain || self.pageSignIns.loadedWhileRemoving(name) else {
                 return
             }
             // Always after the removal, also when the page was loaded
