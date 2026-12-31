@@ -668,9 +668,20 @@ candidate is already running or that the path will improve.
 5. For a latency episode, promote only when candidate median RTT is both:
    - at least 25 percent lower; and
    - at least 30 ms lower.
-6. For an availability episode where the active connector has fewer than four
-   ready connections, promote a stable candidate after it reaches four ready
-   connections.
+6. For an availability episode, first apply the existing candidate health
+   rule. If a stable candidate qualifies and the original has all four lines
+   back, use the rest of the existing evaluation to compare their edge RTTs.
+   Each sample comes from that process's own verified loopback listener; a
+   public request cannot identify a connector while both serve the hostname.
+   Compare only the same program and credential generation. Require at least
+   three consecutive paired samples and a final check, four ready lines on
+   each side, stable edges and no rise in closed connections, request errors
+   or loss. QUIC receive counters must move on every slot across the window so
+   a stale RTT gauge cannot qualify an HTTP/2 line. Keep the original only if
+   its median is at least 30 ms **and** 25% lower and its worst line is no
+   slower. The two floors reject modest or noisy differences without preferring
+   a city. Missing or ambiguous evidence and ties use the existing candidate
+   rule. Log only the connector role, event, and per-slot edge code and RTT.
 7. For an error/loss episode, promote when the candidate strictly improves
    request errors or packet loss without worsening either signal. RTT
    improvement is not required for this trigger.
@@ -682,6 +693,14 @@ may receive new requests during evaluation. This is why candidates are started
 only after sustained degradation and rejected quickly when unhealthy.
 
 ### Promotion and drain
+
+If availability recovery keeps the original, its active record, credential
+hash and remembered transport stay in place. Retire only the candidate using
+the same 35-second drain allowance. No third connector is tried for that
+outage; the next genuine failure runs the normal recovery. This adds no timer:
+readiness, sampling and drain retain their existing 30/45/35-second budgets
+(110 seconds nominal, plus bounded I/O and lock waits; a failed drain keeps
+the loser tracked for reconciliation rather than starting another).
 
 1. Atomically mark the candidate as active in local connector state.
 2. Emit `tunnel_recovery_started` and an immediate cloud status update.
@@ -1081,6 +1100,7 @@ the active Connector currently demonstrates QUIC. An unobserved UDP path stays
 | RA-TQ-009 | Restart promotes a ready candidate when active is gone | crash-recovery test |
 | RA-TQ-027 | Optimization policies change recovery sensitivity without changing measurements | evaluator policy test |
 | RA-TQ-028 | Live control changes replace a ready Connector before drain and roll back failed candidates | supervisor scenario tests |
+| RA-TQ-042 | An availability handoff retains a clearly faster recovered original, otherwise follows existing selection | paired metrics timeline and connector lifecycle tests |
 | RA-TQ-029 | Edge IP and source-address controls accept only live assigned addresses | config and network-policy tests |
 | RA-TQ-030 | Connectivity diagnostics distinguish proven from unobserved paths | diagnostics contract test |
 | RA-TQ-031 | Tunnel controls remain usable on desktop and mobile | browser/runtime proof |
