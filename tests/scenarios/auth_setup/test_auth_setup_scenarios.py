@@ -656,11 +656,54 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     assert all(secret not in out for secret in (first, cloud.session_secret, cloud.instance_secret, terminal.peer.key,
                                                 terminal.peer.calls[-1][1]["code_verifier"]))
 
-    # Again on the bound computer: nothing asked, nothing sent, nothing changed.
-    sent = len(terminal.peer.calls)
+    # Again on the bound computer: he is told where it stands, and Enter sends and changes nothing.
+    sent, terminal.answers = len(terminal.peer.calls), [""]
     code, shown = vibe("remote", "login")
     assert code == 0 and "already configured" in shown.out and len(terminal.peer.calls) == sent and len(starts) == 1
+    assert "Sign in again?" in terminal.prompts[-1] and not terminal.answers
     assert V2Config.load().remote_access.vibe_cloud.instance_secret == cloud.instance_secret
+
+
+def test_a_bound_computer_signs_in_again_for_the_same_avibe(damaged, terminal, monkeypatch, capsys):
+    """AUTH-SETUP-971: a computer that is bound -> its owner types `vibe remote login` and says that he wants to sign in
+    again -> avibe.bot gives another Avibe: declined, the binding stands -> the next link gives the same one: new
+    credentials, the same address, and the sign-ins from before are over."""
+    from sqlalchemy import select
+
+    from config.v2_config import V2Config
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import remote_device_sessions
+    from vibe import cli, desktop_local_instance, remote_access, system_secrets
+
+    damaged.back()  # Bound and whole, as after a restart.
+    system_secrets.invalidate_remote_access_cache()
+    monkeypatch.setattr(cli, "_generation_downgrade_blocks", lambda _command: False)
+    monkeypatch.setattr("vibe.remote_login.start_avibe", lambda **_how: True)
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda _pid: True)  # The connector is a peer.
+
+    def login(*answers):
+        terminal.answers = list(answers)
+        monkeypatch.setattr(sys, "argv", ["vibe", "remote", "login"])
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        config = V2Config.load()
+        cloud = config.remote_access.vibe_cloud
+        with get_cached_sqlite_engine().connect() as conn:
+            signed_in = conn.scalars(select(remote_device_sessions.c.session_id)).all()
+        assert (cloud.instance_id, cloud.public_url) == ("inst_A", "https://fixture.avibe.bot")
+        assert desktop_local_instance._installation_id() == damaged.installation
+        return stopped.value.code, capsys.readouterr().out, system_secrets.require_remote_access(config).instance_secret, signed_in
+
+    grant_avibe_again(damaged.peer, seen="inst_B")
+    del damaged.peer.outcomes[1]  # It asks for no key after its no.
+    code, said, secret, signed_in = login("y")
+    assert code == 1 and "not the Avibe this computer had" in said and damaged.peer.decisions == ["decline"]
+    assert secret == "fixture-secret-inst_A" and "a" * 32 in signed_in and not damaged.answer.sent
+
+    grant_avibe_again(damaged.peer)
+    damaged.answer.body = {**damaged.answer.body, "instance_secret": "fixture-secret-again"}
+    code, said, secret, signed_in = login("y", "y")
+    assert code == 0 and "Ready." in said and secret == "fixture-secret-again" and "a" * 32 not in signed_in
 
 
 @pytest.mark.asyncio

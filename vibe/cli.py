@@ -14848,7 +14848,7 @@ def _print_remote_already_configured(result: dict) -> None:
     print("  vibe remote start    Start the tunnel again after a reboot or stop")
     print("  vibe remote stop     Temporarily disable remote access")
     print("")
-    print("To bind this computer again, or to another account:")
+    print("To bind this computer to another account, or as a new one:")
     print("  vibe remote rebind")
     print("To change the domain, open Devices in Avibe.")
 
@@ -14970,14 +14970,14 @@ def cmd_remote_login(args):
         return remote_login_agent.wait()
     if getattr(args, "cancel", False):
         return remote_login_agent.cancel()
-    return remote_login.run()
+    return remote_login.run(again=getattr(args, "remote_command", None) == "login")
 
 
 def cmd_remote_setup(args):
     """Bare `vibe remote`: finishes a saved pairing, otherwise the sign-in."""
     from vibe import remote_access, remote_login
 
-    if remote_access.pending_pairing_record_exists() and remote_login.state() != "unanswered":
+    if remote_access.pending_pairing_record_exists() and remote_login.state() not in ("unanswered", "held_unanswered"):
         return _run_remote_pair(args)
     return cmd_remote_login(args)
 
