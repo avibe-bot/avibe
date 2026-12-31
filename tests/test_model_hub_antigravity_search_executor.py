@@ -308,29 +308,76 @@ class _HangingHandle:
     outcome_available = True
     observed = None
 
+    def __init__(self, entered: asyncio.Event | None = None) -> None:
+        self.entered = entered
+
     async def close_stream(self) -> None:
         return None
 
     async def outcome(self):
+        if self.entered is not None:
+            self.entered.set()
         await asyncio.Event().wait()
 
 
 @pytest.mark.asyncio
 async def test_a_hung_preferred_search_falls_back_within_the_chain_deadline(tmp_path, monkeypatch):
+    from core.handlers.model_hub import service_hosted_tools
     from tests.test_model_hub_hosted_executor import WEB_ANSWER, WEB_CALL, _call, _responses
     from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
     from tests.test_model_hub_vibey_consumer import _vibey_service
 
-    monkeypatch.setattr(search_chain_module, "ATTEMPT_SECONDS", 0.05)
-    service = _vibey_service(tmp_path, [_antigravity(), _xai()], handles=[
-        _HangingHandle(),
-        LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=XAI), _responses(WEB_CALL, WEB_ANSWER)),
-    ])
+    hung = asyncio.Event()
+    handles = {
+        ANTIGRAVITY: _HangingHandle(hung),
+        XAI: LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=XAI), _responses(WEB_CALL, WEB_ANSWER)),
+    }
+    service = _vibey_service(tmp_path, [_antigravity(), _xai()])
     service.engine_stamp = "model-hub-engine-v8.1.28-3"
     service.store.config.hosted_tools["web_search"] = ModelHubHostedToolConfig(
         enabled=True, executor_order=(XAI,), prefer_native=True,
     )
-    status, answer = await _call(service, "web_search", {"arguments": {"query": "CLIProxyAPI latest release"}})
+
+    async def invoke(source_id, model_id, request, _stream, origin, *, on_admitted=None):
+        if on_admitted is not None:
+            on_admitted()
+        service.adapter.invocations.append((source_id, model_id, origin))
+        service.adapter.requests.append(request)
+        return handles[source_id]
+
+    monkeypatch.setattr(service.adapter, "invoke", invoke)
+
+    async def expire_once_hung(aw, timeout):
+        if hung.is_set() or timeout is None or timeout <= 0 or timeout > search_chain_module.ATTEMPT_SECONDS:
+            return await asyncio.wait_for(aw, timeout=timeout)
+        task = asyncio.ensure_future(aw)
+        hung_wait = asyncio.create_task(hung.wait())
+        try:
+            done, _ = await asyncio.wait({task, hung_wait}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return task.result()
+            return await asyncio.wait_for(task, timeout=0)
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
+        finally:
+            if not hung_wait.done():
+                hung_wait.cancel()
+            await asyncio.gather(hung_wait, return_exceptions=True)
+
+    class _AsyncioProxy:
+        wait_for = staticmethod(expire_once_hung)
+
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+    monkeypatch.setattr(service_hosted_tools, "asyncio", _AsyncioProxy())
+    status, answer = await asyncio.wait_for(
+        _call(service, "web_search", {"arguments": {"query": "CLIProxyAPI latest release"}}),
+        timeout=5.0,
+    )
     assert status == 200, answer
     assert answer["record"]["status"] == "completed"
     assert [entry[0] for entry in service.adapter.invocations] == [ANTIGRAVITY, XAI]

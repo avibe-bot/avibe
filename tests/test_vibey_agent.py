@@ -5216,9 +5216,9 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
     assert requests.claim(run.id) is not None
     try:
         if case == 'person_waiting':
+            opened_at = time.monotonic()
             steer, attempt = harness.open_steer('quick question', cut_turn, harness.controller.started[0])
             harness.accept_steer(steer, attempt, cut_turn)
-            accepted_at = time.monotonic()
         if case == "watch_unavailable":
 
             async def no_watch(meta, **_kwargs):
@@ -5346,7 +5346,7 @@ async def test_a_restart_rerun_waits_for_its_surviving_command_as_the_live_call_
             assert (stored["status"], stored["result_text"]) == ("succeeded", "步骤三完成")
         elif case == 'person_waiting':
             assert watch_id and f'now as Watch {watch_id}' in body
-            assert 4.9 <= time.monotonic() - accepted_at < 9
+            assert 4.9 <= time.monotonic() - opened_at < 9
             assert str(harness.provider.requests[0].messages).count('quick question') == 1
             assert suite.jobs.status(job_id).state == 'running'
         elif case == "window_passed":

@@ -389,7 +389,6 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
     import http.server
     import socket
     import threading
-    import time
     import venv
 
     def _free_port() -> int:
@@ -426,10 +425,9 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
         t.start()
         return srv, t, f"http://127.0.0.1:{srv.server_address[1]}"
 
-    def _write_health_proc_script(path: Path, port_file: Path, runtime_id: str) -> None:
+    def _write_health_proc_script(path: Path, runtime_id: str) -> None:
         path.write_text(
-            "import http.server, json, sys\n"
-            "from pathlib import Path\n"
+            "import http.server, json\n"
             f"READY_BODY = json.dumps({{'ready': True, 'desktop_runtime_id': {runtime_id!r}}}).encode('utf-8')\n"
             "class H(http.server.BaseHTTPRequestHandler):\n"
             "    def do_GET(self):\n"
@@ -451,7 +449,7 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
             "            self.end_headers()\n"
             "    def log_message(self, *a): pass\n"
             "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)\n"
-            f"Path({str(port_file)!r}).write_text(str(srv.server_address[1]), encoding='utf-8')\n"
+            "print(srv.server_address[1], flush=True)\n"
             "srv.serve_forever(poll_interval=0.1)\n",
             encoding="utf-8",
         )
@@ -462,15 +460,27 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
         return p
 
     def _spawn_health_proc(tag: str, runtime_id: str) -> tuple[subprocess.Popen[bytes], str]:
-        port_file = tmp_path / f"port-{tag}.txt"
         script = tmp_path / f"health-{tag}.py"
-        _write_health_proc_script(script, port_file, runtime_id)
-        p = subprocess.Popen([sys.executable, str(script)])
+        _write_health_proc_script(script, runtime_id)
+        p = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE)
+        assert p.stdout is not None
+        line_box: list[bytes] = []
+
+        def _read_port() -> None:
+            assert p.stdout is not None
+            try:
+                line_box.append(p.stdout.readline())
+            finally:
+                p.stdout.close()
+
+        reader = threading.Thread(target=_read_port, daemon=True)
+        reader.start()
+        reader.join(timeout=10.0)
         threading.Thread(target=p.wait, daemon=True).start()
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and not port_file.is_file():
-            time.sleep(0.05)
-        port = int(port_file.read_text(encoding="utf-8").strip())
+        if reader.is_alive() or not line_box or not line_box[0].strip():
+            p.kill()
+            raise RuntimeError(f"health helper {tag} did not report its listening port (rc={p.poll()})")
+        port = int(line_box[0].decode("utf-8").strip())
         return p, f"http://127.0.0.1:{port}"
 
     def _make_home_with_pids(tag: str, svc_pid: int, ui_pid: int) -> Path:
