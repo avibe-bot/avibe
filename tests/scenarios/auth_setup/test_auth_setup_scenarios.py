@@ -435,7 +435,7 @@ def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_brows
     assert base64.urlsafe_b64encode(hashlib.sha256(state.encode()).digest()).decode().rstrip("=") == peer_start["redirect_state_challenge"]
     assert peer_start["return_origin"] == origin and peer_start["code_challenge"] != peer_start["redirect_state_challenge"]
     assert not claim_peer.decisions
-    url = f"/remote/claim/callback?claim_id={ident}&state={callback_proof(response)}"
+    url = f"/remote/claim/callback?claim_id={ident}&state={callback_proof(response)}&return_token=" + "t" * 42 + "A"
     callback = client.get(url, base_url=origin, environ_base=environ)
     assert callback.status_code == 303 and callback.headers["Location"] == "/settings/remote-access"
     assert callback.headers["Referrer-Policy"] == "no-referrer"
