@@ -29,7 +29,7 @@ import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import type { ActiveFindMatch } from '../../lib/chatFind';
-import { MessageActions, type EmojiTarget, type MessageDeeds, type TakeBack } from './MessageActions';
+import { MessageActions, type EmojiTarget, type MessageDeeds } from './MessageActions';
 import { SelectionQuoteToolbar, type SelectedWords } from './SelectionQuoteToolbar';
 import type { TodoChatPlace } from './todo/TodoMarks';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
@@ -246,7 +246,6 @@ interface TranscriptProps {
   /** Answer a whole message, or put an emoji on it. */
   onQuoteMessage?: (message: WorkbenchMessage) => void;
   onReact?: MessageDeeds['onReact'];
-  onTakeBack?: TakeBack;
   onAskInNewSession?: (text: string) => void;
   // Archived session: the transcript stays fully readable, but every control
   // that would write to THIS session is withdrawn — an old quick reply would
@@ -380,7 +379,6 @@ export const Transcript = memo(function Transcript({
   onQuoteSelection,
   onQuoteMessage,
   onReact,
-  onTakeBack,
   onAskInNewSession,
   readOnly,
   showHarnessMessages = true,
@@ -2258,7 +2256,6 @@ export const Transcript = memo(function Transcript({
         onPickFor={setPickEmojiFor}
         onQuote={!readOnly ? onQuoteMessage : undefined}
         onReact={react}
-        onTakeBack={readOnly ? undefined : onTakeBack}
         aloud={!readOnly}
         todoPlace={todoPlace}
       />
