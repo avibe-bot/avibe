@@ -5,14 +5,12 @@ lead to that card.
 from __future__ import annotations
 
 from collections.abc import Sequence
-import json
 
 from sqlalchemy import select, text as sql
 from sqlalchemy.engine import Connection
 
-from storage.models import MESSAGE_TURN_ID_SQL, message_deliveries
-from storage.rooms import heard_id, person_of, shown_id
-from storage.agent_session_rows import is_partner_topic
+from storage.models import MESSAGE_TURN_ID_SQL, message_deliveries, session_turns
+from storage.rooms import heard_id, place, shown_id
 
 
 def attach(conn: Connection, rows: Sequence[dict], context=None) -> None:
@@ -21,14 +19,16 @@ def attach(conn: Connection, rows: Sequence[dict], context=None) -> None:
     It goes by itself once the partner has said something there since, or is at it again."""
     his: dict[str, dict[str, dict]] = {}
     for row in rows:
-        if (row.get("author"), row.get("type")) == ("user", "user") and not row.get("unsent") and is_partner_topic(row.get("session_id")):
+        if (row.get("author"), row.get("type")) == ("user", "user") and row.get("session_id") and not row.get("unsent"):
             his.setdefault(row["session_id"], {})[heard_id(row["session_id"], row["id"])] = row
+    d, t = message_deliveries.c, session_turns.c
     for topic, asked in his.items():
-        failed = conn.execute(sql(
-            "SELECT d.message_id, t.id AS turn_id, t.session_id FROM json_each(:ids) j CROSS JOIN message_deliveries d ON d.message_id = j.value "
-            "JOIN session_turns t ON t.id = d.turn_id WHERE +d.state = 'accepted' AND t.state = 'terminal' AND t.terminal_outcome <> 'completed'"),
-            {"ids": json.dumps(list(asked))}).mappings().all()
-        if not failed or (main := person_of(conn, topic)) is None or not _may_read(conn, context, main):
+        if (main := _elsewhere(conn, topic)) is None:
+            continue
+        # Asked for ``state`` too, SQLite goes by that index, through all there ever were.
+        failed = [row for row in conn.execute(select(d.message_id, d.turn_id, d.state).join_from(message_deliveries, session_turns, t.id == d.turn_id).where(
+            d.message_id.in_(list(asked)), t.state == "terminal", t.terminal_outcome != "completed")).mappings() if row["state"] == "accepted"]
+        if not failed or not _may_read(conn, context, main):
             continue
         for each in failed:
             row, turn_id = asked[each["message_id"]], each["turn_id"]
@@ -36,12 +36,19 @@ def attach(conn: Connection, rows: Sequence[dict], context=None) -> None:
                 row["unanswered"] = {"session_id": main, "message_id": card}
 
 
+def _elsewhere(conn: Connection, chat: str) -> str | None:
+    """The main chat in which the card about this one stands. None where it stands here."""
+    person = place(conn, chat).person
+    return None if person == chat else person
+
+
 def _last_of(conn: Connection, turn_id: str) -> dict[str, str]:
     """The last message of his that this Turn took in, in each chat, whatever part of the chat is read."""
     from storage.seen_messages import said
 
     d = message_deliveries.c
-    return said(conn, conn.scalars(select(d.message_id).where(d.turn_id == turn_id, d.state == "accepted", d.message_id.is_not(None))).all())
+    took = conn.execute(select(d.message_id, d.state).where(d.turn_id == turn_id)).all()  # Not by ``state``, as above.
+    return said(conn, [row.message_id for row in took if row.message_id and row.state == "accepted"])
 
 
 def about(conn: Connection, turn_id: str | None) -> list[str]:
@@ -52,7 +59,7 @@ def about(conn: Connection, turn_id: str | None) -> list[str]:
     found, seen = [], set()
     while turn_id and turn_id not in seen and (turn := get_turn(conn, turn_id)):
         seen.add(turn_id)
-        found += [mid for topic, mid in _last_of(conn, turn_id).items() if is_partner_topic(topic)]
+        found += [mid for topic, mid in _last_of(conn, turn_id).items() if _elsewhere(conn, topic)]
         first = get_delivery(conn, turn["initial_delivery_id"])
         turn_id = first and (failure_retry_binding(first) or {}).get("source_turn_id")
     return found

@@ -199,3 +199,41 @@ async def test_a_topic_that_stands_open_is_told_when_the_failure_is_tried_again_
     monkeypatch.setattr('core.inbox_events.bus', SimpleNamespace(publish=lambda name, row: heard.append((name, row['text'], row.get('unanswered')))))
     seen._ended(engine, main, 'turn_retry')
     assert heard == [('message.updated', 'What is it?', {'session_id': main, 'message_id': second})]
+
+
+async def test_nothing_of_it_reads_more_than_the_rows_it_asks_for(talk, partner, management_http):  # noqa: F811
+    """It is asked for every page of a topic and after every Turn. From three ids on SQLite went by who wrote them, or by the state of a
+    Delivery: 2.3 s on a home of 1.7 million messages (2026-12-31)."""
+    from sqlalchemy import event
+
+    from tests.two_rooms import begin, hear
+
+    engine, owner, wakes = talk  # noqa: F811
+    topic = create(owner)
+    send(owner, topic, 'One', key='0')
+    await begin(engine, wakes.pop(), 'turn_q')
+    for number in range(1, 5):
+        send(owner, topic, f'And {number}', key=str(number))
+        await hear(engine, 'turn_q', wakes.pop())
+    _card(engine, partner[0].session_id, 'turn_q')
+    assert end(engine, 'turn_q', 'failed', '')
+    rows = page(owner, topic)['messages']
+    asked = []
+
+    def plan(conn, cursor, statement, parameters, context, many):
+        if statement.lstrip().startswith('SELECT'):
+            explain = cursor.connection.cursor()
+            explain.execute('EXPLAIN QUERY PLAN ' + statement, parameters)
+            asked.extend((row[3], statement) for row in explain.fetchall())
+
+    with engine.connect() as conn:
+        event.listen(engine, 'before_cursor_execute', plan)
+        try:
+            unanswered.attach(conn, rows := [{key: value for key, value in row.items() if key != 'unanswered'} for row in rows])
+            assert len(unanswered.about(conn, 'turn_q')) == 1
+        finally:
+            event.remove(engine, 'before_cursor_execute', plan)
+    assert [row['text'] for row in rows if row.get('unanswered')] == ['And 4']
+    reads = [step for step, _ in asked if step.startswith(('SEARCH', 'SCAN'))]
+    assert len(reads) > 6
+    assert not [each for each in asked if 'SCAN' in each[0] or '(state=?' in each[0] or '(platform=?' in each[0]]
