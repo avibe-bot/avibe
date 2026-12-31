@@ -70,3 +70,30 @@ def test_head_shaped_unversioned_database_preserves_pending_tracking(tmp_path):
         assert {row[1] for row in conn.execute("PRAGMA index_list(live_activity_trackings)")} >= {
             "ix_live_activity_status", "ix_live_activity_registration",
         }
+
+
+def test_scope_migration_0163_defaults_existing_rows_and_round_trips(tmp_path):
+    path = tmp_path / "state.sqlite"
+    migrations.run_migrations(path, revision="20261230_0162")
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO live_activity_trackings ("
+            "activity_id, owner_user_key, session_id, turn_id, push_registration_id, activity_token, "
+            "status, last_phase, last_timestamp, confirmed_at, requested_at, created_at, updated_at, "
+            "expires_at, started_at, retry_count, retry_at"
+            ") VALUES ('act-1', 'local', 'ses_main', 'turn-1', ?, ?, 'tracking', 'working', 1, 1, 1, 1, 1, 28801, 1, 0, 0)",
+            ("r" * 43, "ab" * 32),
+        )
+    migrations.run_migrations(path, revision="20261231_0163")
+    with sqlite3.connect(path) as conn:
+        row = conn.execute("SELECT scope FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone()
+        assert row == ("turn",)
+    command.downgrade(migrations.alembic_config(path), "20261230_0162")
+    with sqlite3.connect(path) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(live_activity_trackings)")}
+        assert "scope" not in cols
+        assert conn.execute("SELECT activity_id FROM live_activity_trackings").fetchall() == [("act-1",)]
+    migrations.run_migrations(path, revision="20261231_0163")
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT scope FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone() == ("turn",)
+

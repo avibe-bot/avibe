@@ -366,6 +366,7 @@ it.each([
   else expect(call).toHaveBeenLastCalledWith('liveActivity.observe', {
     sessionId: `${prefix}b`, agentName: prefix === 'ses_' ? `Title ${prefix}b` : 'vibey',
     sessionTitle: prefix === 'ses_' ? null : `Title ${prefix}b`, running: true,
+    ...(version >= 2 ? { partner: prefix === 'ses_', avatar: null } : {}),
   });
   view.unmount();
   if (version >= 1) expect(call).toHaveBeenLastCalledWith('liveActivity.observe', { sessionId: null });

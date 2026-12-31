@@ -79,7 +79,8 @@ class LiveActivityService:
             if not sid and activity_id:
                 row = await asyncio.to_thread(self._read, activity_id)
                 sid = row["session_id"] if row else None
-            pending = bool(sid and self.pending_question(sid))
+            person = await asyncio.to_thread(self._person, sid) if sid else None
+            pending = bool(person and self.pending_question(person))
             return await self._joined_worker(
                 self._handle, operation, owner, activity_id, payload, pending, authorization
             )
@@ -87,6 +88,11 @@ class LiveActivityService:
     def _read(self, activity_id):
         with self.engine.connect() as conn:
             return store.get(conn, activity_id)
+
+    def _person(self, session_id: str) -> str | None:
+        with self.engine.connect() as conn:
+            person, _ = store.resolve_person(conn, session_id)
+            return person
 
     def _handle(self, operation, owner, activity_id, payload, pending, authorization):
         with self.engine.begin() as conn:
@@ -106,7 +112,8 @@ class LiveActivityService:
     async def tick(self) -> None:
         for row in await asyncio.to_thread(self._rows):
             async with self._lock:
-                pending = self.pending_question(row["session_id"])
+                person = await asyncio.to_thread(self._person, row["session_id"])
+                pending = bool(person and self.pending_question(person))
                 prepared = await self._joined_worker(self._prepare, row["activity_id"], pending)
                 if prepared is None:
                     continue
@@ -165,7 +172,15 @@ class LiveActivityService:
             except LookupError:
                 store.stop(conn, activity_id, "session_unavailable", now)
                 return None
-            state = store.snapshot(conn, row["session_id"], now, pending, row["turn_id"])
+            state = store.snapshot(
+                conn,
+                row["session_id"],
+                now,
+                pending,
+                row["turn_id"],
+                scope=row["scope"],
+                started_at=row["started_at"],
+            )
             queued = json.loads(row["pending_state"]) if row["pending_state"] else None
             if state is None:
                 store.stop(conn, activity_id, "turn_unavailable", now)
@@ -201,7 +216,12 @@ class LiveActivityService:
                 "confirmed_at": confirmed_at,
             }
             if terminal:
-                body.update(ended_at=queued["ended_at"], dismiss_at=queued["ended_at"] + 3600)
+                dismiss_at = (
+                    queued["ended_at"]
+                    if row["scope"] == "partner" and queued["phase"] == "done"
+                    else queued["ended_at"] + 3600
+                )
+                body.update(ended_at=queued["ended_at"], dismiss_at=dismiss_at)
             else:
                 body["stale_at"] = confirmed_at + 2400
                 if queued["priority"] == 10 and queued["phase"] == "needsYou":

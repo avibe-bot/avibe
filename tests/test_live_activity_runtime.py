@@ -690,7 +690,7 @@ async def test_a_new_phase_replaces_pending_work_and_terminal_pending_survives_r
         "phase": "failed", "started_at": saved_end["started_at"] + 1,
         "ended_at": saved_end["ended_at"] + 1, "confirmed_at": now[0], "turn_id": TURN,
     }
-    monkeypatch.setattr(tracking_store, "snapshot", lambda *args: next_state)
+    monkeypatch.setattr(tracking_store, "snapshot", lambda *args, **kwargs: next_state)
     await restarted.tick()
     assert sent[-1]["event"] == "end"
     assert all(sent[-1][key] == saved_end[key] for key in ("phase", "started_at", "ended_at"))
@@ -930,3 +930,319 @@ async def test_missing_local_source_permanently_stops_delivery(state, source):
         row = tracking_store.get(conn, "activity-1")
         assert row["status"] == "stopped"
         assert row["stop_reason"] == f"{source}_unavailable"
+
+
+def _ensure_main_partner():
+    from core.bots import BotService
+
+    with BotService() as bots:
+        bots.ensure_main_bot()
+
+
+def _seed_partner_turn(conn, *, person: str = "ses_main", turn_id: str, delivery_id: str, created_at: str, active: bool = True):
+    from storage.models import agent_sessions
+
+    row = conn.execute(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == person)).first()
+    if row is None:
+        raise AssertionError(f"partner session {person} missing")
+    scope_id = row[0]
+    delivery = message_deliveries.insert_delivery(
+        conn,
+        delivery_id=delivery_id,
+        session_id=person,
+        priority="p1",
+        state="reserved",
+        snapshot=message_deliveries.message_snapshot(
+            scope_id=scope_id,
+            session_id=person,
+            platform="avibe",
+            author="user",
+            source="user",
+            message_type="user",
+            text="check partner status",
+        ),
+        dispatch_text="check partner status",
+        now=created_at,
+    )
+    claimed = message_deliveries.claim_start_batch(
+        conn,
+        turn_id=turn_id,
+        session_id=person,
+        backend="vibey",
+        deliveries=[delivery],
+        dispatch_text="check partner status",
+    )
+    if active:
+        message_deliveries.bind_native_start(
+            conn,
+            turn_id,
+            expected_version=claimed["turn"]["version"],
+            runtime_key="runtime",
+            runtime_turn_id=turn_id,
+            native_turn_id=turn_id,
+        )
+    conn.execute(
+        session_turns.update()
+        .where(session_turns.c.id == turn_id)
+        .values(created_at=created_at, started_at=created_at if active else None, updated_at=created_at)
+    )
+
+
+def _seed_queued_delivery(conn, *, person: str, delivery_id: str, submitted_at: str):
+    from storage.models import agent_sessions
+
+    scope_id = conn.execute(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == person)).scalar_one()
+    message_deliveries.insert_delivery(
+        conn,
+        delivery_id=delivery_id,
+        session_id=person,
+        priority="p1",
+        state="queued",
+        snapshot=message_deliveries.message_snapshot(
+            scope_id=scope_id,
+            session_id=person,
+            platform="avibe",
+            author="user",
+            source="user",
+            message_type="user",
+            text="next task",
+        ),
+        dispatch_text="next task",
+        now=submitted_at,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_kind", ["main", "topic"])
+async def test_partner_card_follows_conversation_across_turns_and_quiet_window(state, room_kind):
+    from storage import live_activity_service as tracking_store
+    from tests.test_live_activity_contract import validate_relay_request
+    from tests.two_rooms import open_topic
+
+    service, now, sent = service_for(state)
+    t0 = now[0]
+    iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _ensure_main_partner()
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pturn-1", delivery_id="pdel-1", created_at=iso(t0 - 10), active=False)
+    room_id = "ses_main" if room_kind == "main" else open_topic("ses_main", title="安全审计")
+
+    # A starting Turn is already observable on GET /turn and marked partner=True.
+    turn_resp = await service.handle("turn", "local", "", {"session_id": room_id})
+    assert turn_resp["status_code"] == 200
+    assert turn_resp["body"]["turn"]["turn_id"] == "pturn-1"
+    assert turn_resp["body"]["turn"]["partner"] is True
+    assert turn_resp["body"]["turn"]["phase"] == "working"
+
+    put_body = {
+        "session_id": room_id,
+        "turn_id": "pturn-1",
+        "push_registration_id": REGISTRATION,
+        "activity_token": TOKEN,
+        "requested_at": t0,
+        "scope": "partner",
+    }
+    put_resp = await service.handle("put", "local", "activity-partner", put_body)
+    assert put_resp["status_code"] == 200
+    assert put_resp["body"]["activity"]["scope"] == "partner"
+    assert put_resp["body"]["activity"]["partner"] is True
+
+    # Pending questions resolve on the partner's person Session even when tracking a topic.
+    asked: list[str] = []
+    service.pending_question = lambda sid: (asked.append(sid) or sid == "ses_main")
+    await service.tick()
+    assert asked[-1] == "ses_main"
+    assert sent[-1]["phase"] == "needsYou"
+    assert validate_relay_request(sent[-1])
+    service.pending_question = lambda _sid: False
+    await service.tick()
+    assert sent[-1]["phase"] == "working"
+
+    # Turn 1 completes cleanly: during the 20 s quiet window the card stays working with zero extra pushes.
+    now[0] = t0 + 10
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pturn-1", outcome="completed", settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(
+            session_turns.update()
+            .where(session_turns.c.id == "pturn-1")
+            .values(terminal_at=iso(now[0]), updated_at=iso(now[0]))
+        )
+    before_quiet = len(sent)
+    now[0] = t0 + 29  # 19 s quiet (< 20 s)
+    await service.tick()
+    assert len(sent) == before_quiet
+
+    # Turn 2 starts within the quiet window: card continues seamlessly without ending.
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pturn-2", delivery_id="pdel-2", created_at=iso(now[0]), active=True)
+    now[0] = t0 + 40
+    await service.tick()
+    assert len(sent) == before_quiet
+
+    # Turn 2 completes cleanly, then a queued delivery keeps it busy past 20 s, then delivery clears.
+    turn2_end = now[0]
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pturn-2", outcome="completed", settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(
+            session_turns.update()
+            .where(session_turns.c.id == "pturn-2")
+            .values(terminal_at=iso(turn2_end), updated_at=iso(turn2_end))
+        )
+        _seed_queued_delivery(conn, person="ses_main", delivery_id="pdel-queued", submitted_at=iso(turn2_end + 1))
+    now[0] = turn2_end + 30
+    await service.tick()
+    assert len(sent) == before_quiet
+
+    # Once the queued delivery is gone and >= 20 s have passed since Turn 2 ended, card dismisses immediately.
+    from storage.models import message_deliveries as deliveries
+    with state.begin() as conn:
+        conn.execute(deliveries.update().where(deliveries.c.id == "pdel-queued").values(state="retired"))
+    await service.tick()
+    assert len(sent) == before_quiet + 1
+    end_push = sent[-1]
+    assert end_push["event"] == "end"
+    assert end_push["phase"] == "done"
+    assert end_push["ended_at"] == turn2_end
+    assert end_push["dismiss_at"] == end_push["ended_at"]
+    assert validate_relay_request(end_push)
+    with state.connect() as conn:
+        assert tracking_store.get(conn, "activity-partner")["status"] == "ended"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome,expected_phase", [("failed", "failed"), ("canceled", "stopped")])
+async def test_partner_card_failed_and_stopped_end_immediately_and_stay_one_hour(state, outcome, expected_phase):
+    from tests.test_live_activity_contract import validate_relay_request
+
+    service, now, sent = service_for(state)
+    t0 = now[0]
+    iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _ensure_main_partner()
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pturn-err", delivery_id="pdel-err", created_at=iso(t0 - 5), active=True)
+    put_body = {
+        "session_id": "ses_main", "turn_id": "pturn-err", "push_registration_id": REGISTRATION,
+        "activity_token": TOKEN, "requested_at": t0, "scope": "partner",
+    }
+    assert (await service.handle("put", "local", "activity-err", put_body))["status_code"] == 200
+    now[0] = t0 + 3
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pturn-err", outcome=outcome, settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(
+            session_turns.update()
+            .where(session_turns.c.id == "pturn-err")
+            .values(terminal_at=iso(now[0]), updated_at=iso(now[0]))
+        )
+    # No 20 s wait for interrupted or stopped; stays 1 hour on screen.
+    await service.tick()
+    assert sent[-1]["event"] == "end"
+    assert sent[-1]["phase"] == expected_phase
+    assert sent[-1]["dismiss_at"] == sent[-1]["ended_at"] + 3600
+    assert validate_relay_request(sent[-1])
+
+
+@pytest.mark.asyncio
+async def test_old_app_five_key_put_on_new_home_keeps_turn_scoped_behavior_and_non_partner_rejects_partner_scope(state):
+    service, now, sent = service_for(state)
+    t0 = now[0]
+    iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _ensure_main_partner()
+    with state.begin() as conn:
+        _seed_partner_turn(conn, person="ses_main", turn_id="pturn-old", delivery_id="pdel-old", created_at=iso(t0 - 5), active=True)
+
+    # Non-partner Session rejects scope="partner".
+    bad_resp = await service.handle("put", "local", "activity-bad", {**BODY, "scope": "partner"})
+    assert bad_resp["status_code"] == 400
+
+    # Old App sends the legacy 5-key PUT (no "scope") for a partner Session -> single-Turn, 1-hour done card.
+    old_put = {
+        "session_id": "ses_main", "turn_id": "pturn-old", "push_registration_id": REGISTRATION,
+        "activity_token": TOKEN, "requested_at": t0,
+    }
+    resp = await service.handle("put", "local", "activity-old-app", old_put)
+    assert resp["status_code"] == 200
+    assert resp["body"]["activity"]["scope"] == "turn"
+    assert resp["body"]["activity"]["partner"] is False
+    now[0] = t0 + 2
+    with state.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, "pturn-old", outcome="completed", settled_by="terminal_result", evidence_kind="test"
+        )
+        conn.execute(
+            session_turns.update()
+            .where(session_turns.c.id == "pturn-old")
+            .values(terminal_at=iso(now[0]), updated_at=iso(now[0]))
+        )
+    await service.tick()
+    assert sent[-1]["event"] == "end"
+    assert sent[-1]["phase"] == "done"
+    assert sent[-1]["dismiss_at"] == sent[-1]["ended_at"] + 3600
+
+
+@pytest.mark.asyncio
+async def test_partner_card_starts_from_queued_delivery_between_turns(state):
+    from storage.models import message_deliveries as deliveries
+    from tests.test_live_activity_contract import validate_relay_request
+
+    service, now, sent = service_for(state)
+    t0 = now[0]
+    iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _ensure_main_partner()
+    with state.begin() as conn:
+        _seed_queued_delivery(conn, person="ses_main", delivery_id="pdel-only", submitted_at=iso(t0 - 2))
+
+    turn_resp = await service.handle("turn", "local", "", {"session_id": "ses_main"})
+    assert turn_resp["status_code"] == 200
+    assert turn_resp["body"]["turn"]["turn_id"] == "queue:pdel-only"
+    assert turn_resp["body"]["turn"]["partner"] is True
+
+    put_resp = await service.handle("put", "local", "activity-queue", {
+        "session_id": "ses_main",
+        "turn_id": "queue:pdel-only",
+        "push_registration_id": REGISTRATION,
+        "activity_token": TOKEN,
+        "requested_at": t0,
+        "scope": "partner",
+    })
+    assert put_resp["status_code"] == 200
+    # Delivery is canceled before creating a Turn: card dismisses cleanly with no last card.
+    now[0] = t0 + 5
+    with state.begin() as conn:
+        conn.execute(deliveries.update().where(deliveries.c.id == "pdel-only").values(state="retired"))
+    await service.tick()
+    assert sent[-1]["event"] == "end"
+    assert sent[-1]["phase"] == "done"
+    assert sent[-1]["dismiss_at"] == sent[-1]["ended_at"]
+    assert validate_relay_request(sent[-1])
+
+
+def test_partner_snapshot_queries_use_bounded_indexes(state):
+    with state.connect() as conn:
+        turn_plan = [
+            row[3]
+            for row in conn.exec_driver_sql(
+                "EXPLAIN QUERY PLAN SELECT id FROM session_turns "
+                "WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                ("ses_main",),
+            ).fetchall()
+        ]
+        assert any("ix_session_turns_session_created" in line for line in turn_plan), turn_plan
+        assert not any("TEMP B-TREE" in line for line in turn_plan), turn_plan
+
+        delivery_plan = [
+            row[3]
+            for row in conn.exec_driver_sql(
+                "EXPLAIN QUERY PLAN SELECT id, submitted_at FROM message_deliveries "
+                "WHERE session_id = ? AND state IN ('reserved', 'claimed') ORDER BY submitted_at, id LIMIT 1",
+                ("ses_main",),
+            ).fetchall()
+        ]
+        assert any("ix_message_deliveries_session" in line for line in delivery_plan), delivery_plan
+        assert not any("SCAN message_deliveries" in line for line in delivery_plan), delivery_plan
+
