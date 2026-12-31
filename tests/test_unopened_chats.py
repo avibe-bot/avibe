@@ -177,6 +177,7 @@ def no_way_on(monkeypatch):
     monkeypatch.setattr("storage.agent_session_rows.leave_lost_native", Mock(side_effect=OSError("the store is busy")))
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("name", PROGRAMS)
 def test_it_is_said_once_and_the_next_message_is_free(unopened, engine, no_way_on, name):  # noqa: F811
     """MESSAGE-DELIVERY-029."""

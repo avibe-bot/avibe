@@ -112,6 +112,7 @@ def lost(request, engine, tmp_path, monkeypatch):  # noqa: F811
     return chat
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_the_message_goes_on_by_itself_and_the_chat_says_so_once(lost, engine):  # noqa: F811
     told = lost.write("what did we decide?")
     assert told == [LINE.format(NAMES[lost.name])]
@@ -136,6 +137,13 @@ def test_the_message_goes_on_by_itself_and_the_chat_says_so_once(lost, engine): 
         conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(native_session_id="new"))
         rows.settle_backend_handoff_on_bind(conn, SESSION, "new")
     assert rows.BACKEND_HANDOFF_METADATA_KEY not in json.loads(_row(engine)["metadata_json"])
+
+
+def test_a_program_that_speaks_by_command_goes_on_the_same_way(lost, engine):  # noqa: F811
+    """The stand-in only writes its answer, so it is asked once more for it: in the new conversation, and nothing is said twice."""
+    told = lost.write("what did we decide?")
+    assert told == [LINE.format(NAMES[lost.name])] and lost.held() == []
+    assert (len(lost.starts), len(lost.asked), len(_kept(engine)), lost.answers()[1:]) == (2, 3, 1, ["answer"])
 
 
 def test_a_new_conversation_that_fails_too_is_told_as_any_failure_and_not_tried_for_ever(lost, engine):  # noqa: F811

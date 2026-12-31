@@ -218,6 +218,7 @@ def test_harness_notice_keeps_retry_boundary_guards(isolated_state, tmp_path, ch
     dispatch.assert_not_awaited()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("step", ["tool", "steered", "steer_retried"])
 def test_a_vibey_agent_run_cut_by_a_restart_settles_from_the_continued_work(
     isolated_state, tmp_path, monkeypatch, step

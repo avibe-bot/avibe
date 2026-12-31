@@ -171,6 +171,7 @@ def shared_engine(engine, monkeypatch):
     return engine
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.usefixtures("historical_parent_graph")
 @pytest.mark.usefixtures("precut_registry")
 async def test_tool_calls_coalesce_display_facts_and_emit_zero_write_running_sse(
@@ -275,6 +276,7 @@ async def test_tool_calls_coalesce_display_facts_and_emit_zero_write_running_sse
     assert live_all[-1]["content"]["activity"]["duration_ms"] == step["duration_ms"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.usefixtures("historical_parent_graph")
 @pytest.mark.usefixtures("precut_registry")
 async def test_multi_tool_turn_scales_at_one_dirty_commit_per_tool_call(
@@ -400,6 +402,7 @@ async def test_live_facts_overlay_never_downgrades_settled_or_interrupted_steps(
     assert by_id[f"tool:{response.row_id}:c_int"]["content"]["activity"]["started_at"] is None
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.usefixtures("historical_parent_graph")
 @pytest.mark.usefixtures("precut_registry")
 async def test_parallel_tool_calls_preserve_all_sibling_display_facts(
@@ -505,6 +508,7 @@ async def test_settlement_race_preserves_existing_display_facts(engine, session)
         assert step["duration_ms"] == 1000
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_direct_tool_finished_fallback_coalesces_writes_for_non_hosted_and_hosted(
     shared_engine, session, tmp_path, published, monkeypatch
 ):
@@ -924,6 +928,7 @@ async def test_tool_started_persists_only_uncommitted_error_or_aborted_responses
     assert live[-1]["content"]["activity"]["started_at"] == started_iso
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("ordering", ["narration_first", "tool_result_first"])
 async def test_narration_write_committed_row_reserves_write_lock_and_preserves_tool_display_facts(
     shared_engine, session, tmp_path, published, monkeypatch, ordering
@@ -1040,6 +1045,7 @@ async def test_narration_write_committed_row_reserves_write_lock_and_preserves_t
     assert step["duration_ms"] is not None and recorded_durations == [step["duration_ms"]]
 
 
+@pytest.mark.usefixtures("the_old_way")
 async def test_final_reply_with_file_link_does_not_hold_write_lock_during_first_media_resolve(
     shared_engine, session, tmp_path, published, monkeypatch
 ):

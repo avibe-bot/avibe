@@ -48,7 +48,7 @@ from core.session_turns import (
     _scheduled_merge_key,
     _segment_dispatch_text,
 )
-from core.agent_input import AgentInputMetadata, harness_source
+from core.agent_input import AgentInputMetadata, RoomInputEntry, harness_source
 from core.handlers.message_handler import MessageHandler
 from core.message_context import TERMINAL_COMMIT_KEY, resolve_turn_sink_key
 from modules.agents.service import AgentService
@@ -121,7 +121,8 @@ def _complete_capture_admission(context: MessageContext) -> None:
     payload = context.platform_specific or {}
     assert "_turn_lifecycle_admission" not in payload
     assert "_turn_lifecycle_snapshot" not in payload
-    json.dumps(payload)
+    # Whose words these are and in which room, for the line above them.
+    json.dumps(payload, default=lambda o: vars(o) if isinstance(o, RoomInputEntry) else json.JSONEncoder().default(o))
 
 
 def _agentless_context(session_id: str = "ses_fsm") -> MessageContext:
@@ -865,6 +866,7 @@ def test_fifo_segment_starts_one_turn_and_materializes_one_merged_message(manage
     assert stored["delivered_at"] == accepted[0]["materialized_at"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
     """A batch is dictated or typed, never both: each Turn's input says how its words were entered, and a
     merged Message keeps the voice mark only for words that were spoken."""
@@ -2640,6 +2642,7 @@ def test_terminal_transaction_claims_fifo_and_projects_running_atomically(manage
     assert status == "running"
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("successor_kind", ["linked_p0", "start_replay", "fifo"])
 def test_terminal_successor_selection_excludes_a_competing_admission(
     managers, monkeypatch, successor_kind,
@@ -8931,6 +8934,7 @@ def test_accepted_steer_after_target_terminal_attaches_exact_terminal_turn(manag
     assert message["content_text"] == "late receipt"
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("activity_blocks_settlement", [False, True])
 @pytest.mark.parametrize("terminal_contended", [False, True, "expired", "expired_unknown"])
 def test_late_accepted_agent_run_settles_from_terminal_turn_snapshot(
@@ -9115,6 +9119,7 @@ def test_late_accepted_agent_run_settles_from_terminal_turn_snapshot(
         run_store.close()
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_restart_settles_agent_run_after_late_acceptance_commit(managers) -> None:
     from core.scheduled_tasks import ScheduledTaskService, TaskExecutionStore
     from storage.background import SQLiteBackgroundTaskStore
@@ -11707,6 +11712,7 @@ async def test_admission_joins_delivered_terminal_instead_of_the_ended_native(
         assert [text for _, text in starts] == ["primary"]
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 @pytest.mark.parametrize("competitor", ["native", "absent_start", "refresh", "shutdown"])
 async def test_pending_terminal_evidence_survives_timeout_and_competing_terminalizer(
@@ -11859,6 +11865,7 @@ def _hold_terminal_probe_writer(db_path, channel) -> None:
         channel.close()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.anyio
 async def test_terminal_evidence_writer_keeps_controller_loop_responsive(managers, monkeypatch):
     """A separate process holds the writer until a queued loop callback runs.
@@ -12003,6 +12010,7 @@ def test_runtime_recovery_reads_a_starting_turns_owner_off_the_controller_loop(m
     assert [started for started, _text in starts] == [turn_id, turn_id]
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_queue_preserves_each_inputs_terminal_at_the_consumer(managers):
     """MESSAGE-DELIVERY-341: queued messages retain their own source at consumption."""
     from core.handlers.message_handler import MessageHandler

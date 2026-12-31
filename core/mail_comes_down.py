@@ -18,7 +18,7 @@ from sqlalchemy import and_, select
 from core import mail_enclosed, mail_fetch, mail_files, mail_goes_up, mail_own
 from core.mail_fetch import LargeFiles, Never, Rests, Road, _Bad, _open
 from core.private_fs import ensure_private_directory
-from storage.models import mail_friends as friends, mail_letters as letters, mail_peer_refs as refs
+from storage.models import mail_friends as friends, mail_letters as letters, mail_peer_refs as refs, mail_sending as sending
 
 AVIBES = Road("fetch_avibe", letters.c.enclosed)
 FREE = 5 << 30  # Bytes that stay free on this disk, whoever wants a file.
@@ -116,7 +116,8 @@ def on_page(conn, row, *, mine: bool) -> tuple[str, dict]:
 
 def way(conn, uid: str) -> dict:
     """`up` alone, for the line of a letter of ours in a list."""
-    files = stored(conn.scalar(select(letters.c.enclosed).where(letters.c.id == uid, letters.c.route == "outgoing")))
+    row = conn.execute(select(letters.c.enclosed, sending.c.files_json).outerjoin(sending, sending.c.row_id == letters.c.id).where(letters.c.id == uid, letters.c.route == "outgoing")).first()
+    files = (stored(row.enclosed) or json.loads(row.files_json or "[]")) if row else []
     return mail_goes_up.standing(conn, uid, sum(file["size"] for file in files)) if files else {}
 
 
@@ -136,7 +137,7 @@ class FromAvibes(LargeFiles):
         return PIECE
 
     def _open_here(self, conn) -> bool:
-        return mail_goes_up.OPEN
+        return mail_goes_up.OPEN and not mail_goes_up.switched_off(conn)
 
     def _line(self):
         relay, turn = self._relay(dial_slots=_dials, takes_files=True)

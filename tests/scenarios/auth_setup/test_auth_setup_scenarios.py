@@ -64,7 +64,8 @@ from tests.fake_pid_helpers import PID_LIMIT
 from tests.scenario_harness.core import ScenarioExpect, ScenarioRunner, ScenarioStep
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from tests.test_desktop_local_instance import desktop_host as desktop_host
-from tests.test_personal_claims import claim_peer as claim_peer, owner_browser as owner_browser, service_adoptions as service_adoptions
+from tests.test_personal_claims import callback_proof, claim_peer as claim_peer, owner_browser as owner_browser, service_adoptions as service_adoptions
+from tests.test_remote_login_choices import KEY as ORDINARY_KEY, _chosen as choose_organisation, sent as sent
 from tests.test_pairing_recovery import pairing_host as pairing_host
 from tests.test_pairing_recovery import _response as pairing_redeem_response
 from tests.test_cloudflared_runtime import _pin_test_cloudflared
@@ -434,7 +435,7 @@ def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_brows
     assert base64.urlsafe_b64encode(hashlib.sha256(state.encode()).digest()).decode().rstrip("=") == peer_start["redirect_state_challenge"]
     assert peer_start["return_origin"] == origin and peer_start["code_challenge"] != peer_start["redirect_state_challenge"]
     assert not claim_peer.decisions
-    url = f"/remote/claim/callback?claim_id={ident}&state={callback_proof(response)}"
+    url = f"/remote/claim/callback?claim_id={ident}&state={callback_proof(response)}&return_token=" + "t" * 42 + "A"
     callback = client.get(url, base_url=origin, environ_base=environ)
     assert callback.status_code == 303 and callback.headers["Location"] == "/settings/remote-access"
     assert callback.headers["Referrer-Policy"] == "no-referrer"
@@ -624,7 +625,6 @@ def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch,
     from vibe import cli, desktop_local_instance, remote_access, runtime
 
     starts = []
-    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
     monkeypatch.setattr(runtime, "verified_service_running", lambda: bool(starts))
     monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: bool(starts))
     monkeypatch.setattr(cli, "_start_from_cli", lambda: starts.append(True) or 0)
@@ -713,6 +713,42 @@ async def test_a_damaged_binding_gets_its_avibe_back_by_signing_in(damaged):
         assert await from_the_phone(damaged.cookie) == 401 and await from_the_phone(signed_in()) == 200
         # Nothing is damaged any more, so there is nothing to sign in for.
         assert (await computer.post(route + "/sign-in", json={"locale": "zh"}, headers=headers)).status_code == 409
+
+
+def test_a_page_on_the_computer_binds_it_into_an_organisation(claim_peer, sent, monkeypatch):
+    """AUTH-SETUP-968: remote access turned on at the computer's own page -> he puts it into his organisation at
+    avibe.bot -> a browser that did not begin it, and a return without its token, change nothing -> his browser comes
+    back with the token -> the ordinary key is redeemed, once -> the page reads where the Avibe belongs -> his
+    sign-in opens it at its address, and nobody without one."""
+    from config.v2_config import V2Config
+    from vibe import personal_claims, remote_access, ui_server
+
+    here, address, token = "http://localhost", "https://fixture.avibe.bot", "t" * 42 + "A"
+    computer, stranger = ui_server.app.test_client(), ui_server.app.test_client()
+
+    def open_from_afar(**signed_in):
+        return ui_server.app.test_client().get("/api/config", base_url=address, headers={"X-Forwarded-Proto": "https", **signed_in}).status_code
+
+    choose_organisation(claim_peer, shared=True)
+    begun = computer.post("/api/remote-access/claims", base_url=here, json={"locale": "zh"}, headers=csrf_headers(computer, here))
+    assert begun.status_code == 201
+    claim = begun.get_json()
+    back = "/remote/claim/callback?claim_id=" + claim["claim_id"] + "&state=" + callback_proof(claim)
+    for client, url in ((stranger, back + "&return_token=" + token), (computer, back)):
+        assert client.get(url, base_url=here).headers["Location"] == "/settings/remote-access?claim_error=invalid_return"
+    assert not sent.bodies and not V2Config.load().remote_access.vibe_cloud.instance_id
+
+    assert computer.get(back + "&return_token=" + token, base_url=here).headers["Location"] == "/settings/remote-access"
+    until = time.monotonic() + 10
+    while (ended := computer.get("/api/remote-access/claims/" + claim["claim_id"], base_url=here).get_json())["state"] not in ("bound", "error", "declined"):
+        assert time.monotonic() < until
+        time.sleep(0.01)
+    assert (ended["state"], ended["hostname"], ended["organization"], ended["shared"]) == ("bound", "fixture.avibe.bot", "Example Studio", True)
+    assert [body["pairing_key"] for body in sent.bodies] == [ORDINARY_KEY] and personal_claims.rebind_claims.overview()["binding_state"] == "bound"
+    cookie = remote_access.make_session_cookie(V2Config.load(), "actual@fixture.test", "owner-id", session_claims={
+        "vibe_instance_id": "inst_A", "vibe_instance_role": "owner", "vibe_instance_access_source": "owner",
+        "vibe_instance_authorization_revision": 1})
+    assert (open_from_afar(Cookie=f"{remote_access.SESSION_COOKIE_NAME}={cookie}"), open_from_afar()) == (200, 401)
 
 
 def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::SystemTime,
 };
 
@@ -36,6 +37,38 @@ fn expected_agent_reply(turn_seq: u64, prompt: &str) -> String {
     let token = extract_probe_token(prompt);
     let digest = sha256_prefix8(&token);
     format!("SMOKE_AGENT_REPLY::turn-{turn_seq}::{digest}")
+}
+
+/// As a real Claude speaks: with `vibe send`, from its own shell. What is left for the final message is an empty closing slip.
+/// On Windows an ordinary chat still answers in its final message (``storage/turn_speech.py``).
+fn say(state_dir: &Path, words: &str) -> String {
+    if cfg!(windows) {
+        return words.to_owned();
+    }
+    let vibe: Vec<String> = std::env::var("AVIBE_FAKE_CLAUDE_VIBE")
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let session = std::env::var("AVIBE_SESSION_ID").unwrap_or_default();
+    let sent = vibe
+        .split_first()
+        .ok_or_else(|| "AVIBE_FAKE_CLAUDE_VIBE is not set".to_owned())
+        .and_then(|(program, args)| {
+            let mut child = Command::new(program)
+                .args(args)
+                .args(["send", session.as_str()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| error.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(words.as_bytes()).map_err(|error| error.to_string())?;
+            }
+            child.wait_with_output().map_err(|error| error.to_string())
+        });
+    let _ = std::fs::write(state_dir.join("send.log"), format!("{sent:?}"));
+    "{}".to_owned()
 }
 
 fn emit_line(payload: &Value) {
@@ -183,7 +216,7 @@ fn main() {
                 continue;
             }
             let seq = next_turn_seq(&state_dir);
-            let reply_text = expected_agent_reply(seq, &user_text);
+            let final_text = say(&state_dir, &expected_agent_reply(seq, &user_text));
             uuid_seq += 1;
             let msg_id = format!("msg-{pid}-{uuid_seq}");
             let ast_uuid = format!("ast-{pid}-{uuid_seq}");
@@ -195,7 +228,7 @@ fn main() {
                     "id": msg_id,
                     "role": "assistant",
                     "model": "claude-smoke",
-                    "content": [{ "type": "text", "text": reply_text }],
+                    "content": [{ "type": "text", "text": final_text }],
                 },
                 "session_id": session_id,
                 "uuid": ast_uuid,
@@ -208,7 +241,7 @@ fn main() {
                 "duration_api_ms": 5,
                 "num_turns": 1,
                 "session_id": session_id,
-                "result": reply_text,
+                "result": final_text,
                 "uuid": res_uuid,
             }));
         }

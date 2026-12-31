@@ -27,6 +27,7 @@ pub(crate) mod tests;
 
 const MAX_FRAME: usize = 4096;
 const ADMIT: &str = "/api/desktop/claim/v1/admit";
+const PAGE_CHOICES_HEADER: &str = "x-avibe-page-choices";
 fn invalid() -> ClientError {
     ClientError::new("invalid_machine_response")
 }
@@ -269,7 +270,7 @@ async fn admit<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     origin: &LoopbackOrigin,
     transport: Arc<dyn Transport>,
     hello: Value,
-) -> Result<()> {
+) -> Result<bool> {
     timeout(Duration::from_secs(15), async {
         // A CLI that predates the pipe exits on its unknown command: the hello
         // cannot be written, or no first frame comes. Only the Runtime's own
@@ -305,7 +306,10 @@ async fn admit<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                 ClientError::new("local_admission_failed")
             });
         }
-        write(input, json!({"v":1,"op":"begin","challenge":challenge})).await
+        let mut choices = reply.headers.get_all(PAGE_CHOICES_HEADER).iter();
+        let page_choices = choices.next().is_some_and(|value| value.as_bytes() == b"1") && choices.next().is_none();
+        write(input, json!({"v":1,"op":"begin","challenge":challenge})).await?;
+        Ok(page_choices)
     })
     .await
     .map_err(|_| expired())?
@@ -365,11 +369,19 @@ pub(crate) struct MachineAttempt {
     ticket: MachineTicket,
     subject: String,
     locale: String,
+    origin: LoopbackOrigin,
+    page_choices: bool,
     adoption: watch::Receiver<bool>,
     arm: oneshot::Sender<ArmRequest>,
     result: oneshot::Receiver<Result<MachineOutcome>>,
 }
 impl MachineAttempt {
+    pub(super) fn page_choices(&self) -> bool {
+        self.page_choices
+    }
+    pub(super) fn origin(&self) -> &LoopbackOrigin {
+        &self.origin
+    }
     fn check_live(&self) -> Result<()> {
         if !*self.adoption.borrow() || !matches!(self.adoption.has_changed(), Ok(false)) || self.arm.is_closed() {
             return Err(retired());
@@ -422,16 +434,17 @@ impl MachineAttempt {
         let (arm, decision) = oneshot::channel::<ArmRequest>();
         let (mut finish, result) = oneshot::channel();
         let open = json!({"v":1,"op":"open","subject":subject,"origin":origin.as_str(),"locale":locale});
+        let attempt_origin = origin.clone();
         tokio::spawn(async move {
             let work = async {
-                admit(&mut output, &mut input, &origin, transport, open).await?;
+                let page_choices = admit(&mut output, &mut input, &origin, transport, open).await?;
                 let machine = timeout(Duration::from_secs(45), read(&mut output))
                     .await
                     .map_err(|_| expired())??
                     .ticket()?;
                 let deadline = machine.deadline;
                 let claim = machine.claim_id.clone();
-                tickets.send(machine).map_err(|_| retired())?;
+                tickets.send((machine, page_choices)).map_err(|_| retired())?;
                 // Before arm there is no legal success frame, partial frame, or EOF.
                 // Peek without consuming so cancellation cannot discard a frame prefix.
                 let value = timeout_at(deadline, async {
@@ -501,10 +514,12 @@ impl MachineAttempt {
             }
         });
         match ticket_rx.await {
-            Ok(ticket) => Ok(Self {
+            Ok((ticket, page_choices)) => Ok(Self {
                 ticket,
                 subject,
                 locale: locale.to_owned(),
+                origin: attempt_origin,
+                page_choices,
                 adoption,
                 arm,
                 result,

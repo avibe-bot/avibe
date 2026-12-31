@@ -140,6 +140,21 @@ def test_a_contacts_files_come_by_themselves_whole_and_are_dropped_there(down, s
     assert not down.up.lies and down.up.asked.count("done") == 2 and len(down.up.gets) == 4
 
 
+def test_switched_off_here_what_is_under_way_rests_and_goes_on_later(down, small):
+    row, engine = models.state_meta, down.up.homes.services["Two"].engine
+    down.write(("film.mov", _data(5 * small)))
+    down.run(2)
+    before = len(down.up.gets)
+    assert 0 < before < 5
+    with engine.begin() as conn:
+        conn.execute(row.insert().values(key="letters.files", value_json="false", updated_at="now"))
+    assert down.run() == 0 and len(down.up.gets) == before
+    with engine.begin() as conn:
+        conn.execute(row.delete().where(row.c.key == "letters.files"))
+    down.run()
+    assert down.states()["later"] == [] and len(down.up.gets) == 5
+
+
 def test_after_a_break_it_goes_on_where_it_was(down, small):
     down.write(("film.mov", _data(5 * small)))
     down.up.gives = [None, None, Answer.UNKNOWN]

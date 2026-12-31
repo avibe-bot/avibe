@@ -198,15 +198,15 @@ def became_of(conn, message_id: str) -> dict | None:
     return json.loads(kept) if kept else None
 
 
-async def send_out(controller, engine, row, context) -> dict:
+async def send_out(controller, engine, row, context, *, heard=True) -> dict:
     """Carry a committed word to where its Turn came from, by the road every reply takes that does not end its Turn, and once.
-    Returns what became of it."""
+    Returns what became of it. ``heard``: a command waits for that."""
     from core.message_output import MessageOutput
 
     context = copy.copy(context)
     # Without the mark: this is a word, not a reply of the program.
     context.platform_specific = {key: value for key, value in context.platform_specific.items() if key != 'speaks_by_send'}
-    word = OneTry()
+    word = OneTry(heard=heard)
     this = ONE_TRY.set(word)
     try:
         await controller.emit_agent_message(context, 'result', row['text'], output=MessageOutput(
@@ -245,7 +245,7 @@ async def send_to_room(controller, engine, row, turn, room, reply_to, *, heard=T
     from core.im_reply import destination
 
     sid, app = row['session_id'], room.platform
-    client, word = controller.im_clients.get(app), OneTry()
+    client, word = controller.im_clients.get(app), OneTry(heard=heard)
 
     def connected():
         if client is None or controller.im_clients.get(app) is not client or not controller.is_im_transport_ready(app):
@@ -274,7 +274,7 @@ async def send_to_room(controller, engine, row, turn, room, reply_to, *, heard=T
         else:
             reply_to_there = reply_to if app == 'telegram' else None
         word.may_go = may_go
-        there, parts = await controller.message_dispatcher.say_in_room(client, target, row['text'], reply_to=reply_to_there, heard=heard)
+        there, parts = await controller.message_dispatcher.say_in_room(client, target, row['text'], reply_to=reply_to_there)
     except Refused as exc:
         word.stopped = exc
     except Exception:
@@ -391,11 +391,13 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
     return speak(conn, caller, sid, None, text, key, **words)
 
 
-def bring_out(conn: Connection, source: str, turn: str, unsaid, *, prepared) -> dict:
+def bring_out(conn: Connection, source: str, turn: str, unsaid, *, prepared, came_from: str | None = None) -> dict:
     """What a Session wrote for a person where nobody reads it, as a word of its own (``core.closing_slip.unsaid``). No command of it
-    asks, so nothing is refused to one here: a file that cannot be shown stays the link it was. Returns the row."""
+    asks, so nothing is refused to one here: a file that cannot be shown stays the link it was. Returns the row. ``came_from``: the
+    platform of its Turn. A Session of a chat app says it there, where its own commands would have said it."""
     from core.closing_slip import NET
     from core.im_reply import answered, parse_room
+    from storage.turn_speech import chat_app
 
     agent, name = _agent_of(conn, source, None)
     caller, key = CallInstance(source, turn, unsaid.place, NET), f'{NET}:{turn}'
@@ -405,6 +407,8 @@ def bring_out(conn: Connection, source: str, turn: str, unsaid, *, prepared) -> 
         native = answered(conn, source, unsaid.address, unsaid.number) if unsaid.number else None
         row = _keep(conn, source, agent, unsaid.words, turn, name, room.platform, app_room=room)
         row[TO_CARRY] = (turn, room, native)
+    elif came_from and rooms.spoken_in(source, unsaid.address, conn=conn) == source and chat_app(conn, source):
+        sid, row = source, _keep(conn, source, agent, unsaid.words, turn, name, came_from)
     else:
         parsed = process_reply(without_citation_markers(unsaid.words), keep_file_links=True)
         sid = rooms.spoken_in(source, unsaid.address, conn=conn)

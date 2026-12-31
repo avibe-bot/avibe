@@ -33,7 +33,7 @@ from config import paths
 from vibe import runtime
 from vibe import cli
 from vibe import internal_client
-from vibe import remote_access
+from vibe import remote_access, remote_rebind
 from vibe import upgrade
 from storage.lock import MigrationLockTimeout
 from tests.fake_pid_helpers import fake_pid
@@ -237,7 +237,7 @@ def test_remote_pair_help_is_english_whatever_the_ui_language(
     output = capsys.readouterr().out
     assert resume_hint in output
     assert replacement_hint in output
-    assert "vibe remote pair --backend-url https://avibe.bot" in output
+    assert "vibe remote login" in output
 
 
 def test_local_cli_installation_items_pass_for_normal_uv_tool(monkeypatch, tmp_path):
@@ -1683,10 +1683,25 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     assert bool(start_runtime.opened) == (open_browser is None)
     assert output == (
         "Web UI:\n  http://127.0.0.1:5123\n\n"
-        "Want to open this Web UI from another device or a remote server?\n"
-        "  Run: vibe remote\n"
-        "  Avibe will guide you through creating a private avibe.bot URL.\n\n"
+        "Want to open this Web UI from another device?\n"
+        "  Run: vibe remote login\n"
+        "  It prints a link. Sign in there and choose a name.\n\n"
     )
+
+
+def test_cmd_start_does_not_send_a_bound_computer_to_bind_again(monkeypatch, capsys, start_runtime):
+    from config.v2_config import RemoteAccessConfig
+
+    config = cli._ensure_config()
+    config.remote_access = RemoteAccessConfig()
+    config.remote_access.vibe_cloud.instance_id = "inst_A"
+    monkeypatch.setattr(cli, "_ensure_config", lambda: config)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+
+    assert cli.cmd_start(open_browser=False) == 0
+
+    output = capsys.readouterr().out
+    assert "http://127.0.0.1:5123" in output and "vibe remote" not in output
 
 
 def test_cmd_start_refuses_occupied_ui_port_even_if_health_probe_would_succeed(
@@ -5403,10 +5418,13 @@ def test_cmd_remote_direct_on_writes_setting_without_restart(monkeypatch, capsys
         assert "Direct paths enabled." in output
 
 
-def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys):
+@pytest.mark.parametrize("connected", [True, False])
+def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, connected):
     captured = {}
 
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "vrp_prompt")
+    monkeypatch.setattr(remote_access, "connector_connects", lambda **_how: connected)
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", True, None))
 
     def fake_pair(pairing_key: str, backend_url: str, device_name: str):
         captured.update(
@@ -5441,9 +5459,79 @@ def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys):
         "device_name": "Mac Studio",
     }
     output = capsys.readouterr().out
-    assert "Remote access is ready" in output
+    # The process runs in both cases. Only a connection that Cloudflare has registered makes the address open.
+    assert ("Remote access is ready" in output) is connected
+    assert ("Tunnel: connected" in output) is connected
+    assert (remote_rebind.TEXT["tunnel_not_connected"] in output) is not connected
+    assert ("Once it is connected, open:" in output) is not connected
     assert "https://alex.avibe.bot" in output
     assert "vibe remote status" in output
+
+
+@pytest.mark.parametrize("command", ["status", "again"])
+@pytest.mark.parametrize("connections", [0, 1, None])
+def test_a_running_tunnel_is_not_called_connected_before_it_is(monkeypatch, capsys, connections, command):
+    bound = {"ok": True, "paired": True, "enabled": True, "running": True, "pid": 7, "public_url": "https://alex.avibe.bot"}
+    monkeypatch.setattr(remote_access, "status", lambda config: bound)
+    monkeypatch.setattr(remote_access, "_state_connector", lambda name: {"pid": 7, "metrics_url": "http://127.0.0.1:1"})
+    monkeypatch.setattr(remote_access, "_running_connector_has_metrics", lambda pid: pid == 7)
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda pid: pid == 7)
+
+    def scrape(_url):
+        if connections is None:
+            raise remote_access.requests.ConnectionError("not listening yet")
+        return SimpleNamespace(registered_connections=connections)
+
+    monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics", scrape)
+    if command == "status":
+        assert cli.cmd_remote_status(SimpleNamespace(json=False)) == 0
+    else:
+        cli._print_remote_already_configured(bound)
+    out = capsys.readouterr().out
+    assert ("Tunnel: running, not connected to Cloudflare" in out, "Tunnel: connected" in out) == (connections != 1, connections == 1)
+    assert ("Once it is connected, open:" in out) is (command == "again" and connections != 1)
+
+
+def test_the_connector_is_asked_directly_although_the_network_has_a_proxy(monkeypatch):
+    import http.server
+    import threading
+
+    class Connector(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"readyConnections": 1}' if self.path == "/ready" else b""
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Connector)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(name, "http://127.0.0.1:9")
+        connector = {"pid": 7, "metrics_url": f"http://127.0.0.1:{server.server_address[1]}"}
+        monkeypatch.setattr(remote_access, "_state_connector", lambda name: connector if name == "active" else None)
+        monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda pid: pid == 7)
+        assert remote_access.connector_connects(within=2)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_connector_that_replaces_another_is_waited_for(monkeypatch):
+    # `start` ends a connector that did not connect in time and starts a second one: between the two there is none.
+    records = iter([None, {"pid": 7, "metrics_url": "http://127.0.0.1:1"}, {"pid": 8, "metrics_url": "http://127.0.0.1:2"}])
+    monkeypatch.setattr(remote_access, "_state_connector", lambda name: next(records) if name == "active" else None)
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda pid: pid in {7, 8})
+    monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics",
+                        lambda url: SimpleNamespace(registered_connections=int(url.endswith("2"))))
+    monkeypatch.setattr(remote_access.time, "sleep", lambda _seconds: None)
+    assert remote_access.connector_connects()
 
 
 def test_cmd_remote_pair_fails_when_tunnel_does_not_start(monkeypatch, capsys):
@@ -5491,7 +5579,7 @@ def test_cmd_remote_pair_json_marks_start_failure_as_not_ok(monkeypatch, capsys)
 
     result = cli.cmd_remote_pair(
         SimpleNamespace(
-            pairing_key=None,
+            pairing_key="vrp_test",
             backend_url="https://backend.test",
             device_name="Mac Studio",
             json=True,
@@ -5504,66 +5592,6 @@ def test_cmd_remote_pair_json_marks_start_failure_as_not_ok(monkeypatch, capsys)
     assert payload["pairing"] == {"ok": True}
     assert payload["start"]["ok"] is False
     assert payload["error"] == "cloudflared_spawn_failed"
-
-
-def test_cmd_remote_setup_explains_before_prompting_for_key(monkeypatch, capsys):
-    events = []
-
-    monkeypatch.setattr(remote_access, "status", lambda: {"ok": True, "paired": False})
-    monkeypatch.setattr("builtins.input", lambda prompt: events.append(("ready", prompt)) or "")
-    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: events.append(("key", prompt)) or "vrp_prompt")
-
-    def fake_pair(pairing_key: str, backend_url: str, device_name: str):
-        events.append(("pair", pairing_key, backend_url, device_name))
-        return {
-            "ok": True,
-            "public_url": "https://alex.avibe.bot",
-            "running": True,
-            "start": {"ok": True},
-        }
-
-    monkeypatch.setattr(remote_access, "pair", fake_pair)
-
-    result = cli.cmd_remote_setup(SimpleNamespace(remote_command=None))
-
-    assert result == 0
-    assert events == [
-        ("ready", "Press Enter when you have copied the pairing key, or Ctrl+C to cancel."),
-        ("key", "Paste pairing key (input hidden): "),
-        ("pair", "vrp_prompt", "https://avibe.bot", "avibe"),
-    ]
-    output = capsys.readouterr().out
-    assert "Open https://avibe.bot" in output
-    assert "Create a new remote-access bot" in output
-    assert "Copy the one-time pairing key" in output
-    assert output.index("Open https://avibe.bot") < output.index("Pairing this device")
-
-
-def test_cmd_remote_setup_shows_existing_pairing_without_prompt(monkeypatch, capsys):
-    events = []
-
-    monkeypatch.setattr(
-        remote_access,
-        "status",
-        lambda: {
-            "ok": True,
-            "paired": True,
-            "running": True,
-            "public_url": "https://alex.avibe.bot",
-        },
-    )
-    monkeypatch.setattr("builtins.input", lambda prompt: events.append(("ready", prompt)) or "")
-    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: events.append(("key", prompt)) or "vrp_prompt")
-    monkeypatch.setattr(remote_access, "pair", lambda *args, **kwargs: events.append(("pair", args, kwargs)))
-
-    result = cli.cmd_remote_setup(SimpleNamespace(remote_command=None))
-
-    assert result == 0
-    assert events == []
-    output = capsys.readouterr().out
-    assert "Remote access is already configured." in output
-    assert "https://alex.avibe.bot" in output
-    assert "vibe remote rebind" in output and "vibe remote pair" not in output
 
 
 def test_cmd_remote_pair_maps_invalid_key_to_user_action(monkeypatch, capsys):
@@ -5584,9 +5612,8 @@ def test_cmd_remote_pair_maps_invalid_key_to_user_action(monkeypatch, capsys):
 
     assert result == 1
     error_output = capsys.readouterr().err
-    assert "Pairing key is invalid or expired." in error_output
-    assert "https://avibe.bot" in error_output
-    assert "vibe remote" in error_output
+    assert "it was used or replaced, or it has expired" in error_output
+    assert "vibe remote login" in error_output
 
 
 def test_cmd_remote_pair_missing_key_fails_without_request(monkeypatch, capsys):
@@ -5606,7 +5633,7 @@ def test_cmd_remote_pair_missing_key_fails_without_request(monkeypatch, capsys):
 
     assert result == 1
     assert pair_calls == []
-    assert "missing pairing key" in capsys.readouterr().err
+    assert "vibe remote login" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("raw_value", ["nan", "inf", "-inf"])

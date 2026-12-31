@@ -67,6 +67,7 @@ def unopened(codex_chat, monkeypatch, tmp_path):  # noqa: F811
     asyncio.run(chat.gateway.close())
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("cause, sentence", [
     ("gone", "This chat's history can't be loaded, so Codex can't continue it. Start a new chat"),
     ("damaged", "Codex error: failed to read thread: failed to read session metadata"),
@@ -94,6 +95,7 @@ def test_it_is_said_once_and_truthfully_and_the_next_message_is_free(unopened, m
     assert (chat.answers(), chat.turns_on, chat.bound()) == (["answer"], ["thread-0"], "thread-0")
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("disk", ["refused", "silent"])
 def test_a_history_that_only_cannot_be_looked_at_is_not_told_as_gone(unopened, monkeypatch, disk):
     chat = unopened
@@ -119,6 +121,7 @@ def test_a_history_that_only_cannot_be_looked_at_is_not_told_as_gone(unopened, m
         answers.set()
 
 
+@pytest.mark.usefixtures("the_old_way")
 def test_an_archived_conversation_is_taken_out_and_goes_on(unopened):
     chat = unopened
     chat.break_("archived")
@@ -181,6 +184,7 @@ def test_a_sign_in_that_ran_out_still_offers_to_sign_in(unopened):
     recover.assert_awaited()
 
 
+@pytest.mark.usefixtures("the_old_way")
 @pytest.mark.parametrize("method", ["thread/read", "config/read"])
 def test_a_busy_codex_is_neither_a_lost_history_nor_a_broken_configuration(unopened, method):
     chat = unopened

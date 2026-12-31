@@ -422,12 +422,12 @@ async def test_what_another_person_undoes_leaves_its_neighbour_to_who_did_it(tal
     assert await lines(engine, wakes[-1]) == [f'The user struck your to-do {ref}: "choose A or B".']
 
 
-async def test_a_session_whose_words_are_not_its_own_strikes_nothing(talk, turn, monkeypatch):  # noqa: F811
+async def test_a_session_that_has_no_chat_of_the_web_strikes_nothing(talk, turn, monkeypatch):  # noqa: F811
     engine, owner, _ = talk
     row, ref = await _one(talk, PERSON, turn)
     async with turn(PERSON) as vibe:  # noqa: F811
         with monkeypatch.context() as other:
-            other.setattr("core.handlers.room_revisions.revisions.author_session", lambda *_: None)
+            other.setattr("storage.turn_speech.in_web_chat", lambda *_: False)
             assert (await vibe("send", "--done", ref, words="Settled.")).startswith("Not struck: ")
     assert todo(engine, row)["state"] == "waits"
 
@@ -546,3 +546,15 @@ def test_a_fault_of_the_waits_costs_no_strike(talk, monkeypatch):  # noqa: F811
     with talk[0].begin() as conn:
         message_todos.put(conn, PERSON, 'msg', 0, by=message_reactions.AGENT, line='choose')
         assert message_todos.strike(conn, 'msg', 0, by=message_reactions.AGENT)
+
+
+async def test_a_word_whose_number_once_failed_gets_the_partners_with_its_mark(talk, here, turn):  # noqa: F811
+    engine, owner, _ = talk
+    row, _ = await _one(talk, here, turn)
+    sender = "SELECT sender_session_id FROM agent_messages WHERE room_message_id=?"
+    with engine.begin() as conn:
+        before = conn.exec_driver_sql(sender, (row["id"],)).scalar_one()
+        conn.exec_driver_sql("DELETE FROM agent_messages WHERE room_message_id=?", (row["id"],))
+    change(owner, here, row, waits=True)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(sender, (row["id"],)).scalar_one() == before == PERSON

@@ -1081,6 +1081,7 @@
     "vaults.settings.passkey.reset",
     "vaults.settings.passkey.resetBadge",
     "vaults.settings.passkey.addSecond",
+    "vaults.settings.passkey.addSecondRollbackNote",
     "vaults.settings.passkey.statusNone",
     "vaults.settings.passkey.statusEmpty",
     "vaults.settings.passkey.statusProtected_one",
