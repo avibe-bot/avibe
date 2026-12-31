@@ -5403,10 +5403,12 @@ def test_cmd_remote_direct_on_writes_setting_without_restart(monkeypatch, capsys
         assert "Direct paths enabled." in output
 
 
-def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys):
+@pytest.mark.parametrize("connected", [True, False])
+def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys, connected):
     captured = {}
 
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "vrp_prompt")
+    monkeypatch.setattr(remote_access, "connector_connects", lambda: connected)
 
     def fake_pair(pairing_key: str, backend_url: str, device_name: str):
         captured.update(
@@ -5441,9 +5443,41 @@ def test_cmd_remote_pair_prompts_and_reports_success(monkeypatch, capsys):
         "device_name": "Mac Studio",
     }
     output = capsys.readouterr().out
-    assert "Remote access is ready" in output
+    # The process runs in both cases. Only a connection that Cloudflare has registered makes the address open.
+    assert ("Remote access is ready" in output) is connected
+    assert ("Tunnel: connected" in output) is connected
+    assert ("The tunnel has no connection to Cloudflare yet, so the address does not open." in output) is not connected
+    assert ("Once it is connected, open:" in output) is not connected
     assert "https://alex.avibe.bot" in output
     assert "vibe remote status" in output
+
+
+@pytest.mark.parametrize("connections", [0, 1, None])
+def test_remote_status_says_when_a_running_tunnel_is_not_connected(monkeypatch, capsys, connections):
+    monkeypatch.setattr(remote_access, "status", lambda config: {"ok": True, "paired": True, "enabled": True, "running": True, "pid": 7})
+    monkeypatch.setattr(remote_access, "_state_connector", lambda name: {"pid": 7, "metrics_url": "http://127.0.0.1:1"})
+    monkeypatch.setattr(remote_access, "_running_connector_has_metrics", lambda pid: pid == 7)
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda pid: pid == 7)
+
+    def scrape(_url):
+        if connections is None:
+            raise remote_access.requests.ConnectionError("not listening yet")
+        return SimpleNamespace(registered_connections=connections)
+
+    monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics", scrape)
+    assert cli.cmd_remote_status(SimpleNamespace(json=False)) == 0
+    assert ("Tunnel: running, no connection to Cloudflare yet" in capsys.readouterr().out) is (connections != 1)
+
+
+def test_a_connector_that_replaces_another_is_waited_for(monkeypatch):
+    # `start` ends a connector that did not connect in time and starts a second one: between the two there is none.
+    records = iter([None, {"pid": 7, "metrics_url": "http://127.0.0.1:1"}, {"pid": 8, "metrics_url": "http://127.0.0.1:2"}])
+    monkeypatch.setattr(remote_access, "_state_connector", lambda name: next(records))
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda pid: pid in {7, 8})
+    monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics",
+                        lambda url: SimpleNamespace(registered_connections=int(url.endswith("2"))))
+    monkeypatch.setattr(remote_access.time, "sleep", lambda _seconds: None)
+    assert remote_access.connector_connects()
 
 
 def test_cmd_remote_pair_fails_when_tunnel_does_not_start(monkeypatch, capsys):
@@ -5510,6 +5544,7 @@ def test_cmd_remote_setup_explains_before_prompting_for_key(monkeypatch, capsys)
     events = []
 
     monkeypatch.setattr(remote_access, "status", lambda: {"ok": True, "paired": False})
+    monkeypatch.setattr(remote_access, "connector_connects", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt: events.append(("ready", prompt)) or "")
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: events.append(("key", prompt)) or "vrp_prompt")
 

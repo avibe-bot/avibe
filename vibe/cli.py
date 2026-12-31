@@ -14551,7 +14551,7 @@ def _print_remote_status(result: dict) -> None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
     if result.get("running") is not None:
         if result.get("running"):
-            print("  Tunnel: running")
+            print("  Tunnel: running" + ("" if result.get("tunnel_connected", True) else ", no connection to Cloudflare yet"))
         elif download := result.get("cloudflared_download"):
             total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
             print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
@@ -14811,15 +14811,25 @@ def _print_remote_pair_success(result: dict, start_result: dict, *, binding_repo
             print("Step 3: Binding saved")
         _print_remote_start_failure(start_result)
         return
-    print("Step 3: Remote access is ready")
+    from vibe import remote_access, remote_rebind
+
+    connected = remote_access.connector_connects()
+    if connected:
+        print("Step 3: Remote access is ready")
+    else:
+        if not binding_reported:
+            print("Step 3: Binding saved")
+        print(remote_rebind.TEXT["tunnel_not_connected"])
+        print("")
     public_url = result.get("public_url")
     if public_url:
-        print("Open:")
+        print("Open:" if connected else "Once it is connected, open:")
         print(f"  {public_url}")
         print("")
         print("This URL opens the Web UI for this local Avibe instance.")
         print("When you open it, sign in with the same avibe.bot account to continue.")
-    print("Tunnel: running" if result.get("running") else "Tunnel: ready")
+    if connected:
+        print("Tunnel: connected")
     print("")
     print("Useful commands:")
     print("  vibe remote status   Check the remote URL and tunnel status")
@@ -15019,6 +15029,8 @@ def cmd_remote_status(args):
         config = None  # status() reports its defaults for a config that does not load.
     result = remote_access.status(config)
     result["connector_requested"] = remote_access.connector_requested()
+    if result.get("running") and remote_access._running_connector_has_metrics(result.get("pid")):
+        result["tunnel_connected"] = remote_access.connector_connects(within=1.0)
     if result.get("paired") and result.get("enabled") and not result.get("running"):
         from core.cloudflared_runtime import CloudflaredRuntimeManager
 

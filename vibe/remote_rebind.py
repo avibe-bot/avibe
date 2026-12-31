@@ -206,6 +206,12 @@ TEXT = {
     "bound": "Bound. This computer's Avibe is at https://{host}, owned by {email}.",
     "bound_sign_in": "Sign in at that address on your other devices.",
     "tunnel_not_running": "The tunnel is not running yet. Start it with:\n  vibe remote start",
+    "tunnel_not_connected": (
+        "The tunnel has no connection to Cloudflare yet, so the address does not open. It keeps\n"
+        "trying. To look again, run:\n"
+        "  vibe remote status\n"
+        "If it stays this way, this computer's network may be blocking outgoing port 7844."
+    ),
     "remote_disabled": "Remote access is disabled in this computer's settings and stays disabled.",
     "link_declined": "Not bound: the answer was not yes, so nothing was bound. To try again:\n" + LOGIN,
     "link_stopped": "Stopped. Nothing was bound; this computer is not bound. To continue:\n" + LOGIN,
@@ -1163,7 +1169,9 @@ def _link(ctx: _Context, *, after_reset: bool, may_offer_reset: bool = True, del
         _say("bound", host=view["hostname"], email=view["account"]["email"])
         if finish is not None:
             return finish(view["hostname"], view["account"]["email"])
-        _say("bound_sign_in" if read_state()[1] else "tunnel_not_running")
+        from vibe.remote_access import connector_connects
+
+        _say("tunnel_not_running" if not read_state()[1] else "bound_sign_in" if connector_connects() else "tunnel_not_connected")
         if not after_reset:
             print()
             _say("name_back_pointer")

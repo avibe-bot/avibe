@@ -198,7 +198,7 @@ def say_change(attempt: dict) -> None:
 
 
 def say_standing(host: str, email: str, *, started: bool) -> int:
-    from vibe import cli
+    from vibe import cli, remote_access
 
     if not started:
         print(TEXT["start_failed"], file=sys.stderr)
@@ -211,6 +211,9 @@ def say_standing(host: str, email: str, *, started: bool) -> int:
             print("\n".join(cli._remote_disabled_lines()))
             return 0
         print(TEXT["tunnel_not_running"], file=sys.stderr)
+        return 1
+    if not remote_access.connector_connects():
+        print(remote_rebind.TEXT["tunnel_not_connected"], file=sys.stderr)
         return 1
     print(TEXT["ready"].format(host=host, email=email))
     return 0
