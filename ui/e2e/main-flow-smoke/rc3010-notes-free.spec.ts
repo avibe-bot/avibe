@@ -242,10 +242,10 @@ test('RC10 Notes Account-Free: walk account-free promises.md sentences by clicks
     rows.push({ id: '首屏2', verdict: 'yes', evidence: 'Inbox has 未读 / 全部 / 待办 tabs and lists the added 待办 item', screenshot: sF2 });
     rows.push({ id: '不同3', verdict: 'yes', evidence: 'Inbox opens directly on 未读 beside 全部 & 待办', screenshot: sF2 });
 
-    // 新7 (#7170): 新建一个 Vibey 普通对话 -> 聊一句 -> 点「⋯」里「变成伙伴」 -> 起名字 -> 变成伙伴且旧对话保留!
+    // 新7 (#7170): 新建一个 Vibey 普通对话（临时 Agent）-> 聊一句 -> 点「⋯」里「变成伙伴」 -> 起名字 -> 变成伙伴且旧对话保留!
     await page.locator('[data-topics-plus]').first().click();
     const popOrd = page.locator('[data-radix-popper-content-wrapper], [role="menu"], [role="dialog"]').last();
-    const newOrdBtn = popOrd.locator('button, [role="menuitem"]').filter({ hasText: /普通|话题|新建|Vibey|直接/ }).last();
+    const newOrdBtn = popOrd.locator('button, [role="menuitem"]').filter({ hasText: /临时 Agent|临时|普通/ }).first();
     await newOrdBtn.click();
     await expect(page.locator('textarea, [contenteditable="true"]').first()).toBeVisible({ timeout: 15_000 });
     await sendMsg(page, 'FTM_PROMOTE_ORDINARY 这段普通对话马上要变成伙伴');

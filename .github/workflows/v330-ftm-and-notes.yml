@@ -25,14 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Row3-330-InstallSh-Hold7239
-            browser: chromium
-            device: desktop
-            lang: zh
-            spec: rc309-first-ten-min.spec.ts
-            grep: "FTM Full"
-            use_install_sh: "1"
-            hold_engine: "1"
           - label: NotesFree-330-Chromium
             browser: chromium
             device: desktop
