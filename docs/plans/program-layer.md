@@ -68,17 +68,23 @@ Everything it reads is in `<app data>/program/`:
 in every interpreter. Each Python file is compared with the list as it is
 imported; bytecode the list does not name is not used, and native modules are
 not looked for. A start of the service, the Web UI, the restart supervisor or
-`vibe start` first compares the whole directory, so a page, a migration or a
-script for Node is covered too, and one added file refuses the layer. With a
+`vibe start`, and of any script of the layer by whatever path it is named, first
+compares the whole directory, so a page, a migration or a script for Node is
+covered too, and one added file refuses the layer. With a
 real layer (3,588 files) this costs an ordinary command 9 ms and one of those
 starts 137 ms on an M-series Mac.
+
+One kind of start is not covered: an interpreter with `-S` does not load the
+loader. The wrapper around each command of an Agent and the guard of a Watch
+start so. The service starts them, from files it compared when it started
+itself, and they are not compared again.
 
 The service is started with a script of its own program. That script decides,
 not the pointer: a process that began before the pointer moved starts a service
 of its own program, never one program's script over another's packages. When the
 script's layer must not run, the interpreter is replaced by the sealed service
 before the script is read (on Windows that start fails instead, and the next
-one is sealed throughout).
+one is sealed throughout). Any other script of such a layer ends with 78.
 
 This does not defend against a program that already runs as the user and can
 write there: the sealed tree's own files are as writable. It keeps a damaged,
