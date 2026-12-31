@@ -150,27 +150,24 @@ describe('Refused binding local presentation', () => {
   });
 
   it.each([
-    ['zh', zh.devices.reach.refused, zh.devices.rebind.action, true],
-    ['zh', zh.devices.reach.refused, zh.devices.rebind.action, false],
-    ['en', en.devices.reach.refused, en.devices.rebind.action, true],
-    ['en', en.devices.reach.refused, en.devices.rebind.action, false],
+    ['zh', zh.devices.reach.refused, zh.devices.rebind.action],
+    ['en', en.devices.reach.refused, en.devices.rebind.action],
   ] as const)(
-    'shows one truthful refused card in %s without toggle/copy/open or contradictory status (running=%s)',
-    async (lang, expectedCopy, expectedButton, running) => {
+    'shows one truthful refused card in %s without toggle/copy/open once the connector has stopped',
+    async (lang, expectedCopy, expectedButton) => {
       await i18n.changeLanguage(lang);
       vi.spyOn(devicesApi, 'status').mockResolvedValue({
         ok: true,
         enabled: true,
         paired: true,
-        running,
-        pid_state: running ? 'cloudflared' : 'none',
+        running: false,
+        pid_state: 'none',
         public_url: `https://${HOST}`,
-        ...(running ? { tunnel_quality: HEALTHY_QUALITY() } : {}),
       } as never);
       vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
         state: 'ready',
         rejected: true,
-        tunnelRunning: running,
+        tunnelRunning: false,
       });
 
       mountDevices(LOCAL_OWNER);
@@ -192,17 +189,68 @@ describe('Refused binding local presentation', () => {
     },
   );
 
+  it('keeps the switch and ordinary running view while refused AND still running, then switches to the refused card once stopped', async () => {
+    let running = true;
+    vi.spyOn(devicesApi, 'status').mockImplementation(async () => ({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running,
+      pid_state: running ? 'cloudflared' : 'none',
+      public_url: `https://${HOST}`,
+      ...(running ? { tunnel_quality: HEALTHY_QUALITY() } : {}),
+    } as never));
+    vi.spyOn(devicesApi, 'rebind').mockImplementation(async () => ({
+      state: 'ready',
+      rejected: true,
+      tunnelRunning: running,
+    }));
+
+    mountDevices(LOCAL_OWNER);
+
+    // While the connector is still running, never claim "not connected" or hide the off switch.
+    expect(await screen.findByRole('switch')).toBeTruthy();
+    expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
+
+    // Once the connector stops, the same page transitions to the single refused card by itself.
+    running = false;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    expect(await screen.findByText(said(zh.devices.reach.refused))).toBeTruthy();
+    expect(screen.queryByRole('switch')).toBeNull();
+  });
+
+  it('does not show the refused card when binding is refused but connector pid_state is unknown', async () => {
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'unknown',
+      public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready', rejected: true });
+
+    mountDevices(LOCAL_OWNER);
+
+    expect(await screen.findByRole('switch')).toBeTruthy();
+    expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
+  });
+
   it('does not call /api/remote-access/rebind or show the local-only refused card for a remote viewer', async () => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
       paired: true,
-      running: true,
-      pid_state: 'cloudflared',
+      running: false,
+      pid_state: 'none',
       public_url: `https://${HOST}`,
-      tunnel_quality: HEALTHY_QUALITY(),
     } as never);
-    const rebindSpy = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready', rejected: true, tunnelRunning: true });
+    const rebindSpy = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'ready', rejected: true, tunnelRunning: false });
 
     mountDevices(REMOTE_OWNER);
 
@@ -216,14 +264,13 @@ describe('Refused binding local presentation', () => {
       ok: true,
       enabled: true,
       paired: true,
-      running: true,
-      pid_state: 'cloudflared',
+      running: false,
+      pid_state: 'none',
       public_url: `https://${HOST}`,
-      tunnel_quality: HEALTHY_QUALITY(),
     } as never);
     let mode: 'rejected' | 'error500' | 'error403' = 'rejected';
     vi.spyOn(devicesApi, 'rebind').mockImplementation(async () => {
-      if (mode === 'rejected') return { state: 'ready', rejected: true, tunnelRunning: true };
+      if (mode === 'rejected') return { state: 'ready', rejected: true, tunnelRunning: false };
       if (mode === 'error500') throw new DevicesApiError(500, 'http_500', {});
       throw new DevicesApiError(403, 'direct_loopback_required', {});
     });
@@ -231,7 +278,7 @@ describe('Refused binding local presentation', () => {
     mountDevices(LOCAL_OWNER);
     expect(await screen.findByText(said(zh.devices.reach.refused))).toBeTruthy();
 
-    // A transient 500 must NOT flip the refused card back to "Connection good" + toggle.
+    // A transient 500 must NOT flip the refused card back to paused + switch.
     mode = 'error500';
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
@@ -254,7 +301,7 @@ describe('Refused binding local presentation', () => {
     expect(screen.queryByText(said(zh.devices.reach.refused))).toBeNull();
   });
 
-  it('shows literal 未连接 on ConnectionPage top tunnel badge when binding is refused even if connector still runs', async () => {
+  it('shows literal 未连接 on ConnectionPage top tunnel badge only when refused AND stopped, keeping 可用 while still running', async () => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
@@ -272,20 +319,40 @@ describe('Refused binding local presentation', () => {
 
     mountConnection(LOCAL_OWNER);
 
+    expect(await screen.findByText(zh.devices.connection.available)).toBeTruthy();
+    expect(screen.queryByText('未连接')).toBeNull();
+    expect(screen.getByText(said(zh.devices.rebind.rejectedTunnelRunning))).toBeTruthy();
+    cleanup();
+
+    vi.spyOn(devicesApi, 'status').mockResolvedValue({
+      ok: true,
+      enabled: true,
+      paired: true,
+      running: false,
+      pid_state: 'none',
+      public_url: `https://${HOST}`,
+    } as never);
+    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
+      state: 'ready',
+      rejected: true,
+      tunnelRunning: false,
+    });
+
+    mountConnection(LOCAL_OWNER);
+
     expect(await screen.findByText('未连接')).toBeTruthy();
     expect(screen.queryByText(zh.devices.connection.available)).toBeNull();
     expect(screen.queryByText(zh.devices.reach.connecting)).toBeNull();
   });
 
-  it('keeps the refused result on Devices and Connection while binding_rejected is in asNewOffered or busy, and lets damaged win over refused', async () => {
+  it('keeps the refused result on Devices and Connection while stopped in asNewOffered or busy, and lets damaged win over refused', async () => {
     vi.spyOn(devicesApi, 'status').mockResolvedValue({
       ok: true,
       enabled: true,
       paired: true,
-      running: true,
-      pid_state: 'cloudflared',
+      running: false,
+      pid_state: 'none',
       public_url: `https://${HOST}`,
-      tunnel_quality: HEALTHY_QUALITY(),
     } as never);
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({
       state: 'asNewOffered',

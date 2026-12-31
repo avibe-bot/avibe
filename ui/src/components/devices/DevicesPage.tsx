@@ -360,7 +360,8 @@ export function DevicesPage() {
   const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
   const damaged = localOwner && credentialsDamaged;
-  const refused = localOwner && bindingRejected && !damaged;
+  const connectorStopped = statusRead === 'known' && status !== null && !status.running && status.pid_state !== 'unknown';
+  const refused = localOwner && bindingRejected && !damaged && connectorStopped;
   const damagedCanSignIn = damaged && damagedOverviewMode === 'signIn';
   const handleDamagedSignInBound = useCallback((healthReconnect: boolean) => {
     reportRemoteAuthorizationState('changed');

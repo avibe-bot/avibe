@@ -14707,10 +14707,19 @@ _REMOTE_BINDING_REFUSED_STATUS = (
 )
 
 
+def _is_refused_and_stopped(result: dict) -> bool:
+    """True only when avibe.bot refused the binding AND no connector runs."""
+    return (
+        bool(result.get("ok"))
+        and result.get("binding_state") == "binding_rejected"
+        and result.get("running") is False
+    )
+
+
 def _remote_access_result_status(result: dict) -> str:
     if not result.get("ok"):
         return "error"
-    if result.get("binding_state") == "binding_rejected":
+    if _is_refused_and_stopped(result):
         return _REMOTE_BINDING_REFUSED_STATUS
     if result.get("running"):
         return "running"
@@ -14749,7 +14758,7 @@ _RUNNING_TUNNEL = {True: "connected", False: "running, not connected to Cloudfla
 
 
 def _print_remote_status(result: dict) -> None:
-    refused = bool(result.get("ok")) and result.get("binding_state") == "binding_rejected"
+    refused = _is_refused_and_stopped(result)
     print("Remote access:")
     print(f"  Status: {_remote_access_result_status(result)}")
     public_url = result.get("public_url")
@@ -15228,7 +15237,8 @@ def cmd_remote_status(args):
     if binding_state in _REMOTE_BINDING_STATUS_LINES:
         result["binding_state"] = binding_state
     json_mode = bool(getattr(args, "json", False))
-    if json_mode or binding_state != "binding_rejected":
+    refused_stopped = _is_refused_and_stopped(result)
+    if json_mode or not refused_stopped:
         if (connected := _tunnel_connected(result)) is not None:
             result["tunnel_connected"] = connected
         if behind := _avibe_behind(result):
@@ -15238,7 +15248,7 @@ def cmd_remote_status(args):
 
         if download := CloudflaredRuntimeManager().download_progress():
             result["cloudflared_download"] = download
-    if config is not None and (json_mode or binding_state != "binding_rejected"):
+    if config is not None and (json_mode or not refused_stopped):
         # The direct lifecycle lives in the UI process. This one only knows
         # the setting, so ask the owner as `remote direct status` does: one
         # bounded local read, and this process's own answer when none comes.
