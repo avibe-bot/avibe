@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import io
+import json
 import os
 import subprocess
 import sys
@@ -105,7 +106,8 @@ def test_ui_worker_can_take_over_only_its_own_windows_redirector(tmp_path, monke
         assert path.read_text() == str(parent.pid)
 
 
-def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_markers(monkeypatch, tmp_path):
+@pytest.mark.parametrize('launcher_as_base', [False, True])
+def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_markers(monkeypatch, tmp_path, launcher_as_base):
     """The owning spawn boundary applies its policy to the entire child tree."""
     monkeypatch.setattr(process_isolation, "os", SimpleNamespace(name="nt", environ={}))
     monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
@@ -118,7 +120,12 @@ def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_mar
         path.parent.mkdir(parents=True)
         path.touch()
     (python.parent.parent / 'pyvenv.cfg').write_text(f'home = {base.parent}\n', encoding='utf-8')
-    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='win32', executable=str(python), _base_executable=str(base)))
+    # A service launched directly with the venv's argv[0] can report the redirector
+    # as its own base. Both log sinks and the next worker still need direct handles.
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(
+        platform='win32', executable=str(python), _base_executable=str(python if launcher_as_base else base),
+        prefix=str(python.parent.parent), base_prefix=str(base.parent),
+    ))
     spawned = []
 
     def popen(args, **kwargs):
@@ -140,6 +147,32 @@ def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_mar
         assert kwargs['executable'] == str(base)
         assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
         assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows venv redirector')
+def test_owned_venv_child_is_itself_the_parent_of_its_worker(tmp_path):
+    """One launch misses the redirector inserted on the second, service-to-worker hop."""
+    import site
+    import venv
+
+    selected = tmp_path / 'selected'
+    venv.create(selected, with_pip=False)
+    python = selected / 'Scripts' / 'python.exe'
+    service = '''
+import json, os, subprocess, sys
+sys.path[:0] = sys.argv[1:]
+from vibe import runtime
+
+worker = 'import json, os, sys; print(json.dumps([os.getppid(), sys.executable, sys.prefix]))'
+argv = [sys.executable, '-IB', '-c', worker]
+out = subprocess.check_output(argv, timeout=30, **runtime._owned_python_options(argv, None))
+print(json.dumps([os.getppid(), os.getpid(), sys.executable, sys.prefix, json.loads(out)]))
+'''
+    argv = [str(python), '-IB', '-c', service, str(Path(__file__).resolve().parents[1]), *site.getsitepackages()]
+    out = subprocess.check_output(argv, cwd=tmp_path, timeout=60, **runtime._owned_python_options(argv, None))
+    parent, pid, executable, prefix, worker = json.loads(out)
+    assert parent == os.getpid() and python.samefile(executable) and selected.samefile(prefix)
+    assert worker == [pid, executable, prefix]
 
 
 class _Spawned(list):

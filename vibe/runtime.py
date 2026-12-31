@@ -1999,6 +1999,11 @@ def _owned_python_options(argv, env):
         return {'env': env}
     if os.path.normcase(str(python)) == os.path.normcase(sys.executable):
         base = getattr(sys, '_base_executable', None)
+        # A directly launched service can report the venv redirector itself as
+        # its base. Resolve this hop from the same venv as for a new generation;
+        # otherwise the worker sees the redirector, not the service, as parent.
+        if base and Path(base).is_absolute() and python.samefile(base) and sys.prefix != sys.base_prefix:
+            base = _windows_venv_base(python)
     else:
         base = _windows_venv_base(python)
     if not base or not Path(base).is_absolute() or not Path(base).is_file():
