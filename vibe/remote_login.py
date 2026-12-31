@@ -69,6 +69,10 @@ TEXT = {
     "ready": "Ready. On your phone or another computer, open https://{host}\nand sign in as {email}.",
     "belongs": "This Avibe belongs to the organization {organization}.",
     "moved": "It was moved here from {computer}, which can no longer be opened from elsewhere.",
+    "moved_perhaps": (
+        "Its address opened a computer named {computer} before, and this one has the same name. If\n"
+        "that was a different computer, it can no longer be opened remotely."
+    ),
     "refused": (
         "avibe.bot refuses this computer's binding to {host}.\n"
         "Its Avibe was moved to another computer, bound again from there, or deleted. This\n"
@@ -218,7 +222,7 @@ def say_change(attempt: dict) -> None:
     if organization := attempt.get("organization"):
         print(TEXT["belongs"].format(organization=organization))
     if replaces := attempt.get("replaces"):
-        print(TEXT["moved"].format(computer=replaces))
+        print(TEXT["moved_perhaps" if attempt.get("replaces_perhaps") else "moved"].format(computer=replaces))
 
 
 def say_standing(host: str, email: str, *, started: bool) -> int:

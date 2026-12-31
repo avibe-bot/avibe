@@ -1,5 +1,6 @@
 """An Avibe moves to the computer that logs in, and back to the one it left."""
 import json
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -56,13 +57,14 @@ def test_a_name_that_cannot_be_shown_does_not_hide_the_other_computer(claim_peer
     assert cli.cmd_remote_login(SimpleNamespace()) == 1 and "now on another computer." in capsys.readouterr().out
 
 
-def test_an_agent_reads_from_where_it_came(claim_peer, halves, monkeypatch, capsys):
+@pytest.mark.parametrize("twin", [False, True])
+def test_an_agent_reads_from_where_it_came(claim_peer, halves, monkeypatch, capsys, twin):
     monkeypatch.setattr(remote_access, "_json_request", lambda *_a, **_k: _response())
-    _moves(claim_peer)
+    _moves(claim_peer, socket.gethostname() if twin else "MacBook Pro")
     assert agent.start("actual@fixture.test") == 0 and halves.finish() == 0
     capsys.readouterr()
 
-    assert agent.wait() == 0 and "moved here from MacBook Pro" in capsys.readouterr().out
+    assert agent.wait() == 0 and ("this one has the same name" if twin else "moved here from MacBook Pro") in capsys.readouterr().out
 
 
 def test_an_agent_at_a_refused_binding_sends_its_user_to_the_command_that_mends_it(left, capsys):
