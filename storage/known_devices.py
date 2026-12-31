@@ -19,7 +19,8 @@ from storage.models import remote_new_device_mails as mails
 
 REMEMBERED_SECONDS = 400 * 86400  # As long as a browser keeps a cookie at most.
 LINK_SECONDS = 7 * 86400
-SEEN, GONE = "seen", "gone"
+SEEN, GONE = "seen", "gone"  # And, for the switch: storage/device_guard.py.
+_CAME_IN = (SEEN, "known")
 _TOUCH_SECONDS = 3600
 
 
@@ -43,7 +44,12 @@ def _owed(conn, device_key: str) -> None:
     conn.execute(mails.delete().where(mails.c.device_key == device_key))
 
 
-def _drop(conn, key: str) -> None:
+def owe(conn, *, device_key: str, epoch: str, kind: str, token: str, now: int) -> None:
+    conn.execute(mails.insert().values(id=secrets.token_urlsafe(32), device_key=device_key, epoch=epoch, kind=kind, token=token,
+                                       rung=0, attempts=0, created_at=now, next_at=now))
+
+
+def drop(conn, key: str) -> None:
     _owed(conn, key)
     conn.execute(known.delete().where(known.c.key == key))
 
@@ -56,14 +62,14 @@ def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, dev
     """
     sid, subject = identity["browser_session_id"], identity["sub"]
     current = dict(session_id=sid, device_id=device["device_id"], kind=device["kind"], display_name=device["display_name"],
-                   email=identity["email"], last_seen=now)
+                   email=identity["email"], last_seen=now, waits_until=None)
     mine = (known.c.binding == binding, known.c.subject == subject)
     row = conn.execute(select(known).where(*mine, known.c.browser == browser)).mappings().first()
-    if row and row["standing"] != GONE and row["last_seen"] > now - REMEMBERED_SECONDS:
+    if row and row["standing"] in _CAME_IN and row["last_seen"] > now - REMEMBERED_SECONDS:
         conn.execute(known.update().where(known.c.key == row["key"]).values(**current))
         return False
     if row:
-        _drop(conn, row["key"])
+        drop(conn, row["key"])
     if replaces:
         # The browser lost its private cookie, or had none yet: the session it still held says who it is.
         if conn.execute(known.update().where(*mine, known.c.session_id == replaces, known.c.standing != GONE)
@@ -77,13 +83,13 @@ def arrive(conn, *, binding: str, identity: Mapping[str, Any], browser: str, dev
     token = secrets.token_urlsafe(32)
     conn.execute(known.insert().values(**values, recorded=1, **origin._asdict(), link_hash=link_hash(token), link_until=now + LINK_SECONDS))
     if epoch:
-        conn.execute(mails.insert().values(id=secrets.token_urlsafe(32), device_key=key, epoch=epoch, kind="signed_in", token=token,
-                                           rung=0, attempts=0, created_at=now, next_at=now))
+        owe(conn, device_key=key, epoch=epoch, kind="signed_in", token=token, now=now)
     return True
 
 
 def recorded(conn, session_id: str) -> bool:
-    return conn.scalar(select(known.c.key).where(known.c.session_id == session_id).limit(1)) is not None
+    """Whether the browser of this session is known by its cookie."""
+    return conn.scalar(select(known.c.key).where(known.c.session_id == session_id, known.c.browser.is_not(None)).limit(1)) is not None
 
 
 def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str, now: int) -> None:
@@ -93,13 +99,20 @@ def take_over(conn, *, binding: str, subject: str, session_id: str, browser: str
     if row is None or recorded(conn, session_id):
         return
     current = {name: row[name] for name in ("session_id", "device_id", "kind", "display_name", "email")}
+    # The switch wrote this device down by its session alone: now its browser is there.
+    unnamed = conn.scalar(select(known.c.key).where(known.c.session_id == session_id))
     held = conn.execute(select(known.c.key, known.c.standing).where(known.c.binding == binding, known.c.subject == subject,
                                                                     known.c.browser == browser)).first()
-    if held and held.standing != GONE:
+    if unnamed:
+        if held:
+            drop(conn, held.key)
+        conn.execute(known.update().where(known.c.key == unnamed).values(browser=browser, last_seen=now))
+        return
+    if held and held.standing in _CAME_IN:
         conn.execute(known.update().where(known.c.key == held.key).values(**current, last_seen=now))
         return
     if held:
-        _drop(conn, held.key)
+        drop(conn, held.key)
     conn.execute(known.insert().values(key=secrets.token_hex(16), binding=binding, subject=subject, browser=browser, standing=SEEN,
                                        recorded=0, first_at=row["signed_in_at"], last_seen=now, **current))
 
@@ -114,8 +127,8 @@ def renamed(conn, session_id: str, **values) -> None:
 
 
 def signed_out_itself(conn, session_id: str) -> None:
-    """Signed out on the device itself: the session ends, the device was here all the same."""
-    conn.execute(known.update().where(known.c.session_id == session_id).values(session_id=None))
+    """Signed out on the device itself: it was here all the same, and no mail comes when it is back. A yes ends with it."""
+    conn.execute(known.update().where(known.c.session_id == session_id).values(session_id=None, standing=SEEN))
 
 
 def forget(conn, session_ids, now: int) -> None:
@@ -143,9 +156,16 @@ def prune(conn, now: int) -> None:
 
 def first_comings(conn, binding: str, session_ids) -> dict[str, dict[str, Any]]:
     """What was written down when a device first came, by the session it holds now."""
-    rows = conn.execute(select(known.c.session_id, known.c.first_at, known.c.ip, known.c.country, known.c.via).where(
-        known.c.session_id.in_(session_ids), known.c.binding == binding, known.c.recorded == 1))
-    return {row.session_id: dict(at=row.first_at, ip=row.ip, country=row.country, via=row.via) for row in rows}
+    rows = conn.execute(select(known).where(known.c.session_id.in_(session_ids), known.c.binding == binding,
+                                            (known.c.recorded == 1) | known.c.yes_by.is_not(None))).mappings()
+    said = {}
+    for row in rows:
+        came = {"at": row["first_at"], "ip": row["ip"], "country": row["country"], "via": row["via"], "recorded": bool(row["recorded"])}
+        if row["standing"] == "known":  # Who said yes counts only while the device is confirmed.
+            came["yes"] = {"by": row["yes_by"], "device": row["yes_device"]}
+        if row["recorded"] or "yes" in came:
+            said[row["session_id"]] = came
+    return said
 
 
 # ── The link in the mail ──────────────────────────────────────────────────────────────────────────
@@ -167,10 +187,11 @@ def link_state(row, now: int) -> str:
 
 
 def use_link(conn, binding: str, token: str, now: int):
-    """Spend it, once, under the write lock. Returns the state before and the device."""
+    """Spend it, once, under the write lock. Returns the state before and the device. One that still waits is refused."""
     row = by_link(conn, binding, token)
     state = link_state(row, now)
     if state == "ask":
-        conn.execute(known.update().where(known.c.key == row["key"]).values(link_used_at=now, standing=GONE))
+        conn.execute(known.update().where(known.c.key == row["key"]).values(
+            link_used_at=now, standing="refused" if row["standing"] == "waiting" else GONE))
         _owed(conn, row["key"])
     return state, row

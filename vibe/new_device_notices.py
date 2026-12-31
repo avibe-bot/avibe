@@ -1,4 +1,4 @@
-"""Tell the owner about a device that signed in for the first time: one notice on his devices, one mail.
+"""Tell the owner about a device that signed in for the first time, or waits for a yes: one notice on his devices, one mail.
 
 The sign-in leaves both as one row in its own transaction and never waits for them. The notice goes out from here; the
 mail goes through avibe.bot, which knows the owner's address and decides the words. What is said is what this instance
@@ -13,7 +13,7 @@ import time
 
 from sqlalchemy import func, select
 
-from storage import known_devices
+from storage import device_guard, known_devices
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_known_devices as known
 from storage.models import remote_new_device_mails as mails
@@ -54,7 +54,9 @@ def _claim(epoch, now):
         if row is None:
             return None
         device = conn.execute(select(known).where(known.c.key == row["device_key"])).mappings().first()
-        if device is None or device["standing"] == known_devices.GONE:
+        # What it would say is not true any more: the device is gone, or somebody has answered.
+        if device is None or device["standing"] == known_devices.GONE or (
+                row["kind"] == "asks" and (device["standing"] != device_guard.WAITING or device["waits_until"] <= now)):
             conn.execute(mails.delete().where(mails.c.id == row["id"]))
             return None
         # Marked before it rings: cut in between it has not rung, which is better than twice.
@@ -78,19 +80,20 @@ def _settle(row, answer, now):
         conn.execute(mails.update().where(*mine).values(next_at=now + pause))
 
 
-def _ring(device, language) -> None:
+def _ring(device, kind, language) -> None:
     from core.web_push_notifications import push_new_device
     from vibe.i18n import t
 
     clock = datetime.fromtimestamp(device["first_at"]).strftime("%H:%M")
     line = t("newDevice.line", language, device=device["display_name"] or t("newDevice.unknown", language), time=clock)
-    key = device["key"]
+    key, asks = device["key"], kind == "asks"
 
     def still_there() -> bool:
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            return conn.scalar(select(known.c.key).where(known.c.key == key, known.c.standing != known_devices.GONE)) is not None
+            standing = conn.scalar(select(known.c.standing).where(known.c.key == key))
+        return standing == device_guard.WAITING if asks else standing not in (None, known_devices.GONE)
 
-    push_new_device(t("newDevice.signedIn", language), line, key, still_there)
+    push_new_device(t("newDevice.asks" if asks else "newDevice.signedIn", language), line, key, still_there)
 
 
 def _words(row, device, language):
@@ -121,7 +124,7 @@ def run_once(load_config) -> None:
     row, device = job
     if not row["rung"]:
         try:
-            _ring(device, config.language if config else "en")
+            _ring(device, row["kind"], config.language if config else "en")
         except Exception:
             logger.warning("the notice about a new device could not be sent", exc_info=True)
     credentials = config.remote_access.vibe_cloud.runtime_credentials() if config and epoch == row["epoch"] else None

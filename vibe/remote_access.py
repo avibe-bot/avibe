@@ -8157,6 +8157,10 @@ def device_binding(config: V2Config) -> str:
     return binding_key(cloud.instance_id, cloud.session_secret)
 
 
+class NewDeviceWaits(Exception):
+    """Signed in correctly, and not confirmed here yet: written down, and without a session."""
+
+
 def register_device_session(config, identity, claims, headers, *, fresh=True, account_session_ref=None,
                             account_enroll_before=None, previous=None, owner_signed_out=None, browser=None, origin=None):
     from vibe.account_session_revoke import pairing_epoch
@@ -8177,6 +8181,8 @@ def register_device_session(config, identity, claims, headers, *, fresh=True, ac
     if browser:
         from vibe.new_device_notices import notify_committed as new_device_committed
         new_device_committed()
+    if replaced == device_registry.WAITS:
+        raise NewDeviceWaits
     if replaced == device_registry.ENDED:
         from storage.device_account_signout import AccountSignInEnded
         from vibe.account_signout_worker import notify_committed

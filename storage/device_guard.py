@@ -1,0 +1,189 @@
+"""「New devices need my confirmation」: a device not confirmed yet gets a page and nothing else (docs/plans/new-device-sign-in.md).
+
+A waiting device holds no session. A yes marks its browser as known, and it then signs in once more by itself through
+the one ordinary door. While the switch is on, a session counts only with a confirmed device (``holds``), whoever wrote
+it: that is asked where every request, stream and socket asks whether a session is over.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+from typing import Any, Mapping
+
+from sqlalchemy import exists, func, literal, select
+from sqlalchemy.dialects.sqlite import insert
+
+from storage import device_activity, known_devices
+from storage.known_devices import GONE, REMEMBERED_SECONDS, SEEN, Origin
+from storage.models import remote_device_sessions as sessions
+from storage.models import remote_known_devices as known
+from storage.models import remote_new_device_mails as mails
+from storage.models import state_meta
+
+KNOWN, WAITING, REFUSED = "known", "waiting", "refused"
+WAIT_SECONDS = 86400
+YES_SECONDS = 3600  # A yes that nobody used by then is none.
+MAX_WAITING = 10
+_KEY = "remote_access.new_device_guard.v1"  # There: on. Its value only says who the owner was.
+
+
+class TooManyWaiting(Exception):
+    """More strangers than anybody could look through already wait."""
+
+
+def is_on(conn) -> bool:
+    return conn.scalar(select(state_meta.c.key).where(state_meta.c.key == _KEY)) is not None
+
+
+def owner_of(conn) -> str | None:
+    """The owner's account when the switch was turned on. avibe.bot may name another later; that one is not believed here."""
+    try:
+        value = json.loads(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _KEY)) or "{}")
+        return value.get("owner") or None
+    except (ValueError, AttributeError):
+        return None
+
+
+def holds(conn, session_id: str) -> bool:
+    """Whether this session may be used as far as the switch goes: it is off, or the device is confirmed."""
+    unconfirmed = select(literal(1)).where(
+        state_meta.c.key == _KEY, ~exists().where(known.c.session_id == session_id, known.c.standing == KNOWN))
+    return conn.scalar(unconfirmed) is None
+
+
+def turn_on(conn, *, binding: str, owner: str | None, actor: str, actor_subject: str | None, now: int) -> int:
+    """Whoever is signed in at this moment is known from now on, and nobody else. Returns how many devices that are."""
+    from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
+
+    live = conn.execute(select(sessions).where(
+        sessions.c.binding == binding, sessions.c.cookie_exp > now, sessions.c.expires_at > now,
+        ~exists().where(state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + sessions.c.session_id))).mappings().all()
+    if is_on(conn):
+        return len({row["device_id"] for row in live})
+    conn.execute(insert(state_meta).values(key=_KEY, value_json=json.dumps({"owner": owner}), updated_at=str(now)))
+    conn.execute(known.update().where(known.c.binding == binding, known.c.standing == KNOWN).values(standing=SEEN))
+    yes = dict(standing=KNOWN, yes_by="guardOn", yes_device=None, yes_at=now, waits_until=None)
+    for row in live:
+        if conn.execute(known.update().where(known.c.session_id == row["session_id"]).values(**yes)).rowcount:
+            continue
+        # Signed in before devices were remembered and not seen since: its browser is asked for its cookie when it comes.
+        conn.execute(known.insert().values(
+            key=secrets.token_hex(16), binding=binding, recorded=0, first_at=row["signed_in_at"], last_seen=now, browser=None,
+            **{name: row[name] for name in ("subject", "email", "session_id", "device_id", "kind", "display_name")}, **yes))
+    device_activity.record(conn, kind="guardOn", binding=binding, subject=None, device="host", now=now, actor=actor, actor_subject=actor_subject)
+    return len({row["device_id"] for row in live})
+
+
+def turn_off(conn, *, binding: str, actor: str, actor_subject: str | None, now: int) -> None:
+    """Whoever waits is not let in by this: their request ends, and they sign in like anybody else."""
+    if not conn.execute(state_meta.delete().where(state_meta.c.key == _KEY)).rowcount:
+        return
+    waiting = select(known.c.key).where(known.c.binding == binding, known.c.standing == WAITING)
+    conn.execute(mails.delete().where(mails.c.device_key.in_(waiting)))
+    conn.execute(known.update().where(known.c.binding == binding, known.c.standing == WAITING).values(waits_until=now))
+    device_activity.record(conn, kind="guardOff", binding=binding, subject=None, device="host", now=now, actor=actor, actor_subject=actor_subject)
+
+
+def admits(conn, *, binding: str, subject: str, browser: str | None, replaces: str | None, now: int) -> bool:
+    """Whether this browser is confirmed for this account, asked under the write lock of the sign-in."""
+    mine = (known.c.binding == binding, known.c.subject == subject, known.c.standing == KNOWN, known.c.last_seen > now - REMEMBERED_SECONDS)
+    if browser and conn.scalar(select(known.c.key).where(*mine, known.c.browser == browser,
+                                                         known.c.waits_until.is_(None) | (known.c.waits_until > now))):
+        return True
+    return bool(replaces and conn.scalar(select(known.c.key).where(*mine, known.c.session_id == replaces)))
+
+
+def knock(conn, *, binding: str, identity: Mapping[str, Any], browser: str, device: Mapping[str, Any], origin: Origin,
+          epoch: str | None, now: int) -> None:
+    """A device that is not confirmed signed in: it waits, once, however often it tries meanwhile."""
+    subject = identity["sub"]
+    row = conn.execute(select(known).where(known.c.binding == binding, known.c.subject == subject, known.c.browser == browser)).mappings().first()
+    if row and row["standing"] == WAITING and row["waits_until"] > now:
+        return
+    waiting = conn.scalar(select(func.count()).select_from(known).where(
+        known.c.binding == binding, known.c.standing == WAITING, known.c.waits_until > now))
+    if waiting >= MAX_WAITING:
+        raise TooManyWaiting
+    if row:
+        known_devices.drop(conn, row["key"])
+    key, token = secrets.token_hex(16), secrets.token_urlsafe(32)
+    listed = "new." + key
+    conn.execute(known.insert().values(
+        key=key, binding=binding, subject=subject, email=identity["email"], browser=browser, session_id=None, device_id=listed,
+        kind=device["kind"], display_name=device["display_name"], standing=WAITING, recorded=1, first_at=now, last_seen=now,
+        **origin._asdict(), link_hash=known_devices.link_hash(token), link_until=now + known_devices.LINK_SECONDS, waits_until=now + WAIT_SECONDS))
+    if epoch:
+        known_devices.owe(conn, device_key=key, epoch=epoch, kind="asks", token=token, now=now)
+    device_activity.record(conn, kind="asked", binding=binding, subject=subject, device=listed, now=now,
+                           name=device["display_name"], origin=origin)
+
+
+def waiting(conn, binding: str, subject: str | None, now: int) -> list[dict[str, Any]]:
+    """Who waits, the first first. ``subject``: only this account's own."""
+    query = select(known).where(known.c.binding == binding, known.c.standing == WAITING, known.c.waits_until > now)
+    if subject is not None:
+        query = query.where(known.c.subject == subject)
+    return [dict(row) for row in conn.execute(query.order_by(known.c.waits_until)).mappings()]
+
+
+def by_key(conn, binding: str, key: str):
+    return conn.execute(select(known).where(known.c.key == key, known.c.binding == binding)).mappings().first()
+
+
+def answer(conn, *, binding: str, key: str, yes: bool, by: str, device: str | None, actor: str, actor_subject: str | None, now: int) -> str:
+    """One waiting device, one decision, taken under the write lock.
+
+    A no wins: it stands against a later yes, and against an earlier one it answers ``end``, for the caller to sign the
+    device out. Returns ``yes``, ``no``, ``end``, ``expired`` or ``gone``.
+    """
+    row = by_key(conn, binding, key)
+    if row is None or row["standing"] in (GONE, SEEN):
+        return "gone"
+    if row["standing"] == REFUSED:
+        return "no"
+    if row["standing"] == KNOWN:
+        if yes:
+            return "yes"
+        if row["session_id"]:
+            return "end"
+    elif row["waits_until"] <= now:
+        return "expired"
+    values = dict(standing=KNOWN, yes_by=by, yes_device=device, yes_at=now, waits_until=now + YES_SECONDS) if yes else dict(standing=REFUSED)
+    conn.execute(known.update().where(known.c.key == key).values(**values))
+    conn.execute(mails.delete().where(mails.c.device_key == key))
+    device_activity.record(conn, kind="letIn" if yes else "keptOut", binding=binding, subject=row["subject"], device=row["device_id"], now=now,
+                           actor=actor, actor_subject=actor_subject, name=row["display_name"])
+    return "yes" if yes else "no"
+
+
+# ── The waiting device itself, known by its cookie alone ─────────────────────────────────────────────
+
+
+def of_browser(conn, binding: str, browser: str):
+    """What this browser asked for last. The cookie is the proof; an account's name is never asked for."""
+    return conn.execute(select(known).where(known.c.browser == browser, known.c.binding == binding)
+                        .order_by(known.c.first_at.desc()).limit(1)).mappings().first()
+
+
+def state_of(row, now: int) -> str:
+    if row is None or row["standing"] in (GONE, SEEN):
+        return "none"
+    if row["standing"] == WAITING:
+        return "waiting" if row["waits_until"] > now else "expired"
+    return "refused" if row["standing"] == REFUSED else "in"
+
+
+def somebody_answers(conn, binding: str, subject: str, now: int) -> bool:
+    """Whether a confirmed device of this account, or of the owner, could say yes. That there is one, not which."""
+    accounts = [each for each in {subject, owner_of(conn)} if each]
+    return conn.scalar(select(known.c.key).select_from(known.join(sessions, sessions.c.session_id == known.c.session_id)).where(
+        known.c.binding == binding, known.c.standing == KNOWN, known.c.subject.in_(accounts),
+        sessions.c.cookie_exp > now, sessions.c.expires_at > now).limit(1)) is not None
+
+
+def leave(conn, binding: str, browser: str) -> None:
+    """The waiting device gives up."""
+    row = of_browser(conn, binding, browser)
+    if row and row["standing"] in (WAITING, REFUSED):
+        known_devices.drop(conn, row["key"])
