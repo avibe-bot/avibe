@@ -118,7 +118,7 @@ from modules.agents.vibey.context import (
     budgeted,
     mark_skill_loads,
 )
-from modules.agents.vibey.errors import RESET_HELPS, error_key, error_text, refusal_notice_text
+from modules.agents.vibey.errors import RESET_HELPS, error_key, error_text, refusal_notice_text, sender_text
 from core.folder_health import FolderFlushing, FolderTimeout, read_folder
 from core.prompt_registry import RenderedPromptBlock
 from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
@@ -1620,6 +1620,24 @@ class VibeyAgent(BaseAgent):
             logger.warning("The closing net of Turn=%s was left out", run.turn_id, exc_info=True)
             return None
 
+    def _broken_off(self, run: _Run, message: AssistantMessage, shows_finals: bool) -> tuple[str, str] | None:
+        """``core.closing_slip.broken_off``, where nobody has seen a word of this Turn. A fault here leaves the end as it is."""
+        from core import closing_slip
+
+        if shows_finals and any(has_reply(each) for each in (message, *run.responses.values())):
+            return None
+        try:
+            with self._engine.begin() as conn:
+                reserve_write_lock(conn)
+                line = closing_slip.broken_off(conn, run.session_id, run.turn_id)
+        except Exception:
+            logger.warning("Turn=%s was not told that its answer was broken off", run.turn_id, exc_info=True)
+            return None
+        if line is not None:
+            logger.warning("Vibey answer broken off for safety, the Turn goes on once: session=%s turn=%s diagnostic=%s",
+                           run.session_id, run.turn_id, _loggable(message.error_message or ""))
+        return line
+
     def _build_agent(
         self,
         request: AgentRequest,
@@ -1644,9 +1662,14 @@ class VibeyAgent(BaseAgent):
 
         async def closing(message: AssistantMessage) -> Optional[AgentInput]:
             run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-            if run is None or run.stop_requested or message.stop_reason not in {"stop", "tool_use"}:
+            if run is None or run.stop_requested:
                 return None
-            line = await asyncio.to_thread(self._bring_back, run, message)
+            if message.stop_reason == "safety":
+                line = await asyncio.to_thread(self._broken_off, run, message, not speaks_by_send)
+            elif speaks_by_send and message.stop_reason in {"stop", "tool_use"}:
+                line = await asyncio.to_thread(self._bring_back, run, message)
+            else:
+                return None
             if line is None:
                 return None
             return AgentInput(line[0], UserMessage(content=(TextBlock(line[1]),)))
@@ -1654,7 +1677,7 @@ class VibeyAgent(BaseAgent):
         agent = Agent(
             session_id=session_id,
             discard_blank_final=None if speaks_by_send else discard_blank_final,
-            closing=closing if speaks_by_send else None,
+            closing=closing,
             speaks_by_send=speaks_by_send,
             speaks_in_apps=(
                 speaks_in_apps
@@ -1976,10 +1999,12 @@ class VibeyAgent(BaseAgent):
         # detail. Model Hub records it against the route only when the served source produced it (C-6).
         cause = run.cause
         kind = cause.kind if cause is not None else None
-        diagnostic = cause.message if cause is not None else run.errors[0].message if run.errors else reason
+        final = run.responses.get(run.final_row) if run.final_row else None
+        # A run that completed on an answer its provider cut has no error: the answer names why (``SAFETY``, ``PROHIBITED_CONTENT``).
+        why = final.error_message if final is not None else None
+        diagnostic = cause.message if cause is not None else why or (run.errors[0].message if run.errors else reason)
         origin = cause.origin if cause is not None else None
         source = cause is not None and cause.origin == "source"
-        final = run.responses.get(run.final_row) if run.final_row else None
         if run.came_back:
             reason, kind = "completed", None
         if context.platform_specific.get('speaks_by_send') and (final or run.came_back or not run.stop_requested):
@@ -2060,9 +2085,9 @@ class VibeyAgent(BaseAgent):
                     elif run.committed_display and error_kind == "refusal" and not has_reply(final):
                         terminal_error = run.committed_display
                     else:
-                        terminal_error = await self._failure_copy(
+                        terminal_error = sender_text(error_kind, await self._failure_copy(
                             context, error_kind, reason, overflow_relieved=run.overflow_relieved
-                        )
+                        ), self._language())
                 await self.emit_result_message(
                     context,
                     body,
@@ -3596,9 +3621,10 @@ class VibeyAgent(BaseAgent):
             self.controller,
             context,
             BACKEND,
-            # Harness can interpolate terminal_error into its own failure notice.
-            # Keep the local resume diagnostic in the log, not in a Run's text.
-            user_copy if kind in {"refusal", "UnsupportedResume"} else (diagnostic or (kind or "error")),
+            # Harness can interpolate terminal_error into its own failure notice, which the user reads.
+            # Keep the diagnostic of an explained stop and of a resume in the log, not in a Run's text.
+            sender_text(kind, user_copy, self._language()) if kind in {*_EXPLAINED_STOPS, "UnsupportedResume"}
+            else (diagnostic or (kind or "error")),
             display_text=f"❌ {user_copy}",
             request=request,
             output=output,
