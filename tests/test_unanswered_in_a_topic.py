@@ -186,6 +186,7 @@ async def test_a_topic_that_stands_open_is_told_when_the_failure_is_tried_again_
     card = _card(engine, main, 'turn_q')
     assert end(engine, 'turn_q', 'failed', '')
     assert _lines(owner, topic) == [('What is it?', {'session_id': main, 'message_id': card})]
+    seen._ended(engine, main, 'turn_q')
     told = []
     monkeypatch.setattr(broker, 'publish', lambda name, row: told.append(row) if name == 'message.updated' and row.get('session_id') == topic else None)
     assert owner('POST', f'/api/sessions/{main}/messages', payload={'retry_for': card}).status_code in (200, 202)
