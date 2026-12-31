@@ -6,6 +6,7 @@ import sys
 from typing import Optional
 from urllib.parse import urlencode
 
+from core.folder_health import FolderTimeout, read_folder
 from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
@@ -700,6 +701,15 @@ class SettingsHandler(BaseHandler):
         for model in {"", *(option.value for option in menu.models), *wanted}:
             menu.efforts[model] = _effort_options(build_reasoning_effort_options(models, model or None))
 
+    async def _project_agents(self, context, read):
+        # Each lookup spans the native home and the project. Bound both even
+        # when there is no working directory or an OS prompt hides the home.
+        cwd = self.controller.get_cwd(context)
+        try:
+            return await read_folder(None, lambda: read(cwd), opaque_key=(read, cwd or ""))
+        except FolderTimeout:
+            return {"ok": False}
+
     async def _load_claude_route_menu(
         self, context, menu: BackendRouteMenu, stored_model: Optional[str], wanted: set[str]
     ) -> None:
@@ -711,7 +721,7 @@ class SettingsHandler(BaseHandler):
         from vibe.api import claude_agents as get_claude_agents, claude_models as get_claude_models
         from vibe.claude_model_catalog import DEFAULT_CLAUDE_MODEL_ALIASES
 
-        agents_result = get_claude_agents(self.controller.get_cwd(context))
+        agents_result = await self._project_agents(context, get_claude_agents)
         if agents_result.get("ok"):
             menu.variants = _unique_options(agent.get("id") for agent in agents_result.get("agents", []))
         if await self._load_hub_route_menu("claude", menu):
@@ -737,7 +747,7 @@ class SettingsHandler(BaseHandler):
         from modules.agents.opencode.utils import build_codex_reasoning_options, resolve_model_reasoning_options
         from vibe.api import codex_agents as get_codex_agents, codex_models as get_codex_models
 
-        agents_result = get_codex_agents(self.controller.get_cwd(context))
+        agents_result = await self._project_agents(context, get_codex_agents)
         if agents_result.get("ok"):
             menu.variants = _unique_options(agent.get("id") for agent in agents_result.get("agents", []))
         if await self._load_hub_route_menu("codex", menu):
