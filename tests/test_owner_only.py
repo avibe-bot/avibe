@@ -602,18 +602,25 @@ def test_step2_first_letter_badge_reconciliation_fans_out_between_personal_manag
 
 
 def test_step2_own_avibe_decisions_stay_owner_only(tmp_path, monkeypatch):
-    """Product Option A (product/52209): POST /api/mail/friends/own and unblocking a repudiated
-    own Avibe stay Owner-only, and GET /api/mail/friends/count excludes own_asks for Managers."""
-    import json
+    """Product Option A (product/52209) + Gate Deputy Round 4 invariant:
+    - POST /api/mail/friends/own, unblocking, adding, or approving a proposal for an Owner-repudiated
+      own Avibe (mail_own.NO + whole-instance blocked row) stay Owner-only (403, block survives,
+      zero active friendship created).
+    - GET /api/mail/friends/count excludes own_asks for Managers while counting them for Owner.
+    - Opposite direction: Managers CAN add ordinary contacts and add/unblock address-only blocks,
+      and the Owner CAN take his 'not mine' back and have it hold."""
+    from datetime import datetime, timedelta, timezone
     from config.v2_settings import SettingsStore
     from core import mail_friends as grants, mail_names, mail_own
+    from core.mail import MailStore
+    from core.mail_pins import Peer
     from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
     from tests.test_bot_instance_access import call as signed_call, signed_client
     from tests.test_member_management_parity import _save_config
+    from vibe import mail_friends as mail_friends_api
     from vibe.authorization import HttpAuthorizationPolicy, http_authorization_policy
     from vibe.mail_friends import _book
-    from core.mail import MailStore
 
     assert http_authorization_policy("POST", "/api/mail/friends/own") == HttpAuthorizationPolicy("owner")
 
@@ -626,27 +633,84 @@ def test_step2_own_avibe_decisions_stay_owner_only(tmp_path, monkeypatch):
     SettingsStore.reset_instance()
     monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
     monkeypatch.setattr(mail_names, "letters_released", lambda conn: True)
-
-    from datetime import datetime, timezone
+    monkeypatch.setattr(mail_names, "open_generation", lambda conn: "gen-1")
 
     now = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    future = now + timedelta(days=7)
+    monkeypatch.setattr("core.mail._now", lambda: now)
+
+    repudiated_peer = Peer("inst-repudiated", "loft", "seal-rep", "sign-rep", "key-rep")
+    ordinary_peer = Peer("inst-ordinary", "harbor", "seal-ord", "sign-ord", "key-ord")
+    peers_by_label = {"loft": (repudiated_peer, True), "harbor": (ordinary_peer, False)}
+    monkeypatch.setattr(
+        mail_friends_api,
+        "_directory",
+        lambda engine, identity, action, target, creds, fence: peers_by_label[target.label],
+    )
+
     engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
         book = _book(conn, MailStore(engine, cfg), cfg)
         grants._put(conn, book.scope, mail_own.ASK, "inst-other", {"label": "attic", "at": now.isoformat()}, now)
-        grants._put(conn, book.scope, mail_own.NO, "inst-repudiated", {"label": "loft", "wary": True}, now)
+        grants._put(conn, book.scope, mail_own.NO, "inst-repudiated", {"label": "loft", "key_id": "key-rep", "wary": True}, now)
         repudiated_block_id = grants._put(
             conn, book.scope, "blocked", "inst-repudiated",
             {"label": "loft", "address": "main", "name": None}, now,
         )
+        repudiated_proposal_id = grants._put(
+            conn, book.scope, "proposal", "loft",
+            {"bot": "main", "address": "main@loft", "reason": "let us write"}, now, due=future,
+        )
+        addr_only_block_id = grants._put(
+            conn, book.scope, "blocked", "bob@inst-ordinary",
+            {"label": "harbor", "address": "bob", "name": "Bob"}, now,
+        )
 
     member = signed_client(cfg, "member")
     owner = signed_client(cfg, "owner")
-    # 1. POST /api/mail/friends/own is refused (403) for a Personal Member.
-    assert signed_call(member, "POST", "/api/mail/friends/own", json={"id": "ask-1", "answer": "not_mine"}).status_code == 403
-    # 2. GET /api/mail/friends/count excludes own_asks for a Member, includes them for Owner.
-    assert signed_call(member, "GET", "/api/mail/friends/count").get_json() == {"waiting": 0}
-    assert signed_call(owner, "GET", "/api/mail/friends/count").get_json() == {"waiting": 1}
-    # 3. POST /api/mail/friends/unblock on a repudiated own Avibe is refused (403) for a Member.
+
+    # 1. GET /api/mail/friends/count excludes own_asks for Manager (1 proposal only), includes both for Owner (2).
+    assert signed_call(member, "GET", "/api/mail/friends/count").get_json() == {"waiting": 1}
+    assert signed_call(owner, "GET", "/api/mail/friends/count").get_json() == {"waiting": 2}
+
+    # 2. Manager is refused (403) on own, unblock, add, and proposal approval for the repudiated own Avibe.
+    assert signed_call(member, "POST", "/api/mail/friends/own", json={"id": repudiated_block_id, "answer": "mine"}).status_code == 403
     assert signed_call(member, "POST", "/api/mail/friends/unblock", json={"id": repudiated_block_id}).status_code == 403
+    assert signed_call(member, "POST", "/api/mail/friends/add", json={"address": "main@loft"}).status_code == 403
+    assert signed_call(
+        member, "POST", "/api/mail/friends/answer",
+        json={"id": repudiated_proposal_id, "answer": "agree"},
+    ).status_code == 403
+
+    # Assert repudiated block + mail_own.NO survived every Manager attempt and zero active friendship exists.
+    with engine.connect() as conn:
+        book = _book(conn, MailStore(engine, cfg), cfg)
+        assert grants._entry(conn, book.scope, "blocked", "inst-repudiated") is not None
+        assert grants._entry(conn, book.scope, mail_own.NO, "inst-repudiated") is not None
+        assert grants._friend(conn, book.scope, "inst-repudiated") is None
+
+    # 3. Opposite direction (Manager): CAN unblock an address-only block and add an ordinary contact.
+    assert signed_call(member, "POST", "/api/mail/friends/unblock", json={"id": addr_only_block_id}).status_code == 200
+    assert signed_call(member, "POST", "/api/mail/friends/add", json={"address": "alice@harbor"}).status_code == 200
+    with engine.connect() as conn:
+        book = _book(conn, MailStore(engine, cfg), cfg)
+        assert grants._entry(conn, book.scope, "blocked", "bob@inst-ordinary") is None
+        ord_friend = grants._friend(conn, book.scope, "inst-ordinary")
+        assert ord_friend is not None and ord_friend.state == "friend"
+        # Also verify Manager can add a contact that has an address-only block (no mail_own.NO whole-instance block).
+        grants._put(conn, book.scope, "blocked", "carol@inst-ordinary", {"label": "harbor", "address": "carol", "name": None}, now)
+        conn.commit()
+    assert signed_call(member, "POST", "/api/mail/friends/add", json={"address": "carol@harbor"}).status_code == 200
+    with engine.connect() as conn:
+        book = _book(conn, MailStore(engine, cfg), cfg)
+        assert grants._entry(conn, book.scope, "blocked", "carol@inst-ordinary") is None
+
+    # 4. Opposite direction (Owner): Owner CAN take his 'not mine' back and it holds.
+    assert signed_call(owner, "POST", "/api/mail/friends/own", json={"id": repudiated_block_id, "answer": "mine"}).status_code == 200
+    with engine.connect() as conn:
+        book = _book(conn, MailStore(engine, cfg), cfg)
+        assert grants._entry(conn, book.scope, "blocked", "inst-repudiated") is None
+        assert grants._entry(conn, book.scope, mail_own.NO, "inst-repudiated") is None
+        ask_row = grants._entry(conn, book.scope, mail_own.ASK, "inst-repudiated")
+        assert ask_row is not None
     dispose_cached_sqlite_engines()

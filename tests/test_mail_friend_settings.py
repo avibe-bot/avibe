@@ -70,7 +70,8 @@ def test_only_who_manages_the_instance_release_guard_and_no_store_on_both_reads_
         assert member("GET", path).get_json().get("available") is not True, path
     assert member("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 409
     for verb in VERBS:
-        assert member("POST", ROOT + "/" + verb, payload={}).status_code == 409
+        # POST /api/mail/friends/own stays Owner-only (OWNER_ONLY); other friend verbs reach not_offered (409).
+        assert member("POST", ROOT + "/" + verb, payload={}).status_code == (403 if verb == "own" else 409)
     stopped(get_cached_sqlite_engine(), "letters.preview")
     client = ui_server.app.test_client()
     headers = csrf_headers(client)

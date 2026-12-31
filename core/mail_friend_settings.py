@@ -554,7 +554,11 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         if not peer or target(conn, book, action, data) != expected:
             raise MailError("changed")
         by = json.loads(_work(conn, book, uid).payload_json)["bot"] if action == "answer" else None
-        book.take_in(conn, peer, expected.name, now, confirmed=data.get("confirmed", False), nickname=data.get("name") or None, remark=data.get("remark") or None, same_owner=same_owner, by=by, wrote=wrote)
+        book.take_in(
+            conn, peer, expected.name, now, confirmed=data.get("confirmed", False),
+            nickname=data.get("name") or None, remark=data.get("remark") or None,
+            same_owner=same_owner, by=by, wrote=wrote, is_owner=is_owner,
+        )
         return _one(conn, book, peer.instance_id, expected.name)
     if action == "add":
         return _add_beside(conn, book, *_address(data["address"], book.label), now, nickname=data.get("name") or None, remark=data.get("remark") or None, wrote=wrote, confirmed=data.get("confirmed", False))
@@ -582,17 +586,14 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         raise MailError("invalid_request")  # It is his. There is one way out, 「不是我的」.
     elif action in ("block", "unblock", "hand_over"):
         let_go = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid)) if action == "unblock" else None
-        if let_go and not is_owner and grants._entry(conn, book.scope, mail_own.NO, let_go) is not None:
-            from vibe.authorization import InstanceAuthorizationError
-            raise InstanceAuthorizationError("owner")
         person = mail_people.find(conn, book.scope, uid) if action == "block" else None
         if person:
             held = json.loads(person.payload_json)
             mail_people.block(conn, book.scope, person.slot, held.get("nickname") or held.get("name"), now)
             mail_quiet._hush(conn, book.scope, mail_people.person(person.slot))
         else:
-            mail_quiet.change(conn, book, action, uid, everything=data.get("all") is True, thread=data.get("thread") is True)
-            if let_go:
+            mail_quiet.change(conn, book, action, uid, everything=data.get("all") is True, thread=data.get("thread") is True, is_owner=is_owner)
+            if let_go and is_owner:
                 mail_own.OwnAvibes(book).unblocked(conn, let_go)
     elif action == "remove" and (person := mail_people.find(conn, book.scope, uid)):
         mail_people.remove(conn, person)
