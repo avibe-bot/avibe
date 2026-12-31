@@ -1641,7 +1641,17 @@ def test_promoted_history_redacts_inaccessible_project_scope_id_for_viewer(servi
     assert json.loads(owner_sse)["data"]["scope_id"] == scope_id
 
 
-def test_remove_bot_fences_queued_topic_deliveries_and_preserves_topic_privacy(service, home):
+@pytest.fixture(params=[False, True], ids=["as-ever", "every-chat-speaks"])
+def every_chat_speaks(request, service):
+    """Whether ordinary chats speak with ``vibe send`` too: then "it speaks" no longer says "it is a partner"."""
+    from storage import turn_speech
+
+    with service.engine.begin() as conn:
+        turn_speech.set_every_session(conn, request.param)
+    return request.param
+
+
+def test_remove_bot_fences_queued_topic_deliveries_and_preserves_topic_privacy(service, home, every_chat_speaks):
     """Codex P1: queued partner-topic Deliveries are atomically retired on return and topic snapshots stay partner_private."""
     from storage import message_deliveries, messages_service, turn_speech
     from storage.models import message_deliveries as md_table
@@ -1685,15 +1695,15 @@ def test_remove_bot_fences_queued_topic_deliveries_and_preserves_topic_privacy(s
         assert topic_row is not None and topic_row["state"] == "retired"
         assert ordinary_row is not None and ordinary_row["state"] == "queued"
         # Defense in depth: any topic delivery reaching turn_speech.snapshot on a returned chat marks partner_private,
-        # while ordinary turns on the returned chat do not speak by send.
-        assert json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[topic_did], topic=True)) == {
-            "partner_private": True,
-        }
+        # while ordinary turns on the returned chat speak as any other chat does.
+        facts = json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[topic_did], topic=True))
+        assert facts["partner_private"] is True and ("speaks_by_send" in facts) is every_chat_speaks
+        assert "partner_private" not in json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[ordinary_q["id"]]))
         assert json.loads(turn_speech.as_it_goes_on({"partner_private": True})) == {"partner_private": True}
-        assert turn_speech.speaks(conn, sid) is False
+        assert turn_speech.speaks(conn, sid) is every_chat_speaks
 
 
-def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rendering(service, home):
+def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rendering(service, home, every_chat_speaks):
     """GPT P1: a retry_owner_only quota continuation from a partner topic is retired, never rendered, after return."""
     from storage import message_deliveries, quota_continuations, turn_speech, workbench_sessions_service
     from tests.test_quota_continuation import _evidence
@@ -1778,9 +1788,7 @@ def test_returned_chat_retires_private_topic_quota_continuation_instead_of_rende
         assert rendered is None
         retired = message_deliveries.get_delivery(conn, pending["id"])
         assert retired is not None and retired["state"] == "retired"
-        assert turn_speech.speaks_in_snapshot(
-            turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[pending["id"]])
-        ) is False
+        assert json.loads(turn_speech.snapshot(conn, sid, "vibey", delivery_ids=[pending["id"]]))["partner_private"] is True
 
 
 def test_job_watch_adopted_after_partner_removal_preserves_privacy(service, home):
