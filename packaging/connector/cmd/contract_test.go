@@ -112,6 +112,45 @@ func TestProcessReadings(t *testing.T) {
 	}
 }
 
+func TestListReadings(t *testing.T) {
+	c, registry := fixture(t, func(http.ResponseWriter, *http.Request) { t.Fatal("unexpected request") })
+	c.names.store = storeFor(t.TempDir(), strings.Repeat("a", 64), "fixture")
+	defer c.names.stopTimer()
+	check := func(received, open, unreadable, grace bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c.status(w, httptest.NewRequest("GET", "/origin?name=one.example.org", nil))
+		var got struct {
+			Received, Open, Unreadable bool
+			ValidUntil                 int64
+		}
+		if json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Open != open || got.Received != received || got.Unreadable != unreadable || (got.ValidUntil > 0) != grace {
+			t.Fatal("unexpected status", got)
+		}
+	}
+	check(false, false, false, false)
+	c.UpdateConfig(1, nil)
+	check(false, false, true, false)
+	c.UpdateConfig(1, []byte(firstList))
+	check(true, true, false, false)
+	if response := c.UpdateEnvelope(strings.NewReader(`{"version":2,"config":{}}`)); response.Err == nil || response.LastAppliedVersion != 1 {
+		t.Fatal("unexpected acknowledgement")
+	}
+	check(false, true, true, true)
+	c.UpdateConfig(2, []byte(`{"ingress":[{"service":"http_status:404"}]}`))
+	check(true, false, false, false)
+	series, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range series {
+		if s.GetName() == "avibe_connector_unreadable_lists_total" && s.Metric[0].Counter.GetValue() == 2 {
+			return
+		}
+	}
+	t.Fatal("missing unreadable list count")
+}
+
 func TestHTTP2Updates(t *testing.T) {
 	c, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(stamp) != "1" || r.Header.Get("X-Forwarded-Host") != "" {
@@ -134,7 +173,7 @@ func TestHTTP2Updates(t *testing.T) {
 	for _, doc := range []struct {
 		raw    string
 		status int
-	}{{`{"version":1,"config":` + firstList + `}`, 200}, {`{"version":2,"config":null}`, 404}, {`{"version":3,"config":` + firstList + `}`, 200}, {`{"version":4,"config":`, 404}} {
+	}{{`{"version":1,"new-field":true,"config":` + firstList + `}`, 200}, {`{"version":2,"config":null}`, 404}, {`{"version":3,"config":` + firstList + `}`, 200}, {`{"version":4,"config":`, 404}} {
 		req := httptest.NewRequest("POST", "/", strings.NewReader(doc.raw))
 		req.Header.Set(connection.InternalUpgradeHeader, connection.ConfigurationUpdate)
 		h.ServeHTTP(httptest.NewRecorder(), req)

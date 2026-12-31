@@ -1,3 +1,4 @@
 # Preserve unified diff context (including leading spaces on blank lines).
 web.patch text eol=lf -whitespace
 *.go text eol=lf
+cmd/testdata/*.json text eol=lf

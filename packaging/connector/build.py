@@ -89,6 +89,7 @@ def prepare(src: Path) -> None:
             if target.exists():
                 raise ValueError('overlay collides with upstream source')
             shutil.copyfile(item, target)
+    shutil.copytree(ROOT / 'cmd' / 'testdata', src / 'cmd' / 'avibe' / 'testdata')
 
 
 def build(src: Path, target: str, output: Path) -> None:

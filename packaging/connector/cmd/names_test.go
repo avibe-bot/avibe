@@ -1,6 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -50,14 +54,8 @@ func TestNameLifetime(t *testing.T) {
 func TestReplaceInvalidDocument(t *testing.T) {
 	for _, raw := range []string{
 		"", "{}", "null", firstList + "{}", firstList[:len(firstList)-1], strings.Repeat(" ", maxDocument) + firstList,
-		strings.Replace(firstList, `"enabled":false`, `"enabled":true`, 1),
 		strings.Replace(firstList, `"hostname"`, `"hostname":"closed.example.org","host\u006eame"`, 1),
-		strings.Replace(firstList, `"service"`, `"path":"/","service"`, 1),
-		strings.Replace(firstList, `"originRequest":{}`, `"originRequest":{"timeout":3}`, 1),
-		strings.Replace(firstList, `"hostname"`, `"Hostname"`, 1),
 		strings.Replace(firstList, `"ingress"`, `"ingress":[],"ingress"`, 1),
-		strings.Replace(firstList, `"ingress"`, `"opaque":true,"ingress"`, 1),
-		strings.Replace(firstList, "one.example.org", "*.example.org", 1),
 		strings.Replace(firstList, "two.example.org", "ONE.example.org", 1),
 		strings.ReplaceAll(firstList, "http_status:404", "http_status:200"),
 	} {
@@ -72,6 +70,72 @@ func TestReplaceInvalidDocument(t *testing.T) {
 		}
 		if _, ok := table.lookup("one.example.org"); ok {
 			t.Fatal("retained name")
+		}
+	}
+}
+
+func TestAdditiveFieldsDoNotChangeOpenNames(t *testing.T) {
+	raw := strings.Replace(firstList, `"ingress"`, `"future-doc":{"origin":"new"},"ingress"`, 1)
+	raw = strings.ReplaceAll(raw, `"service"`, `"new-field":[true,1],"service"`)
+	var table nameTable
+	if v, err := table.replace(1, []byte(raw)); v != 1 || err == invalidList {
+		t.Fatal(v, err)
+	}
+	for _, name := range []string{"one.example.org", "two.example.org"} {
+		if _, ok := table.lookup(name); !ok {
+			t.Error(name)
+		}
+	}
+}
+
+func TestUnsupportedRowOnlyRetiresItsName(t *testing.T) {
+	for _, raw := range []string{
+		strings.Replace(firstList, `"service"`, `"path":"/","service"`, 1),
+		strings.Replace(firstList, `"service"`, `"originRequest":{"timeout":3},"service"`, 1),
+		strings.Replace(firstList, `"hostname"`, `"Hostname"`, 1),
+		strings.Replace(firstList, `"service"`, `"not-a-service"`, 1),
+		strings.Replace(firstList, "one.example.org", "*.example.org", 1),
+		strings.Replace(firstList, `"http://127.0.0.1:6000"`, `null`, 1),
+	} {
+		var table nameTable
+		table.replace(1, []byte(firstList))
+		one, _ := table.lookup("one.example.org")
+		two, _ := table.lookup("two.example.org")
+		if v, err := table.replace(2, []byte(raw)); v != 2 || err == nil || one.Err() == nil || two.Err() != nil {
+			t.Error("unexpected row result", v, err)
+		}
+	}
+}
+
+func TestPublishedIngressBodies(t *testing.T) {
+	raw, err := os.ReadFile("testdata/ingress-put.json")
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != "51934ad633941c967f4a9ee59b7b1b850991f76798e8458b6da495f57c453ee1" {
+		t.Fatal("unexpected producer fixture", err)
+	}
+	var docs map[string]json.RawMessage
+	if json.Unmarshal(raw, &docs) != nil || len(docs) != 8 {
+		t.Fatal("incomplete producer fixtures")
+	}
+	var table nameTable
+	for index, step := range []struct{ key, open string }{
+		{"initial", "a"}, {"ordinary", "a"}, {"changedPort", "a"}, {"custom", "ax"},
+		{"rename", "axpo"}, {"retained", "axp"}, {"custom", "ax"}, {"ordinary", "a"},
+		{"closed", ""}, {"retained", "axp"}, {"closedAll", ""},
+	} {
+		doc, err := object(docs[step.key])
+		if err != nil {
+			t.Fatal(step.key, err)
+		}
+		if _, err := table.replace(int32(index), doc["config"]); err != nil {
+			t.Fatal(step.key, err)
+		}
+		for key, host := range map[string]string{"a": "alpha-app", "x": "desk.customer", "p": "prior-app", "o": "omega-app"} {
+			if _, ok := table.lookup(host + ".example.test"); ok != strings.Contains(step.open, key) {
+				t.Error(step.key, host, ok)
+			}
+		}
+		if len(table.active) != len(step.open) {
+			t.Error(step.key, len(table.active))
 		}
 	}
 }

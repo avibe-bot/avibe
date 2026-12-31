@@ -150,6 +150,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	c.names.store = storeFor(os.Getenv("AVIBE_CONNECTOR_STATE"), os.Getenv("AVIBE_CONNECTOR_PAIRING"), config.NamedTunnel.Credentials.TunnelID.String())
 	config.Observer = connection.NewObserver(&log)
 	tracker := tunnelstate.NewConnTracker(&log)
 	config.Observer.RegisterSink(tracker)

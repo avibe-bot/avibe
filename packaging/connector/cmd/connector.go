@@ -26,11 +26,11 @@ var webOnly = errors.New("web requests only")
 var originFailed = errors.New("web request failed")
 
 type connector struct {
-	names              nameTable
-	target             string
-	transport          *http.Transport
-	log                *zerolog.Logger
-	requests, failures prometheus.Counter
+	names                          nameTable
+	target                         string
+	transport                      *http.Transport
+	log                            *zerolog.Logger
+	requests, failures, unreadable prometheus.Counter
 }
 
 func newConnector(origin netip.AddrPort, log *zerolog.Logger, registry prometheus.Registerer) (*connector, error) {
@@ -51,10 +51,11 @@ func newConnector(origin netip.AddrPort, log *zerolog.Logger, registry prometheu
 			},
 			DisableCompression: true, MaxIdleConnsPerHost: 100, IdleConnTimeout: 90 * time.Second,
 		},
-		requests: prometheus.NewCounter(prometheus.CounterOpts{Name: "cloudflared_tunnel_total_requests", Help: "Requests handled by this process."}),
-		failures: prometheus.NewCounter(prometheus.CounterOpts{Name: "cloudflared_tunnel_request_errors", Help: "Requests that could not be completed."}),
+		requests:   prometheus.NewCounter(prometheus.CounterOpts{Name: "cloudflared_tunnel_total_requests", Help: "Requests handled by this process."}),
+		failures:   prometheus.NewCounter(prometheus.CounterOpts{Name: "cloudflared_tunnel_request_errors", Help: "Requests that could not be completed."}),
+		unreadable: prometheus.NewCounter(prometheus.CounterOpts{Name: "avibe_connector_unreadable_lists_total", Help: "Unreadable list deliveries to this process."}),
 	}
-	registry.MustRegister(c.requests, c.failures)
+	registry.MustRegister(c.requests, c.failures, c.unreadable)
 	return c, nil
 }
 
@@ -66,23 +67,26 @@ func (*connector) ProxyTCP(context.Context, connection.ReadWriteAcker, *connecti
 
 func (c *connector) UpdateConfig(version int32, raw []byte) *pogs.UpdateConfigurationResponse {
 	current, err := c.names.replace(version, raw)
-	if errors.Is(err, unsupportedService) {
-		c.log.Warn().Int32("version", version).Msg("Closed unrecognized services")
+	if err == unsupportedService || err == extraFields {
+		c.log.Warn().Int32("version", version).Msg(err.Error())
 		err = nil
 	} else if err != nil {
-		c.log.Warn().Int32("version", version).Msg("Unreadable name list; all names closed")
+		c.unreadable.Inc()
+		c.log.Warn().Int32("version", version).Msg("Unreadable name list")
 	}
 	return &pogs.UpdateConfigurationResponse{LastAppliedVersion: current, Err: err}
 }
 
-// HTTP/2 carries the revision and list together. A broken envelope must not
-// leave the previous list active. QUIC passes the revision separately.
+// HTTP/2 carries the revision and list together. QUIC passes them separately.
 func (c *connector) UpdateEnvelope(body io.Reader) *pogs.UpdateConfigurationResponse {
 	raw, err := io.ReadAll(io.LimitReader(body, maxDocument+1))
 	if err == nil && len(raw) <= maxDocument {
 		fields, err := object(raw)
-		if err == nil && len(fields) == 2 && fields["config"] != nil {
+		if err == nil {
 			if revision, err := strconv.ParseInt(string(fields["version"]), 10, 32); err == nil && revision >= 0 {
+				if len(fields) > 2 {
+					c.log.Warn().Msg("Additional update fields")
+				}
 				return c.UpdateConfig(int32(revision), fields["config"])
 			}
 		}
@@ -98,16 +102,23 @@ func (c *connector) status(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	c.names.mu.RLock()
+	c.names.mu.Lock()
+	c.names.expire(time.Now())
 	_, open := c.names.active[name]
-	received := c.names.received
-	c.names.mu.RUnlock()
+	received, unreadable := c.names.received, c.names.unreadable
+	var until int64
+	if !c.names.deadline.IsZero() {
+		until = c.names.last.Until
+	}
+	c.names.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
-		Port     string `json:"origin"`
-		Received bool   `json:"received"`
-		Open     bool   `json:"open"`
-	}{"http://" + c.target, received, open})
+		Origin     string `json:"origin"`
+		Received   bool   `json:"received"`
+		Open       bool   `json:"open"`
+		Unreadable bool   `json:"unreadable"`
+		Until      int64  `json:"validUntil,omitempty"`
+	}{"http://" + c.target, received, open, unreadable, until})
 }
 
 func (c *connector) ProxyHTTP(w connection.ResponseWriter, tr *tracing.TracedHTTPRequest, ws bool) (err error) {
