@@ -459,7 +459,7 @@ class _ModelHubUsageAndProbeMixin:
     async def _settle_absent(self) -> None:
         """A project that was away during an import gets its own part once it is back. Nobody waits for it."""
 
-        since = time.monotonic()
+        since, said = time.monotonic(), None
         while not self._takeover_stopped.is_set():
             self._absent_wake.clear()
             try:
@@ -467,9 +467,11 @@ class _ModelHubUsageAndProbeMixin:
                     self, mask_credential=_service()._mask_credential, validate_base_url=_service()._validated_base_url,
                 ):
                     return
-            except Exception:
-                logger.warning("Model Hub could not look after a project that was away during an import", exc_info=True)
-                return  # The next start or import looks again.
+            except Exception as exc:
+                # He saves a file in this very moment, or the drive goes away again: the next look settles it.
+                if repr(exc) != said:
+                    said = repr(exc)
+                    logger.warning("Model Hub could not look after a project that was away during an import", exc_info=True)
             try:
                 # A network drive that sleeps should not be woken every minute for ever.
                 often = time.monotonic() - since < 3600
