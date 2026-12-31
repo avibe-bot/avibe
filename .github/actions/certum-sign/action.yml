@@ -42,7 +42,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         $ErrorActionPreference = 'Stop'
-        python scripts/certum_signing.py download --directory "$env:RUNNER_TEMP/certum-signer"
+        python -I scripts/certum_signing.py download --directory "$env:RUNNER_TEMP/certum-signer"
         if ($LASTEXITCODE -ne 0) { throw 'Pinned Certum signer download failed' }
 
     - name: Sign admitted Windows PE with Certum SimplySign
@@ -56,7 +56,7 @@ runs:
         CERTUM_OUTPUT_DIR: ${{ inputs.output-directory }}
       run: |
         $ErrorActionPreference = 'Stop'
-        python scripts/certum_signing.py sign-binary `
+        python -I scripts/certum_signing.py sign-binary `
           --input "$env:CERTUM_INPUT_PATH" `
           --expected-sha256 "$env:CERTUM_EXPECTED_SHA256" `
           --checkout-sha "$env:CERTUM_CHECKOUT_SHA" `

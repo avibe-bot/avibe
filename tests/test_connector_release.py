@@ -1174,6 +1174,9 @@ def test_shared_certum_action_has_no_shell_interpolated_inputs_and_is_restricted
     assert set(steps[0].get("env", {})) == {"GITHUB_TOKEN"}
     assert {"CERTUM_EMAIL", "CERTUM_OTP"} <= set(steps[1].get("env", {}))
     assert not ({"CERTUM_EMAIL", "CERTUM_OTP", "GITHUB_TOKEN"} & set(steps[2].get("env", {})))
+    assert "python -I scripts/certum_signing.py download " in steps[0]["run"]
+    assert "python -I scripts/certum_signing.py sign-binary " in steps[1]["run"]
+    assert "python scripts/" not in "\n".join(step["run"] for step in steps)
 
     # Only connector-release.yml (sign-windows on master with windows-signing) may call ./.github/actions/certum-sign.
     callers = []
@@ -1198,7 +1201,7 @@ def test_shared_certum_action_has_no_shell_interpolated_inputs_and_is_restricted
         foreach ($call in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)) {
             $name = $call.GetCommandName()
             if (!$name) { throw 'dynamic call inside shared Certum action' }
-            if ($name -eq 'python') { $name = "$name $($call.CommandElements[1].Value) $($call.CommandElements[2].Value)" }
+            if ($name -eq 'python') { $name = "$name $($call.CommandElements[1].Extent.Text) $($call.CommandElements[2].Value) $($call.CommandElements[3].Value)" }
             $name
         }
         """
@@ -1209,8 +1212,8 @@ def test_shared_certum_action_has_no_shell_interpolated_inputs_and_is_restricted
             timeout=30,
         )
         allowed = {
-            "python scripts/certum_signing.py download",
-            "python scripts/certum_signing.py sign-binary",
+            "python -I scripts/certum_signing.py download",
+            "python -I scripts/certum_signing.py sign-binary",
             "Split-Path",
             "Get-ChildItem",
             "./scripts/verify-certum.ps1",
