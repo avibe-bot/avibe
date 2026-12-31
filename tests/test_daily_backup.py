@@ -96,6 +96,11 @@ def test_a_disk_that_fills_up_gets_its_space_back_and_a_full_one_gets_no_copy(ho
     free(monkeypatch, 15)
     daily_backup.keep_room()
     assert kept() == [newest.name]
+    free(monkeypatch, 100)
+    before = daily_backup.make_copy(before="7301-0123456789ab", now=NOW + timedelta(days=2, hours=3), source=home)
+    free(monkeypatch, 15)
+    daily_backup.keep_room()
+    assert kept() == [before.name]  # The one right before the change is the newest of that day.
     free(monkeypatch, 5)
     daily_backup.keep_room()
     assert kept() == []

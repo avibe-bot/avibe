@@ -49,12 +49,14 @@ def daily_backup_dir() -> Path:
     return paths.get_state_backups_dir() / "daily"
 
 
-def _copies(directory: Path) -> list[tuple[str, bool, Path]]:
+def _copies(directory: Path) -> list[tuple[tuple[str, str], bool, Path]]:
+    """Every copy, oldest first. A day's own copy comes before the changes of that day."""
+
     found = []
     for path in directory.iterdir() if directory.is_dir() else ():
         match = _NAME_RE.fullmatch(path.name)
         if match and not path.is_symlink():
-            found.append((path.name, match[2] is None, path))
+            found.append(((match[1], match[2] or ""), match[2] is None, path))
     return sorted(found)
 
 
