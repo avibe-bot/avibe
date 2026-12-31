@@ -5,7 +5,7 @@ import re
 
 from sqlalchemy import select
 
-from storage import agent_session_rows as sessions, message_quotes as quotes, message_reactions as reactions, rooms
+from storage import agent_session_rows as sessions, message_quotes as quotes, message_reactions as reactions, room_numbers, rooms
 from storage import message_deliveries as deliveries, project_access_service as access, sender_identity
 from storage.models import agent_sessions, message_todos, message_keeps, scope_settings
 
@@ -374,6 +374,8 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         aged = answered and deliveries._utc_instant(answered) <= _now() - timedelta(days=3)
         anew = 'n' not in data and bool(before and (before['struck_at'] or aged))
         changed = put(conn, room, mid, n, by=who, words=words, anew=anew)
+        if room_numbers.number_for(conn, room, mid) is None:
+            room_numbers.older(conn, room, dict(source))
     else:
         changed = strike(conn, mid, n, by=who)
     if changed and tell:

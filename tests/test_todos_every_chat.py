@@ -106,6 +106,22 @@ async def test_the_agent_hears_of_it_with_his_next_words_and_can_strike_it(chat,
     assert not listed(owner)["todos"]
 
 
+async def test_a_message_from_before_the_chat_had_numbers_can_be_named_and_struck(chat, turn):  # noqa: F811
+    engine, owner, wakes, sid = chat
+    async with turn() as run:
+        await run("send", sid, words="An old message.")
+    old = owner("GET", f"/api/sessions/{sid}/messages").get_json()["messages"][-1]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM agent_messages WHERE room_message_id=?", (old["id"],))
+    assert mark(owner, sid, old["id"], waits=True).get_json()["changed"]
+    number = owner("GET", f"/api/sessions/{sid}/messages").get_json()["messages"][-1]["number"]
+    async with turn() as run:
+        told = "\n".join(await asyncio.to_thread(_read, engine, [wakes[-1]]))
+        assert f"The user put your message {sid}/{number} on their to-do list, as {sid}/{number}-1." in told
+        assert (await run("send", "--done", f"{sid}/{number}-1", words="Read.")).startswith("Struck: ")
+    assert not listed(owner)["todos"]
+
+
 async def test_an_archived_chat_takes_its_rows_along_and_brings_them_back(chat, turn):  # noqa: F811
     engine, owner, _, sid = chat
     async with turn() as run:
