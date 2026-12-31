@@ -95,6 +95,35 @@ export function RebindRow({ state, canReset, needsBrowser, open, actions }: {
     case 'unknown':
       lines = <Line>{t('devices.rebind.unknown')}</Line>;
       break;
+    case 'damaged':
+      // ui/design: remote-access/avault-recovery/connection-damaged.
+      // Local-only recovery for a damaged or missing envelope: works directly here (including inside
+      // Avibe Desktop) with no terminal and no plain Bind again button.
+      lines = (
+        <>
+          <p role="alert" className="mt-1 max-w-3xl text-pretty text-[11px] leading-relaxed text-gold-ink">
+            <KeptTail text={t('devices.rebind.damagedReason')} />
+          </p>
+          <p className="mt-1 max-w-3xl text-pretty text-[11px] leading-relaxed text-foreground">
+            <KeptTail text={t(state.organization ? 'devices.rebind.damagedBeforeActionOrganization' : 'devices.rebind.damagedBeforeAction')} />
+          </p>
+          {state.refusal && <Line tone="warning">{rebindRefusalText(t, state.refusal)}</Line>}
+        </>
+      );
+      control = (
+        <Button
+          type="button"
+          variant="ghost"
+          size="compact"
+          className="shrink-0 text-destructive-ink"
+          disabled={state.busy}
+          onClick={actions.onRebindAsNew}
+        >
+          {state.busy && <LoaderCircle className="motion-safe:animate-spin" />}
+          {t('devices.rebind.asNewAction')}
+        </Button>
+      );
+      break;
     case 'asNewOffered':
       lines = (
         <>
@@ -210,6 +239,7 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
   // or was taken over elsewhere). A separate question: clear this computer only, touching nothing at
   // avibe.bot, then bind as a new computer. Offered at the computer only, as binding again is.
   if (dialog.kind === 'asNewLocal') {
+    // ui/design: remote-access/avault-recovery/connection-damaged-confirm, connection-damaged-confirm-health
     return (
       <Dialog open onOpenChange={(open) => { if (!busy) close(open); }}>
         <DialogContent
@@ -220,12 +250,18 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
         >
           <DialogHeader>
             <DialogTitle className="text-balance">{t('devices.rebind.asNewLocal.title')}</DialogTitle>
-            <DialogDescription><KeptTail text={t('devices.rebind.asNew.refusedLead')} /></DialogDescription>
+            <DialogDescription>
+              <KeptTail text={t(dialog.damaged ? 'devices.rebind.asNew.damagedLead' : 'devices.rebind.asNew.refusedLead')} />
+            </DialogDescription>
           </DialogHeader>
-          <UnbindConsequences healthConnected={dialog.healthConnected} hasOpenMailbox={dialog.hasOpenMailbox} />
+          <UnbindConsequences
+            healthConnected={dialog.healthConnected}
+            hasOpenMailbox={dialog.hasOpenMailbox}
+            lostHealthText={dialog.damaged ? t('devices.unbind.lostHealthDamaged') : undefined}
+          />
           <p className="text-[13px] font-medium leading-relaxed text-foreground"><KeptTail fill text={t('devices.rebind.asNewLocal.untouched')} /></p>
           <p className="rounded-lg bg-field/60 px-3.5 py-2.5 text-[12px] leading-relaxed text-muted">
-            <KeptTail fill text={t('devices.rebind.asNewLocal.next')} />
+            <KeptTail fill text={t(dialog.damaged && dialog.organization ? 'devices.rebind.asNewLocal.nextOrganization' : 'devices.rebind.asNewLocal.next')} />
           </p>
           <DialogFooter>
             <Button variant="ghost" disabled={busy} onClick={actions.onRebindClose}>{t('common.cancel')}</Button>
@@ -236,6 +272,24 @@ export function RebindDialogs({ dialog, state, host, busy, actions }: {
     );
   }
   if (dialog.kind === 'resetDone') {
+    if (dialog.organization) {
+      return (
+        <Dialog open onOpenChange={close}>
+          <DialogContent className="max-w-lg" closeLabel={t('common.close')}>
+            <DialogHeader>
+              <DialogTitle className="text-balance">{t('devices.rebind.resetDoneTitle')}</DialogTitle>
+              <DialogDescription><KeptTail text={t('devices.rebind.resetDone')} /></DialogDescription>
+            </DialogHeader>
+            <p className="rounded-lg bg-field px-4 py-3 text-[12px] leading-relaxed text-muted">
+              <KeptTail fill text={t('devices.rebind.resetDoneOrganization')} />
+            </p>
+            <DialogFooter>
+              <Button variant="default" onClick={actions.onRebindClose}>{t('common.close')}</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      );
+    }
     const old = dialog.oldHost ?? t('devices.rebind.oldName');
     return (
       <Dialog open onOpenChange={close}>

@@ -184,14 +184,29 @@ function renderContacts({
       })),
   );
   const refreshBotsMock = vi.fn(async () => undefined);
+  const eventListeners: WorkbenchEventHandlers[] = [];
   const connectWorkbenchEvents = vi.fn((handlers: WorkbenchEventHandlers) => {
-    onConnectEvents?.(handlers);
-    return () => undefined;
+    eventListeners.push(handlers);
+    // Fan out events to every subscriber (ContactsPage + usePartnerTopics) through one proxy.
+    onConnectEvents?.({
+      onConnected: () => { for (const h of [...eventListeners]) h.onConnected?.(); },
+      onBotsChanged: (d) => { for (const h of [...eventListeners]) h.onBotsChanged?.(d); },
+      onSessionStatus: (d) => { for (const h of [...eventListeners]) h.onSessionStatus?.(d); },
+      onSessionActivity: (d) => { for (const h of [...eventListeners]) h.onSessionActivity?.(d); },
+      onTurnEnd: (d) => { for (const h of [...eventListeners]) h.onTurnEnd?.(d); },
+      onDefinitionsUpdated: () => { for (const h of [...eventListeners]) h.onDefinitionsUpdated?.(); },
+      onRunsUpdated: () => { for (const h of [...eventListeners]) h.onRunsUpdated?.(); },
+    });
+    return () => {
+      const idx = eventListeners.indexOf(handlers);
+      if (idx >= 0) eventListeners.splice(idx, 1);
+    };
   });
 
   const api = {
     getBotCard: getBotCardMock,
     getHarnessWaitsCounts: getHarnessWaitsCountsMock,
+    readPartnerTopicsPage: vi.fn(async () => ({ rows: [], next: null })),
     connectWorkbenchEvents,
   } as unknown as ApiContextType;
 
@@ -333,6 +348,110 @@ describe('ContactsPage', () => {
     expect(getBotCardMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('complementary')).toBeNull();
     expect(screen.queryByRole('link', { name: '打开对话' })).toBeNull();
+  });
+
+  it('lists what a partner has in hand, opens a row and all of them in place, and closes them with the card', () => {
+    const now = Date.now();
+    const i18n = createI18n('zh');
+    const t = i18n.t.bind(i18n);
+    const card = (handle: string) => {
+      const matters = ['一', '二', '三', '四', '五', '六'].map((n, index) => ({
+        name: `第${n}件`, line: index ? `${n}在等` : '', set_at: new Date(now - (index + 1) * 60_000).toISOString(),
+      }));
+      const model = resolvePartnerCardModel({
+        partner: { ...RELEASE_BOT, handle, line: matters.map((matter) => matter.name).join(' · '), matters },
+        card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t, now,
+      });
+      return <I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} /></MemoryRouter></I18nextProvider>;
+    };
+    const { rerender, container } = render(card('release'));
+    const section = screen.getByRole('heading', { name: '现在在做' }).closest('section')!;
+    const names = (): (string | null)[] => [...container.querySelectorAll('[data-partner-matter]')].map((row) => row.textContent);
+    expect(names()).toEqual(['第一件1 分钟前', '第二件二在等2 分钟前', '第三件三在等3 分钟前', '第四件四在等4 分钟前', '第五件五在等5 分钟前']);
+    expect(within(section).queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/它自己写的/)).toBeNull();
+    // A line is longer than a phone is wide: the row opens. Without a line there is nothing to open.
+    const second = within(section).getByRole('button', { name: /第二件/ });
+    expect(within(section).queryByRole('button', { name: /第一件/ })).toBeNull();
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+    expect(within(second).getByText('二在等').className).toContain('truncate');
+    fireEvent.click(second);
+    expect(second.getAttribute('aria-expanded')).toBe('true');
+    expect(within(second).getByText('二在等').className).not.toContain('truncate');
+    fireEvent.click(second);
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(within(section).getByRole('button', { name: '全部 6 件' }));
+    expect(within(section).getAllByRole('listitem')).toHaveLength(6);
+    // The button is gone, and with it the focus: it goes on at the first row that is new.
+    expect(document.activeElement).toBe(within(section).getAllByRole('listitem')[5]);
+    expect(screen.queryByRole('button', { name: '全部 6 件' })).toBeNull();
+    rerender(card('cso'));
+    expect(names()).toHaveLength(5);
+  });
+
+  it('keeps a row open, and the focus in it, while another matter with new words passes it', () => {
+    const i18n = createI18n('zh');
+    const now = Date.now();
+    const card = (...matters: [string, string][]) => {
+      const model = resolvePartnerCardModel({
+        partner: { ...RELEASE_BOT, matters: matters.map(([name, line], n) => ({ name, line, set_at: new Date(now - n * 60_000).toISOString() })) },
+        card: null, canEditSettings: true, canReadWaits: true, canReadRunning: true, t: i18n.t.bind(i18n), now,
+      });
+      return <I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} /></MemoryRouter></I18nextProvider>;
+    };
+    const { rerender } = render(card(['报价', '等回话'], ['发版', '在签名'], ['发版', '另一件同名的']));
+    const row = screen.getByRole('button', { name: /报价/ });
+    row.focus();
+    fireEvent.click(row);
+    rerender(card(['发版', '签好了'], ['报价', '等回话'], ['发版', '另一件同名的']));
+    expect(screen.getByRole('button', { name: /报价/ })).toBe(row);
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(row);
+    expect(screen.getAllByRole('button', { name: /发版/ })).toHaveLength(2);
+  });
+
+  it('says for whom it waits above its Tasks and Watches, and leads to the message he has to answer', () => {
+    const i18n = createI18n('zh');
+    const go = vi.fn();
+    const model = resolvePartnerCardModel({
+      partner: RELEASE_BOT,
+      card: {
+        handle: 'release', session_id: 'ses_release', waits: [], wait_count: 0,
+        next: [
+          { name: '最后一句', message: '他选了就写进去', answer: { session_id: 'top_1', message_id: 'msg_1' } },
+          { name: '签好就传', message: '传完核对大小', of: '签名', who: { handle: 'main', display_name: '' } },
+          { name: '看读数', message: 'x', of: '一周的数', who: { title: '' } },
+        ],
+      },
+      canEditSettings: true, canReadWaits: true, canReadRunning: true, t: i18n.t.bind(i18n), now: Date.now(),
+    });
+    render(<I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={model} onNavigate={go} /></MemoryRouter></I18nextProvider>);
+    const section = screen.getByRole('heading', { name: '在等什么' }).closest('section')!;
+    const rows = within(section).getAllByRole('button');
+    expect(rows.map((row) => row.textContent)).toEqual([
+      '最后一句等你回话', `签好就传等${i18n.t('bots.mainDefaultName')}的「签名」`, `看读数等${i18n.t('workbench.untitledSession')}的「一周的数」`,
+    ]);
+    expect(within(section).queryByText('传完核对大小')).toBeNull();
+    fireEvent.click(rows[1]);
+    expect(within(section).getByText('传完核对大小')).toBeTruthy();
+    expect(within(section).queryByRole('link')).toBeNull();
+    fireEvent.click(rows[0]);
+    fireEvent.click(within(section).getByRole('link', { name: '去看那条消息' }));
+    expect(go).toHaveBeenCalledWith('/chat/top_1?msg=msg_1');
+  });
+
+  it('shows nobody else what it waits for, and no empty section', () => {
+    const i18n = createI18n('zh');
+    const card = { handle: 'release', session_id: 'ses_release', waits: [], wait_count: 0, next: [{ name: 'a', message: 'b', of: 'c', who: {} }] };
+    const model = (canReadWaits: boolean, next = card.next) => resolvePartnerCardModel({
+      partner: RELEASE_BOT, card: { ...card, next }, canEditSettings: true, canReadWaits, canReadRunning: true, t: i18n.t.bind(i18n), now: Date.now(),
+    });
+    for (const each of [model(false), model(true, [])]) {
+      const { unmount } = render(<I18nextProvider i18n={i18n}><MemoryRouter><PartnerCardView model={each} /></MemoryRouter></I18nextProvider>);
+      expect(screen.queryByRole('heading', { name: '在等什么' })).toBeNull();
+      unmount();
+    }
   });
 
   it('renders desktop two-column layout with partner lines, plain-text status, exact links, and standalone running sessions row', async () => {

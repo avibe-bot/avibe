@@ -67,6 +67,7 @@ vi.mock('../voice/useHoldToTalk', async (importOriginal) => ({
     return {
       phase: 'idle' as Phase,
       over: 'home',
+      retarget: vi.fn(),
       settleFor: null,
       interruptReason: null,
       text: '',
@@ -417,6 +418,8 @@ describe('what the composer shows', () => {
     rerender(view());
     fireEvent.click(screen.getByRole('button', { name: en.voice.retry }));
     expect(hookMock.retry).toHaveBeenCalledTimes(1);
+    // It lies over the box's own controls, and like them a finger resting on it selects nothing.
+    expect(screen.getByRole('button', { name: en.voice.send }).closest('.select-none')).not.toBeNull();
     fireEvent.click(screen.getByRole('button', { name: en.voice.send }));
     expect(hookMock.sendLocked).toHaveBeenCalledTimes(1);
   });
@@ -548,21 +551,95 @@ describe('one send at a time', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it('refuses a spoken send while another send is on its way', async () => {
+  it('refuses a spoken send while another send carrying staged files is on its way', async () => {
     let release!: (value: boolean) => void;
     const onSend = vi.fn(() => new Promise<boolean>((resolve) => { release = resolve; }));
-    renderComposer({ onSend });
+    const { container } = renderComposer({ onSend, stageMedia: true, sessionId: undefined });
     await asrAvailable();
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:staged');
+    globalThis.URL.revokeObjectURL = vi.fn();
+    fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, {
+      target: { files: [new File(['png'], 'staged.png', { type: 'image/png' })] },
+    });
+    await screen.findByText('staged.png');
     let first!: Promise<boolean>;
     act(() => {
       first = hookMock.options!.send('First', VOICE_MESSAGE_METADATA);
     });
+    expect(hookMock.options!.canHold?.('touch')).toBe(false);
     await expect(hookMock.options!.send('Second', VOICE_MESSAGE_METADATA)).resolves.toBe(false);
     await act(async () => {
       release(true);
       await first;
     });
     expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows a follow-up plain voice hold while blocking typed submits and snapshotting attachments via prepareSend', async () => {
+    let releaseFirst!: (value: boolean) => void;
+    let releaseSecond!: (value: boolean) => void;
+    const onSend = vi.fn()
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { releaseFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { releaseSecond = resolve; }));
+    const { container } = renderComposer({ onSend, stageMedia: true, sessionId: undefined });
+    await asrAvailable();
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:later');
+    globalThis.URL.revokeObjectURL = vi.fn();
+
+    let first!: Promise<boolean>;
+    act(() => {
+      first = hookMock.options!.send('First', VOICE_MESSAGE_METADATA);
+    });
+    expect(hookMock.options!.canHold?.('touch')).toBe(true);
+
+    // Typed Enter/Send must wait while voice sends are in flight so typed input never jumps ahead.
+    fireEvent.change(textarea(), { target: { value: 'Typed three' } });
+    expect(screen.getByRole('button', { name: en.chat.compose.send })).toHaveProperty('disabled', true);
+    fireEvent.keyDown(textarea(), { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledTimes(1);
+
+    // Take 2 snapshots its empty attachments at prepareSend time; a file staged afterward must NOT
+    // leave with take 2.
+    const preparedSecond = hookMock.options!.prepareSend!();
+    const sendSecond = typeof preparedSecond === 'function' ? preparedSecond : preparedSecond.send;
+    fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, {
+      target: { files: [new File(['png'], 'later.png', { type: 'image/png' })] },
+    });
+    await screen.findByText('later.png');
+
+    let second!: Promise<boolean>;
+    act(() => {
+      second = sendSecond('Second', VOICE_MESSAGE_METADATA);
+    });
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(onSend.mock.calls[1][1]).toEqual([]);
+
+    await act(async () => {
+      releaseFirst(true);
+      await expect(first).resolves.toBe(true);
+      releaseSecond(true);
+      await expect(second).resolves.toBe(true);
+    });
+    // later.png stays staged for the next send and typed Submit re-enables once voice sends settle.
+    expect(screen.getByText('later.png')).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.chat.compose.send })).toHaveProperty('disabled', false);
+  });
+
+  it('calls the newest onSend prop when a queued voice send dispatches after pending-topic adoption', async () => {
+    const staleSend = vi.fn(async () => false);
+    const adoptedSend = vi.fn(async () => true);
+    const { rerender } = renderComposer({ onSend: staleSend, stageMedia: true, sessionId: undefined });
+    await asrAvailable();
+
+    const prepared = hookMock.options!.prepareSend!();
+    const sendQueued = typeof prepared === 'function' ? prepared : prepared.send;
+    rerender(view({ onSend: adoptedSend, stageMedia: false, sessionId: 'ses_adopted' }));
+
+    await act(async () => {
+      await expect(sendQueued('Second take', VOICE_MESSAGE_METADATA)).resolves.toBe(true);
+    });
+    expect(staleSend).not.toHaveBeenCalled();
+    expect(adoptedSend).toHaveBeenCalledExactlyOnceWith('Second take', [], undefined, VOICE_MESSAGE_METADATA);
   });
 });
 
@@ -595,6 +672,16 @@ describe('the system’s touch gestures', () => {
     hookMock.state = { phase: 'pressing', progress: 0.3 };
     rerender(view());
     expect(document.querySelector('.bg-mint\\/10')).not.toBeNull();
+  });
+
+  it('suppresses touchstart on a follow-up hold started while an earlier voice send settles in the background', async () => {
+    const { rerender } = renderComposer();
+    await asrAvailable();
+    hookMock.state = { phase: 'settling', settleFor: 'send', acceptsPress: true };
+    rerender(view());
+    fireEvent.pointerDown(textarea(), { button: 0, pointerType: 'touch' });
+    expect(touchStart(textarea()).defaultPrevented).toBe(true);
+    expect(box().style.touchAction).toBe('none');
   });
 
   it('leaves a touch the hold refused to the system', async () => {

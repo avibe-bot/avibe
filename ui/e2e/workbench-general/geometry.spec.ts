@@ -268,7 +268,7 @@ test.describe('workbench home geometry', () => {
       // Record failures too; a generic empty API response is not guard proof.
       const inheritedReads = new Set([
         '/api/session', '/api/config', '/api/csrf-token', '/api/projects',
-        '/api/workbench/projects-bootstrap', '/api/sessions', '/api/agents',
+        '/api/workbench/projects-bootstrap', '/api/topic-list', '/api/topic-list/page', '/api/sessions', '/api/agents',
         '/api/inbox', '/api/notifications/preferences', '/api/version', '/api/events',
         // The sidebar's Bots strip reads the Owner's Bots and each Bot Session's
         // running state (docs/plans/bots.md D5); the fixture's one Bot is the main Bot.
@@ -447,8 +447,8 @@ test.describe('phone tab bar under the Apps drawer', () => {
     const nav = page.locator(MOBILE_NAV);
     await nav.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.getByRole('dialog', { name: 'Apps' }).locator('.motion-sheet')).toBeVisible();
-    await nav.getByRole('button', { name: 'New chat', exact: true }).click();
-    const sheet = page.getByRole('dialog', { name: 'New session' });
+    await nav.getByRole('button', { name: 'New topic', exact: true }).click();
+    const sheet = page.getByRole('dialog', { name: 'Who with?' });
     await expect(sheet).toBeVisible();
     await sheet.evaluate((node) => Promise.all(node.getAnimations().map((animation) => animation.finished)));
     // Still mounted under the sheet (the sheet hides the page from assistive tech, so by selector).
@@ -752,7 +752,7 @@ test.describe('settings overlay geometry', () => {
 });
 
 test.describe('page background family', () => {
-  test('draws the home flat and leaves the console wash on its siblings', async ({ page }) => {
+  test('draws the home flat and leaves the console wash on its siblings without fixed attachment', async ({ page }) => {
     await serveProduct(page);
     await page.setViewportSize(DESKTOP);
 
@@ -760,12 +760,28 @@ test.describe('page background family', () => {
     await open(page, '/');
     await expect(page.locator(SIDEBAR)).toBeVisible();
     expect(await page.locator(SHELL_SCROLL).evaluate((n) => getComputedStyle(n).backgroundImage)).toBe('none');
+    await expect(page.locator('[data-app-shell-glow]')).toHaveCount(0);
 
-    // …and the rest of the console family keeps the aurora it already had, which
-    // is the half of this decision a capture of the home alone cannot show.
+    // …and the rest of the console family keeps the aurora it already had on a
+    // dedicated fixed viewport backdrop behind `<main>`, free of
+    // `background-attachment: fixed` on the scrolling `<main>`.
     await open(page, '/agents');
-    expect(await page.locator(SHELL_SCROLL).evaluate((n) => getComputedStyle(n).backgroundImage))
-      .toContain('radial-gradient');
+    expect(await page.locator(SHELL_SCROLL).evaluate((n) => getComputedStyle(n).backgroundImage)).toBe('none');
+    const glow = page.locator('[data-app-shell-glow="console"]');
+    await expect(glow).toBeVisible();
+    const glowStyle = await glow.evaluate((n) => {
+      const s = getComputedStyle(n);
+      return {
+        backgroundImage: s.backgroundImage,
+        backgroundAttachment: s.backgroundAttachment,
+        position: s.position,
+        pointerEvents: s.pointerEvents,
+      };
+    });
+    expect(glowStyle.backgroundImage).toContain('radial-gradient');
+    expect(glowStyle.backgroundAttachment).not.toContain('fixed');
+    expect(glowStyle.position).toBe('fixed');
+    expect(glowStyle.pointerEvents).toBe('none');
   });
 });
 

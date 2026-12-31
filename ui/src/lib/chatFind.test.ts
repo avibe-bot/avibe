@@ -371,3 +371,18 @@ describe('rehypeFindHighlights', () => {
     ]);
   });
 });
+
+describe('buildLocalFindMatches with plain-text fallback', () => {
+  it('counts matches directly in plain text for very large or deeply nested messages', () => {
+    const messages = [
+      makeMsg('large-table', `${'|a'.repeat(1_000)}|\n${'|-'.repeat(1_000)}|\n${'|\n'.repeat(2_000)}needle`),
+      makeMsg('deep-quotes', `${'>'.repeat(32_000)} needle and needle`),
+      makeMsg('deep-lists', `${'- '.repeat(16_000)}needle`),
+    ];
+    expect(buildLocalFindMatches(messages, 'needle', false)).toEqual([
+      { message_id: 'large-table', count: 1 },
+      { message_id: 'deep-quotes', count: 2 },
+      { message_id: 'deep-lists', count: 1 },
+    ]);
+  });
+});

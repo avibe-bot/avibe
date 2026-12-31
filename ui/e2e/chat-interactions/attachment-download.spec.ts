@@ -89,6 +89,9 @@ async function serveRoutedChats(page: Page) {
     background_activities: [], pending_activity_output_count: 0, connection: 'connected',
   };
   await page.route('**/api/workbench/projects-bootstrap**', (route) => route.fulfill({ json: { projects: [], sessions: {} } }));
+  await page.route('**/api/topic-list**', (route) => route.fulfill({
+    json: { projects: [], root: { rows: [], total: 0, next: null, unread: 0 }, open: {}, unread_projects: {} },
+  }));
   await page.route('**/api/projects**', (route) => route.fulfill({ json: { projects: [], sessions: {} } }));
   await page.route('**/api/inbox?**', (route) => route.fulfill({ json: { sessions: [], unread: {} } }));
   await page.route('**/api/sessions/*/turn-state', (route) => route.fulfill({ json: turnState }));

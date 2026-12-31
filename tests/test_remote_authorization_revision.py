@@ -348,6 +348,7 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
     assert _session_set_cookie(response) is None
     if state == "current":
         assert body.pop("topic_list") is True
+        assert body.pop("letters") is True
         assert body.pop("revise_latest") is True
         assert body.pop("event_stream_transport") == "websocket-sse-v1"
         assert body.pop("instance_id") == "inst_123"
@@ -362,6 +363,7 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
     ).get_json() == {"remote": True, "authenticated": False}
     local = app.test_client().get("/api/session", base_url="http://localhost").get_json()
     assert local.pop("topic_list") is True
+    assert local.pop("letters") is True
     assert local.pop("revise_latest") is True
     assert local.pop("event_stream_transport") == "websocket-sse-v1"
     assert set(local) == {"remote", "instance_kind", "instance_role", "capabilities", "author_id"}
@@ -379,6 +381,7 @@ def test_validated_remote_payload_projects_paired_instance_kind(tmp_path):
         },
         {
             "id": "authorization-1",
+            "email": "personal@example.com",
             "claims": {**_organization_claims(config), "vibe_instance_kind": "personal"},
         },
     )
@@ -441,6 +444,7 @@ def test_partial_pairing_cannot_restore_cached_personal_authorization(tmp_path):
         },
         {
             "id": "authorization-1",
+            "email": "personal@example.com",
             "claims": {**_organization_claims(config), "vibe_instance_kind": "organization"},
         },
     )
@@ -1655,14 +1659,9 @@ def test_browser_logout_invalidates_http_sse_and_websocket(monkeypatch, tmp_path
     if boundary == 'logout':
         assert remote_access.revoke_browser_session(identity) is True
     elif boundary == 'retire-binding':
-        # A valid pre-registry cookie and an already accepted stream. Simulate
-        # the interval after predecessor retirement but before config publication.
+        # Simulate the interval after predecessor retirement but before config publication.
         from storage import device_registry
-        from storage.db import get_cached_sqlite_engine
-        from storage.models import remote_device_sessions
-        with get_cached_sqlite_engine().begin() as conn:
-            conn.execute(remote_device_sessions.delete().where(remote_device_sessions.c.session_id == identity['browser_session_id']))
-        assert remote_access.session_identity_is_current(identity)
+
         device_registry.retire_binding(remote_access.device_binding(config), now=int(time.time()))
     else:
         from vibe.binding_admission import reset_intent_path
@@ -1704,39 +1703,23 @@ def test_browser_logout_invalidates_http_sse_and_websocket(monkeypatch, tmp_path
     asyncio.run(exercise())
 
 
-def test_legacy_browser_logout_derives_a_stable_revocation_identity(tmp_path):
+def test_session_cookie_without_browser_session_id_or_reference_is_rejected(tmp_path):
     config = _paired_config(tmp_path)
     cookie = _organization_cookie(config)
-    legacy_payload = remote_access.parse_session_identity(config, cookie)
-    assert legacy_payload is not None
-    legacy_payload.pop("browser_session_id")
-    legacy_cookie = remote_access._encode_session_cookie(
-        config.remote_access.vibe_cloud.session_secret,
-        legacy_payload,
-    )
-    accepted_identity = remote_access.parse_session_identity(config, legacy_cookie)
-    assert accepted_identity is not None
-    assert accepted_identity["browser_session_id"] == remote_access.parse_session_identity(
-        config,
-        legacy_cookie,
-    )["browser_session_id"]
-
-    client = app.test_client()
-    client.set_cookie(
-        remote_access.SESSION_COOKIE_NAME,
-        legacy_cookie,
-        domain="alex.avibe.bot",
-    )
-    response = client.post(
-        "/auth/logout",
-        base_url="https://alex.avibe.bot",
-        json={},
-        headers=csrf_headers(client, "https://alex.avibe.bot"),
-    )
-
-    assert response.status_code == 200
-    assert remote_access.parse_session_identity(config, legacy_cookie) is None
-    assert remote_access.session_identity_is_current(accepted_identity) is False
+    base_payload = remote_access.parse_session_identity(config, cookie)
+    assert base_payload is not None
+    for missing_key in ("browser_session_id", "authorization_ref"):
+        trimmed = dict(base_payload)
+        trimmed.pop(missing_key)
+        trimmed_cookie = remote_access._encode_session_cookie(
+            config.remote_access.vibe_cloud.session_secret,
+            trimmed,
+        )
+        assert remote_access.parse_session_identity(config, trimmed_cookie) is None
+        assert remote_access.parse_session_cookie(config, trimmed_cookie) is None
+        client = app.test_client()
+        client.set_cookie(remote_access.SESSION_COOKIE_NAME, trimmed_cookie, domain="alex.avibe.bot")
+        assert client.get("/api/session", base_url="https://alex.avibe.bot").get_json()["authenticated"] is False
 
 
 @pytest.mark.parametrize(

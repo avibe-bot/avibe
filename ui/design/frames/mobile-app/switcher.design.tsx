@@ -28,15 +28,15 @@ const longEmail = 'alexandra.chen+research-and-product-planning@international.ex
 const instance = (id: string, name: string, host: string, extra: Partial<MobileInstance> = {}): MobileInstance => ({
   id, name, host, url: `https://${host}`, relationship: 'owner', owner_email: null, available: true, ...extra,
 });
-const personal = instance('personal', 'Personal Workbench', 'personal-app.avibe.bot');
-const lab = instance('lab', 'Lab', 'lab-app.avibe.bot');
+const personal = instance('personal', 'Personal Workbench', 'personal-app.avibe.bot', { version: '3.2.15-rc.45' });
+const lab = instance('lab', 'Lab', 'lab-app.avibe.bot', { version: '3.2.15rc39' });
 const team = instance('team', 'Product team', 'team-app.avibe.bot', { relationship: 'shared', owner_email: 'Zhou Min' });
-const weekend = instance('weekend', 'Weekend lab', 'weekend-app.avibe.bot', { available: false });
+const weekend = instance('weekend', 'Weekend lab', 'weekend-app.avibe.bot', { available: false, version: '3.2.14' });
 /** Most recently opened first (recorded per account on this device); offline ones keep their place. */
 const others = [lab, team, weekend];
 const longCurrent = { ...personal, name: 'Personal Workbench for research and product planning' };
 const longOthers = [
-  { ...team, name: 'Product research team workspace (shared)', owner_email: 'Alexandra Chen · Product Research' },
+  { ...team, name: 'Product research team workspace (shared)', owner_email: 'Alexandra Chen · Product Research', version: '3.2.15rc42' },
   { ...weekend, name: 'Weekend lab on the old Mac mini in the studio' },
 ];
 /** First use has no recency yet: online first, then by name, as the server lists them. */
@@ -165,6 +165,9 @@ const designFrames = frames([
     </Underneath>
   )),
   ...both('sheet-long', 'A · 长实例名与长邮箱 · 375×667', sheet({ session: session([longCurrent, ...longOthers], personal.id, longEmail) }), { size: SMALL, email: longEmail, status: 'shipped' }),
+  ...both('sheet-versions', 'Instance versions · current, offline shared, no report', sheet({ session: session([
+    longCurrent, { ...longOthers[0], available: false }, { ...weekend, version: undefined }, lab,
+  ]) }), { size: SMALL, status: 'shipped' }),
   ...both('sheet-long-end', 'A · 长文本 · 滚到底：长邮箱在账号行里完整换行 · 375×667', () => (
     <NativeSheet atEnd>{sheetPage({ session: session([longCurrent, ...longOthers], personal.id, longEmail) })}</NativeSheet>
   ), { size: SMALL, email: longEmail, status: 'shipped' }),

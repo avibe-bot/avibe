@@ -14,7 +14,7 @@ from markdown_it import MarkdownIt
 from core.mcp_hub import scope as mcp_scope
 from core import managed_skills, show_git
 from core.managed_skills import ManagedSkill
-from core.prompt_registry import PROMPT_MODULES, prompt_text
+from core.prompt_registry import FAMILY_SECTIONS, PROMPT_MODULES, prompt_text
 from core.prompt_studio_catalog import export_prompt_studio_catalog, render_prompt_context
 from core.system_prompt_injection import build_system_prompt_injection
 from modules.agents.catalog import AGENT_BACKENDS
@@ -186,11 +186,12 @@ def test_evidence_led_principle_is_shared_by_production_export_and_studio(monkey
 
 
 @pytest.mark.parametrize("backend", AGENT_BACKENDS)
-@pytest.mark.parametrize("model,gpt", [
-    ("gpt-5.5", True), ("openai/gpt-5.4-codex", True), ("avibe-0123456789abcdef01234567/o3", True),
-    ("claude-opus-4-7", False), ("anthropic/claude-sonnet-4-6", False), ("gemini-3-pro", False), ("", False),
+@pytest.mark.parametrize("model,section", [
+    ("gpt-5.5", "gpt-reporting-prompt"), ("openai/gpt-5.4-codex", "gpt-reporting-prompt"), ("avibe-0123456789abcdef01234567/o3", "gpt-reporting-prompt"),
+    ("deepseek-v4-flash", "deepseek-news-prompt"), ("deepseek/deepseek-chat", "deepseek-news-prompt"), ("avibe-0123456789abcdef01234567/deepseek-v4-pro", "deepseek-news-prompt"),
+    ("claude-opus-4-7", None), ("anthropic/claude-sonnet-4-6", None), ("gemini-3-pro", None), ("kimi-k3", None), ("", None),
 ])
-def test_gpt_reporting_follows_the_principles_only_for_gpt_models(monkeypatch, backend, model, gpt):
+def test_a_section_of_one_family_follows_the_principles_for_its_models_alone(monkeypatch, backend, model, section):
     _environment(monkeypatch)
     request = _inputs(backend)
     request["options"]["model"] = model
@@ -204,13 +205,12 @@ def test_gpt_reporting_follows_the_principles_only_for_gpt_models(monkeypatch, b
     assert result["text"] == production
 
     ids = [block["id"] for block in result["blocks"]]
-    guidance = prompt_text("gpt-reporting-prompt")
-    assert production.count(guidance) == int(gpt)
-    assert ("gpt-reporting-prompt" in ids) is gpt
-    if gpt:
-        assert ids[ids.index("agent-working-principles") + 1] == "gpt-reporting-prompt"
+    assert set(FAMILY_SECTIONS.values()) & set(ids) == ({section} if section else set())
+    guidance = prompt_text(section) if section else ""
+    if section:
+        assert production.count(guidance) == 1 and ids[ids.index("agent-working-principles") + 1] == section
     without = dict(request, options={key: value for key, value in request["options"].items() if key != "model"})
-    assert result["text"].replace(guidance, "") == render_prompt_context(without)["text"]
+    assert (result["text"].replace(guidance, "") if section else result["text"]) == render_prompt_context(without)["text"]
 
 
 def test_runtime_snapshot_has_only_tags_and_verbatim_content():
@@ -295,8 +295,8 @@ def test_exported_sources_cover_all_rendered_branches(monkeypatch):
     ):
         _environment(monkeypatch, history, skill_mode)
         request = _inputs(backend, history, skill_mode)
-        if backend == "codex":
-            request["options"]["model"] = "gpt-5.5"
+        if family := {"codex": "gpt-5.5", "opencode": "deepseek-v4-flash"}.get(backend):  # One of each that has a section of its own.
+            request["options"]["model"] = family
         result = render_prompt_context(request)
         visited.update(block["id"] for block in result["blocks"])
     assert visited == {module.id for module in PROMPT_MODULES}

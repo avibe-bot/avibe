@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from typing import Iterable, Mapping
 
-from sqlalchemy import and_, case, func, literal, or_, select
-from storage.agent_session_rows import SESSION_ID_ALPHABET, is_partner_topic
+from sqlalchemy import and_, case, func, or_, select
+from storage.agent_session_rows import SESSION_ID_ALPHABET, _bot_session_id_column, is_partner_topic
 from sqlalchemy.engine import Connection
 
 CATEGORY_BOT = "bot"
@@ -53,7 +53,7 @@ def current_bot_session_predicate(session_id_column, *, topics=True):
     handle = func.json_extract(agents.c.metadata_json, "$.bot.handle")
     removed_at = func.json_extract(agents.c.metadata_json, "$.bot.removed_at")
     bot_session_ids = (
-        select(literal("ses_") + handle)
+        select(_bot_session_id_column())
         .select_from(agents)
         .where(
             agents.c.archived_at.is_(None),

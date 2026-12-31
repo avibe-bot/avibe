@@ -73,6 +73,7 @@ SERVICE_PHASE_RUNNING = "running"
 #: knows. The service records it just before exiting; whoever started it, and
 #: ``vibe status``, report this sentence instead of "the process exited".
 SERVICE_START_FAILURE_DATABASE_DISK_FULL = "database_disk_full"
+SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE = "native_lease_unsafe"
 SERVICE_START_FAILURE_INTERRUPTED_FIRST_START = "interrupted_first_start"
 #: ``vibe status`` while the service backs up, migrates or validates the database.
 DATABASE_MIGRATING_DETAIL = (
@@ -323,7 +324,27 @@ def space_refusal_detail(refusal: dict, language: str = "en") -> str:
     return t(key, language, need=f"{tenths // 10}.{tenths % 10} GB", path=refusal["path"])
 
 
-def service_start_failure(pid: int | None = None, *, since: float | None = None) -> dict | None:
+def native_lease_unsafe_detail(path: str, language: str = "en") -> str:
+    from vibe.i18n import t
+
+    if os.name == "nt":
+        clean = path.rstrip("\\/")
+        escaped = re.sub(r"['\u2018\u2019\u201a\u201b]", lambda match: match.group(0) * 2, clean)
+        inspect_cmd = f"Get-Item -LiteralPath '{escaped}' -Force"
+        key = "storage.startup.nativeLeaseUnsafeWindows"
+    else:
+        clean = path.rstrip("/")
+        inspect_cmd = f"ls -ld {shlex.quote(clean)}"
+        key = "storage.startup.nativeLeaseUnsafe"
+    return t(key, language, inspect_cmd=inspect_cmd)
+
+
+def service_start_failure(
+    pid: int | None = None,
+    *,
+    since: float | None = None,
+    language: str = "en",
+) -> dict | None:
     """The recorded failure with its user-facing ``detail``.
 
     ``pid`` limits it to that service process; ``since`` to a start made at or
@@ -347,7 +368,20 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
         unchanged = refusal.get("nothing_changed")
         if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
             return None
-        return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
+        return {**record, "detail": space_refusal_detail(refusal, language), "receipt_reason": "runtime_not_ready"}
+    if record.get("code") == SERVICE_START_FAILURE_NATIVE_LEASE_UNSAFE:
+        path = record.get("path")
+        directory = paths.get_state_dir() / "native-takeover"
+        if not isinstance(path, str) or not path.isprintable():
+            return None
+        candidate = Path(path)
+        if candidate != directory and not (candidate.parent == directory and re.fullmatch(r"[a-z0-9_-]+\.lock", candidate.name)):
+            return None
+        return {
+            **record,
+            "detail": native_lease_unsafe_detail(path, language),
+            "receipt_reason": "runtime_not_ready",
+        }
     if record.get("code") == SERVICE_START_FAILURE_INTERRUPTED_FIRST_START:
         path = record.get("path")
         if not isinstance(path, str) or not path:
@@ -611,12 +645,30 @@ def _open_service_instance_lock():
         holder_pid = _lock_file_pid(lock_file)
         lock_file.close()
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
+    if not _last_service_read_moved_credentials(lock_file):
+        from vibe.system_secrets import begin_move_wait_anew
+
+        begin_move_wait_anew()
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
     _write_runtime_pid(paths.get_runtime_pid_path(), os.getpid())
     lock_file.lease_lost = threading.Event()
     threading.Thread(target=_monitor_service_lock, args=(lock_file,), name='service-lock', daemon=True).start()
     paths.pin_service_home(lock_path.parent.parent)
     return lock_file
+
+
+# Said of a home by the last version that ran in it, in the lock's record and after a clean stop in its place. An older
+# version overwrites it with its own record and leaves an empty file.
+_READS_MOVED_CREDENTIALS = {"reads_moved_remote_access": True}
+
+
+def _last_service_read_moved_credentials(lock_file) -> bool:
+    try:
+        lock_file.seek(0)
+        record = json.loads(lock_file.read() or "{}")
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and record.get("reads_moved_remote_access") is True
 
 
 def _write_service_instance_lock_record(lock_file, phase: str) -> None:
@@ -635,6 +687,7 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
                 "avibe_version": __version__,
                 "phase": phase,
                 "command": get_process_command(os.getpid()),
+                **_READS_MOVED_CREDENTIALS,
             },
             indent=2,
         )
@@ -765,6 +818,11 @@ def service_instance_running(pid: int) -> bool:
 
 def database_migration_in_progress(db_path: Path | None = None) -> bool:
     """Nonblocking UI admission, including migrations without a service owner."""
+    return database_migration_observation(db_path) is not False
+
+
+def database_migration_observation(db_path: Path | None = None) -> bool | None:
+    """Unknown blocks SQLite admission but is not evidence of a phase change."""
     from storage.lock import migration_lock_busy, migration_lock_state
 
     try:
@@ -780,13 +838,13 @@ def database_migration_in_progress(db_path: Path | None = None) -> bool:
                 return True
         state = migration_lock_state(target)
         if state != 'held':
-            return state == 'unknown'
+            return None if state == 'unknown' else False
         # A running service excludes upgrades and offline restores, but its
         # backup pruning and expiry also take this lock.
         holder = resolve_service_owner_pid(include_starting=False)
         return holder is None or not service_instance_running(holder)
     except OSError:
-        return True  # An unreadable lock is not permission to enter SQLite.
+        return None  # An unreadable lock is not permission to enter SQLite.
 
 
 def mark_service_instance_started() -> None:
@@ -1015,9 +1073,10 @@ def release_service_instance_lock(*, verify_owner: bool = False) -> None:
         try:
             lock_file.seek(0)
             lock_file.truncate()
+            lock_file.write(json.dumps(_READS_MOVED_CREDENTIALS))
             lock_file.flush()
         except OSError:
-            logger.debug("Failed to truncate service instance lock", exc_info=True)
+            logger.debug("Failed to clear service instance lock", exc_info=True)
         _unlock_file(lock_file)
     finally:
         paths.pin_service_home(None)
@@ -2324,10 +2383,10 @@ def _pid_stamp(stat: os.stat_result) -> list[int]:
     return [stat.st_ino, stat.st_mtime_ns]
 
 
-def _pid_record_lock(path: Path):
+def _pid_record_lock(path: Path, *, timeout_seconds: float | None = 30.0):
     from storage.lock import MigrationFileLock
 
-    return MigrationFileLock(path.with_suffix(".pid.lock"))
+    return MigrationFileLock(path.with_suffix(".pid.lock"), timeout_seconds=timeout_seconds)
 
 
 def _write_runtime_pid(path: Path, pid: int) -> None:
@@ -2357,12 +2416,12 @@ class _RuntimePidRecord:
     start_token: str | None
 
     @classmethod
-    def read(cls, path: Path) -> "_RuntimePidRecord | None":
+    def read(cls, path: Path, *, timeout_seconds: float | None = 30.0) -> "_RuntimePidRecord | None":
         # No record is a valid snapshot; avoid creating a directory just to
         # establish absence. Otherwise take the same gate as both writers.
         if not path.exists():
             return None
-        with _pid_record_lock(path):
+        with _pid_record_lock(path, timeout_seconds=timeout_seconds):
             return cls._read_locked(path)
 
     @classmethod
@@ -2399,6 +2458,33 @@ class _RuntimePidRecord:
                     self.path.unlink(missing_ok=True)
             except FileNotFoundError:
                 pass
+
+
+def recorded_ui_matches(pid: int, *, timeout_seconds: float = 0.5) -> bool:
+    """Whether ``pid`` is the UI process currently recorded for this home, by its start token.
+
+    The kernel-resolved peer PID must equal the recorded PID and the live process
+    must carry the recorded start token. A released numeric-only record, a numeric
+    file rewritten without its identity, a malformed identity or an unreadable
+    token never matches; neither argv nor ancestry is consulted. The record lock is
+    bounded: a busy lock raises ``TimeoutError`` (temporarily unavailable), never a
+    match. This reads same-user files, so it protects against ordinary local
+    callers, not against a process that rewrites this user's runtime records.
+    """
+
+    if type(pid) is not int or pid <= 0:
+        return False
+    from storage.lock import MigrationLockTimeout
+
+    try:
+        record = _RuntimePidRecord.read(paths.get_runtime_ui_pid_path(), timeout_seconds=timeout_seconds)
+    except MigrationLockTimeout:
+        raise
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
+    if record is None or record.pid != pid or not isinstance(record.start_token, str):
+        return False
+    return process_start_token(pid) == record.start_token
 
 
 def _verified_service_stop_lock(pid: int) -> bool:
@@ -2640,17 +2726,34 @@ def _stop_runtime_pid(
         stopped = True  # The intended execution is already gone.
     except (psutil.Error, OSError):
         stopped = False  # Unverifiable is not stale: keep the record for retry.
+    if not stopped and os.name == "nt" and role in {"service-owner", "service-extra"}:
+        # After restart both the venv launcher and its child can be selected.
+        # Stopping one can end the other during home verification or before
+        # stop_pid's liveness check. Observe exit only; never retry a signal.
+        try:
+            psutil.Process(pid).wait(timeout=min(timeout, 0.5))
+            stopped = True
+        except psutil.NoSuchProcess:
+            stopped = True
+        except (psutil.Error, OSError):
+            return False  # Still alive or unverifiable: keep the record.
     if stopped and record:
         record.forget()
     return stopped
 
 
+def _read_positive_pid(pid_path: Path) -> int:
+    pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
+    if pid <= 0:
+        raise ValueError("Invalid pid")
+    return pid
+
+
 def _read_pid_file(pid_path: Path) -> int | None:
     try:
-        pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
+        return _read_positive_pid(pid_path)
     except (OSError, ValueError):
         return None
-    return pid if pid > 0 else None
 
 
 def service_lock_held_by(pid: int) -> bool:
@@ -2946,7 +3049,7 @@ def _starting_record_outlived_its_start(status: dict) -> bool:
     return time.time() - written_at > SERVICE_SLOW_START_TIMEOUT_SECONDS
 
 
-def render_status(*, detect_extra_processes: bool = True):
+def render_status(*, detect_extra_processes: bool = True, language: str = "en"):
     status = read_status()
     resolved = resolve_service_state(detect_extra_processes=detect_extra_processes)
     owner_pid = resolved.owner_pid
@@ -2964,7 +3067,7 @@ def render_status(*, detect_extra_processes: bool = True):
         status["state"] = resolved.state
         status["detail"] = resolved.detail
         status["service_pid"] = resolved.service_pid
-    failure = service_start_failure() if not running else None
+    failure = service_start_failure(language=language) if not running else None
     if failure is not None:
         # The last start ended for a reason the service recorded; nothing has
         # started since (a start that did clears the record).
@@ -3812,7 +3915,7 @@ def wait_for_desktop_startup_ready(
                     ready = await asyncio.wait_for(
                         observe(client), min(DESKTOP_READY_PROBE_TIMEOUT_SECONDS, remaining),
                     )
-                except (httpx.HTTPError, TimeoutError, OSError):
+                except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError, OSError):
                     ready = False
                 if ready and time.monotonic() < deadline:
                     if owner_pid is not None or service_instance_started(current_pid):
@@ -3904,18 +4007,27 @@ def ui_pid_file_points_to_running_ui(pid_path: Path | None = None) -> bool:
     return bool(pid and pid_alive(pid) and _pid_matches_ui_server(pid))
 
 
-def recorded_ui_is_gone(pid_path: Path | None = None) -> bool:
+def recorded_ui_is_gone(pid_path: Path | None = None, *, require_readable: bool = False) -> bool:
     """Whether no UI runs under the recorded pid, as far as can be known.
 
     Gone means no record, a dead pid, or a pid now running another program. A
     live pid whose command cannot be read is not gone: it may be the UI, and one
-    started beside it would only die on its port.
+    started beside it would only die on its port. Handover with survivors
+    also requires a readable record if one exists.
     """
 
-    pid = _read_pid_file(pid_path or paths.get_runtime_ui_pid_path())
-    if not pid or not pid_alive(pid):
+    try:
+        pid = _read_positive_pid(pid_path or paths.get_runtime_ui_pid_path())
+    except FileNotFoundError:
         return True
-    command = get_process_command(pid)
+    except (OSError, ValueError):
+        return not require_readable
+    try:
+        if not pid_alive(pid):
+            return True
+        command = get_process_command(pid)
+    except OverflowError:
+        return False
     return command is not None and not _is_ui_server_command(command)
 
 
@@ -3926,6 +4038,36 @@ def ui_start_exclusion(*, timeout_seconds: float | None = None):
 
     with MigrationFileLock(paths.get_runtime_dir() / "ui-start.lock", timeout_seconds=timeout_seconds):
         yield
+
+
+def _recorded_ui_redirector(pid: int | None) -> bool:
+    """A Windows updater can publish the waiting venv launcher instead of its worker."""
+    if sys.platform != 'win32' or not pid:
+        return False
+    try:
+        worker = psutil.Process()
+        parent = worker.parent()
+        if parent is None or parent.pid != pid:
+            return False
+        # The redirector replaces argv[0] with the base interpreter, forwarding
+        # the UI payload and listener arguments unchanged. A running UI that
+        # spawned another UI is not a redirector, even with the same arguments.
+        argv = parent.cmdline()
+        if not _is_ui_server_argv(argv) or argv[1:] != worker.cmdline()[1:]:
+            return False
+        # Process.exe() can guess argv[0] on denial, which for an ordinary
+        # worker is often the venv path too. Require the actual Windows images.
+        launcher = Path(parent._proc.exe())
+        image = Path(worker._proc.exe())
+        return (
+            launcher.name.lower() in ('python.exe', 'pythonw.exe')
+            and launcher.samefile(sys.executable)
+            and not launcher.samefile(image)
+            and _windows_venv_base(launcher).samefile(image)
+            and recorded_ui_matches(pid)
+        )
+    except (psutil.Error, OSError, ValueError, AttributeError, TypeError):
+        return False
 
 
 def register_ui_start() -> None:
@@ -3942,7 +4084,11 @@ def register_ui_start() -> None:
         # A launcher/reload already published this child under the same gate.
         # A separate direct entry must not steal a live owner's record before
         # it binds: a failed duplicate would otherwise leave that UI unowned.
-        if recorded_pid != current_pid and not recorded_ui_is_gone(pid_path):
+        if (
+            recorded_pid != current_pid
+            and not recorded_ui_is_gone(pid_path)
+            and not _recorded_ui_redirector(recorded_pid)
+        ):
             raise RuntimeError(
                 f"Avibe Web UI is already running or starting (pid={recorded_pid}); refusing duplicate startup"
             )
@@ -5000,6 +5146,45 @@ def _stop_desktop_processes(processes: list[psutil.Process], timeout: float = 5)
     logger.error("Desktop Runtime processes did not exit: %s", [process.pid for process in alive])
 
 
+def _settle_desktop_roles(
+    found: list[_ScannedDesktopProcess], left: list[_ScannedDesktopProcess]
+) -> list[_ScannedDesktopProcess]:
+    """Wait only on survivors, without another machine-wide scan or signal."""
+
+    survivors = {entry.report.pid: entry for entry in left}
+    # Losing access to a command line during shutdown must not turn a known
+    # service or UI into an unknown. The original handle checks pid reuse.
+    for entry in found:
+        if entry.report.role in ("service", "ui") and not _desktop_process_gone(entry.process):
+            survivors[entry.report.pid] = entry
+
+    deadline = time.monotonic() + 2.0
+    while any(entry.report.role is not None for entry in survivors.values()):
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            break
+        time.sleep(min(0.1, delay))
+        for pid, entry in list(survivors.items()):
+            if entry.report.role is None:
+                continue
+            if _desktop_process_gone(entry.process):
+                del survivors[pid]
+            elif entry.report.role == _UNKNOWN_DESKTOP_ROLE:
+                try:
+                    role = _desktop_process_role(entry.process)
+                except psutil.NoSuchProcess:
+                    del survivors[pid]
+                    continue
+                # Reading argv uses the numeric pid, which may have changed
+                # hands while we were looking. Never report its successor.
+                if _desktop_process_gone(entry.process):
+                    del survivors[pid]
+                else:
+                    report = DesktopRuntimeProcess(pid, role, entry.report.name)
+                    survivors[pid] = _ScannedDesktopProcess(entry.process, report, entry.lineage)
+    return list(survivors.values())
+
+
 def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     """Stop only what the desktop Runtime ``runtime_id`` started.
 
@@ -5009,8 +5194,8 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     never signalled. Service processes stop first, then the UI, each through
     the handle the scan returned; then every backend installer tree of this
     Runtime whose owning UI has exited; then its OpenCode server. A rescan
-    decides the outcome. Installer staging and records stay for the next
-    claim of their backend root.
+    decides the outcome after a short grace period for surviving roles.
+    Installer staging and records stay for the next claim of their backend root.
 
     Other programs carrying the id, such as agent CLIs and the tunnel
     connector, are reported and left running. With no role process carrying
@@ -5054,7 +5239,7 @@ def stop_desktop_runtime(runtime_id: str) -> DesktopRuntimeStopResult:
     opencode = targets("opencode")
     _stop_desktop_processes(opencode)
 
-    left = _scan_desktop_runtime(fingerprint, lineage)
+    left = _settle_desktop_roles(found, _scan_desktop_runtime(fingerprint, lineage))
     return DesktopRuntimeStopResult(
         remaining=tuple(entry.report for entry in left if entry.report.role is not None),
         left_running=tuple(entry.report for entry in left if entry.report.role is None and not entry.lineage),

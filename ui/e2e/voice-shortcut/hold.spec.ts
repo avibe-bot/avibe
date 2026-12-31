@@ -75,7 +75,7 @@ test('leaving the box arms cancel, and a release there sends nothing', async ({ 
   await page.mouse.move(10, 10, { steps: 4 });
   await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintCancel);
   await page.mouse.up();
-  await expect(page.getByText(en.voice.cancelled)).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: en.voice.cancelledShort })).toBeVisible();
   await page.waitForTimeout(600);
   expect(await page.evaluate(() => window.voiceShortcutTest.sent)).toEqual([]);
 });
@@ -86,7 +86,7 @@ test('Esc cancels a hold at once', async ({ page }) => {
   await page.mouse.down();
   await page.waitForTimeout(900);
   await page.keyboard.press('Escape');
-  await expect(page.getByText(en.voice.cancelled)).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: en.voice.cancelledShort })).toBeVisible();
   await page.mouse.up();
   await page.waitForTimeout(600);
   expect(await page.evaluate(() => window.voiceShortcutTest.sent)).toEqual([]);

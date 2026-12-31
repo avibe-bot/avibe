@@ -4,6 +4,8 @@
 // Every name, address and sentence here is made up.
 import { useTranslation } from 'react-i18next';
 
+import { MailProposalCardFrame, MailProposalSettledLine } from '@/components/workbench/letters/MailProposalInChat';
+import { BlockLetterDialogView, type BlockLetterDialogViewProps } from '@/components/workbench/contacts/threads/BlockLetterDialog';
 import { ThreadsPageView, type ThreadsPageViewProps } from '@/components/workbench/contacts/threads/ThreadsPageView';
 import { SendLetterCard, ThreadView } from '@/components/workbench/contacts/threads/ThreadView';
 import {
@@ -98,6 +100,22 @@ const TO_EDITOR = [
   '谢谢，等你的回信。',
 ].join('\n');
 
+const ISLAND_MARKDOWN = [
+  '周五的演示我这边准备好了，清单如下：',
+  '',
+  '1. 本地运行与手机端同步',
+  '5. **邮件**里的列表、表格和代码',
+  '',
+  '| 项目 | 负责人 | 预计耗时 | 状态 |',
+  '| --- | --- | --- | --- |',
+  '| 环境检查 | 小岛 | 5 分钟 | 已就绪 |',
+  '| 联合演示 | 歪比与小岛 | 15 分钟 | 待周五下午两点联调 |',
+  '',
+  '文档入口见 [avibe.bot](https://docs.mia-studio.example/friday-demo)，官网还是 [avibe.bot](https://avibe.bot)，本地稿见 [草稿](/Users/me/plan.md)。',
+  '',
+  '![演示页面预览](https://cdn.mia-studio.example/friday-preview.png)',
+].join('\n');
+
 const THREADS: MailThread[] = [
   thread('t_radio', '想约一期播客', COO, [
     ours(RADIO, 10 * MIN, '你好，\n\n我们是 Lumen 工作室。听了你们上一期聊独立开发的节目，想问问能不能约一期，聊一个人和几个 Agent 一起做产品的日常。\n\n时间和形式都听你们的。', {
@@ -158,8 +176,29 @@ const THREADS: MailThread[] = [
     came(NOBODY, 3 * DAY + 5 * HOUR, '请查收。'),
   ], { box: 'strangers', reason: 'outside', addable: false, deleteOn: ahead(27 * DAY) }),
   thread('t_island', '', WAIBI, [
-    came(ISLAND, 8 * HOUR, '周五的演示我这边准备好了。你们那台要不要提前连一下？我下午三点以后都在。'),
-    ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。', { delivery: 'taken' }),
+    ours(ISLAND, 9 * HOUR, '周五两点先连一次。议程我列了三项，你看一下有没有漏。', { delivery: 'taken' }),
+    came(ISLAND, 8 * HOUR, ISLAND_MARKDOWN),
+  ]),
+  thread('t_deep_quote', '', WAIBI, [
+    came(
+      ISLAND,
+      7 * HOUR,
+      `下面是 24 层连续引用，测试窄屏下文字依然留在纸面内：\n\n${'> '.repeat(24)}第 24 层引用里的完整条款与日期（2026 年 12 月 30 日），不会滚出手机屏幕右侧。`,
+    ),
+  ]),
+  thread('t_formatted_thread', '发布清单与校验命令', COO, [
+    came(LIN, 3 * HOUR, '发版前麻烦把校验步骤和环境状态整理成一封发我。'),
+    ours(LIN, 2 * HOUR, '1. 先核对变更记录与校验和\n2. 确认回滚脚本可独立执行\n| 环境 | 版本 | 状态 |\n| --- | --- | --- |\n| 预发 | v4.2.0-rc3 | 通过 |\n| 生产 | v4.2.0 | 待发布 |\n详见 [发布说明](https://status.harbor.example/release/v4.2.0)。\n```sh\ncurl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n```', {
+      state: 'sent',
+      stateAt: ago(2 * HOUR - MIN),
+      html:
+        '<ol><li value="1">先核对变更记录与校验和</li><li value="2">确认回滚脚本可独立执行</li></ol>'
+        + '<table><thead><tr><th>环境</th><th>版本</th><th>状态</th></tr></thead>'
+        + '<tbody><tr><td>预发</td><td>v4.2.0-rc3</td><td>通过</td></tr><tr><td>生产</td><td>v4.2.0</td><td>待发布</td></tr></tbody></table>'
+        + '<p>详见 <a href="https://status.harbor.example/release/v4.2.0">发布说明</a> (https://status.harbor.example/release/v4.2.0)。</p>'
+        + '<p><code>sh</code></p>'
+        + '<pre><code>curl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n</code></pre>',
+    }),
   ]),
   thread('t_lin', '下季度合作范围', COO, [
     came(LIN, 9 * DAY, '先说结论：范围不变，排期顺延两周。细节我分几封说。'),
@@ -200,6 +239,82 @@ const THREADS: MailThread[] = [
   ], { box: 'junk', reason: 'scam', deleteOn: ahead(21 * DAY) }),
 ];
 
+const GB = 1024 ** 3;
+const MB = 1024 ** 2;
+const QA: MailParty = { kind: 'stranger', name: '小七', address: 'qa@harbor', proven: true };
+const DEMO = { name: '周五演示.mov', size: 1.4 * GB, id: null, picture: null };
+const POSTER = { name: '海报源文件.psd', size: 380 * MB, id: null, picture: null };
+const NOTES = { name: '说明.pdf', size: 240 * 1024, id: null, picture: null };
+const LARGE_TEXT = '周五演示要用的东西都在这里：录像、海报的源文件，还有一页说明。\n\n海报要改字的话，直接改源文件就行。';
+/** Our letter with three files, and how far they are. */
+const going = (up: Partial<NonNullable<MailLetter['up']>>) =>
+  thread('t_files', '', WAIBI, [
+    ours(ISLAND, 14 * MIN, LARGE_TEXT, { files: [DEMO, POSTER, NOTES], delivery: 'waiting', up: { gone: 0.4 * 1.78 * GB, size: 1.78 * GB, why: null, ...up } }),
+  ]);
+/** A letter that came, with files too large to lie in it. */
+const coming = (who: MailParty, text: string, later: NonNullable<MailLetter['later']>, extra: Partial<MailThread> = {}, more: Partial<MailLetter> = {}) =>
+  thread('t_files', '', WAIBI, [came(who, 50 * MIN, text, { later, laterUntil: ahead(5 * DAY + HOUR), ...more })], extra);
+const LONG_NAME = '2026年第四季度产品发布会_现场多机位录像_最终剪辑版_v12_带字幕.mov';
+const DISK = { why: 'no_such_file', name: DEMO.name, until: ahead(6 * DAY) } as const;
+/** Files of a letter between two Avibes, on their way. */
+const FILES = {
+  goes: [going({})],
+  disk: [going(DISK)],
+  long: [
+    thread('t_files', '', WAIBI, [
+      ours(QA, 14 * MIN, LARGE_TEXT, {
+        files: [{ ...DEMO, name: LONG_NAME }, NOTES], delivery: 'waiting', up: { gone: 0.4 * 1.4 * GB, size: 1.4 * GB, why: 'no_such_file', name: LONG_NAME, until: ahead(6 * DAY) },
+      }),
+    ]),
+  ],
+  rests: [going({ why: 'passes', until: ahead(6 * DAY) })],
+  changed: [going({ why: 'file_changed', name: POSTER.name, ended: true })],
+  card: [
+    thread('t_files', '', WAIBI, [ours(QA, 6 * MIN, '你好，这是我们周五演示的录像，和一页说明。想请你看看第三分钟那一段。', { files: [DEMO, NOTES], state: 'asks', first: true })]),
+  ],
+  comes: [
+    coming(ISLAND, '素材分三个文件，录像最大。先看说明就够了，别的不急。', [
+      { n: 1, name: '现场录像.mov', size: 1.1 * GB, state: 'coming', here: 0.62 * 1.1 * GB },
+      { n: 2, name: '分轨录音.zip', size: 640 * MB, state: 'waits' },
+    ], {}, { files: [{ name: '说明.pdf', size: 180 * 1024, id: 'letter_00000000000000000000000021_1', picture: null }] }),
+  ],
+  stopped: [
+    coming(ISLAND, '素材分两个文件，录像最大。', [
+      { n: 0, name: '现场录像.mov', size: 1.1 * GB, state: 'coming', here: 0.625 * 1.1 * GB, rests: true },
+      { n: 1, name: '分轨录音.zip', size: 640 * MB, state: 'waits' },
+    ]),
+  ],
+  cannot: [
+    coming(QA, '录像、录音和一个小工具，都给你。', [
+      { n: 0, name: '现场录像.mov', size: 1.1 * GB, state: 'no_room', need: 320 * MB },
+      { n: 1, name: '分轨录音.zip', size: 640 * MB, state: 'again' },
+      { n: 2, name: '转码工具.exe', size: 48 * MB, state: 'program' },
+    ], { box: 'strangers', reason: 'avibe', deleteOn: ahead(30 * DAY) }),
+  ],
+  list: [
+    { ...going({}), id: 't_files' },
+    { ...thread('t_files_disk', '', COO, [ours(QA, 31 * MIN, '录像和说明都在这里，你先看第三分钟。', { files: [DEMO], delivery: 'waiting', up: { gone: 0.62 * GB, size: 1.4 * GB, ...DISK } })]) },
+    { ...thread('t_files_changed', '', WAIBI, [ours(BO, 52 * MIN, '上个月的数据整理好了，见附件。', { files: [POSTER], delivery: 'notSent', up: { gone: 0, size: 380 * MB, why: 'file_changed', name: '河道数据.zip', ended: true } })]) },
+  ],
+} satisfies Record<string, MailThread[]>;
+
+/** A stranger's letter that he may want to block, and to report: an ordinary mail, one from another Avibe, and one
+ *  from a long address under a long name. */
+const pitch = (who: MailParty) =>
+  thread('t_pitch', '三天让你的网站排到第一', WAIBI, [
+    came(who, 18 * MIN, '你好！\n\n我们专做搜索排名，三天见效，不满意退全款。名额只剩两个，今天付定金再减一半。\n\n把你的手机号回给我，客服马上联系你。'),
+  ], { unread: true, box: 'strangers', reason: who.kind === 'stranger' ? 'avibe' : 'outside', deleteOn: ahead(30 * DAY) });
+const PITCHES = {
+  mail: pitch({ kind: 'address', name: '李经理', address: 'li@acme.example', proven: true }),
+  avibe: pitch(QA),
+  long: pitch({
+    kind: 'address',
+    name: '全网搜索排名优化与品牌推广服务中心（官方唯一授权）客户经理李',
+    address: 'li.customer-success.north-region@growth-marketing-services.acme.example',
+    proven: true,
+  }),
+};
+
 /** A thread as the list is told of it. */
 const rowOf = (each: MailThread): MailThreadRow => {
   const { letters } = each;
@@ -217,7 +332,7 @@ const rowOf = (each: MailThread): MailThreadRow => {
     people: threadPeople(each),
     count: letters.length,
     files: letters.some((one) => one.files.length > 0 || (one.left?.length ?? 0) > 0),
-    newest: { id: last.id, at: last.at, mine: last.mine, text: firstWords(last).slice(0, 300), state: last.state, delivery: last.delivery },
+    newest: { id: last.id, at: last.at, mine: last.mine, text: firstWords(last).slice(0, 300), state: last.state, delivery: last.delivery, up: last.up },
     asks: letters.find((one) => one.mine && one.state === 'asks')?.id ?? null,
   };
 };
@@ -231,17 +346,27 @@ export interface ThreadsScene {
   open?: string | null;
   /** Its letters that stand open besides the newest: by their place, oldest first. */
   letters?: readonly number[];
+  /** Fold the newest letter too. */
+  closedNewest?: boolean;
   /** The folded middle of a long thread is shown. */
   unfolded?: boolean;
   /** The letter to the editor, as it would stand: how far it got, why it asks, a lookalike, changed meanwhile. */
   state?: SendState;
   why?: 'complained';
   lookalike?: boolean;
+  /** The partner has a second address, so he can choose from which one it goes. */
+  froms?: boolean;
   changed?: boolean;
   /** The partner the thread belongs to is no partner any more. */
   partnerGone?: boolean;
   /** The address somebody may be posing with is a long one. */
   longAddress?: boolean;
+  /** A letter with large files more in the week (`t_files`). */
+  files?: keyof typeof FILES;
+  /** A stranger's letter more in the week (`t_pitch`). */
+  pitch?: keyof typeof PITCHES;
+  /** The question before he blocks its writer, over the page. */
+  block?: Pick<BlockLetterDialogViewProps, 'who'> & Partial<BlockLetterDialogViewProps>;
 }
 
 const noop = () => undefined;
@@ -256,12 +381,14 @@ function listOf(which: ThreadsCase, week: MailThread[]): MailThreadRow[] {
 }
 
 /** The week, with the letter to the editor as a scene wants it. */
-function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThread[] {
+function weekOf({ state, why, lookalike, froms, longAddress, files, pitch: writer }: ThreadsScene): MailThread[] {
+  if (files) return [...FILES[files], ...THREADS];
+  if (writer) return [PITCHES[writer], ...THREADS];
   if (longAddress) {
     const long = (who: MailParty): MailParty => ({ ...who, address: 'li.gong.accounts-receivable@acme-pay-settlement.example' });
     return THREADS.map((each) => (each.id !== 't_posing' ? each : { ...each, letters: each.letters.map((one) => ({ ...one, who: long(one.who) })) }));
   }
-  if (!state && !why && !lookalike) return THREADS;
+  if (!state && !why && !lookalike && !froms) return THREADS;
   return THREADS.map((each) =>
     each.id !== 't_editor'
       ? each
@@ -270,6 +397,7 @@ function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThrea
           letters: each.letters.map((one) => ({
             ...one,
             ...(state ? { state, stateAt: ago(3 * MIN) } : {}),
+            ...(froms ? { froms: [COO.address, 'press@lumen.avibe.example'] } : {}),
             ...(why ? { asksWhy: why, first: false, who: LIN } : {}),
             ...(lookalike ? { who: { ...one.who, address: 'chenmin@harbor-studi0.example' }, lookalike: { name: '陈敏', address: CHEN.address } } : {}),
           })),
@@ -278,9 +406,13 @@ function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThrea
 }
 
 function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPageViewProps {
-  const { which = 'all', open = null, letters = [], unfolded = false, changed = false, partnerGone = false } = scene;
+  const { which = 'all', open = null, letters = [], closedNewest = false, unfolded = false, changed = false, partnerGone = false } = scene;
   const week = weekOf(scene);
   const opened = week.find((each) => each.id === open) ?? null;
+  const openIds = new Set(opened ? letters.map((place) => opened.letters[place]?.id ?? '') : []);
+  if (opened && !closedNewest && opened.letters.length > 0) {
+    openIds.add(opened.letters[opened.letters.length - 1].id);
+  }
   return {
     tab: which === 'strangers' || which === 'junk' ? which : 'all',
     tabs: { strangers: true },
@@ -303,7 +435,7 @@ function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPag
         thread={opened}
         now={DESIGN_NOW}
         finePointer={!phone}
-        open={new Set(letters.map((place) => opened.letters[place]?.id ?? ''))}
+        open={openIds}
         onToggle={noop}
         unfolded={unfolded}
         onUnfold={noop}
@@ -316,6 +448,8 @@ function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPag
         // The whole address only where a judgment put it there, as the page passes it.
         onNotJunkAll={opened.reason === 'spam' || opened.reason === 'advertising' || opened.reason === 'scam' ? noop : undefined}
         partnerGone={partnerGone}
+        onOpenCard={noop}
+        onOpenPartner={noop}
         onOpenPerson={noop}
         inContacts={(address) => CONTACTS.includes(address)}
         onDecide={noop}
@@ -325,16 +459,29 @@ function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPag
   };
 }
 
+const blockDialog = ({ block }: ThreadsScene) =>
+  block ? <BlockLetterDialogView open step="ask" report={false} onReport={noop} onConfirm={noop} onClose={noop} {...block} /> : null;
+
 /** Mail on a phone: the list, or the thread that was opened from it. */
 export function ThreadsPhoneScene(scene: ThreadsScene) {
   const { t } = useTranslation();
-  return <ThreadsPageView {...propsOf(scene, true, t('contacts.mail.title'))} />;
+  return (
+    <>
+      <ThreadsPageView {...propsOf(scene, true, t('contacts.mail.title'))} />
+      {blockDialog(scene)}
+    </>
+  );
 }
 
 /** Mail in the window: the list on the left at one width, and the open thread on the right. */
 export function ThreadsDeskScene(scene: ThreadsScene) {
   const { t } = useTranslation();
-  return <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false, t('contacts.mail.title'))} />} />;
+  return (
+    <>
+      <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false, t('contacts.mail.title'))} />} />
+      {blockDialog(scene)}
+    </>
+  );
 }
 
 /** The letters that wait, as cards in the partner's chat: one that answers a letter, one long, one he declined. */
@@ -367,6 +514,75 @@ export function SendCardsScene() {
         onAddPerson={noop}
         onDecide={noop}
       />
+    </div>
+  );
+}
+
+/** Outgoing ordinary mail formatted once as E13 HTML: list, table, mismatched link, and a long wrapping line of code. */
+export function FormattedSendCardScene() {
+  const base = THREADS.find((each) => each.id === 't_editor') ?? THREADS[0];
+  const letter: MailLetter = {
+    id: 'l_formatted_card',
+    at: ago(4 * MIN),
+    mine: true,
+    who: { kind: 'address', name: '林晓', address: 'linxiao@harbor.example', proven: true },
+    from: COO.address,
+    fromName: COO.name,
+    subject: '发布清单与校验命令',
+    state: 'asks',
+    asksWhy: 'stranger',
+    first: true,
+    digest: 'd1a2b3:c4d5e6',
+    files: [],
+    text: '1. 先核对变更记录与校验和\n2. 确认回滚脚本可独立执行\n| 环境 | 版本 | 状态 |\n| --- | --- | --- |\n| 预发 | v4.2.0-rc3 | 通过 |\n| 生产 | v4.2.0 | 待发布 |\n详见 [发布说明](https://status.harbor.example/release/v4.2.0)。\n```sh\ncurl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n```',
+    html:
+      '<ol><li value="1">先核对变更记录与校验和</li><li value="2">确认回滚脚本可独立执行</li></ol>'
+      + '<table><thead><tr><th>环境</th><th>版本</th><th>状态</th></tr></thead>'
+      + '<tbody><tr><td>预发</td><td>v4.2.0-rc3</td><td>通过</td></tr><tr><td>生产</td><td>v4.2.0</td><td>待发布</td></tr></tbody></table>'
+      + '<p>详见 <a href="https://status.harbor.example/release/v4.2.0">发布说明</a> (https://status.harbor.example/release/v4.2.0)。</p>'
+      + '<p><code>sh</code></p>'
+      + '<pre><code>curl -fsSL https://status.harbor.example/artifacts/v4.2.0/checksums-sha256.txt | shasum -a 256 --check\n</code></pre>',
+  };
+  return (
+    <div className="flex min-h-full flex-col gap-4 bg-background p-4">
+      <SendLetterCard
+        letter={letter}
+        partner={base.partner}
+        subject={letter.subject ?? ''}
+        now={DESIGN_NOW}
+        inContacts={false}
+        onAddPerson={noop}
+        onDecide={noop}
+      />
+    </div>
+  );
+}
+
+/** A partner's proposal to add somebody to Contacts in its own chat: waiting with a reason,
+ *  then the quiet lines afterwards (in Contacts with a link to its card, and not in Contacts). */
+export function ProposalCardsScene() {
+  const noopAnswer = async () => ({ ok: true as const, data: undefined as never });
+  return (
+    <div className="flex min-h-full flex-col gap-5 bg-background p-4">
+      <MailProposalCardFrame
+        proposal={{
+          id: 'prop_chat_1',
+          bot: 'coo',
+          bot_name: '运营',
+          address: 'vibey@rk',
+          reason: '对方负责这次联调，加进通讯录以后它的来信可以直接叫醒我。',
+          at: ago(8 * MIN),
+          session: 'ses_coo',
+        }}
+        partnerName={COO.name}
+        avatar={COO.avatar}
+        pending={false}
+        onAnswer={noopAnswer}
+      />
+      <div className="flex flex-col gap-2 border-t border-border pt-4">
+        <MailProposalSettledLine address="vibey@rk" cardHref="/contacts?friend=fr_rk" />
+        <MailProposalSettledLine address="desk@atlas" cardHref={null} />
+      </div>
     </div>
   );
 }

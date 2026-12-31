@@ -16,8 +16,14 @@ cookie_store = { version = "0.22", default-features = false, features = ["serde_
 getrandom = "0.4"
 # O_NOFOLLOW/O_NONBLOCK for opening a selected file (selection::ordinary_open).
 libc = "0.2"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+avibe-system-proxy = { path = "../system-proxy" }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 minisign-verify = "0.3"
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+regex = "1"
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
@@ -26,7 +32,7 @@ thiserror.workspace = true
 tempfile = "3"
 # net + io-util: the one-transaction loopback listener for provider sign-in.
 # process: private stdin/stdout claim helper, never the bootstrap receipt stream.
-tokio = { workspace = true, features = ["sync", "net", "io-util", "process", "macros"] }
+tokio = { workspace = true, features = ["sync", "net", "io-util", "process", "macros", "time"] }
 url.workspace = true
 uuid = { version = "1", features = ["v4"] }
 zip.workspace = true

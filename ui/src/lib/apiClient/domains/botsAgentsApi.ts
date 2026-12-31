@@ -2,10 +2,12 @@ import { selectApiErrorFields } from '../../../context/apiErrorParse';
 import type { NativeCliBackend } from '../../agentBackends';
 import type { AgentGraphParams, AgentGraphResult } from '../../agentGraph';
 import { apiFetch } from '../../apiFetch';
+import { blobToBase64 } from '../../blobToBase64';
 import {
   BOT_SESSION_ID_PREFIX,
   parseBot,
   parseBotRooms,
+  parseBotMatters,
   parseBotTurnError,
   type Bot,
   type BotEmojiAvatarInput,
@@ -18,6 +20,7 @@ import { createInitialBotsAgentsApi } from './initialCoreApi';
 import type {
   BotCard,
   BotCardAddress,
+  BotCardNext,
   BotCardWait,
   BotCardWaitOwner,
   BotCardWaitRuntime,
@@ -135,6 +138,24 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     };
   };
 
+  const parseBotCardNext = (value: unknown): BotCardNext | null => {
+    const raw = (value ?? {}) as Record<string, unknown>;
+    if (typeof raw.name !== 'string' || !raw.name.trim()) return null;
+    const text = (from: unknown, key: string) => {
+      const found = from && typeof from === 'object' ? (from as Record<string, unknown>)[key] : undefined;
+      return typeof found === 'string' ? found : undefined;
+    };
+    const own = { name: raw.name.trim(), message: text(raw, 'message')?.trim() ?? '' };
+    const [sessionId, messageId] = [text(raw.answer, 'session_id'), text(raw.answer, 'message_id')];
+    if (sessionId && messageId) return { ...own, answer: { session_id: sessionId, message_id: messageId } };
+    if (typeof raw.of !== 'string' || !raw.of) return null;
+    return {
+      ...own,
+      of: raw.of,
+      who: { handle: text(raw.who, 'handle'), display_name: text(raw.who, 'display_name'), title: text(raw.who, 'title') },
+    };
+  };
+
   const parseBotCardAddress = (value: unknown): BotCardAddress | null => {
     if (!value || typeof value !== 'object') return null;
     const raw = value as Record<string, unknown>;
@@ -162,11 +183,15 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     const lineSetAt = 'line_set_at' in raw
       ? (typeof raw.line_set_at === 'string' ? raw.line_set_at : raw.line_set_at === null ? null : undefined)
       : undefined;
+    const matters = parseBotMatters(raw.matters);
     const lastTurnFailed = typeof raw.last_turn_failed === 'boolean' ? raw.last_turn_failed : undefined;
     const lastTurnError = 'last_turn_error' in raw ? parseBotTurnError(raw.last_turn_error) : undefined;
     const rooms = 'rooms' in raw ? parseBotRooms(raw.rooms) : undefined;
     const waits = Array.isArray(raw.waits)
       ? raw.waits.map(parseBotCardWait).filter((item): item is BotCardWait => item !== null)
+      : undefined;
+    const next = Array.isArray(raw.next)
+      ? raw.next.map(parseBotCardNext).filter((item): item is BotCardNext => item !== null)
       : undefined;
     const waitCount =
       typeof raw.wait_count === 'number' && Number.isFinite(raw.wait_count) ? raw.wait_count : undefined;
@@ -190,10 +215,12 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       ...(when === null ? { when } : {}),
       ...(line !== undefined ? { line } : {}),
       ...(lineSetAt !== undefined ? { line_set_at: lineSetAt } : {}),
+      ...(matters ? { matters } : {}),
       ...(lastTurnFailed !== undefined ? { last_turn_failed: lastTurnFailed } : {}),
       ...(lastTurnError !== undefined ? { last_turn_error: lastTurnError } : {}),
       ...(rooms !== undefined ? { rooms } : {}),
       ...(waits !== undefined ? { waits } : {}),
+      ...(next ? { next } : {}),
       ...(waitCount !== undefined ? { wait_count: waitCount } : {}),
       ...(runningCount !== undefined ? { running_count: runningCount } : {}),
       ...(directory !== undefined ? { directory } : {}),
@@ -240,9 +267,17 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     })),
+    promoteChatToBot: async (payload: {
+      session_id: string;
+      display_name: string;
+    }): Promise<Bot> => botFromResponse(await botRequest('/api/bots/from-chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })),
     updateBot: async (
       handle: string,
-      payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean },
+      payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean; voice?: string },
     ): Promise<Bot> => botFromResponse(await botRequest(`/api/bots/${encodeURIComponent(handle)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -550,15 +585,10 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       file: File,
       params?: { projectId?: string },
     ): Promise<SkillsUploadResult> => {
-      // Read the file client-side and send it as base64 JSON so the upload
-      // rides the same /api route + auth as everything else (no multipart).
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      });
-      const base64 = dataUrl.split(',')[1] ?? '';
+      // Read the file client-side via arrayBuffer (works even without FileReader
+      // in Lockdown Mode) and send it as base64 JSON so the upload rides the same
+      // /api route + auth as everything else (no multipart).
+      const base64 = await blobToBase64(file);
       return postJson<SkillsUploadResult>('/api/skills/upload', {
         filename: file.name,
         content_base64: base64,

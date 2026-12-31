@@ -41,7 +41,7 @@ def valid_payload(action: str, payload: Any) -> bool:
         return (not payload or payload == {"mode": "add"} or payload == {"mode": "replace"}
                 or (set(payload) == {"mode", "target_factor_id"} and payload["mode"] == "replace"
                     and isinstance(payload["target_factor_id"], str) and bool(payload["target_factor_id"])))
-    optional = {"rewrapped_records", "confirm_legacy_not_apple"} if action == "stage" else set()
+    optional = {"rewrapped_records", "confirm_legacy_not_apple", "confirm_unverified_store"} if action == "stage" else set()
     if action == "revoke":
         optional = {"rollback_root_meta"}
     if set(payload) - optional != PAYLOADS[action]:
@@ -50,7 +50,7 @@ def valid_payload(action: str, payload: Any) -> bool:
         if key in ("registration", "assertion", "rollback_root_meta"):
             if not isinstance(value, dict):
                 return False
-        elif key == "confirm_legacy_not_apple":
+        elif key in ("confirm_legacy_not_apple", "confirm_unverified_store"):
             if type(value) is not bool:
                 return False
         elif key == "rewrapped_records":

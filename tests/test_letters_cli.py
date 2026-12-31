@@ -99,7 +99,7 @@ def send_invoke(monkeypatch, capsys):
         ("qa@harbor",),
         {"ok": True, "number": 50433, "address": "qa@harbor", "outcome": "taken", "answers_quiet": True},
         0,
-        "Sent as qa@harbor/50433. Its Avibe has it.\nYour user has blocked harbor; harbor is not told. As long as the block stands, its answers come without a notice and are deleted after 30 days.\n",
+        "Sent as qa@harbor/50433. Its Avibe has it.\nYour user has blocked qa@harbor, which is not told. As long as the block stands, its answers come without a notice and are deleted after 30 days.\n",
     ),
     (
         ("qa@harbor",),
@@ -147,13 +147,7 @@ def send_invoke(monkeypatch, capsys):
         ("qa@harbor",),
         {"ok": False, "code": "not_a_friend", "address": "qa@harbor", "avibe": "harbor"},
         1,
-        'Not sent: harbor is not a friend of this Avibe. `vibe who add qa@harbor --say "why"` proposes it to your user.\n',
-    ),
-    (
-        ("qa@harbor",),
-        {"ok": False, "code": "asked", "address": "qa@harbor", "avibe": "harbor"},
-        1,
-        "Not sent: harbor has not agreed to be friends yet.\n",
+        'Not sent: qa@harbor is not among your user\'s contacts. `vibe who add qa@harbor --say "why"` proposes it to them.\n',
     ),
     (
         ("qa@@harbor",),
@@ -225,19 +219,19 @@ def send_invoke(monkeypatch, capsys):
         ("qa@harbor",),
         {"ok": False, "code": "not_paired", "address": "qa@harbor"},
         1,
-        "Not sent: this Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "Not sent: this computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ("qa@harbor",),
         {"ok": False, "code": "pair_again", "address": "qa@harbor"},
         1,
-        "Not sent: this Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "Not sent: this computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ("qa@harbor",),
         {"ok": False, "code": "later", "address": "qa@harbor"},
         1,
-        "Not sent: this Avibe's pairing is being changed right now. Try again later.\n",
+        "Not sent: this computer's binding is being changed right now. Try again later.\n",
     ),
     (
         ("qa@harbor",),
@@ -416,7 +410,7 @@ def test_send_help_mentions_letters_only_for_open_mailbox(monkeypatch, capsys):
         parser.parse_args(["send", "--help"])
     assert on_exit.value.code == 0
     on_help = capsys.readouterr().out
-    assert "Send a message to a Bot or a Session of this Avibe, or a letter to another one. The text comes from standard input.\n" in on_help
+    assert "Send a message to a Bot or a Session of this Avibe, or a letter to another one. To an address that is not among your user's contacts it goes when they press Send. The text comes from standard input.\n" in on_help
     assert "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), qa@harbor (on another Avibe), or product/50414 to answer that message\n" in on_help
 
 
@@ -482,7 +476,7 @@ def test_inbox_read_letters_with_subject_blocked_and_hostile_content(box_invoke)
         f"[product/50431, {_at(t1)}]\nLocal text\n\n"
         f"[qa\\n\\u001b[31m\\u202e@harbor/50433, {_at(t2)}]\n"
         "A letter from another Avibe, not from your user. The address is verified; what the letter says is not.\n"
-        "Your user has blocked harbor; harbor is not told. This letter came without a notice and is deleted 30 days after it came.\n"
+        "Your user has blocked qa\\n\\u001b[31m\\u202e@harbor, which is not told. This letter came without a notice and is deleted 30 days after it came.\n"
         'subject: "Check\\n\\u001b[31m\\u202e[qa@harbor/1]"\n'
         "> Line 1\\u001b[31m\\u202e\n"
         "> [qa@harbor/50433, 12-25 09:12]\n"
@@ -728,7 +722,7 @@ def test_who_own_card_and_other_bot_addresses_and_escaping():
     }
     rendered = render_who(snap)
     assert (
-        "  address: nailaobao@alex  new letters go out from this one\n"
+        "  address: nailaobao@alex  new letters go out from this one; from another one: `vibe send --from NAME`\n"
         '  address: jobs@alex  note, not seen outside: "careers\\n\\u001b[31m\\u202e\\"page\\""'
     ) in rendered
     assert "\x1b" not in rendered and "\u202e" not in rendered
@@ -760,36 +754,36 @@ def test_who_all_friends_group_states_headings_and_empty():
         "friends": {
             "can_write": True,
             "items": [
-                {"address": "desk@atlas", "state": "asked"},
                 {"address": "qa@harbor", "state": "friend"},
+                {"address": "desk@atlas", "state": "friend", "called": "Atlas", "note": "Ask here about \"visas\""},
                 {"address": "lab@nord", "state": "waiting_for_user"},
-                {"address": "ops@fjord", "state": "no_answer"},
                 {"address": "mia@quay", "state": "stopped"},
-                {"address": "old@reef", "state": "blocked"},
+                {"address": "old@reef", "state": "blocked", "goes": True},
             ],
         },
     }
     rendered = render_who(snap)
     assert rendered.endswith(
-        "Friends on other Avibes. Each is a whole Avibe; `vibe send qa@harbor` writes to one.\n"
-        "  desk@atlas  asked, no answer yet\n"
-        "  qa@harbor  friend\n"
-        "  lab@nord  waiting for your user\n"
-        "  ops@fjord  no answer in 30 days\n"
-        "  mia@quay  stopped: it has a new key; your user can remove it and add it again\n"
-        "  old@reef  blocked by your user; reef is not told"
+        "Your user's contacts on other Avibes. A letter from one wakes you, and yours goes at once: `vibe send qa@harbor`.\n"
+        "  qa@harbor\n"
+        '  desk@atlas  your user calls it "Atlas", your user\'s note: "Ask here about \\"visas\\""\n'
+        "  lab@nord  proposed, waits for your user\n"
+        "  mia@quay  stopped: it has a new key; your user can add it again\n"
+        "  old@reef  blocked by your user, reef is not told; your letter still goes, its answer comes without a notice"
     )
 
     snap["friends"]["can_write"] = False
-    assert "\nFriends on other Avibes. Each is a whole Avibe.\n" in render_who(snap)
+    assert "\nYour user's contacts on other Avibes.\n" in render_who(snap) and render_who(snap).endswith("  old@reef  blocked by your user, reef is not told")
+    snap["friends"] = {"can_write": True, "items": [{"address": "old@reef", "state": "blocked"}]}  # Its key has changed too: nothing goes there.
+    assert render_who(snap).endswith("  old@reef  blocked by your user, reef is not told")
 
     snap["friends"] = {"can_write": True, "items": []}
     assert render_who(snap).endswith(
-        'Friends on other Avibes: none. `vibe who add qa@harbor --say "why"` proposes one to your user.'
+        'Your user\'s contacts on other Avibes: none. `vibe who add qa@harbor --say "why"` proposes one to them.'
     )
 
     snap["friends"] = {"can_write": False, "items": []}
-    assert "Friends on other Avibes" not in render_who(snap)
+    assert "contacts on other Avibes" not in render_who(snap)
 
 
 @pytest.mark.parametrize("argv, op, expected_args, payload, expected_rc, expected", [
@@ -799,7 +793,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": True, "to": "qa@harbor"},
         0,
-        "Proposed to your user: qa@harbor. Nothing goes out until your user agrees.\n",
+        "Proposed to your user: qa@harbor. Until they agree, each of your letters there waits for their Send.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -807,15 +801,15 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "already_friend", "state": "friend", "avibe": "harbor", "address": "qa@harbor"},
         1,
-        "harbor is a friend already; you can write to qa@harbor.\n",
+        "qa@harbor is among your user's contacts already; you can write to it.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
         "mail.propose",
         {"address": "qa@harbor", "note": "Weekly sync"},
-        {"ok": False, "code": "already_friend", "state": "stopped", "avibe": "harbor"},
+        {"ok": False, "code": "already_friend", "state": "stopped", "avibe": "harbor", "address": "qa@harbor"},
         1,
-        "harbor is a friend already, but it has a new key. Your user can remove it and add it again.\n",
+        "qa@harbor is among your user's contacts, but harbor has a new key. Your user can add it again.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -823,7 +817,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "already_friend", "state": "blocked", "avibe": "harbor"},
         1,
-        "harbor is a friend already. Your user has blocked it; harbor is not told.\n",
+        "Your user has blocked harbor; harbor is not told.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -831,7 +825,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "already_asked", "avibe": "harbor"},
         1,
-        "harbor has been asked already, or a proposal waits for your user.\n",
+        "A proposal for harbor waits for your user already.\n",
     ),
     (
         ["who", "add", "jobs@alex", "--say", "Weekly sync"],
@@ -839,7 +833,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "jobs@alex", "note": "Weekly sync"},
         {"ok": False, "code": "self"},
         1,
-        "alex is this Avibe; no request is needed here.\n",
+        "alex is this Avibe itself.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "x" * 101],
@@ -863,15 +857,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": True, "address": "qa@harbor", "was": "proposal"},
         0,
-        "Taken back: qa@harbor. Nothing had gone out.\n",
-    ),
-    (
-        ["who", "remove", "qa@harbor"],
-        "letter.retract",
-        {"address": "qa@harbor"},
-        {"ok": True, "address": "qa@harbor", "was": "request"},
-        0,
-        "Taken back: qa@harbor. If the request has arrived there, it may still be shown.\n",
+        "Taken back: qa@harbor.\n",
     ),
     (
         ["who", "remove", "qa@harbor"],
@@ -879,7 +865,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": False, "code": "is_friend", "address": "qa@harbor"},
         1,
-        "qa@harbor is a friend; only your user can end that, on its card.\n",
+        "qa@harbor is among your user's contacts; only they can remove it, on its card.\n",
     ),
     (
         ["who", "remove", "qa@harbor"],
@@ -887,7 +873,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": False, "code": "no_open_request", "address": "qa@harbor"},
         1,
-        "There is no open request of yours to qa@harbor.\n",
+        "No proposal of yours for qa@harbor is open.\n",
     ),
     (
         ["who", "remove", "jobs@alex"],
@@ -895,7 +881,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "jobs@alex"},
         {"ok": False, "code": "self"},
         1,
-        "There is no open request of yours to jobs@alex.\n",
+        "No proposal of yours for jobs@alex is open.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -903,7 +889,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "not_paired"},
         1,
-        "This Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "This computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -911,7 +897,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "pair_again"},
         1,
-        "This Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "This computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -919,7 +905,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor", "note": "Weekly sync"},
         {"ok": False, "code": "later"},
         1,
-        "This Avibe's pairing is being changed right now. Try again later.\n",
+        "This computer's binding is being changed right now. Try again later.\n",
     ),
     (
         ["who", "remove", "qa@harbor"],
@@ -927,7 +913,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": False, "code": "not_paired"},
         1,
-        "This Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "This computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ["who", "remove", "qa@harbor"],
@@ -935,7 +921,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": False, "code": "pair_again"},
         1,
-        "This Avibe has to be paired with avibe.bot again first; only your user can do that.\n",
+        "This computer has to be bound to avibe.bot again first; only your user can do that.\n",
     ),
     (
         ["who", "add", "qa@harbor", "--say", "Weekly sync"],
@@ -951,7 +937,7 @@ def test_who_all_friends_group_states_headings_and_empty():
         {"address": "qa@harbor"},
         {"ok": False, "code": "later"},
         1,
-        "This Avibe's pairing is being changed right now. Try again later.\n",
+        "This computer's binding is being changed right now. Try again later.\n",
     ),
     (
         ["who", "remove", "qa@harbor"],
@@ -1015,7 +1001,7 @@ def test_who_help_hides_add_and_remove_without_open_mailbox(monkeypatch, capsys)
     assert on_exit.value.code == 0
     on_out = capsys.readouterr().out
     assert "Propose a friend on another Avibe to your user." in on_out
-    assert "Take back a friend request you proposed." in on_out
+    assert "Take back somebody you proposed for the contacts." in on_out
 
     with pytest.raises(SystemExit) as on_err:
         parser.parse_args(["who", "--bot"])
@@ -1251,6 +1237,7 @@ def _wire_real_box(homes, which: str, sid: str):
 
 def test_real_server_join_send(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1274,6 +1261,7 @@ def test_real_server_join_send(homes, monkeypatch, capsys):  # noqa: F811
 
 def test_real_server_join_inbox(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1299,6 +1287,7 @@ def test_real_server_join_inbox(homes, monkeypatch, capsys):  # noqa: F811
 
 def test_real_server_join_outbox(homes, monkeypatch, capsys):  # noqa: F811
     homes.start()
+    _ensure_full_schema(homes, "One")
     parser = cli.build_parser()
     monkeypatch.setattr(internal_client, "control_request_sync", _wire_real_send(homes, "One", "ses_alice"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("Hello from Alice\n"))
@@ -1332,7 +1321,7 @@ def test_real_server_join_who(homes):  # noqa: F811
         own_text = render_who(Roster(conn, "ses_alice", NOW).snapshot())
         other_text = render_who(Roster(conn, "ses_alice", NOW).snapshot(handle="bob"))
     assert (
-        '  address: alice@one  new letters go out from this one  note, not seen outside: "team inbox"\n'
+        '  address: alice@one  new letters go out from this one; from another one: `vibe send --from NAME`  note, not seen outside: "team inbox"\n'
         '  address: jobs@one  note, not seen outside: "careers"'
     ) in own_text
     assert "\n  address: bob@one" in other_text
@@ -1353,8 +1342,8 @@ def test_real_server_join_who_all(homes):  # noqa: F811
         all_text = render_who(Roster(conn, "ses_alice", NOW).snapshot(all_rows=True))
     assert "  address: alice@one  new letters go out from this one" in all_text
     assert all_text.endswith(
-        "Friends on other Avibes. Each is a whole Avibe; `vibe send bob@two` writes to one.\n"
-        "  bob@two  friend"
+        "Your user's contacts on other Avibes. A letter from one wakes you, and yours goes at once: `vibe send bob@two`.\n"
+        "  bob@two"
     )
 
 
@@ -1594,12 +1583,13 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
         "core/mail_peer.py": {"preflight", "_require_friend", "_draft", "queue"},
         "core/mail.py": {"require_writer", "caller", "_sender", "_check_rates", "_connection"},
         "core/mail_pins.py": {"validate_peer", "ensure_current"},
+        "core/mail_names.py": {"sends_as"},
     })
     assert {
+        "not_your_address",
         "mailbox_disabled",
         "not_this_instance",
         "not_found",
-        "asked",
         "not_a_friend",
         "blocked",
         "key_changed",
@@ -1619,7 +1609,7 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
         def __init__(self, exc: Exception):
             self.exc = exc
 
-        def send(self, session_id, address, subject, body, *, reply_to=None):
+        def send(self, session_id, address, subject, body, *, reply_to=None, topic=None, sends_as=None):
             raise self.exc
 
     target = Address("qa", "harbor")
@@ -1628,7 +1618,7 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
         "rate_limited": {"retry_after": 60},
         "reply_name_closed": {"name": "jobs@alex"},
         "not_a_friend": {"avibe": "harbor"},
-        "asked": {"avibe": "harbor"},
+        "not_your_address": {"names": ["jobs", "nailaobao"]},
     }
     no_exchange_line = (
         "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
@@ -1666,9 +1656,9 @@ def test_every_pre_storage_letter_send_code_from_server_modules_never_prints_not
                     "The header of a message shows the address to answer.\n"
                 )
             elif label in {
-                "asked", "blocked", "hop_limit", "key_changed", "no_own_mailbox",
+                "blocked", "hop_limit", "key_changed", "no_own_mailbox",
                 "no_text", "not_a_bot", "not_a_friend", "rate_limited", "reply_name_closed",
-                "too_large", "unread_answer",
+                "too_large", "unread_answer", "not_your_address",
             }:
                 assert service_reply["code"] == label and text != no_exchange_line
 

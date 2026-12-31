@@ -15,7 +15,7 @@ export { createVoiceActivity, reportVoiceSilenceGate } from './voiceActivity';
 export { applyVoiceInsertionWithSnapshot, voiceInsertionSnapshot } from './voiceCleanup';
 export {
   emptyVoiceStream,
+  ensureNativeCapturePermission,
   isNativeHoldGone,
-  nativeCaptureAllowed,
   nativeCaptureFactory,
 } from './nativeVoiceCapture';

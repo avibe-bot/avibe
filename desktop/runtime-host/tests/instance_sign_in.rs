@@ -110,7 +110,13 @@ struct View;
 impl ClientView for View {
     fn changed(&self, _: &ClientState) {}
     fn invalidate(&self, _: u64) {}
-    async fn commit(&self, epoch: Epoch, _: ClientTarget, _: Vec<cookie::Cookie<'static>>) -> Result<(), ClientError> {
+    async fn commit(
+        &self,
+        epoch: Epoch,
+        _: ClientTarget,
+        _: Vec<cookie::Cookie<'static>>,
+        _: avibe_runtime_host::instance_client::transport::NativeRendezvous,
+    ) -> Result<(), ClientError> {
         epoch.check()
     }
     async fn restore(
@@ -908,6 +914,55 @@ async fn accepted_email_code_discovers_only_and_persists_the_ordinary_session() 
     let saved = f.private.read("account-xiaoming").unwrap().unwrap();
     let text = String::from_utf8(saved).unwrap();
     assert!(text.contains("account=fixture") && !text.contains("sign-in-start"));
+}
+
+// AUTH-SETUP-182: optional heartbeat display metadata travels through the ordinary session projection.
+#[tokio::test]
+async fn session_discovery_projects_versions_without_requiring_them() {
+    let mailbox = "owner@example.test";
+    let mut verified = code_verified(mailbox);
+    let response = &mut verified.last_mut().unwrap().1;
+    let mut session = response.json().unwrap();
+    let rows = session["instances"].as_array_mut().unwrap();
+    rows[0]["version"] = json!("3.2.15-rc.45");
+    let template = rows[0].clone();
+    for (id, available, version) in [
+        ("offline", false, Some(json!("3.2.14"))),
+        ("old", false, None),
+        ("unsafe", true, Some(json!("3.2.\u{200b}15"))),
+    ] {
+        let mut row = template.clone();
+        row["id"] = json!(id);
+        row["available"] = json!(available);
+        if let Some(version) = version {
+            row["version"] = version;
+        } else {
+            row.as_object_mut().unwrap().remove("version");
+        }
+        rows.push(row);
+    }
+    response.body = serde_json::to_vec(&session).unwrap();
+    let mut replies = code_sent();
+    replies.extend(verified);
+    let f = fixture(replies, None, passkeys(Err("unused")));
+    assert!(act(&f.client, email_code(mailbox)).await.ok);
+    assert!(
+        act(&f.client, ClientAction::VerifyOtp { code: "123456".into() })
+            .await
+            .ok
+    );
+    let state = serde_json::to_value(f.client.state()).unwrap();
+    let catalog = state["catalog"]["instances"].as_array().unwrap();
+    for (id, available, version) in [
+        ("studio-1", true, json!("3.2.15-rc.45")),
+        ("offline", false, json!("3.2.14")),
+        ("old", false, Value::Null),
+        ("unsafe", true, Value::Null),
+    ] {
+        let row = catalog.iter().find(|item| item["id"] == id).unwrap();
+        assert_eq!(row["available"], available);
+        assert_eq!(row["version"], version);
+    }
 }
 
 #[tokio::test]

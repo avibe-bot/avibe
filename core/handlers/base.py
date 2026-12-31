@@ -65,11 +65,12 @@ class BaseHandler:
         )
         self.formatter = getattr(controller.im_client, "formatter", None)
 
-    async def _skip_bot_room(self, context: MessageContext) -> bool:
-        if await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context)):
+    async def _skip_bot_room(self, context: MessageContext) -> str | None:
+        """Return the captured partner for commands that replace the Agent action."""
+        handle = await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context))
+        if handle:
             logger.info("Skipping Agent command for Bot-bound IM scope on %s", context.platform)
-            return True
-        return False
+        return handle
 
     def _room_stop_timeout(self) -> float:
         limit = getattr(getattr(self.controller, "session_turns", None), "END_ANSWER_SECONDS", None)
@@ -234,7 +235,7 @@ class BaseHandler:
                 label = assistant_history.saved_label(metadata, binding["id"], backend)
         return label or self._t("common.removedAssistant")
 
-    def _settings_error_text(self, error: Exception) -> str:
+    def _settings_error_text(self, error: Exception, *, fallback: str | None = None) -> str:
         """Describe a refused settings save the way the Web settings pages do."""
         code = getattr(error, "code", None)
         if code == "settings_conflict":
@@ -243,7 +244,7 @@ class BaseHandler:
             agent = getattr(error, "agent_name", "")
             key = "error.agentIsBot" if code == "agent_is_bot" else "error.scopeAgentUnavailable"
             return f"{self._t(f'{key}.message', agent=agent)} {self._t(f'{key}.hint')}"
-        return str(error)
+        return fallback if fallback is not None else str(error)
 
     def _context_can_start_fresh_session_without_reset(self, context: MessageContext) -> bool:
         im_client = self._get_im_client(context)

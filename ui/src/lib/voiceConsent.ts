@@ -40,9 +40,14 @@ export function beginVoiceConsentRead(): number {
   return sequence;
 }
 
-const set = (next: VoiceConsent | undefined) => {
-  if (next === known) return;
+// Whether a partner's message can be read aloud on this Avibe (`core/read_aloud.py`). Its text goes to the same service,
+// under the same answer: one question is about both ways, and nobody is asked twice.
+let aloud = false;
+
+const set = (next: VoiceConsent | undefined, readAloud = aloud) => {
+  if (next === known && readAloud === aloud) return;
   known = next;
+  aloud = readAloud;
   emit();
 };
 
@@ -50,11 +55,26 @@ const set = (next: VoiceConsent | undefined) => {
  *  from `/api/cloud/token` or `/api/asr/transcribe`): the answer here is stale, so read it again. */
 export const VOICE_CONSENT_REQUIRED_EVENT = 'avibe:voice-consent-required';
 
-// The answer belongs to the reader it was read for: a new reader reads its own.
-subscribeLocalSnapshotPrincipal((next) => {
-  applied = beginVoiceConsentRead();
-  set(undefined);
+// Whether the reader may write here; undefined until the page knows who it is. Who may not has no voice either: the
+// instance refuses the read and the answer, and no question is put to them.
+let mayChat: boolean | undefined;
+
+/** Told with the reader's rights, and `undefined` as they go. A reader who may chat has the answer read at once. */
+export function setVoiceReader(next: boolean | undefined): void {
+  mayChat = next;
   if (next) void refreshVoiceConsent();
+  else closeVoiceConsent();
+}
+
+/** The answer may have changed without a word here: read it again, for a reader known to have one. */
+export function rereadVoiceConsent(): void {
+  if (mayChat) void refreshVoiceConsent();
+}
+
+// The answer belongs to the reader it was read for: a new reader reads its own (`setVoiceReader`).
+subscribeLocalSnapshotPrincipal(() => {
+  applied = beginVoiceConsentRead();
+  set(undefined, false);
 });
 if (typeof window !== 'undefined') {
   window.addEventListener(VOICE_CONSENT_REQUIRED_EVENT, () => {
@@ -75,17 +95,21 @@ export function noteVoiceStatus(data: unknown, read: number = beginVoiceConsentR
   // Superseded by a newer read or a saved answer.
   if (read <= applied) return;
   applied = read;
+  const { read_aloud: readAloud } = data as { read_aloud?: unknown };
   if (!('consent' in data)) {
-    set('granted');
+    set('granted', readAloud === true);
     return;
   }
   const consent = (data as { consent?: unknown }).consent;
-  set(consent === 'granted' || consent === 'declined' ? consent : null);
+  set(consent === 'granted' || consent === 'declined' ? consent : null, readAloud === true);
 }
 
 export function knownVoiceConsent(): VoiceConsent | undefined {
   return known;
 }
+
+/** Whether a partner's message can be read aloud on this Avibe. */
+export const readAloudOffered = (): boolean => aloud;
 
 /** Whether the question is up. */
 export function voiceConsentAsking(): boolean {
@@ -101,7 +125,7 @@ export function subscribeVoiceConsent(listener: () => void): () => void {
 
 /** Put the question up (`VoiceConsentHost` draws it). */
 export function askVoiceConsent(): void {
-  if (asking) return;
+  if (asking || mayChat === false) return;
   asking = true;
   emit();
 }
@@ -144,6 +168,7 @@ export async function resolveVoicePress(): Promise<VoicePress> {
 
 /** Read the answer now (the question does when it opens on an unknown answer). */
 export async function refreshVoiceConsent(): Promise<VoiceConsent | undefined> {
+  if (mayChat === false) return known;
   const read = beginVoiceConsentRead();
   try {
     const response = await apiFetch('/api/asr/status');
@@ -175,6 +200,9 @@ export async function answerVoiceConsent(choice: 'granted' | 'declined'): Promis
 /** This account's answer as the page knows it (undefined: not read yet). */
 export const useVoiceConsent = (): VoiceConsent | undefined =>
   useSyncExternalStore(subscribeVoiceConsent, knownVoiceConsent, knownVoiceConsent);
+
+export const useReadAloudOffered = (): boolean =>
+  useSyncExternalStore(subscribeVoiceConsent, readAloudOffered, readAloudOffered);
 
 /** Whether the question is up. */
 export const useVoiceConsentAsking = (): boolean =>

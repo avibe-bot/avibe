@@ -134,6 +134,7 @@ def test_activity_covers_keys_and_refills_filtered_pages(engine, session, monkey
         rows = [_row(session, f"m{i:03}", f"{i:03}", "070" if i % 2 else None, kind="assistant")
                 for i in range(70)]
         rows.extend(_row(session, f"stop:{i}", "080", kind="user") for i in range(8))
+        rows.extend(_row(session, f"continue:{i}", "081", kind="agent_initiated") for i in range(8))
         rows.extend(dict(_row(session, f"mirror{i}", "090", kind="assistant"),
                          metadata_json='{"reply_tool_envelope":true}') for i in range(20))
         conn.execute(messages.insert(), rows)

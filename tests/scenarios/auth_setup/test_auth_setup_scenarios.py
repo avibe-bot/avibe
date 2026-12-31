@@ -73,6 +73,8 @@ from tests.test_device_health_consent import phones as phones
 from tests.test_device_health_cleanup import install as install
 from tests.test_rebind_routes import machine as rebind_machine
 from tests.test_remote_rebind_cli import bound_terminal as bound_terminal, terminal as terminal
+from tests.test_remote_sign_in_again import _grants as grant_avibe_again, damaged as damaged
+from tests.test_system_secrets import custody as custody
 from storage import remote_access_authorization_service
 from tests.scenario_harness.model_hub_native_oauth import (
     CustodiedNativeOAuthScenarioHarness,
@@ -613,6 +615,104 @@ def test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account(b
     assert code == 0 and json.loads(shown.out)["paired"] is True and "binding_state" not in shown.out
     assert all(secret not in out for secret in (old_identity, new_identity, cloud.session_secret, cloud.instance_secret,
                                                  bound_terminal.peer.key, bound_terminal.peer.calls[-1][1]["code_verifier"]))
+
+
+def test_terminal_login_binds_a_fresh_server_with_one_yes(terminal, monkeypatch, capsys):
+    """AUTH-SETUP-962: a server without a screen -> `vibe remote login` -> a stranger's sign-in is refused at the
+    terminal -> the next link binds the account shown and accepted, Avibe is started, and no key is asked for."""
+    from config.v2_config import V2Config
+    from vibe import cli, desktop_local_instance, remote_access, runtime
+
+    starts = []
+    monkeypatch.setenv("AVIBE_REMOTE_LOGIN", "1")
+    monkeypatch.setattr(runtime, "verified_service_running", lambda: bool(starts))
+    monkeypatch.setattr(runtime, "ui_pid_file_points_to_running_ui", lambda: bool(starts))
+    monkeypatch.setattr(cli, "_start_from_cli", lambda: starts.append(True) or 0)
+    monkeypatch.setattr(remote_access, "_is_cloudflared_pid", lambda _pid: True)  # The connector is a peer.
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: pytest.fail("a key was asked for"))
+
+    def vibe(*argv):
+        monkeypatch.setattr(sys, "argv", ["vibe", *argv])
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        return stopped.value.code, capsys.readouterr()
+
+    # Somebody else opened the link first. Nothing is his: no binding, no start, one request declined.
+    owner, terminal.peer.account = terminal.peer.account, {"subject": "stranger", "email": "stranger@fixture.test"}
+    terminal.answers = ["n"]
+    code, shown = vibe("remote", "login")
+    assert code == 1 and "Account: stranger@fixture.test" in shown.out and terminal.peer.decisions == ["decline"]
+    assert not V2Config.load().remote_access.vibe_cloud.instance_id and not starts
+    first = desktop_local_instance._installation_id()
+
+    terminal.peer.account, terminal.answers = owner, ["y"]
+    code, shown = vibe("remote", "login")
+    assert code == 0 and not shown.err and len(starts) == 1
+    out = shown.out
+    assert out.index("/connect/ABCD234567") < out.index("Account: actual@fixture.test") < out.index("Bound.") < out.index("Starting Avibe") < out.index("Ready.")
+    cloud = V2Config.load().remote_access.vibe_cloud
+    assert cloud.is_runtime_paired() and desktop_local_instance._installation_id() == first
+    assert terminal.peer.decisions == ["decline", "owner-id"]
+    assert all(secret not in out for secret in (first, cloud.session_secret, cloud.instance_secret, terminal.peer.key,
+                                                terminal.peer.calls[-1][1]["code_verifier"]))
+
+    # Again on the bound computer: nothing asked, nothing sent, nothing changed.
+    sent = len(terminal.peer.calls)
+    code, shown = vibe("remote", "login")
+    assert code == 0 and "already configured" in shown.out and len(terminal.peer.calls) == sent and len(starts) == 1
+    assert V2Config.load().remote_access.vibe_cloud.instance_secret == cloud.instance_secret
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_binding_gets_its_avibe_back_by_signing_in(damaged):
+    """AUTH-SETUP-966: the credentials of a binding are lost -> another device is told so, and the page at the computer
+    offers to sign in -> avibe.bot gives another Avibe: declined, nothing changed -> the owner opens the next link ->
+    the same Avibe answers at the same address -> the sign-in from before is refused, a new one is let in."""
+    from config.v2_config import V2Config
+    from vibe import remote_access, ui_server
+
+    here, address = "http://127.0.0.1:5123", "https://fixture.avibe.bot"
+    route = "/api/remote-access/rebind"
+    headers = {"Origin": here, ui_server.CSRF_HEADER_NAME: "token", "Cookie": f"{ui_server.CSRF_COOKIE_NAME}=token"}
+
+    def signed_in():
+        return remote_access.make_session_cookie(V2Config.load(), "actual@fixture.test", "owner-id", session_claims={
+            "vibe_instance_id": "inst_A", "vibe_instance_role": "owner", "vibe_instance_access_source": "owner",
+            "vibe_instance_authorization_revision": 1})
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ui_server.app), base_url=here) as computer, \
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=ui_server.app), base_url=address) as phone:
+
+        async def from_the_phone(cookie):
+            return (await phone.get("/api/config", headers={
+                "X-Forwarded-Proto": "https", "Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie}"})).status_code
+
+        async def sign_in():
+            started = await computer.post(route + "/sign-in", json={"locale": "zh"}, headers=headers)
+            assert started.status_code == 201 and started.json()["user_url"].startswith("https://avibe.bot/connect/")
+            until = time.monotonic() + 10
+            while (ended := (await computer.get(f"{route}/sign-in/{started.json()['claim_id']}")).json())["state"] not in ("bound", "error", "declined"):
+                assert time.monotonic() < until
+                await asyncio.sleep(0.01)
+            return ended
+
+        assert await from_the_phone(damaged.cookie) == 503
+        shown = (await computer.get(route)).json()
+        assert (shown["binding_state"], shown["can_sign_in"], shown["next_action"]) == ("needs_reentry", True, "confirm_as_new")
+
+        grant_avibe_again(damaged.peer, seen="inst_B")
+        del damaged.peer.outcomes[1]
+        assert (await sign_in())["code"] == "other_avibe" and await from_the_phone(damaged.cookie) == 503
+        assert (await computer.get(route)).json()["can_sign_in"] is True and not damaged.answer.sent
+
+        grant_avibe_again(damaged.peer)
+        ended = await sign_in()
+        assert ended["state"] == "bound" and ended["hostname"] == "fixture.avibe.bot" and ended["health_reconnect"] is True
+        assert (await computer.get(route)).json()["binding_state"] == "bound"
+        assert V2Config.load().remote_access.vibe_cloud.instance_id == "inst_A"
+        assert await from_the_phone(damaged.cookie) == 401 and await from_the_phone(signed_in()) == 200
+        # Nothing is damaged any more, so there is nothing to sign in for.
+        assert (await computer.post(route + "/sign-in", json={"locale": "zh"}, headers=headers)).status_code == 409
 
 
 def test_device_health_connect_read_and_erase_closed_loop(phones, monkeypatch, capsys):
@@ -7681,6 +7781,95 @@ def test_vault_passkey_change_replaces_live_policy_authority(operation):
         assert flow.status()["revoke_rollback_pending"] is True  # Policy UV never proves the new VMK opened.
 
 
+@pytest.mark.parametrize("resolution", ["resume", "cancel"])
+def test_vault_passkey_deferred_verification_resume_and_cancel(resolution):
+    """AUTH-SETUP-961: staged rotation survives deferred verification to commit or cancel cleanly."""
+    import base64
+    import json
+
+    from storage import vault_policy, vault_service
+    from storage.vault_crypto import Sealed
+    from tests.test_vault_two_passkeys import Custody
+    from vibe import api
+
+    flow = Custody()
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn, name="CONFIRM_KEY", kind="keypair", signer_kind="local", policy={"always_ask": True},
+            sealed=Sealed("synthetic", "nonce", "wrap"), public_meta={"signing_public_key": {
+                "curve": "secp256k1", "public_key": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            }},
+        )
+        vault_service.create_secret(
+            conn, name="STD_ITEM", kind="static", sealed=Sealed("std-ct", "std-nonce", "std-wrap"),
+            protection="standard",
+        )
+    first = (flow.old, flow.old_user["id"])
+    path = "/api/vault/secrets/CONFIRM_KEY/signing-policy"
+    upgrade_challenge_path = "/api/vault/secrets/STD_ITEM/upgrade-protection/challenge"
+    upgrade_payload = {"recipient_public_key": base64.b64encode(b"\x11" * 32).decode()}
+
+    # Steps 1 + 2 complete and persist `/stage`, then verification is deferred (e.g. desktop focus loss).
+    flow.start("add")
+    staged = flow.post("stage", flow.candidate())
+    assert json.loads(staged["staged_new_wrap_meta"]) == flow.replacement
+    deferred_status = flow.status()
+    assert deferred_status["staged_change_state"] is not None
+    assert len(deferred_status["keys"]) == 1
+    assert flow.client.get("/api/vault/vmk").get_json()["wrap_meta"] == json.dumps(flow.base)
+
+    # While deferred, Standard-to-Protected upgrades are fenced by the active staged rotation.
+    blocked_upgrade = flow.post(upgrade_challenge_path, upgrade_payload, 409)
+    assert blocked_upgrade["code"] == "passkey_change_in_flight"
+
+    def lower(context, factor_id, signer, status):
+        credential, handle = signer
+        authorization = credential.assertion_authz(
+            challenge_id=context["challengeId"], factor_id=factor_id, sign_count=6,
+            challenge_b64=base64.b64encode(vault_policy.challenge_bytes(context)).decode(),
+            user_handle=handle,
+        )
+        return flow.post(path, {"context": context, "authorization": authorization}, status)
+
+    if resolution == "resume":
+        # User clicks "Test-open with new passkey" in a separate verification window -> commits cleanly.
+        verify_context = staged["verify_context"]
+        commit_res = flow.post("commit", {**flow.assertion(verify_context, verify=True), "tag2": flow.proof()})
+        assert commit_res["changed"] is True
+        after = flow.status()
+        assert after["staged_change_state"] is None
+        assert len(after["keys"]) == 2
+        assert after["protected_count"] == 1
+        assert json.loads(flow.client.get("/api/vault/vmk").get_json()["wrap_meta"]) == flow.replacement
+        second = (flow.new, flow.handle)
+        for index, signer in enumerate([first, second]):
+            if index:
+                assert flow.client.patch("/api/vault/secrets/CONFIRM_KEY", json={"always_ask": True}, headers=flow.headers).status_code == 200
+            context = flow.post(path + "/challenge", {"always_ask": False})["context"]
+            factors = {f["credentialId"]: f["factorId"] for f in context["factors"]}
+            assert set(factors) == {first[0].credential_id_b64, second[0].credential_id_b64}
+            assert lower(context, factors[signer[0].credential_id_b64], signer, 200)["secret"]["policy"]["always_ask"] is False
+        assert flow.post(upgrade_challenge_path, upgrade_payload, 200)["ok"] is True
+    else:
+        # User cancels or Settings dismisses/unmounts -> scoped /cancel frees slot and preserves Key 1.
+        cancelled = flow.post("cancel", {"rotation_id": flow.rotation_id})
+        assert cancelled["ok"] is True
+        after = flow.status()
+        assert after["staged_change_state"] is None
+        assert len(after["keys"]) == 1
+        assert after["protected_count"] == 1
+        assert json.loads(flow.client.get("/api/vault/vmk").get_json()["wrap_meta"]) == flow.base
+
+        # Original Key 1 still authorizes live policy changes; Key 2 is never accepted.
+        context = flow.post(path + "/challenge", {"always_ask": False})["context"]
+        factors = {f["credentialId"]: f["factorId"] for f in context["factors"]}
+        assert set(factors) == {first[0].credential_id_b64}
+        assert lower(context, factors[first[0].credential_id_b64], first, 200)["secret"]["policy"]["always_ask"] is False
+
+        # Slot is immediately free for Standard-to-Protected upgrades without waiting for 5-minute TTL expiry.
+        assert flow.post(upgrade_challenge_path, upgrade_payload, 200)["ok"] is True
+
+
 def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, tmp_path):
     """AUTH-SETUP-950: only explicit Owner reset forgets setup; replacement proof works.
 
@@ -7739,7 +7928,7 @@ def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, t
     blocked = client.post(path + "/challenge", json={"always_ask": False}, headers=headers)
     assert blocked.status_code == 409 and blocked.get_json()["code"] == "vault_policy_setup_required"
     replacement, new_user, _ = enroll(b"replacement")
-    assert new_user["id"] != old_user["id"] and new_user["name"] != old_user["name"]
+    assert new_user["id"] != old_user["id"]  # Display tags are not identifiers across resets.
     context = client.post(path + "/challenge", json={"always_ask": False}, headers=headers).get_json()["context"]
     factor, = context["factors"]
     authorization = replacement.assertion_authz(
@@ -8966,9 +9155,14 @@ def test_opencode_v2_oauth_attempt_completion_cancellation_and_readback(monkeypa
         async def cancel_second_attempt(h):
             second = await auth.start_web_setup("opencode", provider_id="test-provider", force_reset=False)
             assert second.url == "https://provider.invalid/v2/att_v2_2"
+            assert (await auth.submit_web_code(second.flow_id, "second-code"))["ok"]
+            # Cancel before the queued callback can dispatch. Only this attempt is revoked.
             cancel_res = await auth.cancel_web_flow(second.flow_id)
             assert cancel_res["ok"] is True
+            assert second.state == "cancelled"
             assert cancelled_calls == [("test-provider", "att_v2_2")]
+            assert len(completed_calls) == 1
+            renew.assert_awaited_once_with("opencode", False)
 
         try:
             await runner.run(

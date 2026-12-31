@@ -110,6 +110,51 @@ async def test_earlier_record_turn_dispatch_and_raw_ledger_share_membership(engi
     assert sorted(r['input'] for r in sql(engine, 'SELECT * FROM turns')) == ['abandoned input', 'kept input']
 
 
+async def test_tool_results_hydrate_only_visible_context_events(engine, session, transcript):
+    from core.agent_core.messages import ToolCallBlock, ToolResultMessage, UserMessage, text
+    from tests.test_payload_blobs import _compact_event_row
+    from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, instance_owner_context
+
+    owner = instance_owner_context()
+    member = AuthorizationContext(is_remote=True, instance_role="member")
+    viewer = AuthorizationContext(is_remote=True, instance_role="viewer")
+    query = "SELECT id, content_json FROM tool_results ORDER BY context_seq"
+
+    async def add_pair(label):
+        await transcript.consume_input(session, _input(engine, session, label), UserMessage((text(label),)))
+        calls = [ToolCallBlock(f"{label}-{n}", "read", {}) for n in range(2)]
+        await transcript.append_response(session, assistant("", calls=tuple(calls)), final=False)
+        expected = []
+        for call in calls:
+            message = ToolResultMessage(call.id, "read", (text(f"{call.id} 工具\n" * 300),))
+            row = await transcript.append_tool_result(session, message, details={"opaque": label})
+            with engine.begin() as conn:
+                raw = conn.exec_driver_sql("SELECT content_json FROM agent_events WHERE id=?", (row.row_id,)).scalar_one()
+                expected.append({"id": row.row_id, "content_json": raw})
+                if call == calls[0]:
+                    _compact_event_row(conn, row.row_id)
+        await transcript.append_response(session, assistant("done"), final=True)
+        return expected
+
+    point = _save(engine, session)
+    before = await add_pair("abandoned")
+    for allowed in (owner, member):
+        assert sql(engine, query, allowed) == before
+    with pytest.raises(InstanceAuthorizationError):
+        sql(engine, query, viewer)
+    context_return.switch(engine, session, point, save_present=False)
+    after = await add_pair("retained")
+    for allowed in (owner, member):
+        assert sql(engine, query, allowed) == after
+    with pytest.raises(InstanceAuthorizationError):
+        sql(engine, query, viewer)
+    for allowed in (owner, member):
+        for statement in ("SELECT * FROM payload_blobs", "SELECT * FROM main.agent_events",
+                          "WITH tool_results AS (SELECT * FROM payload_blobs) SELECT * FROM tool_results"):
+            with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized"):
+                sql(engine, statement, allowed)
+
+
 async def test_kept_internal_turn_is_an_anchor_not_a_chat_bubble(engine, session, transcript, tmp_path):
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('kept answer'))], [Done(assistant('lost answer'))]])
 
@@ -158,12 +203,11 @@ async def test_display_mask_before_windows_limits_index_fallback_and_fork(engine
     saved = context_return.switch(engine, session, first, save_present=True)['saved_point_id']
     # The stored clock/preview can still point outside the returned history.
     # Neither list nor a live card may quote the abandoned branch in its line.
-    from storage import topic_list, topic_list_setting
+    from storage import topic_list
     from tests.test_topic_list import _event
     from vibe.authorization import instance_owner_context
 
     owner = instance_owner_context()
-    topic_list_setting.apply(engine, {'enabled': True})
     with engine.connect() as conn:
         card = messages.get_inbox_session(conn, session)
         assert card['preview_message_id'] == late and card['summary'] is None

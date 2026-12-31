@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 
 from storage import context_visibility, message_revisions, room_numbers
 from storage.models import messages
@@ -34,22 +34,24 @@ def _optional(conn):
         logging.getLogger(__name__).warning('Chat quote unavailable: %s', type(exc).__name__)
 
 
-def _sources(conn, targets):
+def _sources(conn, targets, *, apps=False, gone=False):
+    """``apps``: also what stands in a chat app. Only a button pressed there quotes it. ``gone``: also what was taken out of the
+    chat since: what somebody has marked or kept he still finds on his list."""
     from storage.messages_service import _history_by_id, _in_chat
 
     page = _history_by_id().columns(*messages.c).subquery()
     m = page.c
     stmt = select(m.id, m.session_id, m.scope_id, m.type, m.context_seq, m.author, m.author_id, m.created_at,
                   m.content_text, m.content_json, func.json_extract(m.metadata_json, '$.topic_unsent').label('unsent')).where(
-        _in_chat(page), m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
-        ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result'])))
+        _in_chat(page), true() if apps else m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
+        ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result', 'interim'])))
     mask = context_visibility.Membership(conn.connection.driver_connection)
     try:
         rows = conn.execute(stmt, {'ids': list({mid for _, mid in targets})})
         return {(r.session_id, r.id): dict(r._mapping) for r in rows
                 if (r.session_id, r.id) in targets
                 and not (r.unsent == 1 and r.author == 'user')
-                and mask.message(r.session_id, r.id, r.context_seq)}
+                and (gone or mask.message(r.session_id, r.id, r.context_seq))}
     finally:
         mask.close()
 
@@ -68,9 +70,9 @@ def _display(row, body, *, old=False):
     return shown, attachments
 
 
-def source(conn, sid, mid):
+def source(conn, sid, mid, *, gone=False):
     """A message of this chat that can be pointed at, or None."""
-    return _sources(conn, {(sid, mid)}).get((sid, mid))
+    return _sources(conn, {(sid, mid)}, gone=gone).get((sid, mid))
 
 
 def shown(row):
@@ -91,7 +93,7 @@ def request_key(value):
 
 
 #: A mention is one word however it is spelled: ``@<agent:name>``, ``@<Name>`` and ``@name``, ``#<session>`` and ``#session``.
-_MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot):)?([^<>\n]+)>')
+_MENTION = re.compile(r'(?<=[@#])<(?:(?:agent|bot|mail):)?([^<>\n]+)>')
 
 
 _NAME = frozenset('abcdefghijklmnopqrstuvwxyz0123456789_-')
@@ -220,6 +222,33 @@ def capture(conn, sid, value, *, previous=None, letter=None):
             version, span, _ = _found(conn, sid, row, body, selection)
             return dict(message_id=mid, author=row['author'], at=row['created_at'], version=version, span=span, form=2)
     return False
+
+
+def pressed(conn, sid, mid, held=None):
+    """A button he pressed quotes the message it stands on, whole, as he had it before him: in version ``held`` where the page
+    says so. Every surface sends the message alone, so the quote is made here (owner, 2026-12-29)."""
+    with _optional(conn):
+        if row := _sources(conn, {(sid, mid)}, apps=True).get((sid, mid)):
+            row, body = _as_of(conn, sid, row, json.loads(row['content_json'] or '{}'), held) or (row, {'withdrawn': True})
+            if not body.get('withdrawn') and any(_display(row, body)):
+                return dict(message_id=mid, author=row['author'], at=row['created_at'], version=body.get('revision'), span=None, form=2)
+    return None
+
+
+#: How many of a Session's answers in a chat app are looked through for the one a button stands on.
+_ANSWERS = 200
+
+
+def pressed_in_app(conn, sid, app, app_message):
+    """The same in a chat app. That names its own message, whose id was kept with ours when it went out (``carried_ids``)."""
+    with _optional(conn):
+        # One look for each kind keeps to the index by kind, and the unary plus out of the others: the writer's lock is held.
+        answers = ' UNION ALL '.join(f'''SELECT * FROM (SELECT id, metadata_json FROM messages WHERE session_id=? AND type='{kind}'
+            AND +platform=? AND +author='agent' ORDER BY created_at DESC LIMIT {_ANSWERS})''' for kind in ('result', 'output'))
+        mid = conn.exec_driver_sql(f'''SELECT id FROM ({answers}) WHERE CASE WHEN json_valid(metadata_json) THEN
+            EXISTS (SELECT 1 FROM json_each(metadata_json,'$.carried_ids') WHERE value=?) END LIMIT 1''', (sid, app, sid, app, app_message)).scalar()
+        return pressed(conn, sid, mid) if mid else None
+    return None
 
 
 def _as_of(conn, sid, row, body, version):
@@ -415,7 +444,7 @@ def named(conn, sid, content):
             words = first_words(quote.get('text')) if quote['state'] == 'ok' else ''
             words += '…' if words and quote.get('more') and not words.endswith('…') else ''
             other = 'taken back since' if quote['state'] != 'ok' else f"a {'picture' if quote['kind'] == 'image' else 'file'}" if 'kind' in quote else ''
-            said.append(' '.join(filter(None, (f"all of {quote['number'] or quote['message_id']}",
+            said.append(' '.join(filter(None, (f"all of {quote['number'] or room_numbers.number_for(conn, sid, quote['message_id']) or quote['message_id']}",
                                                f'"{words}"' if words else other and f'({other})'))))
         rows = _sources(conn, {(sid, each['message_id']) for each in inside if 'nth' in each}) if any('nth' in each for each in inside) else {}
         numbers = [f"{room_numbers.number_for(conn, sid, each['message_id']) or each['message_id']}"
@@ -437,8 +466,10 @@ def _which_of(conn, sid, ref, row):
 
 def heard(conn, sid, content):
     """The line above an input that quotes a message, from the server's own reference and never from a sender's."""
+    from storage.agent_session_rows import bot_handle_for_session
+
     row, = project(conn, [{'session_id': sid, 'content': content}])
-    return line(sid, row['quote']) if 'quote' in row else None
+    return line(bot_handle_for_session(conn, sid) or sid, row['quote']) if 'quote' in row else None
 
 
 def _answered(author, metadata):
@@ -531,7 +562,7 @@ def project(conn, rows, context=None, *, editable=False):
             pending.append((row, None, (row.get('session_id'), mid)))
     if pending and conn is not None:
         with _optional(conn):
-            sources = _sources(conn, {key for _, _, key in pending})
+            sources = _sources(conn, {key for _, _, key in pending}, apps=True)
             room_numbers.attach(conn, list(sources.values()))
             with _optional(conn):
                 attach_sender_labels(conn, list(sources.values()))
@@ -587,13 +618,15 @@ def _letter_told(conn, ref):
     in the letter. An address stands here only where it is proven; what a mail merely calls itself is said when it is read."""
     from core.first_prompt import first_words
     from core.mail import _SUFFIX
+    from core.mail_comes_down import way
+    from core.mail_enclosed import beginning
     from core.mail_list import quoted
     from storage.models import mail_letters as letters, mail_numbers
 
     if ref['letter']['id'] not in quoted(conn, [ref['letter']]):
         return 'a letter that is no longer there'
     c = letters.c
-    row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), mail_numbers.c.number,
+    row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), c.enclosed, mail_numbers.c.number,
                               func.json_extract(c.outside, '$.proof').label('proof'), c.outside.is_not(None).label('ordinary')).select_from(letters).outerjoin(
         mail_numbers, mail_numbers.c.row_id == c.id).where(c.id == ref['letter']['id'])).one()
     mine, number = row.route == 'outgoing', row.number
@@ -602,8 +635,10 @@ def _letter_told(conn, ref):
         address = None
     which = '/'.join(str(each) for each in (address, number) if each)
     if mine:  # It can look this one up nowhere once it has forgotten it. These words are its own.
-        words = first_words(row.subject or row.body)
-        return ' '.join(filter(None, ('your letter', which, words and f'"{words}"')))
+        words = first_words(row.subject or beginning(row.body, row.enclosed))
+        up = way(conn, ref['letter']['id']).get('up')
+        return ' '.join(filter(None, ('your letter', which, words and f'"{words}"', up and (
+            '(not sent: `vibe outbox --all` says why)' if up.get('ended') else '(not sent yet: `vibe outbox` says how far its files are, and why if they stopped)'))))
     return ' '.join(filter(None, ('the letter', which, number and f'(`vibe inbox read {number}`)')))
 
 

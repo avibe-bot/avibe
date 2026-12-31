@@ -1010,6 +1010,9 @@ describe('ContextRewritePage & SessionPicker UI', () => {
       fireEvent.click(screen.getByRole('button', { name: '关闭' }));
       expect(screen.getByRole('button', { name: '保存并生效' })).not.toBeNull();
       expect(pageRoot.style.height).toBe('460px');
+      // Phone branch keeps the settings glow directly on its non-scrolling pane (already scroll-attached).
+      expect(pageRoot.className.split(/\s+/)).toContain('page-glow-settings');
+      expect(pageRoot.querySelector('[data-context-rewrite-glow]')).toBeNull();
 
       // Dismiss keyboard -> visualViewport restores to 844 -> inline overrides clear cleanly.
       mockVV.height = 844;
@@ -1502,5 +1505,27 @@ describe('ContextRewritePage & SessionPicker UI', () => {
         botsValue,
       ),
     ).toBe('产品伙伴');
+  });
+
+  it('paints the desktop context editor glow on a bottom-right viewport-sized backdrop layer', async () => {
+    viewportState.isDesktop = true;
+    const { container } = renderEditor();
+    await waitFor(() => expect(container.querySelector('[data-context-rewrite-page]')).not.toBeNull());
+    const pane = container.querySelector('[data-context-rewrite-page]') as HTMLElement;
+    const glow = pane.querySelector('[data-context-rewrite-glow]') as HTMLElement | null;
+    expect(pane.className.split(/\s+/)).toEqual(expect.arrayContaining(['relative', 'isolate', 'overflow-clip']));
+    expect(pane.className.split(/\s+/)).not.toContain('page-glow-settings');
+    expect(glow).not.toBeNull();
+    expect(glow?.getAttribute('aria-hidden')).toBe('true');
+    expect(glow?.className.split(/\s+/)).toEqual(expect.arrayContaining([
+      'pointer-events-none',
+      'absolute',
+      'bottom-0',
+      'right-0',
+      '-z-10',
+      'h-screen',
+      'w-screen',
+      'page-glow-settings',
+    ]));
   });
 });

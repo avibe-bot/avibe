@@ -1150,8 +1150,8 @@ def test_backend_auth_endpoint_rejects_invalid_shape():
     assert resp.json() == {"ok": False, "error": "model must be a string"}
 
 
-async def _dispatch_round_trip(body: dict) -> httpx.Response:
-    app = internal_server.create_app(_build_controller_double())
+async def _dispatch_round_trip(body: dict, *, app=None) -> httpx.Response:
+    app = app or internal_server.create_app(_build_controller_double())
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.post("/internal/dispatch_async", json=body)
@@ -1384,6 +1384,53 @@ def test_dispatch_forwards_session_routing_into_platform_specific(monkeypatch, t
     # self-anchor to their id.
     assert target.get("session_anchor") == session_id
     assert target.get("metadata", {}).get("fork_source_native_session_id") == "thread-source"
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_dispatch_readbacks_share_routing_connection_and_reuse_acceptance(monkeypatch, tmp_path, accepted):
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine, session = _create_test_session(tmp_path, native_id="dispatch_reads")
+    with engine.begin() as conn:
+        delivery = _reserve_submission(conn, scope_id=session["scope_id"], session_id=session["id"], text="hi")
+    controller = _build_controller_double()
+    app = internal_server.create_app(controller)
+    manager = controller.session_turns
+    submit = manager.submit
+    checkouts = []
+    phase = "routing"
+
+    def opened(conn):
+        if phase:
+            checkouts.append(phase)
+
+    async def run(_sid, context, _text, **kwargs):
+        if accepted:
+            _bind_test_native_start(engine, context)
+
+    async def observe_submit(*args, **kwargs):
+        nonlocal phase
+        # Count only the HTTP adapter's work, never the delivery owner's transactions.
+        phase = None
+        result = await submit(*args, **kwargs)
+        phase = "settlement"
+        return result
+
+    manager._run = run
+    manager.submit = observe_submit
+    event.listen(Engine, "engine_connect", opened)
+    try:
+        response = asyncio.run(_dispatch_round_trip({
+            "session_id": session["id"], "user_message_id": delivery["id"],
+        }, app=app))
+    finally:
+        event.remove(Engine, "engine_connect", opened)
+    assert response.status_code == 202
+    assert response.json()["delivery_state"] == ("accepted" if accepted else "claimed")
+    assert response.json()["message_id"] == (delivery["id"] if accepted else None)
+    assert checkouts == (["routing"] if accepted else ["routing", "settlement"])
 
 
 def test_dispatch_async_starts_turn_and_returns_202(monkeypatch, tmp_path):
@@ -1845,9 +1892,9 @@ def test_dispatch_async_restores_message_kind_from_reserved_delivery(
     dispatch_kinds: list[object] = []
     build_dispatch_payload = internal_server._build_dispatch_payload
 
-    async def observe_dispatch_payload(payload):
+    def observe_dispatch_payload(payload, *, conn):
         dispatch_kinds.append(payload.get("message_kind"))
-        return await build_dispatch_payload(payload)
+        return build_dispatch_payload(payload, conn=conn)
 
     monkeypatch.setattr(
         internal_server,
@@ -3244,9 +3291,9 @@ def test_turn_state_repairs_a_stale_running_projection_without_waiting_for_the_w
     writer for the whole busy timeout, so the repair never waits for it: while the writer is held the read answers at
     once and leaves the projection for the next read, which repairs it."""
     import sqlite3
-    import threading
-    import time
+    from contextlib import closing
 
+    from storage import agent_session_rows
     from storage.models import agent_sessions
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -3258,17 +3305,16 @@ def test_turn_state_repairs_a_stale_running_projection_without_waiting_for_the_w
         )
     app = internal_server.create_app(_build_controller_double())
     transport = httpx.ASGITransport(app=app)
-    held, release = threading.Event(), threading.Event()
+    # A timed-out writer attempt could also leave the status unchanged. Check the
+    # actual SQLite wait budget at reservation, not the time spent serving HTTP.
+    reserve = agent_session_rows.reserve_write_lock
+    busy_timeouts = []
 
-    def another_process_holds_the_writer() -> None:
-        holder = sqlite3.connect(engine.url.database, timeout=10)
-        try:
-            holder.execute("BEGIN IMMEDIATE")
-            held.set()
-            release.wait(2.0)
-            holder.rollback()
-        finally:
-            holder.close()
+    def observe_reservation(conn):
+        busy_timeouts.append(conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
+        return reserve(conn)
+
+    monkeypatch.setattr(agent_session_rows, "reserve_write_lock", observe_reservation)
 
     def stored_status() -> str:
         with engine.connect() as conn:
@@ -3277,28 +3323,23 @@ def test_turn_state_repairs_a_stale_running_projection_without_waiting_for_the_w
             ).scalar_one()
 
     async def _go():
-        holder = threading.Thread(target=another_process_holds_the_writer)
-        holder.start()
-        assert await asyncio.to_thread(held.wait, 5)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            started = time.monotonic()
-            contended = (await client.get(f"/internal/turn-state/{session_id}")).json()
-            answered_in = time.monotonic() - started
-            status_while_held = stored_status()
-            release.set()
-            await asyncio.to_thread(holder.join, 5)
+            with closing(sqlite3.connect(engine.url.database)) as holder:
+                holder.execute("BEGIN IMMEDIATE")
+                response = await asyncio.wait_for(client.get(f"/internal/turn-state/{session_id}"), 10)
+                contended = response.json()
+                assert busy_timeouts == [0]
+                assert stored_status() == "running"
             repaired = (await client.get(f"/internal/turn-state/{session_id}")).json()
-        return answered_in, contended, status_while_held, repaired
+        return contended, repaired
 
     from core.inbox_events import bus
 
     published = []
     monkeypatch.setattr(bus, "publish", lambda *args: published.append((threading.get_ident(), *args)))
-    answered_in, contended, status_while_held, repaired = asyncio.run(_go())
+    contended, repaired = asyncio.run(_go())
     assert published == [(threading.get_ident(), "session.status", {"session_id": session_id, "agent_status": "idle"})]
-    assert answered_in < 0.5, f"the turn-state read waited {answered_in:.2f}s for SQLite's writer on the loop"
     assert contended["in_flight"] is False and contended["recovered_agent_status"] is False
-    assert status_while_held == "running"
     assert repaired["recovered_agent_status"] is True
     assert stored_status() == "idle"
 

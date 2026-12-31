@@ -22,6 +22,7 @@ from config.atomic_io import read_snapshot
 from config.discovered_chats import DiscoveredChatsStore
 from config.json_time import (
     json_dumps as _json_dumps,
+    parse_iso_datetime,
     utc_now_iso as _utc_now_iso,
 )
 from config.v2_sessions import (
@@ -150,7 +151,7 @@ def _valid_import_receipts(values: tuple, *, allow_missing_deferred: bool = Fals
     try:
         for value in values[:2]:
             timestamp = json.loads(value)
-            if not isinstance(timestamp, str) or datetime.fromisoformat(timestamp).tzinfo is None:
+            if not isinstance(timestamp, str) or parse_iso_datetime(timestamp).tzinfo is None:
                 return False
         if values[3] != "true":
             return False

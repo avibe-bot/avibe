@@ -1,6 +1,6 @@
 // The eyes of the chat in a row of the topic list, the Inbox and the desktop sidebar, in the place of the unread count.
-// They say what they say in the chat: the partner has taken in the reader's last message there and has not answered
-// yet. A count wins the place; else the eyes; else nothing. The second line is the last message, here the reader's own.
+// They say what they say in the chat: the instance has the reader's last message there, and the partner has not answered
+// it yet. A count wins the place; else the eyes; else nothing. The second line is the last message, here the reader's own.
 import { Route, Routes } from 'react-router-dom';
 
 import { AppShell } from '@/components/AppShell';
@@ -134,7 +134,7 @@ const inbox = workbenchFixtures(anyLanguage, {
   seenChats: [SEEN_CHAT],
   inboxSessions: conversations,
   unreadBySession: Object.fromEntries(conversations.filter((each) => each.unread_count > 0).map((each) => [each.session_id, each.unread_count])),
-  storage: { 'vibe-remote:inbox-filter': JSON.stringify({ tab: 'all', leftAt: 0 }) },
+  inboxTab: 'all',
   notificationPreferences: { sessions: false },
 });
 

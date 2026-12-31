@@ -375,6 +375,13 @@ class TelegramBot(BaseIMClient):
         task.add_done_callback(self._handle_update_task_done)
 
     async def _handle_scoped_update(self, update: dict[str, Any], scope_key: str) -> None:
+        # An ordinary update ahead of /new may already hold this gate waiting for Stop.
+        if scope_key in self._scoped_stop_tasks and (message := update.get("message")):
+            text, entities = self._text_and_entities(message)
+            text = self._strip_leading_bot_mention(self._normalize_command_text(text), entities)
+            if self.extract_command_action(text) == "new":
+                await self._handle_update(update)
+                return
         gate = self._update_scope_gates.get(scope_key)
         if gate is None:
             gate = _TelegramUpdateScopeGate(lock=asyncio.Lock())
@@ -424,28 +431,22 @@ class TelegramBot(BaseIMClient):
 
     def _extract_update_scope_key(self, update: dict[str, Any]) -> Optional[str]:
         callback_query = update.get("callback_query") or {}
-        if callback_query:
-            message = callback_query.get("message") or {}
-            chat = message.get("chat") or {}
-            from_user = callback_query.get("from") or {}
-            return self._raw_interaction_scope_key(chat=chat, from_user=from_user)
-
-        message = update.get("message") or {}
-        if message:
-            chat = message.get("chat") or {}
-            from_user = message.get("from") or {}
-            return self._raw_interaction_scope_key(chat=chat, from_user=from_user)
-
-        return None
-
-    def _raw_interaction_scope_key(self, *, chat: dict[str, Any], from_user: dict[str, Any]) -> Optional[str]:
+        message = (callback_query or update).get("message") or {}
+        chat = message.get("chat") or {}
+        from_user = (callback_query or message).get("from") or {}
         chat_id = str(chat.get("id") or "").strip()
         user_id = str(from_user.get("id") or "").strip()
         if not chat_id or not user_id:
             return None
-        is_dm = chat.get("type") == "private"
-        scope = user_id if is_dm else chat_id
-        return f"{scope}:{user_id}"
+        # Use the same topic as Stop, including the implicit General topic.
+        return self._interaction_scope_key(MessageContext(
+            user_id, chat_id, "telegram", message.get("message_thread_id"),
+            platform_specific={
+                "is_dm": chat.get("type") == "private",
+                "is_forum": chat.get("is_forum"),
+                "is_topic_message": message.get("is_topic_message"),
+            },
+        ))
 
     async def _spawn_message_callback_task(self, context: MessageContext, text: str) -> None:
         if not self.on_message_callback:
@@ -498,7 +499,8 @@ class TelegramBot(BaseIMClient):
             if not explicitly_addressed:
                 return
 
-        denial = self.check_authorization(
+        denial = await self.authorize_message(
+            message_id=context.message_id, reply_thread=context.thread_id,
             user_id=context.user_id,
             channel_id=context.channel_id,
             thread_id=resolve_context_thread_id(context),
@@ -520,7 +522,7 @@ class TelegramBot(BaseIMClient):
         scope_key = self._interaction_scope_key(context)
         parsed = self.parse_text_command(text, allow_plain_bind=allow_plain_bind)
         if parsed and parsed[0] == "stop" and (handler := self.on_command_callbacks.get("stop")):
-            self._spawn_scoped_stop(scope_key, context, handler, parsed[1], notice=self._t("error.stopFailedShort"))
+            self._spawn_scoped_stop(scope_key, self._run_stop(context, handler, parsed[1]))
             return
         if await self.dispatch_text_command(context, text, allow_plain_bind=allow_plain_bind):
             return
@@ -535,7 +537,8 @@ class TelegramBot(BaseIMClient):
                 and not explicitly_addressed
             ):
                 return
-            denial = self.check_authorization(
+            denial = await self.authorize_message(
+                message_id=context.message_id, reply_thread=context.thread_id,
                 user_id=context.user_id,
                 channel_id=context.channel_id,
                 thread_id=resolve_context_thread_id(context),
@@ -549,6 +552,11 @@ class TelegramBot(BaseIMClient):
                     await self.send_message(context, denial_text)
                 return
 
+        if self.on_message_callback and self._is_inline_stop(text, bool(resolve_context_thread_id(context) or context.thread_id)):
+            self._spawn_scoped_stop(
+                self._interaction_scope_key(context), self._run_stop(context, self.on_message_callback, text)
+            )
+            return
         await self._spawn_message_callback_task(context, text)
 
     def _effective_require_mention(self, context: MessageContext) -> bool:

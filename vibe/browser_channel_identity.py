@@ -210,6 +210,15 @@ def _custody_matches(checkpoint, active, epoch):
                for item in (checkpoint.ack, checkpoint.put))
 
 
+def registered_epoch() -> str | None:
+    """The pairing that this computer's browser key was made under, as its file says; ``None`` where it says nothing."""
+    try:
+        state = _read_key()
+        return state["active"]["pairing_epoch"] if state and state["active"] else None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
 def custody_intact(db, checkpoint, epoch):
     """Inspect local evidence only; never invoke the custody helper during readback."""
     state = _read_key()
@@ -219,13 +228,27 @@ def custody_intact(db, checkpoint, epoch):
     return _custody_matches(checkpoint, active, epoch)
 
 
-def _registered_slot(config: V2Config, *, db=None) -> dict:
+def _registered_slot(config: V2Config, *, db=None, active=None) -> dict:
     scope = _scope(config, db=db)
-    saved = _read_key()
-    active = saved["active"] if saved else None
+    if active is None:
+        saved = _read_key()
+        active = saved["active"] if saved else None
     if not active or active.get("scope") != list(scope) or reset_in_progress():
         raise _state_unavailable()
     return active
+
+
+def read_registration_evidence():
+    """Return comparable facts without consulting current pairing availability."""
+    try:
+        saved = _read_key()
+        active = saved["active"] if saved else None
+        if active and "receipt_id" in active:
+            fingerprint = hashlib.sha256(custody.decode_field(active["public_key"], 32)).hexdigest()
+            return active, _KEY_VERSION, fingerprint
+    except (OSError, ValueError, RecursionError):
+        pass
+    raise _state_unavailable() from None
 
 
 def registration_allows(config: V2Config, binding_id: str, receipt_id: str, *, db=None) -> bool:
@@ -315,6 +338,12 @@ def _register_browser_identity(
             # Configuration I/O must precede the final incarnation check.
             device_channel_release.require_browser_account_channel(generation=generation)
 
+    def require_current_endpoints(*, winner_proven=False):
+        # This check is last inside each writer. An exact winner can settle
+        # the frozen intent as history even when this publication is stale.
+        if endpoints_current is not None and not endpoints_current() and not winner_proven:
+            raise MobileError(browser_publication.VERIFICATION_PENDING, 503)
+
     def compare_and_clear(db):
         # A definitive registrar conflict still invalidates the exact receipt
         # during a temporary pause, but cannot clear a different generation or
@@ -325,11 +354,13 @@ def _register_browser_identity(
         current = V2Config.load(recover=False)
         cloud = current.remote_access.vibe_cloud
         pinned = (pairing_epoch(current), cloud.public_url, cloud.issuer, cloud.jwks_uri, cloud.instance_kind)
-        if (current.load_warnings or pinned != expected or device_binding(current) != expected_binding
+        if ((controller_generation is not None and reset_in_progress())
+                or current.load_warnings or pinned != expected or device_binding(current) != expected_binding
                 or lifecycle.read(db) != getattr(decision, "decision", decision)
                 or _pairing_retired(binding=expected_binding, epoch=pinned[0], db=db)):
             return
         if _read_key() == snapshot and "receipt_id" in active:
+            require_current_endpoints()
             _write_key({name: active[name] for name in ("pairing_epoch", "public_key", "sealed_key")})
 
     with config_file_lock(), device_channel_registry.settings_writer() as db:
@@ -368,6 +399,7 @@ def _register_browser_identity(
         fields["lan_candidates"] = lan_candidates
     if controller_generation is None:
         require_current_scope()
+        require_current_endpoints()
         try:
             receipt = _device_json_request(config, "PUT", "browser-channel-key", fields, timeout=5.0)
         except BackendRequestError as error:
@@ -381,9 +413,8 @@ def _register_browser_identity(
     else:
         def send(method, payload):
             require_current_scope()
-            if (method == "PUT" and ("loopback_port" in payload or "lan_candidates" in payload)
-                    and endpoints_current is not None and not endpoints_current()):
-                raise MobileError(browser_publication.VERIFICATION_PENDING, 503)
+            if method in {"PUT", "POST"}:
+                require_current_endpoints()
             try:
                 return browser_publication_recovery.request(config, method, payload)
             except BackendRequestError as error:
@@ -397,11 +428,12 @@ def _register_browser_identity(
             except (OSError, ValueError, RecursionError, http.client.HTTPException):
                 raise MobileError(browser_publication.VERIFICATION_PENDING, 503) from None
 
-        def commit(previous, updated):
+        def commit(previous, updated, *, winner_proven=False):
             with config_file_lock(), device_channel_registry.settings_writer() as db:
                 require_current_scope(db=db)
                 if browser_publication.require(generation, db=db) != previous or _read_key() != snapshot:
                     raise _state_unavailable()
+                require_current_endpoints(winner_proven=winner_proven)
                 browser_publication.store(updated)
 
         if not _custody_matches(checkpoint, active, epoch):
@@ -430,6 +462,7 @@ def _register_browser_identity(
             raise
         if _read_key() != snapshot:
             raise _state_unavailable()
+        require_current_endpoints()
         if active.get("binding_id") == binding_id and active.get("scope") == list(expected):
             receipt_id = active["receipt_id"]
         else:

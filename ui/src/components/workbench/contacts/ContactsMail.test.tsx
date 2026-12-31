@@ -1,13 +1,14 @@
 /* @vitest-environment jsdom */
 // 「邮件」: which list the page asks for, what a tap opens, and where Back leads. The views have tests of their own.
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, type InitialEntry } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiContext } from '@/context/apiContextInstance';
 import type { ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { ToastProvider } from '@/context/ToastProvider';
 import i18n from '@/i18n';
 import type { Bot } from '@/lib/bots';
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
@@ -49,10 +50,10 @@ const friend = {
   with: [{ bot: 'release', name: '发布负责人', letters: 2, last: '2026-12-26T01:00:00Z' }],
 };
 const drafts = { getSessionDraft: vi.fn(), getCachedSessionDraft: vi.fn(), setSessionDraft: vi.fn() };
-const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, blocked: [] as object[], threads: {} as Record<string, object>, seen: [] as string[] };
+const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, blocked: [] as object[], threads: {} as Record<string, object>, seen: [] as string[], acts: [] as string[], refuse: [] as (Response | Promise<Response>)[], contacts: null as Promise<Response> | null };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-function serve(path: string, init?: RequestInit): Response {
+function serve(path: string, init?: RequestInit): Response | Promise<Response> {
   const [route, query = ''] = path.split('?');
   const get = new URLSearchParams(query);
   if (route === '/api/mail/threads') {
@@ -72,7 +73,25 @@ function serve(path: string, init?: RequestInit): Response {
     state.seen.push(JSON.parse(String(init?.body)).id);
     return answer({ ok: true });
   }
-  if (route === '/api/mail/friends') return answer({ cannot_check: false, friends: [friend], requests: [], proposals: [], sent: [], blocked: state.blocked });
+  if (route === '/api/mail/friends') return state.contacts ?? answer({ cannot_check: false, friends: [friend], proposals: [], sent: [], blocked: state.blocked });
+  if (route === '/api/mail/friends/add') {
+    const body = JSON.parse(String(init?.body || '{}')) as { address?: string };
+    return answer({
+      ok: true,
+      friend: {
+        ...friend,
+        id: 'f_added',
+        address: body.address ?? STRANGER.address,
+        name: null,
+        named: false,
+      },
+    });
+  }
+  if (route === '/api/mail/friends/block' || route === '/api/mail/friends/report') {
+    const name = route.split('/').pop()!;
+    state.acts.push(`${name} ${JSON.parse(String(init?.body)).id}`);
+    return state.refuse.shift() ?? answer(name === 'report' ? { reported: true } : {});
+  }
   if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
   if (route === '/api/mail/strangers') return state.strangers ? answer({ count: 1, senders: [] }) : answer({ available: false, reason: 'not_offered' });
   if (route === '/api/mail/quiet') return answer({ count: 0, senders: [] });
@@ -95,7 +114,8 @@ const element = (selector: string) =>
   });
 const threadRow = (id: string) => element(`[data-thread="${id}"]`);
 
-function open(entry: string) {
+function open(entry: InitialEntry | InitialEntry[]) {
+  const entries = Array.isArray(entry) ? entry : [entry];
   const api = {
     getHarnessWaitsCounts: vi.fn().mockResolvedValue({ ok: true, counts: { waiting: 0, problem: 0 } }),
     getBotCard: vi.fn().mockRejectedValue(new Error('off')), connectWorkbenchEvents: vi.fn(() => () => {}), ...drafts,
@@ -106,12 +126,14 @@ function open(entry: string) {
     displayName: (b: Bot) => b.display_name, holdOrder: () => () => {}, refresh: vi.fn().mockResolvedValue(undefined),
   } as unknown as BotsState;
   return render(
-    <MemoryRouter initialEntries={[entry]}>
+    <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
       <RouteSurfaceActiveContext.Provider value>
         <ApiContext.Provider value={api}>
           <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
             <BotsContext.Provider value={bots}>
-              <Routes><Route path="/contacts/:handle?" element={<ContactsPage />} /><Route path="*" element={null} /></Routes>
+              <ToastProvider>
+                <Routes><Route path="/contacts/:handle?" element={<ContactsPage />} /><Route path="*" element={null} /></Routes>
+              </ToastProvider>
               <Where />
             </BotsContext.Provider>
           </InstanceAuthorizationContext.Provider>
@@ -122,7 +144,7 @@ function open(entry: string) {
 }
 
 beforeEach(async () => {
-  Object.assign(state, { pages: {}, asked: [], strangers: true, blocked: [], threads: {}, seen: [] });
+  Object.assign(state, { pages: {}, asked: [], strangers: true, blocked: [], threads: {}, seen: [], acts: [], refuse: [], contacts: null });
   desktop.is = false;
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
   sight = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({ top: 10, bottom: 90, height: 80 } as DOMRect);
@@ -411,7 +433,8 @@ describe('「邮件」 in 通讯录', () => {
     // Back names the list, whichever box the letter lies in.
     expect((await screen.findByRole('button', { name: '邮件' })).textContent).toBe('邮件');
     expect(screen.queryByText('陌生人的来信')).toBeNull();
-    fireEvent.click(document.querySelector('[data-letter-name]')!);
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
     expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
     await threadRow('older');
     expect(document.querySelectorAll('[data-thread]')).toHaveLength(2);
@@ -453,7 +476,8 @@ describe('「邮件」 in 通讯录', () => {
     await screen.findByText('whole text of older');
     fireEvent.click(await threadRow('s'));
     await screen.findByText('whole text of s');
-    fireEvent.click(document.querySelector('[data-letter-name]')!);
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s&open=s'));
     fireEvent.click(await threadRow('older'));
     fireEvent.click(await threadRow('s'));
@@ -495,18 +519,42 @@ describe('「邮件」 in 通讯录', () => {
     expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
   });
 
-  it('leads from a junk letter to all of the one who wrote it, and those lie in junk too', async () => {
+  it('opens a blocked sender card from their face, and leads from a junk stranger popover to all of their junk letters', async () => {
     state.blocked = [{ ...friend, id: 'b1', address: 'wang@acme', name: '老李', state: 'blocked', blocked_at: '2026-12-20T00:00:00Z' }];
     const his = row('j', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'li@acme' } });
-    state.pages['box=junk'] = { threads: [his], more: false };
-    state.pages['box=junk&card=b1'] = { threads: [his, row('older', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'wang@acme' } })], more: false };
+    const bulkRow = row('jb', { box: 'junk', reason: 'scam', who: BULK });
+    state.pages['box=junk'] = { threads: [his, bulkRow], more: false };
+    state.pages['box=junk&like=jb'] = { threads: [bulkRow, row('older', { box: 'junk', reason: 'scam', who: BULK })], more: false, of: BULK.address };
     open('/contacts?view=mail&tab=junk');
     fireEvent.click(await threadRow('j'));
     await screen.findByText('whole text of j');
-    fireEvent.click(document.querySelector('[data-letter-name]')!);
+    fireEvent.click(document.querySelector('[data-letter-face="card"]')!);
+    await waitFor(() => expect(where()).toBe('/contacts?blocked=b1'));
+    systemBack();
+    await screen.findByText('whole text of j');
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    fireEvent.click(await threadRow('jb'));
+    await screen.findByText('whole text of jb');
+    fireEvent.click(document.querySelector('[data-letter-face="popover"]')!);
+    fireEvent.click(await element('[data-popover-all]'));
     await threadRow('older');
-    expect(where()).toBe('/contacts?view=mail&tab=junk&friend=b1');
-    expect(screen.getByText('仅看：老李')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&tab=junk&like=jb');
+    expect(screen.getByText(`仅看：${BULK.address}`)).toBeTruthy();
+  });
+
+  it('opens a contact card from their face and lets the newest letter fold and unfold', async () => {
+    state.pages['box=all'] = { threads: [row('a')], more: false };
+    open('/contacts?view=mail');
+    fireEvent.click(await threadRow('a'));
+    await screen.findByText('whole text of a');
+    const toggle = document.querySelector<HTMLButtonElement>('[data-letter-toggle="a"]')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(document.querySelector('[data-letter-face="card"]')!);
+    await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
   });
 
   it('moves between the tabs by the arrow keys, and never loses the focus when a letter is closed', async () => {
@@ -572,6 +620,399 @@ describe('「邮件」 in 通讯录', () => {
     expect(document.querySelectorAll('[data-thread]')).toHaveLength(1);
     expect(mine.querySelector('[data-thread-state]')).toBeTruthy();
   });
+
+  it('returns to the Inbox when opened from the Inbox (phone and desktop) or by a push, and back to 邮件 when opened from 邮件', async () => {
+    const strangerRow = row('s1', { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers'] = { threads: [strangerRow], more: false };
+    const prevState = window.history.state;
+
+    try {
+      // 1. Opened from Inbox row on phone -> top-left says 收件箱, Back pops one step to /inbox.
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', { pathname: '/contacts', search: '?view=mail&tab=strangers&open=s1&from=inbox', state: { fromInboxRow: true } }]);
+      const phoneBack = await element('[data-thread-back]');
+      expect(phoneBack.textContent).toContain('收件箱');
+      fireEvent.click(phoneBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 2. Opened from Inbox row on desktop -> top-left page back button says 收件箱, Back pops to /inbox.
+      desktop.is = true;
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', { pathname: '/contacts', search: '?view=mail&tab=strangers&open=s1&from=inbox', state: { fromInboxRow: true } }]);
+      await element('[data-thread-open="s1"]');
+      const desktopBack = screen.getByRole('button', { name: '收件箱' });
+      fireEvent.click(desktopBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 3. Opened by a push tapped in a running app (previous entry is a chat, no fromInboxRow state) -> goes to /inbox, not /chat/x.
+      desktop.is = false;
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/chat/x', '/contacts?view=mail&tab=strangers&open=s1&from=inbox']);
+      const warmPushBack = await element('[data-thread-back]');
+      expect(warmPushBack.textContent).toContain('收件箱');
+      fireEvent.click(warmPushBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 4. Opened by the push URL with no earlier in-app history -> top-left says 收件箱, Back goes to /inbox.
+      desktop.is = false;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&tab=strangers&open=s1');
+      const pushBack = await element('[data-thread-back]');
+      expect(pushBack.textContent).toContain('收件箱');
+      fireEvent.click(pushBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 5. Opened from 「邮件」 -> top-left says 邮件, Back returns to 「邮件」 (not /inbox).
+      window.history.replaceState({ idx: 1 }, '');
+      open('/contacts?view=mail&tab=strangers');
+      fireEvent.click(await threadRow('s1'));
+      const mailBack = await element('[data-thread-back]');
+      expect(mailBack.textContent).toContain('邮件');
+      fireEvent.click(mailBack);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=strangers'));
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
+
+  it('stays on the letter without jumping after adding or blocking a stranger opened from the Inbox', async () => {
+    const strangerRow = row('s2', { box: 'strangers', reason: 'avibe', who: STRANGER });
+    state.pages['box=strangers'] = { threads: [strangerRow], more: false };
+    const prevState = window.history.state;
+
+    try {
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/inbox', '/contacts?view=mail&tab=strangers&open=s2&from=inbox']);
+      await element('[data-thread-open="s2"]');
+
+      // Adding to Contacts keeps the user on the letter.
+      fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
+      await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/mail/friends/add', expect.anything()));
+      expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s2&from=inbox');
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+
+      // Blocking also keeps the user on the letter (no jump away).
+      fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+      fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '拉黑' }));
+      expect(await screen.findByText('已拉黑')).toBeTruthy();
+      expect(state.acts).toEqual(['block s2']);
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s2&from=inbox');
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
+
+  describe('blocking a stranger, and reporting the letter', () => {
+    /** Opens a stranger's letter and asks to block its writer. */
+    const ask = async (who: object = STRANGER, reason = 'avibe') => {
+      state.pages['box=strangers'] = { threads: [row('s1', { box: 'strangers', reason, who })], more: false };
+      open('/contacts?view=mail&tab=strangers');
+      fireEvent.click(await threadRow('s1'));
+      await element('[data-thread-open="s1"]');
+      fireEvent.click(await screen.findByRole('button', { name: '拉黑' }));
+      return within(await screen.findByRole('dialog'));
+    };
+    const CLOSED = '/contacts?view=mail&tab=strangers';
+    /** An answer that comes when the test says so. */
+    const held = () => {
+      let give!: (response: Response) => void;
+      const response = new Promise<Response>((resolve) => { give = resolve; });
+      return { response, give: (answered: Response) => act(async () => give(answered)) };
+    };
+    /** The open thread, as the server has it by now. */
+    const byNow = (more: Parameters<typeof row>[1], ...ids: string[]) => {
+      const { people: [who], newest, ...facts } = row('s1', { box: 'strangers', reason: 'avibe', who: STRANGER, blockable: true, ...more });
+      state.threads['s1'] = {
+        ...facts, people: [who], newest, earlier: null, last: ids[ids.length - 1],
+        letters: ids.map((id, n) => ({ ...newest, id, at: `2026-12-26T0${n + 1}:00:00Z`, who, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false })),
+      };
+    };
+    const press = (name: string) => fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name }));
+
+    it('asks first, with nothing ticked, and does nothing when he cancels', async () => {
+      const dialog = await ask();
+      expect(dialog.getByRole('checkbox', { name: '同时举报这封信' }).getAttribute('aria-checked')).toBe('false');
+      press('取消');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(state.acts).toEqual([]);
+      expect(document.querySelector('[data-thread-open="s1"]')).not.toBeNull();
+    });
+
+    it('blocks alone where nothing is ticked, and blocks before it reports where it is', async () => {
+      await ask();
+      press('拉黑');
+      expect(await screen.findByText('已拉黑')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1']);
+      await waitFor(() => expect(where()).toBe(CLOSED));
+      cleanup();
+
+      state.acts = [];
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      press('拉黑并举报');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'report s1']);
+      await waitFor(() => expect(where()).toBe(CLOSED));
+    });
+
+    it('says that only the report did not get through, and then tries only the report again', async () => {
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      // An answer that got lost counts as not sent.
+      state.refuse = [answer({}), answer({ error: 'later' }, 503), new Response('bad gateway', { status: 502 })];
+      press('拉黑并举报');
+      expect(await screen.findByText('已经拉黑了，举报没有发出去。')).toBeTruthy();
+      press('再试一次');
+      await waitFor(() => expect(state.acts).toEqual(['block s1', 'report s1', 'report s1']));
+      await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: '再试一次' })).toHaveProperty('disabled', false));
+      expect(where()).toBe('/contacts?view=mail&tab=strangers&open=s1');
+      press('再试一次');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'report s1', 'report s1', 'report s1']);
+      await waitFor(() => expect(where()).toBe(CLOSED));
+    });
+
+    it('offers no other try once the reports of today are used up', async () => {
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      state.refuse = [answer({}), answer({ error: 'limit', retry_after: 3600 }, 409)];
+      press('拉黑并举报');
+      expect(await screen.findByText('今天举报的次数用完了，举报没有发出去。')).toBeTruthy();
+      expect(screen.getByText('已经拉黑了。')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: '再试一次' })).toBeNull();
+      fireEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: '关闭' })[0]);
+      await waitFor(() => expect(where()).toBe(CLOSED));
+      expect(state.acts).toEqual(['block s1', 'report s1']);
+    });
+
+    it('reports nothing where the block failed, and does not block twice where only its answer was lost', async () => {
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      state.refuse = [answer({ error: 'later' }, 503)];
+      press('拉黑并举报');
+      expect(await screen.findByText('没有拉黑，再试一次。')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1']);
+
+      state.refuse = [new Response('bad gateway', { status: 502 })];
+      byNow({ box: 'junk', reason: 'blocked', blockable: false }, 's1');
+      press('拉黑并举报');
+      // The thread, read again, lies in Junk: he is blocked.
+      await waitFor(() => expect(state.acts).toEqual(['block s1', 'block s1']));
+      await waitFor(() => expect(within(screen.getByRole('dialog')).queryByRole('alert')).toBeNull());
+      await waitFor(() => expect(document.querySelector('[data-thread-act="block"]')).toBeNull());
+      press('拉黑并举报');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'block s1', 'report s1']);
+    });
+
+    it('does what was ticked when he pressed: the box is shut while it runs', async () => {
+      const dialog = await ask();
+      const box = dialog.getByRole('checkbox') as HTMLButtonElement;
+      fireEvent.click(box);
+      const report = held();
+      state.refuse = [answer({}), report.response];
+      press('拉黑并举报');
+      await waitFor(() => expect(state.acts).toEqual(['block s1', 'report s1']));
+      fireEvent.click(box);
+      expect(box.getAttribute('aria-checked')).toBe('true');
+      await report.give(answer({ error: 'later' }, 503));
+      press('再试一次');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'report s1', 'report s1']);
+    });
+
+    it('blocks and reports the letter he was asked about, whatever comes under the open question', async () => {
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      byNow({}, 's1', 's9');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await element('[data-letter="s9"]');
+      press('拉黑并举报');
+      expect(await screen.findByText('已拉黑并举报')).toBeTruthy();
+      expect(state.acts).toEqual(['block s1', 'report s1']);
+    });
+
+    it('does not take him for blocked because somebody else in the thread is', async () => {
+      await ask();
+      byNow({ box: 'junk', reason: 'blocked', who: { ...STRANGER, address: 'other@elsewhere' }, blockable: false }, 's1');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(document.querySelector('[data-thread-act="block"]')).toBeNull());
+      press('拉黑');
+      await waitFor(() => expect(state.acts).toEqual(['block s1']));
+    });
+
+    it('tells him what did not get through, also when he has left the letter meanwhile', async () => {
+      await ask();
+      const block = held();
+      state.refuse = [block.response];
+      press('拉黑');
+      await waitFor(() => expect(state.acts).toEqual(['block s1']));
+      systemBack();
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      await block.give(answer({ error: 'later' }, 503));
+      expect(await screen.findByText('没有拉黑，再试一次。')).toBeTruthy();
+      cleanup();
+
+      state.acts = [];
+      const dialog = await ask();
+      fireEvent.click(dialog.getByRole('checkbox'));
+      const report = held();
+      state.refuse = [answer({}), report.response];
+      press('拉黑并举报');
+      await waitFor(() => expect(state.acts).toEqual(['block s1', 'report s1']));
+      systemBack();
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      await report.give(answer({ error: 'later' }, 503));
+      expect(await screen.findByText('已经拉黑了，举报没有发出去。')).toBeTruthy();
+      // He is where he went: nothing takes him another step back.
+      expect(where()).toBe(CLOSED);
+    });
+
+    it.each([['phone', false], ['window', true]])('leaves the letter he has opened meanwhile open when a slow block is through (%s)', async (_, wide) => {
+      desktop.is = wide;
+      state.pages['box=strangers'] = {
+        threads: [row('s1', { box: 'strangers', reason: 'avibe', who: STRANGER }), row('s2', { box: 'strangers', reason: 'outside', who: BULK })], more: false,
+      };
+      open('/contacts?view=mail&tab=strangers');
+      fireEvent.click(await threadRow('s1'));
+      await element('[data-thread-open="s1"]');
+      fireEvent.click(await screen.findByRole('button', { name: '拉黑' }));
+      await screen.findByRole('dialog');
+      const block = held();
+      state.refuse = [block.response];
+      press('拉黑');
+      await waitFor(() => expect(state.acts).toEqual(['block s1']));
+      systemBack();
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      fireEvent.click(await threadRow('s2'));
+      await element('[data-thread-open="s2"]');
+      await block.give(answer({}));
+      expect(await screen.findByText('已拉黑')).toBeTruthy();
+      expect(where()).toBe(`${CLOSED}&open=s2`);
+      expect(document.querySelector('[data-thread-open="s2"]')).not.toBeNull();
+    });
+
+    it('asks nothing of a stranger at another Avibe before Contacts are read', async () => {
+      const contacts = held();
+      state.contacts = contacts.response;
+      state.pages['box=strangers'] = { threads: [row('s1', { box: 'strangers', reason: 'avibe', who: { ...STRANGER, address: 'qa@harbor' } })], more: false };
+      open('/contacts?view=mail&tab=strangers&open=s1');
+      await element('[data-thread-open="s1"]');
+      expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
+      await contacts.give(answer({ cannot_check: false, friends: [friend], proposals: [], sent: [], blocked: [] }));
+      fireEvent.click(await screen.findByRole('button', { name: '拉黑' }));
+      expect(within(await screen.findByRole('dialog')).getByText('拉黑 qa@harbor？')).toBeTruthy();
+    });
+
+    it('names what is blocked: the address, or the whole Avibe where nobody else of it stands in Contacts', async () => {
+      expect((await ask({ ...STRANGER, name: '小王' })).getByText('拉黑 acme 这台 Avibe？')).toBeTruthy();
+      cleanup();
+      // wang@harbor is in Contacts and stays.
+      expect((await ask({ ...STRANGER, address: 'qa@harbor' })).getByText('拉黑 qa@harbor？')).toBeTruthy();
+      cleanup();
+      expect((await ask({ ...BULK, name: '小王' }, 'outside')).getByText('拉黑 x@bulk.example？')).toBeTruthy();
+    });
+  });
+
+  it('keeps an explicitly folded newest letter folded when a newer letter arrives on refresh', async () => {
+    const base = row('l1');
+    const makeLetter = (id: string, at: string) => ({
+      id, at, mine: false, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false,
+    });
+    const l1 = makeLetter('l1', '2026-12-26T01:00:00Z');
+    const l2 = makeLetter('l2', '2026-12-26T02:00:00Z');
+    const l3 = makeLetter('l3', '2026-12-26T03:00:00Z');
+    state.threads['l1'] = { ...base, count: 2, letters: [l1, l2], earlier: null, last: 'l2', blockable: false };
+
+    open('/contacts?view=mail&open=l1');
+    await element('[data-letter="l2"][data-letter-open]');
+
+    // Fold the current newest letter (l2) explicitly.
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-letter-toggle="l2"]')!);
+    expect(document.querySelector('[data-letter="l2"][data-letter-open]')).toBeNull();
+
+    // A newer letter (l3) arrives on refresh; l2 must remain folded while l3 opens.
+    state.threads['l1'] = { ...base, count: 3, letters: [l1, l2, l3], earlier: null, last: 'l3', blockable: false };
+    document.dispatchEvent(new Event('visibilitychange'));
+    await element('[data-letter="l3"][data-letter-open]');
+    expect(document.querySelector('[data-letter="l2"][data-letter-open]')).toBeNull();
+    expect(document.querySelector('[data-letter="l1"][data-letter-open]')).not.toBeNull();
+  });
+
+  it('returns to the letter (with 邮件 on the back button) when opening a contact card from a letter face, on phone and desktop', async () => {
+    const prevState = window.history.state;
+    const friendRow = row('a1', { box: 'all', who: LETTER });
+    state.pages['box=all'] = { threads: [friendRow], more: false };
+
+    try {
+      // 1. Phone: open letter -> tap friend's face -> FriendCardView shows 邮件 -> tap 邮件 -> returns to letter.
+      desktop.is = false;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&open=a1');
+      const face = await element('[data-letter-face="card"]');
+      window.history.replaceState({ idx: 1 }, '');
+      fireEvent.click(face);
+      await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
+      const backBtn = await element('[data-card-back]');
+      expect(backBtn.textContent).toContain('邮件');
+      fireEvent.click(backBtn);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&open=a1'));
+      cleanup();
+
+      // 2. Desktop / App: same flow shows 邮件 on the card and goes back to the letter.
+      desktop.is = true;
+      window.history.replaceState({ idx: 0 }, '');
+      open('/contacts?view=mail&open=a1');
+      const deskFace = await element('[data-letter-face="card"]');
+      window.history.replaceState({ idx: 1 }, '');
+      fireEvent.click(deskFace);
+      await waitFor(() => expect(where()).toBe('/contacts?friend=f1'));
+      const deskBack = await element('[data-card-back]');
+      expect(deskBack.textContent).toContain('邮件');
+      fireEvent.click(deskBack);
+      await waitFor(() => expect(where()).toBe('/contacts?view=mail&open=a1'));
+    } finally {
+      window.history.replaceState(prevState, '');
+    }
+  });
+
+  it('opens a multi-letter thread from the list on its newest letter so only the newest stands open, and keeps the list row highlighted when a newer letter arrives', async () => {
+    desktop.is = true;
+    const l1 = { id: 'm1', at: '2026-12-26T01:00:00Z', mine: false, who: LETTER, text: 'older letter', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    const l2 = { id: 'm2', at: '2026-12-26T02:00:00Z', mine: false, who: LETTER, text: 'newest letter', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    const multi = {
+      ...row('m1'),
+      count: 2,
+      newest: { id: 'm2', at: '2026-12-26T02:00:00Z', mine: false, text: 'newest letter' },
+    };
+    state.pages['box=all'] = { threads: [multi], more: false };
+    state.threads['m2'] = { ...multi, letters: [l1, l2], earlier: null, last: 'm2', blockable: false };
+
+    open('/contacts?view=mail');
+    fireEvent.click(await threadRow('m1'));
+    await element('[data-letter="m2"][data-letter-open]');
+    expect(where()).toBe('/contacts?view=mail&open=m2');
+    expect(document.querySelector('[data-letter="m1"][data-letter-open]')).toBeNull();
+    expect((await threadRow('m1')).getAttribute('aria-current')).toBe('true');
+
+    // A newer letter arrives while reading: row.newest.id moves to m3, yet the row stays highlighted.
+    const l3 = { id: 'm3', at: '2026-12-26T03:00:00Z', mine: false, who: LETTER, text: 'arrived while reading', files: [], later: [], missing: [], more_missing: 0, cut: false };
+    state.pages['box=all'] = {
+      threads: [{ ...multi, count: 3, newest: { id: 'm3', at: '2026-12-26T03:00:00Z', mine: false, text: 'arrived while reading' } }],
+      more: false,
+    };
+    state.threads['m2'] = { ...multi, letters: [l1, l2, l3], earlier: null, last: 'm3', blockable: false };
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(document.querySelector('[data-letter="m3"]')).not.toBeNull());
+    await waitFor(async () => expect((await threadRow('m1')).textContent).toContain('arrived while reading'));
+    expect((await threadRow('m1')).getAttribute('aria-current')).toBe('true');
+  });
 });
 
 describe('addresses of 「邮件」', () => {
@@ -607,7 +1048,7 @@ describe('addresses of 「邮件」', () => {
     expect(mailPath(read('?view=mail&tab=junk&friend=f1&like=L')!)).toBe('/contacts?view=mail&tab=junk&friend=f1');
   });
 
-  it.each(['', '?view=requests', '?friend=f1', '?sent=s1', '?blocked=b1'])('%s is something else', (search) => {
+  it.each(['', '?ask=q1', '?friend=f1', '?blocked=b1'])('%s is something else', (search) => {
     expect(read(search)).toBeNull();
   });
 });

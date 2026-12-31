@@ -1941,25 +1941,131 @@ def test_a_start_not_asked_to_hand_over_leaves_the_superseded_controller_running
     assert calls == []
 
 
-def _left(role):
-    return (vibe.runtime.DesktopRuntimeProcess(pid=4242, role=role, name="python"),)
+@pytest.mark.parametrize(
+    ("roles", "presence", "ui_gone", "status"),
+    [
+        (("service",), "ABSENT", True, 2),
+        (("unknown", "ui"), "ABSENT", True, 2),
+        (("installer",), "ABSENT", True, 0),
+        (("opencode",), "ABSENT", True, 0),
+        (("unknown",), "ABSENT", True, 0),
+        (("unknown",), "MISMATCH", True, 2),
+        (("unknown",), "UNKNOWN", True, 2),
+        (("unknown",), "ABSENT", False, 2),
+    ],
+)
+def test_desktop_handover_with_survivors(monkeypatch, capsys, roles, presence, ui_gone, status):
+    remaining = tuple(runtime.DesktopRuntimeProcess(pid=4242 + i, role=role, name="python") for i, role in enumerate(roles))
+    result = runtime.DesktopRuntimeStopResult(remaining=remaining)
+    _superseded_controller(monkeypatch, result)
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence[presence])
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda **_: ui_gone)
+
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == status
+    assert result.outcome is runtime.DesktopRuntimeStopOutcome.FAILED  # A scoped stop is still strict.
+    # The desktop host throws stderr away, so what was left has to stand in a file as well.
+    kept = json.loads((paths.get_runtime_dir() / "desktop-handover.json").read_text(encoding="utf-8"))
+    assert kept["went_on"] is (status == 0) and [item["role"] for item in kept["survivors"]] == list(roles)
+    if status == 0:
+        diagnostic = capsys.readouterr().err
+        assert "4242" in diagnostic and "python" in diagnostic and roles[0] in diagnostic
+
+
+@pytest.mark.parametrize("record", ["corrupt", "unreadable"])
+def test_desktop_handover_does_not_assume_a_bad_ui_record_means_absent(tmp_path, monkeypatch, record):
+    survivor = runtime.DesktopRuntimeProcess(pid=fake_pid(), role="unknown", name="python")
+    _superseded_controller(monkeypatch, runtime.DesktopRuntimeStopResult(remaining=(survivor,)))
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence.ABSENT)
+    path = tmp_path / "ui.pid"
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: path)
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 0
+    if record == "corrupt":
+        path.write_text("invalid", encoding="utf-8")
+    else:
+        path.mkdir()  # reading it as a file raises OSError even as root
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 2
+
+
+def test_desktop_start_does_not_take_over_on_a_stop_refusal(monkeypatch):
+    _superseded_controller(monkeypatch, runtime.DesktopRuntimeStopResult(refusal="service_runtime_id_mismatch"))
+    assert cli._handover_superseded_desktop_runtime(allowed=True) == 3
 
 
 @pytest.mark.parametrize(
-    ("result", "status"),
+    ("lifetime", "readable_at", "failure"),
     [
-        (vibe.runtime.DesktopRuntimeStopResult(refusal="service_runtime_id_mismatch"), 3),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("service")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("installer")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("opencode")), 2),
-        (vibe.runtime.DesktopRuntimeStopResult(remaining=_left("unknown")), 2),
+        (0, None, None), (0.5, None, None), (1, None, None), (10, None, "unknown"),
+        (10, 0.5, "service"), (10, "reused", None),
     ],
 )
-def test_desktop_start_fails_when_the_superseded_controller_is_not_stopped(monkeypatch, result, status):
-    _superseded_controller(monkeypatch, result)
+def test_desktop_stop_waits_only_for_surviving_handles(monkeypatch, lifetime, readable_at, failure):
+    from vibe import desktop_backends
 
-    # 3: this start does not take the home over; 2: part of it may still run.
-    assert cli._handover_superseded_desktop_runtime(allowed=True) == status
+    elapsed = 0.0
+    scans = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        assert elapsed <= 2.01
+
+    reused = False
+
+    def cmdline():
+        nonlocal reused
+        if readable_at == "reused" and elapsed:
+            reused = True  # pid changed hands during the first retry
+            return ["another-program"]
+        if readable_at is None or readable_at == "reused" or elapsed < readable_at:
+            raise runtime.psutil.AccessDenied()
+        return ["python", "/old/vibe/service_main.py"]
+
+    child = SimpleNamespace(
+        pid=fake_pid(), environ=lambda: {}, name=lambda: "python", cmdline=cmdline, cwd=lambda: "/old",
+        is_running=lambda: not reused and elapsed < lifetime, status=lambda: runtime.psutil.STATUS_RUNNING,
+    )
+
+    def scan(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        return [child] if child.is_running() else []
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(runtime, "processes_carrying_marker", scan)
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda: runtime.DesktopRuntimePresence.ABSENT)
+    monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda _: True)
+    result = runtime.stop_desktop_runtime("a" * 64)
+    assert result.failure == failure
+    if readable_at == "reused":
+        assert reused and not result.left_running and elapsed <= 0.11
+    elif lifetime == 0:
+        assert elapsed == 0
+    else:
+        assert min(lifetime, 2) <= elapsed <= min(lifetime + 0.11, 2)
+    assert scans == 2  # Poll the handles, not the machine.
+
+
+@pytest.mark.parametrize("role", ["service", "ui"])
+def test_handover_does_not_downgrade_a_known_survivor_to_unknown(monkeypatch, role):
+    from vibe import desktop_backends
+
+    argv = ["python", "/old/vibe/service_main.py"] if role == "service" else runtime.ui_server_argv("python", "localhost", 5123)
+    child = SimpleNamespace(
+        pid=fake_pid(), environ=lambda: {}, name=lambda: "python", cwd=lambda: "/old", cmdline=lambda: argv,
+        is_running=lambda: True, status=lambda: runtime.psutil.STATUS_RUNNING,
+    )
+
+    def stop(targets):
+        if targets:
+            assert targets == [child]
+            child.cmdline = lambda: []
+
+    monkeypatch.setattr(runtime, "processes_carrying_marker", lambda *a, **kw: [child])
+    monkeypatch.setattr(runtime, "_stop_desktop_processes", stop)
+    monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda _: True)
+    clock = iter(range(100))
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    assert runtime.stop_desktop_runtime("a" * 64).failure == role
 
 
 @pytest.mark.parametrize("controller_runtime_id", [None, "b" * 64])
@@ -6302,3 +6408,21 @@ def test_cli_stop_forgets_the_record_of_an_opencode_server_that_already_exited(t
     # Nothing was running, so the stop reports no OpenCode stop.
     assert cli._stop_opencode_server() is False
     assert list(records.iterdir()) == []
+
+
+@pytest.mark.parametrize("ensured,fetched", [({"ok": True}, 1), ({"ok": False, "reason": "busy"}, 0)])
+def test_prepare_has_the_new_engine_here_before_the_installer_starts_the_new_version(monkeypatch, ensured, fetched):
+    """The older Avibe that still runs answers for its own engine only."""
+    from vibe import api
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
+
+    calls = []
+
+    def fetch(manager):
+        calls.append(manager)
+        raise OSError("disk full")  # Never a failure of the installation.
+
+    monkeypatch.setattr(api, "ensure_model_hub_engine_installed", lambda **_kwargs: ensured)
+    monkeypatch.setattr(EngineRuntimeManager, "fetch_packaged_archive", fetch)
+    assert cli._ensure_model_hub_engine_during_prepare() == ensured
+    assert len(calls) == fetched

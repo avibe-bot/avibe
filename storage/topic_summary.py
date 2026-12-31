@@ -257,7 +257,12 @@ def message_lines(words: str, kind: str, body: dict) -> list[tuple[str, str]]:
 
 def resolve_names(conn, lines, context, *, previews=(), language=None):
     """One batch for cleaned lines and any full previews, never persisted labels."""
-    from core.mention_resolution import ResolvedMentions, extract_mention_candidates, resolve_mentions_in_conn
+    from core.mention_resolution import (
+        ResolvedMentions,
+        extract_mail_mention_addresses,
+        extract_mention_candidates,
+        resolve_mentions_in_conn,
+    )
 
     if conn is None:
         return ResolvedMentions()  # Broadcast: no reader yet.
@@ -265,8 +270,16 @@ def resolve_names(conn, lines, context, *, previews=(), language=None):
     texts.extend(previews)
     found = [extract_mention_candidates(text, include_bare_sessions=True) for text in texts]
     sids, handles, names = ([name for one in found for name in one[kind]] for kind in range(3))
-    return resolve_mentions_in_conn(conn, session_ids=sids, bot_handles=handles, agent_names=names,
-                                    authorization_context=context, language=language)
+    mail_addrs = [addr for text in texts for addr in extract_mail_mention_addresses(text)]
+    return resolve_mentions_in_conn(
+        conn,
+        session_ids=sids,
+        bot_handles=handles,
+        agent_names=names,
+        mail_addresses=mail_addrs,
+        authorization_context=context,
+        language=language,
+    )
 
 
 def _literal_line(text: str) -> str:

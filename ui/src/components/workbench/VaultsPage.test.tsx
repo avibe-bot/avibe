@@ -92,6 +92,7 @@ vi.mock('../../context/ToastContext', () => ({
 
 vi.mock('../../lib/useProtectedVault', () => ({
   useProtectedVault: () => ({ revealProtectedSecret, status: vaultHookState.status, refresh: vi.fn(), hasPasskey: () => false }),
+  applyPasskeyChangedState: vi.fn(),
   useVaultSandboxWarm,
   useVaultLock: () => ({ unlocked: false, remainingMs: 0, lockNow: vi.fn() }),
 }));
@@ -1973,15 +1974,83 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
     },
   };
 
-  it('stays hidden in Stage 1 (default gate false)', async () => {
-    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+  it('stays hidden in Stage 1 (default unset gate false) and ?passkey_add=1 does not launch 2nd-key add', async () => {
+    vi.unstubAllEnvs();
     apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
     apiRecord.saveVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
     api.listVaultSecrets.mockResolvedValue({ secrets: [] });
 
-    renderPage(remoteOwner);
-    await waitFor(() => expect(apiRecord.getVaultSettings).toHaveBeenCalled());
-    expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
+    const passkeyChange = await import('../../lib/vaultPasskeyChange');
+    const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow');
+
+    try {
+      renderPage(remoteOwner, '/vaults?passkey_add=1');
+      await waitFor(() => expect(apiRecord.getVaultSettings).toHaveBeenCalled());
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+      expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
+      expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.addSecond })).toBeNull();
+      expect(flowSpy).not.toHaveBeenCalled();
+    } finally {
+      flowSpy.mockRestore();
+    }
+  });
+
+  it('uses Stage-1 drifted banner copy without change advice when gate is off (EN & ZH) and Stage-2 copy when gate is on', async () => {
+    const stdDriftedTwoKeys = {
+      ...singleKeySettings,
+      passkey: {
+        ...singleKeySettings.passkey,
+        key_count: 2,
+        can_add: false,
+        keys: [
+          {
+            id: 'vaf_1',
+            provider_id: 'apple_passwords' as const,
+            created_at: '2026-12-27T00:00:00Z',
+            last_verified_at: '2026-12-27T00:00:00Z',
+            verified_surface_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+            status: 'standard_drifted' as const,
+            drifted_at: '2026-12-29T00:00:00Z',
+          },
+          {
+            id: 'vaf_2',
+            provider_id: '1password' as const,
+            created_at: '2026-12-28T00:00:00Z',
+            last_verified_at: '2026-12-28T00:00:00Z',
+            verified_surface_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+            status: 'ok' as const,
+            drifted_at: null,
+          },
+        ],
+      },
+    };
+    apiRecord.getVaultSettings = vi.fn().mockResolvedValue(stdDriftedTwoKeys);
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    // Gate OFF (default unset): omits "and change it now" and routes to read-only Settings.
+    vi.unstubAllEnvs();
+    const enStage1 = renderPage(remoteOwner);
+    expect(
+      await screen.findByText(/Apple Passwords.*gave a different key and may no longer open Protected\. Try opening with 1Password\./),
+    ).toBeTruthy();
+    expect(screen.queryByText(/and change it now/)).toBeNull();
+    enStage1.unmount();
+
+    // Gate ON (Stage 2): includes "Test with ... and change it now.".
+    try {
+      vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+      const enStage2 = renderPage(remoteOwner);
+      expect(
+        await screen.findByText(/Apple Passwords.*gave a different key and may no longer open Protected\. Test with 1Password and change it now\./),
+      ).toBeTruthy();
+      enStage2.unmount();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('shows exact approved banner to Owner in Stage 2 and persists permanent dismiss via PATCH /api/vault/settings', async () => {
@@ -2197,6 +2266,225 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
       expect(flowSpy).not.toHaveBeenCalled();
     } finally {
       flowSpy.mockRestore();
+    }
+  });
+
+  it('hands off Banner Add to browser on a non-capable Desktop App without running in-app flow', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    const passkeyChange = await import('../../lib/vaultPasskeyChange');
+    const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow');
+
+    try {
+      renderPage(remoteOwner);
+      const addBtn = await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction });
+      fireEvent.click(addBtn);
+
+      expect(open).toHaveBeenCalledOnce();
+      const url = new URL(String(open.mock.calls[0][0]));
+      expect(url.pathname).toBe('/vaults');
+      expect(url.searchParams.get('passkey_add')).toBe('1');
+      expect(url.searchParams.get('from')).toBe('desktop');
+      expect(flowSpy).not.toHaveBeenCalled();
+    } finally {
+      flowSpy.mockRestore();
+      open.mockRestore();
+      Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+    }
+  });
+
+  it('routes Banner verify_window_needed into Settings VaultPasskeyChangeVerifyView (mode add) and completes Step 3', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+    apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    const passkeyChange = await import('../../lib/vaultPasskeyChange');
+    const stagedAdd = {
+      rotationId: 'rot_banner_focus',
+      mode: 'add' as const,
+      verifyContext: {
+        version: 1,
+        action: 'vault_passkey_rotate_verify' as const,
+        rotationId: 'rot_banner_focus',
+        challengeId: 'ch_banner_v',
+        challenge: 'abc',
+        rpId: 'sandbox.avibe.bot',
+        origin: 'https://sandbox.avibe.bot',
+        credentialId: 'cred_new',
+        issuedAt: 1,
+        expiresAt: 2,
+        signature: 'sig',
+        mode: 'add' as const,
+      },
+      stagedNewWrapMeta: '{"v":2,"copies":[1,2]}',
+      sampleRecord: null,
+      oldWrapMeta: '{"v":2,"copies":[1]}',
+      newProviderId: '1password',
+    };
+    const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow').mockResolvedValueOnce({
+      ok: false,
+      stage: 'after-create',
+      reason: 'verify_window_needed',
+      staged: stagedAdd,
+    });
+    const step2Spy = vi.spyOn(passkeyChange, 'runPasskeyChangeStep2').mockResolvedValueOnce({
+      ok: true,
+      changed: true,
+      wrapMeta: stagedAdd.stagedNewWrapMeta,
+      passkey: {
+        ...singleKeySettings.passkey,
+        key_count: 2,
+        can_add: false,
+        keys: [
+          ...singleKeySettings.passkey.keys,
+          {
+            id: 'vaf_2',
+            provider_id: '1password' as const,
+            created_at: '2026-12-30T10:00:00Z',
+            last_verified_at: '2026-12-30T10:00:00Z',
+            verified_surface_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+            status: 'ok' as const,
+            drifted_at: null,
+          },
+        ],
+      },
+    });
+
+    try {
+      renderPage(remoteOwner);
+      fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+
+      expect(await screen.findByText(en.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+      expect(screen.queryByText(en.vaults.settings.passkey.changeDialog.step2)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.changeDialog.verifyAction }));
+
+      await waitFor(() => expect(step2Spy).toHaveBeenCalledTimes(1));
+      expect(await screen.findByText(en.vaults.settings.passkey.addedBadge)).toBeTruthy();
+    } finally {
+      flowSpy.mockRestore();
+      step2Spy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('adopts Banner verify_window_needed even when Settings was opened manually mid-flight, and cancels staged rotation if VaultsPage unmounts mid-flight', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+    apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    const cancelSpy = vi.fn().mockResolvedValue({ ok: true, cancelled: true });
+    apiRecord.cancelVaultPasskeyChange = cancelSpy;
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    const passkeyChange = await import('../../lib/vaultPasskeyChange');
+    const stagedAdd = {
+      rotationId: 'rot_banner_open_gear',
+      mode: 'add' as const,
+      verifyContext: {
+        version: 1,
+        action: 'vault_passkey_rotate_verify' as const,
+        rotationId: 'rot_banner_open_gear',
+        challengeId: 'ch_banner_g',
+        challenge: 'abc',
+        rpId: 'sandbox.avibe.bot',
+        origin: 'https://sandbox.avibe.bot',
+        credentialId: 'cred_new',
+        issuedAt: 1,
+        expiresAt: 2,
+        signature: 'sig',
+        mode: 'add' as const,
+      },
+      stagedNewWrapMeta: '{"v":2,"copies":[1,2]}',
+      sampleRecord: null,
+      oldWrapMeta: '{"v":2,"copies":[1]}',
+      newProviderId: '1password',
+    };
+
+    let resolveMidFlight!: (outcome: unknown) => void;
+    const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveMidFlight = resolve; }),
+    );
+
+    try {
+      // 1. User clicks Banner Add, then manually opens Settings gear while the flow is in flight.
+      const firstRender = renderPage(remoteOwner);
+      fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+      fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.title }));
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+
+      // Now Banner flow resolves with verify_window_needed while Settings is already open.
+      resolveMidFlight({
+        ok: false,
+        stage: 'after-create',
+        reason: 'verify_window_needed',
+        staged: stagedAdd,
+      });
+      expect(await screen.findByText(en.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+      expect(screen.getByText(en.vaults.settings.passkey.changeDialog.verifyFactStillActiveAdd)).toBeTruthy();
+      firstRender.unmount();
+
+      // 2. VaultsPage unmounts while Banner flow is in flight -> cancels staged rotation immediately.
+      cancelSpy.mockClear();
+      let resolveUnmounted!: (outcome: unknown) => void;
+      flowSpy.mockImplementationOnce(() => new Promise((resolve) => { resolveUnmounted = resolve; }));
+      const secondRender = renderPage(remoteOwner);
+      fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+      secondRender.unmount();
+      resolveUnmounted({
+        ok: false,
+        stage: 'after-create',
+        reason: 'verify_window_needed',
+        staged: { ...stagedAdd, rotationId: 'rot_banner_unmount' },
+      });
+      await waitFor(() =>
+        expect(cancelSpy).toHaveBeenCalledExactlyOnceWith({ rotation_id: 'rot_banner_unmount' }),
+      );
+    } finally {
+      flowSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('opens Settings with the fallback note when Banner Add ends in browser_fallback on Desktop App', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_VAULT_PASSKEY__', { configurable: true, value: true });
+    apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    const passkeyChange = await import('../../lib/vaultPasskeyChange');
+    const handoff = await import('../../lib/vaultBrowserHandoff');
+    const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow').mockImplementationOnce(async () => {
+      handoff.recordVaultPasskeyOutcome({ code: 'authorization_popup_blocked' });
+      return {
+        ok: false,
+        stage: 'before-create',
+        reason: 'browser_fallback',
+        code: 'authorization_popup_blocked',
+      };
+    });
+
+    try {
+      renderPage(remoteOwner);
+      fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+      expect(await screen.findByText(en.vaults.settings.passkey.changeDialog.browserFallbackNote)).toBeTruthy();
+    } finally {
+      flowSpy.mockRestore();
+      Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+      Reflect.deleteProperty(window, '__AVIBE_DESKTOP_VAULT_PASSKEY__');
+      vi.unstubAllGlobals();
     }
   });
 });

@@ -117,7 +117,8 @@ def _unix_http_protocol():
                 return caller_for_pid(peer.pid)
 
             self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller,
-                              "avibe_local_caller": local_caller}
+                              "avibe_local_caller": local_caller,
+                              "avibe_unix_peer": lambda: control_ipc.unix_peer_identity(sock)}
 
     return UnixHTTPProtocol
 
@@ -426,6 +427,16 @@ def create_app(
         # included -- for this private channel, not normalized by FastAPI.
         body = await request.body()
         payload = await asyncio.to_thread(_json_object, body)
+        peer = None
+        # Hardware voice and listener ensure decide authority from this server-owned
+        # kernel fact only; it is never read from the payload or a header.
+        if payload.get("operation") in {"device.voice", "device.voice.listener"}:
+            lookup = request.scope.get("state", {}).get("avibe_unix_peer")
+            if callable(lookup):
+                try:
+                    peer = await asyncio.to_thread(lookup)
+                except (OSError, ValueError):
+                    pass  # Missing kernel identity never grants hardware authority.
         arguments = payload.get("arguments")
         if (payload.get("operation") == "device.voice" and isinstance(arguments, dict)
                 and arguments.get("action") in {"chat_stream", "voice_turn"}):
@@ -436,7 +447,7 @@ def create_app(
 
                 async def produce():
                     response = await handle_control_request(
-                        controller, payload, run_sync=_run_store_step, device_emit=events.put)
+                        controller, payload, run_sync=_run_store_step, device_emit=events.put, peer=peer)
                     await events.put({"event": "result", "result": response})
 
                 operation = asyncio.create_task(produce())
@@ -465,10 +476,10 @@ def create_app(
             return StreamingResponse(device_stream(), media_type="application/x-ndjson")
         live_waiter = payload.get("operation") == "vault.fetch.await" or (
             payload.get("operation") == "device.voice" and isinstance(arguments, dict)
-            and arguments.get("action") in {"transcribe", "speech", "chat", "open"}
+            and arguments.get("action") in {"transcribe", "speech", "chat", "open", "idle_wait"}
         )
         if not live_waiter:
-            response = await handle_control_request(controller, payload, run_sync=_run_store_step)
+            response = await handle_control_request(controller, payload, run_sync=_run_store_step, peer=peer)
             content = await asyncio.to_thread(_json_bytes, response)
             return Response(content=content, media_type="application/json")
 
@@ -479,7 +490,7 @@ def create_app(
         if (payload.get("operation") == "device.voice" and arguments.get("action") == "open"
                 and await request.is_disconnected()):
             return Response(status_code=499)
-        operation = asyncio.create_task(handle_control_request(controller, payload, run_sync=_run_store_step))
+        operation = asyncio.create_task(handle_control_request(controller, payload, run_sync=_run_store_step, peer=peer))
 
         async def disconnect():
             while not operation.done():
@@ -1104,15 +1115,15 @@ def create_app(
         if isinstance(health, PlatformCredentialHealth):
             from vibe.system_secrets import controller_health
             payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
-            payload['remote_restart_proof'] = True
+            payload['remote_restart_proof'] = True  # Read by the command line of 3.3.0.
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
             payload['device_storage'] = observed.state
             if observed.quiet:
                 payload['device_quiet_home'] = True
-            if observed.wait_reason == 'low_space':
-                payload['device_storage_reason'] = 'low_space'
+            if observed.wait_reason in ('low_space', 'no_restart'):
+                payload['device_storage_reason'] = observed.wait_reason
         generation = getattr(controller, 'device_staged_generation', None)
         if isinstance(generation, str) and len(generation) == 32:
             payload['device_staged_generation'] = generation
@@ -1125,11 +1136,19 @@ def create_app(
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
 
-    @app.post('/internal/restart/readiness')
-    async def _restart_readiness(request: Request) -> dict:
-        generation = (await _safe_json(request)).get('generation')
-        ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
-        return {'ready': ready}
+    @app.post("/internal/restart/drain")
+    async def _managed_restart_drain(request: Request) -> Any:
+        payload = await _safe_json(request)
+        token, operation = payload.get("token"), payload.get("operation")
+        pid = payload.get("expected_pid")
+        if (not instance_id or not request.headers.get("authorization")
+                or type(pid) is not int or pid != os.getpid()):
+            return JSONResponse(status_code=409, content={"ok": False})
+        if not isinstance(token, str) or not 1 <= len(token) <= 64 or operation not in ("prepare", "abort"):
+            return JSONResponse(status_code=400, content={"ok": False})
+        if operation == "prepare":
+            return {"ok": await manager.prepare_managed_restart(token)}
+        return {"ok": await manager.abort_managed_restart(token)}
 
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:
@@ -1858,11 +1877,46 @@ def create_app(
                 status_code=400,
                 content={"ok": False, "error": "session_id and user_message_id are required"},
             )
+
+        def _bot_input(delivery_payload):
+            source = message_deliveries.scheduled_delivery_provenance(delivery_payload) or {}
+            origin = (source.get("platform_specific") or {}).get("im_origin")
+            return isinstance(origin, dict) and origin.get("platform") == "avibe"
+
+        def _prepare(delivery, delivery_payload, attachment_specs, conn=None):
+            # The HTTP request only wakes the durable owner. Prompt, provenance, and
+            # attachments always come from the reservation, never from a stale caller.
+            dispatch_payload = {
+                **payload,
+                "user_message_id": delivery_id,
+                "text": str(delivery.get("dispatch_text") or ""),
+                "files": attachment_specs,
+                "platform": delivery_payload.get("platform"),
+                "type": delivery_payload.get("type"),
+                "author": delivery_payload.get("author"),
+                "source": delivery_payload.get("source"),
+                "user_id": delivery_payload.get("author_id"),
+                "message_id": delivery_payload.get("native_message_id") or delivery_id,
+                "thread_id": delivery_payload.get("parent_native_message_id"),
+                "scope_id": delivery_payload.get("scope_id"),
+                "display_text": delivery_payload.get("text"),
+                "content": dict(delivery_payload.get("content") or {}),
+                "metadata": dict(delivery_payload.get("metadata") or {}),
+                "author_id": delivery_payload.get("author_id"),
+                "author_name": delivery_payload.get("author_name"),
+                "message_kind": delivery_payload.get("message_kind"),
+            }
+            try:
+                return _build_dispatch_payload(dispatch_payload, conn=conn)
+            except ValueError as err:
+                return JSONResponse(status_code=400, content={"ok": False, "error": str(err)})
+
         def _load_dispatch_delivery() -> tuple[
             dict[str, Any] | None,
             bool,
             dict[str, Any] | None,
             list[dict[str, Any]],
+            tuple[str, MessageContext] | JSONResponse | None,
         ]:
             from core.workbench_media import resolve_delivery_attachments
             from storage.agent_session_rows import reserve_write_lock
@@ -1871,18 +1925,22 @@ def create_app(
                 conn: Any,
                 loaded_delivery: dict[str, Any] | None,
                 is_archived: bool,
-            ) -> tuple[dict[str, Any] | None, bool, dict[str, Any] | None, list[dict[str, Any]]]:
+            ):
                 loaded_payload = (
                     message_deliveries.delivery_payload(loaded_delivery)
                     if loaded_delivery is not None and loaded_delivery["session_id"] == session_id
                     else None
                 )
                 loaded_attachments: list[dict[str, Any]] = []
+                prepared = None
                 if not is_archived and loaded_payload is not None:
                     loaded_attachments = resolve_delivery_attachments(
                         conn, loaded_delivery, (loaded_payload.get("content") or {}).get("attachments")
                     )
-                return loaded_delivery, is_archived, loaded_payload, loaded_attachments
+                    if (loaded_delivery["state"] == "reserved" and not _bot_input(loaded_payload)
+                            and not message_deliveries.failure_retry_binding(loaded_delivery)):
+                        prepared = _prepare(loaded_delivery, loaded_payload, loaded_attachments, conn)
+                return loaded_delivery, is_archived, loaded_payload, loaded_attachments, prepared
 
             engine = get_cached_sqlite_engine()
             with engine.connect() as conn:
@@ -1915,7 +1973,7 @@ def create_app(
                     loaded_delivery = message_deliveries.get_delivery(conn, delivery_id)
                 return _extract_payload(conn, loaded_delivery, is_archived)
 
-        delivery, archived, delivery_payload, attachment_specs = await _run_store_step(
+        delivery, archived, delivery_payload, attachment_specs, prepared = await _run_store_step(
             _load_dispatch_delivery
         )
         if archived or delivery is None or delivery["session_id"] != session_id:
@@ -1963,51 +2021,17 @@ def create_app(
             )
         # A card POST is a wake-up only. Do not rebuild a human composer request
         # (or trust any provenance on the socket) for an admitted room Delivery.
-        source = message_deliveries.scheduled_delivery_provenance(delivery_payload) or {}
-        origin = (source.get("platform_specific") or {}).get("im_origin")
-        if isinstance(origin, dict) and origin.get("platform") == "avibe":
+        if _bot_input(delivery_payload):
             from core.handlers.im_delivery import deliver_bot_input
 
             result = await deliver_bot_input(manager, delivery)
             return JSONResponse(status_code=202, content={"ok": True, "delivery_state": result.state})
-        # The HTTP request only wakes the durable owner. Prompt, provenance, and
-        # attachments always come from the reservation, never from a stale caller.
-        dispatch_payload = {
-            **payload,
-            "text": str(delivery.get("dispatch_text") or ""),
-            "files": attachment_specs,
-            "platform": delivery_payload.get("platform"),
-            "type": delivery_payload.get("type"),
-            "author": delivery_payload.get("author"),
-            "source": delivery_payload.get("source"),
-            "user_id": delivery_payload.get("author_id"),
-            "message_id": delivery_payload.get("native_message_id") or delivery_id,
-            "thread_id": delivery_payload.get("parent_native_message_id"),
-            "scope_id": delivery_payload.get("scope_id"),
-            "display_text": delivery_payload.get("text"),
-            "content": dict(delivery_payload.get("content") or {}),
-            "metadata": dict(delivery_payload.get("metadata") or {}),
-            "author_id": delivery_payload.get("author_id"),
-            "author_name": delivery_payload.get("author_name"),
-            "message_kind": delivery_payload.get("message_kind"),
-        }
-        try:
-            text, context = await _build_dispatch_payload(dispatch_payload)
-        except ValueError as err:
-            return JSONResponse(status_code=400, content={"ok": False, "error": str(err)})
-        if context.platform_specific is None:
-            context.platform_specific = {}
-        context.platform_specific.update(
-            {
-                "delivery_id": delivery_id,
-                "scope_id": dispatch_payload.get("scope_id"),
-                "display_text": dispatch_payload.get("display_text"),
-                "message_content": dispatch_payload.get("content"),
-                "message_metadata": dispatch_payload.get("metadata") or {},
-                "author_id": dispatch_payload.get("author_id"),
-                "author_name": dispatch_payload.get("author_name"),
-            }
-        )
+        if prepared is None:
+            # A retry may have woken carried inputs above. Route it only now.
+            prepared = await _run_store_step(lambda: _prepare(delivery, delivery_payload, attachment_specs))
+        if isinstance(prepared, JSONResponse):
+            return prepared
+        text, context = prepared
         from core.message_priority import delivery_intent_for_priority
 
         delivery_intent = delivery_intent_for_priority(str(delivery["priority"]))
@@ -2021,8 +2045,12 @@ def create_app(
             with get_cached_sqlite_engine().connect() as conn:
                 return message_deliveries.get_delivery(conn, delivery_id)
 
-        settled = await _run_store_step(_read_settled_delivery)
-        if failure_retry and (settled or {}).get("state") == "retired":
+        state = getattr(submission, "delivery_state", None)
+        message_id = getattr(submission, "message_id", None)
+        if failure_retry or state != "accepted" or not message_id:
+            settled = await _run_store_step(_read_settled_delivery) or {}
+            state, message_id = settled.get("state"), settled.get("message_id")
+        if failure_retry and state == "retired":
             return JSONResponse(
                 status_code=409,
                 content={"ok": False, "code": "retry_stale", "delivery_id": delivery_id},
@@ -2033,8 +2061,8 @@ def create_app(
                 "ok": True,
                 "session_id": session_id,
                 "delivery_id": delivery_id,
-                "message_id": (settled or {}).get("message_id"),
-                "delivery_state": (settled or {}).get("state"),
+                "message_id": message_id,
+                "delivery_state": state,
                 "queued": submission.route == "enqueued",
             },
         )
@@ -2700,6 +2728,11 @@ def create_app(
         from core.delivery_wakes import DeliveryWakes
 
         app.state.delivery_wakes = DeliveryWakes(_dispatch_persisted_payload)
+        from core.device_listener import ManagedListeners
+        from core.handlers.device_session import DeviceSessions
+
+        controller.device_listeners = ManagedListeners()
+        controller.device_sessions = DeviceSessions(controller, controller.device_listeners, app.state.delivery_wakes)
 
         async def wake_surface_delivery(payload):
             admitted = app.state.delivery_wakes.submit(
@@ -2785,10 +2818,11 @@ async def serve(
             ws_per_message_deflate=False,
         )
         server = _create_controller_loop_server(config)
-        server.listening = getattr(controller, "_internal_server_listening", None)
+        server.listening = getattr(controller, "_internal_server_listening", None) or asyncio.Event()
         unix = isinstance(host, control_ipc.PosixUnixSocketHost)
         bound = await host.start() if unix else host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
+        restore_task = None
         try:
             if not unix:
                 host.publish(bound)
@@ -2799,13 +2833,46 @@ async def serve(
             # collection that triggers the freeze after two minutes of uptime.
             if watchdog is not None:
                 watchdog.arm_warm_freeze()
+            if unix:
+                from vibe.voicebox_settings import MODELS, VoiceboxError
+
+                async def restore_hardware():
+                    # Optional hardware never delays the ordinary IPC listener.
+                    await server.listening.wait()
+                    for model in MODELS:
+                        try:
+                            await controller.device_listeners.ensure_async(model, startup=True)
+                        except Exception as error:
+                            code = error.code if isinstance(error, VoiceboxError) else type(error).__name__
+                            logger.info("Voice hardware restore unavailable: %s", code)
+
+                restore_task = asyncio.create_task(restore_hardware(), name="device-listener-restore")
+                controller._device_listener_restore_task = restore_task
             await server.serve(sockets=[bound.listener])
         finally:
-            # Losing the rollback command in a live service must thaw the heap.
-            # At process shutdown it would only repopulate the last GC sweeps.
-            if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
-                watchdog.rollback_warm_freeze()
-            host.cleanup(bound)
+            # Fence every attempt, including manual ensure, before any await.
+            if restore_task is not None:
+                controller.device_listeners.close()
+                restore_task.cancel()
+            # Optional hardware cannot hold the ordinary endpoint or status open.
+            try:
+                if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
+                    watchdog.rollback_warm_freeze()
+            finally:
+                host.cleanup(bound)
+                _write_internal_server_status("stopped")
+            if restore_task is not None:
+                # Both paths have their own short grace and absorb cancellation
+                # only inside that grace. No default-executor work is rejoined.
+                await controller.device_listeners.aclose()
+                deadline = time.monotonic() + .3
+                while not restore_task.done() and time.monotonic() < deadline:
+                    try:
+                        await asyncio.wait({restore_task}, timeout=.02)
+                    except asyncio.CancelledError:
+                        restore_task.cancel()
+                if restore_task.done() and not restore_task.cancelled():
+                    restore_task.exception()
     finally:
         wakes = getattr(app.state, "delivery_wakes", None)
         if wakes is not None:
@@ -2975,7 +3042,7 @@ async def _bounded_json_object(
     return payload if isinstance(payload, dict) else {}
 
 
-async def _build_dispatch_payload(payload: dict[str, Any]) -> tuple[str, MessageContext]:
+def _build_dispatch_payload(payload: dict[str, Any], *, conn=None) -> tuple[str, MessageContext]:
     """Translate the JSON payload into a ``(text, MessageContext)`` pair.
 
     Raises ``ValueError`` with a caller-friendly message when the
@@ -3007,9 +3074,9 @@ async def _build_dispatch_payload(payload: dict[str, Any]) -> tuple[str, Message
     if not text.strip() and not files and not is_vibey_resume_payload(payload):
         raise ValueError("text or files is required")
 
-    context = await asyncio.to_thread(
-        _build_session_context,
+    context = _build_session_context(
         session_id,
+        conn=conn,
         user_id=payload.get("author_id"),
         channel_id=payload.get("channel_id"),
         platform=payload.get("platform"),
@@ -3039,6 +3106,7 @@ async def _build_dispatch_payload(payload: dict[str, Any]) -> tuple[str, Message
 def _build_session_context(
     session_id: str,
     *,
+    conn=None,
     user_id: Optional[str] = None,
     channel_id: Optional[str] = None,
     platform: Optional[str] = None,
@@ -3058,7 +3126,7 @@ def _build_session_context(
 
     from core.scheduled_tasks import resolve_session_id_target
 
-    target_info = resolve_session_id_target(session_id)
+    target_info = resolve_session_id_target(session_id) if conn is None else resolve_session_id_target(session_id, _serving_conn=conn)
     resolved_platform = platform or target_info.session_key.platform or "avibe"
     is_dm = target_info.session_key.scope_type == "user"
     resolved_channel_id = channel_id or (
@@ -3087,7 +3155,7 @@ def _build_session_context(
     }
     if resolved_platform == "avibe":
         platform_specific["workbench_session_id"] = session_id
-    session_row = _lookup_session(session_id)
+    session_row = _lookup_session(session_id) if conn is None else _lookup_session(session_id, conn=conn)
     if session_row is not None:
         target = {
             "id": session_row.get("id"),
@@ -3155,7 +3223,7 @@ def _lookup_dm_channel_id(platform: str, user_id: str) -> Optional[str]:
     return str(payload.get("dm_chat_id") or "").strip() or None
 
 
-def _lookup_session(session_id: str) -> Optional[dict[str, Any]]:
+def _lookup_session(session_id: str, *, conn=None) -> Optional[dict[str, Any]]:
     """Load the workbench session row for routing metadata.
 
     Failures are swallowed and logged: the dispatch still proceeds with
@@ -3168,8 +3236,9 @@ def _lookup_session(session_id: str) -> Optional[dict[str, Any]]:
     try:
         from core.services import sessions as sessions_service
 
-        engine = get_cached_sqlite_engine()
-        with engine.connect() as conn:
+        if conn is not None:
+            return sessions_service.get_session(conn, session_id)
+        with get_cached_sqlite_engine().connect() as conn:
             return sessions_service.get_session(conn, session_id)
     except LookupError:
         return None

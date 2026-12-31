@@ -53,7 +53,7 @@ def test_the_roster_lists_each_bot_once_as_a_bot():
     assert bots.index("| main |") < bots.index("| cso | 首席安全官 | Reviews security risks. |")
     assert "| reviewer | codex |" in agents and "| vibey | vibey |" in agents
     assert "| main |" not in agents and "| cso |" not in agents
-    assert "`@<bot:main>`, `@<agent:vibey>` and `#<sesabc1234567>` name a Bot, an Agent and a Session" in roster
+    assert "`@<bot:main>`, `@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic" in roster
     assert "an untyped `@<name>` in older messages is an Agent." in roster
 
 

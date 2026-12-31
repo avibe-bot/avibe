@@ -17,6 +17,7 @@ from tests.mail_relay_double import uid
 from tests.test_mail_exchange import homes as homes
 from vibe import mail_identity as identity
 from vibe.authorization import instance_owner_context
+from vibe import mailboxes
 from vibe.mailboxes import request_mailbox
 
 W, O = models.mail_friend_work, models.mail_outbox
@@ -80,7 +81,9 @@ def test_the_new_owner_has_a_new_pair_and_what_the_old_one_wrote_does_not_go_out
     fact = _fact(two)
     assert fact["key_id"] == two.first.key_id and "first" not in json.dumps(fact)
     two.relay.override["send"] = (503, {"error": "unavailable"})
-    waiting = two.use("Two").send("ses_bob", Address("alice", "one"), "subject", "of the first owner")
+    waiting, asks = [two.use("Two").send("ses_bob", Address("alice", "one"), "subject", "of the first owner") for _ in range(2)]
+    with two.use("Two").engine.begin() as conn:
+        conn.execute(O.update().filter_by(letter_id=asks.letter_id).values(state="asks"))  # As one that waits for the first owner's yes.
     del two.relay.override["send"]
     made = two.made()
     _hand_over(two)
@@ -91,7 +94,7 @@ def test_the_new_owner_has_a_new_pair_and_what_the_old_one_wrote_does_not_go_out
     saved = identity.read_snapshot()
     assert saved.current.key_id == new.key_id and saved.candidate is None
     with two.use("Two").engine.connect() as conn:
-        assert conn.execute(select(O.c.state, O.c.reason).filter_by(letter_id=waiting.letter_id)).one()[0] == "failed"
+        assert conn.scalars(select(O.c.state).where(O.c.letter_id.in_((waiting.letter_id, asks.letter_id)))).all() == ["failed"] * 2
         said = [json.loads(raw) for raw in conn.scalars(select(W.c.payload_json).filter_by(kind="key_notice"))]
     assert [each["text"] for each in said] == ["mail.notice.newPair"]
     after = _fact(two)
@@ -171,7 +174,7 @@ def test_nothing_else_of_the_owner_before_speaks_in_the_new_ones_name(two):
     with two.use("Two").engine.connect() as conn:
         there = {row.instance_id: (row.state, row.added_by) for row in conn.execute(select(F).where(F.c.state != "ended"))}
         kinds = set(conn.scalars(select(W.c.kind)))
-    assert there == {"One": ("friend", None), "Hand": ("friend", None)} and two.relay.calls["send"] == sent
+    assert there == {"One": ("friend", None), "Asked": ("friend", None), "Agreed": ("friend", None), "Hand": ("friend", None)} and two.relay.calls["send"] == sent
     assert _notices(two) == ["mail.notice.newPair"] and not kinds & {"request", "yes"} and not {kind for kind in kinds if kind.startswith("own_")}
 
 
@@ -437,8 +440,14 @@ def test_a_registration_does_not_wait_for_the_owners_name(homes, monkeypatch):  
 
 
 def _open(homes, bot="bob", action="open"):
-    """As the page does it."""
+    """As the page does it. While he waits, the service works."""
     engine = homes.use("Two").engine
+
+    def works(_):
+        homes.relay.advance(130)
+        homes.tick("Two")
+
+    homes.patch.setattr(mailboxes, "sleep", works)
     return request_mailbox(lambda: engine, instance_owner_context(), action, {"bot": bot})
 
 

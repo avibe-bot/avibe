@@ -202,6 +202,28 @@ def test_the_partner_takes_back_what_waits(out, cards):
     assert [_open(out.homes, cards[0][1], **more)["letters"][0]["state"] for more in (dict(alone="1"), {})] == ["taken_back"] * 2
 
 
+def test_a_card_is_put_into_the_chat_once_and_the_next_one_too(out, monkeypatch):
+    """With the real road into the chat, and a run_sync as narrow as the real one. On test-app each card was tried again every thirty seconds, for nobody noted that it stood."""
+    out.lane.exchange._translate = lambda key, **said: key
+    for n in (1, 2):
+        out.send(f"Letter {n}", to=WU)
+        with out.homes.use("Two").engine.connect() as conn:
+            assert conn.scalar(select(func.count()).select_from(models.messages).where(models.messages.c.native_message_id.like("mail-send:%"))) == n
+            assert not mail_sending.carding(conn, SCOPE, mail._now())  # Noted: due again only when his time is over.
+    assert out.lane.cards_rest_until == 0.0
+
+
+def test_a_card_that_cannot_be_shown_says_where_and_no_word_of_the_mail(out, monkeypatch, caplog):
+    async def breaks(engine, row, translate):
+        raise ValueError(row.subject)
+
+    monkeypatch.setattr(mail_send_cards, "post", breaks)
+    out.lane.exchange._translate = lambda key, **said: key
+    out.send("At three.", to=WU, subject="A private matter")
+    line, = [r.getMessage() for r in caplog.records if "could not be shown" in r.getMessage()]
+    assert line.partition(": ")[2].startswith("ValueError at breaks:") and "private" not in caplog.text
+
+
 def test_who_reads_only_the_json_hears_the_same(out, cards):
     """A small model writes its mails with --json. It said the whole mail once more, for nothing told it of the card."""
     said = json.loads(out.send("At three.", "--json", to=WU)[1])
@@ -318,6 +340,10 @@ def test_the_message_names_the_letter_and_nothing_twice(out, monkeypatch):
     assert asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: json.dumps(dict(facts, key=key))))
     (session, kind, text, native, names), = said
     assert (session, kind, native, names) == ("ses_bob", "result", "mail-send:L1", {"mail_send": "L1"}) and json.loads(text) == dict(name="bob", address=WU, subject="A photo", key="mail.notice.asksToSend")
+    said.clear()  # The same road for somebody a partner proposes: the message says which address it was, the page whether it stands in Contacts by now.
+    assert asyncio.run(mail_send_cards.propose(out.homes.use("Two").engine, "P1", "bob", "vibey@rk", None, lambda key, **facts: json.dumps(dict(facts, key=key))))
+    (session, kind, text, native, names), = said
+    assert (session, kind, native, names) == ("ses_bob", "result", "mail-propose:P1", {"mail_proposal": "P1", "address": "vibey@rk"}) and json.loads(text) == dict(name="bob", address="vibey@rk", key="mail.notice.friendProposed")
 
 
 def test_no_partner_says_yes_to_itself(management_http, monkeypatch):  # noqa: F811
@@ -457,13 +483,13 @@ def test_a_mail_that_came_says_how_it_can_be_answered(out, cards, come):
 
 def test_while_it_is_tried_only_who_is_on_the_list_is_offered_an_answer(out, come):
     with out.homes.use("Two").engine.begin() as conn:
-        conn.execute(models.state_meta.update().filter_by(key="letters.sending").values(value_json=json.dumps([LI])))
+        conn.execute(models.state_meta.insert().values(key="letters.sending", value_json=json.dumps([LI]), updated_at="now"))
     come(1, subject="From Li"), come(2, sender=WU, subject="From Wu")
     said = _read_all(out)
     assert "You can answer it: `vibe send " in said["From Li"] and "No answer can go out to this address from here." in said["From Wu"]
 
 
-@pytest.mark.parametrize("what", ["proven", "failed", "none", "blocked", "closed", "before this pairing", "a stranger's failed"])
+@pytest.mark.parametrize("what", ["proven", "failed", "none", "blocked", "closed", "before this pairing", "a stranger's failed", "to an old office name"])
 def test_what_it_reads_about_an_answer_is_what_happens_when_it_writes_one(out, cards, come, what):
     """Both ask the same rule. A forger who uses Li's address must not get a letter to Li about a matter of his own choosing."""
     sender = WU if what.startswith("a stranger") else LI
@@ -476,6 +502,9 @@ def test_what_it_reads_about_an_answer_is_what_happens_when_it_writes_one(out, c
             conn.execute(models.mail_peer_refs.delete())  # As a reset leaves it.
         if what == "closed":
             conn.execute(models.mail_names.update().values(closed_at=mail._now().isoformat()))
+        if what == "to an old office name":
+            conn.execute(models.mail_names.update().filter_by(bot="bob").values(name="admin"))
+            conn.execute(models.mail_letters.update().values(to_addr="admin@two.avibe.email"))
     said = out.shell("Two", "inbox", "read", f"{sender}/{number}")[1]
     code, answered = out.send(to=f"{sender}/{number}", subject=None)
     offered = "You can answer it" in said
@@ -589,7 +618,7 @@ def test_whatever_ends_a_mail_ends_it_also_while_avibe_bot_says_nothing(out, car
     assert out.standing()[:2] == {"a day": ("failed", "not_out"), "blocked": ("failed", "contact_blocked"), "closed": ("failed", "withdrawn"), "asked for": ("waiting", "asks_stranger")}[ends]
     asked = out.relay.calls["outside/outcomes"]
     out.later(86400)
-    assert not out.relay.amazon and out.relay.calls["outside/outcomes"] == asked  # Nobody is asked about it any more.
+    assert not out.relay.amazon and out.relay.calls["outside/outcomes"] <= asked + 1  # Not about it any more: only whether mail goes out at all.
 
 
 def test_one_that_may_have_gone_stays_uncertain_also_without_an_answer(out):

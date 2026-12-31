@@ -140,6 +140,7 @@ class WebAuthnTestCredential:
         sign_count: int = 1,
         public_key_cose: bytes | None = None,
         aaguid: bytes = bytes(16),
+        backup_eligible: bool = False,
         cross_origin: bool = False,
         top_origin: str | None = None,
     ) -> dict:
@@ -150,7 +151,7 @@ class WebAuthnTestCredential:
             cross_origin=cross_origin,
             top_origin=top_origin,
         )
-        flags = 0x01 | 0x04 | 0x40
+        flags = 0x01 | 0x04 | 0x40 | (0x08 if backup_eligible else 0)
         auth_data = (
             hashlib.sha256(self.rp_id.encode("utf-8")).digest()
             + bytes([flags])

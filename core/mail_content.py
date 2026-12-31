@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 
 from core.mail import MAX_BODY_BYTES, MAX_HOPS, MAX_SUBJECT_CHARS, _LABEL
+from core.mail_html import clean
 from core.mail_names import check_name
-from vibe.mail_custody import MailCustodyError, decode_field
 
 _HEADER_BYTES = 16_380
 _CONTENT_TYPE = "text/plain; charset=utf-8"
@@ -79,6 +79,8 @@ class Content:
             if self.receipt is not None or len(self.subject) > 64 or len(self.body) > 100 or _CONTROL.search(self.body):
                 raise ValueError
         else:
+            from vibe.mail_custody import MailCustodyError, decode_field
+
             try:
                 decode_field(self.receipt, 32)
             except MailCustodyError:
@@ -123,4 +125,11 @@ def parse_content(data: bytes, *, letter_id: str) -> Content:
         raise ValueError
     if header["type"] in ("request", "stranger", "roster", "not_mine") and header["request"] != letter_id:
         raise ValueError
-    return Content(from_name=header.pop("from"), to_name=header.pop("to"), **header, body=data[4 + size:].decode("utf-8"))
+    letter = Content(from_name=header.pop("from"), to_name=header.pop("to"), **header, body=data[4 + size:].decode("utf-8"))
+    if letter.type not in ("letter", "request", "stranger"):
+        return letter  # No words in it.
+    # Its user cannot see such signs, so the partner does not read them either.
+    seen = replace(letter, subject=clean(letter.subject), body=clean(letter.body))
+    if letter.type == "letter" and letter.body and not seen.body:
+        raise ValueError  # Of nothing else: that is no letter, and an empty one would be a confirmation.
+    return seen

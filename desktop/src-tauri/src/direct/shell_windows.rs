@@ -88,6 +88,7 @@ pub fn answer(
     material: Material,
     registration: WindowRegistration,
     still: impl Fn() -> bool + Send + 'static,
+    taken: impl FnOnce(bool) + Send + 'static,
 ) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -106,6 +107,9 @@ pub fn answer(
             let registered = webview_windows::answer_listener_challenge(&core, material.proxy, username, password);
             if let (Ok(registration), Ok(mut answering)) = (registered, ANSWERING.lock()) {
                 answering.put(window, registration);
+                taken(true);
+            } else {
+                taken(false);
             }
         });
     });

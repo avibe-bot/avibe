@@ -47,6 +47,7 @@ def test_stage2_checkouts_stay_shallow_sparse_and_pinned():
         "finalize-inner-windows": (["scripts", "desktop"], True),
         "certum-windows-sign": (["scripts", "desktop/cua-driver"], False),
         "windows-updater-finalize": (["scripts", "desktop"], True),
+        "stage-macos": (["scripts", "desktop"], False),
         "stage-desktop": (["scripts", "desktop"], False),
     }
     for job_name, (roots, needs_tags) in expected_checkouts.items():
@@ -57,6 +58,16 @@ def test_stage2_checkouts_stay_shallow_sparse_and_pinned():
         assert with_cfg["persist-credentials"] is False, job_name
         assert _sparse_roots(checkout) == roots, job_name
         assert bool(with_cfg.get("fetch-tags", False)) is needs_tags, job_name
+
+    # The workflow's proof runs in release-gate; reconcile against the packaged driver, not a newer pin.
+    mac = jobs["stage-macos"]
+    source = _checkout_step(mac)
+    assert not source["with"].get("path")
+    download = next(s for s in mac["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
+    assert mac["steps"].index(source) < mac["steps"].index(download)
+    reconcile = next(s for s in mac["steps"] if s.get("name") == "Reconcile only the verified macOS assets")
+    assert not reconcile.get("working-directory")
+    assert "python scripts/desktop_release.py stage --macos-only" in reconcile["run"]
 
     # Protected environments remain strictly unchanged.
     for signer in ("sign-inner", "sign-outer", "certum-windows-sign"):

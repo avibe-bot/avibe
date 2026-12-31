@@ -98,12 +98,17 @@ def _live_observation(*, exact: bool = False, guard=None):
 
 @contextmanager
 def _observed_transaction(observation, *, callback=False, guard=None):
-    owner, (ticket, anchor), started = observation
+    owner, _, started = observation
     expected = owner.instance, owner.binding, owner.pairing_epoch
     with _scope_write(expected, callback=callback, **({"guard": guard} if guard is not None else {})) as db:
-        if not registry.observation_current(db, owner, ticket, anchor=anchor) or not 0 <= suspend_elapsed() - started < 180:
-            raise MobileError('instance_eligibility_unavailable', 503)
+        _require_current_observation(db, observation)
         yield db, owner, int(time.time()), started
+
+
+def _require_current_observation(db, observation):
+    owner, (ticket, anchor), started = observation
+    if not registry.observation_current(db, owner, ticket, anchor=anchor) or not 0 <= suspend_elapsed() - started < 180:
+        raise MobileError('instance_eligibility_unavailable', 503)
 
 
 @contextmanager
@@ -170,6 +175,8 @@ def require_ready_storage(ctx, command):
         if state.restart_helps:
             details = {'reason': 'low_space'} if state.wait_reason == 'low_space' else None
             raise MobileError('device_storage_waiting', 503, details=details)
+        if state.windows_unavailable():
+            raise MobileError('device_storage_waiting', 503, details={'reason': 'windows_unavailable'})
         raise MobileError('private_storage_unavailable', 503)
 
 

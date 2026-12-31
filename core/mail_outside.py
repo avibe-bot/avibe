@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from core import mail, mail_fetch, mail_files, mail_friends, mail_names, mail_quiet, mail_threads
 from core.mail import Envelope
 from core.mail_content import _UTC, _unique
+from core.mail_html import clean
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.models import (
@@ -48,7 +49,6 @@ _DOMAIN = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a
 _TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,48}/[a-z0-9][a-z0-9!#$&^_.+-]{0,48}\Z", re.A)
 _NAME = re.compile(r"[\x21-\x7e]{1,64}\Z")
 _VERDICTS = frozenset({"pass", "fail", "unknown"})
-_DIRECTION = frozenset("\u061c\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\ufeff")
 
 
 def domain_address(text: str) -> tuple[str, str] | None:
@@ -68,8 +68,7 @@ def person(address: str) -> str:
 def _line(value: object, limit: int) -> str:
     if not isinstance(value, str):
         raise ValueError
-    kept = "".join(" " if ch.isspace() else ch for ch in value
-                   if ch not in _DIRECTION and (ch.isspace() or unicodedata.category(ch) not in ("Cc", "Cs")))
+    kept = "".join(" " if ch.isspace() else ch for ch in clean(value) if unicodedata.category(ch) != "Cs")
     return " ".join(kept.split())[:limit]
 
 
@@ -142,7 +141,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
     if message_id is not None and (not isinstance(message_id, str) or not re.fullmatch(r"[\x21-\x7e]{1,255}", message_id)):
         raise ValueError
     at = 4 + size + _count(head["text"], _TEXT)
-    text = data[4 + size:at].decode("utf-8")
+    text = clean(data[4 + size:at].decode("utf-8"))  # What its user cannot see is not for the partner alone.
     files = []
     for item in head["files"]:
         if not isinstance(item, dict) or item.keys() != {"name", "type", "size"} or not isinstance(item["type"], str) or not _TYPE.match(item["type"]):

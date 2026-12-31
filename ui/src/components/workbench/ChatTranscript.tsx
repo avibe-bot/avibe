@@ -256,10 +256,14 @@ interface TranscriptProps {
   // tail. Lifted so the retained-window trim (ChatPage.appendMessage) can tell
   // when dropping the oldest rows is safe (reader pinned to the bottom).
   followingTailRef: React.MutableRefObject<boolean>;
-  // Rows the reader sent that the server has not answered yet (usePendingSends):
-  // drawn as sending. ``sentRowFollow`` changes on each send, and brings the
+  // Rows the reader sent that are no Message yet (usePendingSends).
+  // ``sentRowFollow`` changes on each send, and brings the
   // bottom of the transcript, where the sent row is, into view.
   pendingIds?: ReadonlySet<string>;
+  /** Those of them the server has not answered yet, drawn as sending. */
+  sendingIds?: ReadonlySet<string>;
+  /** Since when a message of his that waits outside the transcript has the eyes. */
+  seenLater?: string | null;
   sentRowFollow?: number;
   // Whether a message came in live (the stream delivered it, or the reader sent
   // it here): only such rows enter with motion (lib/transcriptMotion). Without
@@ -374,6 +378,8 @@ export const Transcript = memo(function Transcript({
   showHarnessMessages = true,
   followingTailRef,
   pendingIds = NO_PENDING_ROWS,
+  sendingIds = NO_PENDING_ROWS,
+  seenLater = null,
   sentRowFollow = 0,
   isLiveMessage = EVERY_ROW_LIVE,
   onGoToMessage,
@@ -401,7 +407,8 @@ export const Transcript = memo(function Transcript({
   const reviseLatestEnabled = useReviseLatestEnabled();
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
-  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
+  const botsState = useBots();
+  const { botForSession, botForHandle, displayName: botDisplayName } = botsState;
   // Who answers here: the Bot whose main chat this is, or whose topic.
   const conversationBot = session.visibility === 'topic' ? botForHandle(session.partner) : botForSession(session.id);
   const todoPlace = useMemo<TodoChatPlace>(() => ({
@@ -752,9 +759,12 @@ export const Transcript = memo(function Transcript({
   const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
   const quoteJump = useQuoteJump({ sessionId: session.id, goTo: onGoToMessage, jumpTarget, scrollRef });
   const { forget: forgetWayBack } = quoteJump;
-  // The eyes on the last message that went out to the model, and their way into the face that answers it.
+  // The eyes on his last message that the instance has, and their way into the face that answers it.
+  // In a topic nothing here tells of the partner's work, for it stands in its main chat; the dot on its avatar does. Read in
+  // topics alone: every partner's start and end draws anew whoever reads it.
+  const atWork = working || (session.visibility === 'topic' && botsState.statusBySession[conversationBot?.session_id ?? ''] === 'running');
   const seenSign = useSeenSign({
-    sessionId: session.id, messages, toTheEnd: !needsLatestReload, working: showThinking, isLive: isLiveMessage, columnRef: contentRef,
+    sessionId: session.id, messages, toTheEnd: !needsLatestReload, known: Boolean(unreadHydrated), later: seenLater, working: showThinking, atWork, isLive: isLiveMessage, columnRef: contentRef,
   });
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
@@ -1077,11 +1087,12 @@ export const Transcript = memo(function Transcript({
           }
           harnessOpen={openRowIds.has(message.id)}
           onHarnessOpenChange={setHarnessRowOpen}
-          pending={pendingIds.has(message.id)}
+          pending={sendingIds.has(message.id)}
           quoteShown={quotesShown.has(message.id)}
           onOpenQuote={quoteJump.open}
           onReact={react}
           seen={message.id !== seenSign.id ? undefined : seenSign.live ? 'live' : 'still'}
+          seenAtWork={message.id === seenSign.id && atWork}
           enterClassName={rowHandover}
           onDepart={motion.depart}
           offloadedHeight={rowOffloadedHeight}
@@ -2063,6 +2074,8 @@ export const Transcript = memo(function Transcript({
       footer,
       readOnly,
       pendingIds,
+      sendingIds,
+      seenLater,
       recovery.active,
       recovery.label,
       sentRowFollow,
@@ -2214,6 +2227,7 @@ export const Transcript = memo(function Transcript({
         onPickFor={setPickEmojiFor}
         onQuote={!readOnly ? onQuoteMessage : undefined}
         onReact={react}
+        aloud={!readOnly}
         todoPlace={todoPlace}
       />
       <div

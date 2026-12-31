@@ -22,9 +22,9 @@ import { SearchResultGroup } from './search/SearchResultGroup';
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 afterEach(cleanup);
 
-const draw = (topicList: boolean, element: ReactElement) => render(
+const draw = (element: ReactElement) => render(
   <InstanceAuthorizationContext.Provider
-    value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: DENIED_INSTANCE_CAPABILITIES, topicList }}
+    value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: DENIED_INSTANCE_CAPABILITIES }}
   >
     <MemoryRouter>{element}</MemoryRouter>
   </InstanceAuthorizationContext.Provider>,
@@ -53,19 +53,18 @@ const hit = (project: string | null) => {
 const before = (container: HTMLElement) => container.textContent!.split('Plan the trip')[0];
 
 it('an Inbox row names no project when a conversation is in none, and shows Project after title otherwise', () => {
-  const none = draw(true, rowEl(null));
+  const none = draw(rowEl(null));
   expect(none.querySelector('[data-inbox-place]')).toBeNull();
   expect(none.textContent).not.toContain('avibe');
-  const named = draw(true, rowEl('Garden'));
+  const named = draw(rowEl('Garden'));
   expect(named.querySelector('[data-inbox-place]')?.textContent).toBe(' · Garden');
 });
 
 it('a search hit names no project for a topic in none', () => {
-  expect(before(draw(false, hit(null)))).toBe('— · ');
-  const bare = draw(true, hit(null));
+  const bare = draw(hit(null));
   expect(before(bare)).toBe('');
   expect(bare.querySelector('.lucide-folder')).toBeNull();
-  expect(before(draw(true, hit('Garden')))).toBe(before(draw(false, hit('Garden'))));
+  expect(before(draw(hit('Garden')))).toBe('Garden · ');
 });
 
 it('a chat opened at the root starts from its row in the list, as one in a project does', () => {

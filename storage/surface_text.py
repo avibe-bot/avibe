@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 
 from sqlalchemy import bindparam, select, text as sql_text
 
 from core import surface_v1 as wire
-from core.bots import bot_session_id
+from storage.agent_session_rows import bot_session_id_for_handle
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
 from storage import device_surface_registry as registry, message_deliveries as deliveries
 from storage import workbench_sessions_service as sessions
@@ -25,34 +26,44 @@ def _key(link, request_id):
 
 def reserve(link: registry.Link, request_id: str, text: str) -> tuple[dict, bool]:
     """Claim and attach the Delivery atomically, before the controller is woken."""
-    sid = bot_session_id(link.bot)
     with registry.request_transaction(link) as conn:
-        claim = registry.claim_request(conn, link, request_id, target=wire.target(link.bot),
-                                       payload={"type": "input.text", "text": text})
-        if not claim.created:
-            return _status(conn, link, request_id), False
-        if sessions.is_session_archived(conn, sid):
-            raise wire.SurfaceError("session_unavailable", 409)
-        try:
-            session = sessions.require_session_chat_access(conn, sid, authorization_context=instance_owner_context())
-        except (LookupError, PermissionError, ValueError):
-            raise wire.SurfaceError("session_unavailable", 409) from None
-        if session.get("agent_id") != link.bot_agent_id:
-            raise wire.SurfaceError("bot_unavailable", 409)
-        envelope = InputEnvelope(
-            session_id=sid, scope_id=session.get("scope_id"), sender=InputSender("user"),
-            kind="user", provenance=InputProvenance(source="surface"),
-            dispatch_text=text, text=text, metadata={"input": "voice", "surface_merge_id": link.surface_id},
-            message_kind="original", to_bot=True,
-        )
-        row = admit_input(conn, envelope, delivery_id=deliveries.new_delivery_id(),
-                          admission_context={FACT: {
-                              "surface_id": link.surface_id, "request_id": request_id,
-                              "kind": link.kind, "display_name": link.display_name,
-                          }}).delivery
-        conn.execute(requests.update().where(_key(link, request_id)).values(delivery_id=row["id"]))
-        sessions.touch_session(conn, sid)
-        return _status(conn, link, request_id), True
+        return reserve_in(conn, link, request_id, text)
+
+
+def reserve_in(conn, link, request_id: str, text: str, *, origin: dict | None = None) -> tuple[dict, bool]:
+    """Reserve inside the caller's authenticated binding transaction.
+
+    Surface bearer and managed hardware have distinct binding lifetimes. They
+    share request identity, admission, output attribution and Delivery ownership.
+    """
+    sid = bot_session_id_for_handle(conn, link.bot)
+    claim = registry.claim_request(conn, link, request_id, target=wire.target(link.bot),
+                                   payload={"type": "input.text", "text": text})
+    if not claim.created:
+        return _status(conn, link, request_id), False
+    if sessions.is_session_archived(conn, sid):
+        raise wire.SurfaceError("session_unavailable", 409)
+    try:
+        session = sessions.require_session_chat_access(conn, sid, authorization_context=instance_owner_context())
+    except (LookupError, PermissionError, ValueError):
+        raise wire.SurfaceError("session_unavailable", 409) from None
+    if session.get("agent_id") != link.bot_agent_id:
+        raise wire.SurfaceError("bot_unavailable", 409)
+    envelope = InputEnvelope(
+        session_id=sid, scope_id=session.get("scope_id"), sender=InputSender("user"),
+        kind="user", provenance=InputProvenance(source="surface"),
+        dispatch_text=text, text=text, metadata={"input": "voice", "surface_merge_id": link.surface_id},
+        message_kind="original", to_bot=True,
+    )
+    row = admit_input(conn, envelope, delivery_id=deliveries.new_delivery_id(),
+                      admission_context={FACT: {
+                          "surface_id": link.surface_id, "request_id": request_id,
+                          "kind": link.kind, "display_name": link.display_name,
+                          **(origin or {}),
+                      }}).delivery
+    conn.execute(requests.update().where(_key(link, request_id)).values(delivery_id=row["id"]))
+    sessions.touch_session(conn, sid)
+    return _status(conn, link, request_id), True
 
 
 def _origin(conn, row) -> tuple[str, str] | None:
@@ -68,6 +79,19 @@ def _origin(conn, row) -> tuple[str, str] | None:
     carry = deliveries.turn_carry(row)
     original = carry.get("original_id") if carry else row["id"]
     return (sid, rid) if saved == original else None
+
+
+def is_original_hardware_input(conn, row, session_id: str) -> bool:
+    """Classify a delivered input using the original reservation, never display metadata."""
+    if row["session_id"] != session_id:
+        return False
+    event = deliveries.initial_delivery_event(row)
+    context = event.get("context") if event.get("kind") == "admission" else None
+    fact = context.get(FACT) if isinstance(context, dict) else None
+    return (isinstance(fact, dict) and fact.get("kind") == fact.get("origin") == "voice_hardware"
+            and fact.get("policy") == "can_act"
+            and all(isinstance(fact.get(k), str) and fact[k] for k in ("surface_id", "request_id", "launch_id"))
+            and not deliveries.turn_carry(row) and _origin(conn, row) is not None)
 
 
 def _current_delivery(conn, original):
@@ -91,7 +115,7 @@ def _status(conn, link, request_id) -> dict:
     if request is None:
         raise wire.SurfaceError("request_not_found", 404)
     delivery = deliveries.get_delivery(conn, request["delivery_id"]) if request["delivery_id"] else None
-    if delivery is None or delivery["session_id"] != bot_session_id(link.bot):
+    if delivery is None or delivery["session_id"] != bot_session_id_for_handle(conn, link.bot):
         raise wire.SurfaceError("request_unavailable", 503)
     original = delivery
     delivery = _current_delivery(conn, original)
@@ -139,6 +163,36 @@ def presentation(link: registry.Link) -> str | None:
         return name if isinstance(name, str) and name.strip() else None
 
 
+_MAIL_MENTION_RE = re.compile(r"@<mail:([^>]+)>")
+
+
+def mail_names_in(conn, outputs) -> dict[str, str | None]:
+    """Optional contact names for speech projection of *outputs*, never blocking output delivery."""
+    addrs = [
+        match[1].strip()
+        for row in outputs
+        if isinstance(row.get("text"), str) and "@<mail:" in row["text"]
+        for match in _MAIL_MENTION_RE.finditer(row["text"])
+        if match[1].strip()
+    ]
+    if not addrs:
+        return {}
+    from core import mail_box
+
+    try:
+        return mail_box.shown_names(conn, addrs)
+    except Exception:
+        return {}
+
+
+def mail_names(link: registry.Link, outputs) -> dict[str, str | None]:
+    """Optional contact names for speech projection, never blocking output delivery."""
+    if not any(isinstance(row.get("text"), str) and "@<mail:" in row["text"] for row in outputs):
+        return {}
+    with registry.request_reader(link) as conn:
+        return mail_names_in(conn, outputs)
+
+
 def output_page(link: registry.Link, request_id: str, turn_id: str | None, after: int = 0) -> dict:
     """A bounded authorized page, separate from the always-readable lifecycle.
 
@@ -171,7 +225,7 @@ def _output_page(conn, link, status, after):
         for mid in ids - {None}:
             recipients.setdefault(mid, []).append(origins[row["id"]])
     sole = bool(members) and all(value and value[0] == link.surface_id for value in origins.values())
-    sid = bot_session_id(link.bot)
+    sid = bot_session_id_for_handle(conn, link.bot)
     parents = [mid for mid, values in recipients.items()
                if all(value and value[0] == link.surface_id for value in values)
                and values[0][1] == status["request_id"]]

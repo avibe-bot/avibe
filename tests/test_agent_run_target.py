@@ -10,6 +10,7 @@ from sqlalchemy.exc import OperationalError
 
 from core.services import sessions as sessions_service
 from core.services.agent_run_target import (
+    find_existing_session_for_context,
     resolve_agent_run_target,
     resolve_default_agent_workdir,
 )
@@ -1246,6 +1247,24 @@ def test_new_im_session_bind_snapshots_scope_workdir(tmp_path):
 
     assert second.agent_session_id == session_id
     assert second.workdir == str(original_workdir)
+
+
+def test_room_lookup_skips_archived_session_even_if_anchor_still_matches(tmp_path):
+    controller = _controller(tmp_path)
+    with controller.sqlite_engine.begin() as conn:
+        scope = upsert_scope(conn, platform="slack", scope_type="channel", native_id="C123",
+                             now="2026-06-04T05:00:00Z")
+        _seed_scope_settings(conn, scope, workdir=str(tmp_path))
+
+    ctx = MessageContext(user_id="U1", channel_id="C123", platform="slack", thread_id="171717.123")
+    anchor = "slack_171717.123"
+    target = resolve_agent_run_target(ctx, controller=controller, base_session_id=anchor)
+    assert find_existing_session_for_context(ctx, controller=controller, base_session_id=anchor)["id"] == target.agent_session_id
+
+    # A normal archive vacates the anchor, which would mask a missing status check.
+    with controller.sqlite_engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == target.agent_session_id).values(status="archived"))
+    assert find_existing_session_for_context(ctx, controller=controller, base_session_id=anchor) is None
 
 
 def test_native_bind_does_not_change_session_workdir(tmp_path):

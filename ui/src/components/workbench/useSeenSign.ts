@@ -1,8 +1,9 @@
-// Which message wears the "seen" sign (SeenSign), and the sign's way into the face that answers it.
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
+// Which message of the chat wears the eyes, and their way into the face that answers it.
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
-import { hasFace } from '../../lib/seenChats';
+import { hasFace, seenChats } from '../../lib/seenChats';
+import { turnsOnAs } from '../../lib/emojiMotion';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
 import { HEAD_ATTRIBUTE, WORKING_ATTRIBUTE } from '../../lib/transcriptMotion';
 import { timestampOrderTimeMs } from '../../lib/transcriptOrder';
@@ -16,15 +17,19 @@ export const SEEN_EYES = '👀';
 export const SEEN_PLACE = 'flex h-6 min-w-6 items-center justify-center border border-transparent px-1';
 export const SEEN_CAPSULE = 'rounded-full border border-edge bg-surface shadow-elevation-0';
 
-/** The last message that went out, and the first words that came after it did. Words that stand below it but were
- *  written before it went out answer something else: the partner was still at them when it was sent. */
-export function seenIn(messages: readonly WorkbenchMessage[]): { id: string; answer: string | null; over: boolean } | null {
+type Seen = { id: string; at: string; waits: boolean; answer: string | null; over: boolean; liked: boolean };
+
+/** The last message the instance has, and the first words that came after it was taken in. Words that stand below it but
+ *  were written before that answer something else: the partner was still at them when it was sent. `later`: since when a
+ *  message of his that stands outside the transcript has the eyes. */
+export function seenIn(messages: readonly WorkbenchMessage[], later: string | null = null): Seen | null {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const { id, seen_at: seenAt, seen_over: over = false } = messages[index];
+    const { id, seen_at: seenAt, seen_waits: waits = false, seen_over: over = false, reactions } = messages[index];
     if (!seenAt) continue;
+    if (later && later > seenAt) return null;
     const at = timestampOrderTimeMs(seenAt);
-    const answer = messages.slice(index + 1).find((each) => hasFace(each) && timestampOrderTimeMs(each.created_at) >= at);
-    return { id, answer: answer?.id ?? null, over };
+    const answer = waits ? undefined : messages.slice(index + 1).find((each) => hasFace(each) && timestampOrderTimeMs(each.created_at) >= at);
+    return { id, at: seenAt, waits, answer: answer?.id ?? null, over, liked: Boolean(reactions?.some((each) => each.by === 'agent')) };
   }
   return null;
 }
@@ -42,21 +47,23 @@ function placeIn(el: HTMLElement, home: HTMLElement): { x: number; y: number } |
 }
 
 /** The eyes as they were, on their own inside the column. */
-function ghostOf(sign: HTMLElement, from: { x: number; y: number }): HTMLElement {
+function ghostOf(column: HTMLElement, sign: HTMLElement, from: { x: number; y: number }): HTMLElement {
   const ghost = document.createElement('span');
   ghost.className = cn('pointer-events-none absolute z-20', SEEN_PLACE, SEEN_CAPSULE);
   ghost.setAttribute('aria-hidden', 'true');
   ghost.style.left = `${from.x - SIZE / 2}px`;
   ghost.style.top = `${from.y - SIZE / 2}px`;
   ghost.append(...Array.from(sign.childNodes, (node) => node.cloneNode(true)));
+  column.appendChild(ghost);
+  const [eyes, stood] = [ghost, sign].map((each) => each.querySelector<HTMLElement>('[data-drawing]'));
+  if (eyes && stood) turnsOnAs(eyes, stood);
   return ghost;
 }
 
 /** Nothing came of the message: they blink once and are gone. Beside an emoji of his they just go. */
 function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement, bubble: HTMLElement): () => void {
   if (!canAnimate(column) || prefersReducedMotion() || bubble.querySelector('[data-reaction]')) return () => undefined;
-  const ghost = ghostOf(sign, from);
-  column.appendChild(ghost);
+  const ghost = ghostOf(column, sign, from);
   const eyes = ghost.firstElementChild;
   eyes?.animate([{ transform: 'none' }, { transform: 'scaleY(0.08)' }, { transform: 'none' }], { duration: 170, easing: 'ease-in-out' });
   const run = ghost.animate([{ opacity: 1 }, { opacity: 1, offset: 0.5 }, { opacity: 0 }], { duration: LEAVE_MS, fill: 'forwards' });
@@ -70,8 +77,7 @@ function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLEl
 function slide(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement, face: HTMLElement, there: boolean): () => void {
   const to = placeIn(face, column);
   if (!to || !canAnimate(face) || prefersReducedMotion()) return () => undefined;
-  const ghost = ghostOf(sign, from);
-  column.appendChild(ghost);
+  const ghost = ghostOf(column, sign, from);
   const arrived = `translate(${to.x - from.x}px, ${to.y - from.y}px) scale(${face.offsetWidth / SIZE || 1})`;
   // The face comes as the eyes arrive, and so does the name beside it, whose place they cross.
   if (!there) {
@@ -93,23 +99,35 @@ function slide(column: HTMLElement, from: { x: number; y: number }, sign: HTMLEl
 
 /**
  * Which row wears the sign, and its way into the face that appears. `working`: the working bubble stands at the tail.
+ * `atWork`: a Turn runs, whatever shows it.
  * `isLive`: the message came in while the reader looks; what a read brings changes nothing before his eyes.
  * `toTheEnd`: the loaded messages reach the latest one. A window of older ones may lack the answer: no sign there.
+ * `later`: as in `seenIn`. `known`: the messages are the instance's own, not what this device kept of them.
  */
-export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, columnRef }: {
+export function useSeenSign({ sessionId, messages, toTheEnd, known = false, later = null, working, atWork = working, isLive, columnRef }: {
   sessionId: string;
   messages: readonly WorkbenchMessage[];
   toTheEnd: boolean;
+  known?: boolean;
+  later?: string | null;
   working: boolean;
+  atWork?: boolean;
   isLive: (id: string) => boolean;
   columnRef: RefObject<HTMLElement | null>;
 }): { id: string | null; live: boolean } {
-  const seen = toTheEnd ? seenIn(messages) : null;
+  const seen = toTheEnd ? seenIn(messages, later) : null;
   const open = seen && !seen.answer && !seen.over ? seen.id : null;
-  // A working bubble that comes after the eyes takes them in, for as long as it stands.
+  // An open chat knows best how it stands, and its row in the lists says the same.
+  const stands = open && !seen!.liked ? seen!.at : later;
+  const waits = open ? seen!.waits : later !== null;
+  const tells = known && toTheEnd;
+  useEffect(() => {
+    if (tells) seenChats.shown(sessionId, stands, waits, atWork);
+  }, [sessionId, tells, stands, waits, atWork]);
+  // A working bubble that comes after the message was taken in takes the eyes in, for as long as it stands.
   const [bubble, setBubble] = useState<{ session: string; working: boolean; took: string | null }>({ session: sessionId, working, took: null });
   if (bubble.session !== sessionId || bubble.working !== working) {
-    setBubble({ session: sessionId, working, took: bubble.session === sessionId && working && open && isLive(open) ? open : null });
+    setBubble({ session: sessionId, working, took: bubble.session === sessionId && working && open && !seen!.waits && isLive(open) ? open : null });
   }
   const id = open && open !== bubble.took ? open : null;
 

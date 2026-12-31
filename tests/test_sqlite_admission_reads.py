@@ -277,13 +277,16 @@ def test_recovery_only_reads_runtime_watch_ids(store, tmp_path):
     mirror = ManagedWatchStore(tmp_path / "watches.json")
     mirror._sqlite = store
     state = {"watches": {key: {"running": False} for key in ids}}
-    service = SimpleNamespace(store=mirror, runtime_store=SimpleNamespace(load_for_recovery=lambda: state))
+    service = ManagedWatchService(
+        controller=SimpleNamespace(), store=mirror, request_store=SimpleNamespace(),
+        runtime_store=SimpleNamespace(load_for_recovery=lambda: state),
+    )
     with _reads(store.engine) as reads:
-        assert ManagedWatchService._inspect_stale_workers(service).recovered
+        assert service._inspect_stale_workers().recovered
         state["watches"] = {"bad": {}}
-        assert not ManagedWatchService._inspect_stale_workers(service).recovered
+        assert not service._inspect_stale_workers().recovered
         state["watches"] = {}
-        assert ManagedWatchService._inspect_stale_workers(service).recovered
+        assert service._inspect_stale_workers().recovered
     batches = [p for sql, p in reads if "FROM run_definitions" in sql]
     assert all(len(params) <= 201 for params in batches)
     assert [key for params in batches for key in params if key != "watch"] == ids
@@ -322,7 +325,10 @@ def test_old_peers_outside_global_samples_match_keyed_live_state(store, missing)
                 (ids[-1], "hook_send", "running", "{}"), ("other", "watch", "running", "{}"),
             ]])
         roster = Roster(conn, "caller", NOW)
-        assert roster._live_peer_ids(ids) == {*ids[:6], ids[10], ids[-1]}
+        with _reads(conn) as live_reads:
+            assert roster._live_peer_ids(ids) == {*ids[:6], ids[10], ids[-1]}
+        live_batches = [p for sql, p in live_reads if "+session_id IN" in sql]
+        assert len(live_batches) == 3 and all(len(chunk) <= 200 for chunk in live_batches)
         with _reads(conn) as reads:
             rows = roster.everyone()["sessions"]["yours"]
         assert {row["session_id"]: row["state"] for row in rows} == {
@@ -330,5 +336,5 @@ def test_old_peers_outside_global_samples_match_keyed_live_state(store, missing)
             ids[4]: "running", ids[5]: "queued", ids[10]: "queued", ids[-1]: "running",
         }
         batches = [p for sql, p in reads if "+session_id IN" in sql]
-        assert len(batches) == 3 and all(len(chunk) <= 200 for chunk in batches)
-        assert not any("SELECT id FROM agent_runs WHERE session_id=?" in sql and ids[11] in p for sql, p in reads)
+        assert all(len(chunk) <= 200 for chunk in batches)
+        assert not any(ids[11] in p for _, p in reads)

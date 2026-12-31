@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 from core.message_context import resolve_context_platform
-from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks, order_prompt_blocks, render_prompt, render_prompt_block
+from core.prompt_registry import FAMILY_SECTIONS, RenderedPromptBlock, join_prompt_blocks, order_prompt_blocks, render_prompt, render_prompt_block
 from modules.im import MessageContext
 
 logger = logging.getLogger(__name__)
@@ -259,7 +259,7 @@ def _bot_blocks(bot: BotPromptInfo) -> list[RenderedPromptBlock]:
 
 
 def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, resolved_cwd: str | None = None, lexical_only: bool = False) -> Optional[BotPromptInfo]:
-    """The Bot a Turn runs as: its Agent is the Bot's, and it runs in the Bot's directory.
+    """The Bot a Turn runs as: its Agent is the Bot's, and it runs in the Bot's directory (or retained chat workdir).
 
     This is the one rule for the Bot sections, and it needs no Session id: the Bot's own Session runs there, and so
     does every fork of it, since forks keep the source's directory (``bots.md`` D7). A fork therefore shares its
@@ -274,10 +274,11 @@ def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, resolved_cwd:
     bot = bot_from_agent(agent) if agent is not None else None
     if bot is None:
         return None
-    if cwd != str(bot.directory):
+    expected_dir = bot.session_workdir
+    if cwd != expected_dir:
         # Only the Avibe-owned directory can require normalization here.
         # A Turn supplies its physical cwd from inside the bounded read.
-        if lexical_only or (resolved_cwd or os.path.realpath(cwd)) != os.path.realpath(bot.directory):
+        if lexical_only or (resolved_cwd or os.path.realpath(cwd)) != os.path.realpath(expected_dir):
             return None
     return BotPromptInfo(
         handle=bot.handle,
@@ -319,19 +320,6 @@ def get_enabled_projects_for_prompt() -> list[dict[str, str]]:
     except Exception as exc:
         logger.warning("Failed to list enabled Projects for prompt injection: %s", exc)
         return []
-
-
-def topics_have_names() -> bool:
-    """Whether a Session can name a topic so that it is a link: the interface shows one wherever this Avibe has topics."""
-    try:
-        from storage import topic_list_setting
-        from storage.db import get_cached_sqlite_engine
-
-        with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            return topic_list_setting.enabled(conn)
-    except Exception as exc:
-        logger.warning("Failed to read whether topics are on for prompt injection: %s", exc)
-        return False
 
 
 def _project_row_text(project: Any) -> str:
@@ -379,11 +367,17 @@ _SILENT_REPLIES_RE = re.compile(r"## Silent replies\n.*?(?=\n\n## Send files)", 
 
 _MENTIONS = "`@<agent:vibey>` and `#<sesabc1234567>` name a Bot, an Agent and a Session;"
 _TOPIC_MENTIONS = "`@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;"
+_CONTACT_MENTION = ", `@<mail:pm@example>` a contact outside, to whom you write with `vibe send pm@example`"
 
 
-def _with_topic_mentions(block: RenderedPromptBlock) -> RenderedPromptBlock:
-    """Where there are topics, anybody can name one so that it is a link."""
-    return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, _TOPIC_MENTIONS))
+def _with_mentions(block: RenderedPromptBlock, *, topics: bool, contacts: bool) -> RenderedPromptBlock:
+    """Where there are topics or letters, say how to name them."""
+    if not topics and not contacts:
+        return block
+    target = _TOPIC_MENTIONS if topics else _MENTIONS
+    if contacts:
+        target = f"{target[:-1]}{_CONTACT_MENTION};"
+    return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, target))
 
 
 _OWN_STATUS = ", and keep your own status current with `vibe who set '<line>'`"
@@ -423,7 +417,7 @@ def build_system_prompt_blocks(
     model: str = "",
     speaks_by_send: bool = False,
     topics: bool = False,
-    names_topics: bool = False,
+    names_topics: bool = True,
     slip: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
@@ -431,14 +425,15 @@ def build_system_prompt_blocks(
     ``bot`` is the Bot a Vibey Turn runs as (``bot_for_turn``); only then are the Bot sections rendered.
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
     ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
-    ``names_topics``: what a topic is called is among the mentions (``topics_have_names``), for every Session alike.
+    ``names_topics``: what a topic is called is among the mentions, for every Session alike.
     ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
     """
 
     if isinstance(bot, dict):
         bot = BotPromptInfo(**bot)
     if backend != "vibey" and context is not None and (context.platform_specific or {}).get("speaks_by_send") is True:
-        speaks_by_send, topics = True, names_topics  # The other backends give the Turn's own context, and nothing else.
+        # The other backends give the Turn's own context, and nothing else.
+        speaks_by_send, topics, slip = True, names_topics, context.platform_specific.get("slip") is True
     # A fork of a Bot is still that Agent in that directory, but its chat is its own, and it has no topics.
     here = ((context.platform_specific or {}) if context is not None else {}).get("agent_session_id")
     speaks_as = bot.handle if bot is not None and here in (None, bot.session_id) else None
@@ -460,6 +455,9 @@ def build_system_prompt_blocks(
     vault_skill_available = any(
         skill.name == "use-avibe-vault" for skill in advertisable_skills
     )
+    letters_skill_available = bool(speaks_as) and any(
+        skill.name == "use-letters" for skill in advertisable_skills
+    )
 
     blocks = [
         render_prompt_block("base-capabilities-intro"),
@@ -468,8 +466,8 @@ def build_system_prompt_blocks(
     if model:
         from vibe.models_dev_catalog import model_vendor
 
-        if model_vendor(model) == "openai":
-            blocks.append(render_prompt_block("gpt-reporting-prompt"))
+        if section := FAMILY_SECTIONS.get(model_vendor(model) or ""):
+            blocks.append(render_prompt_block(section))
     if bot is not None:
         blocks.extend(_bot_blocks(bot))
     if context is not None and backend != "vibey":
@@ -500,7 +498,13 @@ def build_system_prompt_blocks(
             )
             if slip:
                 block = _without_own_status(block)
-            blocks.append(_with_topic_mentions(block) if names_topics else block)
+            blocks.append(
+                _with_mentions(
+                    block,
+                    topics=names_topics,
+                    contacts=letters_skill_available,
+                )
+            )
         if bot is not None and projects is not None:
             blocks.append(render_prompt_block("projects-prompt", project_catalog=_format_project_catalog(projects)))
     if include_context_guidance:

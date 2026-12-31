@@ -11,7 +11,7 @@ import re
 
 from sqlalchemy.engine import Connection
 
-from storage import message_reactions, message_todos, todo_telling
+from storage import matters, message_reactions, message_todos, todo_telling
 from storage.room_numbers import number_for
 from storage.rooms import Place, address_of
 
@@ -24,9 +24,9 @@ def one_line(text: str) -> str:
     return " ".join(text.split())
 
 
-def named(chat: str, number: int | None, n: int) -> str:
+def named(chat: str, number: int | None, n: int, *, conn=None) -> str:
     """product/50414 is the partner's, product/50414-1 the first one the user put on that message."""
-    return address_of(chat) + (f"/{number}" if number else "") + (f"-{n}" if n else "")
+    return address_of(chat, conn=conn) + (f"/{number}" if number else "") + (f"-{n}" if n else "")
 
 
 def state(todo: dict | None, n: int) -> str | None:
@@ -53,9 +53,9 @@ def line(conn: Connection, chat: str, row: dict, n: int, now: str | None, heard:
     """One fact above an input. ``heard``: what the partner believes so far."""
     number = number_for(conn, chat, row["id"])
     todo = message_todos.of(conn, row["id"], n) or {}
-    it, words = named(chat, number, n), f': "{_quoted(todo.get("line"))}"' if todo.get("line") else ""
+    it, words = named(chat, number, n, conn=conn), f': "{_quoted(todo.get("line"))}"' if todo.get("line") else ""
     if now in ("ended", "goes on"):  # ``core.topic_ending``
-        return f"The user {'ended the topic' if now == 'ended' else 'wants to go on with the topic'} {named(row['session_id'], None, 0)}."
+        return f"The user {'ended the topic' if now == 'ended' else 'wants to go on with the topic'} {named(row['session_id'], None, 0, conn=conn)}."
     if now in ("struck", None):
         return f"The user struck {'their' if n else 'your'} to-do {it}{words}."
     hurry = now.partition("/")[2]
@@ -64,7 +64,7 @@ def line(conn: Connection, chat: str, row: dict, n: int, now: str | None, heard:
         return f"The user put your to-do {it} back on their list{how}."
     if heard is not None:
         return f"The user marked the to-do {it} as {_HURRY.get(hurry, hurry)}."
-    whose = ("your" if row["author"] == "agent" else "the user's") + " message " + named(chat, number, 0)
+    whose = ("your" if row["author"] == "agent" else "the user's") + " message " + named(chat, number, 0, conn=conn)
     what = f'"{_quoted(todo["words"]["text"])}" in {whose}' if todo.get("words") else whose
     return (f"The user put {what} on their to-do list, as {it}{how}. "
             f"Settled: `vibe send --done {it}`, why on stdin. A clearer line: `vibe send --edit {it} --todo '...'`.")
@@ -79,7 +79,7 @@ def answers(conn: Connection, delivery_ids: list[str]) -> tuple[str, ...]:
     lines = []
     for message_id in message_todos.answered_in(conn, delivery_ids):
         todo = message_todos.of(conn, message_id, 0)
-        it = named(todo["room"], number_for(conn, todo["room"], message_id), 0)
+        it = named(todo["room"], number_for(conn, todo["room"], message_id), 0, conn=conn)
         lines.append(f"[This answers your to-do {it}, which stands until you strike it: `vibe send --done {it}`, why on stdin. "
                      f"Not settled yet: ask on with `vibe send {it} --todo '...'`.]")
     return tuple(lines)
@@ -104,7 +104,11 @@ def put_with(conn: Connection, room: str, row: dict, parent: str | None, todo: d
         return None
     message_todos.strike(conn, parent, 0, by="moved")
     reactions.forget(conn, room, parent, todo_telling.key(0))
-    return number_for(conn, room, parent)
+    number = number_for(conn, room, parent)
+    if number and (now := number_for(conn, room, message_id)):
+        with matters.aside(conn, room):
+            matters.moved(conn, number, now)
+    return number
 
 
 def _refused(code: str, **fields) -> dict:
@@ -132,7 +136,7 @@ def _locked(conn: Connection, sid: str, args) -> dict:
         address, n = parse_todo(args.ref)
     except AddressError:
         return _refused("invalid_request")
-    chat = spoken_in(sid, as_called(conn, sid, address.name)) if is_bot_session(conn, sid) else None
+    chat = spoken_in(sid, as_called(conn, sid, address.name), conn=conn) if is_bot_session(conn, sid) else None
     if not chat or (chat != sid and person_of(conn, chat) != sid):
         return _refused("no_todo")
     turn = message_deliveries.active_turn(conn, sid)

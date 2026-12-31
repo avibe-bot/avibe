@@ -15,7 +15,7 @@ import pytest
 
 from core import avault_verification as av
 from core import model_hub_engine_channel as channel
-from vibe import api
+from vibe import api, mail_pieces
 
 
 def _patch_single_binary_table(
@@ -57,8 +57,12 @@ def test_shipped_digest_table_covers_all_releases_and_pinned_avault_version():
     assert api.AVAULT_VERSION in table.versions
     assert api.AVAULT_MAIL_MIN_VERSION == "0.1.21"
     assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_MAIL_MIN_VERSION)
-    assert "0.1.15" in table.versions
-    assert "0.1.8" in table.versions
+    assert api.AVAULT_MAIL_PIECES_MIN_VERSION == mail_pieces.AVAULT_MAIL_PIECES_MIN_VERSION == "0.1.22"
+    assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_MAIL_PIECES_MIN_VERSION)
+    targets = {f"{system}-{arch}" for system in ("linux", "macos", "windows") for arch in ("arm64", "x64")}
+    assert set(api._AVAULT_ARCHIVES) == targets
+    for minor in (8, *range(10, 23)):
+        assert set(table.releases[f"0.1.{minor}"]) == targets
     for target in api._AVAULT_ARCHIVES:
         pin = av.expected_avault_binary_digest(api.AVAULT_VERSION, target)
         assert pin is not None, f"missing verified binary pin for {api.AVAULT_VERSION}/{target}"
@@ -66,6 +70,64 @@ def test_shipped_digest_table_covers_all_releases_and_pinned_avault_version():
         assert len(sha) == 64
         assert size > 0
         assert table.by_target_digest[target][sha] == (api.AVAULT_VERSION, size)
+
+
+def test_offline_rollback_skips_unknown_configured_binary_and_stages_legacy(monkeypatch, tmp_path):
+    # The previous Avibe knows only the old digest and manages the unversioned path.
+    old = b"#!/bin/sh\necho old\n"
+    target, _ = _patch_single_binary_table(monkeypatch, content=old, version="0.1.21")
+    legacy = Path.home() / ".local" / "bin" / av.avault_binary_name_for_target(target)
+    newer = legacy.parent / "avault-versions" / "0.1.22" / legacy.name
+    newer.parent.mkdir(parents=True)
+    legacy.write_bytes(old)
+    newer.write_bytes(old.replace(b"old", b"new"))  # Same length, unknown sum.
+    for binary in (legacy, newer):
+        binary.chmod(0o755)
+    configured = f"~/.local/bin/avault-versions/0.1.22/{legacy.name}"
+    monkeypatch.setattr(api, "AVAULT_VERSION", "0.1.21")
+    monkeypatch.setattr(api, "_avault_managed_bin_path", lambda target=None: legacy)
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: configured)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(api, "_download_pinned_release_file", lambda *_: pytest.fail("offline rollback downloaded"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("discovery ran a candidate"))
+
+    assert api._resolve_avault_uncached() == (str(legacy.resolve()), "0.1.21")
+    launch = av.prepare_verified_avault_launch(configured_path=configured)
+    assert launch.version == "0.1.21" and Path(launch.exec_path).read_bytes() == old
+    assert launch.resolved_source_path == str(legacy.resolve())
+    result = api.refresh_avault_if_stale()
+    assert result["ok"] and not result["changed"] and result["path"] == str(legacy.resolve())
+
+
+@pytest.mark.parametrize("configured", [None, "avault", "legacy"])
+def test_reupgrade_reuses_verified_pin_without_download(monkeypatch, configured):
+    old, new = b"old", b"new"
+    target, _ = _patch_single_binary_table(
+        monkeypatch, content=new, version="0.1.22", extra_entries={"legacy": (old, "0.1.21")}
+    )
+    legacy = Path.home() / ".local" / "bin" / av.avault_binary_name_for_target(target)
+    managed = legacy.parent / "avault-versions" / "0.1.22" / legacy.name
+    managed.parent.mkdir(parents=True)
+    for binary, payload in ((legacy, old), (managed, new)):
+        binary.write_bytes(payload)
+        binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(legacy.parent))
+    if configured:
+        api._persist_avault_cli_path(str(legacy) if configured == "legacy" else configured)
+    monkeypatch.setattr(api, "_download_pinned_release_file", lambda *_: pytest.fail("pin already installed"))
+    monkeypatch.setattr(api, "_reset_avault_agent_after_binary_change", lambda **_: None)
+    monkeypatch.setattr(api, "_check_avault_keychain_authorization_after_upgrade", lambda: None)
+
+    # Read-only resolution honors explicit paths, but defaults to the pin even with bin on PATH.
+    selected = legacy if configured == "legacy" else managed
+    assert api._resolve_avault_cli_path() == str(selected.resolve())
+    launch = av.prepare_verified_avault_launch(configured_path=api._configured_avault_cli_path())
+    assert launch.resolved_source_path == str(selected.resolve())
+    result = api.refresh_avault_if_stale()
+    assert result["ok"] and result["version"] == "0.1.22"
+    assert api.V2Config.load().agents.avault.cli_path == str(managed)
+    assert legacy.read_bytes() == old
+    assert not api.refresh_avault_if_stale()["changed"]
 
 
 def test_planted_lookalike_is_never_executed_across_status_capabilities_and_channel_verifier(tmp_path, monkeypatch):
@@ -372,7 +434,7 @@ def test_repair_decisions_bypass_poisoned_status_cache_and_install_rejects_missi
         lambda _url, dest, _size: (Path(dest).write_bytes(archive_bytes), archive_sha)[1],
     )
     monkeypatch.setattr(av, "expected_avault_binary_digest", lambda _ver, _target: None)
-    install_target = tmp_path / ".local" / "bin" / "avault"
+    install_target = tmp_path / ".local" / "bin" / "avault-versions" / "0.1.22" / "avault"
     monkeypatch.setattr(api, "_avault_managed_bin_path", lambda _t=None: install_target)
 
     out = api.install_avault(force=True)

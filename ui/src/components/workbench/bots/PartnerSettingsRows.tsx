@@ -1,6 +1,6 @@
-// Pure presentational view for a partner's two new settings rows: 记忆文件夹 and 聊天应用.
+// Pure presentational view for a partner's settings rows: 声音, 记忆文件夹 and 聊天应用.
 // Reuses ContactsGroup and ContactsActionLink from `workbench/contacts/contactsPrimitives.tsx`.
-// ui/design: agents/partner-settings-rows/*
+// ui/design: agents/partner-settings-rows/*, agents/partner-voice/*
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight } from 'lucide-react';
@@ -10,6 +10,7 @@ import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { ContactsActionLink, ContactsGroup } from '@/components/workbench/contacts/contactsPrimitives';
 
 import type { PartnerChatAppsModel, PartnerMemoryFolderModel } from './partnerSettingsModel';
+import type { PartnerVoiceEntry } from './usePartnerVoice';
 
 export interface PartnerSettingsRowsProps {
   memoryFolder: PartnerMemoryFolderModel;
@@ -17,6 +18,8 @@ export interface PartnerSettingsRowsProps {
   onNavigate?: (href: string) => void;
   /** Optional handler for plain clicks on 记忆文件夹 (e.g. desktop Files window launch). */
   onOpenMemoryFolder?: (path: string, href: string) => void;
+  /** The voice it speaks with, first of the rows; null where the server names none. */
+  voice?: PartnerVoiceEntry | null;
 }
 
 /** Splits a full filesystem path into a truncatable prefix and a fixed trailing `/<handle>`
@@ -39,13 +42,16 @@ function PartnerDoorRow({
   onNavigate,
   loading = false,
   dataAttr,
+  onSelect,
 }: {
   label: string;
   value?: ReactNode;
   href: string | null;
   onNavigate?: (href: string) => void;
   loading?: boolean;
-  dataAttr: 'memory-folder' | 'chat-apps';
+  dataAttr: 'voice' | 'memory-folder' | 'chat-apps';
+  /** A row that opens something on this page instead of leading to another. */
+  onSelect?: () => void;
 }) {
   const { t } = useTranslation();
   const body = (
@@ -59,19 +65,30 @@ function PartnerDoorRow({
         ) : (
           value
         )}
-        {href ? <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" /> : null}
+        {href || onSelect ? <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" /> : null}
       </span>
     </>
   );
 
   const rowClass = clsx(
     'flex min-h-11 w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left',
-    href && 'transition-colors hover:bg-surface-wash active:bg-surface-wash',
+    (href || onSelect) && 'transition-colors hover:bg-surface-wash active:bg-surface-wash',
   );
 
-  const dataProps = dataAttr === 'memory-folder'
-    ? { 'data-partner-memory-folder': '' }
-    : { 'data-partner-chat-apps': '' };
+  const dataProps = { [`data-partner-${dataAttr}`]: '' };
+
+  if (onSelect) {
+    return (
+      <button
+        type="button"
+        {...dataProps}
+        onClick={onSelect}
+        className={clsx(rowClass, 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring')}
+      >
+        {body}
+      </button>
+    );
+  }
 
   if (href) {
     return (
@@ -95,11 +112,12 @@ export function PartnerSettingsRows({
   chatApps,
   onNavigate,
   onOpenMemoryFolder,
+  voice = null,
 }: PartnerSettingsRowsProps) {
   const { t } = useTranslation();
   const showMemory = memoryFolder.kind !== 'hidden';
   const showChatApps = chatApps.kind !== 'hidden';
-  if (!showMemory && !showChatApps) return null;
+  if (!voice && !showMemory && !showChatApps) return null;
 
   const pathParts = memoryFolder.kind === 'ready'
     ? splitPathForMiddleEllipsis(memoryFolder.path)
@@ -107,6 +125,16 @@ export function PartnerSettingsRows({
 
   return (
     <ContactsGroup>
+      {voice && (
+        // What it is like comes before where it keeps things and where it is reached.
+        <PartnerDoorRow
+          dataAttr="voice"
+          label={t('bots.voice.entry')}
+          href={null}
+          onSelect={voice.onOpen}
+          value={<span className="min-w-0 truncate text-xs text-muted">{voice.name}</span>}
+        />
+      )}
       {showMemory && (
         <PartnerDoorRow
           dataAttr="memory-folder"

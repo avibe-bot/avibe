@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 from config import paths
 from config.atomic_io import read_snapshot
+from config.json_time import parse_iso_datetime
 from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
@@ -1574,7 +1575,7 @@ def _parse_cli_time_filter(value: str | None, *, field_name: str, help_command: 
         delta = timedelta(**{units[suffix]: int(amount)})
         return (datetime.now(timezone.utc) - delta).isoformat()
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = parse_iso_datetime(raw)
     except ValueError as exc:
         raise TaskCliError(
             f"{field_name} must be an ISO timestamp or a relative value like 30m, 6h, or 7d",
@@ -2873,7 +2874,7 @@ def _resolve_optional_message_input(
 
 
 def _normalize_run_at(value: str, timezone_name: str) -> str:
-    dt = datetime.fromisoformat(value)
+    dt = parse_iso_datetime(value)
     tz = ZoneInfo(timezone_name)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=tz)
@@ -4938,15 +4939,15 @@ def cmd_who(args) -> int:
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
-        from core.bots import bot_handle_for_session_id
         from core.inbox_events import publish_bots_changed
-        from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+        from storage.agent_session_rows import bot_handle_for_session, reserve_write_lock, visible_bot_session_agent_id
 
         engine = _open_session_engine(read_only=False)
         try:
-            handle = bot_handle_for_session_id(target)
+            handle = None
             changed = False
             with engine.begin() as conn:
+                handle = bot_handle_for_session(conn, target)
                 if handle:
                     reserve_write_lock(conn)
                     if visible_bot_session_agent_id(conn, target):
@@ -6434,14 +6435,17 @@ def _card_topic(conn, session_id: str | None, named: str, caller: dict[str, str]
 
 
 def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
-    from storage.agent_session_rows import is_bot_session_id
-
     named = (getattr(args, "topic", None) or "").strip()
-    if not named and not is_bot_session_id(session_id):
+    if not named and not session_id:
         return {}
     engine = _open_vault_engine(read_only=True)
     try:
         with engine.connect() as conn:
+            if not named:
+                from storage.agent_session_rows import is_bot_session
+
+                if not is_bot_session(conn, session_id):
+                    return {}
             return _card_topic(conn, session_id, named, _vault_caller_metadata())
     finally:
         engine.dispose()
@@ -8767,6 +8771,7 @@ class _VaultRunSignalGuard:
         self._saved: list[tuple[int, Any]] = []
         self._critical_depth = 0
         self.interrupted_code: int | None = None
+        self.termination_requested = False
 
     def __enter__(self) -> "_VaultRunSignalGuard":
         if threading.current_thread() is not threading.main_thread():
@@ -8778,6 +8783,10 @@ class _VaultRunSignalGuard:
             code = 130 if sigint is not None and signum == sigint else 143
             if self.interrupted_code is None:
                 self.interrupted_code = code
+            if signum == sigterm:
+                # Escalate a foreground wait without unwinding settlement or
+                # replacing the status of the first interrupt.
+                self.termination_requested = True
             if self._critical_depth > 0:
                 return
             # Latch and suppress any subsequent interrupts immediately from the
@@ -8824,6 +8833,44 @@ def cmd_vault_run(args):
     one_shot_grants: list[dict] = []
     handoff_started = False
     requested_grant_id: str | None = None
+    standalone: subprocess.Popen | None = None
+
+    def _spawn_standalone(*args, **kwargs) -> subprocess.Popen:
+        # Latch signals until we own the handle, not through the blocking
+        # envelope write or wait. A second signal cannot interrupt cleanup.
+        nonlocal standalone
+        with signal_guard.critical():
+            standalone = subprocess.Popen(*args, **kwargs)
+        return standalone
+
+    def _stop_standalone(sig: int = signal.SIGTERM) -> bool:
+        """Retire the handle before reporting errors or settling a handoff."""
+        nonlocal standalone
+        proc, standalone = standalone, None
+        if proc is None:
+            return False
+        from core.process_isolation import interrupt_foreground_process
+
+        # Don't let a cleanup failure derail settlement or expose argv.
+        with contextlib.suppress(Exception):
+            interrupt_foreground_process(proc, sig, terminate_requested=lambda: signal_guard.termination_requested)
+        if proc.returncode is not None and proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        return True
+
+    def _record_delivery(code: int) -> None:
+        # A nonzero standalone status can also be avault's own pre-spawn
+        # error. Don't count an ambiguous use in temporary history.
+        confirmed = [identity for identity in audit_identities
+                     if identity.expires_at is None or grant is not None or code == 0]
+        try:
+            with engine.begin() as conn:
+                vault_service.record_deliveries(
+                    conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
+                )
+        except Exception:
+            pass
 
     def _take_one_shot_grants() -> list[dict]:
         """Retire local reservation ownership exactly once inside a critical section."""
@@ -8964,7 +9011,9 @@ def cmd_vault_run(args):
                 else:
                     _check_vault_temporary_handoff(engine, audit_identities, mode="run")
                     handoff_started = True
-                    exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
+                    exit_code, delivered = _run_delivery_result(
+                        api.avault_deliver_run(secrets, command_argv, spawn=_spawn_standalone)
+                    )
             except vault_service.SecretExpiredError as exc:
                 with signal_guard.critical(raise_on_exit=False):
                     _release_one_shot_reservations(engine, _take_one_shot_grants())
@@ -8977,6 +9026,7 @@ def cmd_vault_run(args):
                 return 1
             except TaskCliError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
@@ -8986,6 +9036,7 @@ def cmd_vault_run(args):
                 return 1
             except api.AvaultError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if (
                         grant is not None
@@ -9049,6 +9100,7 @@ def cmd_vault_run(args):
                 return 1
             except Exception as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    _stop_standalone()
                     grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
@@ -9060,30 +9112,24 @@ def cmd_vault_run(args):
                 grants_to_finalize = _take_one_shot_grants()
                 if delivered:
                     _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
-                    # Standalone avault returns the same status channel for a child failure
-                    # and its own pre-spawn errors. Nonzero is not proof of a completed use
-                    # for temporary history; leave ordinary audit and reservation behavior intact.
-                    confirmed = [identity for identity in audit_identities
-                                 if identity.expires_at is None or grant is not None or exit_code == 0]
-                    try:
-                        with engine.begin() as conn:
-                            vault_service.record_deliveries(
-                                conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
-                            )
-                    except Exception:
-                        pass
+                    _record_delivery(exit_code)
                 else:
                     _release_one_shot_reservations(engine, grants_to_finalize)
+                standalone = None
             return exit_code
         except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
+            exit_code = exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
             with signal_guard.critical(raise_on_exit=False):
+                interrupted_handoff = _stop_standalone(signal.SIGINT if exit_code == 130 else signal.SIGTERM)
                 grants_to_finalize = _take_one_shot_grants()
                 if engine is not None and grants_to_finalize:
                     if handoff_started:
                         _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     else:
                         _release_one_shot_reservations(engine, grants_to_finalize)
-            return exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
+                if interrupted_handoff:
+                    _record_delivery(exit_code)
+            return exit_code
 
 
 def _wait_for_provision(request_id: str, *, timeout: float, poll_interval: float = 2.0) -> dict | None:
@@ -13409,7 +13455,7 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     That is another desktop Runtime, or this caller's own left in a login
     session other than the user's desktop session. Returns 0 to go on starting,
     3 when this start does not take the home over, and 2 when the superseded
-    Runtime may be left partly running.
+    Runtime has not released the service or UI.
     """
     from vibe import runtime
 
@@ -13448,11 +13494,28 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     if result.refusal is not None:
         print(f"Refused to stop the {superseded}: {result.refusal}", file=sys.stderr)
         return 3
-    if result.failure is not None:
-        print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
-        return 2
-    # Anything still running is not the superseded Runtime's; the start claims
-    # only what carries this Runtime's id.
+    if result.remaining:
+        # A scoped stop still reports every survivor. Only handover can
+        # proceed beside one: installers have a per-root lock and OpenCode
+        # adoption is scoped to a Runtime. For an unreadable child, rely
+        # on the service lock and UI record rather than guessing its role.
+        for item in result.remaining:
+            print(f"Desktop handover survivor: pid={item.pid} role={item.role} name={item.name!r}", file=sys.stderr)
+        blocked = (
+            any(item.role not in ("installer", "opencode", "unknown") for item in result.remaining)
+            or runtime.desktop_service_lock_presence() is not runtime.DesktopRuntimePresence.ABSENT
+            or not runtime.recorded_ui_is_gone(require_readable=True)
+        )
+        # The desktop host starts this with stderr on the null device. The last handover beside a survivor stays here.
+        with contextlib.suppress(OSError):
+            runtime.write_json(paths.get_runtime_dir() / "desktop-handover.json", {
+                "at": time.time(), "went_on": not blocked,
+                "survivors": [{"pid": item.pid, "role": item.role, "name": item.name} for item in result.remaining[:20]],
+            })
+        if blocked:
+            print(f"Failed to stop the {superseded}: {result.failure}", file=sys.stderr)
+            return 2
+    # Normal startup still claims the service and UI before reusing either.
     return 0
 
 
@@ -14506,6 +14569,8 @@ def _print_remote_status(result: dict) -> None:
         if direct.get("certificate_not_after"):
             print(f"  Direct certificate expiry: {direct['certificate_not_after']}")
         print(f"  Direct transport: {'running' if direct.get('transport_running') else 'stopped'}")
+    if link := result.get("login"):
+        print(f"  Sign-in: a link is waiting until {link['expires_at']}. See: vibe remote login --wait")
     binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
     if binding_line:
         print(f"  Binding: {binding_line}")
@@ -14834,7 +14899,13 @@ def _run_remote_pair(args, *, guided: bool) -> int:
             print("Run 'vibe remote' to restart setup.", file=sys.stderr)
         return 1
 
+    from vibe import remote_login_agent
+
     json_output = getattr(args, "json", False)
+    if remote_login_agent.still_runs():
+        if json_output:
+            _print_cli_payload("remote_pair", ok=False, error="sign_in_link_waiting", hint="Run 'vibe remote login --wait'.")
+        return 1
     if not json_output:
         print("Pairing this device with Avibe Cloud remote access...", flush=True)
     binding_reported = False
@@ -14895,19 +14966,45 @@ def cmd_remote_pair(args):
     return _run_remote_pair(args, guided=False)
 
 
+def cmd_remote_login(args):
+    from vibe import remote_login, remote_login_agent, remote_login_release
+
+    if not remote_login_release.awake():
+        print("To turn on remote access, run:\n  vibe remote", file=sys.stderr)
+        return 2
+    if getattr(args, "carry", False):
+        return remote_login_agent.carry()
+    if (named := getattr(args, "account", None)) is not None:
+        return remote_login_agent.start(named)
+    if getattr(args, "wait", False):
+        return remote_login_agent.wait()
+    if getattr(args, "cancel", False):
+        return remote_login_agent.cancel()
+    return remote_login.run()
+
+
 def cmd_remote_setup(args):
+    """Bare `vibe remote`: the guided pairing. Awake, it finishes a saved pairing and otherwise signs in."""
+    from vibe import remote_access, remote_login, remote_login_release
+
+    if remote_login_release.awake() and (not remote_access.pending_pairing_record_exists() or remote_login.state() == "unanswered"):
+        return cmd_remote_login(args)
     return _run_remote_pair(args, guided=True)
 
 
 def cmd_remote_rebind(args):
-    from vibe import remote_rebind
+    from vibe import remote_login_agent, remote_rebind
 
+    if remote_rebind._interactive() and remote_login_agent.still_runs():
+        return 1
     return remote_rebind.run()
 
 
 def cmd_remote_reset(args):
-    from vibe import remote_rebind
+    from vibe import remote_login_agent, remote_rebind
 
+    if remote_rebind._interactive() and remote_login_agent.still_runs():
+        return 1
     return remote_rebind.run_reset()
 
 
@@ -14952,6 +15049,10 @@ def cmd_remote_status(args):
             pass  # Keep the generic reset line.
     if binding_state in _REMOTE_BINDING_STATUS_LINES:
         result["binding_state"] = binding_state
+    from vibe import remote_login_agent
+
+    if link := remote_login_agent.waiting():
+        result["login"] = {"state": "waiting", "expires_at": link["expires_at"]}
     if getattr(args, "json", False):
         _print_cli_payload("remote_status", **result)
     else:
@@ -15004,12 +15105,18 @@ def cmd_remote_start(args):
 
 
 def cmd_remote_stop(args):
-    from vibe import remote_access
+    from vibe import remote_access, remote_login_agent
 
+    # The person's word, not that of whatever Avibe started: that has no say over a link.
+    unsettled = not remote_login_agent._inside_avibe() and remote_login_agent.still_runs()
     result = remote_access.stop()
+    if unsettled:  # What still runs may bind this computer and turn it on after us: not a finished stop.
+        print(remote_login_agent.TEXT["stop_again"], file=sys.stderr)
+        if result.get("ok"):
+            result = {**result, "ok": False, "error": "sign_in_link_waiting"}
     if getattr(args, "json", False):
         _print_cli_payload("remote_stop", **result)
-    else:
+    elif result.get("error") != "sign_in_link_waiting":  # That one is said above.
         if result.get("ok"):
             print("Remote access tunnel stopped." if result.get("stopped") else "Remote access tunnel is already stopped.")
         else:
@@ -15657,8 +15764,8 @@ def cmd_upgrade():
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
     if runtime_was_running:
-        from vibe.restart_supervisor import remote_upgrade_refusal
-        if refusal := remote_upgrade_refusal(current_vibe_path):
+        from vibe.restart_supervisor import remote_restart_refusal
+        if refusal := remote_restart_refusal():
             print(refusal['message'], file=sys.stderr)
             return 3
 
@@ -16469,14 +16576,23 @@ def _ensure_model_hub_engine_during_prepare(
 ) -> dict:
     """Stage/repair required CPA files without making upgrade success depend on it."""
     from vibe import api
+    from vibe.model_hub_runtime.installer import EngineRuntimeManager
 
     try:
-        return api.ensure_model_hub_engine_installed(
+        result = api.ensure_model_hub_engine_installed(
             force=force,
             offline=True if offline else None,
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": str(exc)}
+    if result.get("ok"):
+        try:
+            # An older Avibe that still runs, or one that was stopped, has kept its own engine above. The
+            # installer calls this before it starts the new version, whose engine is to be here by then.
+            EngineRuntimeManager(offline=True if offline else None).fetch_packaged_archive()
+        except Exception:  # noqa: BLE001
+            logger.warning("The engine of this version could not be fetched beforehand", exc_info=True)
+    return result
 
 
 def cmd_restart():
@@ -17032,6 +17148,27 @@ def build_parser(*, account_browser: bool = False):
         metavar="[command]",
     )
 
+    from vibe.remote_login import TEXT as _login_text
+
+    # No ``help``: the list of commands does not name it while it sleeps.
+    remote_login_parser = remote_subparsers.add_parser(
+        "login",
+        description=_login_text["description"],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe remote login --help",
+    )
+    login_way = remote_login_parser.add_mutually_exclusive_group()
+    login_way.add_argument(
+        "--account", metavar="EMAIL",
+        help=(
+            "For an Agent outside Avibe: print the link and return. Ask the user which avibe.bot account to use; do not "
+            "guess it or take it from git or a file. Only that account can then bind the computer"
+        ),
+    )
+    login_way.add_argument("--wait", action="store_true", help="Wait for that link and say how it ended")
+    login_way.add_argument("--cancel", action="store_true", help="End the link that is waiting")
+    login_way.add_argument("--carry", action="store_true", help=argparse.SUPPRESS)
+
     remote_pair_parser = remote_subparsers.add_parser(
         "pair",
         help="Pair with a one-time pairing key from avibe.bot",
@@ -17452,9 +17589,9 @@ def build_parser(*, account_browser: bool = False):
 
     bot_update_parser = bot_subparsers.add_parser(
         "update",
-        help="Change a Bot's display name or avatar",
+        help="Change a Bot's display name, avatar, or voice",
         description=(
-            "Change a Bot's display name or emoji avatar. Change its role, model, or instructions with "
+            "Change a Bot's display name, emoji avatar, or the voice that reads its answers aloud. Change its role, model, or instructions with "
             "`vibe agent update`. Bots are listed by recent use, so there is no position to set."
         ),
         error_help_command="vibe bot update --help",
@@ -17462,6 +17599,13 @@ def build_parser(*, account_browser: bool = False):
     bot_update_parser.add_argument("handle", help="Bot handle")
     bot_update_parser.add_argument("--name", help="New display name")
     add_avatar_args(bot_update_parser, clear=True)
+    from core.bot_voices import BOT_VOICES
+
+    bot_update_parser.add_argument(
+        "--voice", choices=(*BOT_VOICES, "default"), metavar="VOICE",
+        help="Voice on voice hardware: " + "; ".join(f"{voice} ({words})" for voice, words in BOT_VOICES.items())
+        + "; or 'default'",
+    )
     _add_json_noop(bot_update_parser)
 
     bot_remove_parser = bot_subparsers.add_parser(
@@ -17704,7 +17848,7 @@ def build_parser(*, account_browser: bool = False):
     who_add.add_argument('--say', required=True, metavar='TEXT', help='One sentence for your user and the other side, at most 100 characters.')
     who_remove = who_commands.add_parser(
         'remove',
-        help='Take back a friend request you proposed.',
+        help='Take back somebody you proposed for the contacts.',
         error_help_command='vibe who remove --help',
     )
     who_remove.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
@@ -18523,6 +18667,7 @@ def build_parser(*, account_browser: bool = False):
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache facts + valuation (Member).\n"
             "  tool_calls: Vibey + legacy traces (Member); pending = queued/running, started_at falls back to created_at.\n"
+            "  tool_results: full results in content_json (Member); search here, not agent_events.\n"
             "excerpt(text, 'term'[, width]): snippet around match; REGEXP: Python regex.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
@@ -19493,6 +19638,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "status"): "member",
     ("remote", "start"): "member",
     ("remote", "stop"): "member",
+    ("remote", "login"): "owner",
     ("remote", "pair"): "owner",
     ("remote", "rebind"): "owner",
     ("remote", "reset"): "owner",
@@ -19542,8 +19688,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
     ("room",): None,
-    ("room", "strike"): "member",  # A to-do is struck and worded anew by whoever can send one.
-    ("room", "line"): "member",
+    # What was said is changed and taken back, a to-do struck and worded anew, an emoji put, by whoever can send (``send``).
+    **{("room", verb): "member" for verb in ("rewrite", "withdraw", "react", "strike", "line")},
     ("bot", "list"): "member",
     ("bot", "show"): "member",
     ("bot", "create"): "member",
@@ -19798,6 +19944,10 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     caller = caller_context_from_env(invocation.caller_env)
     if args.value is not None and caller and sessions.is_bot_session_id(caller.session_id):
         return dict(ok=False, code='partner_caller')
+    if args.value is not None and caller and caller.session_id:
+        with invocation.stores.session_engine.connect() as conn:
+            if sessions.is_bot_session(conn, caller.session_id):
+                return dict(ok=False, code='partner_caller')
     # For all at once: the final message is a slip for the system (``core.closing_slip``), and every Session speaks as the
     # partners do. Any other handle is a backend.
     backend = args.handle[1:]
@@ -20076,6 +20226,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
     if args.command == "remote":
         if args.remote_command is None:
             sys.exit(cmd_remote_setup(args))
+        if args.remote_command == "login":
+            sys.exit(cmd_remote_login(args))
         if args.remote_command == "pair":
             sys.exit(cmd_remote_pair(args))
         if args.remote_command == "rebind":

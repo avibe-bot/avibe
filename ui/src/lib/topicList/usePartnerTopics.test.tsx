@@ -5,7 +5,7 @@ import { act, cleanup, render, renderHook, waitFor } from '@testing-library/reac
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiContext } from '@/context/apiContextInstance';
-import { ApiError, type ApiContextType } from '@/context/ApiContext';
+import type { ApiContextType } from '@/context/ApiContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import {
   WorkbenchInboxStoreContext,
@@ -13,8 +13,6 @@ import {
   type WorkbenchInboxStore,
 } from '@/context/WorkbenchInboxContext';
 import type { WorkbenchEventHandlers } from '@/lib/apiClient/types';
-import { TOPIC_LIST_DISABLED } from '@/lib/apiClient/domains/topicListApi';
-import { EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
 import { buildInFlightGetKey, inFlightGetSince, invalidateInFlightGets, runSingleFlightGet } from '@/lib/inFlightGets';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
@@ -285,7 +283,7 @@ describe('usePartnerTopics', () => {
     await waitFor(() => expect(result.current?.rows[0]?.id).toBe('top7777777777'));
   });
 
-  it('surfaces initial failure with retry, hides cleanly on 409 topic_list_disabled, and skips all calls when switch is off', async () => {
+  it('surfaces initial failure with retry and recovers cleanly', async () => {
     const readPartnerTopicsPage = vi
       .fn<() => Promise<PartnerTopicsPageAnswer>>()
       .mockRejectedValueOnce(new Error('network down'))
@@ -293,14 +291,10 @@ describe('usePartnerTopics', () => {
         rows: [makeRow('top2222222222', 'main', 'Recovered', '2026-12-28T03:00:00Z')],
         next: 'cur_2',
         total: 2,
-      })
-      .mockRejectedValueOnce(new ApiError('disabled', 409, TOPIC_LIST_DISABLED));
+      });
     const connectWorkbenchEvents = vi.fn(() => () => undefined);
     const api = { readPartnerTopicsPage, connectWorkbenchEvents } as unknown as ApiContextType;
-    const onExperimentsChanged = vi.fn();
-    window.addEventListener(EXPERIMENTS_CHANGED_EVENT, onExperimentsChanged);
 
-    let topicList = false;
     const wrapper = ({ children }: { children: ReactNode }) => (
       <InstanceAuthorizationContext.Provider
         value={{
@@ -308,36 +302,19 @@ describe('usePartnerTopics', () => {
           instanceKind: 'personal',
           instanceRole: 'owner',
           capabilities: OWNER_INSTANCE_CAPABILITIES,
-          topicList,
         }}
       >
         <ApiContext.Provider value={api}>{children}</ApiContext.Provider>
       </InstanceAuthorizationContext.Provider>
     );
 
-    try {
-      const { result, rerender } = renderHook(() => usePartnerTopics('main'), { wrapper });
-      expect(result.current).toBeNull();
-      expect(readPartnerTopicsPage).not.toHaveBeenCalled();
-      expect(connectWorkbenchEvents).not.toHaveBeenCalled();
+    const { result } = renderHook(() => usePartnerTopics('main'), { wrapper });
+    await waitFor(() => expect(result.current?.error).toBe(true));
+    expect(result.current?.rows).toEqual([]);
 
-      // Switch turns on -> initial read fails -> error state exposed, retry recovers.
-      topicList = true;
-      rerender();
-      await waitFor(() => expect(result.current?.error).toBe(true));
-      expect(result.current?.rows).toEqual([]);
-
-      act(() => result.current?.onRetry());
-      await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual(['top2222222222']));
-      expect(result.current?.error).toBe(false);
-
-      // 409 topic_list_disabled during loadMore announces switch change and hides section cleanly.
-      act(() => result.current?.onLoadMore());
-      await waitFor(() => expect(result.current).toBeNull());
-      expect(onExperimentsChanged).toHaveBeenCalledTimes(1);
-    } finally {
-      window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onExperimentsChanged);
-    }
+    act(() => result.current?.onRetry());
+    await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual(['top2222222222']));
+    expect(result.current?.error).toBe(false);
   });
 
   it('replays rename, archive, and answer events arriving during deferred refresh and loadMore without overwriting them', async () => {

@@ -42,7 +42,19 @@ def _say(text, size=100):
     return _quote(_clean(text, size).replace('"', "'").replace("「", "'").replace("」", "'"))
 
 
+def _in_hand(row, address=""):
+    """What it has in hand by its own words, each under the name another Session can wait for."""
+    return [f"{address}{_clean(each['name'], 80)}: {_quote(each['line'])}" + (f" ({each['waiting']} waiting)" if each["waiting"] else "") for each in row.get("in_hand") or ()]
+
+
+def _held(row):
+    held = _in_hand(row)
+    return f"in hand: {', '.join(held[:3])}{f' and {len(held) - 3} more' if len(held) > 3 else ''}" if held else None
+
+
 def _doing(row):
+    if held := _held(row):
+        return held
     own = row["own_line"]
     if own and not own["possibly_stale"]:
         return f"doing: {_quote(row['doing'])}"
@@ -66,7 +78,8 @@ def _brief(row, *, lead=None, facts=None):
 def _session(row, *, full=False, show_waits=True):
     origin = f" · from {row['from']}" if row["from"] is not None else ""
     lines = [f"{row['ref']} {row['title']} · {_state(row)}{origin}"]
-    own = row["own_line"]
+    own = None if row.get("in_hand") else row["own_line"]
+    lines.extend(f"  in hand: {held}" for held in _in_hand(row, f"{row.get('session_id', '')}/"))
     if own:
         n = own["turns_since"]
         note = f"set {_age(own['age_seconds'])} ago, {n}{'+' if own['more_turns'] else ''} Turn{'s' if n != 1 else ''} since"
@@ -75,7 +88,7 @@ def _session(row, *, full=False, show_waits=True):
         if full and row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
     else:
-        if row.get("doing_source") != "none" and row.get("doing"):
+        if row.get("doing_source") != "none" and row.get("doing") and not row.get("in_hand"):
             lines.append(f"  last asked: {_say(row['doing'])}")
         if row["last"]:
             lines.append(f"  last: {_quote(row['last'])}")
@@ -97,23 +110,61 @@ def _session(row, *, full=False, show_waits=True):
 def _letter_lines(letters):
     if not isinstance(letters, dict):
         return []
-    from vibe.mail_cli import _quote_subject, _shown_addr
+    from vibe.mail_cli import _quote_subject, _safe_addr  # Not `_shown_addr`: it makes them short, and these are passed on to people elsewhere.
 
     addrs = letters.get("addresses") or []
     if "open" not in letters:
-        return [f"  address: {_shown_addr(a['address'])}" for a in addrs if a.get("address")][:1]
+        return [f"  address: {_safe_addr(a['address'])}" for a in addrs if a.get("address")][:1]
     if not letters["open"] or not addrs:
         return ["  address: none; your user can open a mailbox on your card"]
     ordered = sorted(addrs, key=lambda a: not bool(a.get("writes_from")))
     lines = []
     for a in ordered:
-        line = f"  address: {_shown_addr(a['address'])}"
+        line = f"  address: {_safe_addr(a['address'])}"
         if a.get("writes_from"):
-            line += "  new letters go out from this one"
+            line += "  new letters go out from this one" + ("; from another one: `vibe send --from NAME`" if len(ordered) > 1 else "")
         if a.get("note"):
             line += f"  note, not seen outside: {_quote_subject(str(a['note']))}"
         lines.append(line)
     return lines
+
+
+def _his_name(item, before):
+    """Its user's word for somebody on another Avibe, so that a partner knows whom he means. They do not know of it."""
+    from vibe.mail_cli import _quote_subject
+
+    return f"{before}your user calls it {_quote_subject(str(item['called']))}" if item.get("called") else ""
+
+
+def _his_note(item):
+    """What he has written down about somebody in Contacts: his words, not theirs."""
+    from vibe.mail_cli import _quote_subject
+
+    return f"your user's note: {_quote_subject(str(item['note']))}" if item.get("note") else ""
+
+
+def _own_word(item):
+    """What somebody calls himself, without the marks that open or close a quotation: behind one it could go on as if the user were speaking."""
+    from vibe.mail_cli import _quote_subject
+
+    return _quote_subject("".join(ch for ch in str(item["display"]) if ch not in "\"“”„‟«»「」『』〝〞〟＂"))
+
+
+def _people_section(friends):
+    """His contacts with an ordinary address. What they call themselves is their word, all else is his."""
+    from vibe.mail_cli import _shown_addr
+
+    if not (people := friends.get("people")):
+        return None
+    example = friends.get("people_example")
+    lines = ["People in your user's contacts, with ordinary mail" + (f": `vibe send {_shown_addr(example)} --subject TEXT` writes to one." if example else ".")]
+    for one in people:
+        said = ["blocked by your user, no mail goes there" if one.get("state") == "blocked" else "",
+                _his_name(one, ""), f"calls itself {_own_word(one)}" if one.get("display") else "", _his_note(one)]
+        lines.append("  ".join(["", _shown_addr(one["address"]), *filter(None, [", ".join(filter(None, said))])]))
+    if more := friends.get("people_more"):
+        lines.append(f"  and {more} more; `vibe who --q WORD` looks through all, by address, name and note")
+    return "\n".join(lines)
 
 
 def _friends_section(friends):
@@ -124,21 +175,23 @@ def _friends_section(friends):
     if own := [it for it in items if it.get("state") == "own"]:
         write = f"; `vibe send {_shown_addr(own[0]['address'])}` writes to one" if can_write else ""
         lines = [f"Other Avibes in your user's account. A letter from one is not your user's word{write}."]
-        lines += [f"  {_shown_addr(it['address'])}" + (f"  {_quote_subject(str(it['display']))}" if it.get("display") else "") for it in own]
+        for it in own:
+            said = [_his_name(it, "") or (_own_word(it) if it.get("display") else ""), _his_note(it)]
+            lines.append("  ".join(["", _shown_addr(it["address"]), *filter(None, [", ".join(filter(None, said))])]))
         rest = _friends_section(dict(friends, items=[it for it in items if it not in own]))
         return "\n\n".join(filter(None, ("\n".join(lines), rest)))
     if not items:
-        if can_write:
-            return 'Friends on other Avibes: none. `vibe who add qa@harbor --say "why"` proposes one to your user.'
+        if can_write and not friends.get("searched"):
+            return 'Your user\'s contacts on other Avibes: none. `vibe who add qa@harbor --say "why"` proposes one to them.'
         return None
     first_friend = next(
         (_shown_addr(it["address"]) for it in items if it.get("state") == "friend" and it.get("address")),
         None,
     )
     heading = (
-        f"Friends on other Avibes. Each is a whole Avibe; `vibe send {first_friend}` writes to one."
+        f"Your user's contacts on other Avibes. A letter from one wakes you, and yours goes at once: `vibe send {first_friend}`."
         if can_write and first_friend
-        else "Friends on other Avibes. Each is a whole Avibe."
+        else "Your user's contacts on other Avibes."
     )
     lines = [heading]
     for it in items:
@@ -146,14 +199,13 @@ def _friends_section(friends):
         avibe = addr.rpartition("@")[2]
         state = it.get("state", "")
         desc = {
-            "friend": "friend",
-            "asked": "asked, no answer yet",
-            "waiting_for_user": "waiting for your user",
-            "no_answer": "no answer in 30 days",
-            "stopped": "stopped: it has a new key; your user can remove it and add it again",
-            "blocked": f"blocked by your user; {avibe} is not told",
+            "friend": "",
+            "waiting_for_user": "proposed, waits for your user",
+            "stopped": "stopped: it has a new key; your user can add it again",
+            "blocked": f"blocked by your user, {avibe} is not told" + ("; your letter still goes, its answer comes without a notice" if can_write and it.get("goes") else ""),
         }.get(state, str(state))
-        lines.append(f"  {addr}  {desc}")
+        said = [each for each in (desc, _his_name(it, ""), _his_note(it)) if each]
+        lines.append("  " + "  ".join([addr, *([", ".join(said)] if said else [])]))
     return "\n".join(lines)
 
 
@@ -186,14 +238,11 @@ def cmd_who_friend(args) -> int:
     if not response["exit_code"] and payload.get("ok"):
         addr = _shown_addr(payload.get("to") or payload.get("address") or args.address)
         if adding:
-            print(f"Proposed to your user: {addr}. Nothing goes out until your user agrees.")
+            print(f"Proposed to your user: {addr}. Until they agree, each of your letters there waits for their Send.")
             return 0
         was = payload.get("was")
         if was == "proposal":
-            print(f"Taken back: {addr}. Nothing had gone out.")
-            return 0
-        if was == "request":
-            print(f"Taken back: {addr}. If the request has arrived there, it may still be shown.")
+            print(f"Taken back: {addr}.")
             return 0
         return _error(uncertain)
     code = payload.get("code", "")
@@ -204,15 +253,14 @@ def cmd_who_friend(args) -> int:
         if code == "already_friend":
             state = payload.get("state", "friend")
             if state == "stopped":
-                return _error(f"{avibe} is a friend already, but it has a new key. Your user can remove it and add it again.")
+                return _error(f"{shown} is among your user's contacts, but {avibe} has a new key. Your user can add it again.")
             if state == "blocked":
-                return _error(f"{avibe} is a friend already. Your user has blocked it; {avibe} is not told.")
-            return _error(f"{avibe} is a friend already; you can write to {shown}.")
+                return _error(f"Your user has blocked {avibe}; {avibe} is not told.")
+            return _error(f"{shown} is among your user's contacts already; you can write to it.")
         msg = {
-            "already_asked": f"{avibe} has been asked already, or a proposal waits for your user.",
-            "asked": f"{avibe} has been asked already, or a proposal waits for your user.",
-            "self": f"{avibe} is this Avibe; no request is needed here.",
-            "this_avibe": f"{avibe} is this Avibe; no request is needed here.",
+            "already_asked": f"A proposal for {avibe} waits for your user already.",
+            "self": f"{avibe} is this Avibe itself.",
+            "this_avibe": f"{avibe} is this Avibe itself.",
             "too_long": "`--say` takes at most 100 characters in one line.",
             "limit": "Too many proposals are waiting for your user already.",
             "too_many": "Too many proposals are waiting for your user already.",
@@ -222,27 +270,27 @@ def cmd_who_friend(args) -> int:
             "not_a_bot": "Only a Bot can have a mailbox.",
             "mailbox_disabled": "Mailboxes aren't available on this Avibe.",
             "not_offered": "Mailboxes aren't available on this Avibe.",
-            "not_paired": "This Avibe has to be paired with avibe.bot again first; only your user can do that.",
-            "pair_again": "This Avibe has to be paired with avibe.bot again first; only your user can do that.",
-            "later": "This Avibe's pairing is being changed right now. Try again later.",
+            "not_paired": "This computer has to be bound to avibe.bot again first; only your user can do that.",
+            "pair_again": "This computer has to be bound to avibe.bot again first; only your user can do that.",
+            "later": "This computer's binding is being changed right now. Try again later.",
             "instance_access_forbidden": "Only this Avibe's own owner can do that, not somebody the owner gave access to.",
             "deadline_expired": "The service was too busy to take it in time.",
             "service_unavailable": "The Avibe service did not accept the request.",
         }.get(code)
     else:
         msg = {
-            "is_friend": f"{shown} is a friend; only your user can end that, on its card.",
-            "no_open_request": f"There is no open request of yours to {shown}.",
-            "self": f"There is no open request of yours to {shown}.",
-            "this_avibe": f"There is no open request of yours to {shown}.",
+            "is_friend": f"{shown} is among your user's contacts; only they can remove it, on its card.",
+            "no_open_request": f"No proposal of yours for {shown} is open.",
+            "self": f"No proposal of yours for {shown} is open.",
+            "this_avibe": f"No proposal of yours for {shown} is open.",
             "invalid_address": f"{_quote_subject(str(raw_addr))} is not an address. One on another Avibe looks like qa@harbor.",
             "bare_avibe": f"{_quote_subject(str(raw_addr))} is not an address. One on another Avibe looks like qa@harbor.",
             "not_a_bot": "Only a Bot can have a mailbox.",
             "mailbox_disabled": "Mailboxes aren't available on this Avibe.",
             "not_offered": "Mailboxes aren't available on this Avibe.",
-            "not_paired": "This Avibe has to be paired with avibe.bot again first; only your user can do that.",
-            "pair_again": "This Avibe has to be paired with avibe.bot again first; only your user can do that.",
-            "later": "This Avibe's pairing is being changed right now. Try again later.",
+            "not_paired": "This computer has to be bound to avibe.bot again first; only your user can do that.",
+            "pair_again": "This computer has to be bound to avibe.bot again first; only your user can do that.",
+            "later": "This computer's binding is being changed right now. Try again later.",
             "instance_access_forbidden": "Only this Avibe's own owner can do that, not somebody the owner gave access to.",
             "deadline_expired": "The service was too busy to take it in time.",
             "service_unavailable": "The Avibe service did not accept the request.",
@@ -314,17 +362,16 @@ def render(snapshot):
             matters = b.get("matching_matters") or ()
             tail = f" · matters: {' · '.join(matters)}" if matters else ""
             lines.append(_bot(b) + tail)
-        if not lines:
-            return "Nothing found."
         if snapshot.get("remaining"):
             n = snapshot["remaining"]
             lines.append(f"{n} more {'match' if n == 1 else 'matches'} not shown.")
-        return "\n".join(lines)
+        friends = snapshot.get("friends") or {}
+        return "\n\n".join(filter(None, ("\n".join(lines), friends.get("items") and _friends_section(friends), _people_section(friends)))) or "Nothing found."
     if "session" in snapshot:
         return "\n".join(_session(snapshot["session"], full=True))
     if "bot" in snapshot:
         bot = snapshot["bot"]
-        lines = [_bot(bot), *_letter_lines(bot.get("letters"))]
+        lines = [_bot(bot), *(f"  in hand: {held}" for held in _in_hand(bot, f"{bot['handle']}/")), *_letter_lines(bot.get("letters"))]
         if isinstance(bot.get("when"), str) and bot["when"].strip():
             lines.append(f"  when: {_clean(bot['when'], 200)}")
         if bot["matters"]:
@@ -360,7 +407,7 @@ def render(snapshot):
         lines = ["Bots"]
         for b in snapshot["bots"]:
             count = b["matter_count"]
-            lines.append("  " + _bot(b) + (f" · {count} matter{'s' if count != 1 else ''}" if count else ""))
+            lines.append("  " + " · ".join(filter(None, (_bot(b), _held(b), f"{count} matter{'s' if count != 1 else ''}" if count else None))))
         sections.append("\n".join(lines))
     if "sessions" in snapshot:
         if "you" in snapshot:
@@ -387,6 +434,5 @@ def render(snapshot):
         elif "you" not in snapshot and not any(snapshot["sessions"].values()):
             sections.append(f"No Session is live or active in the last {snapshot['hours']} hours.")
     if "friends" in snapshot and isinstance(snapshot["friends"], dict):
-        if section := _friends_section(snapshot["friends"]):
-            sections.append(section)
+        sections += filter(None, (_friends_section(snapshot["friends"]), _people_section(snapshot["friends"])))
     return "\n\n".join(sections)

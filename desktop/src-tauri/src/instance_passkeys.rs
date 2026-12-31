@@ -115,11 +115,13 @@ fn account_passkeys(macos_major: isize, associated_domains: Option<&[String]>) -
         && associated_domains.is_some_and(|domains| domains.iter().any(|domain| domain == ACCOUNT_CREDENTIALS))
 }
 
-pub(crate) fn cancel(app: &AppHandle) {
+pub(crate) fn cancel_before(_app: &AppHandle, generation: u64) {
     #[cfg(target_os = "macos")]
-    let _ = app.run_on_main_thread(macos::cancel);
+    let _ = _app.run_on_main_thread(move || macos::cancel(|epoch| epoch < generation));
     #[cfg(windows)]
-    windows_native::cancel(app);
+    windows_native::cancel_before(generation);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = generation;
 }
 
 #[cfg(target_os = "macos")]
@@ -207,8 +209,15 @@ mod macos {
             let _ = pending.reply.send(pending.epoch.check().and(result));
         }
     }
-    pub fn cancel() {
-        let pending = PENDING.with(|slot| slot.borrow_mut().take());
+    pub fn cancel(matches: impl FnOnce(u64) -> bool) {
+        let pending = PENDING.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|pending| matches(pending.epoch.value)) {
+                slot.take()
+            } else {
+                None
+            }
+        });
         if let Some(pending) = pending {
             unsafe {
                 pending.controller.cancel();
@@ -220,6 +229,7 @@ mod macos {
         let (tx, rx) = oneshot::channel();
         let app = app.clone();
         let cancel_app = app.clone();
+        let generation = epoch.value;
         app.clone()
             .run_on_main_thread(move || {
                 let result = (|| {
@@ -298,13 +308,10 @@ mod macos {
         match tokio::time::timeout(std::time::Duration::from_secs(120), rx).await {
             Ok(Ok(result)) => result,
             _ => {
-                cancel_on_main(&cancel_app);
+                let _ = cancel_app.run_on_main_thread(move || cancel(|epoch| epoch == generation));
                 Err(ClientError::new("passkey_cancelled"))
             }
         }
-    }
-    fn cancel_on_main(app: &AppHandle) {
-        let _ = app.run_on_main_thread(cancel);
     }
 }
 

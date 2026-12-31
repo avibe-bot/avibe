@@ -358,6 +358,42 @@ def test_quick_reply_choice_publishes_the_answered_row_after_it_commits(
 
 
 @in_every_room
+def test_accepted_send_reads_delivery_and_message_in_one_snapshot(isolated_state, tmp_path, monkeypatch):
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from vibe.ui_server import app
+
+    _, session_id = _make_session(tmp_path)
+    client = app.test_client()
+    headers = csrf_headers(client)
+    reads = []
+    get_message = messages_service.get_message
+
+    def opened(conn):
+        reads.append(conn)
+
+    def observe(conn, *args, **kwargs):
+        reads.append((conn, conn.connection.driver_connection.in_transaction))
+        return get_message(conn, *args, **kwargs)
+
+    async def dispatch(payload):
+        response = await _accepted_dispatch(session_id)(payload)
+        event.listen(Engine, "engine_connect", opened)
+        monkeypatch.setattr(messages_service, "get_message", observe)
+        return response
+
+    try:
+        with patch("vibe.internal_client.dispatch_async", dispatch):
+            response = client.post(f"/api/sessions/{session_id}/messages", json={"text": "hi"}, headers=headers)
+    finally:
+        if event.contains(Engine, "engine_connect", opened):
+            event.remove(Engine, "engine_connect", opened)
+    assert response.status_code == 201
+    assert response.get_json()["text"] == "hi"
+    assert reads == [reads[0], (reads[0], True)]
+
+
+@in_every_room
 def test_workbench_text_uses_authenticated_author_and_core_message_kind(
     isolated_state,
     tmp_path,
@@ -553,6 +589,34 @@ def test_a_refused_send_leaves_its_uploaded_attachment_sendable_again(
     files = accepted.await_args.args[0]["files"]
     assert [file["name"] for file in files] == ["notes.txt"]
     assert Path(files[0]["path"]).read_bytes() == b"attachment-bytes"
+
+
+@in_every_room
+def test_an_answer_does_not_call_a_message_queued_that_a_turn_has_taken(isolated_state, tmp_path):
+    """The dispatch found it waiting, and the next Turn took it before its row was read for the answer: the page would
+    draw it in the queue."""
+    from vibe.ui_server import app
+
+    _, session_id = _make_session(tmp_path)
+    client = app.test_client()
+    for state, queued in (("queued", True), ("claimed", False)):
+        async def dispatch(payload):
+            if state == "queued":
+                _settle_reserved_delivery(payload, state=state)
+            else:
+                with create_sqlite_engine().begin() as conn:
+                    row = message_deliveries.get_delivery(conn, payload["user_message_id"])
+                    turn = message_deliveries.new_turn_id()
+                    message_deliveries.insert_turn(conn, turn_id=turn, session_id=row["session_id"], initial_delivery_id=row["id"],
+                                                   state="starting", backend="claude")
+                    message_deliveries.open_start_attempt(conn, row["id"], expected_version=row["version"], turn_id=turn,
+                                                          attempt_id=message_deliveries.new_attempt_id())
+            return {"status_code": 202, "body": {"ok": True, "queued": True, "delivery_state": state}}
+
+        with patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=dispatch)):
+            answer = client.post(f"/api/sessions/{session_id}/messages", json={"text": state}, headers=csrf_headers(client))
+        assert answer.status_code == 202
+        assert (answer.get_json()["state"], answer.get_json()["queued"]) == (state, queued)
 
 
 @in_every_room
@@ -1891,6 +1955,86 @@ def test_chat_bootstrap_returns_first_screen_payload(isolated_state, tmp_path):
     assert body["turn_state"]["connection"] == "connected"
 
 
+def _taken_between_two_reads(monkeypatch, module, name, take, *, after):
+    """The next Turn begins just before, or just after, the first use of this read: another program writes between two
+    reads of one answer."""
+    real, done = getattr(module, name), []
+
+    def read(*args, **kwargs):
+        found = real(*args, **kwargs) if after else None
+        if not done:
+            done.append(True)
+            with create_sqlite_engine().begin() as conn:
+                take(conn)
+        return found if after else real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, read)
+    return done
+
+
+def _start(conn, delivery_id):
+    row = message_deliveries.get_delivery(conn, delivery_id)
+    turn = message_deliveries.new_turn_id()
+    message_deliveries.insert_turn(conn, turn_id=turn, session_id=row["session_id"], initial_delivery_id=row["id"],
+                                   state="starting", backend="claude")
+    message_deliveries.open_start_attempt(conn, row["id"], expected_version=row["version"], turn_id=turn,
+                                          attempt_id=message_deliveries.new_attempt_id())
+
+
+@pytest.mark.parametrize("route", ["messages?tail=1", "bootstrap"])
+def test_a_message_stands_in_a_read_of_the_chat_while_its_turn_begins(isolated_state, tmp_path, monkeypatch, route):
+    """Claimed when the messages were read, accepted when the claimed one was: it was in neither."""
+    from storage import messages_service
+    from vibe.ui_server import app
+
+    scope_id, session_id = _make_session(tmp_path)
+    claimed = _seed_claimed_batch(scope_id=scope_id, session_id=session_id, texts=["one more thing"])
+
+    def accept(conn):
+        turn = message_deliveries.get_turn(conn, claimed["turn"]["id"])
+        assert message_deliveries.bind_native_start(
+            conn, turn["id"], expected_version=int(turn["version"]), runtime_key="r", runtime_turn_id="rt", native_turn_id="nt",
+        )
+        message_deliveries.materialize_start_acceptance(conn, turn_id=turn["id"], evidence={"kind": "native_start"})
+
+    done = _taken_between_two_reads(monkeypatch, messages_service, "list_session_messages", accept, after=True)
+    with patch("vibe.internal_client.turn_state", AsyncMock(return_value={"status_code": 200, "body": {"in_flight": True}})), patch(
+        "vibe.api.get_vibe_agents", return_value={"agents": [], "default_agent_name": None},
+    ):
+        rows = app.test_client().get(f"/api/sessions/{session_id}/{route}").get_json()["messages"]
+    assert done and [row["text"] for row in rows] == ["one more thing"]
+
+
+@in_every_room
+@pytest.mark.parametrize("where", ["answer", "queue"])
+def test_a_message_the_next_turn_is_just_taking_is_not_told_to_wait(isolated_state, tmp_path, monkeypatch, where):
+    """Read as queued, and taken before the page's next question about it."""
+    from vibe.ui_server import app
+
+    _, session_id = _make_session(tmp_path)
+    client = app.test_client()
+    sent, done = [], []
+
+    async def dispatch(payload):
+        sent.append(payload["user_message_id"])
+        with create_sqlite_engine().begin() as conn:
+            row = message_deliveries.get_delivery(conn, sent[0])
+            assert message_deliveries.cas_delivery(
+                conn, row["id"], expected_version=row["version"], expected_states=("reserved",), values={"state": "queued"},
+                history_event={"kind": "steer", "outcome": "refused", "turn_id": "trn_ended", "receipt": {"reason": "run_closed"}},
+            )
+        if where == "answer":
+            done.append(_taken_between_two_reads(monkeypatch, message_deliveries, "active_turn", lambda conn: _start(conn, sent[0]), after=False))
+        return {"status_code": 202, "body": {"ok": True, "queued": True, "delivery_state": "queued"}}
+
+    with patch("vibe.internal_client.dispatch_async", AsyncMock(side_effect=dispatch)):
+        answer = client.post(f"/api/sessions/{session_id}/messages", json={"text": "one more thing"}, headers=csrf_headers(client)).get_json()
+    if where == "queue":
+        done.append(_taken_between_two_reads(monkeypatch, message_deliveries, "active_turn", lambda conn: _start(conn, sent[0]), after=False))
+        [answer] = client.get(f"/api/sessions/{session_id}/queue").get_json()["queued"]
+    assert done == [[True]] and (answer["state"], answer.get("next_turn")) == ("queued", True)
+
+
 def test_message_delivery_024_claimed_active_input_survives_transcript_reload(
     isolated_state,
     tmp_path,
@@ -2485,6 +2629,14 @@ def test_turn_state_forwards_controller_status_recovery(isolated_state, tmp_path
     assert body["recovered_agent_status"] is True
     with engine.connect() as conn:
         assert sessions_service.get_session(conn, hearer(session_id))["agent_status"] == "running"
+
+
+def test_only_what_waits_counts_as_undelivered():
+    from vibe.ui_server import _web_pending_input_count
+
+    on_its_way = [{"state": "pending_steer"}, {"state": "steering"}, {"state": "queued", "next_turn": True}]
+    assert _web_pending_input_count([*on_its_way, {"state": "retired", "unconfirmed": True}]) == 0
+    assert _web_pending_input_count([*on_its_way, {"state": "queued"}, {"state": "reconciling_steer"}, {"state": "reserved"}]) == 3
 
 
 @in_every_room

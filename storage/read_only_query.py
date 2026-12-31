@@ -20,7 +20,7 @@ from storage.message_search_words import READY_SQL
 from storage.models import MESSAGE_TURN_ID_SQL, messages
 from storage.rooms import IS_COPY_SQL, MAIN_CHATS_SQL, REMEMBERED_SQL, TOPICS_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
-from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view
+from storage.tool_calls_query import TOOL_CALLS_VIEW, TOOL_CALL_FUNCTIONS, tool_calls_view, tool_results_view
 from storage.query_policy import SCHEMA_PRAGMAS
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
 
@@ -178,19 +178,27 @@ def transcript_view(*, numbered: bool = True, returned: bool = False, asked: Ite
 
     # What a partner says with ``vibe send`` is no row of its context. Its place there is the step that said it.
     step = "CASE WHEN m.author = 'agent' THEN n.call_seq END" if numbered else "NULL"
-    # The form of the id first: the partners are not looked up for the many Sessions that cannot be one.
-    main_chat = f"(m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' AND m.session_id IN ({MAIN_CHATS_SQL}))"
+    main_chat = f"(m.session_id IN ({MAIN_CHATS_SQL}))"
+    main_handle = (
+        "coalesce("
+        "(SELECT json_extract(a.metadata_json, '$.bot.handle') "
+        "FROM agent_sessions b JOIN agents a ON a.id = b.agent_id "
+        "WHERE b.id = m.session_id AND json_valid(a.metadata_json) = 1), "
+        f"CASE WHEN m.session_id GLOB '{BOT_SESSION_ID_PREFIX}*' "
+        f"THEN substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1}) END)"
+    )
     # CROSS JOIN keeps the order: the words, the message that says them, the topic it stands in. What the message says decides.
     said = ("main.message_search_words w CROSS JOIN messages m ON m.id = w.message_id AND m.content_text = w.text"
             if by_words else "messages m")
     in_topic = (f"{said} CROSS JOIN ({TOPICS_SQL}) r ON r.topic = m.session_id" if by_words
                 else f"({TOPICS_SQL}) r CROSS JOIN messages m ON m.session_id = r.topic")
     everywhere = f"({_each_session(by_time)}) s CROSS JOIN messages m ON m.session_id IS s.id" if by_time and not by_words else said
+    in_main = f"({MAIN_CHATS_SQL}) r CROSS JOIN messages m ON m.session_id IS r.person" if by_time and not by_words else said
+    main_where = f"NOT {IS_COPY_SQL}" if by_time and not by_words else f"{main_chat} AND NOT {IS_COPY_SQL}"
     return " UNION ALL ".join((
         words("m.session_id", "NULL", "m.context_seq", everywhere,
               f"({main_chat} OR m.session_id GLOB '{PARTNER_TOPIC_GLOB}') IS NOT TRUE"),
-        words("m.session_id", f"substr(m.session_id, {len(BOT_SESSION_ID_PREFIX) + 1})", f"coalesce(m.context_seq, {step})", said,
-              f"{main_chat} AND NOT {IS_COPY_SQL}"),
+        words("m.session_id", main_handle, f"coalesce(m.context_seq, {step})", in_main, main_where),
         words(listed, "r.topic", f"coalesce((SELECT h.context_seq {remembered}), {step})",
               in_topic, f"TRUE {forgotten}"),
     ))
@@ -281,6 +289,9 @@ def _where_words_stand(conn: sqlite3.Connection, statement: str) -> tuple[str | 
     The second line is for a query without rows: it compared a ``session_id`` with a topic's, and not in a way that
     ``transcript`` answers for certain."""
     tables = {match.group(1).lower() for match in _TABLE_REFERENCE.finditer(statement)}
+    if "agent_events" in tables and "tool_result" in statement and "tool_results" not in tables:
+        return ("agent_events keeps only a few fields of an older tool result. tool_results has the same columns, and each "
+                "result in full."), None
     by_id, asked = set(_TOPIC_ID.findall(statement)), set(_asked_ids(statement))
     # Asked beside its partner, a topic's words come under the partner's id alone. Turns are always the partner's.
     found = "turns" not in tables and by_id & asked and not any(sid.startswith(BOT_SESSION_ID_PREFIX) for sid in asked)
@@ -346,6 +357,7 @@ RECALL_VIEWS = {
 }
 RECALL_VIEWS.update(CACHE_VIEWS)
 RECALL_VIEWS["tool_calls"] = TOOL_CALLS_VIEW
+RECALL_VIEWS["tool_results"] = tool_results_view()
 RECALL_VIEWS["skill_events"] = SKILL_EVENTS_VIEW
 
 EXCERPT_DEFAULT_WIDTH = 300
@@ -400,7 +412,7 @@ _FUNCTION_HINTS = {
     "excerpt": "Call excerpt(text, 'term') or excerpt(text, 'term', width).",
     "regexp": "REGEXP takes a Python regular expression; add (?i) to ignore case.",
     "skill_catalog_content": "Query skill_events for hydrated Skill observations; a missing or damaged snapshot requires forward repair.",
-    "tool_result_payload": "Query tool_calls for hydrated tool results; a missing or damaged payload blob requires forward repair.",
+    "tool_result_payload": "A stored tool result is missing or damaged. Narrow the tool_results query, for example by session_id or id, to read the others.",
     "cache_observation": "The cache diagnostic views own this function; query cache_requests rather than calling it directly.",
     "cache_valuation": "The cache diagnostic views own this function; query cache_requests rather than calling it directly.",
 }
@@ -496,6 +508,9 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         if recall.mask is None and _messages_by_time(statement):
             conn.execute("CREATE TEMP VIEW messages AS SELECT m.* FROM "
                          f"({_each_session(recall.private('sessions_there_are'))}) s CROSS JOIN main.messages m ON m.session_id IS s.id")
+        blobs_available = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payload_blobs'"
+        ).fetchone()
         for name, select in RECALL_VIEWS.items():
             if name == "transcript":
                 select = transcript_view(
@@ -510,10 +525,10 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
             ).fetchone():
                 select = events_view(catalogs_available=False)
-            elif name == "tool_calls" and not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payload_blobs'"
-            ).fetchone():
+            elif not blobs_available and name == "tool_calls":
                 select = tool_calls_view(blobs_available=False)
+            elif not blobs_available and name == "tool_results":
+                select = tool_results_view(blobs_available=False)
             recall.view(name, select)
         conn.execute("PRAGMA query_only = ON")
         note, if_none = _where_words_stand(conn, statement)
@@ -549,7 +564,8 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
         rows = [dict(row) for row in raw_rows]
         page = page_result_from_limit_plus_one(rows, page_request)
         return QueryResult(columns=columns, rows=page.items, pagination=page, note=note or (None if rows else if_none))
-    except sqlite3.DatabaseError as exc:
+    # Multiple statements raise Warning on 3.10, ProgrammingError on 3.11+.
+    except (sqlite3.DatabaseError, sqlite3.Warning) as exc:
         message = str(exc)
         code = "query_interrupted" if "interrupted" in message.lower() else "query_failed"
         conn.set_progress_handler(None, 0)

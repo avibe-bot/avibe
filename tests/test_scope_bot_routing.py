@@ -249,7 +249,7 @@ def test_member_enabling_topic_under_disabled_open_bot_parent_tightens_require_b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["start", "routing", "cwd", "set_cwd", "im_stop", "resume", "new", "settings", "setup"])
+@pytest.mark.parametrize("command", ["start", "routing", "cwd", "set_cwd", "resume", "new", "settings", "setup"])
 async def test_agent_commands_in_bot_room_stop_before_side_effects(store, caplog, tmp_path, command):
     from core.handlers.command_handlers import CommandHandlers
     from core.handlers.settings_handler import SettingsHandler
@@ -299,6 +299,8 @@ async def test_explicit_stop_still_interrupts_the_agent_after_room_rebind(store,
         patch(CHANNEL, agent="pm", routing={"bot_handle": "main"})
         await controller.command_handler.handle_im_stop(context)
         controller.agent_service.handle_stop.assert_not_awaited()
+        controller.im_client.send_message.assert_awaited_once()
+        controller.im_client.send_message.reset_mock()
         # Durable cancellation keeps the turn's captured IM context. The
         # running-agent fallback rebuilds that same target from the Session id.
         assert await controller.command_handler.handle_stop(context)

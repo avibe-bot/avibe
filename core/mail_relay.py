@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 import socket
+import ssl
 import threading
 import time
 from concurrent.futures import CancelledError, Future, InvalidStateError, TimeoutError as FutureTimeoutError
@@ -17,7 +18,7 @@ from typing import Callable, Literal
 
 from core import mail
 from core.mail_pins import Peer
-from vibe import mail_custody as custody, remote_access
+from vibe import mail_custody as custody
 
 PULL_BYTES = 1_572_864
 BATCH = 64
@@ -25,6 +26,7 @@ _DEADLINE = 20
 _PULL_DEADLINE = 100
 _FILES_DEADLINE = 120  # Three megabytes going up, and Amazon's answer.
 _CONNECTING = threading.BoundedSemaphore(1)
+_PLACE = re.compile(r"[0-9a-f]{32}")
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 Refusal = Literal["refused", "unreadable"]
 #: Why avibe.bot did not hand an ordinary mail to Amazon. Each of them: it is not there.
@@ -46,6 +48,8 @@ class Failure(str, Enum):
     KEY = "key_changed"
     FULL = "mailbox_full"
     NOTES = "notes_waiting"
+    FILES_FULL = "files_full"
+    FILES_MISSING = "files_missing"
     MEDIA = "unsupported_media_type"
     LIMIT = "rate_limited"
     UNAVAILABLE = "unavailable"
@@ -85,19 +89,42 @@ class Outcome:
     change: int = 0
 
 
+#: Why avibe.bot takes no files for a letter, or not now. Each of them: nothing more of it is there than before.
+NO_FILES = {404: frozenset({"no_mailbox", "gone"}), 429: frozenset({"day_full"}), 409: frozenset({
+    "takes_no_files", "key_changed", "files_too_large", "account_full", "too_many_letters", "receiver_full", "store_full", "other_files", "state_changed",
+    "places_gone", "files_missing"})}
+
+
+class NoFiles(Exception):
+    """A clear no to the files of one letter, with avibe.bot's own word. ``missing``: which piece of which file, both from 0."""
+
+    def __init__(self, word: str, *, retry_after: int = 0, missing: tuple[tuple[int, int], ...] = ()):
+        super().__init__(word)
+        self.word, self.retry_after, self.missing = word, retry_after, missing
+
+
 class RelayError(Exception):
-    def __init__(self, code: Failure, *, retry_after: int = 0, record: Record | None = None, friends_state: str | None = None):
+    def __init__(self, code: Failure, *, retry_after: int = 0, record: Record | None = None, friends_state: str | None = None, why: str = ""):
         super().__init__(code.value)
         self.code = code
         self.retry_after = retry_after
         self.record = record
         self.friends_state = friends_state
+        self.why = why  # Why avibe.bot was not even reached, for the log: one of a few words, never an address or what somebody else said.
 
 
 @dataclass(frozen=True, order=True)
 class Mark:
     instance_id: str
     key_id: str
+
+
+@dataclass(frozen=True)
+class Lying:
+    """The files that avibe.bot has for a letter: how long each is as it lies there, in the letter's order, and until when they can be fetched."""
+
+    lengths: tuple[int, ...]
+    until: str
 
 
 @dataclass(frozen=True)
@@ -109,6 +136,7 @@ class Row:
     request: bool
     sender: Mark | None
     same_owner: bool | None
+    files: Lying | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +148,7 @@ class Stranger:
     key_id: str
     letter: dict[str, str] | None = field(repr=False)
     outside: bool = False
+    files: Lying | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +177,15 @@ class Returned:
     id: str
     letter_id: str
     receipt: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Unfetched:
+    """Files of a letter of ours, by their place in it, that lay at avibe.bot for seven days and were fetched by nobody. That somebody did is never told."""
+
+    id: str
+    letter_id: str
+    files: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -225,7 +263,28 @@ def _marks(values) -> set[Mark]:
     return result
 
 
-def _row(value, key_id: str) -> Row:
+def _lying(value) -> Lying:
+    _exact(value, "lengths", "until")
+    lengths, until = value["lengths"], value["until"]
+    _require(isinstance(lengths, list) and 0 < len(lengths) <= 100 and all(type(each) is int and 0 < each < 1 << 40 for each in lengths))
+    _require(isinstance(until, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", until))
+    try:  # Never longer than it can be: a clock that is wrong there must not keep them waiting for ever.
+        ends = min(datetime.fromisoformat(until[:19] + "+00:00"), mail._now() + timedelta(days=8))
+    except ValueError:
+        raise RelayError(Failure.PROTOCOL) from None
+    return Lying(tuple(lengths), ends.isoformat())
+
+
+def _with_files(value, can: bool) -> Lying | None:
+    """Only who says that it can take files is told of them. What is said of them is taken away here, so that the rest is looked at as before."""
+    if not can or not isinstance(value, _Object) or "files" not in value:
+        return None
+    _require("files" not in value.repeated)
+    return _lying(value.pop("files"))
+
+
+def _row(value, key_id: str, can: bool = False) -> Row:
+    files = _with_files(value, can)
     _require(isinstance(value, _Object) and type(value.get("request")) is bool)
     request = value["request"]
     outer = {"id", "lease_token", "key_id", "request", "same_owner" if request else "sender"}
@@ -234,10 +293,11 @@ def _row(value, key_id: str) -> Row:
     _require(value["key_id"] == key_id and (not request or type(value["same_owner"]) is bool))
     letter = None if value.repeated else custody.filter_untrusted_letter({k: value.get(k) for k in inner})
     return Row(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter, request,
-               None if request else _mark(value["sender"]), value.get("same_owner"))
+               None if request else _mark(value["sender"]), value.get("same_owner"), files)
 
 
-def _stranger(value, key_id: str, outside: bool) -> Stranger:
+def _stranger(value, key_id: str, outside: bool, can: bool = False) -> Stranger:
+    files = _with_files(value, can)
     outer, inner = {"id", "lease_token", "key_id"}, {"letter_id", "sealed"}
     _require(isinstance(value, _Object))
     mail = "outside" in value
@@ -247,7 +307,8 @@ def _stranger(value, key_id: str, outside: bool) -> Stranger:
     _require(outer <= value.keys() <= outer | inner and value.repeated <= inner)
     _require(value["key_id"] == key_id)
     letter = None if value.repeated else custody.filter_untrusted_letter({k: value.get(k) for k in inner})
-    return Stranger(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter, mail)
+    _require(not (mail and files))  # Those of ordinary mail are named in the letter that our gateway has sealed.
+    return Stranger(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter, mail, files)
 
 
 def _batch(obj, key):
@@ -270,9 +331,18 @@ def _said(obj, letter_id: str, change: int = 0) -> Outcome:
     return Outcome(letter_id, obj["state"], _why(obj["reason"]), message_id, change)
 
 
+def _missing(obj) -> tuple[tuple[int, int], ...]:
+    pieces = obj.get("missing")
+    _require(isinstance(pieces, list) and 0 < len(pieces) <= 1000 and all(
+        isinstance(each, list) and len(each) == 2 and all(type(n) is int and 0 <= n < 1000 for n in each) for each in pieces))
+    return tuple((file, piece) for file, piece in pieces)
+
+
 def _error(status, obj, action, retry):
     if action == "outside/send" and status in (409, 429) and obj.get("error") in UNSENT and not obj.repeated:
         return Unsent(obj["error"], why=_why(obj.get("reason")), retry_after=retry)
+    if action.startswith("files/") and isinstance(obj, _Object) and not obj.repeated and obj.get("error") in NO_FILES.get(status, ()):
+        return NoFiles(obj["error"], retry_after=retry, missing=_missing(obj) if obj["error"] == "files_missing" else ())
     # A pre-relay backend can return an HTML 404. Only an exact negative
     # directory answer may ever cause a refusal or a permanent send failure.
     if status == 404:
@@ -297,7 +367,7 @@ def _error(status, obj, action, retry):
     if action == "put":
         conflicts.append(Failure.REPLACE)
     if action == "send":
-        conflicts.extend((Failure.KEY, Failure.FULL, Failure.NOTES))
+        conflicts.extend((Failure.KEY, Failure.FULL, Failure.NOTES, Failure.FILES_FULL, Failure.FILES_MISSING))
     for code in conflicts if status == 409 else known.get(status, ()):
         if obj.get("error") != code.value:
             continue
@@ -355,21 +425,21 @@ class RelayStop(threading.Event):
             abort()
 
 
-def _connect(origin: str, deadline: float, handoff: Future, slots) -> None:
+def _connect(origin: str, deadline: float, handoff: Future, slots, dial=None) -> None:
     # getaddrinfo and a proxy's CONNECT header loop have no total timeout.
     # Bound even stuck resolvers to their own slots. They never receive the device
     # secret, a request, or a callback that could dispatch after cancellation.
     try:
         if handoff.cancelled():
             return
-        conn, host = _dial(origin, deadline, handoff)
-    except Exception:
-        conn = None
+        conn, host = (dial or _dial)(origin, deadline, handoff)
+    except Exception as exc:
+        conn, why = None, exc.why if isinstance(exc, RelayError) else _why_not(exc)
     finally:
         slots.release()
     try:
         if conn is None:
-            handoff.set_exception(RelayError(Failure.NETWORK))
+            handoff.set_exception(RelayError(Failure.NETWORK, why=why))
         else:
             handoff.set_result((conn, host))
     except InvalidStateError:  # Timeout already cancelled the handoff.
@@ -377,11 +447,28 @@ def _connect(origin: str, deadline: float, handoff: Future, slots) -> None:
             conn.close()
 
 
+def _why_not(exc: BaseException | None) -> str:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return "the certificate is not avibe.bot's"
+    if str(exc) in ("unsupported_https_proxy_scheme", "socks_proxy_unavailable"):
+        return str(exc)
+    return "no answer in time" if exc is None or isinstance(exc, TimeoutError) else type(exc).__name__
+
+
 def _dial(origin: str, deadline: float, handoff: Future):
-    target, _ = remote_access._normalize_pairing_backend_url(origin)
+    from vibe import remote_access
+
+    target, refused = remote_access._normalize_pairing_backend_url(origin)
     proxy = remote_access._validated_backend_proxy_url(origin)
     if not target or target.base_url != origin or (target.requires_proxy and not proxy):
-        raise RelayError(Failure.NETWORK)
+        raise RelayError(Failure.NETWORK, why=refused or "pairing_backend_proxy_required")
+    return _reach(target, proxy, deadline, handoff)
+
+
+def _reach(target, proxy, deadline: float, handoff: Future):
+    from vibe import remote_access
+
+    last = None
     for conn in remote_access._validated_backend_connections(target, 5.0, proxy):
         if handoff.cancelled() or time.monotonic() >= deadline:
             conn.close()
@@ -390,20 +477,21 @@ def _dial(origin: str, deadline: float, handoff: Future):
         handoff.add_done_callback(lambda future, c=conn: _interrupt(c.sock) if future.cancelled() and c.sock else None)
         try:
             conn.connect()
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as exc:
             conn.close()
+            last = exc
             continue  # No request bytes sent yet.
         return conn, target.host_header
-    raise RelayError(Failure.NETWORK)
+    raise RelayError(Failure.NETWORK, why=_why_not(last))
 
 
-def _connection(origin: str, deadline: float, stop: RelayStop, *, slots=_CONNECTING):
+def _connection(origin: str, deadline: float, stop: RelayStop, *, slots=_CONNECTING, dial=None):
     if stop.is_set() or not slots.acquire(blocking=False):
         raise RelayError(Failure.NETWORK)
     handoff = Future()
     stop.on_stop(handoff.cancel)
     try:
-        threading.Thread(target=_connect, args=(origin, deadline, handoff, slots), daemon=True).start()
+        threading.Thread(target=_connect, args=(origin, deadline, handoff, slots, dial), daemon=True).start()
     except RuntimeError:
         slots.release()
         raise RelayError(Failure.NETWORK) from None
@@ -414,7 +502,7 @@ def _connection(origin: str, deadline: float, stop: RelayStop, *, slots=_CONNECT
     except FutureTimeoutError:
         if not handoff.cancel():
             handoff.result()[0].close()
-        raise RelayError(Failure.NETWORK) from None
+        raise RelayError(Failure.NETWORK, why=_why_not(None)) from None
 
 
 def _interrupt(sock) -> None:
@@ -455,8 +543,9 @@ class Relay:
     """One admitted service step. Fence again after DNS/TLS and before sending any credential."""
 
     def __init__(self, credentials: tuple[str, str, str], check: Callable[[], None], *, limits=None, stop=None,
-                 dial_slots=_CONNECTING):
+                 dial_slots=_CONNECTING, takes_files: bool = False):
         origin, instance, secret = credentials
+        self.takes_files = takes_files  # What this Avibe can do, said with each call. Only who says it hears it of others.
         self.origin = custody.validate_backend_origin(origin)
         self.dial_slots = dial_slots
         self.instance_id = custody.validate_instance_id(instance)
@@ -494,7 +583,8 @@ class Relay:
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
-        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_190_000, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
+        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_340_000, "report": 4_340_000, "files/begin": 4096, "notes": 16_384, "ack": 16_384,
+               "refuse": 16_384}.get(
             action.removeprefix("strangers/"), 2048)
         _require(not data or len(data) <= cap)
         deadline = time.monotonic() + (_PULL_DEADLINE if action.endswith("pull") else _FILES_DEADLINE if action == "outside/send" else _DEADLINE)
@@ -512,6 +602,8 @@ class Relay:
             headers = {"Host": host, "Connection": "close"}
             if action != "list":
                 headers |= {"X-Vibe-Device-Secret": self.secret, "X-Avibe-Mail-Client": "3"}
+                if self.takes_files:
+                    headers["X-Avibe-Mail-Can"] = "files"
             if data is not None:
                 headers["Content-Type"] = "application/json"
             watchdog = threading.Timer(remaining, _interrupt, args=(conn.sock,))
@@ -588,11 +680,23 @@ class Relay:
 
     def lookup_entry(self, *, label: str | None = None, instance_id: str | None = None,
                      action: str = "lookup") -> tuple[Peer, bool | None]:
+        return self._directory(action, label, instance_id)[:2]
+
+    def lookup_files(self, *, label: str | None = None, instance_id: str | None = None, stranger: bool = False) -> tuple[Peer, bool]:
+        """The entry, and whether that Avibe can take files. An older avibe.bot says nothing of it, and then it cannot."""
+        peer, _, can = self._directory("strangers/lookup" if stranger else "lookup", label, instance_id)
+        return peer, can
+
+    def _directory(self, action: str, label: str | None, instance_id: str | None) -> tuple[Peer, bool | None, bool]:
         _require((label is None) != (instance_id is None))
         selector = {"label": label} if label is not None else {"instance_id": instance_id}
         _, obj = self._call(action, selector)
         _require(isinstance(obj, _Object))
-        claim = None
+        claim, can = None, []
+        if self.takes_files and "can" in obj:
+            _require("can" not in obj.repeated)
+            can = obj.pop("can")
+            _require(isinstance(can, list) and len(can) <= 16 and all(type(word) is str for word in can))
         if "same_owner" in obj:
             _require(type(obj["same_owner"]) is bool)
             _exact(obj, "instance_id", "label", "seal_key", "sign_key", "key_id", "same_owner")
@@ -607,7 +711,57 @@ class Relay:
         except ValueError:
             raise RelayError(Failure.PROTOCOL) from None
         _require(x != a and hashlib.sha256(b"avibe-mail:key:v1\0" + x + a).digest() == key)
-        return Peer(**obj), claim
+        return Peer(**obj), claim, "files" in can
+
+    def begin_files(self, key_id: str, peer: Peer, letter_id: str, lengths: list[int]) -> list[str]:
+        """A place for each file of a letter that has not gone yet, by its length as it will lie there. The same call has the same answer."""
+        _, obj = self._call("files/begin", dict(key_id=key_id, to=dict(instance_id=peer.instance_id, key_id=peer.key_id), letter_id=letter_id, files=lengths))
+        _exact(obj, "places")
+        places = obj["places"]
+        _require(isinstance(places, list) and len(places) == len(set(map(str, places))) == len(lengths)
+                 and all(type(each) is str and _PLACE.fullmatch(each) for each in places))
+        return places
+
+    def put_files(self, key_id: str, place: str, pieces: list[int]) -> dict[int, str | None]:
+        """An address for each of at most four pieces, or None: it lies there, whole. An address is a secret for ten minutes."""
+        _, obj = self._call("files/put", dict(key_id=key_id, place=place, pieces=pieces))
+        _exact(obj, "pieces")
+        _require(isinstance(obj["pieces"], list) and len(obj["pieces"]) == len(pieces))
+        found: dict[int, str | None] = {}
+        for each, piece in zip(obj["pieces"], pieces):
+            there = isinstance(each, dict) and "there" in each
+            _exact(each, "piece", "there" if there else "url")
+            _require(type(each["piece"]) is int and each["piece"] == piece and (each["there"] is True if there else type(each["url"]) is str))
+            found[piece] = None if there else each["url"]
+        return found
+
+    def whole_files(self, key_id: str, letter_id: str) -> None:
+        """Every piece lies there, by the store's own list. Only then the letter may go. `NoFiles.missing`: what does not."""
+        _, obj = self._call("files/whole", dict(key_id=key_id, letter_id=letter_id))
+        _exact(obj, "whole")
+        _require(obj["whole"] is True)
+
+    def drop_files(self, key_id: str, letter_id: str) -> None:
+        """They are not wanted there any more. Whether somebody has begun to fetch them is not told."""
+        _, obj = self._call("files/drop", dict(key_id=key_id, letter_id=letter_id))
+        _exact(obj, "dropped")
+        _require(obj["dropped"] is True)
+
+    def get_files(self, key_id: str, sender_id: str, letter_id: str, file: int, pieces: list[int]) -> dict[int, str]:
+        """An address for each of at most four pieces of a file that somebody sent us. `NoFiles("gone")`: nobody has them any more."""
+        _, obj = self._call("files/get", dict(key_id=key_id, letter_id=letter_id, file=file, pieces=pieces, **{"from": sender_id}))
+        _exact(obj, "pieces")
+        _require(isinstance(obj["pieces"], list) and len(obj["pieces"]) == len(pieces))
+        for each, piece in zip(obj["pieces"], pieces):
+            _exact(each, "piece", "url")
+            _require(type(each["piece"]) is int and each["piece"] == piece and type(each["url"]) is str)
+        return {each["piece"]: each["url"] for each in obj["pieces"]}
+
+    def done_files(self, key_id: str, sender_id: str, letter_id: str, file: int) -> None:
+        """This file is here, whole and looked at. It can be said twice."""
+        _, obj = self._call("files/done", dict(key_id=key_id, letter_id=letter_id, file=file, **{"from": sender_id}))
+        _exact(obj, "done")
+        _require(obj["done"] is True)
 
     def own(self) -> set[str]:
         """The other Avibes of the same person that have letters on. Their numbers: a key comes by the look-up alone."""
@@ -646,7 +800,7 @@ class Relay:
         _require(_friends_state(obj["friends_state"]) == friends_state)
         delay = obj["poll_after_seconds"]
         _require(type(delay) is int and 10 <= delay <= 3600)
-        rows = tuple(_row(value, key_id) for value in _batch(obj, "letters"))
+        rows = tuple(_row(value, key_id, self.takes_files) for value in _batch(obj, "letters"))
         _require(len(rows) == len({row.id for row in rows}) == len({row.lease_token for row in rows}))
         return Pull(rows, delay)
 
@@ -672,7 +826,7 @@ class Relay:
         _require(state in ((None,) if outside is None else ("open", "closed", "taken")))
         delay = obj["poll_after_seconds"]
         _require(type(delay) is int and 10 <= delay <= 3600)
-        rows = tuple(_stranger(value, key_id, state == "open") for value in _batch(obj, "letters"))
+        rows = tuple(_stranger(value, key_id, state == "open", self.takes_files) for value in _batch(obj, "letters"))
         _require(len(rows) == len({row.id for row in rows}))
         return rows, delay, state
 
@@ -687,6 +841,12 @@ class Relay:
     def drop_pieces(self, key_id: str, place: str, letter_ids: list[str]) -> None:
         _require(1 <= len(letter_ids) <= BATCH)
         self._call("strangers/pieces/done", dict(key_id=key_id, place=place, letter_ids=letter_ids))
+
+    def report(self, letter: dict) -> None:
+        """A stranger's letter that he shows to avibe.bot. Whatever fails may have arrived; the same letter again is the same report."""
+        _, obj = self._call("report", letter)
+        _exact(obj, "reported")
+        _require(obj["reported"] is True)
 
     def send_outside(self, key_id: str, call: dict, *, before_write) -> Outcome:
         """One ordinary mail, for Amazon. `Unsent`: a clear no. Everything else that goes wrong after `before_write` may have reached it;
@@ -749,10 +909,10 @@ class Relay:
         _require((status == 409) == (len(stale) == len(rows)))
         return stale
 
-    def notes(self, kept: list[str]) -> list[Note | Returned]:
+    def notes(self, kept: list[str]) -> list[Note | Returned | Unfetched]:
         _, obj = self._call("notes", {"kept": kept})
-        _exact(obj, "notes", "receipts")
-        notes: list[Note | Returned] = []
+        _exact(obj, "notes", "receipts", *(("files",) if isinstance(obj, dict) and "files" in obj else ()))  # Those only for who has said that it takes files.
+        notes: list[Note | Returned | Unfetched] = []
         seen = set(kept)
         for item in _batch(obj, "receipts"):
             _exact(item, "id", "letter_id", "receipt")
@@ -767,4 +927,10 @@ class Relay:
             _require(row_id not in seen and isinstance(item["reason"], str) and item["reason"] in mail.RELAY_NOTES)
             seen.add(row_id)
             notes.append(Note(row_id, _uuid(item["letter_id"]), item["reason"]))
+        for item in _batch(obj, "files") if "files" in obj else ():
+            _exact(item, "id", "letter_id", "files")
+            row_id, ns = _uuid(item["id"]), item["files"]
+            _require(row_id not in seen and type(ns) is list and 0 < len(ns) <= 100 and all(type(n) is int and 0 <= n < 100 for n in ns) and len(set(ns)) == len(ns))
+            seen.add(row_id)
+            notes.append(Unfetched(row_id, _uuid(item["letter_id"]), tuple(ns)))
         return notes

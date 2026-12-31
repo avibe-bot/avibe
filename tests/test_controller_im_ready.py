@@ -247,8 +247,12 @@ def test_runtime_owner_recovery_isolates_optional_model_hub_failure(
         recover_durable_delivery_state=AsyncMock(return_value=[]),
         recover_persisted_agent_run_queue=AsyncMock(return_value=[]),
     )
+    loop_thread = threading.get_ident()
+    def recover_commands():
+        assert threading.get_ident() != loop_thread, "worker identity retries must not stall the controller"
+
     controller.scheduled_task_service = SimpleNamespace(
-        recover_processing_requests=Mock()
+        recover_processing_requests=Mock(side_effect=recover_commands)
     )
     controller.runtime_work_supervisor = SimpleNamespace(activate=AsyncMock())
     controller._delivery_recovery_complete = asyncio.Event()

@@ -12,7 +12,6 @@ import pytest
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import text
 from core.reply_enhancer import strip_cut_controls
-from storage import topic_list_setting
 from storage import agent_activity_service
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401
@@ -47,7 +46,6 @@ async def test_marked_half_stays_in_activity(engine, session, tmp_path, publishe
 
     with engine.begin() as conn:
         _insert_session(conn, 'ses_main', _SCOPES['avibe'])
-        topic_list_setting.update_settings(conn, {'enabled': True})
     continuation_policy(initial_delay_s=0)
     h = _Harness(engine, tmp_path, 'avibe', [_cut('Half.', again=False)], session_id='ses_main')
     await h.agent.handle_message(h.request('write'))
@@ -101,6 +99,11 @@ async def test_only_the_half_the_turn_ended_on(
 ])
 def test_a_control_cut_in_the_middle_is_not_shown(cut, shown):
     assert strip_cut_controls(cut) == shown
+
+
+@pytest.mark.parametrize("opening", ["it`s done. ", "See `x ", "Use `"])
+def test_a_stray_backtick_never_discloses_private_attributes_or_body(opening):
+    assert strip_cut_controls(opening + '<envelope to="bob" subject="hidden">secret') == opening.rstrip()
 
 
 def test_no_cut_shows_a_word_from_inside_a_control():

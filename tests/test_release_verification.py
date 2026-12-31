@@ -183,6 +183,9 @@ def _notes_git_fixture(tmp_path, *, annotation, existing_body, tag="gh-v3.1.0rc1
         encoding="utf-8",
     )
     gh.chmod(0o755)
+    sleep = binaries / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep.chmod(0o755)
     env = {
         **os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
         "TAG": tag, "GITHUB_RUN_ID": "42", "GITHUB_REPOSITORY": "avibe-bot/avibe",
@@ -613,6 +616,7 @@ def _evaluate_release_ai_if(
     stage_result: str = "success",
     uia_result: str = "success",
     mac_stage: str = "success",
+    rc_mac_stage: str = "skipped",
     pointer_result: str = "success",
     deferred_announcement: str = "",
     ancestors_succeeded: bool = True,
@@ -632,6 +636,7 @@ def _evaluate_release_ai_if(
     replacements = {
         "needs.windows-uia.result": "uia_result",
         "needs.stage-macos.result": "mac_stage",
+        "needs.stage-rc-macos.result": "rc_mac_stage",
         "needs.stage-desktop.result": "stage_result",
         "needs.verify-install-pointer.result": "pointer_result",
         "needs.resolve-desktop-release.outputs.deferred_announcement": "deferred_announcement",
@@ -676,6 +681,7 @@ def _evaluate_release_ai_if(
         "finalize_result": finalize_result,
         "uia_result": uia_result,
         "mac_stage": mac_stage,
+        "rc_mac_stage": rc_mac_stage,
         "stage_result": stage_result,
         "windows_gate_dry_run": False,
         "pointer_result": pointer_result,
@@ -1162,7 +1168,7 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
         assert result.returncode == 0 and "workflow run publish_npm.yml --repo o/r --ref master" in result.stdout
         assert ("::warning::" in result.stdout) == bool(status)
     assert set(stage2) == {
-        "stage-macos", "windows-uia", "windows-withheld",
+        "stage-macos", "stage-rc-macos", "windows-uia", "windows-withheld",
         "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
         "sign-inner", "bundle-windows", "sign-outer", "finalize-inner-windows",
         "verify-install-pointer", "announce-stable", "dispatch-mirror", "stage-desktop",
@@ -1170,12 +1176,41 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     }
     assert stage2["stage-desktop"]["needs"] == [
         "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
-        "certum-windows-sign", "windows-updater-finalize", "finalize-inner-windows", "stage-macos", "windows-uia",
+        "certum-windows-sign", "windows-updater-finalize", "finalize-inner-windows", "stage-macos", "stage-rc-macos", "windows-uia",
     ]
     attach = next(step for step in stage2["stage-desktop"]["steps"]
                   if step.get("name") == "Attach verified desktop assets to the same release")
     assert "desktop_release.py stage" in attach["run"]
     assert "--repo \"$GITHUB_REPOSITORY\"" in attach["run"]
+
+
+@pytest.mark.parametrize("inner", [True, False])
+def test_rc_mac_attachment_waits_for_the_selected_updater_approval_not_uia(inner):
+    jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
+    early, rc, full = (jobs[key] for key in ("stage-macos", "stage-rc-macos", "stage-desktop"))
+    assert set(rc["needs"]) == {*early["needs"], "finalize-inner-windows", "windows-updater-finalize"}
+    assert rc["steps"] == early["steps"] and rc["permissions"] == early["permissions"]
+    assert "environment" not in rc
+    for key in ("finalize-inner-windows", "windows-updater-finalize"):
+        assert jobs[key]["environment"] == "desktop-updater"
+    tag = "gh-v3.3.0rc2" if inner else "gh-v3.2.10rc1"
+    assert not _evaluate_release_ai_if(early["if"], tag=tag)
+    assert not _evaluate_release_ai_if(early["if"], tag="v3.3.0rc2")
+    assert _evaluate_release_ai_if(early["if"], tag="v3.3.0")
+    args = dict(tag=tag, inner_signing=inner, updater_enabled=True, ancestors_succeeded=False,
+                finalize_result="success" if inner else "skipped", updater_result="skipped" if inner else "success",
+                certum_result="skipped" if inner else "success", mac_stage="skipped", rc_mac_stage="success")
+    assert _evaluate_release_ai_if(rc["if"], **args, uia_result="failure")
+    assert not _evaluate_release_ai_if(rc["if"], **{**args, "tag": "v3.3.0"})
+    assert _evaluate_release_ai_if(full["if"], **args)
+    selected, other = ("finalize_result", "updater_result") if inner else ("updater_result", "finalize_result")
+    for bad in ("failure", "skipped", "cancelled", ""):
+        assert not _evaluate_release_ai_if(rc["if"], **{**args, selected: bad})
+        assert not _evaluate_release_ai_if(rc["if"], **{**args, selected: bad, other: "success"})
+        assert not _evaluate_release_ai_if(full["if"], **{**args, "rc_mac_stage": bad, "mac_stage": "success"})
+    for failed in ({"cancelled": True}, {"backstop_result": "failure"}, {"resolve_result": "failure"},
+                   {"desktop_enabled": False}, {"desktop_macos_result": "failure"}):
+        assert not _evaluate_release_ai_if(rc["if"], **args, **failed)
 
 
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", ""])
@@ -1191,8 +1226,9 @@ def test_signed_windows_uia_blocks_only_windows_and_reports_withholding(result):
         args = dict(tag=tag, inner_signing=inner, finalize_result="success" if inner else "skipped",
                     certum_result="skipped" if inner else "success", ancestors_succeeded=False)
         assert _evaluate_release_ai_if(uia["if"], **args)
-        assert not _evaluate_release_ai_if(stage["if"], **args, uia_result=result)
-        assert not _evaluate_release_ai_if(stage["if"], **args, mac_stage=result)
+        channel = dict(mac_stage="skipped", rc_mac_stage="success") if inner else {}
+        assert not _evaluate_release_ai_if(stage["if"], **args, **channel, uia_result=result)
+        assert not _evaluate_release_ai_if(stage["if"], **args, mac_stage=result, rc_mac_stage=result)
         assert _evaluate_release_ai_if(jobs["windows-withheld"]["if"], **args, stage_result="skipped")
     assert "windows_gate_dry_run" not in str(jobs)
 
@@ -1269,15 +1305,11 @@ def test_desktop_attachment_dispatches_live_mirror_last(tmp_path, dispatch_exit)
 @pytest.mark.parametrize("tag", ["v3.1.0", "gh-v3.2.0rc1"])
 @pytest.mark.parametrize("desktop_enabled", [False, True])
 def test_desktop_stage_requires_complete_signed_build(tag, desktop_enabled):
-    condition = _job("desktop-release.yml", "stage-desktop")["if"]
-    assert _evaluate_release_ai_if(
-        condition,
-        tag=tag,
-        desktop_enabled=desktop_enabled,
-        desktop_result="success",
-        certum_result="success",
-        updater_result="skipped",
-    ) is desktop_enabled
+    jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
+    # Legacy updater-off RCs have no final approval. A skipped job cannot authorize attachment.
+    args = dict(tag=tag, desktop_enabled=desktop_enabled, updater_enabled=False, updater_result="skipped")
+    assert not _evaluate_release_ai_if(jobs["stage-rc-macos"]["if"], **args)
+    assert _evaluate_release_ai_if(jobs["stage-desktop"]["if"], **args) is (desktop_enabled and tag.startswith("v"))
 
 
 @pytest.mark.parametrize(("inner", "finalize", "readback", "deferred", "cancelled", "expected_stage", "expected_announce"), [

@@ -11,6 +11,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 
 from core import surface_peer_policy, surface_v1 as wire
 from core.surface_http import native_headers, refuse
+from vibe import local_origin
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 
 
@@ -34,7 +35,8 @@ async def refuse_nonlocal_surface(scope, receive, send) -> bool:
     if not is_surface_websocket(scope):
         return False
     websocket = WebSocket(scope, receive, send)
-    if wire.canonical(scope, wire.LOOPBACK_CONVERSATIONS) and native_headers(websocket) and _direct_loopback(websocket):
+    if (wire.canonical(scope, wire.LOOPBACK_CONVERSATIONS) and native_headers(websocket)
+            and _direct_loopback(websocket) and await local_origin.check(scope)):
         return False
     await refuse(websocket, wire.SurfaceError("surface_unauthorized", 403))
     return True

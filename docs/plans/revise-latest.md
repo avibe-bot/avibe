@@ -4,10 +4,11 @@ A Bot’s permanent Session is its conversation with the owner. An ordinary
 Session may instead return a result to a dispatcher. Do not extend eligibility
 until the recipient of that result is defined. No IM rooms or inherited history.
 
-The Member-floor (Owner or Member) topic switch (`GET`/`PUT /api/settings/experimental/topic-list`)
-also controls prospective revision recording. Existing enabled topic settings
-without a generation use `initial`. Off to on rotates it in the same write as
-placement changes. The UI writes the setting; the controller reads it under
+Topics are always on, and the persisted `experimental.topic-list` `state_meta`
+record carries the prospective revision generation (`generation` / `since`).
+Existing enabled topic settings without a generation use `initial`. Startup
+migration (`topic_list_setting.ensure_migrated`) rotates it once when upgrading
+an instance whose switch was previously off. The controller reads it under
 the writer lock without caching either value. The old separate setting stays
 untouched and unused.
 

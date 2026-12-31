@@ -135,20 +135,19 @@ def test_private_change_does_not_pull_but_a_dirty_grant_does(homes, monkeypatch)
     assert homes.relay.calls["friends"] > before["friends"]
 
 
-def test_repeated_request_to_a_blocked_friend_still_gets_yes(homes):
-    one, two, entry = _ask(homes)
-    two.answer(entry, "agree")
+def test_an_older_avibe_that_is_blocked_asks_again_and_hears_nothing(homes):
+    from tests.test_mail_friends import older_asks
+
+    _, two = _ask(homes)
+    two.add(homes.relay.keys["One"], "alice")
     _next(homes, "Two")
-    _next(homes, "One")
+    _next(homes, "Two")
     _block(homes)
-    one.remove("Two", _only(one).request)
-    new = one.add(homes.relay.keys["Two"], "bob", proposer="alice")
-    _next(homes, "One")
-    _next(homes, "Two")
-    assert not _rows(two, "incoming") and _only(two).blocked_at and _only(two).request == new
-    _next(homes, "Two")
-    _next(homes, "One")
-    assert _only(one).state == "friend" and not homes.received()
+    sends = homes.relay.calls["send"]
+    older_asks(homes)
+    for _ in range(2):
+        _next(homes, "Two")
+    assert not _rows(two, "incoming") and not _rows(two, "yes") and _only(two).blocked_at and homes.relay.calls["send"] == sends + 1
 
 
 def test_quiet_is_history_but_absent_at_every_unread_boundary(homes, monkeypatch):
@@ -398,7 +397,7 @@ def test_open_name_while_unpaired_expires_locally_after_a_fenced_or_busy_scan(ho
         if interrupt == "stop":
             lane.stop()
         else:
-            conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+            conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
 
     with monkeypatch.context() as patch:
         patch.setattr(agent_session_rows, "reserve_write_lock", interrupted)
@@ -407,7 +406,7 @@ def test_open_name_while_unpaired_expires_locally_after_a_fenced_or_busy_scan(ho
     with engine.begin() as conn:
         assert conn.scalar(select(models.mail_letters.c.quiet).filter_by(id=letter.id)) == "blocked"
         if interrupt == "pause":
-            conn.execute(models.state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+            conn.execute(models.state_meta.update().filter_by(key="letters.preview").values(value_json="true"))
     next_lane = ExchangeWork(engine, None)
     assert next_lane.scan(limit=1, occupied=set(), cursor=None) == ([], False)
     assert not book.store.log() and next_lane.service is None and homes.relay.calls == calls

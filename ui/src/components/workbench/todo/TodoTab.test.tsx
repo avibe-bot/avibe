@@ -16,7 +16,10 @@ import { ToastProvider } from '../../../context/ToastProvider';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from '../../../lib/sessionInfo';
 import { InboxPage } from '../InboxPage';
 import { SearchPage } from '../SearchPage';
-import { writeInboxFilter } from '../../../lib/inboxFilterMemory';
+import { FINGER_HELD_ATTRIBUTE, releaseFingerHold } from '../../../lib/fingerHold';
+import { keepInboxTab } from '../../../lib/inboxFilterMemory';
+import { LONG_PRESS_CLICK_GRACE_MS } from '../topics/longPressGuard';
+import { TOPIC_LONG_PRESS_MS } from '../topics/topicMenuTypes';
 import { TodoBarItems, TodoMarks, type TodoChatPlace } from './TodoMarks';
 import { KeptList, TodoTab } from './TodoTab';
 import { TodosContext, type TodosContextValue } from './TodosContext';
@@ -154,7 +157,7 @@ const sampleKeep = (overrides: Partial<KeepItem> = {}): KeepItem => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
-  writeInboxFilter('unread');
+  keepInboxTab('default', 'unread');
 });
 
 afterEach(() => {
@@ -350,7 +353,7 @@ describe('KeptList', () => {
 
 describe('InboxPage third tab and bar permissions', () => {
   it('shows the third tab with waiting count for managers, and hides it for viewers', () => {
-    writeInboxFilter('todo');
+    keepInboxTab('default', 'todo');
     const store = new TodoStore();
     store.seed({
       todos: [
@@ -382,7 +385,7 @@ describe('InboxPage third tab and bar permissions', () => {
     // Waiting count is 1 (pale row not counted).
     expect(document.querySelector('[data-todo-count]')?.textContent).toBe('1');
 
-    // Viewer: no third tab even when localStorage remembered 'todo'.
+    // Viewer: no third tab even when this visit was left on 'todo'.
     rerender(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={['/inbox']}>
@@ -408,10 +411,51 @@ describe('InboxPage third tab and bar permissions', () => {
     expect(document.querySelector('[data-todo-tab]')).toBeNull();
   });
 
+  it('selects nothing on the page while a finger is held on any row of 待办, crossed ones and folds included', () => {
+    keepInboxTab('default', 'todo');
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null }),
+        sampleTodo({ id: 't_pale:0', line: '已回过的行', answered_at: new Date().toISOString() }),
+      ],
+      struckToday: [sampleStruck({ id: 't_struck:0', line: '今天划掉的那条' })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
+                <InboxPage onOpenSearch={() => {}} />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    const fold = document.querySelector<HTMLElement>('[data-folded="crossed"] button')!;
+    fireEvent.click(fold);
+    const held = () => document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE);
+    const pointer = (pointerType: string) => ({ pointerType, pointerId: 5, button: 0, isPrimary: true });
+    for (const place of [screen.getByText('等老板拍板'), screen.getByText('已回过的行'), screen.getByText('今天划掉的那条'), fold]) {
+      fireEvent.pointerDown(place, pointer('touch'));
+      expect(held()).toBe(true);
+      fireEvent.touchEnd(place, { touches: [] });
+      expect(held()).toBe(false);
+      fireEvent.pointerDown(place, pointer('mouse'));
+      expect(held()).toBe(false);
+    }
+  });
+
   it('shows waiting to-dos under Unread when caught up, swaps immediately when idle, and holds only while a finger/pointer is pressing or pulling', async () => {
     vi.useFakeTimers();
     try {
-      writeInboxFilter('unread');
+      keepInboxTab('default', 'unread');
       const store = new TodoStore();
       store.seed({
         todos: [
@@ -599,7 +643,7 @@ describe('InboxPage third tab and bar permissions', () => {
   });
 
   it('lists under empty Unread the exact same rows counted in the To-do tab badge (including a lone ending proposal, never 2+ folded endings)', async () => {
-    writeInboxFilter('unread');
+    keepInboxTab('default', 'unread');
     inboxFeed.inboxSessions = [];
     inboxFeed.unreadBySession = {};
     inboxFeed.unreadSessions = 0;
@@ -1189,7 +1233,7 @@ describe('TodosProvider live SSE and Undo toast', () => {
   });
 
   it('gives Viewers with stored todo tab the Unread allClearTitle and compacts Mark all read on narrow English phones', async () => {
-    writeInboxFilter('todo');
+    keepInboxTab('default', 'todo');
     inboxFeed.inboxSessions = [];
     inboxFeed.unreadBySession = {};
     inboxFeed.unreadSessions = 0;
@@ -1222,7 +1266,7 @@ describe('TodosProvider live SSE and Undo toast', () => {
     unmount();
 
     // Narrow 360px English phone with 12 unread and 12 to-dos: Mark all read collapses to icon-only with aria-label.
-    writeInboxFilter('unread');
+    keepInboxTab('default', 'unread');
     inboxFeed.inboxSessions = [];
     inboxFeed.unreadSessions = 12;
     inboxFeed.totalUnread = 12;
@@ -1397,5 +1441,119 @@ describe('TodosProvider live SSE and Undo toast', () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(document.querySelector('[data-todo="w1:0"] a[href]'));
     });
+  });
+
+  it('touch long press on TodoRow guards selection, gives way to scroll, clears selection, and swallows the lift click', () => {
+    vi.useFakeTimers();
+    try {
+      const store = new TodoStore();
+      store.seed({
+        todos: [sampleTodo({ id: 'lp1:0', line: '长按测试事项', hurry: null })],
+        todosStatus: 'loaded',
+        todosLoadedOnce: true,
+      });
+      const setTodoHurry = vi.fn();
+      function LocationProbe() {
+        const loc = useLocation();
+        return <span data-loc="">{loc.pathname}</span>;
+      }
+
+      render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <MemoryRouter initialEntries={['/inbox']}>
+            <LocationProbe />
+            <div data-testid="scroll-wrap">
+              <div data-testid="other-text">页面上的其他文字</div>
+              <BotsContext.Provider value={botsState}>
+                <TodosContext.Provider value={{ ...contextFor(store), setTodoHurry }}>
+                  <TodoTab finePointer={false} />
+                </TodosContext.Provider>
+              </BotsContext.Provider>
+            </div>
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+
+      const row = document.querySelector<HTMLElement>('[data-todo="lp1:0"]')!;
+      const scrollWrap = screen.getByTestId('scroll-wrap');
+
+      // 1. Scroll (capture phase on a nested scroll box) cancels a pending hold before 480ms.
+      fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 1, button: 0, clientX: 80, clientY: 120 });
+      expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      act(() => {
+        scrollWrap.dispatchEvent(new Event('scroll', { bubbles: false }));
+      });
+      act(() => {
+        vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      fireEvent.pointerUp(window, { pointerType: 'touch', pointerId: 1 });
+      expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(false);
+
+      // 2. Full touch hold sets finger-held guard (even standalone without InboxPage), clears any DOM
+      //    selection on fire, opens the sheet, and swallows a synthetic lift click on a sheet choice.
+      const textNode = screen.getByTestId('other-text').firstChild!;
+      const range = document.createRange();
+      range.selectNodeContents(textNode);
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      expect(selection.toString()).toBe('页面上的其他文字');
+      const removeAllRanges = vi.spyOn(selection, 'removeAllRanges');
+
+      fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 2, button: 0, clientX: 80, clientY: 120 });
+      expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+      });
+
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      expect(removeAllRanges).toHaveBeenCalledTimes(1);
+      expect(window.getSelection()!.toString()).toBe('');
+
+      // Trailing contextmenu and synthetic lift click on a sheet button are suppressed.
+      fireEvent.contextMenu(row);
+      const urgentChoice = document.querySelector<HTMLButtonElement>('[data-hurry-choice="urgent"]')!;
+      fireEvent.click(urgentChoice);
+      expect(setTodoHurry).not.toHaveBeenCalled();
+
+      // Deliberate next tap activates the choice without navigating.
+      fireEvent.pointerDown(urgentChoice, { pointerType: 'touch', pointerId: 3, button: 0 });
+      fireEvent.click(urgentChoice);
+      expect(setTodoHurry).toHaveBeenCalledWith(expect.objectContaining({ id: 'lp1:0' }), 'urgent');
+      expect(document.querySelector('[data-loc]')?.textContent).toBe('/inbox');
+
+      // 3. After a hold + lift + closing the sheet, a keyboard context-menu request (no pointerdown)
+      //    reopens the sheet, and a click without a preceding pointerdown (Enter / screen reader) opens the chat.
+      fireEvent.pointerDown(row, { pointerType: 'touch', pointerId: 4, button: 0, clientX: 80, clientY: 120 });
+      act(() => {
+        vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+      });
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      fireEvent.pointerUp(window, { pointerType: 'touch', pointerId: 4 });
+      act(() => {
+        vi.advanceTimersByTime(LONG_PRESS_CLICK_GRACE_MS);
+      });
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      // Keyboard context-menu request on the row link without any pointerdown reopens the sheet.
+      const rowLink = row.querySelector<HTMLAnchorElement>('a[href]')!;
+      fireEvent.contextMenu(rowLink);
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      fireEvent.click(rowLink);
+      expect(document.querySelector('[data-loc]')?.textContent).toBe('/chat/top_1');
+    } finally {
+      releaseFingerHold();
+      document.documentElement.removeAttribute(FINGER_HELD_ATTRIBUTE);
+      window.getSelection?.()?.removeAllRanges?.();
+      vi.useRealTimers();
+    }
   });
 });

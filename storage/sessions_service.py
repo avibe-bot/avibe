@@ -32,7 +32,7 @@ from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
 from config.v2_settings import _split_scoped_key
-from storage import assistant_history, loop_writers, message_revisions, opencode_owner
+from storage import assistant_history, loop_writers, matters, message_revisions, opencode_owner
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
     SUPERSEDED_ANCHOR_INFIX,
@@ -1340,13 +1340,13 @@ class SQLiteSessionsService:
 
     @staticmethod
     def _sync_turn_bot(conn, session_id, changed):
-        if changed and is_bot_session_id(session_id):
-            from core.bots import bot_handle_for_session_id
+        if changed:
+            from storage.agent_session_rows import bot_handle_for_session
             from storage.workbench_sessions_service import sync_bot_route
 
             # The turn already wrote the Session, even if its Agent needed no update.
             if sync_bot_route(conn, session_id) is not None:
-                return bot_handle_for_session_id(session_id)
+                return bot_handle_for_session(conn, session_id)
 
     def succeed_retired_session_route(
         self,
@@ -2952,7 +2952,23 @@ def _delete_agent_session_rows(
     # A damaged Bot may match a scoped clear. Leave it and its dependents alone,
     # without blocking cleanup of ordinary rows selected by the same sweep.
     session_ids = [sid for sid in session_ids if not is_partner_topic(sid)]
-    if any(is_bot_session_id(sid) for sid in session_ids):
+    has_bot_candidate = any(is_bot_session_id(sid) for sid in session_ids) or (
+        bool(session_ids)
+        and conn.scalar(
+            select(agent_sessions.c.id)
+            .where(
+                agent_sessions.c.id.in_(session_ids),
+                func.json_extract(
+                    case((func.json_valid(agent_sessions.c.metadata_json) == 1, agent_sessions.c.metadata_json), else_="{}"),
+                    "$.kind",
+                )
+                == "bot",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    if has_bot_candidate:
         reserve_write_lock(conn)
         session_ids = [sid for sid in session_ids if not _skip_reserved_bot_teardown(conn, sid)]
     deleted = 0
@@ -3084,6 +3100,8 @@ def _delete_agent_session_rows(
 
         agent_transcript.discard_checkpoint_work(conn, session_id)
         message_revisions.clear_head(conn, session_id)
+        with matters.aside(conn, session_id):
+            matters.session_ended(conn, session_id)
         if has_retained_history:
             row = conn.execute(
                 select(agent_sessions.c.session_anchor).where(

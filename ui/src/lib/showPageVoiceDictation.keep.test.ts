@@ -9,10 +9,19 @@ import { ShowPageVoiceHost, ANNOTATION_VOICE_REQUEST_MESSAGE, type ShowPageVoice
 import * as transcription from './voiceTranscription';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { AvibeWebSocket } from './avibeFetch';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
-import { ShowPageVoiceDictation, type ShowPageVoiceDictationInput } from './showPageVoiceDictation';
-import { VOICE_LEVEL_INTERVAL_MS, type VoiceRecordingPipelineOptions } from './voiceRecording';
-import type { VoiceRealtimeOptions } from './voiceRealtime';
+import {
+  ShowPageVoiceDictation,
+  VOICE_REALTIME_FINISH_HEDGE_MS,
+  type ShowPageVoiceDictationInput,
+} from './showPageVoiceDictation';
+import { isVoiceCaptureActive, VOICE_LEVEL_INTERVAL_MS, type VoiceRecordingPipelineOptions } from './voiceRecording';
+import {
+  VOICE_REALTIME_PROTOCOL,
+  VoiceRealtimeSession,
+  type VoiceRealtimeOptions,
+} from './voiceRealtime';
 import { deleteVoiceTake, isVoiceTakeLive, readVoiceTakeAudio, readVoiceTakes } from './voiceTakeStore';
 import { finalizeVoiceDictation, VoiceTranscriptionError } from './voiceTranscription';
 
@@ -22,6 +31,13 @@ import { finalizeVoiceDictation, VoiceTranscriptionError } from './voiceTranscri
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 const idle = () => new Promise((resolve) => setTimeout(resolve, 30));
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((nextResolve) => {
+    resolve = nextResolve;
+  });
+  return { promise, resolve };
+};
 const testDictations = new Set<ShowPageVoiceDictation>();
 
 const harness = (options: {
@@ -102,6 +118,79 @@ afterEach(async () => {
 });
 
 describe('ShowPageVoiceDictation keeps its take', () => {
+  it('shelves a cancelled take in memory alone, asks nothing of the network, and transcribes it when taken back', async () => {
+    setLocalSnapshotPrincipal('local');
+    const finalize = vi.fn(async () => ({ text: 'every word', cleanup: 'success' as const }));
+    const take = harness({ finalize, stopOnFinish: false });
+    await take.dictation.start();
+    take.pipeline().onSegment(new Blob(['minute'], { type: 'audio/wav' }), { durationMs: 60_000, final: false });
+    await vi.waitFor(async () => expect(await readVoiceTakes('ses_a')).toHaveLength(1));
+
+    take.dictation.shelve();
+    expect(take.finish).toHaveBeenCalledTimes(1);
+    expect(take.realtimeAbort).toHaveBeenCalled();
+    // Taken back before the capture wrote its last audio: it waits for that audio.
+    expect(take.dictation.unshelve()).toBe(true);
+    const words = take.dictation.done;
+    await idle();
+    expect(finalize).not.toHaveBeenCalled();
+    expect(take.enqueued).toEqual([]);
+    expect(await readVoiceTakes()).toEqual([]);
+
+    take.stop();
+    await expect(words).resolves.toBe('every word');
+    expect(finalize).toHaveBeenCalledTimes(1);
+    const [segments] = finalize.mock.calls[0] as unknown as [{ sequence: number; final: boolean }[]];
+    expect(segments.map(({ sequence, final }) => [sequence, final])).toEqual([[0, false], [1, true]]);
+    await idle();
+    expect(await readVoiceTakes()).toEqual([]);
+  });
+
+  it('stops the uploads of a take whose live recognition had failed once it is shelved', async () => {
+    let signal: AbortSignal | undefined;
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '' }, {
+      getUserMedia: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+      createRealtime: () => ({ start: async () => undefined, sendPcm: () => true, finish: vi.fn(), abort: vi.fn() }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn() }),
+      createQueue: (options) => {
+        signal = options.signal;
+        return { enqueue: async () => undefined };
+      },
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    expect(signal?.aborted).toBe(false);
+    dictation.shelve();
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it('frees the microphone when shelved, and closes at once when the reader stops waiting for a capture that never ends', async () => {
+    setLocalSnapshotPrincipal('local');
+    const take = harness({ stopOnFinish: false });
+    await take.dictation.start();
+    expect(isVoiceCaptureActive()).toBe(true);
+    take.dictation.shelve();
+    expect(isVoiceCaptureActive()).toBe(false);
+    expect(take.dictation.unshelve()).toBe(true);
+    await expect(take.dictation.setAside()).resolves.toBe(false);
+    expect(take.pipelineAbort).toHaveBeenCalled();
+    await expect(take.dictation.done).rejects.toMatchObject({ code: 'cancelled' });
+  });
+
+  it('throws a shelved take away without sending any of it', async () => {
+    setLocalSnapshotPrincipal('local');
+    const finalize = vi.fn();
+    const take = harness({ finalize });
+    await take.dictation.start();
+    take.dictation.shelve();
+    await idle();
+    take.dictation.abort();
+    await expect(take.dictation.done).rejects.toMatchObject({ code: 'cancelled' });
+    expect(take.dictation.unshelve()).toBe(false);
+    expect(finalize).not.toHaveBeenCalled();
+    expect(take.enqueued).toEqual([]);
+  });
+
   it('stores each segment as it is recorded, keeps the text until it lands, then forgets it', async () => {
     setLocalSnapshotPrincipal('local');
     const take = harness();
@@ -264,21 +353,52 @@ describe('ShowPageVoiceDictation says when live recognition is not working', () 
     for (let elapsed = 0; elapsed < ms; elapsed += VOICE_LEVEL_INTERVAL_MS) pipeline.onLevel?.(rms);
   };
 
-  it('takes speech that brings no live preview as a realtime path that is not working, and goes on over HTTP', async () => {
+  it('takes speech that brings no live preview after realtime is active as stalled, and switches to progressive HTTP', async () => {
     setLocalSnapshotPrincipal(null);
     const onLiveChange = vi.fn();
-    const take = harness({ onLiveChange });
-    await take.dictation.start();
-    take.pipeline().onSegment(new Blob(['minute'], { type: 'audio/wav' }), { durationMs: 60_000, final: false });
-    expect(take.enqueued).toEqual([]);
+    const enableProgressiveFallback = vi.fn();
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const enqueued: number[] = [];
+    const realtimeAbort = vi.fn();
+    const startReady = deferred<void>();
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      onLiveChange,
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: () => ({
+        start: () => startReady.promise,
+        sendPcm: vi.fn(() => true),
+        finish: async () => ({ text: 'unused', cleanup: 'success' as const }),
+        abort: realtimeAbort,
+      }),
+      createQueue: () => ({ enqueue: async (segment) => { enqueued.push(segment.sequence); } }),
+      createPipeline: (pipelineOptions) => {
+        pipeline = pipelineOptions;
+        return { start: async () => true, abort: vi.fn(), finish: vi.fn(), enableProgressiveFallback };
+      },
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    pipeline.onSegment(new Blob(['minute'], { type: 'audio/wav' }), { durationMs: 60_000, final: false });
 
-    // Four seconds of speech with no preview: not after three and a half, but after four.
-    speak(take.pipeline(), 3_500);
+    // Speech while the WebSocket handshake is still connecting must never trip the liveness cutoff.
+    speak(pipeline, 7_000);
     expect(onLiveChange).not.toHaveBeenCalled();
-    speak(take.pipeline(), 600);
+    expect(realtimeAbort).not.toHaveBeenCalled();
+
+    // Once realtime becomes active, 5.5 s without preview waits; crossing 6 s switches to HTTP fallback.
+    startReady.resolve(undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    speak(pipeline, 5_500);
+    expect(onLiveChange).not.toHaveBeenCalled();
+    speak(pipeline, 600);
     expect(onLiveChange).toHaveBeenCalledWith(false);
-    expect(take.realtimeAbort).toHaveBeenCalled();
-    expect(take.enqueued).toEqual([0]);
+    expect(realtimeAbort).toHaveBeenCalledOnce();
+    expect(enableProgressiveFallback).toHaveBeenCalledOnce();
+    expect(enqueued).toEqual([0]);
   });
 
   it('keeps waiting on a realtime path whose previews come, and through silence', async () => {
@@ -295,13 +415,275 @@ describe('ShowPageVoiceDictation says when live recognition is not working', () 
     expect(take.realtimeAbort).not.toHaveBeenCalled();
   });
 
-  it('says so at once when the realtime path fails', async () => {
+  it('reconnects once on a transient socket drop, replays buffered PCM from frame 0 without duplicating, and falls back if the retry also fails', async () => {
     setLocalSnapshotPrincipal(null);
+    noteVoiceStatus({ available: true, consent: 'granted' });
     const onLiveChange = vi.fn();
-    const take = harness({ onLiveChange });
-    await take.dictation.start();
-    take.realtime().onError?.(new Error('realtime_closed'));
-    expect(onLiveChange).toHaveBeenCalledWith(false);
+    const enableProgressiveFallback = vi.fn();
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const sessions: Array<{
+      options: VoiceRealtimeOptions;
+      sent: Int16Array[];
+      abort: ReturnType<typeof vi.fn>;
+    }> = [];
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        const sent: Int16Array[] = [];
+        const abort = vi.fn();
+        sessions.push({ options, sent, abort });
+        return {
+          start: async () => undefined,
+          sendPcm: vi.fn((samples: Int16Array) => {
+            sent.push(samples);
+            return true;
+          }),
+          finish: async () => ({ text: 'reconnected words', cleanup: 'success' as const }),
+          abort,
+        };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (pipelineOptions) => {
+        pipeline = pipelineOptions;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          enableProgressiveFallback,
+          finish: () => {
+            pipeline.onSegment(new Blob(['tail'], { type: 'audio/wav' }), { durationMs: 2_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 1 });
+          },
+        };
+      },
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+
+    // Frame 0 (touch-down audio) and frame 1 reach attempt #1 before it drops.
+    const f0 = new Int16Array(1_600).fill(500);
+    const f1 = new Int16Array(1_600).fill(600);
+    const f2 = new Int16Array(1_600).fill(700);
+    pipeline.onPcm?.(f0);
+    pipeline.onPcm?.(f1);
+    expect(sessions).toHaveLength(1);
+
+    // Transient drop on attempt #1 -> silent single reconnect replaying f0, f1 in exact order.
+    sessions[0]!.options.onError?.(new Error('realtime_closed'));
+    expect(onLiveChange).not.toHaveBeenCalled();
+    expect(enableProgressiveFallback).not.toHaveBeenCalled();
+    expect(sessions).toHaveLength(2);
+    expect(sessions[1]!.sent).toEqual([f0, f1]);
+
+    // Live frame 2 goes only to attempt #2 after replay, never duplicated.
+    pipeline.onPcm?.(f2);
+    expect(sessions[1]!.sent).toEqual([f0, f1, f2]);
+
+    // Stale error from attempt #1 is ignored; preview and finish succeed on attempt #2.
+    sessions[0]!.options.onError?.(new Error('realtime_closed'));
+    expect(onLiveChange).not.toHaveBeenCalled();
+    sessions[1]!.options.onPreview?.({ text: 'reconnected', stash: '' });
+    dictation.finish();
+    await expect(dictation.done).resolves.toBe('reconnected words');
+    expect(dictation.metrics()).toMatchObject({
+      realtime: true,
+      firstPreviewMs: expect.any(Number),
+      stopToFinalMs: expect.any(Number),
+    });
+
+    // If the retry ALSO fails, live mode ends at once and progressive HTTP fallback activates.
+    const onLiveChange2 = vi.fn();
+    const enableProgressiveFallback2 = vi.fn();
+    const sessions2: VoiceRealtimeOptions[] = [];
+    const d2 = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange: onLiveChange2 }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        sessions2.push(options);
+        return { start: async () => undefined, sendPcm: vi.fn(() => true), finish: vi.fn(), abort: vi.fn() };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn(), enableProgressiveFallback: enableProgressiveFallback2 }),
+    });
+    testDictations.add(d2);
+    await d2.start();
+    sessions2[0]!.onError?.(new Error('realtime_closed'));
+    expect(onLiveChange2).not.toHaveBeenCalled();
+    sessions2[1]!.onError?.(new Error('realtime_closed'));
+    expect(onLiveChange2).toHaveBeenCalledExactlyOnceWith(false);
+    expect(enableProgressiveFallback2).toHaveBeenCalledOnce();
+  });
+
+  it('never reconnects after cancel (abort or shelve) or consent withdrawal', async () => {
+    setLocalSnapshotPrincipal(null);
+    noteVoiceStatus({ available: true, consent: 'granted' });
+    const sessions: VoiceRealtimeOptions[] = [];
+    const d = new ShowPageVoiceDictation({ before: '', after: '' }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        sessions.push(options);
+        return { start: async () => undefined, sendPcm: vi.fn(() => true), finish: vi.fn(), abort: vi.fn() };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn() }),
+    });
+    testDictations.add(d);
+    await d.start();
+    d.shelve();
+    sessions[0]!.onError?.(new Error('realtime_closed'));
+    expect(sessions).toHaveLength(1);
+  });
+
+  it('falls back cleanly to HTTP with zero word loss when a slow reconnect fills the real VoiceRealtimeSession queue', async () => {
+    setLocalSnapshotPrincipal(null);
+    noteVoiceStatus({ available: true, consent: 'granted' });
+    const makeFakeSocket = () => {
+      const listeners = new Map<string, Set<(event: unknown) => void>>();
+      const sent: string[] = [];
+      const socket = {
+        readyState: WebSocket.CONNECTING as number,
+        send: vi.fn((data: string) => { sent.push(data); }),
+        close: vi.fn(() => { socket.readyState = WebSocket.CLOSED; }),
+        addEventListener: (type: string, listener: (event: unknown) => void) => {
+          const set = listeners.get(type) ?? new Set();
+          set.add(listener);
+          listeners.set(type, set);
+        },
+        removeEventListener: (type: string, listener: (event: unknown) => void) => {
+          listeners.get(type)?.delete(listener);
+        },
+      };
+      const emit = (type: string, event: unknown = {}) => {
+        for (const listener of [...(listeners.get(type) ?? [])]) listener(event);
+      };
+      return { socket, sent, emit };
+    };
+    const sockets: Array<ReturnType<typeof makeFakeSocket>> = [];
+    const onLiveChange = vi.fn();
+    const enableProgressiveFallback = vi.fn();
+    const enqueued: number[] = [];
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const finalize = vi.fn(async () => ({ text: 'full 20s HTTP transcript', cleanup: 'success' as const }));
+
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => new VoiceRealtimeSession({
+        ...options,
+        openSocket: async () => {
+          const fake = makeFakeSocket();
+          sockets.push(fake);
+          return { socket: fake.socket as unknown as AvibeWebSocket, capabilities: [] };
+        },
+      }),
+      createQueue: () => ({
+        enqueue: async (segment) => { enqueued.push(segment.sequence); },
+      }),
+      createPipeline: (pipelineOptions) => {
+        pipeline = pipelineOptions;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          enableProgressiveFallback,
+          finish: () => {
+            pipeline.onSegment(new Blob(['seg-0'], { type: 'audio/wav' }), { durationMs: 15_000, final: false });
+            pipeline.onSegment(new Blob(['seg-1'], { type: 'audio/wav' }), { durationMs: 5_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 2 });
+          },
+        };
+      },
+      finalize,
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    // Socket #1 opens and becomes ready, streams 11 s (110 x 100 ms frames), then drops.
+    sockets[0]!.socket.readyState = WebSocket.OPEN;
+    sockets[0]!.emit('open');
+    await vi.waitFor(() => expect(sockets[0]!.sent.some((raw) => raw.includes('"type":"start"'))).toBe(true));
+    sockets[0]!.emit('message', { data: JSON.stringify({ type: 'ready', protocol: VOICE_REALTIME_PROTOCOL }) });
+    await Promise.resolve();
+    for (let i = 0; i < 110; i += 1) {
+      pipeline.onPcm?.(new Int16Array(1_600).fill(500));
+    }
+    sockets[0]!.socket.readyState = WebSocket.CLOSED;
+    sockets[0]!.emit('close');
+
+    // Socket #2 is created and still connecting; 110 replayed frames are already buffered in it.
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    expect(onLiveChange).not.toHaveBeenCalled();
+
+    // 18 more live frames fill the 128-frame pre-start buffer; frame 129 makes sendPcm return false.
+    for (let i = 0; i < 18; i += 1) {
+      pipeline.onPcm?.(new Int16Array(1_600).fill(500));
+    }
+    expect(onLiveChange).not.toHaveBeenCalled();
+    pipeline.onPcm?.(new Int16Array(1_600).fill(500));
+
+    // Overflow aborts socket #2 immediately and hands the entire recording to progressive HTTP.
+    expect(onLiveChange).toHaveBeenCalledExactlyOnceWith(false);
+    expect(enableProgressiveFallback).toHaveBeenCalledOnce();
+    expect(sockets[1]!.socket.close).toHaveBeenCalled();
+
+    // Even if socket #2 later tried to open, dictation must finalize over HTTP with zero word loss.
+    sockets[1]!.socket.readyState = WebSocket.OPEN;
+    sockets[1]!.emit('open');
+    dictation.finish();
+    await expect(dictation.done).resolves.toBe('full 20s HTTP transcript');
+    expect(finalize).toHaveBeenCalledOnce();
+    expect(enqueued).toEqual([0]);
+    expect(dictation.metrics().realtime).toBe(false);
+  });
+
+  it('bounds a hanging realtime connection without retrying a handshake timeout', async () => {
+    setLocalSnapshotPrincipal(null);
+    noteVoiceStatus({ available: true, consent: 'granted' });
+
+    // 1. Handshake timeout (`realtime_timeout`) falls back immediately without a second 8 s attempt.
+    const onLiveChange1 = vi.fn();
+    const enableProgressiveFallback1 = vi.fn();
+    const sessions1: VoiceRealtimeOptions[] = [];
+    const d1 = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange: onLiveChange1 }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        sessions1.push(options);
+        return { start: async () => undefined, sendPcm: vi.fn(() => true), finish: vi.fn(), abort: vi.fn() };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: () => ({ start: async () => true, abort: vi.fn(), finish: vi.fn(), enableProgressiveFallback: enableProgressiveFallback1 }),
+    });
+    testDictations.add(d1);
+    await d1.start();
+    sessions1[0]!.onError?.(new Error('realtime_timeout'));
+    expect(sessions1).toHaveLength(1);
+    expect(onLiveChange1).toHaveBeenCalledExactlyOnceWith(false);
+    expect(enableProgressiveFallback1).toHaveBeenCalledOnce();
+
+    // 2. Continuous speech while still connecting crosses the 8 s connect speech cap and falls back.
+    const onLiveChange2 = vi.fn();
+    const enableProgressiveFallback2 = vi.fn();
+    const realtimeAbort2 = vi.fn();
+    let pipeline2!: VoiceRecordingPipelineOptions;
+    const d2 = new ShowPageVoiceDictation({ before: '', after: '', onLiveChange: onLiveChange2 }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: () => ({
+        start: () => new Promise(() => undefined),
+        sendPcm: vi.fn(() => true),
+        finish: vi.fn(),
+        abort: realtimeAbort2,
+      }),
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (pipelineOptions) => {
+        pipeline2 = pipelineOptions;
+        return { start: async () => true, abort: vi.fn(), finish: vi.fn(), enableProgressiveFallback: enableProgressiveFallback2 };
+      },
+    });
+    testDictations.add(d2);
+    await d2.start();
+    speak(pipeline2, 7_500);
+    expect(onLiveChange2).not.toHaveBeenCalled();
+    speak(pipeline2, 600);
+    expect(onLiveChange2).toHaveBeenCalledExactlyOnceWith(false);
+    expect(realtimeAbort2).toHaveBeenCalledOnce();
+    expect(enableProgressiveFallback2).toHaveBeenCalledOnce();
   });
 });
 
@@ -421,5 +803,425 @@ describe('native App Lock discards only unfinished dictation', () => {
       take.pipeline().onStopped('finish', { pendingSegmentCount: 1 });
       await vi.waitFor(async () => expect(await readVoiceTakes()).toEqual([]));
     } finally { Reflect.deleteProperty(window, '__AVIBE_VOICE_LOCK__'); }
+  });
+});
+
+describe('ShowPageVoiceDictation finish HTTP hedging and handshake metrics', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('never starts HTTP hedging when realtime finishes before 4 s and preserves handshake timings', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    let resolveRealtime!: (result: { text: string; cleanup: 'success' }) => void;
+    const finalize = vi.fn(async () => ({ text: 'http words', cleanup: 'success' as const }));
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      keep: { target: 'ses_a', intent: 'send' },
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: () => ({
+        start: async () => undefined,
+        sendPcm: () => true,
+        finish: () => new Promise((resolve) => { resolveRealtime = resolve; }),
+        abort: vi.fn(),
+        timings: () => ({ tokenMs: 12, wsOpenMs: 280, readyMs: 190 }),
+      }),
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['seg0']), { durationMs: 4000, final: false });
+            pipeline.onSegment(new Blob(['seg1']), { durationMs: 1000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 2 });
+          },
+        };
+      },
+      finalize,
+      newDictationId: () => 'hedge-fast',
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    pipeline.onLevel(0.2);
+    dictation.finish();
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(finalize).not.toHaveBeenCalled();
+    resolveRealtime({ text: 'fast live text', cleanup: 'success' });
+    await expect(dictation.done).resolves.toBe('fast live text');
+    expect(finalize).not.toHaveBeenCalled();
+    expect(dictation.metrics()).toMatchObject({
+      realtime: true,
+      tokenMs: 12,
+      wsOpenMs: 280,
+      readyMs: 190,
+    });
+    expect(dictation.metrics().realtimeHedged).toBeUndefined();
+    expect(dictation.metrics().realtimeError).toBeUndefined();
+  });
+
+  it('hedges over HTTP after 4 s when realtime finish hangs, aborts the hung socket, and returns complete HTTP text', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    let resolveHttp!: (result: { text: string; cleanup: 'success' }) => void;
+    let hedgeSignal: AbortSignal | undefined;
+    const finalize = vi.fn((_segments, _input, deps) => {
+      hedgeSignal = deps?.signal;
+      return new Promise<{ text: string; cleanup: 'success' }>((resolve) => { resolveHttp = resolve; });
+    });
+    const take = harness({
+      realtimeFinish: () => new Promise(() => undefined),
+      finalize,
+    });
+    await take.dictation.start();
+    take.pipeline().onLevel(0.2);
+    take.dictation.finish();
+    await vi.advanceTimersByTimeAsync(VOICE_REALTIME_FINISH_HEDGE_MS - 1);
+    expect(finalize).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finalize).toHaveBeenCalledTimes(1);
+    expect(hedgeSignal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_500);
+    resolveHttp({ text: 'complete http rescue', cleanup: 'success' });
+    await expect(take.dictation.done).resolves.toBe('complete http rescue');
+    expect(take.realtimeAbort).toHaveBeenCalled();
+    expect(take.dictation.metrics()).toMatchObject({
+      realtime: false,
+      realtimeHedged: true,
+      realtimeError: 'finish_hedged',
+    });
+    expect(take.dictation.metrics().stopToFinalMs).toBeGreaterThanOrEqual(VOICE_REALTIME_FINISH_HEDGE_MS + 1_500);
+  });
+
+  it('cancels a multi-segment HTTP hedge immediately when slow realtime answers at 6 s and never returns a partial set', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    let resolveRealtime!: (result: { text: string; cleanup: 'success' }) => void;
+    let hedgeSignal: AbortSignal | undefined;
+    let receivedSegmentCount = 0;
+    const finalize = vi.fn((segments, _input, deps) => {
+      receivedSegmentCount = segments.length;
+      hedgeSignal = deps?.signal;
+      return new Promise<{ text: string; cleanup: 'success' }>((_resolve, reject) => {
+        deps?.signal?.addEventListener('abort', () => reject(new VoiceTranscriptionError('cancelled')), { once: true });
+      });
+    });
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      keep: { target: 'ses_a', intent: 'send' },
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: () => ({
+        start: async () => undefined,
+        sendPcm: () => true,
+        finish: () => new Promise((resolve) => { resolveRealtime = resolve; }),
+        abort: vi.fn(),
+      }),
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['seg0']), { durationMs: 15_000, final: false });
+            pipeline.onSegment(new Blob(['seg1']), { durationMs: 15_000, final: false });
+            pipeline.onSegment(new Blob(['seg2']), { durationMs: 10_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 3 });
+          },
+        };
+      },
+      finalize,
+      newDictationId: () => 'hedge-slow-rt',
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    pipeline.onLevel(0.2);
+    dictation.finish();
+    await vi.advanceTimersByTimeAsync(VOICE_REALTIME_FINISH_HEDGE_MS);
+    expect(finalize).toHaveBeenCalledTimes(1);
+    expect(receivedSegmentCount).toBe(3);
+    expect(hedgeSignal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    resolveRealtime({ text: 'complete slow live answer', cleanup: 'success' });
+    await expect(dictation.done).resolves.toBe('complete slow live answer');
+    expect(hedgeSignal?.aborted).toBe(true);
+    expect(dictation.metrics()).toMatchObject({
+      realtime: true,
+      realtimeHedged: true,
+    });
+    expect(dictation.metrics().realtimeError).toBeUndefined();
+  });
+
+  it('yields to the full HTTP upload if realtime had a mid-take reconnect and then stalls past 4 s on finish', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    let created = 0;
+    let firstOptions!: VoiceRealtimeOptions;
+    const secondAbort = vi.fn();
+    let resolveSecondFinish!: (result: { text: string; cleanup: 'success' }) => void;
+    let resolveHttp!: (result: { text: string; cleanup: 'success' }) => void;
+    const finalize = vi.fn(() => new Promise<{ text: string; cleanup: 'success' }>((resolve) => {
+      resolveHttp = resolve;
+    }));
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      keep: { target: 'ses_a', intent: 'send' },
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        created += 1;
+        if (created === 1) {
+          firstOptions = options;
+          return {
+            start: async () => undefined,
+            sendPcm: () => true,
+            finish: async () => ({ text: 'unused', cleanup: 'success' as const }),
+            abort: vi.fn(),
+          };
+        }
+        return {
+          start: async () => undefined,
+          sendPcm: () => true,
+          finish: () => new Promise((resolve) => { resolveSecondFinish = resolve; }),
+          abort: secondAbort,
+        };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['full-audio']), { durationMs: 6_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 1 });
+          },
+        };
+      },
+      finalize,
+      newDictationId: () => 'hedge-after-reconnect',
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    pipeline.onPcm(new Int16Array([1000, -1000]));
+    pipeline.onLevel(0.2);
+    firstOptions.onError?.(new Error('realtime_closed'));
+    expect(created).toBe(2);
+    dictation.finish();
+    await vi.advanceTimersByTimeAsync(VOICE_REALTIME_FINISH_HEDGE_MS);
+    expect(finalize).toHaveBeenCalledTimes(1);
+    expect(secondAbort).toHaveBeenCalled();
+    // Even if the aborted reconnected realtime resolves later, the full HTTP upload wins.
+    resolveSecondFinish({ text: 'late reconnected partial', cleanup: 'success' });
+    await vi.advanceTimersByTimeAsync(500);
+    resolveHttp({ text: 'complete upload after reconnect', cleanup: 'success' });
+    await expect(dictation.done).resolves.toBe('complete upload after reconnect');
+    expect(dictation.metrics()).toMatchObject({ realtime: false, realtimeHedged: true });
+  });
+
+  it('stops both realtime and HTTP hedge on cancel/setAside before or after 4 s, and keeps shelve/unshelve clean', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    // Cancel before 4 s: hedge timer is cleared and never sends HTTP.
+    const earlyFinalize = vi.fn(async () => ({ text: 'never', cleanup: 'success' as const }));
+    const early = harness({ realtimeFinish: () => new Promise(() => undefined), finalize: earlyFinalize });
+    await early.dictation.start();
+    early.pipeline().onLevel(0.2);
+    early.dictation.finish();
+    await vi.advanceTimersByTimeAsync(2_000);
+    early.dictation.abort();
+    await expect(early.dictation.done).rejects.toMatchObject({ code: 'cancelled' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(earlyFinalize).not.toHaveBeenCalled();
+    expect(early.realtimeAbort).toHaveBeenCalled();
+
+    // Cancel after 4 s during active race: aborts BOTH realtime and HTTP hedge signal.
+    let activeHedgeSignal: AbortSignal | undefined;
+    const lateFinalize = vi.fn((_segments, _input, deps) => {
+      activeHedgeSignal = deps?.signal;
+      return new Promise<{ text: string; cleanup: 'success' }>((_resolve, reject) => {
+        deps?.signal?.addEventListener('abort', () => reject(new VoiceTranscriptionError('cancelled')), { once: true });
+      });
+    });
+    const late = harness({ realtimeFinish: () => new Promise(() => undefined), finalize: lateFinalize });
+    await late.dictation.start();
+    late.pipeline().onLevel(0.2);
+    late.dictation.finish();
+    await vi.advanceTimersByTimeAsync(VOICE_REALTIME_FINISH_HEDGE_MS + 1_000);
+    expect(lateFinalize).toHaveBeenCalledTimes(1);
+    expect(activeHedgeSignal?.aborted).toBe(false);
+    late.dictation.abort();
+    await expect(late.dictation.done).rejects.toMatchObject({ code: 'cancelled' });
+    expect(activeHedgeSignal?.aborted).toBe(true);
+    expect(late.realtimeAbort).toHaveBeenCalled();
+
+    // Shelve (Cancel with Undo) sends nothing while shelved, then unshelve runs clean HTTP.
+    const shelveFinalize = vi.fn(async () => ({ text: 'restored after undo', cleanup: 'success' as const }));
+    const shelved = harness({ realtimeFinish: () => new Promise(() => undefined), finalize: shelveFinalize });
+    await shelved.dictation.start();
+    shelved.pipeline().onLevel(0.2);
+    shelved.dictation.shelve();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(shelveFinalize).not.toHaveBeenCalled();
+    expect(shelved.dictation.unshelve()).toBe(true);
+    await expect(shelved.dictation.done).resolves.toBe('restored after undo');
+    expect(shelveFinalize).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the take once in pending voice items when both realtime and HTTP hedge fail, preserving succeeded segment receipts', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    let rejectRealtime!: (error: unknown) => void;
+    let rejectHttp!: (error: unknown) => void;
+    const retryQueueEnqueued: number[] = [];
+    let retrySegmentsSeen: string[] = [];
+    let calls = 0;
+    const finalize = vi.fn((segments) => {
+      calls += 1;
+      if (calls === 1) {
+        segments[0].receipt = 'rcpt-seg0';
+        return new Promise<{ text: string; cleanup: 'success' }>((_resolve, reject) => {
+          rejectHttp = reject;
+        });
+      }
+      retrySegmentsSeen = segments.filter((s: { final?: boolean }) => !s.final).map((s: { receipt?: string }) => s.receipt ?? '');
+      return Promise.resolve({ text: 'retried cleanly', cleanup: 'success' as const });
+    });
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      keep: { target: 'ses_a', intent: 'send' },
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: () => ({
+        start: async () => undefined,
+        sendPcm: () => true,
+        finish: () => new Promise((_resolve, reject) => { rejectRealtime = reject; }),
+        abort: vi.fn(),
+      }),
+      createQueue: () => ({
+        enqueue: async (segment) => {
+          retryQueueEnqueued.push(segment.sequence);
+        },
+      }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['seg0']), { durationMs: 15_000, final: false });
+            pipeline.onSegment(new Blob(['seg1']), { durationMs: 5_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 2 });
+          },
+        };
+      },
+      finalize,
+      newDictationId: () => 'hedge-both-fail',
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    pipeline.onLevel(0.2);
+    dictation.finish();
+    await vi.advanceTimersByTimeAsync(VOICE_REALTIME_FINISH_HEDGE_MS);
+    expect(finalize).toHaveBeenCalledTimes(1);
+    rejectRealtime(new Error('realtime_timeout'));
+    await Promise.resolve();
+    rejectHttp(new VoiceTranscriptionError('unavailable'));
+    await expect(dictation.done).rejects.toMatchObject({ code: 'unavailable' });
+    vi.useRealTimers();
+    await vi.waitFor(async () => {
+      const kept = await readVoiceTakes();
+      expect(kept).toHaveLength(1);
+      expect(kept[0].id).toBe('hedge-both-fail');
+    });
+    await expect(dictation.retry({ before: '', after: '' })).resolves.toBe('retried cleanly');
+    expect(retrySegmentsSeen).toEqual(['rcpt-seg0']);
+    expect(retryQueueEnqueued).toEqual([]);
+  });
+
+  it('suppresses the legacy upload queue when realtime errors after the HTTP hedge has started', async () => {
+    vi.useFakeTimers();
+    setLocalSnapshotPrincipal('local');
+    noteVoiceStatus({ consent: 'granted' });
+    const legacyEnqueued: number[] = [];
+    let realtimeOptions!: VoiceRealtimeOptions;
+    let rejectRealtime!: (error: unknown) => void;
+    let resolveHttp!: (result: { text: string; cleanup: 'success' }) => void;
+    const finalize = vi.fn(() => new Promise<{ text: string; cleanup: 'success' }>((resolve) => {
+      resolveHttp = resolve;
+    }));
+    let pipeline!: VoiceRecordingPipelineOptions;
+    const dictation = new ShowPageVoiceDictation({
+      before: '',
+      after: '',
+      keep: { target: 'ses_a', intent: 'send' },
+    }, {
+      getUserMedia: async () => ({ getTracks: () => [{ stop: vi.fn() }] }) as unknown as MediaStream,
+      createRealtime: (options) => {
+        realtimeOptions = options;
+        return {
+          start: async () => undefined,
+          sendPcm: () => true,
+          finish: () => new Promise((_resolve, reject) => { rejectRealtime = reject; }),
+          abort: vi.fn(),
+        };
+      },
+      createQueue: () => ({
+        enqueue: async (segment) => {
+          legacyEnqueued.push(segment.sequence);
+        },
+      }),
+      createPipeline: (options) => {
+        pipeline = options;
+        return {
+          start: async () => true,
+          abort: vi.fn(),
+          finish: () => {
+            pipeline.onSegment(new Blob(['seg0']), { durationMs: 15_000, final: false });
+            pipeline.onSegment(new Blob(['seg1']), { durationMs: 5_000, final: true });
+            pipeline.onStopped('finish', { pendingSegmentCount: 2 });
+          },
+        };
+      },
+      finalize,
+      newDictationId: () => 'hedge-no-dup-queue',
+    });
+    testDictations.add(dictation);
+    await dictation.start();
+    pipeline.onLevel(0.2);
+    dictation.finish();
+    await vi.advanceTimersByTimeAsync(VOICE_REALTIME_FINISH_HEDGE_MS);
+    expect(finalize).toHaveBeenCalledTimes(1);
+    // Simulate realtime socket failing during the active hedge race.
+    realtimeOptions.onError?.(new Error('realtime_closed'));
+    rejectRealtime(new Error('realtime_closed'));
+    await Promise.resolve();
+    expect(legacyEnqueued).toEqual([]);
+    resolveHttp({ text: 'single http transcription', cleanup: 'success' });
+    await expect(dictation.done).resolves.toBe('single http transcription');
+    expect(legacyEnqueued).toEqual([]);
+    expect(dictation.metrics()).toMatchObject({
+      realtime: false,
+      realtimeHedged: true,
+      realtimeError: 'realtime_closed',
+    });
   });
 });

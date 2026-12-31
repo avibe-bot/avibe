@@ -229,16 +229,15 @@ fn the_choice_is_per_account_and_instance_and_ends_or_starts_only_that_session()
 }
 
 #[test]
-fn where_a_route_is_given_only_at_creation_a_first_open_only_asks() {
+fn a_windows_view_that_could_not_take_a_route_can_still_scout() {
     let now = Instant::now();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("direct-paths.json");
     let mut wiring = Wiring::new(Routing::AtCreation, false, Choices::load(path.clone()));
 
     assert!(wiring.routes_at_creation() && !live().routes_at_creation());
-    // Never answered before: the instance view is created without a route.
-    assert!(!wiring.starts_at_creation(&target(ONE)));
-    // Once it is shown, a session only asks whether the instance answers.
+    // If route preparation failed, the instance view is created without a
+    // route. Once shown, a session can still ask whether it answers.
     let published = shown(ONE, "main-runtime-1");
     assert_eq!(
         wiring.reconcile(Some(&published), |_| true, now),
@@ -251,7 +250,6 @@ fn where_a_route_is_given_only_at_creation_a_first_open_only_asks() {
     assert_eq!(wiring.window_created(scout, "show-1"), []);
     assert_eq!(wiring.reconcile(Some(&published), |_| true, now), []);
     assert_eq!(wiring.probed(scout, false), []);
-    assert!(!wiring.starts_at_creation(&target(ONE)));
     // The first answer is remembered, and the scout ends.
     assert_eq!(wiring.probed(scout, true), [retire(scout, &[])]);
     assert!(!wiring.busy());
@@ -269,10 +267,10 @@ fn where_a_route_is_given_only_at_creation_a_first_open_only_asks() {
     // account and instance is created with a route.
     let mut wiring = Wiring::new(Routing::AtCreation, false, Choices::load(path.clone()));
     assert!(wiring.starts_at_creation(&target(ONE)));
-    assert!(!wiring.starts_at_creation(&target(TWO)));
+    assert!(wiring.starts_at_creation(&target(TWO)));
     let mut other_account = target(ONE);
     other_account.account = "account-2".to_owned();
-    assert!(!wiring.starts_at_creation(&other_account));
+    assert!(wiring.starts_at_creation(&other_account));
 
     let session = wiring.open(target(ONE), material(4300), None, now);
     // Its window does not exist yet: nothing is asked through it.
@@ -390,9 +388,9 @@ fn system_proxy_settings_that_rule_the_route_out_mean_no_session_and_no_route() 
     let mut choices = Choices::unsaved();
     choices.remember(ACCOUNT, ONE);
     let mut wiring = Wiring::new(Routing::AtCreation, false, choices);
-    assert!(wiring.starts_at_creation(&target(ONE)));
     wiring.system_proxy(true);
-    assert!(!wiring.starts_at_creation(&target(ONE)));
+    // Preflight eligibility does not reuse the published host's proxy result.
+    assert!(wiring.starts_at_creation(&target(ONE)));
     assert_eq!(wiring.reconcile(Some(&shown(TWO, "main-runtime-1")), |_| true, now), []);
     wiring.system_proxy(false);
     assert_eq!(
@@ -1176,22 +1174,16 @@ fn a_view_is_routed_before_its_first_load_whether_or_not_its_instance_has_answer
         wiring.choose(ACCOUNT, ONE, Mode::Tunnel),
         [retire(session, &["main-runtime-2", "show-1", "show-2"])]
     );
-    // "Cloudflare tunnel only", a configured proxy, system proxy settings
-    // that rule the route out, and a system that cannot route: no client
-    // before the view, as none after.
+    // Tunnel-only, a configured proxy, and unsupported platforms do not
+    // start a client before opening the view.
     assert!(!wiring.starts_at_creation(&target(ONE)));
     wiring.choose(ACCOUNT, ONE, Mode::Automatic);
     assert!(wiring.starts_at_creation(&target(ONE)));
-    wiring.system_proxy(true);
-    assert!(!wiring.starts_at_creation(&target(ONE)));
     for (routing, proxy_configured) in [(Routing::Live, true), (Routing::Unsupported, false)] {
         let mut choices = Choices::unsaved();
         choices.remember(ACCOUNT, ONE);
         assert!(!Wiring::new(routing, proxy_configured, choices).starts_at_creation(&target(ONE)));
     }
-    // Where a route is given only at creation, a first open still only
-    // asks: nothing here changes that.
-    assert!(!Wiring::new(Routing::AtCreation, false, Choices::unsaved()).starts_at_creation(&target(ONE)));
 }
 
 /// A view that was made without a route all the same (no client could be
@@ -1294,4 +1286,35 @@ fn a_view_that_is_never_shown_ends_its_early_session_and_takes_its_route_off() {
         wiring.reconcile(None, |_| true, now + Duration::from_secs(60)),
         [retire(session, &["main-runtime-1"])]
     );
+}
+
+#[test]
+fn a_verified_windows_first_visit_registers_before_publication_and_retires_on_invalidation() {
+    use avibe_runtime_host::instance_client::transport::Epoch;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    let now = Instant::now();
+    let mut wiring = Wiring::new(Routing::AtCreation, false, Choices::unsaved());
+    assert!(wiring.starts_at_creation(&target(ONE)));
+    let generation = Arc::new(AtomicU64::new(1));
+    let session = wiring.preflight(target(ONE), material(4300), Epoch::new(generation.clone(), 1), now);
+    assert_eq!(
+        wiring.window_created(session, "candidate"),
+        [Effect::Answer {
+            session,
+            window: "candidate".into()
+        }]
+    );
+    assert!(wiring.routes(session, "candidate"));
+    assert_eq!(wiring.asks_through(session), None);
+    assert_eq!(wiring.shared(ACCOUNT, ONE), None);
+
+    // The active generation is checked even before the native detach runs.
+    generation.store(2, Ordering::SeqCst);
+    assert!(!wiring.routes(session, "candidate"));
+    assert_eq!(wiring.probed(session, true), []);
+    assert_eq!(wiring.cancel_stale_preflights(), [retire(session, &["candidate"])]);
+    assert!(!wiring.busy());
 }

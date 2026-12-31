@@ -285,6 +285,50 @@ async def test_refusal_recovery_survives_a_cold_same_turn_resume(engine, session
         assert "my question" not in repr(context_view(rows).messages)
 
 
+@pytest.mark.parametrize("tool", [False, True])
+async def test_cold_resume_of_signed_refusal_needs_no_new_input(engine, session, tmp_path, tool):
+    """The old persisted recovery decision alone must suffice; do not rerun a terminal Turn."""
+    from core.agent_core.ai.anthropic import AnthropicAdapter
+    from core.agent_core.ai.provider import Done, ProviderError
+    from tests.agent_core.ai.test_hosted_pause_turn import _response, _text
+    from tests.agent_core.fakes import input_row
+
+    def agent(provider):
+        return Agent(session_id=session, models=FakeModelRouter(provider), tools=(FakeTool(),), hooks=(),
+                     store=SQLiteTranscriptStore(engine), jobs=FakeJobHost(), cwd=str(tmp_path))
+
+    question = input_row(_input(engine, session, "original"), "original")
+    refused = [Done(replace(assistant("", stop_reason="refusal"), content=(ThinkingBlock("", "signed"),)))]
+    prefix = [[Done(assistant("", calls=[ToolCallBlock("a", "echo")]))]] if tool else []
+    old = ScriptedProvider([*prefix, refused, refused, [ProviderError("server", "shutdown", False)]])
+    before = [e async for e in agent(old).run(question, turn_id="pending")]
+    assert before[-1].reason == "error" and len(old.requests) == len(prefix) + 3
+    assert old.requests[-3].messages == old.requests[-2].messages
+    engine.dispose()
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, text=_response(_text("back"), stop_reason="end_turn", input_tokens=10, output_tokens=1))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        cold = agent(AnthropicAdapter(client))
+        after = [e async for e in cold.resume(question, turn_id="pending")]
+    assert after[-1].reason == "completed"
+    (messages_sent,) = sent
+    assert messages_sent[-1]["role"] == "user" and "left out" in repr(messages_sent[-1])
+    if tool:
+        user, call, result = messages_sent
+        assert "original" in repr(user)
+        assert call["content"][0]["id"] == result["content"][0]["tool_use_id"] == "a"
+        assert "tool result" not in repr(result)
+    else:
+        assert len(messages_sent) == 1 and "original" not in repr(messages_sent)
+    original, *_, refusal, reply = (await SQLiteTranscriptStore(engine).load_for_run(session)).entries
+    assert original.message == question.message and refusal.message.content == (ThinkingBlock("", "signed"),)
+    assert reply.message.content == (text("back"),)
+
+
 async def test_legacy_hosted_omission_preserves_signed_successor_wire(engine, session):
     from core.agent_core.ai.preview import preview_wire_request
     from core.agent_core.ai.provider import ModelEndpoint, ModelRequest
@@ -606,73 +650,48 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     assert client.get(SETTING, **options).status_code == 200
 
 
-async def test_remote_manager_ipc_guard_stays_off_controller_event_loop(engine, session, manager, monkeypatch):
+async def _assert_remote_list_off_loop(monkeypatch, handle, manager, session):
     import asyncio
     import threading
-    import time
 
     import storage.resource_access_service as ras
-    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+    from tests.scenarios.permissions.test_cli_invocation_authority import _snapshot
+
+    caller = {"kind": "remote", "resource_user_context": _snapshot("member")}
+    loop = asyncio.get_running_loop()
+    controller_thread = threading.get_ident()
+    real_state = ras._configured_resource_state
+    entered = threading.Event()
+
+    def checked_state(*args, **kwargs):
+        if threading.get_ident() == controller_thread:
+            pytest.fail("credential lookup ran on the controller loop")
+        # The lookup cannot finish until the controller runs its callback. This
+        # also catches a controller that synchronously waits for a worker.
+        release = threading.Event()
+        loop.call_soon_threadsafe(release.set)
+        if not release.wait(timeout=10):
+            pytest.fail("controller loop did not run during credential lookup")
+        entered.set()
+        return real_state(*args, **kwargs)
+
+    monkeypatch.setattr(ras, "_configured_resource_state", checked_state)
+    result = await handle(
+        manager,
+        {"caller": caller, "session_id": session, "action": "list", "payload": {}, "language": "en"},
+    )
+    assert entered.is_set()
+    assert result["ok"] is True, result
+
+
+async def test_remote_manager_ipc_guard_stays_off_controller_event_loop(engine, session, manager, monkeypatch):
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance
 
     _pair_instance()
     with engine.begin() as conn:
         store.set_enabled(conn, True)
     _save(engine, session)
-
-    real_state = ras._configured_resource_state
-    lookup_lock = threading.Lock()
-    held = threading.Event()
-    entered = threading.Event()
-
-    def hold_credential_lookup():
-        with lookup_lock:
-            held.set()
-            time.sleep(2.0)
-
-    def slow_state(*args, **kwargs):
-        entered.set()
-        with lookup_lock:
-            return real_state(*args, **kwargs)
-
-    monkeypatch.setattr(ras, "_configured_resource_state", slow_state)
-
-    holder = threading.Thread(target=hold_credential_lookup, daemon=True)
-    holder.start()
-    assert held.wait(timeout=2.0)
-
-    max_gap = 0.0
-    ticks = 0
-    started = asyncio.Event()
-    stop = asyncio.Event()
-
-    async def measure_loop_standstill():
-        nonlocal max_gap, ticks
-        last = time.monotonic()
-        started.set()
-        while not stop.is_set():
-            await asyncio.sleep(0.02)
-            now = time.monotonic()
-            max_gap = max(max_gap, now - last)
-            ticks += 1
-            last = now
-
-    caller = {"kind": "remote", "resource_user_context": _snapshot("member")}
-    ticker = asyncio.create_task(measure_loop_standstill())
-    await started.wait()
-    try:
-        result = await service.handle(
-            manager,
-            {"session_id": session, "action": "list", "payload": {}, "language": "en", "caller": caller},
-        )
-    finally:
-        stop.set()
-        await ticker
-        holder.join(timeout=5.0)
-
-    assert entered.is_set()
-    assert result["ok"] is True, result
-    assert max_gap < 0.25, f"controller event loop stalled for {max_gap:.3f}s during credential lookup (ticks={ticks})"
-    assert ticks >= 20, f"expected event loop to keep ticking during 2s lookup, saw {ticks} ticks"
+    await _assert_remote_list_off_loop(monkeypatch, service.handle, manager, session)
 
 
 async def test_what_a_return_to_a_save_point_left_behind_does_not_count(engine, session, manager):

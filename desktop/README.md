@@ -431,6 +431,16 @@ rg 'vault_desktop_passkey_handoff ' ~/.avibe/logs/vibe_ui.log
 The event contains three enum fields (`operation`, `stage`, `code`), with
 unknown codes recorded as `other`. It carries no user data.
 
+Native Desktop requests to `https://avibe.bot` and HTTPS subdomains use the
+system's explicit HTTPS proxy on macOS and Windows, honoring bypass rules.
+Other destinations, including loopback, use direct connections. The proxy
+receives only the CONNECT authority before Desktop validates the site's TLS
+certificate. If the proxy TCP connection fails within the three-second dial
+budget, Desktop tries the site directly. Once connected, a failed tunnel,
+TLS handshake or request ends the attempt. When the resolver cannot select an
+explicit HTTPS proxy, including automatic proxy scripts or unsupported settings,
+Desktop uses the original direct route.
+
 Desktop account sign-in requests a credential from native
 AuthenticationServices for `webcredentials:avibe.bot`. Protected Vault uses
 WebAuthn in its WKWebView sandbox for `webcredentials:sandbox.avibe.bot` and
@@ -1073,11 +1083,18 @@ Desktop reports the native snapshot as unavailable while preserving any readable
 decision log. No Full Disk Access or additional system permission is required.
 
 The same shell-owned connection keeps the app icon badge (the macOS Dock and
-supported Linux docks) equal to the Runtime's Avibe inbox `unread_total`. Each
-connect and each SSE frame, heartbeats included, schedules one
-`GET /api/inbox?platform=avibe&limit=1`; reads are coalesced to at most one per
-second, and a failed read keeps the current badge until the next frame. The
-badge is state, not an interruption, so neither the Notifications toggle nor
+supported Linux docks) equal to the Runtime's Avibe inbox `unread_total`.
+Connections and unread-relevant SSE events (`inbox.unread.changed`,
+`inbox.session.updated`, `notifications.preferences.updated`, `bots.changed`,
+`mail.updated`, `mail.friends.updated`, `authorization.changed`,
+`workbench.events.bridge.status` reconnects, and non-`agent_activity`
+`session.activity`) schedule a
+`GET /api/inbox?platform=avibe&limit=1&counts_only=1` read coalesced to at most
+one per second; all other SSE frames (heartbeats, background run updates,
+streaming activity, or unknown future event types) coalesce into a slower
+30-second fallback read so the badge still self-heals without polling every
+second during agent churn, and a failed read keeps the current badge until the
+next refresh. The badge is state, not an interruption, so neither the Notifications toggle nor
 window focus gates it. Zero clears it, and so does giving up the connection
 (stopping, quitting, or losing the Runtime). The badge works without the WebView
 because WebKit suspends page timers while the window is in the background. That

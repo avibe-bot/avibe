@@ -38,6 +38,8 @@ export interface UseLettersResourceOptions<
   read: (signal?: AbortSignal) => Promise<TSnapshot>;
   event: 'mailboxes' | 'friends';
   shouldRefetchOnRefusal?: (refusal: TRefusal) => boolean;
+  /** Caller-side opt-out (e.g. skip fetching outside partner chats). Defaults to true. */
+  enabled?: boolean;
 }
 
 interface ReadTicket {
@@ -125,13 +127,14 @@ export function useMountedRef(): React.RefObject<boolean> {
 export function useLettersResource<
   TSnapshot extends LettersAvailabilityShape,
   TRefusal extends { error: string },
->({ read, event, shouldRefetchOnRefusal }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
+>({ read, event, shouldRefetchOnRefusal, enabled: callerEnabled = true }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
   const api = useContext(ApiContext);
   const { letters, capabilities } = useInstanceAuthorization();
   const routeSurfaceActive = useRouteSurfaceActive();
-  const lettersEnabled = letters === true && capabilities.is_instance_owner === true;
+  const lettersEnabled = callerEnabled && letters === true && capabilities.is_instance_owner === true;
 
   const [rawSnapshot, setRawSnapshot] = useState<TSnapshot | null>(null);
+  const [rawSnapshotVersion, setRawSnapshotVersion] = useState(0);
   const [rawLoadError, setRawLoadError] = useState(false);
   const [rawRefreshError, setRawRefreshError] = useState(false);
   const [rawForbidden, setRawForbidden] = useState(false);
@@ -148,6 +151,8 @@ export function useLettersResource<
   const routeSurfaceActiveRef = useLatestRef(routeSurfaceActive);
   const mountedRef = useMountedRef();
   const snapshotRef = useRef<TSnapshot | null>(null);
+  const snapshotVersionRef = useRef(0);
+  const freshReadRef = useRef<{ since: number } | null>(null);
   const lifecycleRef = useRef(0);
   const generationRef = useRef(0);
   const failedRetriesRef = useRef(0);
@@ -213,6 +218,8 @@ export function useLettersResource<
         return;
       }
       failedRetriesRef.current = 0;
+      snapshotVersionRef.current += 1;
+      setRawSnapshotVersion(snapshotVersionRef.current);
       setRawSnapshot(next);
       setRawLoadError(false);
       setRawRefreshError(false);
@@ -260,6 +267,19 @@ export function useLettersResource<
     return runRead();
   }, [lettersEnabledRef, routeSurfaceActiveRef, runRead]);
 
+  // Coalesced refresh for callers that appeared after `seenVersion`: one shared read
+  // serves every waiting caller until an authoritative answer arrives or fails.
+  const requestFreshAfter = useCallback((seenVersion: number): void => {
+    if (!lettersEnabledRef.current) return;
+    if (snapshotVersionRef.current > seenVersion) return;
+    if (freshReadRef.current && freshReadRef.current.since >= seenVersion) return;
+    const entry = { since: seenVersion };
+    freshReadRef.current = entry;
+    void refresh().finally(() => {
+      if (freshReadRef.current === entry) freshReadRef.current = null;
+    });
+  }, [lettersEnabledRef, refresh]);
+
   // Register this hook's immediate `refresh` so own actions update sibling hooks at once.
   useEffect(() => {
     if (!lettersEnabled) return;
@@ -290,6 +310,7 @@ export function useLettersResource<
       lifecycleRef.current += 1;
       generationRef.current += 1;
       failedRetriesRef.current = 0;
+      freshReadRef.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
       inFlightRef.current.clear();
@@ -419,12 +440,14 @@ export function useLettersResource<
     available: enabled && (snapshot?.available ?? true),
     reason: enabled ? reason : null,
     snapshot: enabled ? snapshot : null,
+    snapshotVersion: rawSnapshotVersion,
     loaded: enabled && snapshot !== null,
     loading,
     loadError,
     refreshError,
     pendingMarks: activePendingMarks,
     refresh,
+    requestFreshAfter,
     act,
   };
 }

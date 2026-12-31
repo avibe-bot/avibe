@@ -67,16 +67,38 @@ const session = (id: string, projectId = 'a'): WorkbenchSession => ({
   metadata: {},
 } as WorkbenchSession);
 
+const toTopicRow = (row: WorkbenchSession) => ({
+  ...row,
+  partner: null,
+  sentence: null,
+  sorted_at: row.last_active_at ?? row.created_at,
+  unread: 0,
+  capabilities: { can_chat: true, can_move: true, can_edit: true },
+});
+
 type Page = { sessions: WorkbenchSession[]; next_before_id: string | null };
-type BootstrapParams = { projectIds?: string[]; status?: string; limit?: number; cache?: boolean };
+type OpenRequest = readonly { place: string | null; length: number }[];
 
 /** Stores, as ``reader``, what an earlier visit left: open projects, a painted list, stored pages. */
 async function storeForReader(reader: string, stored: { open?: string[]; list?: string[]; pages?: Record<string, Page> }) {
   setLocalSnapshotPrincipal(reader);
   if (stored.open) await rememberExpandedProjects(stored.open);
-  if (stored.list) await writeLocalSnapshot('projects:bootstrap', 1, { projects: stored.list.map(projectOf) });
-  for (const [projectId, page] of Object.entries(stored.pages ?? {})) {
-    await writeLocalSnapshot(`projects:sessions:${projectId}`, 1, page);
+  if (stored.list) {
+    const pages: Record<string, { rows: ReturnType<typeof toTopicRow>[]; more: boolean; total: number }> = {
+      root: { rows: [], more: false, total: 0 },
+    };
+    for (const [projectId, page] of Object.entries(stored.pages ?? {})) {
+      pages[projectId] = {
+        rows: page.sessions.map(toTopicRow),
+        more: page.next_before_id !== null,
+        total: page.sessions.length + (page.next_before_id ? 1 : 0),
+      };
+    }
+    await writeLocalSnapshot('topics:list', 1, {
+      projects: stored.list.map(projectOf),
+      pages,
+      unreadPlaces: {},
+    });
   }
   setLocalSnapshotPrincipal(null);
 }
@@ -87,38 +109,50 @@ async function storedOpen(reader: string): Promise<string[]> {
   return readExpandedProjects();
 }
 
-const pageOf = (projectId: string) => ({ sessions: [session(`${projectId}-live`, projectId)], next_before_id: null });
+const pageOf = (projectId: string) => ({
+  rows: [toTopicRow(session(`${projectId}-live`, projectId))],
+  total: 1,
+  next: null,
+  unread: 0,
+});
 
-/** A server holding ``listed``. ``hold`` keeps every bootstrap unanswered; ``fail`` refuses them. */
+/** A server holding ``listed``. ``hold`` keeps every list read unanswered; ``fail`` refuses them. */
 function fakeApi(listed: string[], { hold = false, fail = false }: { hold?: boolean; fail?: boolean } = {}) {
   const handlers: WorkbenchEventHandlers[] = [];
-  const bootstraps: (BootstrapParams | undefined)[] = [];
+  const bootstraps: OpenRequest[] = [];
   const server = { listed };
   const held: (() => void)[] = [];
-  const listSessions = vi.fn(async ({ projectId }: { projectId: string }) => pageOf(projectId));
+  const readTopicPage = vi.fn(async ({ place }: { place: string | null }) => pageOf(place ?? 'root'));
   apiRef.current = {
-    getWorkbenchProjectsBootstrap: vi.fn((params?: BootstrapParams) => {
-      bootstraps.push(params);
+    readTopicList: vi.fn((open: OpenRequest) => {
+      bootstraps.push(open);
       const answer = () => {
         const projects = server.listed.map(projectOf);
-        const sessions = Object.fromEntries((params?.projectIds ?? [])
-          .filter((projectId) => server.listed.includes(projectId))
-          .map((projectId) => [projectId, pageOf(projectId)]));
-        return { projects, sessions };
+        const openPages = Object.fromEntries(
+          open
+            .filter((entry) => entry.place !== null && server.listed.includes(entry.place))
+            .map((entry) => [entry.place as string, pageOf(entry.place as string)]),
+        );
+        return {
+          projects,
+          root: { rows: [], total: 0, next: null, unread: 0 },
+          open: openPages,
+          unread_projects: {},
+        };
       };
       if (hold) return new Promise((resolve) => { held.push(() => resolve(answer())); });
       if (fail) return Promise.reject(new Error('offline'));
       return Promise.resolve(answer());
     }),
-    listSessions,
+    readTopicPage,
     connectWorkbenchEvents: (next: WorkbenchEventHandlers) => {
       handlers.push(next);
       return () => undefined;
     },
   };
   return {
-    handlers, bootstraps, listSessions, server,
-    /** Answer the bootstraps held so far, with what the server holds now. */
+    handlers, bootstraps, listSessions: readTopicPage, server,
+    /** Answer the list reads held so far, with what the server holds now. */
     release: async () => {
       await act(async () => { for (const answer of held.splice(0)) answer(); });
       await settle();
@@ -203,7 +237,7 @@ describe('the projects a reader leaves open', () => {
     // No frame draws the list with the project closed, or open without its rows.
     expect(frames.every((frame) => frame.open.join() === 'a' && frame.rows.a?.join() === 's1,s2')).toBe(true);
     // The first live list asks for that project's first page in the same request.
-    expect(api.bootstraps[0]).toMatchObject({ projectIds: ['a'], status: 'active', limit: 8 });
+    expect(api.bootstraps[0]).toContainEqual({ place: 'a', length: 8 });
   });
 
   it('open in the same render as the first live list when none was painted, with the page that list brought', async () => {
@@ -217,7 +251,7 @@ describe('the projects a reader leaves open', () => {
     expect(frames.every((frame) => frame.open.join() === 'b')).toBe(true);
     expect(state.current!.sessionsOf('b').sessions?.map((row) => row.id)).toEqual(['b-live']);
     expect(api.bootstraps).toHaveLength(1);
-    expect(api.bootstraps[0]).toMatchObject({ projectIds: ['b'], status: 'active', limit: 8 });
+    expect(api.bootstraps[0]).toContainEqual({ place: 'b', length: 8 });
     // The page came with the list: no read of its own.
     expect(api.listSessions).not.toHaveBeenCalled();
   });
@@ -229,7 +263,7 @@ describe('the projects a reader leaves open', () => {
     await settle();
 
     expect(state.current!.isExpanded('a')).toBe(true);
-    expect(api.listSessions).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'a' }));
+    expect(api.listSessions).toHaveBeenCalledWith(expect.objectContaining({ place: 'a' }));
     expect(state.current!.sessionsOf('a').loading).toBe(false);
     expect(state.current!.sessionsOf('a').sessions?.map((row) => row.id)).toEqual(['a-live']);
   });

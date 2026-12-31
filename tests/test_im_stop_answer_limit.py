@@ -69,10 +69,8 @@ def _make_command_handler(
     )
     controller = SimpleNamespace(
         session_turns=gate,
-        session_handler=SimpleNamespace(
-            get_base_session_id=lambda _ctx: "telegram_C1",
-            get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-        ),
+        session_handler=SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1"),
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         agent_service=SimpleNamespace(handle_stop=agent_stop or AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: room_backend or backend,
     )
@@ -96,6 +94,7 @@ def _make_message_handler(
 ) -> tuple[MessageHandler, AsyncMock]:
     manager = SimpleNamespace(END_ANSWER_SECONDS=timeout, cancel=cancel_fn) if cancel_fn is not None else None
     controller = SimpleNamespace(
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         session_turns=manager,
         agent_service=SimpleNamespace(handle_stop=agent_stop or AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: backend,
@@ -103,7 +102,7 @@ def _make_message_handler(
     handler = MessageHandler.__new__(MessageHandler)
     handler.controller = controller
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler._get_session_key = Mock(return_value="slack::C1")
     handler._t = lambda key, **kwargs: _T(key, **kwargs)
@@ -543,11 +542,8 @@ async def test_telegram_stop_then_new_on_real_claude_agent_answers_new_with_no_s
         timeout=5.0,
     )
     cmd_handler.controller.session_turns = None
-    cmd_handler.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "wechat_o9",
-        get_working_path=lambda _ctx: "/tmp/work",
-        get_session_info=lambda _ctx: ("wechat_o9", "/tmp/work", key),
-    )
+    cmd_handler.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "wechat_o9")
+    cmd_handler.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp/work")
     cmd_handler._get_im_client = lambda _ctx: bot
 
     new_replied = asyncio.Event()
@@ -635,11 +631,8 @@ async def test_late_claude_failure_on_direct_path_emits_no_second_line():
     )
     handler.controller.session_turns = None
     handler._room_stop_timeout = lambda: 0.05
-    handler.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _c: "wechat_o9",
-        get_working_path=lambda _c: "/tmp/work",
-        get_session_info=lambda _c: ("wechat_o9", "/tmp/work", key),
-    )
+    handler.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _c: "wechat_o9")
+    handler.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp/work")
 
     ok = await asyncio.wait_for(handler.handle_im_stop(_slash_ctx()), timeout=0.25)
     assert ok is False

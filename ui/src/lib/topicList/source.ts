@@ -1,7 +1,7 @@
 import type { WorkbenchEventHandlers, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
 import { errorMessage } from '@/lib/errorMessage';
 
-import { PROJECT_SHARED, TOPIC_LIST_DISABLED, type TopicListApi } from '../apiClient/domains/topicListApi';
+import { PROJECT_SHARED, type TopicListApi } from '../apiClient/domains/topicListApi';
 import { getLocalSnapshotEpoch, getLocalSnapshotPrincipal } from '../localSnapshots';
 import { sessionActivityInboxAction } from '../inboxActivity';
 import { STORED_PLACES, STORED_ROWS, writeStoredTopicList, type StoredTopicList, type StoredTopicPage } from './snapshot';
@@ -37,9 +37,8 @@ import type { TopicListAnswer, TopicPageAnswer } from './wire';
 // hands over here wherever it reads today, while the switch is on; with the switch
 // off nothing in this file runs. The rules of the list itself are in `state.ts`.
 
-/** Rows a place opens with. */
+/** Rows a place (root or an open Project) opens with. */
 const FIRST_ROWS = STORED_ROWS;
-const FIRST_ROOT_ROWS = 5;
 /** Rows a "load more" brings. */
 const MORE_ROWS = 30;
 /** The most rows one request answers per place. */
@@ -79,8 +78,6 @@ export interface TopicListHost {
   projects: { begin(): unknown; accept(stamp: unknown, projects: WorkbenchProject[]): boolean };
   /** The last read of the whole list: its error, or null when it answered. */
   listRead(error: string | null): void;
-  /** The server says the switch is off: the page has not heard of it yet. */
-  refused(): void;
 }
 
 type Move = { to: TopicPlace; confirmShared: boolean; settle: (result: MoveResult) => void };
@@ -177,7 +174,7 @@ export function createTopicListSource() {
     for (const [key, group] of Object.entries(list.state.groups)) {
       const had = before.groups[key]?.sessions?.length ?? 0;
       const has = group.sessions?.length ?? 0;
-      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows(key)) dueList();
+      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows()) dueList();
     }
   };
 
@@ -211,13 +208,13 @@ export function createTopicListSource() {
   const countedSince = (read: number) => list.kept.some((entry) => entry.at > read && entry.counts);
 
   const shows = (key: string) => key === ROOT || host.isOpen(key);
-  const firstRows = (key: string) => (key === ROOT ? FIRST_ROOT_ROWS : FIRST_ROWS);
+  const firstRows = () => FIRST_ROWS;
   const windowOf = (key: string) => list.windows.get(key) ?? 0;
   const windowChanged = (key: string) => list.windows.set(key, windowOf(key) + 1);
   /** The length a place is read at: the one it has, painted rows aside. */
   const lengthOf = (key: string) => {
     const group = list.state.groups[key];
-    return Math.max(firstRows(key), group?.painted ? 0 : group?.sessions?.length ?? 0);
+    return Math.max(firstRows(), group?.painted ? 0 : group?.sessions?.length ?? 0);
   };
 
   // ── Reads ───────────────────────────────────────────────────────────────────
@@ -237,8 +234,6 @@ export function createTopicListSource() {
     }
     return whole;
   };
-
-  const isDisabled = (error: unknown) => (error as { code?: unknown } | null)?.code === TOPIC_LIST_DISABLED;
 
   const readListOnce = async (mine: typeof list) => {
     const open = [ROOT, ...await host.openProjects()];
@@ -287,10 +282,6 @@ export function createTopicListSource() {
       if (recount || isStaleOnScreen()) dueList();
     } catch (error) {
       if (mine !== list) return;
-      if (isDisabled(error)) {
-        host.refused();
-        return;
-      }
       for (const key of open) {
         if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: false, error: true }));
       }
@@ -360,10 +351,9 @@ export function createTopicListSource() {
       saysOf(read, append ? null : key, answer.rows.map((row) => row.id));
       show(sinceRead(read, applyTopicPage(key, answer, cursor))(list.state));
       if (recount || isStaleOnScreen(key)) dueList();
-    } catch (error) {
+    } catch {
       if (mine !== list) return;
-      if (isDisabled(error)) host.refused();
-      else tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
+      tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
     } finally {
       if (mine === list) {
         endRead(read);
@@ -387,9 +377,8 @@ export function createTopicListSource() {
         saysOf(read, null, [id]);
         change(sinceRead(read, row ? putTopic(row) : dropTopic(id)), { counts: true });
       }
-    } catch (error) {
+    } catch {
       // Best effort: the chat's next event, or the next read of the list, brings it.
-      if (mine === list && isDisabled(error)) host.refused();
     } finally {
       if (mine === list) {
         endRead(read);
@@ -607,7 +596,6 @@ export function createTopicListSource() {
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       result = code === PROJECT_SHARED ? 'ask-shared' : 'failed';
-      if (mine === list && isDisabled(error)) host.refused();
       // Refused for what the page shows wrongly: a Project or a chat that is gone.
       if (mine === list && result === 'failed' && typeof code === 'string') dueList();
     }
@@ -696,8 +684,8 @@ export function createTopicListSource() {
       const rows = sessions ?? [];
       pages[key] = {
         // As many as a first read brings, so that its answer does not change the height.
-        rows: rows.slice(0, firstRows(key)).map(({ unread: _unread, ...row }) => row),
-        more: !!cursor || rows.length > firstRows(key),
+        rows: rows.slice(0, firstRows()).map(({ unread: _unread, ...row }) => row),
+        more: !!cursor || rows.length > firstRows(),
         total: total ?? rows.length,
       };
     }
@@ -757,15 +745,8 @@ export function createTopicListSource() {
 
   const search = async ({ q = '', limit = 12, exclude }: TopicSearchParams = {}): Promise<TopicSearchRow[]> => {
     const mine = list;
-    try {
-      const answer = await host.api().searchTopicList({ q, limit, exclude });
-      return mine === list ? answer.rows : [];
-    } catch (error) {
-      if (mine === list && isDisabled(error)) {
-        host.refused();
-      }
-      throw error;
-    }
+    const answer = await host.api().searchTopicList({ q, limit, exclude });
+    return mine === list ? answer.rows : [];
   };
 
   return {

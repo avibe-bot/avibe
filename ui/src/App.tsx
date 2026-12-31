@@ -1,3 +1,6 @@
+import { AppBodyLoading } from './apps/AppBodyLoading';
+import { isStandaloneAppRoutePath, isStandaloneAppTab } from './apps/appLaunch';
+import { useStandaloneAppTab } from './context/StandaloneAppTabContext';
 import { useAppLaunch } from './apps/useAppLaunch';
 import {
   createBrowserRouter,
@@ -106,41 +109,42 @@ import { onPageReactivated } from './lib/pageActivity';
 // Apps layer pages are lazy: they share their chunk with the windowed app bodies
 // (registry.tsx) instead of being pulled into the main entry by these routes, so
 // the file browser / xterm code loads only when an app actually opens.
-const HealthLandingPage = lazy(() => import('./components/health/HealthRequest'));
-const AppsFileBrowserPage = lazy(() =>
-  withCopy('apps', () => import('./components/workbench/AppsFileBrowserPage')).then((m) => ({ default: m.AppsFileBrowserPage })),
+const HealthLandingPage = lazyPage(() => import('./components/health/HealthRequest').then((m) => m.default));
+const AppsFileBrowserPage = lazyPage(() =>
+  withCopy('apps', () => import('./components/workbench/AppsFileBrowserPage')).then((m) => m.AppsFileBrowserPage),
 );
-const AppsTerminalPage = lazy(() =>
-  withCopy('apps', () => import('./components/workbench/AppsTerminalPage')).then((m) => ({ default: m.AppsTerminalPage })),
+const AppsTerminalPage = lazyPage(() =>
+  withCopy('apps', () => import('./components/workbench/AppsTerminalPage')).then((m) => m.AppsTerminalPage),
 );
-const AppsEditorPage = lazy(() =>
-  withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => ({ default: m.AppsEditorPage })),
+const AppsEditorPage = lazyPage(() =>
+  withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => m.AppsEditorPage),
 );
 // The desktop pet window's page: its own small surface, outside the Workbench
 // shell. It sits behind AuthGuard's login and authorization gates, and is
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
 const PetPage = lazy(() => withCopy('pet', () => import('./pet/PetPage')).then((m) => ({ default: m.PetPage })));
-const PhoneAppPage = lazy(() => import('./components/apps/PhoneAppPage').then((m) => ({ default: m.PhoneAppPage })));
-const LibraryAppBody = lazy(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => ({ default: m.LibraryApp })));
-const ModelHubAppBody = lazy(() => import('./apps/ModelHubApp').then((m) => ({ default: m.ModelHubApp })));
+const PhoneAppPage = lazyPage(() => import('./components/apps/PhoneAppPage').then((m) => m.PhoneAppPage));
+const LibraryAppBody = lazyPage(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => m.LibraryApp));
+const ModelHubAppBody = lazyPage(() => import('./apps/ModelHubApp').then((m) => m.ModelHubApp));
 // The mobile full-screen Show Page route body. Lazy so the iframe frame + session
 // lookup load only when a pinned page is opened, not into the main entry.
-const ShowPageRoute = lazy(() =>
-  import('./components/apps/ShowPageRoute').then((m) => ({ default: m.ShowPageRoute })),
+const ShowPageRoute = lazyPage(() =>
+  import('./components/apps/ShowPageRoute').then((m) => m.ShowPageRoute),
 );
 // Settings → Models (Model Hub, L4). Lazy so its code + framer-motion Reorder
 // stay out of the main entry. The backend capability gate below must accept the
 // route before React renders this lazy component and requests its chunk.
 // Its copy is the Settings surface's (src/i18n/surfaceCopy.ts), which loads with it.
-const SettingsModelsPage = lazy(() =>
+const SettingsModelsPage = lazyPage(() =>
   withCopy('settings', () => import('./components/settings/models/SettingsModelsPage'))
-    .then((m) => ({ default: m.SettingsModelsPage })),
+    .then((m) => m.SettingsModelsPage),
 );
 import { ModelHubCapabilityGate } from './components/settings/models/ModelHubCapabilityGate';
 import { MODEL_HUB_SETTINGS_PATH } from './components/settings/models/modelHubRoutes';
 import { SETTINGS_LANDING_PATH } from './lib/adminNavigation';
 import { settingsOverlayOriginFromState, SETUP_VISIT_SETTINGS_PATHS } from './lib/settingsOverlay';
 import { isSetupComplete } from './lib/setupState';
+import { lazyPage } from './lib/lazyPage';
 import { isNativeShell, onNativePushOpened } from './lib/native';
 import { isIosDevice, isStandalonePwa } from './lib/platform';
 import { bootSessionGeneration, forgetBootSession, readBootSession, recordBootSession } from './lib/bootSession';
@@ -173,7 +177,6 @@ import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/s
 import { installNavigationMotion } from './lib/navigationMotion';
 import { VoiceInputFallbackNotice } from './components/voice/VoiceInputFallbackNotice';
 import { withCopy } from './i18n/surfaceCopy';
-import { applyTopicListCopySync, isTopicListCopyEnabled, preloadTopicListCopy } from './i18n/topicList';
 
 const LegacySettingsRedirectRoute = ({ to }: { to: string }) => {
   const { hash } = useLocation();
@@ -284,6 +287,7 @@ const ACCESS_BLOCKED_CODES = new Set<string>([
     'remote_access_public_url_invalid',
     'remote_access_disabled',
     'remote_access_session_secret_missing',
+    'remote_access_credentials_corrupt',
 ]);
 
 // Return the blocking code when a failed config/session fetch is a recognized
@@ -381,6 +385,9 @@ function authorityOf(session: SessionInfo | null): string {
     return JSON.stringify(session, (key, value: unknown) => {
         // Experimental UI switches turn over in the mounted shell, with what stands in an input.
         if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
+        // On a local owner session, clearing or changing a binding only updates instance_kind
+        // while local owner capabilities stay unchanged; update context in place without remounting open dialogs.
+        if (key === 'instance_kind' && !session.remote) return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
@@ -418,6 +425,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const startupGateTimedOutRef = useRef(false);
     const location = useLocation();
     const guardTarget = location.pathname + location.search;
+    const [standaloneAppTab] = useState(() => isNativeAppWindow() || isStandaloneAppTab(location.search));
     // A cold start with a recent confirmed outcome renders the shell from it
     // right away and lets the first check below confirm or tear it down
     // (docs/plans/web-ui-local-cache.md section 4.5). Without one, the guard
@@ -628,22 +636,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // flag as soon as the session answers, before the setup check).
         const behindReplay = provisionalRef.current;
 
-        const commitAuthorizationSession = (session: SessionInfo): Promise<void> | void => {
-            const applySession = () => {
-                provisionalRef.current = false;
-                setProvisional(false);
-                setAuthorizationSession(session);
-            };
-            const wantsTopicList = 'topic_list' in session && session.topic_list === true;
-            if (wantsTopicList && !isTopicListCopyEnabled()) {
-                return preloadTopicListCopy().then((loaded) => {
-                    if (superseded()) return;
-                    if (loaded) applyTopicListCopySync(true);
-                    applySession();
-                });
-            }
-            applyTopicListCopySync(wantsTopicList);
-            applySession();
+        const commitAuthorizationSession = (session: SessionInfo): void => {
+            provisionalRef.current = false;
+            setProvisional(false);
+            setAuthorizationSession(session);
         };
 
         checkRemoteAuthForPath(location.pathname, getAuthSession).then(async ({ session, loginRequired, checkSetup }) => {
@@ -651,11 +647,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             const unavailable = session.remote && session.authenticated && session.authorization_state === 'unavailable';
             // Behind a mounted shell, no verdict is not a new session: the shell keeps its own.
             if (!(behindShell && unavailable)) {
-                const pending = commitAuthorizationSession(session);
-                if (pending) {
-                    await pending;
-                    if (superseded()) return;
-                }
+                commitAuthorizationSession(session);
             } else {
                 provisionalRef.current = false;
                 setProvisional(false);
@@ -716,6 +708,18 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             });
         }).catch(async (error) => {
             if (superseded()) return;
+            // 503 remote_access_credentials_corrupt from /api/session is a
+            // definitive answer that the saved binding cannot be read, not an
+            // unreachable server or an unconfigured install.
+            if (error instanceof ApiError && error.code === 'remote_access_credentials_corrupt') {
+                provisionalRef.current = false;
+                setProvisional(false);
+                forgetBootSession();
+                console.warn('[AuthGuard] access blocked', error);
+                setBlockedCode(error.code);
+                setGuardStatus('access-blocked');
+                return;
+            }
             // In the App the shell may be the instance's last page from the
             // App's cache. While it is the replayed (provisional) shell, a
             // check that could not reach the instance (no network, a timeout,
@@ -746,11 +750,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             const retryUnavailable = Boolean(authCheck?.session.remote && authCheck.session.authenticated
                 && authCheck.session.authorization_state === 'unavailable');
             if (authCheck?.session && !(behindShell && retryUnavailable)) {
-                const pending = commitAuthorizationSession(authCheck.session);
-                if (pending) {
-                    await pending;
-                    if (superseded()) return;
-                }
+                commitAuthorizationSession(authCheck.session);
             } else {
                 provisionalRef.current = false;
                 setProvisional(false);
@@ -827,7 +827,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             }
             // Blocked or needs setup: a gate either way.
             forgetBootSession();
-            const blocked = accessBlockedCode(error);
+            const retryCorrupt = retryFailure instanceof ApiError && retryFailure.code === 'remote_access_credentials_corrupt'
+                ? retryFailure.code
+                : null;
+            const blocked = accessBlockedCode(error) ?? retryCorrupt;
             if (blocked) {
                 // Server is up and the session probe was fine, but it refused
                 // the config read on policy grounds (e.g. the entry host isn't
@@ -954,7 +957,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     // show as a solid square for the whole recheck; leave the frame empty.
     const guardLoading = setupRedirectExempt
         ? null
-        : <BootSkeleton />;
+        : standaloneAppTab && isStandaloneAppRoutePath(location.pathname)
+            ? <div className="h-[var(--app-shell-h)]"><AppBodyLoading /></div>
+            : <BootSkeleton />;
 
     const effectiveGuardStatus: GuardStatus =
         guardStatus === 'service-starting' && observedReadiness.migrating
@@ -1053,6 +1058,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
 // loading state once mounted).
 const AppsRouteFallback = () => {
   const { t } = useTranslation();
+  if (useStandaloneAppTab()) return <AppBodyLoading />;
   return <div className="grid min-h-[40vh] place-items-center text-[12px] text-muted">{t('common.loading')}</div>;
 };
 

@@ -17,9 +17,8 @@
 //! - where the system cannot route one host of one window (macOS before 14),
 //!   there is no session at all;
 //! - where a route can only be given when a window is created (Windows), a
-//!   window gets one only for an instance that answered a rendezvous in an
-//!   earlier session, and a window already open is never rebuilt. Until an
-//!   instance has answered once, its session only asks (a "scout"): it
+//!   verified instance opens get a route before navigation, including a first
+//!   visit. A view opened without one can still learn from a scout; the scout
 //!   routes nothing and ends with the first answer;
 //! - where a route can be put on an open window (macOS 14 and later), every
 //!   instance that may have a session gets its client before its view is
@@ -65,6 +64,7 @@ use super::{
     connect::Authority,
     RefreshOutcome,
 };
+use avibe_runtime_host::instance_client::transport::Epoch;
 use std::{net::SocketAddrV4, time::Duration};
 use tokio::time::Instant;
 
@@ -230,6 +230,7 @@ struct Reopening {
 }
 
 struct Session {
+    preflight: Option<Epoch>,
     id: u64,
     target: Target,
     material: Material,
@@ -493,16 +494,33 @@ impl Wiring {
         self.routing == Routing::AtCreation
     }
 
-    /// Whether the instance view about to be created for `target` gets a
-    /// route before its first load, so that a client must exist before it
-    /// does. Where a route can be put on an open window, every instance that
-    /// may have a session: one that has never answered is carried on the
-    /// tunnel by its listener until it does, and its tunnel connections can
-    /// then be handed over. Where a route is given only at creation, an
-    /// instance that answered before, and always "the direct path and the
-    /// relay only".
+    /// Whether this target can be prepared before its window is created.
+    /// The caller reads system proxy settings for the prospective host; the
+    /// result stored here is for the currently published window.
     pub fn starts_at_creation(&self, target: &Target) -> bool {
-        self.permitted(target) && (self.routing == Routing::Live || self.reached(target) || self.only(target))
+        self.chosen(target)
+    }
+
+    pub fn preflight(&mut self, target: Target, material: Material, epoch: Epoch, now: Instant) -> u64 {
+        let id = self.open(target, material, None, now);
+        let opening = self.sessions.last_mut().expect("new session");
+        opening.early = true;
+        opening.preflight = Some(epoch);
+        id
+    }
+
+    pub fn finish_preflight(&mut self, session: u64) {
+        if let Some(found) = self.sessions.iter_mut().find(|item| item.id == session) {
+            found.preflight = None;
+        }
+    }
+
+    pub fn cancel_preflight(&mut self, session: u64) -> Vec<Effect> {
+        self.retire_where(|item| item.id == session && item.preflight.is_some())
+    }
+
+    pub fn cancel_stale_preflights(&mut self) -> Vec<Effect> {
+        self.retire_where(|item| item.preflight.as_ref().is_some_and(|epoch| epoch.check().is_err()))
     }
 
     /// A client exists for `target`. `runtime` is the published instance view
@@ -538,6 +556,7 @@ impl Wiring {
             );
         }
         self.sessions.push(Session {
+            preflight: None,
             id: self.next,
             target,
             material,
@@ -565,8 +584,12 @@ impl Wiring {
     /// window: an older one whose view was replaced, or was never made, is
     /// about to end, and a window that joined it would lose its route.
     pub fn shared(&self, account: &str, origin: &str) -> Option<u64> {
-        let of_instance =
-            |session: &&Session| !session.scout && session.target.account == account && session.target.origin == origin;
+        let of_instance = |session: &&Session| {
+            !session.scout
+                && session.preflight.is_none()
+                && session.target.account == account
+                && session.target.origin == origin
+        };
         let published = self
             .sessions
             .iter()
@@ -699,7 +722,11 @@ impl Wiring {
         let mut kept = Vec::new();
         for mut session in std::mem::take(&mut self.sessions) {
             // A scout has nothing left to learn once the instance answered.
-            let allowed = self.permitted(&session.target) && (!session.scout || !self.reached(&session.target));
+            let allowed = if let Some(epoch) = &session.preflight {
+                epoch.check().is_ok() && self.chosen(&session.target)
+            } else {
+                self.permitted(&session.target) && (!session.scout || !self.reached(&session.target))
+            };
             let keep = match (&session.runtime, published) {
                 (Some(runtime), Some(shown)) => {
                     let same = allowed && shown.runtime == *runtime && shown.target == session.target;
@@ -717,6 +744,9 @@ impl Wiring {
                     if shown.document && shown.target == session.target && session.windows.contains(&shown.runtime) =>
                 {
                     session.runtime = Some(shown.runtime.clone());
+                    if allowed && session.ready && session.preflight.is_none() {
+                        self.choices.remember(&session.target.account, &session.target.origin);
+                    }
                     allowed
                 }
                 (None, _) => allowed && now.saturating_duration_since(session.opened) < UNPUBLISHED,
@@ -933,6 +963,11 @@ impl Wiring {
         let Some(found) = self.sessions.iter_mut().find(|candidate| candidate.id == session) else {
             return Vec::new();
         };
+        // Strict mode's existing reload and public-flow retirement apply once
+        // this is the published Workbench, never to a staging document.
+        if found.preflight.is_some() {
+            return Vec::new();
+        }
         let Some(only) = found.only.as_mut() else {
             return Vec::new();
         };
@@ -1188,11 +1223,13 @@ impl Wiring {
         let Some(found) = self.sessions.iter_mut().find(|candidate| candidate.id == session) else {
             return Vec::new();
         };
-        if !answered {
+        if !answered || found.preflight.as_ref().is_some_and(|epoch| epoch.check().is_err()) {
             return Vec::new();
         }
         found.ready = true;
-        self.choices.remember(&found.target.account, &found.target.origin);
+        if found.preflight.is_none() {
+            self.choices.remember(&found.target.account, &found.target.origin);
+        }
         if found.scout {
             return self.retire_where(|candidate| candidate.id == session);
         }
@@ -1258,9 +1295,11 @@ impl Wiring {
     /// meanwhile is then dropped, instead of landing after the session's
     /// route was taken off.
     pub fn routes(&self, session: u64, window: &str) -> bool {
-        self.sessions
-            .iter()
-            .any(|candidate| candidate.id == session && candidate.routed.iter().any(|label| label == window))
+        self.sessions.iter().any(|candidate| {
+            candidate.id == session
+                && candidate.routed.iter().any(|label| label == window)
+                && candidate.preflight.as_ref().is_none_or(|epoch| epoch.check().is_ok())
+        })
     }
 
     /// The browsing data of `window` did not take the session's route: the

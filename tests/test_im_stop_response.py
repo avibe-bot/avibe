@@ -57,10 +57,8 @@ def _slash_handler(
     )
     controller = SimpleNamespace(
         session_turns=gate,
-        session_handler=SimpleNamespace(
-            get_base_session_id=lambda _ctx: "telegram_C1",
-            get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-        ),
+        session_handler=SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1"),
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         agent_service=SimpleNamespace(handle_stop=agent_stop or AsyncMock(return_value=False)),
         resolve_agent_for_context=lambda _ctx: "vibey",
     )
@@ -88,6 +86,7 @@ def _inline_handler(
         cancel=cancel,
     )
     controller = SimpleNamespace(
+        resolve_agent_run_target=lambda _ctx, **kw: SimpleNamespace(workdir="/tmp"),
         session_turns=manager,
         resolve_agent_for_context=lambda _ctx: "vibey",
         agent_service=SimpleNamespace(handle_stop=AsyncMock(return_value=False)),
@@ -95,7 +94,7 @@ def _inline_handler(
     handler = MessageHandler.__new__(MessageHandler)
     handler.controller = controller
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -123,9 +122,9 @@ async def invoke_im_stop(gate, sid: str, *, inline: bool) -> None:
         controller.session_turns = gate
     if getattr(controller, "session_handler", None) is None:
         controller.session_handler = SimpleNamespace(
-            get_session_info=lambda _ctx: (sid, "/", sid),
             get_base_session_id=lambda _ctx: sid,
         )
+    controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/")
     send = AsyncMock()
     if inline:
         handler = MessageHandler.__new__(MessageHandler)
@@ -415,12 +414,34 @@ async def test_inline_stop_not_in_flight_keeps_no_active_session():
     handler, cancel, send = _inline_handler(cancel_result={"ok": False, "code": "not_in_flight"})
     ctx = _inline_context()
 
-    ok = await handler._handle_inline_stop(ctx)
+    consumed = await handler._handle_inline_stop(ctx)
 
-    assert ok is False
+    assert consumed is True
     cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     assert send.await_count == 1
     assert _T("command.stop.noActiveSession") in send.await_args.args[1]
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["stop_failed", "missing_agent"])
+async def test_inline_stop_consumes_adapter_failure_without_a_session(missing):
+    handler, cancel, send = _inline_handler()
+    ctx = _inline_context()
+    ctx.platform_specific.pop("agent_session_id")
+
+    async def fail_stop(agent, request):
+        if missing:
+            raise KeyError(agent)
+        request.stop_failure_reason = "refused"
+        return False
+
+    handler.controller.agent_service.handle_stop.side_effect = fail_stop
+    handler._stream_terminal_error = AsyncMock()
+    consumed = await handler._handle_inline_stop(ctx)
+
+    cancel.assert_not_awaited()
+    send.assert_awaited_once()
+    assert ("not available" if missing else _STOP_FAILED_SHORT_COPY["en"]) in send.await_args.args[1]
+    assert consumed is True
 
 
 @pytest.mark.parametrize(
@@ -602,7 +623,7 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
     handler = MessageHandler.__new__(MessageHandler)
     handler.controller = gate.controller
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -749,10 +770,8 @@ async def test_slash_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language=lang)
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -800,10 +819,8 @@ async def test_slash_stop_real_sqlite_failed_wait_retirement_never_sends_wait_li
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -877,10 +894,8 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = fake_agent_stop
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -963,8 +978,8 @@ async def test_slash_stop_real_sqlite_empty_lookup_unchanged(
     gate.controller.config = SimpleNamespace(language="en")
     gate.controller.session_handler = SimpleNamespace(
         get_base_session_id=lambda _ctx: "telegram_unknown" if case.startswith("unknown_room") else "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
     )
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = agent_stop
 
     handler = CommandHandlers.__new__(CommandHandlers)
@@ -1002,8 +1017,7 @@ async def test_slash_stop_base_session_id_exception_reuses_fallback_with_one_err
 
     handler, gate, send = _slash_handler(agent_stop=agent_stop)
     handler.controller.session_handler = SimpleNamespace(
-        get_base_session_id=Mock(side_effect=RuntimeError("private anchor fault")),
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+        get_base_session_id=Mock(side_effect=[RuntimeError("private anchor fault"), "telegram_C1"]),
     )
     ctx = _slash_context(session_id=None)
 
@@ -1145,7 +1159,7 @@ async def test_inline_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
     handler.controller = gate.controller
     handler.config = gate.controller.config
     handler.session_handler = SimpleNamespace(
-        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+        get_base_session_id=lambda _ctx: "slack_T1",
     )
     handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
     handler._get_session_key = Mock(return_value="slack::C1")
@@ -1166,7 +1180,7 @@ async def test_inline_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
     assert send.await_args.args == (ctx, expected_wait)
 
     # 2. Repeated inline 'stop' sends ordinary noActiveSession, not the wait line.
-    assert await handler._handle_inline_stop(ctx) is False
+    assert await handler._handle_inline_stop(ctx) is True
     assert send.await_count == 2
     assert expected_idle in send.await_args.args[1]
     assert expected_wait not in send.await_args.args[1]
@@ -1738,7 +1752,7 @@ async def test_stop_on_unknown_thread_does_not_create_session_row(managers, tmp_
         cmd_handler.config = controller.config
         cmd_handler.im_client = im_client
         cmd_handler._skip_bot_room = AsyncMock(return_value=False)
-        ok = await cmd_handler.handle_im_stop(ctx)
+        assert await cmd_handler.handle_im_stop(ctx) is False
     else:
         msg_handler = MessageHandler.__new__(MessageHandler)
         msg_handler.controller = controller
@@ -1746,9 +1760,7 @@ async def test_stop_on_unknown_thread_does_not_create_session_row(managers, tmp_
         msg_handler.im_client = im_client
         msg_handler.session_handler = session_handler
         msg_handler.sessions = SimpleNamespace()
-        ok = await msg_handler._handle_inline_stop(ctx)
-
-    assert ok is False
+        assert await msg_handler._handle_inline_stop(ctx) is True
     assert send.await_count == 1
     assert _T("command.stop.noActiveSession") in send.await_args.args[1]
     assert _db_session_snapshot(engine) == before_snapshot
@@ -1773,8 +1785,7 @@ async def test_slash_stop_failure_line_never_leaks_not_active_when_wait_may_exis
     if case == "lookup_failed":
         handler, _, send = _slash_handler(agent_stop=AsyncMock(side_effect=claude_like_not_active))
         handler.controller.session_handler = SimpleNamespace(
-            get_base_session_id=Mock(side_effect=RuntimeError("lookup fault")),
-            get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+            get_base_session_id=Mock(side_effect=[RuntimeError("lookup fault"), "telegram_C1"]),
         )
         ctx = _slash_context(session_id=None)
     elif case == "wait_lookup_then_cancel_raises":
@@ -1828,10 +1839,8 @@ async def test_slash_stop_active_turn_lookup_exception_routes_through_gate_cance
 
     gate.controller.session_turns = gate
     gate.controller.config = SimpleNamespace(language="en")
-    gate.controller.session_handler = SimpleNamespace(
-        get_base_session_id=lambda _ctx: "telegram_C1",
-        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
-    )
+    gate.controller.session_handler = SimpleNamespace(get_base_session_id=lambda _ctx: "telegram_C1")
+    gate.controller.resolve_agent_run_target = lambda _ctx, **kw: SimpleNamespace(workdir="/tmp")
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
 
     if state == "cancelled":
@@ -2210,7 +2219,6 @@ async def test_incoming_inline_stop_message_after_failure_sends_one_answer_and_n
     )
     handler.session_handler = SimpleNamespace(
         get_base_session_id=lambda _ctx: f"{platform}_T1",
-        get_session_info=lambda _ctx, **_kw: (f"{platform}_T1", "/tmp", f"{platform}_T1:/tmp"),
     )
     handler._get_session_key = Mock(return_value=f"{platform}::C1")
     handler._t = lambda key, **kw: translator(key, **kw)
@@ -2281,7 +2289,6 @@ def _build_real_room_stop_press(gate, lang: str, platform: str, entry: str, monk
         )
         handler.session_handler = SimpleNamespace(
             get_base_session_id=lambda _c: f"{platform}_T1",
-            get_session_info=lambda _c, **_kw: (f"{platform}_T1", "/tmp", f"{platform}_T1:/tmp"),
         )
         handler._get_session_key = Mock(return_value=f"{platform}::C1")
         handler._t = lambda key, **kw: translator(key, **kw)
@@ -2291,11 +2298,33 @@ def _build_real_room_stop_press(gate, lang: str, platform: str, entry: str, monk
         handler._prepare_turn_context = AsyncMock(side_effect=AssertionError("must not dispatch stop as input"))
         gate.controller.agent_auth_service = SimpleNamespace()
 
-        async def press(mid: str) -> None:
+        async def press(mid: str, text: str = "stop") -> None:
             ctx = _room_context(platform, session_id="ses_fsm", command=None)
             ctx.message_id = mid
-            assert await handler._handle_turn(ctx, "stop", source=MessageHandler.TURN_SOURCE_HUMAN) is None
+            assert await handler._handle_turn(ctx, text, source=MessageHandler.TURN_SOURCE_HUMAN) is None
+            handler._prepare_turn_context.assert_not_awaited()
     return press, send
+
+
+@pytest.mark.parametrize("platform", ["slack", "telegram"])
+@pytest.mark.parametrize("text", ["stop", "/stop"])
+async def test_inline_stop_is_not_agent_input_whether_idle_or_active(managers, platform, text, monkeypatch):
+    gate, _, engine, _, starts = managers
+    press, send = _build_real_room_stop_press(gate, "en", platform, "inline", monkeypatch)
+    signal = gate.controller.command_handler.handle_stop
+
+    await press("idle", text)
+    send.assert_awaited_once()
+    assert send.await_args.args[1] == f"ℹ️ {_T('command.stop.noActiveSession')}"
+    signal.assert_not_awaited()
+    assert not starts
+
+    await _activate_with_backend(gate, engine, "codex")
+    send.reset_mock()
+    await press("active", text)
+    signal.assert_awaited_once()
+    send.assert_not_awaited()
+    assert len(starts) == 1
 
 
 @pytest.mark.parametrize("lang", ["en", "zh"])
@@ -2452,7 +2481,7 @@ async def test_joined_room_stops_answer_once_per_press_on_hang_or_wait_fault_wit
 
 @pytest.mark.parametrize("platform", ["slack", "telegram"])
 @pytest.mark.parametrize("entry", ["slash", "inline_stop", "inline_slash_stop"])
-async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, entry, monkeypatch):
+async def test_bot_bound_room_denies_unverified_stop_without_agent_fallback(platform, entry, monkeypatch):
     import core.handlers.base as base_mod
     import core.handlers.message_handler as mh_mod
 
@@ -2473,14 +2502,15 @@ async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, en
         agent_auth_service=SimpleNamespace(),
     )
 
+    controller.message_handler = SimpleNamespace(_claim_native_human_event=Mock(return_value=True))
+    cmd = controller.command_handler = CommandHandlers.__new__(CommandHandlers)
+    cmd.controller = controller
+    cmd.config = controller.config
+    cmd.im_client = controller.im_client
+    cmd.settings_manager = controller.settings_manager
     if entry == "slash":
-        cmd = CommandHandlers.__new__(CommandHandlers)
-        cmd.controller = controller
-        cmd.config = controller.config
-        cmd.im_client = controller.im_client
-        cmd.settings_manager = controller.settings_manager
         ctx = _room_context(platform, session_id="ses_bot")
-        assert await cmd.handle_im_stop(ctx) is None
+        assert await cmd.handle_im_stop(ctx) is False
     else:
         mh = MessageHandler.__new__(MessageHandler)
         mh.controller = controller
@@ -2495,7 +2525,7 @@ async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, en
         text = "stop" if entry == "inline_stop" else "/stop"
         assert await mh._handle_turn(ctx, text, source=MessageHandler.TURN_SOURCE_HUMAN) is None
 
-    send.assert_not_awaited()
+    assert [c.args[1] for c in send.await_args_list] == ["只有这台 Avibe 里标为管理员的人能让我停下。所有者可以在「设置」的「私聊」里改。"]
     cancel.assert_not_awaited()
     agent_stop.assert_not_awaited()
     deliver.assert_not_awaited()

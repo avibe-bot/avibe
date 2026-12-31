@@ -319,15 +319,77 @@ impl Snapshot {
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+type LaunchOutcome = tokio::sync::watch::Sender<Option<Status>>;
+
 /// Resource-table identity fences native handles even if Tauri reuses a label.
 #[derive(Default)]
 pub(crate) struct Document {
     resource: OnceLock<tauri::ResourceId>,
     generation: AtomicU64,
-    outcomes: Mutex<BTreeMap<(u64, String), Status>>,
+    invalidated: tokio::sync::Notify,
+    outcomes: Mutex<BTreeMap<(u64, String), LaunchOutcome>>,
 }
 impl tauri::Resource for Document {}
 impl Document {
+    async fn wait_for_load(
+        &self,
+        current: impl FnOnce() -> bool,
+        ready: &tokio::sync::Notify,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        // Subscribe before checking the source so a reload or retirement cannot slip between them.
+        let navigation = self.invalidated.notified();
+        if !current() {
+            return true;
+        }
+        tokio::select! {
+            _ = navigation => true,
+            result = tokio::time::timeout_at(deadline, ready.notified()) => result.is_ok(),
+        }
+    }
+    fn begin_navigation(&self) {
+        let mut outcomes = self.outcomes.lock().expect("outcomes");
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.invalidated.notify_waiters();
+        // Dropping the senders wakes replays still waiting on this document.
+        outcomes.clear();
+    }
+    async fn launch_once(
+        &self,
+        generation: u64,
+        id: &str,
+        launch: impl std::future::Future<Output = Status>,
+    ) -> Status {
+        let key = (generation, id.to_owned());
+        let replay = {
+            let mut outcomes = self.outcomes.lock().expect("outcomes");
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return Status::Stale;
+            }
+            match outcomes.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => Some(entry.get().subscribe()),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(tokio::sync::watch::channel(None).0);
+                    None
+                }
+            }
+        };
+        if let Some(mut replay) = replay {
+            return replay
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|value| *value)
+                .unwrap_or(Status::Stale);
+        }
+        let status = launch.await;
+        let outcomes = self.outcomes.lock().expect("outcomes");
+        let Some(sender) = outcomes.get(&key) else {
+            return Status::Stale;
+        };
+        sender.send_replace(Some(status));
+        status
+    }
     fn bind(self: &Arc<Self>, view: &Webview) {
         self.resource
             .get_or_init(|| view.resources_table().add_arc(self.clone()));
@@ -479,8 +541,7 @@ pub(crate) fn document(app: &AppHandle, label: &str) -> Arc<Document> {
 pub(crate) fn document_load(view: &Webview, doc: &Arc<Document>, started: bool) {
     doc.bind(view);
     if started {
-        doc.generation.fetch_add(1, Ordering::SeqCst);
-        doc.outcomes.lock().expect("outcomes").clear();
+        doc.begin_navigation();
         #[cfg(any(windows, target_os = "macos"))]
         crate::instance_downloads::document_changed(view);
     }
@@ -523,6 +584,7 @@ struct AppWindow {
     snapshot: Mutex<Snapshot>,
     directory: Mutex<Option<tempfile::TempDir>>,
     retired: AtomicBool,
+    ready: tokio::sync::Notify,
     /// True once retirement has observed and acted on this window's WebView.
     observed: AtomicBool,
     /// A close or quit is asking this window's page; one question at a time.
@@ -921,7 +983,7 @@ pub(crate) async fn open_system_entry(
         return (Status::Stale, None);
     };
     let _launch = LAUNCH_LOCK.lock().await;
-    let status = launch_owned(&source, &request, false, Some(receipt)).await;
+    let status = launch_owned(&source, &request, false, Some(receipt), None).await;
     let label = match (status, request.target(false)) {
         (Status::Opened, Ok(target)) => {
             reusable(source.view.app_handle(), &target, &source.runtime).map(|(label, _)| label)
@@ -1057,35 +1119,45 @@ async fn launch(source: &Source, request: &Request, protocol: bool) -> Status {
     status
 }
 async fn launch_serialized(source: &Source, request: &Request, protocol: bool) -> Status {
-    let _launch = LAUNCH_LOCK.lock().await;
     if !source.current() {
         return Status::Stale;
     }
-    if let Some(id) = &request.request_id {
-        if let Some(status) = source
-            .document
-            .outcomes
-            .lock()
-            .expect("outcomes")
-            .get(&(source.generation, id.clone()))
-        {
-            return *status;
+    let launch = async {
+        let status = with_launch_lock(|deadline| async move {
+            if !source.current() {
+                return Status::Stale;
+            }
+            launch_owned(source, request, protocol, None, Some(deadline)).await
+        })
+        .await;
+        if status == Status::Fallback && !source.current() {
+            Status::Stale
+        } else {
+            status
         }
+    };
+    match &request.request_id {
+        Some(id) => source.document.launch_once(source.generation, id, launch).await,
+        None => launch.await,
     }
-    let status = launch_owned(source, request, protocol, None).await;
-    if let Some(id) = &request.request_id {
-        let mut outcomes = source.document.outcomes.lock().expect("outcomes");
-        if source.document.generation.load(Ordering::SeqCst) == source.generation {
-            outcomes.insert((source.generation, id.clone()), status);
-        }
-    }
-    status
+}
+async fn with_launch_lock<F: std::future::Future<Output = Status>>(
+    launch: impl FnOnce(tokio::time::Instant) -> F,
+) -> Status {
+    // The browser stops listening after 10 seconds. Queueing behind another
+    // launch must share the load budget and leave time for cleanup and reply.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let Ok(_launch) = tokio::time::timeout_at(deadline, LAUNCH_LOCK.lock()).await else {
+        return Status::Fallback;
+    };
+    launch(deadline).await
 }
 async fn launch_owned(
     source: &Source,
     request: &Request,
     protocol: bool,
     show_receipt: Option<avibe_runtime_host::instance_client::coordinator::ShowReceipt>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Status {
     let Ok(target) = request.target(protocol) else {
         return Status::Fallback;
@@ -1110,7 +1182,16 @@ async fn launch_owned(
         .shared_url
         .clone()
         .unwrap_or_else(|| target_url(&source.runtime.origin, &target));
-    let Some(_windows) = instance_client::lock_app_runtime(app).await else {
+    let runtime_lock = instance_client::lock_app_runtime(app);
+    let windows = if let Some(deadline) = deadline {
+        match tokio::time::timeout_at(deadline, runtime_lock).await {
+            Ok(windows) => windows,
+            Err(_) => return Status::Fallback,
+        }
+    } else {
+        runtime_lock.await
+    };
+    let Some(_windows) = windows else {
         return Status::Stale;
     };
     if !source.current() {
@@ -1183,6 +1264,7 @@ async fn launch_owned(
         snapshot: Mutex::new(snapshot.clone()),
         directory: Mutex::new(directory),
         retired: AtomicBool::new(false),
+        ready: tokio::sync::Notify::new(),
         observed: AtomicBool::new(false),
         asking: AtomicBool::new(false),
         cleanup: Arc::new(Cleanup::default()),
@@ -1200,11 +1282,7 @@ async fn launch_owned(
     let label_for_nav = label.clone();
     let doc_for_nav = doc.clone();
     let loaded_entry = entry.clone();
-    let ready = Arc::new(tokio::sync::Notify::new());
-    let ready_callback = ready.clone();
     let expected_url = destination.clone();
-    let loaded = Arc::new(AtomicBool::new(false));
-    let loaded_callback = loaded.clone();
     let mut builder =
         WebviewWindowBuilder::new(app, &label, WebviewUrl::External("about:blank".parse().expect("blank")))
             .title(
@@ -1256,8 +1334,7 @@ async fn launch_owned(
                     let snapshot = loaded_entry.snapshot.lock().expect("snapshot").clone();
                     let _ = view.eval(snapshot_script(&snapshot, true));
                     if event.url() == &expected_url {
-                        loaded_callback.store(true, Ordering::SeqCst);
-                        ready_callback.notify_one();
+                        loaded_entry.ready.notify_one();
                     }
                 }
             });
@@ -1450,16 +1527,25 @@ async fn launch_owned(
     if !source.current() {
         return discard(app, &label, entry, Status::Stale, show_receipt.is_some()).await;
     }
-    if let Some(receipt) = show_receipt {
-        // The hidden target must finish its real document navigation before the
-        // coordinator grants the short activation effect. Network is outside it.
-        if !loaded.load(Ordering::SeqCst)
-            && tokio::time::timeout(std::time::Duration::from_secs(30), ready.notified())
-                .await
-                .is_err()
-        {
-            return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
+    // Navigation is asynchronous. Keep the white about:blank document hidden
+    // until the app has loaded its themed document. System Show launches keep
+    // their longer deadline and still acquire the activation effect afterwards.
+    let strict = show_receipt.is_some();
+    if strict || !matches!(target, AppWindowTarget::SharedShow(_)) {
+        let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+        let timed_out = !source
+            .document
+            .wait_for_load(|| source.current(), &entry.ready, deadline)
+            .await;
+        if !source.current() || entry.retired.load(Ordering::SeqCst) {
+            return discard(app, &label, entry, Status::Stale, strict).await;
         }
+        if timed_out {
+            let removed = retire_failed_launch(app, &label, &entry, strict).await;
+            return discard_result(Status::Fallback, removed, false);
+        }
+    }
+    if let Some(receipt) = show_receipt {
         let status = activate_show(source, &window, receipt).await;
         return if status == Status::Opened {
             status
@@ -1471,14 +1557,23 @@ async fn launch_owned(
     Status::Opened
 }
 async fn discard(app: &AppHandle, label: &str, entry: Arc<AppWindow>, status: Status, strict: bool) -> Status {
-    let removed = retire(app, label, &entry).await.is_ok();
+    let removed = retire_failed_launch(app, label, &entry, strict).await;
+    if !removed && strict {
+        return Status::Fallback;
+    }
+    discard_result(status, removed, true)
+}
+async fn retire_failed_launch(app: &AppHandle, label: &str, entry: &Arc<AppWindow>, strict: bool) -> bool {
+    let removed = retire(app, label, entry).await.is_ok();
     if !removed && strict {
         if let Some(client) = app.try_state::<instance_client::Client>() {
             client.coordinator.show_retirement_failed();
         }
-        return Status::Fallback;
     }
-    if !removed && status == Status::Fallback {
+    removed
+}
+fn discard_result(status: Status, removed: bool, may_be_visible: bool) -> Status {
+    if !removed && may_be_visible && status == Status::Fallback {
         Status::Opened
     } else {
         status
@@ -1494,6 +1589,8 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
         let mut reg = reg.0.lock().expect("app windows");
         reg.retired_work.register(label, entry, &entry.retired, &entry.cleanup);
     }
+    entry.ready.notify_one();
+    entry.document.invalidated.notify_waiters();
     // Retirement hides the window before its store completes and it is
     // destroyed; its Mac App launcher stops standing for it now.
     crate::show_entry::detach(app, label);
@@ -1681,12 +1778,21 @@ where
     true
 }
 pub(crate) fn close_all(app: &AppHandle) {
+    close_matching(app, |_| true);
+}
+
+pub(crate) fn close_before(app: &AppHandle, generation: u64) {
+    close_matching(app, |entry| entry.runtime.epoch.value < generation);
+}
+
+fn close_matching(app: &AppHandle, matches: impl Fn(&AppWindow) -> bool) {
     let entries = {
         let reg = registry(app);
         let mut reg = reg.0.lock().expect("app windows");
         let entries: Vec<_> = reg
             .windows
             .iter()
+            .filter(|(_, entry)| matches(entry))
             .map(|(label, entry)| (label.clone(), entry.clone()))
             .collect();
         // Register the entire batch before releasing the discovery lock. Even
@@ -1828,6 +1934,104 @@ pub(crate) use probe::run as run_probe;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_load_releases_the_launch_without_waiting_for_the_deadline() {
+        for interruption in ["reload", "source retirement", "target retirement"] {
+            let source = Document::default();
+            let retired = AtomicBool::new(false);
+            let ready = tokio::sync::Notify::new();
+            let start = tokio::time::Instant::now();
+            let deadline = start + std::time::Duration::from_secs(30);
+            let current = || !retired.load(Ordering::SeqCst) && source.generation.load(Ordering::SeqCst) == 0;
+            let wait = source.wait_for_load(current, &ready, deadline);
+            let interrupt = async {
+                match interruption {
+                    "reload" => source.begin_navigation(),
+                    "source retirement" => {
+                        retired.store(true, Ordering::SeqCst);
+                        source.invalidated.notify_waiters();
+                    }
+                    _ => ready.notify_one(),
+                }
+            };
+            assert!(tokio::join!(wait, interrupt).0);
+            assert_eq!(tokio::time::Instant::now(), start);
+            if !current() {
+                assert!(source.wait_for_load(current, &ready, deadline).await);
+                assert_eq!(tokio::time::Instant::now(), start);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_load_timeout_allows_fallback_even_if_cleanup_fails() {
+        assert_eq!(discard_result(Status::Fallback, false, false), Status::Fallback);
+        assert_eq!(discard_result(Status::Fallback, false, true), Status::Opened);
+        assert_eq!(discard_result(Status::Stale, false, false), Status::Stale);
+    }
+
+    #[tokio::test]
+    async fn concurrent_and_completed_replays_share_one_launch() {
+        let doc = Document::default();
+        let first = doc.launch_once(0, "same", async {
+            tokio::task::yield_now().await;
+            Status::Opened
+        });
+        let replay = doc.launch_once(0, "same", async { panic!("duplicate launch") });
+        assert_eq!(tokio::join!(first, replay), (Status::Opened, Status::Opened));
+        assert_eq!(
+            doc.launch_once(0, "same", async { panic!("completed launch") }).await,
+            Status::Opened
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_timeout_is_shared_and_remembered() {
+        let doc = Document::default();
+        let _busy = LAUNCH_LOCK.lock().await;
+        let first = doc.launch_once(0, "queued", with_launch_lock(|_| async { panic!("busy lock") }));
+        let replay = doc.launch_once(0, "queued", async { panic!("duplicate queued launch") });
+        assert_eq!(tokio::join!(first, replay), (Status::Fallback, Status::Fallback));
+        drop(_busy);
+        assert_eq!(
+            doc.launch_once(0, "queued", async { panic!("lost timeout") }).await,
+            Status::Fallback
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_wakes_waiters_and_isolates_the_next_document() {
+        let doc = Document::default();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let first = doc.launch_once(0, "same", async {
+            blocked.await.unwrap();
+            Status::Opened
+        });
+        let replay = doc.launch_once(0, "same", async { panic!("duplicate launch") });
+        let reload = async {
+            doc.begin_navigation();
+            assert_eq!(
+                doc.launch_once(0, "same", async { panic!("stale launch") }).await,
+                Status::Stale
+            );
+            assert_eq!(
+                doc.launch_once(1, "same", async { Status::Fallback }).await,
+                Status::Fallback
+            );
+        };
+        let waiter = async {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), replay).await;
+            release.send(()).unwrap();
+            result.unwrap()
+        };
+        assert_eq!(tokio::join!(first, waiter, reload), (Status::Stale, Status::Stale, ()));
+        assert_eq!(
+            doc.launch_once(1, "same", async { panic!("overwritten outcome") })
+                .await,
+            Status::Fallback
+        );
+    }
 
     fn request(app: &str, params: serde_json::Value) -> Request {
         serde_json::from_value(

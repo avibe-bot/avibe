@@ -131,7 +131,7 @@ export function topicServer({ projects }: { projects: string[] }) {
       ask('list', open.map(({ place, length }) => `${place ?? 'root'}:${length}`).join(' '), (): TopicListAnswer => {
         const lengthOf = (place: TopicPlace) => open.find((entry) => entry.place === place)?.length;
         return {
-          root: { ...pageOf(null, lengthOf(null) ?? 5), total: inPlace(null).length, unread: unreadOf(inPlace(null)) },
+          root: { ...pageOf(null, lengthOf(null) ?? 8), total: inPlace(null).length, unread: unreadOf(inPlace(null)) },
           projects: server.projects.map((id) => ({ ...projectOf(id), total: inPlace(id).length, unread: unreadOf(inPlace(id)) })),
           open: Object.fromEntries(server.projects.filter((id) => lengthOf(id)).map((id) => [id, pageOf(id, lengthOf(id)!)])),
           unread_projects: unreadPlaces(),

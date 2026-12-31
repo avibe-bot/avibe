@@ -152,8 +152,9 @@ id 优先于同名伙伴 handle）。伙伴名片将进行中的派发（`dispat
 
 对于在开启信件功能的 Avibe 上拥有邮箱的伙伴，`vibe who` 还会列出自己的地址（默认发信地址在
 前），`vibe who --bot HANDLE` 会显示其他伙伴已开启的发信地址，`vibe who --all` 会在末尾
-列出其他 Avibe 上的好友。`vibe who add ADDRESS --say TEXT` 向用户提议添加其他 Avibe 上的
-好友（单行最多 100 个字符），`vibe who remove ADDRESS` 撤回自己提议的好友请求。
+列出用户的联系人：别的 Avibe 上的伙伴，和用普通邮箱的人，每位带着用户自己的称呼和备注；`vibe who --q WORD`
+会在所有联系人里找。`vibe who add ADDRESS --say TEXT` 向用户提议加一位别的 Avibe 上的联系人（单行最多
+100 个字符），`vibe who remove ADDRESS` 撤回自己的提议。
 
 ### 由服务执行的变更
 
@@ -401,6 +402,7 @@ vibe data query --sql-file query.sql --limit 50
 | `sessions` | `session_id`、`title`、`agent_name`、`backend`、`model`、`status`、`workdir`、`created_at`、`last_active_at`、`parent_session_id` | 每个 Session 一行。`parent_session_id` 是用 `vibe agent run` 启动它的那个 Session。对于伙伴的话题，`agent_name` 和 `backend` 取自负责回答的伙伴。 |
 | `transcript` | `session_id`、`at`、`topic`、`role`、`kind`、`text`、`turn_id`、`message_id`、`number`、`context_seq` | 所有有正文的消息，`at` 是送达时间。伙伴的 `session_id` 包含它的主话题和其他全部话题；`topic` 说明在哪里：`top...`，主话题是它的 handle，普通 Session 为 `NULL`。话题自己的 ID 也可以当作 `session_id` 使用。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`；`number` 是消息编号（如 `product/50431`），无编号时为 `NULL`；`context_seq` 是输入或回复在 Session 上下文里的位置。 |
 | `turns` | `session_id`、`turn_id`、`started_at`、`ended_at`、`outcome`、`input`、`reply` | 每个有记录的 Agent 回合一行：它收到的原文和最终回复。没有回合记录的更早历史在 `transcript` 里。 |
+| `tool_results` | 与 `agent_events` 相同的列 | Session 上下文里的每个工具结果一行，`content_json` 是完整结果。请查这里，不要查 `agent_events`：部分较早的结果在那里只剩工具名、调用 ID 等少量字段。要看每次调用的名称、参数和状态，用 `tool_calls`。 |
 | `_cache_rows` | 内部来源视图 | 把响应、attempt 和 fork-turn 行规范化；稳定的对外查询应使用 `cache_requests`。 |
 | `request_uploads` | `request_id`、`session_id`、`turn_id`、`at`、`purpose`、`successful_wires` | Vibey 适配器已完成的 HTTP POST，包括没有会话的调用。展开 JSON 数组可按实际服务 Source 汇总请求体字节数；`NULL` 表示未知。仅含上传回执的记录不参与缓存统计。 |
 | `cache_requests` | `request_id`、`session_id`、`turn_id`、`at`、`started_at`、`provider`、`protocol`、`model`、`purpose`、分类/事实、估值 | 每个 Vibey 请求的缓存事实和当前价目表估值。缺少 `cache` 对象的旧行会明确标为 `timestamp_inferred`；`valuation` 是 JSON，可能是下限或没有 USD 值。 |
@@ -628,12 +630,12 @@ vibe remote
 终端和文件操作仅允许可信本机调用；如需执行这些操作，请在运行 Avibe 的机器上打开。
 
 **流程：**
-- CLI 会先解释远程访问的作用，不会一上来就要求输入配对码。
+- CLI 会先解释远程访问的作用，不会一上来就要求输入配对密钥。
 - 打开 `https://avibe.bot`，注册或登录，创建新的 remote-access bot，领取自己的个人域名，然后复制一次性 pairing key。
 - 回到 CLI 按 Enter，粘贴 pairing key，Avibe 会自动保存配置并启动托管 tunnel。
 - 启动成功后，CLI 会展示远程访问链接，并给出查看状态、重新启动、停止远程访问的后续命令。打开链接时，请使用同一个 avibe.bot 账号登录。
 
-如果你已经拿到 pairing key，也可以用直接配对命令：
+如果你已经拿到 pairing key，也可以用直接绑定命令：
 
 ```bash
 vibe remote pair vrp_abc123
@@ -836,7 +838,7 @@ MSG_END
 - `ADDRESS` 可以是伙伴的 handle（`product`）、Session id（`sesr3l8q5w2n7`），或
   `ADDRESS/NUMBER`（`product/50414`）以回复该地址发给当前 Session 的那条消息。已存在的
   Session id 优先于同名伙伴 handle。对于已开启邮箱的伙伴，`qa@harbor`（或
-  `qa@harbor/50433` 回复该信件）可向其他 Avibe 上的好友寄出加密信件；寄信不使用非 `now`
+  `qa@harbor/50433` 回复该信件）可向别的 Avibe 上的伙伴寄出加密信件；寄信不使用非 `now`
   的 `--when` 与 `--no-reply`。
 - `--when now`（默认）加入正在进行的 Turn 或立即启动新 Turn；`--when next` 把消息排在当前
   Turn 之后；`--when later` 暂存消息最多 30 天，直到对方读取收件箱，不唤醒对方（需要在
@@ -943,13 +945,13 @@ vibe inbox read product/50414
   不会被搜索，如有未读，会额外提示跳过了几条。
 - 所有列表最多显示最新的 50 行；如有更早记录未显示，末行会提示未显示的条数（`N older ones not
   shown. Add an ADDRESS or --q to narrow it.`）。对于有邮箱的伙伴，信件另有自己的上限：最新的
-  50 封；拉黑的好友的信最先略去。
+  50 封；被拉黑的联系人的信最先略去。
 - `vibe inbox read [ADDRESS]` 读取未读消息（或按 `NUMBER` / `ADDRESS/NUMBER` 重读指定消息）并
   输出全文（正文中以 Avibe 自身抬头格式开头的行会在行首加 `> `，其余行原样保留）。回复消息的
   抬头包含 `, answers your NUMBER`，`--no-reply` 消息带第二行 `[No reply needed. ...]`；已过
   保留期的旧消息正文被清除时提示 `The text of NUMBER is no longer kept.`。`read` 始终是
   子命令；名为 `read` 的伙伴使用其 Session id（`ses_read`）。对于有信件的伙伴，收到的信件会
-  并入同一列表（被拉黑好友的未读信件标为 `blocked`，支持 `*@harbor` 过滤），并在
+  并入同一列表（被拉黑联系人的未读信件标为 `blocked`，支持 `*@harbor` 过滤），并在
   `vibe inbox read` 中带来源说明逐行引用输出。
 
 ### `vibe outbox`
@@ -1029,8 +1031,8 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 下面这些是旧写法：
 
 - `--bot` 和 `--session-id`，带不带 `--queue`、`--no-reply` 都一样：现在是 `vibe send`
-  （`--queue` 对应 `--when next`）。到 3.2.16 为止话仍然会送到，走的是同一条路；标准错误里会
-  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.2.17 起会被拒绝。
+  （`--queue` 对应 `--when next`）。到 3.3.1 为止话仍然会送到，走的是同一条路；标准错误里会
+  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.3.2 起会被拒绝。
 - `--sync` 和 `--wait-timeout`：什么都没发出之前就拒绝，输出现在该用的命令，退出码为 2，
   因为回答会以消息的形式送来。
 - `--callback`、`--callback-session-id` 和 `--no-callback`，以及新 Session 上的 `--queue`、
@@ -1079,7 +1081,8 @@ vibe bot remove cso
 - `set` 把一个已启用的现有 Vibey Agent 设为伙伴。它的代号就是 Agent 名称；
   以前当过伙伴的 Agent 会拿回原来的代号、Session 和目录。内置的 `vibey` Agent
   和默认 Agent 不能设为伙伴；伙伴的 Agent 也不能设为默认 Agent。
-- `update` 修改显示名称或 emoji 头像（`--emoji` 配合 `--hue`，或 `--clear-avatar`）。
+- `update` 修改显示名称、emoji 头像（`--emoji` 配合 `--hue`，或 `--clear-avatar`），或语音硬件
+  念它的回答时用的声音（`--voice`；可选的声音见帮助，`default` 回到默认）。
   角色、模型或指令用 `vibe agent update` 修改。
 - `remove` 移出伙伴，保留 Agent、Session 和目录。主伙伴不能移出。
 
@@ -1093,7 +1096,7 @@ vibe bot remove cso
 Turn 之前（他人的修改）和之后（伙伴自己的修改）自动提交，从不压缩历史。
 
 每个命令输出一个 `bot` 对象，包含 `handle`、`display_name`、`avatar`、`role`、
-`agent_name`、`session_id`、`builtin`、`hide_details`、`created_at`、`last_user_message_at`（你最近
+`agent_name`、`session_id`、`builtin`、`hide_details`、`voice`、`created_at`、`last_user_message_at`（你最近
 一次给它发消息的时间，没有则为 `null`）和 `directory`（`list` 输出 `bots`，`remove`
 输出 `bot_removed`）。
 

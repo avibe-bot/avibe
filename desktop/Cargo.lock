@@ -302,6 +302,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "avibe-runtime-host",
+ "avibe-system-proxy",
  "base64 0.23.1",
  "block2",
  "chrono",
@@ -363,13 +364,17 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "avibe-computer-use-windows",
+ "avibe-system-proxy",
  "base64 0.23.1",
  "chrono",
  "cookie",
  "cookie_store",
  "getrandom 0.4.4",
+ "hyper",
+ "hyper-util",
  "libc",
  "minisign-verify",
+ "regex",
  "reqwest 0.12.28",
  "semver",
  "serde",
@@ -378,9 +383,20 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
+ "webpki-roots",
  "zip",
+]
+
+[[package]]
+name = "avibe-system-proxy"
+version = "0.1.0"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+ "tokio",
 ]
 
 [[package]]

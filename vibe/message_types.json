@@ -78,7 +78,9 @@
       ],
       "webPushWhenEvents": [
         "backend_failure",
-        "model_auth_expired"
+        "model_auth_expired",
+        "contact_request",
+        "first_letter"
       ],
       "render": "status",
       "agentRenderWhenEvents": [

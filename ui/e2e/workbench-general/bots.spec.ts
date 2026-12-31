@@ -180,14 +180,14 @@ for (const theme of ['light'] as const) {
     expect((await add.boundingBox())!.x).toBeGreaterThan((await slots.last().boundingBox())!.x);
     // Three Bots and Add fit the default column: nothing scrolls or fades.
     const row = slots.first().locator('xpath=..');
-    expect(await row.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
-    await expect(row).not.toHaveClass(/bot-strip-fade/);
+    expect(await row.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)).toBe(true);
+    await expect(row).not.toHaveClass(/bot-strip-more/);
     await page.mouse.move(900, 600);
     await sidebar.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-${theme}.png` });
 
     await strip.getByRole('button', { name: 'Product Lead' }).hover();
     const card = page.getByRole('dialog').filter({ hasText: '@pm' });
-    await expect(card).toBeVisible();
+    await expect(card).toBeVisible({ timeout: 8_000 });
     await expect(card).toContainText('Owns the backlog and its priorities');
     await expect(card).toContainText('运行中');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-hover-${theme}.png`, clip: { x: 0, y: 0, width: 620, height: 460 } });
@@ -257,9 +257,9 @@ for (const theme of ['light'] as const) {
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
 
     await bell.click();
-    const sessions = popover.getByRole('switch', { name: '会话消息' });
+    const sessions = popover.getByRole('switch', { name: '话题消息' });
     await expect(sessions).toHaveAttribute('aria-checked', 'false');
-    await expect(popover).toContainText('会话消息照常进收件箱');
+    await expect(popover).toContainText('话题消息照常进收件箱');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-menu-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
     // The click resolves once it is dispatched; the save reaches the route afterwards.
     await sessions.click();
@@ -270,7 +270,7 @@ for (const theme of ['light'] as const) {
     await expect(page).toHaveURL(/\/settings\/notifications/);
     await expect(popover).toBeHidden();
     await expect(page.getByRole('heading', { name: '通知', level: 1 })).toBeVisible();
-    await expect(page.getByRole('switch', { name: '会话消息' })).toHaveAttribute('aria-checked', 'true');
+    await expect(page.getByRole('switch', { name: '话题消息' })).toHaveAttribute('aria-checked', 'true');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-settings-${theme}.png` });
 
     // The full Inbox: the same one list, and the switches behind one button.
@@ -332,10 +332,10 @@ for (const theme of ['light'] as const) {
     // No rename: the name is not a click-to-edit title, and the menu offers no
     // rename, archive, pin, hide, or fork.
     await expect(header.locator('input')).toHaveCount(0);
-    await header.getByRole('button', { name: 'Session actions' }).first().click();
-    const actions = page.getByRole('group', { name: 'Session actions' });
+    await header.getByRole('button', { name: 'Conversation actions' }).first().click();
+    const actions = page.getByRole('group', { name: 'Conversation actions' });
     await expect(actions.getByRole('button')).toHaveText([
-      /^Find in chat(?:Ctrl\+F|⌘F)$/,
+      /^Find in conversation(?:Ctrl\+F|⌘F)$/,
       'Edit profile',
       'Reset conversation',
     ]);
@@ -366,8 +366,8 @@ for (const theme of ['light'] as const) {
     await page.mouse.move(900, 300);
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-conversation-${theme}.png` });
 
-    await header.getByRole('button', { name: 'Session actions' }).first().click();
-    await page.getByRole('group', { name: 'Session actions' }).getByRole('button', { name: 'Edit profile' }).click();
+    await header.getByRole('button', { name: 'Conversation actions' }).first().click();
+    await page.getByRole('group', { name: 'Conversation actions' }).getByRole('button', { name: 'Edit profile' }).click();
     const dialog = page.getByRole('dialog', { name: 'Edit profile' });
     await expect(dialog.getByRole('textbox').first()).toHaveValue('首席安全官');
     await expect(dialog.getByText('@cso')).toBeVisible();
@@ -395,7 +395,7 @@ for (const theme of ['light'] as const) {
 
     await sidebarOf(page).getByRole('button', { name: '歪比', exact: true }).hover();
     const card = page.getByRole('dialog').filter({ hasText: '@main' });
-    await expect(card).toContainText('你的第一联系人：和你商量，替你分派和跟进');
+    await expect(card).toContainText('你的第一联系人：和你商量，替你分派和跟进', { timeout: 8_000 });
     await expect(card).not.toContainText(MAIN.role);
 
     // A custom Bot keeps the role the user wrote for it, under its greeting.
@@ -429,8 +429,8 @@ for (const theme of ['light'] as const) {
   // The user's message to a Bot is P1 (docs/plans/bots.md D4, MESSAGE-DELIVERY-339):
   // the server takes it into the Turn the Bot is on, so the conversation names who
   // is working and promises no queue. Steered, it is simply the user's message;
-  // refused by that Turn, it says it has not reached the Bot yet, never "queued".
-  test(`a working Bot takes the user's message, and a refused one says it has not arrived (${theme})`, async ({ page }) => {
+  // refused by that Turn, it says that it waits for the Bot, never "queued".
+  test(`a working Bot takes the user's message, and a refused one says that it waits for the Bot (${theme})`, async ({ page }) => {
     const { denied } = await serveBots(page, 'zh', [MAIN, { ...CSO, running: true }, PM]);
     const sessionId = 'ses_cso';
     const turnState = {
@@ -494,7 +494,7 @@ for (const theme of ['light'] as const) {
     await page.keyboard.type('顺便把结论发我邮箱。');
     await page.keyboard.press('Enter');
     const strip = page.locator('[data-queue-batch]').locator('..');
-    await expect(strip).toContainText('还没送达 · 1');
+    await expect(strip).toContainText('等首席安全官忙完 · 1');
     await expect(strip).toContainText('首席安全官正忙着手上的事，忙完就会看到你发的消息。');
     await expect(page.locator('[data-queue-row]')).toContainText('顺便把结论发我邮箱。');
     await expect(page.locator('[data-queue-row]').getByRole('button', { name: '不发了' })).toBeVisible();
@@ -599,8 +599,8 @@ for (const theme of ['light'] as const) {
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-hide-details-on-${theme}.png` });
 
     const header = page.locator('[data-chat-header]');
-    await header.getByRole('button', { name: '会话操作' }).first().click();
-    const toggle = page.getByRole('group', { name: '会话操作' }).getByRole('switch', { name: '隐藏细节' });
+    await header.getByRole('button', { name: '对话操作' }).first().click();
+    const toggle = page.getByRole('group', { name: '对话操作' }).getByRole('switch', { name: '隐藏细节' });
     await toggle.click();
     await expect.poll(() => patches).toEqual([{ hide_details: false }]);
     await expect(toggle).toHaveAttribute('aria-checked', 'false');
@@ -746,20 +746,93 @@ test("a Bot's replies read as the Bot, and its route as its model", async ({ pag
   expect(denied).toEqual([]);
 });
 
-test('with more Bots than fit, the strip scrolls and Add stays pinned at the right', async ({ page }) => {
-  const { denied } = await serveBots(page, 'en', [MAIN, CSO, PM, ...EXTRA]);
+// Owner, 2026-12-29: the sidebar's strip wraps, two rows at most, and more scroll up and down.
+const many = (count: number): FixtureBot[] => [MAIN, CSO, PM, ...EXTRA, ...Array.from({ length: 12 }, (_, n) => ({
+  handle: `more${n}`, display_name: `Helper ${n}`, avatar: { kind: 'emoji' as const, emoji: '🧪', hue: 30 * n }, role: 'Helps',
+}))].slice(0, count);
+
+test('the strip wraps: one row while it fits, two at most, then it scrolls with Add as its last slot', async ({ page }) => {
   await page.setViewportSize(DESKTOP);
-  await open(page, '/', { lang: 'en', theme: 'light' });
+  const { denied } = await serveBots(page, 'en', many(3));
+  let shown = many(3);
+  await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots: shown.map((bot) => payload(bot)) } }));
   const strip = sidebarOf(page).getByRole('region', { name: 'Bots' });
-  const add = strip.getByRole('button', { name: 'Add a Bot' });
-  const stripBox = (await strip.boundingBox())!;
-  const addBox = (await add.boundingBox())!;
-  expect(addBox.x + addBox.width).toBeGreaterThan(stripBox.x + stripBox.width - 12);
-  const scroller = strip.locator('[data-bot-handle]').first().locator('xpath=..');
-  expect(await scroller.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true);
-  await expect(scroller).toHaveClass(/bot-strip-fade/);
+  const scroller = strip.locator('.bot-strip-scroller');
+  const measure = async (count: number) => {
+    shown = many(count);
+    await open(page, '/', { lang: 'en', theme: 'light' });
+    await expect(strip.locator('[data-bot-handle]')).toHaveCount(count);
+    await page.mouse.move(900, 600);
+    await sidebarOf(page).screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-${count + 1}-slots-light.png` });
+    return scroller.evaluate((node) => {
+      const slots = [...node.children].map((slot) => slot.getBoundingClientRect());
+      return {
+        perRow: slots.filter((slot) => Math.abs(slot.top - slots[0].top) < 1).length,
+        rows: new Set(slots.map((slot) => Math.round(slot.top))).size,
+        height: Math.round(node.closest('section')!.getBoundingClientRect().height),
+        scrolls: node.scrollHeight > node.clientHeight + 1,
+        sideways: node.scrollWidth > node.clientWidth + 1,
+      };
+    });
+  };
+  const one = await measure(3);
+  expect(one).toMatchObject({ perRow: 4, rows: 1, scrolls: false, sideways: false });
+  const two = await measure(7);
+  expect(two).toMatchObject({ perRow: 4, rows: 2, scrolls: false, sideways: false });
+  expect(two.height).toBeGreaterThan(one.height + 55);
+  // Taller lines (an emoji in every name, a browser's smallest font size) leave two full rows still.
+  expect(await scroller.evaluate((node) => {
+    const style = document.createElement('style');
+    style.textContent = '.bot-strip-rows > * > span { font-size: 12px !important; }';
+    document.head.append(style);
+    node.querySelectorAll('[data-bot-handle] > span').forEach((name) => { name.textContent = '🧪 测试'; });
+    const over = node.scrollHeight - node.clientHeight;
+    style.remove();
+    return over;
+  })).toBeLessThanOrEqual(0);
+  const more = await measure(12);
+  expect(more).toMatchObject({ perRow: 4, rows: 4, scrolls: true, sideways: false });
+  expect(Math.abs(more.height - two.height)).toBeLessThanOrEqual(1);
+
+  // The second row stays whole above the soft lower edge, its names included.
+  await expect(scroller).toHaveClass(/bot-strip-more-below/);
+  const spare = await scroller.evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    return box.bottom - node.children[7].getBoundingClientRect().bottom;
+  });
+  expect(spare).toBeGreaterThanOrEqual(14);
+
+  // Add is the last slot: at the end of the scroll it stands whole, and nothing is left below.
+  const target = (await scroller.boundingBox())!;
+  await page.mouse.move(target.x + target.width / 2, target.y + 60);
+  await page.mouse.wheel(0, 600);
+  await expect(scroller).not.toHaveClass(/bot-strip-more-below/);
+  await expect(scroller).toHaveClass(/bot-strip-more-above/);
+  await expect(strip.getByRole('button', { name: 'Add a Bot' })).toBeInViewport({ ratio: 1 });
+  // The upper edge closes over the names of the row above (their letters end 1.5px over the line's end)
+  // and opens before the unread counts of the first whole row, which stand 4px over their avatars.
+  const edge = await scroller.evaluate((node) => {
+    const top = node.getBoundingClientRect().top;
+    const slots = [...node.children].map((slot) => slot.getBoundingClientRect());
+    return {
+      closed: parseFloat(getComputedStyle(node).getPropertyValue('--bot-strip-above')) - 1,
+      letters: Math.max(...slots.filter((slot) => slot.top < top).map((slot) => slot.bottom - top)) - 1.5,
+      counts: Math.min(...slots.filter((slot) => slot.top >= top).map((slot) => slot.top - top)) - 4,
+    };
+  });
+  expect(edge.letters).toBeLessThanOrEqual(edge.closed);
+  expect(edge.counts).toBeGreaterThanOrEqual(edge.closed);
   await page.mouse.move(900, 600);
-  await sidebarOf(page).screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-overflow-light.png` });
+  await sidebarOf(page).screenshot({ animations: 'disabled', path: `${SHOTS}/bots-strip-scrolled-light.png` });
+
+  // The open Bot is scrolled into view whole: neither its avatar nor its name lies under a soft edge.
+  await open(page, '/chat/ses_more5', { lang: 'en', theme: 'light' });
+  const openSlot = strip.locator('[data-bot-handle="more5"]');
+  await expect.poll(() => openSlot.evaluate((node) => {
+    const slot = node.getBoundingClientRect();
+    const box = node.parentElement!.getBoundingClientRect();
+    return slot.top - box.top >= 19 && box.bottom - slot.bottom >= 14;
+  })).toBe(true);
   expect(denied).toEqual([]);
 });
 
@@ -767,11 +840,13 @@ test('with more Bots than fit, the strip scrolls and Add stays pinned at the rig
 // scroll takes it away at once; avatars sliding under a still pointer open
 // nothing, and the next avatar the pointer moves onto opens its own card.
 test('scrolling the strip closes the hover card until the pointer moves onto an avatar', async ({ page }) => {
-  const { denied } = await serveBots(page, 'en', [MAIN, CSO, PM, ...EXTRA]);
+  // The card waits five seconds; the page's clock is moved on instead of sat out.
+  await page.clock.install();
+  const { denied } = await serveBots(page, 'en', many(12));
   await page.setViewportSize(DESKTOP);
   await open(page, '/', { lang: 'en' });
   const strip = sidebarOf(page).getByRole('region', { name: 'Bots' });
-  const scroller = strip.locator('[data-bot-handle]').first().locator('xpath=..');
+  const scroller = strip.locator('.bot-strip-scroller');
   const cards = page.getByRole('dialog');
   const centre = async (handle: string) => {
     const box = (await strip.locator(`[data-bot-handle="${handle}"] button`).boundingBox())!;
@@ -781,30 +856,37 @@ test('scrolling the strip closes the hover card until the pointer moves onto an 
   for (const scroll of ['wheel', 'drag or touch'] as const) {
     const start = await centre('cso');
     await page.mouse.move(start.x, start.y, { steps: 3 });
+    await page.clock.runFor(3_000);
+    await expect(cards).toHaveCount(0);
+    await page.clock.runFor(2_500);
     await expect(cards.filter({ hasText: '@cso' })).toBeVisible();
-    if (scroll === 'wheel') await page.mouse.wheel(120, 0);
+    if (scroll === 'wheel') await page.mouse.wheel(0, 66);
     // Any other scroll reaches the strip as the same scroll event.
-    else await scroller.evaluate((node) => node.scrollBy({ left: 120 }));
+    else await scroller.evaluate((node) => node.scrollBy({ top: 66 }));
     await expect(cards).toHaveCount(0);
     // Another avatar now sits under the still pointer: well past the open delay, no card.
-    await page.waitForTimeout(800);
+    await page.clock.runFor(6_000);
     await expect(cards).toHaveCount(0);
     // Moving within that avatar is not moving onto one.
     await page.mouse.move(start.x + 3, start.y + 1);
-    await page.waitForTimeout(500);
+    await page.clock.runFor(6_000);
     await expect(cards).toHaveCount(0);
     // The next avatar the pointer moves onto opens its card.
-    const next = await scroller.evaluate((node, x) => {
-      const slot = [...node.querySelectorAll<HTMLElement>('[data-bot-handle]')]
-        .find((item) => item.getBoundingClientRect().left > x + 10);
+    const next = await scroller.evaluate((node, at) => {
+      const slot = [...node.querySelectorAll<HTMLElement>('[data-bot-handle]')].find((item) => {
+        const box = item.getBoundingClientRect();
+        return box.left > at.x + 10 && box.top < at.y && box.bottom > at.y;
+      });
       return slot!.dataset.botHandle!;
-    }, start.x);
+    }, start);
     const target = await centre(next);
     await page.mouse.move(target.x, target.y, { steps: 3 });
+    await page.clock.runFor(5_500);
     await expect(cards.filter({ hasText: `@${next}` })).toBeVisible();
     await page.mouse.move(900, 600);
+    await page.clock.runFor(500);
     await expect(cards).toHaveCount(0);
-    await scroller.evaluate((node) => node.scrollTo({ left: 0 }));
+    await scroller.evaluate((node) => node.scrollTo({ top: 0 }));
   }
   expect(denied).toEqual([]);
 });
@@ -1238,7 +1320,7 @@ test('two open tabs follow a Bot removal and a switch change to the server\'s ba
   const popover = a.getByRole('dialog', { name: '收件箱' });
   await expect(popover).not.toContainText('首席安全官');
   await popover.getByRole('button', { name: '通知设置' }).click();
-  await popover.getByRole('switch', { name: '会话消息' }).click();
+  await popover.getByRole('switch', { name: '话题消息' }).click();
 
   // Both tabs show the number the server gives every reader.
   await expect.poll(() => badgeTotal()).toBe(3);
@@ -1256,9 +1338,9 @@ test('on a phone the Inbox opens with one plain search bar', async ({ page }) =>
   await serveBots(page, 'zh', [MAIN, CSO, PM]);
   await page.setViewportSize({ width: 390, height: 844 });
   await open(page, '/inbox', { lang: 'zh', theme: 'light' });
-  const search = page.locator('main').getByRole('button', { name: '搜索全部会话' });
+  const search = page.locator('main').getByRole('button', { name: '搜索全部对话' });
   await expect(search).toBeVisible();
-  await expect(search).toHaveText('搜索全部会话');
+  await expect(search).toHaveText('搜索全部对话');
   expect(await search.evaluate((node) => {
     const style = getComputedStyle(node);
     return [node.getBoundingClientRect().height, style.borderTopWidth, style.boxShadow];
@@ -1284,12 +1366,12 @@ for (const theme of ['light'] as const) {
     await expect(nav.getByRole('link', { name: '工作台' })).toBeVisible();
     await expect(nav.getByRole('button', { name: '新建', exact: true })).toHaveCount(0);
     await expect(page.locator('main').getByRole('button', { name: '首席安全官，2 条未读', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '在 中文项目 里新建会话' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '在 中文项目 里新开' })).toBeVisible();
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-phone-workbench-${theme}.png` });
 
     // The brand header stays the brand (logo and name, as before), 44px tall, with no
-    // page action in it; the tab names the page for assistive tech only. New project
-    // sits on the Projects title row, and both sections are titled alike.
+    // page action in it; the tab names the page for assistive tech only. The topics section
+    // carries the `+` button, and both sections are titled alike.
     const brand = page.locator('header').filter({ has: page.getByRole('link', { name: /Avibe/ }) });
     await expect(brand).toBeVisible();
     expect((await brand.boundingBox())!.height).toBeCloseTo(44, 0);
@@ -1297,23 +1379,23 @@ for (const theme of ['light'] as const) {
     await expect(brand.getByRole('link', { name: /Avibe/ })).toHaveAttribute('href', '/');
     await expect(brand.getByRole('button')).toHaveCount(0);
     const titles = page.locator('main').getByRole('heading', { level: 2 });
-    await expect(titles).toHaveText(['伙伴', '项目']);
+    await expect(titles).toHaveText(['伙伴', '话题']);
     const looks = await titles.evaluateAll((nodes) => nodes.map((node) => {
       const style = getComputedStyle(node);
       return [style.fontSize, style.fontWeight, style.color, style.letterSpacing, node.getBoundingClientRect().left].join(' ');
     }));
     expect(new Set(looks).size).toBe(1);
-    const projectsRow = page.locator('main div').filter({ has: page.getByRole('heading', { name: '项目', level: 2 }) }).last();
-    await expect(projectsRow.getByRole('button', { name: '新建项目' })).toBeVisible();
+    const topicsRow = page.locator('main div').filter({ has: page.getByRole('heading', { name: '话题', level: 2 }) }).last();
+    await expect(topicsRow.getByRole('button', { name: '新建' })).toBeVisible();
     // A project row has no chevron (the whole row opens it, and its folder opens with
-    // it), and its ＋ and the New project button are plain icons, the ⋯'s own color.
+    // it), and its ＋ and the New button are plain icons, the ⋯'s own color.
     const projectToggle = page.locator('main').getByRole('button', { name: /^中文项目/ });
     await expect(projectToggle).toHaveAttribute('aria-expanded', 'false');
     await expect(projectToggle.locator('svg')).toHaveCount(1);
     const tone = (name: string | RegExp) => page.locator('main').getByRole('button', { name }).first().evaluate((node) => getComputedStyle(node).color);
     const plain = await tone('项目操作');
-    expect(await tone('在 中文项目 里新建会话')).toBe(plain);
-    expect(await tone('新建项目')).toBe(plain);
+    expect(await tone('在 中文项目 里新开')).toBe(plain);
+    expect(await tone('新建')).toBe(plain);
     // The first section clears the header by the page's own top padding, no more.
     const headerBottom = (await brand.boundingBox())!.y + (await brand.boundingBox())!.height;
     const firstGap = (await titles.first().boundingBox())!.y - headerBottom;

@@ -79,14 +79,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence, TypeVar
 
-from sqlalchemy import and_, bindparam, func, literal, or_, select, text
+from sqlalchemy import and_, bindparam, func, literal, literal_column, or_, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now_iso_z
 from core.read_attribution import track_read_op
 from core.agent_core.harness.fork import ForkPointError, fork_point, latest_cut
-from core.agent_core.harness.projection import open_tool_calls
+from core.agent_core.harness.projection import is_reset_payload, open_tool_calls
 from core.agent_core.harness.runtime import RunTranscript
 from core.agent_core.harness.store import ContextEntry, EntryKind
 from core.agent_core.hosted_continuations import pending_hosted
@@ -96,7 +96,9 @@ from core.agent_core.messages import (
     RefusalRecovery,
     HostedRecord,
     HostedToolBlock,
+    Origin,
     TextBlock,
+    ToolCallBlock,
     ToolResultMessage,
     has_reply,
     UserMessage,
@@ -210,6 +212,94 @@ def _response_type(message: AssistantMessage, *, final: bool, display_text: str,
 
 #: What a response's display puts between two text blocks another block (a tool or hosted call, thinking) separates.
 PARAGRAPH_BREAK = "\n\n"
+
+
+def join_continuation(prefix: str, rest: str) -> str:
+    """Only collapse a duplicated space at the cut, including inside a word or a code block."""
+    if prefix.endswith(" ") and rest.startswith(" "):
+        return prefix + rest[1:]
+    return prefix + rest
+
+
+def continued_display(message: AssistantMessage, prefix: str) -> AssistantMessage:
+    """Restore Markdown context before filtering controls. Never send this display copy to the model."""
+    if not prefix:
+        return message
+    for index, block in enumerate(message.content):
+        if not isinstance(block, TextBlock) or not block.text:
+            continue
+        combined = join_continuation(prefix, block.text)
+        offset = len(combined) - len(block.text)
+        citations = tuple(
+            replace(item, start=item.start + offset, end=item.end + offset)
+            if item.start is not None and item.end is not None else item for item in block.citations or ()
+        )
+        first = replace(block, text=combined, citations=citations or None)
+        return replace(message, content=(*message.content[:index], first, *message.content[index + 1:]))
+    return message
+
+
+def continuation_prefix(conn: Connection, session_id: str, turn_id: str, *, before: int | None = None) -> str:
+    """The kept prose since the last reply. Read only this Turn and its exact context-copy IDs."""
+    return _pending_prose(conn, session_id, turn_id, before)[1]
+
+
+def _answer_boundary(table):
+    """Only transcript inputs start a new answer. Stop and resume facts are private context."""
+    return and_(table.c.type.in_(INPUT_TYPES), messages_service.exclude_context_facts(table.c.id))
+
+
+def prefix_before_steer(conn: Connection, session_id: str, turn_id: str, inputs: tuple[str, ...]) -> tuple[str, str]:
+    """Find the original response a new input left unfinished, including after restart."""
+    first = conn.scalar(select(func.min(messages.c.context_seq)).where(
+        messages.c.id.in_(inputs), messages.c.session_id == session_id, _answer_boundary(messages),
+    ))
+    return _pending_prose(conn, session_id, turn_id, first) if first is not None else ("", "")
+
+
+def _pending_prose(conn: Connection, session_id: str, turn_id: str, before: int | None) -> tuple[str, str]:
+    # Continue markers and their half copies are context, never display rows. A completed
+    # answer (including a reply superseded by a steer) owns all earlier fragments.
+    # Inputs are attributed by delivery, not by response metadata. Compute the
+    # input boundary once, not once per tool step in a long Turn.
+    incoming = messages.alias("incoming")
+    boundary = select(func.max(incoming.c.context_seq)).where(
+        incoming.c.session_id == session_id, incoming.c.context_seq.is_not(None), _answer_boundary(incoming),
+    )
+    if before is not None:
+        boundary = boundary.where(incoming.c.context_seq < before)
+    kept = literal_column(
+        "CASE WHEN type = 'assistant' AND EXISTS "
+        "(SELECT 1 FROM messages AS fact WHERE fact.id = 'continue:' || messages.id) "
+        "THEN (SELECT json_extract(copy.content_json, '$.model.message') FROM messages AS copy "
+        "WHERE copy.id = 'half:' || messages.id) END"
+    )
+    continued = literal_column(
+        "type = 'assistant' AND trim(content_text, char(9,10,13,32)) <> '' AND "
+        "json_extract(content_json, '$.model.message.stop_reason') NOT IN ('error', 'aborted')"
+    )
+    # Prefer the Turn expression index to a Session-wide ordered scan. Older
+    # schemas without that index can still execute the same statement.
+    query = select(messages.c.id, messages.c.type, kept, continued).where(
+        literal_column(f"({MESSAGE_TURN_ID_SQL})") == turn_id, literal_column("+session_id") == session_id,
+        messages.c.context_seq > func.coalesce(boundary.scalar_subquery(), 0),
+        messages.c.type.in_((*RESPONSE_TYPES, "interim")),
+    )
+    if before is not None:
+        query = query.where(messages.c.context_seq < before)
+    rows = conn.execute(query.order_by(messages.c.context_seq.desc())).all()
+    parts = []
+    last = ""
+    for row_id, kind, data, continued in rows:
+        if kind != "assistant" or continued:
+            break
+        if data:
+            last = last or row_id
+            parts.append(render_text(message_from_dict(json.loads(data))))
+    body = ""
+    for part in reversed(parts):
+        body = join_continuation(body, part)
+    return last, body
 
 
 def text_parts(message: AssistantMessage) -> list[tuple[str, TextBlock]]:
@@ -330,6 +420,26 @@ class SQLiteTranscriptStore:
 
             await self._write(session_id, publish)
         return snapshot
+
+    async def load_tail_open_tool_calls(
+        self,
+        session_id: str,
+    ) -> Optional[tuple[tuple[ContextEntry, ToolCallBlock], ...]]:
+        """Fast tail check for open tool calls on the latest response.
+
+        Returns the open ``(response_entry, call)`` pairs on the Session's latest
+        committed response (or ``()`` when there is no response after the latest
+        reset), or ``None`` when inconclusive so callers fall back to
+        ``load_for_run``.
+        """
+        return await asyncio.to_thread(self._load_tail_open_tool_calls, session_id)
+
+    def _load_tail_open_tool_calls(
+        self,
+        session_id: str,
+    ) -> Optional[tuple[tuple[ContextEntry, ToolCallBlock], ...]]:
+        with self._engine.connect() as conn:
+            return load_tail_open_tool_calls(conn, session_id)
 
     async def load_for_preview(self, session_id: str, *, context_seq: int | None = None) -> RunTranscript:
         """Project a current or historical snapshot without publishing checkpoint metadata."""
@@ -466,8 +576,8 @@ class SQLiteTranscriptStore:
             alt_models = [model]
             if rendered is not None and rendered.unnumbered_room_header and row["type"] == "user":
                 from core.agent_input import stamp_room_number
-                from core.bots import bot_handle_for_session_id
                 from storage import room_numbers
+                from storage.agent_session_rows import bot_handle_for_session
                 from storage.rooms import room_of, shown_id
 
                 try:
@@ -478,7 +588,7 @@ class SQLiteTranscriptStore:
 
                     logging.getLogger(__name__).warning("Could not read room number for %s", message_id, exc_info=True)
                 else:
-                    active_message = stamp_room_number(message, bot_handle_for_session_id(room) or room, number)
+                    active_message = stamp_room_number(message, bot_handle_for_session(conn, room) or room, number)
                     if active_message is not message:
                         active_model = _canonical(
                             {"version": PAYLOAD_VERSION, "message": message_to_dict(active_message)}, "input"
@@ -609,6 +719,10 @@ class SQLiteTranscriptStore:
         if not isinstance(message, AssistantMessage):
             raise TypeError("append_response takes an AssistantMessage")
         row_metadata = dict(metadata or {})
+        if turn_id is not None and any(
+            isinstance(block, TextBlock) and block.text for block in message.content
+        ):
+            message = await asyncio.to_thread(self._clean_resumed_controls, session_id, turn_id, message, row_metadata)
         if message.error_kind == "overflow":
             row_metadata["overflow_partial"] = True
         if message.refusal_omitted is not None:
@@ -633,7 +747,16 @@ class SQLiteTranscriptStore:
         model = _canonical(response, "response")
         if replied is None:
             replied = has_reply(stored_message)
-        display_text = self._render(stored_message, final=final, replied=replied)
+        # Only the display owns the whole document. The canonical response stays suffix-only.
+        # This Session's transcript writer serializes appends; render before taking the write lock.
+        display = stored_message
+        if turn_id and message.stop_reason not in _UNFINISHED_STOP_REASONS and render_text(message).strip():
+            def read_prefix() -> str:
+                with self._engine.connect() as conn:
+                    return continuation_prefix(conn, session_id, turn_id)
+
+            display = continued_display(stored_message, await asyncio.to_thread(read_prefix))
+        display_text = self._render(display, final=final, replied=replied)
         resolved_type = _response_type(
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
@@ -641,7 +764,7 @@ class SQLiteTranscriptStore:
         from core.closing_slip import for_people, read
 
         for_a_person = await asyncio.to_thread(
-            for_people, self._engine, session_id, display_text, stored_message, final=final or superseded) if "{" in display_text else display_text
+            for_people, self._engine, session_id, display_text, final=final or superseded, silent="<silent" in render_text(display).lower()) if "{" in display_text else display_text
         prepared = {}
 
         def work(conn: Connection) -> ContextEntry:
@@ -703,6 +826,118 @@ class SQLiteTranscriptStore:
             )
 
         return await self._write(session_id, work, images=(stored_message, prepared))
+
+    def _clean_resumed_controls(
+        self, session_id: str, turn_id: str, message: AssistantMessage, metadata: dict[str, Any],
+    ) -> AssistantMessage:
+        """Remove resumed private controls before the response enters the transcript."""
+        from core.reply_enhancer import resumed_control_cut
+
+        inline = []
+        for block in message.content:
+            if isinstance(block, TextBlock) and block.text is not None:
+                inline.append(block.text)
+            elif inline:
+                break
+        body = "".join(inline)
+        if not body:
+            return message
+
+        with self._engine.connect() as conn:
+            response = conn.execute(
+                select(messages.c.id, messages.c.context_seq)
+                .where(
+                    messages.c.session_id == session_id, messages.c.context_seq.is_not(None),
+                    messages.c.type.in_(RESPONSE_TYPES),
+                )
+                .order_by(messages.c.context_seq.desc()).limit(1)
+            ).first()
+            if response is None:
+                return message
+            source_id = response.id.removeprefix("half:")
+            turn = literal_column(f"({MESSAGE_TURN_ID_SQL})")
+            original = conn.execute(select(
+                messages.c.content_json, messages.c.context_seq,
+                func.json_extract(messages.c.metadata_json, "$.interrupted_control").label("control"),
+            ).where(
+                messages.c.id == source_id, messages.c.session_id == session_id, turn == turn_id,
+            )).first()
+            if original is None:
+                return message
+            if conn.scalar(select(messages.c.id).where(
+                messages.c.session_id == session_id, messages.c.context_seq > response.context_seq,
+                _answer_boundary(messages),
+            ).limit(1)) is not None:
+                return message
+
+            previous = message_from_dict(json.loads(original.content_json)["model"]["message"])
+            if not isinstance(previous, AssistantMessage) or previous.stop_reason != "error":
+                return message
+            prefix = continuation_prefix(conn, session_id, turn_id, before=original.context_seq)
+            if response.id.startswith("half:"):
+                if conn.scalar(select(messages.c.id).where(messages.c.id == f"continue:{source_id}")) is None:
+                    return message
+            elif not prefix:
+                # A control-only cut has no new context copy. It still belongs to
+                # the explicit continuation whose earlier text is already kept.
+                return message
+            previous = continued_display(previous, prefix)
+        # A control-only response has no new half. Its raw private words were
+        # discarded before commit; only its Markdown-checked parser state remains.
+        prior = original.control or render_text(previous)
+        length, control = resumed_control_cut(prior, body, interrupted=message.stop_reason == "error")
+        assert 0 <= length <= len(body)
+        if control and message.stop_reason == "error":
+            metadata["interrupted_control"] = control
+        if not length:
+            return message
+        content = []
+        for block in message.content:
+            if length and isinstance(block, TextBlock) and block.text is not None:
+                if length >= len(block.text):
+                    length -= len(block.text)
+                    continue
+                citations = tuple(
+                    replace(item, start=item.start - length, end=item.end - length)
+                    for item in block.citations or () if item.start is not None and item.end is not None and item.start >= length
+                )
+                block = replace(block, text=block.text[length:], citations=citations or None)
+                length = 0
+            content.append(block)
+        return replace(message, content=tuple(content))
+
+    async def append_stream_continuation(
+        self, session_id: str, turn_id: str, row_id: str, origin: Origin, body: str,
+    ) -> None:
+        """Keep the shown prose and a resume instruction, without replaying the failed response's native parts."""
+        def work(conn: Connection) -> None:
+            mid = f"continue:{row_id}"
+            if conn.scalar(select(messages.c.id).where(messages.c.id == mid)):
+                return
+            at = utc_now_iso_z(timespec="microseconds")
+            _append_half_copy(conn, session_id, turn_id, f"half:{row_id}", at, origin, body)
+            fact = UserMessage((TextBlock(
+                text="[The connection to the model was lost while writing the preceding answer. "
+                "Continue at the very character where it stopped, without repeating the text already written. "
+                "Your text is joined to it exactly as it comes: begin with a space if a new word begins there, "
+                "with none if the word goes on or a space already stands there.]",
+            ),))
+            conn.execute(messages.insert().values(
+                id=mid, session_id=session_id, platform="avibe", author="system", source="harness",
+                type="agent_initiated", content_json=json.dumps({"model": {
+                    "version": PAYLOAD_VERSION, "message": message_to_dict(fact),
+                }}), metadata_json=json.dumps({"half_of_turn": turn_id}),
+                created_at=at, updated_at=at, read_at=at, context_seq=_next_context_seq(conn, session_id),
+            ))
+
+        await self._write(session_id, work)
+
+    async def append_delivered_stream_tail(self, session_id: str, turn_id: str, origin: Origin, body: str) -> None:
+        """Keep the final fragment of an interrupted answer accepted by the IM transport."""
+        def work(conn: Connection) -> None:
+            _append_terminal_half(conn, session_id, turn_id, utc_now_iso_z(timespec="microseconds"), origin, body)
+
+        await self._write(session_id, work)
 
     async def append_tool_result(
         self,
@@ -888,7 +1123,7 @@ class SQLiteTranscriptStore:
                 existing = _idle_reset_divider(conn, session_id, reset_event_id=view.reset.row_id)
                 if existing is not None:
                     return {"ok": True, "changed": False, "message": existing, "topics": _divide_topics(conn, session_id, notice)}
-            from storage import message_revisions, person_stop, quota_continuations, quota_episode
+            from storage import matters, message_revisions, person_stop, quota_continuations, quota_episode
 
             # A reset must not admit a prompt about the discarded conversation.
             wait = quota_continuations.pending(conn, session_id)
@@ -900,6 +1135,10 @@ class SQLiteTranscriptStore:
             # A pending Stop pointer must not leak across a reset.
             person_stop.clear(conn, session_id)
             message_revisions.clear_head(conn, session_id)
+            with matters.aside(conn, session_id):
+                if matters.in_hand(conn, session_id):  # The line others see of it was made of that (``core.closing_slip``).
+                    conn.exec_driver_sql("DELETE FROM session_who_lines WHERE session_id = ?", (session_id,))
+                matters.session_ended(conn, session_id, how="reset")
             payload = compaction_payload(
                 view, len(view.units), mode="dropped", reason="overflow", checkpoint="", state=(),
                 earlier_record=None, tokens_before=tokens_before, threshold=0, window=0,
@@ -1166,16 +1405,37 @@ def append_shown_half(conn: Connection, turn: Mapping[str, Any]) -> bool:
             break
     if origin is None:
         return False  # The bubble is an earlier Turn's.
-    half = AssistantMessage((TextBlock(text=shown.content_text),), origin, "stop")
-    conn.execute(messages.insert().values(
-        id=f"half:{turn['id']}", session_id=turn["session_id"], platform="avibe", author="agent", source="agent",
-        type="assistant", content_json=json.dumps({"model": {"version": PAYLOAD_VERSION, "message": message_to_dict(half)}}),
-        # The chat already shows these words. Not the Turn's ``turn_id``: this is no work of the Turn.
-        metadata_json=json.dumps({TRANSCRIPT_COPY_KEY: "interim", "half_of_turn": turn["id"]}),
-        created_at=turn["terminal_at"], updated_at=turn["terminal_at"], read_at=turn["terminal_at"],
-        context_seq=_next_context_seq(conn, turn["session_id"]),
-    ))
+    body = shown.content_text
+    # Continuation already committed the earlier fragments. A stitched unfinished bubble
+    # carries the last response's ID so only the newly displayed suffix enters history.
+    prefix = continuation_prefix(conn, turn["session_id"], turn["id"]).lstrip()
+    if prefix:
+        if not body.startswith(prefix):
+            return False
+        body = body[len(prefix):]
+    if not body.strip():
+        return False
+    _append_terminal_half(conn, turn["session_id"], turn["id"], turn["terminal_at"], origin, body)
     return True
+
+
+def _append_terminal_half(conn: Connection, session_id: str, turn_id: str, at: str, origin: Origin, body: str) -> None:
+    row_id = f"half:{turn_id}"
+    if conn.scalar(select(messages.c.id).where(messages.c.id == row_id)) is None:
+        _append_half_copy(conn, session_id, turn_id, row_id, at, origin, body)
+
+
+def _append_half_copy(
+    conn: Connection, session_id: str, turn_id: str, row_id: str, at: str, origin: Origin, body: str,
+) -> None:
+    half = AssistantMessage((TextBlock(text=body),), origin, "stop")
+    conn.execute(messages.insert().values(
+        id=row_id, session_id=session_id, platform="avibe", author="agent", source="agent",
+        type="assistant", content_json=json.dumps({"model": {"version": PAYLOAD_VERSION, "message": message_to_dict(half)}}),
+        # The chat already shows these words. This copy is context, not a new response of the Turn.
+        metadata_json=json.dumps({TRANSCRIPT_COPY_KEY: "interim", "half_of_turn": turn_id}),
+        created_at=at, updated_at=at, read_at=at, context_seq=_next_context_seq(conn, session_id),
+    ))
 
 
 def append_stop_fact(conn: Connection, turn: Mapping[str, Any], model_text: str, *, tools_settled: bool = False) -> bool:
@@ -1238,7 +1498,7 @@ def _turn_origin(
         .where(
             messages.c.session_id == session_id,
             messages.c.context_seq.is_not(None),
-            messages.c.type.in_(INPUT_TYPES), messages.c.id.not_like("stop:%"),
+            messages.c.type.in_(INPUT_TYPES), messages_service.exclude_context_facts(messages.c.id),
         )
         .order_by(messages.c.context_seq.desc())
         .limit(1)
@@ -1684,7 +1944,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
         .where(
             messages.c.session_id == session_id,
             messages.c.context_seq > response.context_seq,
-            messages.c.type.in_(INPUT_TYPES), messages.c.id.not_like("stop:%"),
+            messages.c.type.in_(INPUT_TYPES), messages_service.exclude_context_facts(messages.c.id),
         )
         .limit(1)
     ).first()
@@ -1721,6 +1981,126 @@ def fork_link(conn: Connection, session_id: str) -> Optional[tuple[str, int]]:
     if not isinstance(anchor, int) or isinstance(anchor, bool) or anchor < 0:
         raise TranscriptError(f"Session {session_id} has an invalid fork_source_context_seq: {anchor!r}")
     return source, anchor
+
+
+def load_tail_open_tool_calls(
+    conn: Connection,
+    session_id: str,
+) -> Optional[tuple[tuple[ContextEntry, ToolCallBlock], ...]]:
+    """Bounded tail lookup of open tool calls on the latest response.
+
+    Reads only the Session's latest response across its fork chain plus any
+    trailing ``tool_result``/``compaction`` events after that response. Returns
+    ``()`` when no response exists after a conversation reset, a non-empty tuple
+    when the latest response has unmatched tool calls, or ``None`` when
+    inconclusive (e.g. a ``context_return`` boundary, a response without tool
+    calls, or all calls on the latest response already matched) so callers can
+    fall back to the full runtime transcript read.
+    """
+    chain = _ancestry(conn, session_id)
+    if latest_return(conn, chain) is not None:
+        return None
+    latest_member: Optional[str] = None
+    latest_row: Optional[Mapping[str, Any]] = None
+    for member, bound in chain:
+        conditions = [
+            messages.c.session_id == member,
+            messages.c.context_seq.is_not(None),
+            messages.c.type.in_(RESPONSE_TYPES),
+        ]
+        if bound is not None:
+            conditions.append(messages.c.context_seq <= bound)
+        row = conn.execute(
+            select(
+                messages.c.id,
+                messages.c.context_seq,
+                messages.c.content_json,
+                messages.c.created_at,
+                messages.c.type,
+                messages.c.metadata_json,
+            )
+            .where(*conditions)
+            .order_by(messages.c.context_seq.desc())
+            .limit(1)
+        ).mappings().first()
+        if row is not None and (
+            latest_row is None or int(row["context_seq"]) > int(latest_row["context_seq"])
+        ):
+            latest_member = member
+            latest_row = row
+    if latest_row is None or latest_member is None:
+        return ()
+    resp_seq = int(latest_row["context_seq"])
+    # Check for any compaction/reset after the latest response.
+    for member, bound in chain:
+        conditions = [
+            agent_events.c.session_id == member,
+            agent_events.c.event_type == _EVENT_TYPE_BY_KIND["compaction"],
+            agent_events.c.visibility == CONTEXT_VISIBILITY,
+            agent_events.c.context_seq > resp_seq,
+        ]
+        if bound is not None:
+            conditions.append(agent_events.c.context_seq <= bound)
+        compactions = list(
+            conn.execute(
+                select(
+                    agent_events.c.id,
+                    agent_events.c.context_seq,
+                    agent_events.c.content_json,
+                    agent_events.c.created_at,
+                    agent_events.c.event_type,
+                    agent_events.c.visibility,
+                    agent_events.c.metadata_json,
+                )
+                .where(*conditions)
+                .order_by(agent_events.c.context_seq.desc())
+            ).mappings()
+        )
+        if compactions:
+            compactions = hydrate_event_rows(conn, compactions)
+            for comp in compactions:
+                entry = _event_entry(member, comp)
+                if is_reset_payload(entry.context_seq, entry.payload):
+                    return ()
+                return None
+    response_entry = _message_entry(latest_member, latest_row)
+    if not isinstance(response_entry.message, AssistantMessage) or not response_entry.message.tool_calls:
+        return None
+    settled_ids: set[str] = set()
+    for member, bound in chain:
+        conditions = [
+            agent_events.c.session_id == member,
+            agent_events.c.event_type == "tool_result",
+            agent_events.c.visibility == CONTEXT_VISIBILITY,
+            agent_events.c.context_seq > resp_seq,
+        ]
+        if bound is not None:
+            conditions.append(agent_events.c.context_seq <= bound)
+        result_rows = list(
+            conn.execute(
+                select(
+                    agent_events.c.id,
+                    agent_events.c.context_seq,
+                    agent_events.c.content_json,
+                    agent_events.c.created_at,
+                    agent_events.c.event_type,
+                    agent_events.c.visibility,
+                    agent_events.c.metadata_json,
+                ).where(*conditions)
+            ).mappings()
+        )
+        if result_rows:
+            result_rows = hydrate_event_rows(conn, result_rows)
+            for result_row in result_rows:
+                event_entry = _event_entry(member, result_row)
+                if isinstance(event_entry.message, ToolResultMessage):
+                    settled_ids.add(event_entry.message.tool_call_id)
+    unmatched = tuple(
+        (response_entry, call)
+        for call in response_entry.message.tool_calls
+        if call.id not in settled_ids
+    )
+    return unmatched if unmatched else None
 
 
 def _ancestry(conn: Connection, session_id: str) -> list[tuple[str, Optional[int]]]:

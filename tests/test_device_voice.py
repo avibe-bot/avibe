@@ -53,6 +53,16 @@ def short_device_dir():
 
 
 @pytest.fixture
+def legacy_host(monkeypatch):
+    """Model the released host for new-plugin compatibility, never new Session authority."""
+    from core.handlers import device_voice
+
+    async def legacy(controller, request, *, run_sync=asyncio.to_thread, emit=None, peer=None):
+        return await device_voice._handle_legacy_device_voice(controller, request, run_sync=run_sync, emit=emit)
+    monkeypatch.setattr(device_voice, "handle_device_voice", legacy)
+
+
+@pytest.fixture
 def controller():
     ensure_sqlite_state()
     agents = VibeAgentStore()
@@ -181,7 +191,7 @@ async def test_remote_caller_cannot_use_device_proxy(monkeypatch, action):
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="The optional v1 host transport is Unix-only")
 @pytest.mark.parametrize("target,capability", [("main", None), ("writer-1", None), ("main", "local"), ("main", "legacy"), ("main", "old_host")])
-async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeypatch, tmp_path, caplog, target, capability):
+async def test_real_two_turn_socket_codec_host_cloud(legacy_host, plugin, controller, monkeypatch, tmp_path, caplog, target, capability):
     """Only cloud providers and native model work are synthetic; wire/host/DB real."""
     from avibe_device.codec import Codec
     from avibe_device.host import Host
@@ -939,6 +949,37 @@ async def test_abort_cancels_pending_voice_capability(plugin, tmp_path, pending)
         await runner.cleanup()
 
 
+def test_each_box_speaks_in_the_voice_of_the_partner_it_is_open_with(monkeypatch, tmp_path):
+    from core.bots import BotService
+    from core.handlers.device_session import DeviceSessions
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.create_bot(display_name="Research", handle="research")
+        bots.update_bot("research", voice="xunanchuan_v3.1")
+        sessions = DeviceSessions(None, None, None)
+
+        def opened(box, bot, closed=False):
+            sessions.conversations[box] = SimpleNamespace(closed=closed, binding=SimpleNamespace(launch=box, bot=bot))
+
+        opened("kitchen", "main")
+        opened("desk", "research")
+        assert (sessions.voice("kitchen"), sessions.voice("desk")) == ("longanlingxin_v3.1", "xunanchuan_v3.1")
+        # A choice is heard with the next sentence, in the conversation that is open.
+        bots.update_bot("main", voice="longanhuan_v3.1")
+        assert sessions.voice("kitchen") == "longanhuan_v3.1"
+        # The box is given to another partner; then its conversation is over; then its partner is gone.
+        opened("kitchen", "research")
+        assert sessions.voice("kitchen") == "xunanchuan_v3.1"
+        opened("kitchen", "main", closed=True)
+        assert (sessions.voice("kitchen"), sessions.voice("unknown")) == (None, None)
+        bots.remove_bot("research")
+        assert sessions.voice("desk") is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["transcribe", "speech"])
 async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
@@ -946,7 +987,7 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
 
     started, cancelled, disconnected = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def pending_cloud(_config, actual_action, _value):
+    async def pending_cloud(_config, actual_action, _value, **_):
         assert actual_action == action
         started.set()
         try:
@@ -955,9 +996,21 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
             cancelled.set()
 
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", pending_cloud)
-    app = create_app(SimpleNamespace(config=SimpleNamespace()))
+    from core.handlers.device_session import DeviceSessions
+    controller = SimpleNamespace(config=SimpleNamespace())
+    sessions = DeviceSessions(controller, SimpleNamespace(verify_peer=lambda _peer: None), None)
+    controller.device_sessions = sessions
+    # This test owns HTTP-disconnect cleanup, not peer authority (real UDS is
+    # covered by test_device_session_e2e). Keep the consuming cloud call real.
+    conversation = SimpleNamespace(closed=False)
+    monkeypatch.setattr(sessions, "_conversation", lambda _cid: conversation)
+    async def checked(*_):
+        return None
+    monkeypatch.setattr(sessions, "check", checked)
+    app = create_app(controller)
     payload = new_request("device.voice", {
         "action": action, "audio" if action == "transcribe" else "text": "synthetic",
+        **({"conversation_id": "test", "request_id": str(uuid4())} if action == "transcribe" else {}),
     }).to_payload()
     first = True
 
@@ -1027,6 +1080,55 @@ async def test_an_empty_transcript_crosses_the_host_as_nothing_heard(monkeypatch
                 await cloud_audio(config, "transcribe", wav)
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("with_voice", "without", "bodies"), [
+    (200, 200, 1),
+    (422, 200, 2),  # A cloud from before the voices: heard all the same, in the cloud's own voice.
+    (422, 422, 2),  # It was not the voice: asked once more, and no more than once.
+    (502, 200, 1),  # Any other failure is told as it was before.
+])
+async def test_a_cloud_that_refuses_the_voice_still_speaks(monkeypatch, with_voice, without, bodies):
+    from config.v2_config import V2Config
+    from core.handlers.device_voice import VoiceUpstreamFailure, cloud_audio
+
+    asked, clock = [], [0.0]
+    # The first answer takes 55 of the 60 seconds: both questions share them.
+    monkeypatch.setattr("core.handlers.device_voice.time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=time.monotonic_ns))
+    limits = []
+    real_post = aiohttp.ClientSession.post
+
+    def post(self, *args, **kwargs):
+        limits.append(kwargs["timeout"].total)
+        return real_post(self, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+
+    async def speech(request):
+        asked.append(await request.json())
+        clock[0] = 55.0
+        status = with_voice if "voice" in asked[-1] else without
+        return web.Response(body=audio(), content_type="audio/wav") if status == 200 else web.Response(status=status)
+
+    cloud = web.Application()
+    cloud.router.add_post("/v1/audio/speech", speech)
+    runner, port = await site(cloud)
+    try:
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config",
+                            lambda _: SimpleNamespace(base_url=f"http://127.0.0.1:{port}",
+                                                      instance_id="synthetic-instance", device_secret="synthetic"))
+        speak = cloud_audio(V2Config.default(), "speech", "你好。", voice="xunanchuan_v3.1")
+        if (without if bodies == 2 else with_voice) == 200:
+            assert (await speak)["audio"] == base64.b64encode(audio()).decode()
+        else:
+            with pytest.raises(VoiceUpstreamFailure):
+                await speak
+    finally:
+        await runner.cleanup()
+    assert asked == [{"text": "你好。", "voice": "xunanchuan_v3.1"}, {"text": "你好。"}][:bodies]
+    assert limits == [60, 5][:bodies]
 
 
 @pytest.mark.parametrize("phrase, expected", [

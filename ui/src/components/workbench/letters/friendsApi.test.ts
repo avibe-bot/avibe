@@ -11,16 +11,7 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => {
 
 import { isApiFetchDeadlineAbort } from '@/lib/apiFetch';
 
-import {
-  createFriendsClient,
-  FriendsApiError,
-  parseFriendFindResult,
-  parseFriendsAnswerOutcome,
-  parseFriendsCountSnapshot,
-  parseFriendsEditOutcome,
-  parseFriendsRefusal,
-  parseFriendsSnapshot,
-} from './friendsApi';
+import { createFriendsClient, exchangedLetterState, FriendsApiError, parseFriendFindResult, parseFriendsAnswerOutcome, parseFriendsCountSnapshot, parseFriendsEditOutcome, parseFriendsRefusal, parseFriendsSnapshot } from './friendsApi';
 import { LETTERS_POST_DEADLINE_MS } from './lettersWire';
 
 afterEach(() => {
@@ -69,45 +60,6 @@ describe('friendsApi parsing and refusal codes', () => {
           same_owner_claim: false,
         },
       ],
-      requests: [
-        {
-          id: 'req_1',
-          avibe: 'north',
-          address: 'ops@north',
-          name: 'Harbor Ops',
-          wants: 'main',
-          note: 'Hello',
-          at: '2026-12-24T10:00:00Z',
-          same_owner_claim: true,
-          warning: { kind: 'other_avibe', friend: 'ops@harbor', extra: 1 },
-          key_changed_on: '2026-12-23T12:00:00Z',
-          future_field: 42,
-        },
-        {
-          id: 'req_unknown_warning',
-          avibe: 'south',
-          address: 'desk@south',
-          name: null,
-          wants: null,
-          note: '',
-          at: '2026-12-24T11:00:00Z',
-          same_owner_claim: false,
-          warning: { kind: 'unrecognized_warning', friend: 'a@b' },
-          key_changed_on: null,
-        },
-        {
-          id: 'req_missing_warning_friend',
-          avibe: 'west',
-          address: 'desk@west',
-          name: null,
-          wants: null,
-          note: '',
-          at: '2026-12-24T11:05:00Z',
-          same_owner_claim: false,
-          warning: { kind: 'other_avibe', friend: '' },
-          key_changed_on: null,
-        },
-      ],
       proposals: [
         {
           id: 'prop_1',
@@ -117,27 +69,6 @@ describe('friendsApi parsing and refusal codes', () => {
           at: '2026-12-24T12:00:00Z',
           session: 'ses_product',
           extra: 'ignored',
-        },
-      ],
-      sent: [
-        {
-          id: 'sent_1',
-          avibe: 'cedar',
-          address: 'team@cedar',
-          note: '',
-          at: '2026-12-24T13:00:00Z',
-          by: { kind: 'bot', bot: 'product' },
-          state: 'held_back',
-          extra: true,
-        },
-        {
-          id: 'sent_unknown_state',
-          avibe: 'cedar',
-          address: 'x@cedar',
-          note: '',
-          at: '2026-12-24T13:00:00Z',
-          by: { kind: 'owner', bot: null },
-          state: 'future_state',
         },
       ],
     });
@@ -164,20 +95,6 @@ describe('friendsApi parsing and refusal codes', () => {
           last: null,
         },
       ],
-      requests: [
-        {
-          id: 'req_1',
-          avibe: 'north',
-          address: 'ops@north',
-          name: 'Harbor Ops',
-          wants: 'main',
-          note: 'Hello',
-          at: '2026-12-24T10:00:00Z',
-          same_owner_claim: true,
-          warning: { kind: 'other_avibe', friend: 'ops@harbor' },
-          key_changed_on: '2026-12-23T12:00:00Z',
-        },
-      ],
       proposals: [
         {
           id: 'prop_1',
@@ -186,19 +103,6 @@ describe('friendsApi parsing and refusal codes', () => {
           reason: 'Support follow-up',
           at: '2026-12-24T12:00:00Z',
           session: 'ses_product',
-        },
-      ],
-      sent: [
-        {
-          id: 'sent_1',
-          avibe: 'cedar',
-          address: 'team@cedar',
-          name: null,
-          named: false,
-          note: '',
-          at: '2026-12-24T13:00:00Z',
-          by: { kind: 'bot', bot: 'product' },
-          state: 'held_back',
         },
       ],
       blocked: [],
@@ -226,20 +130,6 @@ describe('friendsApi parsing and refusal codes', () => {
           last: '2026-12-24T14:00:00Z',
         },
       ],
-      requests: [
-        {
-          id: 'req_2',
-          avibe: 'nimbus',
-          address: 'books@nimbus',
-          name: 'Books',
-          wants: { bot: 'finance', name: 'Finance Partner' },
-          note: 'Hi',
-          at: '2026-12-24T12:00:00Z',
-          same_owner_claim: false,
-          warning: null,
-          key_changed_on: null,
-        },
-      ],
       proposals: [
         {
           id: 'prop_2',
@@ -257,19 +147,6 @@ describe('friendsApi parsing and refusal codes', () => {
           reason: 'Legacy sync',
           at: '2026-12-24T12:15:00Z',
           session: null,
-        },
-      ],
-      sent: [
-        {
-          id: 'sent_2',
-          avibe: 'atlas',
-          address: 'desk@atlas',
-          name: 'Atlas Desk',
-          named: true,
-          note: 'Hello',
-          at: '2026-12-24T12:20:00Z',
-          by: { kind: 'bot', bot: { bot: 'product', name: 'Product Partner' } },
-          state: 'waiting',
         },
       ],
       blocked: [
@@ -293,14 +170,8 @@ describe('friendsApi parsing and refusal codes', () => {
       with: [{ bot: 'product', name: 'Product Bot', letters: 4, last: '2026-12-24T14:00:00Z' }],
       last: '2026-12-24T14:00:00Z',
     });
-    expect(parsed?.requests[0]).toMatchObject({ wants: 'finance', wants_name: 'Finance Partner' });
     expect(parsed?.proposals[0]).toMatchObject({ bot: 'product', bot_name: 'Product Partner' });
     expect(parsed?.proposals[1]).toMatchObject({ bot: 'retired_bot', bot_name: 'Retired Partner' });
-    expect(parsed?.sent[0]).toMatchObject({
-      name: 'Atlas Desk',
-      named: true,
-      by: { kind: 'bot', bot: 'product', name: 'Product Partner' },
-    });
     expect(parsed?.blocked).toEqual([
       { id: 'blk_1', avibe: 'bulk', address: 'deals@bulk', name: 'Bulk Deals', at: '2026-12-20T10:00:00Z' },
     ]);
@@ -328,8 +199,8 @@ describe('friendsApi parsing and refusal codes', () => {
   it('rejects broken 200 payloads on GET /friends, GET /friends/count, and POST endpoints', async () => {
     expect(parseFriendsSnapshot(null)).toBeNull();
     expect(parseFriendsSnapshot({})).toBeNull();
-    expect(parseFriendsSnapshot({ friends: [], requests: [], proposals: [], sent: [] })).toBeNull();
-    expect(parseFriendsSnapshot({ cannot_check: false, friends: 'bad', requests: [], proposals: [], sent: [] })).toBeNull();
+    expect(parseFriendsSnapshot({ friends: [], proposals: [] })).toBeNull();
+    expect(parseFriendsSnapshot({ cannot_check: false, friends: 'bad', proposals: [] })).toBeNull();
     expect(parseFriendsCountSnapshot(null)).toBeNull();
     expect(parseFriendsCountSnapshot({ waiting: -1 })).toBeNull();
     expect(parseFriendsCountSnapshot({ waiting: 1.5 })).toBeNull();
@@ -341,9 +212,7 @@ describe('friendsApi parsing and refusal codes', () => {
       reason: 'not_paired',
       cannot_check: false,
       friends: [],
-      requests: [],
       proposals: [],
-      sent: [],
       blocked: [],
     });
     expect(parseFriendsCountSnapshot({ available: false, reason: 'later' })).toEqual({
@@ -373,7 +242,7 @@ describe('friendsApi parsing and refusal codes', () => {
     await expect(client.addFriend({ address: 'books@nimbus' })).rejects.toBeInstanceOf(FriendsApiError);
 
     apiFetchMock.mockResolvedValueOnce(new Response('[]', { status: 200 }));
-    await expect(client.withdrawSent('s1')).rejects.toBeInstanceOf(FriendsApiError);
+    await expect(client.removeFriend('s1')).rejects.toBeInstanceOf(FriendsApiError);
   });
 
   it('parses every refusal code from pages-api.md and answer outcomes including {} and unknown future states', () => {
@@ -383,7 +252,6 @@ describe('friendsApi parsing and refusal codes', () => {
     expect(parseFriendsRefusal(409, { error: 'unknown_avibe' })).toEqual({ error: 'unknown_avibe' });
     expect(parseFriendsRefusal(422, { error: 'self' })).toEqual({ error: 'self' });
     expect(parseFriendsRefusal(409, { error: 'already_friend' })).toEqual({ error: 'already_friend' });
-    expect(parseFriendsRefusal(409, { error: 'already_asked' })).toEqual({ error: 'already_asked' });
     expect(parseFriendsRefusal(409, { error: 'limit', retry_after: 120 })).toEqual({ error: 'limit', retry_after: 120 });
     expect(parseFriendsRefusal(409, { error: 'no_own_mailbox' })).toEqual({ error: 'no_own_mailbox' });
     expect(parseFriendsRefusal(409, { error: 'confirm', key_changed_on: '2026-12-23' })).toEqual({
@@ -439,8 +307,23 @@ describe('friendsApi parsing and refusal codes', () => {
           json: () => new Promise<unknown>(() => {}),
         }) as unknown as Response,
     );
-    const hangingBody = client.withdrawSent('s1').catch((err: unknown) => err);
+    const hangingBody = client.removeFriend('s1').catch((err: unknown) => err);
     await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS);
     expect(isApiFetchDeadlineAbort(await hangingBody)).toBe(true);
+  });
+});
+
+describe('how far a letter of ours got', () => {
+  it('says that they have not added us only where the server heard it', () => {
+    expect(exchangedLetterState('left', 'not_added', false)).toBe('notAdded');
+    expect(exchangedLetterState('left', null, false)).toBe('left');
+    expect(exchangedLetterState('accepted', 'not_added', false)).toBe('accepted');
+  });
+
+  it('takes a letter whose files go before it for one that still waits: only that keeps its card looking again', () => {
+    expect(exchangedLetterState('files', null, false)).toBe('waiting');
+    for (const reason of ['file_changed', 'file_is_ours', 'takes_no_files', 'files_full', 'files_missing', 'not_up']) {
+      expect(exchangedLetterState('failed', reason, false)).toBe('notSent');
+    }
   });
 });

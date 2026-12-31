@@ -8,9 +8,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 import json
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import case, func, select, tuple_
 
-from core import mail, mail_fetch, mail_files, mail_key_notices
+from core import mail, mail_comes_down, mail_enclosed, mail_fetch, mail_files, mail_key_notices
 from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
@@ -61,16 +61,19 @@ def expire(conn, now):
 
 def trim(conn):
     """What people nobody here knows can fill of this disk. A blocked friend's letters are not counted. Whoever was answered
-    once has no more of it for that: what stays by itself has room of its own, in each thread and in all of them together."""
+    once has no more of it for that: what stays by itself has room of its own, in each thread and in all of them together. So has every
+    friend's Avibe for its other partners: they come the friends' way, past the limits for strangers, and push out nobody else's."""
     c, f, stays = letters.c, friends.c, work.c.due_at == FOR_GOOD
     weight = c.size_bytes + func.coalesce(func.json_extract(c.outside, "$.disk"), 0)  # With the files that came along.
     friend = select(f.instance_id).where(f.instance_id == c.peer_instance_id, f.blocked_at.is_not(None)).exists()
     junk = c.quiet.is_not(None) & ~((c.quiet == "blocked") & c.stranger.is_(None) & friend)
-    for box, each, count, size in ((junk & ~stays, None, 500, 100 << 20), (c.quiet.is_(None) & ~stays, None, 20_000, 500 << 20),
+    beside = c.stranger.is_not(None) & select(f.instance_id).where(f.instance_id == c.peer_instance_id, f.state.in_(("friend", "stopped"))).exists()
+    for box, each, count, size in ((junk & ~stays & ~beside, None, 500, 100 << 20), (c.quiet.is_(None) & ~stays & ~beside, None, 20_000, 500 << 20),
+                                   (beside & ~stays, c.peer_instance_id, 500, 100 << 20),
                                    (stays, c.thread_id, 500, 100 << 20), (stays, None, 5_000, 500 << 20)):
         order = dict(partition_by=each, order_by=(c.date.desc(), c.id.desc()))
         rows = select(c.id, func.row_number().over(**order).label("place"), func.sum(weight).over(**order).label("size")).join(
-            work, work.c.slot == c.id).filter_by(**_LOCAL).where(box).subquery().c
+            work, work.c.slot == c.id).where(box, *(work.c[key] == value for key, value in _LOCAL.items())).subquery().c
         while ids := list(conn.scalars(select(rows.id).where((rows.place > count) | (rows.size > size)).limit(500))):
             _delete(conn, ids)
 
@@ -90,8 +93,12 @@ _STRANGERS = letters.c.quiet.is_(None) & letters.c.stranger.is_not(None)
 
 
 def counts(conn, book):
-    peer = letters.c.peer_instance_id
-    return dict(conn.execute(_current(book.scope, peer, func.count(), box=_BLOCKED).group_by(peer)).all())
+    """By the Avibe, and by the address, for a block may be of either."""
+    c, found = letters.c, {}
+    for peer, who, count in conn.execute(_current(book.scope, c.peer_instance_id, c.from_bot, func.count(), box=_BLOCKED).group_by(c.peer_instance_id, c.from_bot)):
+        for each in {peer, who}:
+            found[each] = found.get(each, 0) + count
+    return found
 
 
 def _sender(row):
@@ -102,7 +109,9 @@ def _sender(row):
     # the warning names somebody, and that would be a name of the forger's own.
     contact = json.loads(row.contact) if row.contact else {}
     claimed = facts.get("name") if not contact or facts["proof"] in SOUND else None
-    name = row.nickname or row.display_name or contact.get("nickname") or contact.get("name") or claimed
+    # His name for a contact is for the pair of keys that he has taken. Under another one the address may be somebody else's by now, and it stands alone.
+    his = None if row.stranger and not facts else row.nickname or row.display_name
+    name = his or contact.get("nickname") or contact.get("name") or claimed
     outside = dict(outside=dict(proof=facts["proof"], known=bool(contact))) if facts else {}
     return dict(address=row.from_addr.removesuffix(mail._SUFFIX), name=name, **outside)
 
@@ -129,12 +138,13 @@ def read(conn, book, names, uid=None, *, strangers=False):
     c, f, b, p = letters.c, friends.c, work.alias("blocked").c, work.alias("person").c
     box = _STRANGERS if strangers else _JUNK
     columns = [c.id, c.from_addr, c.to_addr, c.to_bot, c.date, c.peer_instance_id, c.quiet, c.stranger,
-               f.nickname, f.display_name, f.entry_id, f.blocked_at, f.state, b.id.label("block_id"), c.outside, p.payload_json.label("contact")]
+               *(case((f.added_by.is_not_distinct_from("@own") | (c.from_bot == f.name.concat("@").concat(f.instance_id)), column)).label(column.name)
+                 for column in (f.nickname, f.display_name)), f.entry_id, f.blocked_at, f.state, b.id.label("block_id"), c.outside, p.payload_json.label("contact")]
     if uid is not None:
-        columns.extend((c.subject, c.body, work.c.due_at))
+        columns.extend((c.subject, c.body, c.enclosed, work.c.due_at))
     query = _current(book.scope, *columns, box=box).outerjoin(friends, (f.instance_id == c.peer_instance_id) &
         (f.backend_origin == refs.c.backend_origin) & (f.local_instance_id == refs.c.local_instance_id)).outerjoin(
-        b.id.table, (b.kind == "blocked") & (b.slot == c.peer_instance_id) &
+        b.id.table, (b.kind == "blocked") & ((b.slot == c.peer_instance_id) | (b.slot == c.from_bot)) &
         (b.backend_origin == refs.c.backend_origin) & (b.local_instance_id == refs.c.local_instance_id)).outerjoin(
         p.id.table, c.outside.is_not(None) & (p.kind == "outside") & (p.slot == func.lower(c.from_addr)) &
         (p.backend_origin == refs.c.backend_origin) & (p.local_instance_id == refs.c.local_instance_id))
@@ -145,7 +155,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
         earlier = select(c.id).select_from(refs).where(refs.c.peer_instance_id == row.peer_instance_id,
             *(refs.c[k] == v for k, v in book.scope.items())).join(
             letters, c.id == refs.c.row_id).where(c.route == "incoming", tuple_(c.date, c.id) < (row.date, row.id))
-        facts = _facts(conn, row)
+        facts, (text, came) = _facts(conn, row), (row.body, {}) if row.outside else mail_comes_down.on_page(conn, row, mine=False)
         if facts:
             from core.mail_outside import NOBODY
             from core.mail_people import holds
@@ -159,10 +169,10 @@ def read(conn, book, names, uid=None, *, strangers=False):
         others = conn.scalar(_current(book.scope, func.count(), box=box).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id))
         return dict(id=uid, **_sender(row), to=_receiver(row, names), at=row.date, verified=True,
                     reason=row.stranger if strangers else row.quiet, friend=row.state in ("friend", "stopped"),
-                    first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
+                    first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=text,
                     older=older, more=others,
                     **(dict(gone_at=None, gone_on=None) if row.due_at == FOR_GOOD else dict(
-                        gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())), **facts)
+                        gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())), **facts, **came)
     senders, count = {}, 0
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
         count += 1
@@ -200,6 +210,8 @@ def _release(conn, rows, now, *, hand_over=False, befriended=False):
         for uid, facts in conn.execute(select(c.id, c.outside).where(
                 c.id.in_(ids), c.quiet.is_(None), c.stranger.is_(None), func.json_extract(c.outside, "$.later").is_not(None))).all():
             mail_fetch.by_itself(conn, uid, json.loads(facts), now)
+        for uid in conn.scalars(select(c.id).where(c.id.in_(ids), c.quiet.is_(None), c.stranger.is_(None), c.enclosed.is_not(None))).all():
+            mail_comes_down.arrived(conn, uid, now)
         # A stranger's letter goes back among the strangers', for what is left of its days.
         forget(conn, set(ids).difference(conn.scalars(select(letters.c.id).where(letters.c.id.in_(ids), letters.c.stranger.is_not(None)))))
         # Do not re-arm for a different, already announced unread letter.
@@ -213,20 +225,23 @@ def _release(conn, rows, now, *, hand_over=False, befriended=False):
             mail._arm_notice(conn, bot, now.isoformat(), empty_before=True)
 
 
-def befriended(conn, scope, peer, now):
-    """What this very pair wrote as a stranger is a friend's from now on, and stays. So are the threads, both ways."""
+def befriended(conn, scope, peer, now, *, name=None):
+    """What this very pair wrote as a stranger is a friend's from now on, and stays. So are the threads, both ways. ``name``: only what this
+    address wrote, and what was written to it. None: everybody there, as on his own Avibes."""
     from core.mail_peer import stranger_scope
 
-    known = refs.c.peer_instance_id == stranger_scope(peer)
-    rows = conn.execute(_current(scope, letters.c.id, letters.c.to_bot, letters.c.read_at, box=_STRANGERS).where(known)).all()
-    _release(conn, rows, now, befriended=True)
+    c, known = letters.c, refs.c.peer_instance_id == stranger_scope(peer)
+    who = None if name is None else f"{name}@{peer.instance_id}"
+    here = _current(scope, c.id, c.to_bot, c.read_at, box=_STRANGERS).where(known)
+    _release(conn, conn.execute(here if who is None else here.where(c.from_bot == who)).all(), now, befriended=True)
+    between = [] if who is None else [refs.c.row_id.in_(select(c.id).where(c.peer_instance_id == peer.instance_id, (c.from_bot == who) | (c.to_bot == who)))]
     conn.execute(refs.update().where(
-        known, *(refs.c[k] == v for k, v in scope.items())).values(peer_instance_id=peer.instance_id))
+        known, *between, *(refs.c[k] == v for k, v in scope.items())).values(peer_instance_id=peer.instance_id))
 
 
 def _block_stranger(conn, book, uid, now):
     from core import mail_own, mail_people
-    from core.mail_friends import _friend, _put
+    from core.mail_friends import _friend, _put, contacts
     from core.mail_outside import NOBODY
 
     c = letters.c
@@ -241,7 +256,7 @@ def _block_stranger(conn, book, uid, now):
         mail_people.block(conn, book.scope, row.from_addr, json.loads(row.outside).get("name"), now)
         return _hush(conn, book.scope, row.peer_instance_id)
     name, _, label = row.from_addr.removesuffix(mail._SUFFIX).partition("@")
-    friend = _friend(conn, book.scope, row.peer_instance_id)
+    friend, who = _friend(conn, book.scope, row.peer_instance_id), f"{name}@{row.peer_instance_id}"
     if friend and friend.added_by == "@own":
         if not mail_own.missing(conn, book.scope, friend.instance_id):
             raise mail.MailError("changed")  # One of his own Avibes by now. Its card has the one way out, 「不是我的」.
@@ -249,21 +264,49 @@ def _block_stranger(conn, book, uid, now):
         mail_own.OwnAvibes(book).leave(conn, friend, now)
         friend = None
     if friend and friend.state in ("friend", "stopped"):
-        # It wrote under an older key and is a friend by now. One Avibe has one block.
-        if not friend.blocked_at:
-            change(conn, book, "block", friend.entry_id)
+        if one := contacts(conn, book.scope, row.peer_instance_id).get(who):  # It wrote under an older key and is a friend by now.
+            if not friend.blocked_at:
+                change(conn, book, "block", one.id)
+        else:  # Somebody else of that Avibe stands in Contacts, and is not to go with it.
+            _put(conn, book.scope, "blocked", who, dict(label=label, address=name, name=None), now)
+        return _hush(conn, book.scope, row.peer_instance_id, who)
     else:
         if friend and friend.state != "ended":
             book.remove_in(conn, friend)  # Nobody asks an Avibe he has blocked to be a friend.
         conn.execute(work.delete().filter_by(**book.scope, kind="incoming", slot=row.peer_instance_id))
+        conn.execute(work.delete().filter_by(**book.scope, kind="blocked").where(work.c.slot.endswith("@" + row.peer_instance_id, autoescape=True)))  # It goes with the whole.
         _put(conn, book.scope, "blocked", row.peer_instance_id, dict(label=label, address=name, name=None), now)
     _hush(conn, book.scope, row.peer_instance_id)
 
 
-def _hush(conn, scope, peer):
-    """What a stranger wrote goes with the block on him."""
+def reported(conn, book, uid):
+    """A stranger's letter as he reports it to avibe.bot, just blocked or not: what the page shows him of it. No file, and not whom it was for."""
+    from core import mail_people
+    from core.mail_friends import _friend, stands
+    from core.mail_outside import NOBODY
+
     c = letters.c
-    mine = list(conn.scalars(_current(scope, c.id, box=_STRANGERS).where(c.peer_instance_id == peer)))
+    row = conn.execute(_current(book.scope, c.from_addr, c.peer_instance_id, c.date, c.subject, c.body, c.outside, c.enclosed,
+                                box=c.stranger.is_not(None)).where(c.id == uid)).first()
+    if not row:
+        raise mail.MailError("changed")
+    # Somebody whom he knows can have written it all the same: nothing proved it, or it was under another key. Where that contact has stopped because of
+    # the key, it is not known who wrote, and he may report it.
+    name, friend = row.from_addr.partition("@")[0], _friend(conn, book.scope, row.peer_instance_id)
+    if mail_people.holds(conn, book.scope, row.peer_instance_id) or friend and friend.state == "friend" and stands(conn, book.scope, friend, name):
+        raise mail.MailError("changed")
+    if row.peer_instance_id == NOBODY:
+        raise mail.MailError("invalid_request")  # Without a usable address it names nobody.
+    who = dict(address=row.from_addr) if row.outside else dict(instance_id=row.peer_instance_id, name=name)
+    # Our own number for it. The one it came with is its writer's, and could be words of his.
+    return {"letter_id": uid, "received_at": row.date, "from": who, "subject": row.subject,
+            "text": mail_enclosed.of(row.body, row.enclosed)[0]}
+
+
+def _hush(conn, scope, peer, who=None):
+    """What a stranger wrote goes with the block on him. ``who``: only this address of that Avibe."""
+    c = letters.c
+    mine = list(conn.scalars(_current(scope, c.id, box=_STRANGERS).where(c.peer_instance_id == peer, *([c.from_bot == who] if who else []))))
     for start in range(0, len(mine), 500):
         part = mine[start:start + 500]
         conn.execute(letters.update().where(c.id.in_(part)).values(quiet="blocked"))
@@ -284,9 +327,11 @@ def _unblock_stranger(conn, book, uid, candidates, now):
     from core.mail_threads import keep_ours
 
     peer = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid))
-    book.unblock_in(conn, uid)
-    rows = conn.execute(candidates.where(letters.c.peer_instance_id == peer)).all()
+    if whole := conn.scalar(select(friends.c.entry_id).filter_by(**book.scope, instance_id=(peer or "").rpartition("@")[2]).where(friends.c.blocked_at.is_not(None))):
+        change(conn, book, "unblock", whole)  # That covers this address too. As its card says, he lets go both.
+    rows = conn.execute(candidates.where((letters.c.peer_instance_id == peer) | (letters.c.from_bot == peer))).all()
     _release(conn, rows, now)
+    book.unblock_in(conn, uid)  # Last: where the address goes back into Contacts, what it wrote meanwhile is a contact's.
     keep_ours(conn, book.scope, {row.id for row in rows})
 
 
@@ -305,7 +350,19 @@ def _all_of(conn, book, uid, thread):
     return kept
 
 
+def _block_address(conn, book, one, now):
+    """Somebody else of that Avibe stands in Contacts and stays there. So it is this address alone, and he can have it back as it was."""
+    from core.mail_friends import _put, take_out
+
+    who = f"{one.name}@{one.row.instance_id}"
+    take_out(conn, book.scope, one, reason="contact_blocked")
+    _put(conn, book.scope, "blocked", who, dict(label=one.row.label, address=one.name, name=one.shown, was=dict(nickname=one.nickname, remark=one.remark)), now, uid=one.id)
+    _hush(conn, book.scope, one.row.instance_id, who)
+
+
 def change(conn, book, action, uid, *, everything=False, thread=False):
+    from core.mail_friends import contact, contacts
+
     now = mail._now()
     if action == "hand_over" and (everything or thread):
         _release(conn, _all_of(conn, book, uid, thread), now, hand_over=True)
@@ -321,12 +378,16 @@ def change(conn, book, action, uid, *, everything=False, thread=False):
         _release(conn, [row], now, hand_over=True)
         return
     row = conn.execute(select(friends).filter_by(**book.scope, entry_id=uid)).first()
+    if action == "block" and (one := contact(conn, book.scope, uid)) and len(contacts(conn, book.scope, one.row.instance_id)) > 1:
+        return _block_address(conn, book, one, now)
     if not row:
         return _unblock_stranger(conn, book, uid, candidates, now) if action == "unblock" else _block_stranger(conn, book, uid, now)
     if row.state not in ("friend", "stopped") or bool(row.blocked_at) != (action == "unblock"):
         raise mail.MailError("changed")
     if action == "unblock":
-        _release(conn, conn.execute(candidates.where(letters.c.peer_instance_id == row.instance_id)).all(), now)
+        alone = work.alias("alone").c  # Whom of that Avibe he has blocked by the one address stays blocked.
+        his = select(alone.id).where(*(alone[k] == v for k, v in book.scope.items()), alone.kind == "blocked", alone.slot == letters.c.from_bot).exists()
+        _release(conn, conn.execute(candidates.where(letters.c.peer_instance_id == row.instance_id, ~his)).all(), now)
     else:
         # Silence asked for before the notice of a changed key went out.
         mail_key_notices.settle(conn, book.scope, row.instance_id)

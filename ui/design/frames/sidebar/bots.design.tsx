@@ -14,7 +14,7 @@ import { DesktopScreen } from '../../shell/DesktopScreen';
 import { HeldBot } from '../../shell/HeldBot';
 import { csoFixtures } from '../composer/fixtures';
 import { demoBots, demoProjects, inboxRow, mainBot, viewer, type WorkbenchFixtures } from '../../shell/fixtures';
-import { fullTeam, spoken, team as teamBots } from '../../shell/teamFixtures';
+import { fullTeam, manyBots, spoken, team as teamBots } from '../../shell/teamFixtures';
 import { SidebarColumn } from '../../shell/SidebarColumn';
 
 const sidebar = () => (
@@ -127,11 +127,59 @@ const designFrames = frames([
   },
   {
     name: 'at-limit',
-    title: '伙伴 · 刚好 8 位伙伴：没有「添加」，头像横向滑动',
+    title: '伙伴 · 每个位置都占满：没有「添加」，上下滑动',
     width: 248,
     height: 360,
     status: 'shipped',
     fixtures: { ...team, bots: fullTeam },
+    render: sidebar,
+  },
+  {
+    name: 'two-rows',
+    title: '伙伴 · 6 位伙伴加「添加」：两行，全部露出来',
+    width: 248,
+    height: 460,
+    status: 'shipped',
+    fixtures: { ...team, bots: fullTeam.slice(0, 6) },
+    render: sidebar,
+  },
+  {
+    name: 'two-rows-full',
+    title: '伙伴 · 7 位伙伴加「添加」：两行正好满，开着的伙伴在第二行',
+    width: 248,
+    height: 460,
+    status: 'shipped',
+    fixtures: { ...team, bots: fullTeam.slice(0, 7) },
+    route: '/chat/ses_designer',
+    render: sidebar,
+  },
+  {
+    name: 'scrolls-to-add',
+    title: '伙伴 · 8 位伙伴：「添加」一个人在第三行',
+    width: 248,
+    height: 460,
+    status: 'shipped',
+    fixtures: { ...team, bots: fullTeam.slice(0, 8) },
+    render: sidebar,
+  },
+  {
+    name: 'scrolls',
+    title: '伙伴 · 超过两行：上下滑动，下边缘淡出',
+    width: 248,
+    height: 460,
+    status: 'shipped',
+    fixtures: { ...team, bots: manyBots },
+    render: sidebar,
+  },
+  {
+    name: 'scrolls-open-last',
+    title: '伙伴 · 超过两行：开着的伙伴在最后一行，已经滑到看得见的地方',
+    width: 248,
+    height: 460,
+    status: 'shipped',
+    // Unread in the first row still shown: its counts stand just under the soft upper edge.
+    fixtures: { ...team, bots: manyBots, unreadBySession: { ses_designer: 3, ses_legal: 12 } },
+    route: '/chat/ses_growth',
     render: sidebar,
   },
   {
@@ -144,7 +192,7 @@ const designFrames = frames([
     route: '/chat/ses_main',
     render: sidebar,
   },
-  holdFrame('hold-pressing', '按住伙伴说话 · 按下 100ms 后出现圆环，到 350ms 填满（期间移动 >6px = 普通点击）', held({ phase: 'pressing', progress: 0.55 })),
+  holdFrame('hold-pressing', '按住伙伴说话 · 按下 100ms 后出现圆环，到 350ms 快满（期间移动 >6px = 普通点击）', held({ phase: 'pressing', progress: 0.55 })),
   holdFrame('hold-recording', '按住伙伴说话 · 录音中：卡片在头像右边，松开发送 · 移开头像或 Esc 取消', held(recording)),
   holdFrame('hold-armed', '按住伙伴说话 · 指针移开头像：松开取消', held({ ...recording, phase: 'armed', seconds: 7 })),
   holdFrame('hold-settling', '按住伙伴说话 · 松开：最终文字整理中；行末灰色的叉（或 Esc）立即停下、不发送', held({ phase: 'settling', text: spoken.final, seconds: 8 })),
@@ -157,12 +205,13 @@ const designFrames = frames([
   ),
   {
     name: 'hover-card',
-    title: '伙伴 · 悬停卡片',
+    title: '伙伴 · 鼠标在一个头像上停满 5 秒：悬停卡片',
     width: 520,
     height: 360,
     status: 'shipped',
     fixtures: team,
     hover: '[data-bot-handle="pm"]',
+    hoverWait: 5_500,
     render: () => (
       <div className="h-full w-[248px]">
         {sidebar()}
@@ -177,6 +226,7 @@ const designFrames = frames([
     status: 'shipped',
     fixtures: longLatest,
     hover: '[data-bot-handle="pm"]',
+    hoverWait: 5_500,
     render: () => (
       <div className="h-full w-[248px]">
         {sidebar()}

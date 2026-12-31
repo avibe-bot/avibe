@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager
+import logging
 from math import ceil
 from threading import BoundedSemaphore, Lock
 from time import monotonic
 from weakref import WeakKeyDictionary
 
 from config.v2_config import V2Config
-from core import mail, mail_friend_settings as settings, mail_list, mail_names, mail_pages, mail_quiet, mail_sending
+from core import mail, mail_asks, mail_friend_settings as settings, mail_list, mail_names, mail_pages, mail_quiet, mail_sending
 from core.mail import MailError, MailStore
 from core.mail_friends import Friends, another
 from core.mail_peer import PeerMailStore
@@ -27,6 +28,7 @@ from vibe.system_secrets import (
 )
 
 
+logger = logging.getLogger(__name__)
 # The only caller is the owner Web process. Never retain credentials, share
 # exchange quotas, or hold this small lock during a directory request.
 _previews = WeakKeyDictionary()
@@ -35,6 +37,7 @@ _preview_lock = Lock()
 # so cap those separately and never occupy the ring resolver's slot.
 _lookups = BoundedSemaphore(2)
 _dials = BoundedSemaphore(2)
+_reports = BoundedSemaphore(1)
 
 
 def _directory(engine, identity, action, target, credentials, fence):
@@ -61,8 +64,6 @@ def _directory(engine, identity, action, target, credentials, fence):
         directory = Relay(credentials, fence, dial_slots=_dials)
         if action == "find":
             directory.deadline = monotonic() + 5
-        if target.instance:
-            return directory.lookup_entry(instance_id=target.instance)
         result = directory.lookup_entry(label=target.label)
     finally:
         _lookups.release()
@@ -93,7 +94,7 @@ def _book(conn, store, config):
     return Friends(PeerMailStore(store, Binding(*credentials[:2]), mail.instance_label(config)))
 
 
-def propose(store: MailStore, session_id: str, args) -> dict:
+def propose(store: MailStore, session_id: str, args, *, topic: str | None = None) -> dict:
     authority = current_invocation_authority() or instance_owner_context()
     require_room_owner(authority)
     retract = args.mail_command == "retract"
@@ -117,7 +118,7 @@ def propose(store: MailStore, session_id: str, args) -> dict:
         book = _book(conn, store, config)
         if retract:
             return settings.retract(conn, book, session_id, args.address)
-        return settings.propose(conn, book, session_id, args.address, args.note)
+        return settings.propose(conn, book, session_id, args.address, args.note, topic=topic)
 
 
 def quotable(get_engine, context: AuthorizationContext, uid: str, bot: str | None) -> dict | None:
@@ -164,11 +165,36 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             return mail_pages.look(conn, book, data["id"], strangers=mail_names.strangers_released(conn))
 
     def decide():
+        wanted, renamed = data.get("from"), None
+        if wanted is not None:
+            with admitted() as (conn, book, _, _):
+                renamed = mail_sending.as_from(conn, data["id"], wanted, book.label)
         with admitted(write=True) as (conn, book, _, epoch):
-            state = mail_sending.decide(conn, book.scope, epoch, data["id"], data["digest"], data["answer"] == "send")
+            asked = book.scope, epoch, data["id"], data["digest"], data["answer"] == "send"
+            state = mail_asks.decide(conn, *asked, label=book.label, sends_as=wanted) or mail_sending.decide(conn, *asked, sends_as=renamed)
             return dict(state=state)
 
+    def report():
+        with admitted() as (conn, book, scope, _):
+            settings.validate(action, data)
+            letter = mail_quiet.reported(conn, book, data["id"])
+
+        def fence():
+            with admitted(expected=scope) as (conn, book, _, _):
+                if mail_quiet.reported(conn, book, data["id"]) != letter:
+                    raise MailError("changed")
+
+        if not _reports.acquire(blocking=False):
+            raise MailError("later")
+        try:
+            Relay(scope[0], fence, dial_slots=_dials).report(letter)
+        finally:
+            _reports.release()
+        return dict(reported=True)
+
     def run():
+        if action == "report":
+            return report()
         if action in ("fetch", "seen", "decide"):
             settings.validate(action, data)
             return retry_sqlite_write(dict(fetch=fetch, seen=look, decide=decide)[action])
@@ -204,7 +230,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 return ordinary
             target = settings.target(conn, book, action, data)
             if action == "find":
-                if known := settings.find(conn, book, target.label):
+                if known := settings.find(conn, book, target.label, target.name):
                     return known
                 if not scope[3]:
                     raise MailError("no_own_mailbox")
@@ -222,7 +248,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 raise MailError("self")
             if action == "find":
                 with admitted(expected=scope) as (conn, book, _, _):
-                    if known := settings.find(conn, book, target.label, peer.instance_id):
+                    if known := settings.find(conn, book, target.label, target.name, peer.instance_id):
                         return known
                     former = dict(former=True) if another(conn, book.scope, peer.label, peer.instance_id) else {}
                     return dict(result="found", avibe=peer.label, same_owner=same_owner, **former)
@@ -246,6 +272,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
         # Only this answer is about the address. Any other 404 says that avibe.bot has no letters for us right now.
         if exc.code == Failure.NO_MAILBOX:
             return refused("unknown_avibe")
+        # The page says "later" to most of them. Which it was stands here: what he did and one of our own words, never an address or a letter.
+        logger.warning("Contacts: avibe.bot was asked for %s and did not do it: %s", action, exc.code.value)
         if exc.code == Failure.LIMIT:
             return refused("limit", retry_after=exc.retry_after or 60)
         return refused("later", 503)

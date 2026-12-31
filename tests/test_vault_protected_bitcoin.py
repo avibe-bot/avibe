@@ -296,7 +296,7 @@ def test_packaged_pin_metadata_admission_and_settlement_without_capability_injec
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda *a, **k: None)
     support = release.current_support()
     assert support is not None
-    assert support.pin_id == "2210a6e1e31de20a5212fb97a8cb29058ff456fb9856e43b3978d0fd7a574a33"
+    assert support.pin_id == "3b065c636446ad150559ac3659a8949daea5c326ff541dd5eb789f2807a6aa65"
     _create()
     with api._vault_engine().connect() as conn:
         meta = vault_service.get_secret_meta(conn, "PUBLIC_TEST_BTC")

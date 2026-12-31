@@ -1324,7 +1324,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                         async for event in driver:
                             yield event
                     except responses_native.FullHTTPHandback as handback:
-                        http_handback = handback.marker
+                        http_handback, handback_reason = handback.marker, handback.reason
                     else:
                         return
                     finally:
@@ -1335,7 +1335,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
 
             def full_http_sent(n: int) -> None:
                 ep = request.endpoint
-                reason = "not_sent" if http_handback else "ineligible_request" if ep.native_responses_grant else "no_admission"
+                reason = handback_reason if http_handback else "ineligible_request" if ep.native_responses_grant else "no_admission"
                 frame = {"mode": "direct_full", "reason": reason, "input_items": input_items,
                          "client_body_bytes": n, "engine_create_bytes": None}
                 if reason == "ineligible_request" and reasons:

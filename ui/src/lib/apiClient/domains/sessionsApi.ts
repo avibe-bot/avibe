@@ -329,12 +329,15 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     listArchivedChats: async (params?: {
       limit?: number;
       cursor?: string | null;
+      q?: string | null;
       cache?: boolean;
       handleError?: boolean;
     }): Promise<ArchivedChatsPage> => {
       const search = new URLSearchParams();
       if (typeof params?.limit === 'number') search.set('limit', String(params.limit));
       if (params?.cursor) search.set('cursor', params.cursor);
+      const query = params?.q?.trim();
+      if (query) search.set('q', query);
       const qs = search.toString();
       const path = qs ? `/api/archived-chats?${qs}` : '/api/archived-chats';
       if (params?.handleError === false) {
@@ -806,6 +809,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     listInbox: (params?: {
       platform?: string;
       unreadOnly?: boolean;
+      countsOnly?: boolean;
       limit?: number;
       before?: string;
       onlySession?: string;
@@ -817,6 +821,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const search = new URLSearchParams();
       if (params?.platform) search.set('platform', params.platform);
       if (params?.unreadOnly) search.set('unread_only', '1');
+      if (params?.countsOnly) search.set('counts_only', '1');
       if (params?.limit) search.set('limit', String(params.limit));
       if (params?.before) search.set('before', params.before);
       if (params?.onlySession) search.set('session', params.onlySession);
@@ -835,7 +840,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         ? getJson<InboxFeedResult>(path, options)
         : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
       return answer.then((result) => {
-        seenChats.read(result?.seen_by_session, asked, epoch);
+        seenChats.read(result?.seen_by_session, asked, epoch, result?.seen_waiting);
         atHand.take(result?.at_hand, asked, epoch);
         return result;
       });

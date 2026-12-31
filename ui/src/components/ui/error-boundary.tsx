@@ -1,5 +1,6 @@
 import * as React from 'react';
 
+import { resetFailedPages } from '../../lib/lazyPage';
 import { ErrorFallback } from './error-fallback';
 
 // A React error boundary: catches a render error in its subtree and shows a recoverable card instead
@@ -48,6 +49,8 @@ export class ErrorBoundary extends React.Component<Props, State> {
     // The boundary swallows the throw so it can never white-screen the app — but the detail must not
     // be lost, so always surface it to the console (and any wired reporter via onError).
     console.error('ErrorBoundary caught a render error:', error, info.componentStack);
+    // The fallback is up, so a part whose code failed to load may be fetched again when it is next opened.
+    resetFailedPages();
     this.props.onError?.(error, info);
   }
 

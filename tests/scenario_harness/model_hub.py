@@ -6,6 +6,7 @@ adapter telemetry to prove persistence, observation, and exact-hop behavior.
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -384,3 +385,21 @@ def unlisted_model_copy(backend: str, language: str = "en") -> str:
         model=UNLISTED_MODEL,
         backend=display_name_for_backend(backend),
     )
+
+
+def separate_asyncio_timeout(monkeypatch) -> None:
+    """Python 3.10, which the installer accepts: ``asyncio.TimeoutError`` is not the built-in ``TimeoutError``."""
+
+    class AsyncioTimeoutError(Exception):
+        pass
+
+    wait_for, kinds = asyncio.wait_for, (TimeoutError, asyncio.TimeoutError)
+
+    async def python_3_10_wait_for(awaitable, timeout):
+        try:
+            return await wait_for(awaitable, timeout)
+        except kinds:
+            raise AsyncioTimeoutError from None
+
+    monkeypatch.setattr(asyncio, "wait_for", python_3_10_wait_for)
+    monkeypatch.setattr(asyncio, "TimeoutError", AsyncioTimeoutError)
