@@ -355,8 +355,8 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       const checkWaitingInQueue = async () => {
         const resp = await page.request.get(`${ready.base_url}/api/sessions/ses_main/queue`);
         expect(resp.status()).toBe(200);
-        const body = (await resp.json()) as { queued?: Array<{ text?: string; content_text?: string; state?: string; next_turn?: boolean }> };
-        const match = (body.queued || []).find((r) => `${r.text || ''} ${r.content_text || ''}`.includes('P2_A_WAITING_BUBBLE'));
+        const body = (await resp.json()) as { queued?: Array<{ content?: string; text?: string; content_text?: string; state?: string; next_turn?: boolean }> };
+        const match = (body.queued || []).find((r) => `${r.content || ''} ${r.text || ''} ${r.content_text || ''}`.includes('P2_A_WAITING_BUBBLE'));
         return { queuedCount: (body.queued || []).length, match: match ? { state: match.state, next_turn: match.next_turn } : null };
       };
       await expect.poll(async () => {
@@ -683,7 +683,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         for (const row of rows) {
           if (!isVis(row)) continue;
           const txt = row.textContent || '';
-          if (txt.includes(tok) && !txt.includes('P2_REPLY::')) count += 1;
+          if (txt.includes(tok) && !/P2_(?:PARTNER_)?REPLY::/.test(txt)) count += 1;
         }
         // 2. Pending / kept voice cards & queue rows outside main [data-message-id]
         const cards = Array.from(document.querySelectorAll('[data-voice-take-card], [data-pending-voice-take], [data-queue-row="true"], [role="region"], article, li, div'));
@@ -777,7 +777,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
       expect(finalAfter503, '[NEGCTRL_C_7294_SINGLE_AFTER_503] Kept voice card must still show the spoken message once after 10s').toBe(1);
 
       // c1 Window 2: click Send (icon button with aria-label="发送"/"Send") on kept voice card & poll every 100ms until the Turn is completely over!
-      const replyBefore = await page.locator('main [data-message-id]').filter({ hasText: 'P2_REPLY::' }).count();
+      const replyBefore = await page.locator('main [data-message-id]').filter({ hasText: /P2_(?:PARTNER_)?REPLY::/ }).count();
       const cardSendBtn = page.getByRole('button', { name: /^(发送|Send)$/i }).locator('visible=true').first();
       await expect(cardSendBtn, '#7294: Kept voice card must offer visible Send button').toBeVisible({ timeout: 10_000 });
       const sendTs = Date.now();
@@ -790,7 +790,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         const c = await countVisibleSpokenOccurrences(spokenToken);
         if (c > maxDuringSend) maxDuringSend = c;
         if (c > 1) spikesDuringSend.push({ tOffsetMs: Date.now() - sendTs, count: c });
-        const replyNow = await page.locator('main [data-message-id]').filter({ hasText: 'P2_REPLY::' }).count();
+        const replyNow = await page.locator('main [data-message-id]').filter({ hasText: /P2_(?:PARTNER_)?REPLY::/ }).count();
         if (replyNow > replyBefore) {
           turnEnded = true;
           // Sample 500ms past Turn end to ensure no late ghost
@@ -812,7 +812,7 @@ test.describe('3.3.1rc1 Part 2 (a–f)', () => {
         ready.control_url,
         `/__control/db-messages?session_id=${encodeURIComponent(ready.seed.ordinary_chat_id)}&needle=${encodeURIComponent(spokenToken)}`,
       );
-      const uiUserBubbles = await page.locator('main [data-message-id]').filter({ hasText: spokenToken }).filter({ hasNotText: 'P2_REPLY::' }).count();
+      const uiUserBubbles = await page.locator('main [data-message-id]').filter({ hasText: spokenToken }).filter({ hasNotText: /P2_(?:PARTNER_)?REPLY::/ }).count();
       steps.window2 = { maxDuringSend, spikesDuringSend, uiUserBubbles, dbUserCount: dbFinal.count, dbAllCount: dbFinal.all_count };
       expect(maxDuringSend, `[NEGCTRL_C_7294_SINGLE_DURING_SEND] Spoken message must stand AT MOST ONCE at every 100ms sample from Send until Turn end (got max=${maxDuringSend}, spikes=${JSON.stringify(spikesDuringSend)})`).toBeLessThanOrEqual(1);
       expect(uiUserBubbles, '[NEGCTRL_C_7294_SINGLE_DURING_SEND] Final UI transcript must show EXACTLY 1 user bubble').toBe(1);
