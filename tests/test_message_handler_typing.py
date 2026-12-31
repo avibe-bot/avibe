@@ -681,6 +681,22 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         await handler._remove_ack_reaction(context, request)
         self.assertEqual(controller.im_client.clear_calls, [("C1", "U1")])
 
+    async def test_the_line_that_nobody_saw_its_words_is_not_received_in_the_chat(self):
+        """He wrote nothing there. Neither Slack nor Lark takes "received, processing" back, and it stood there for good (2026-12-31)."""
+        from core.closing_slip import NET
+
+        for author, sent in ((None, 1), (NET, 0)):
+            controller = _StubController(platform="slack", ack_mode="message", typing_result=False)
+            handler = MessageHandler(controller)
+            handler.set_session_handler(_StubSessionHandler())
+            context = MessageContext(
+                user_id="U1", channel_id="C1", message_id="msg_ours", platform_specific={"author_name": author} if author else {})
+            await handler.handle_user_message(context, "hello")
+            _, request = controller.agent_service.requests[0]
+            self.assertEqual(len(controller.im_client.sent_messages), sent)
+            await controller.processing_indicator.promote_reaction_to_running(request)
+            self.assertEqual(controller.im_client.reactions, [])
+
     async def test_typing_mode_falls_back_to_reaction_when_platform_lacks_typing(self):
         controller = _StubController(platform="slack", ack_mode="typing", typing_result=False)
         handler = MessageHandler(controller)

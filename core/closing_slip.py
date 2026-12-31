@@ -756,6 +756,8 @@ def end_of_turn(engine: Engine, session_id: str, turn_id: str, said: str, *, aut
             if not (facts or broken or as_ever and not heard_the_news(conn, session_id)):
                 return ended
             goes_on = goes_on or _began_with_the_line(conn, turn_id)
+            if as_ever and not goes_on and lost(conn, turn_id, len(ended.words))[0]:
+                return ended  # The line that he saw nothing comes alone. With the news in one input the answer went into the slip (Claude Code, 2026-12-31).
         with engine.begin() as conn:
             reserve_write_lock(conn)
             if _running(conn, turn_id).get("slip") is not True:

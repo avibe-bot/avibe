@@ -793,7 +793,9 @@ class MessageHandler(BaseHandler):
                 # posted by AgentService.handle_message after the runtime gate is acquired,
                 # so it only appears once this turn truly starts (not while it is
                 # queued). See _begin_turn_status there.
-                processing_indicator = await self.controller.processing_indicator.start(context, agent_name)
+                # The line that nobody has seen its words is nothing he wrote: no sign that it was received.
+                processing_indicator = await self.controller.processing_indicator.start(
+                    context, agent_name, enabled=(context.platform_specific or {}).get("author_name") != NET)
 
             if is_human and subagent_name and context.message_id:
                 try:
