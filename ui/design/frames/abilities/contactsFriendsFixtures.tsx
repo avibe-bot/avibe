@@ -262,13 +262,20 @@ export function FriendsBookScene({ desktop = false, proposed = false }: { deskto
   );
 }
 
-export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'stopped' }) {
+export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'stopped' | 'late' }) {
   const { t, i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
   const bots = buildPublicBots(en);
   const friends = buildFriends(en);
-  const friend =
+  const baseFriend =
     variant === 'own' ? friends[1] : variant === 'stopped' ? friends[2] : friends[0];
+  const friend =
+    variant === 'late' && baseFriend.with
+      ? {
+          ...baseFriend,
+          with: baseFriend.with.map((dealing, index) => (index === 0 ? { ...dealing, late: 1 } : dealing)),
+        }
+      : baseFriend;
   const resolveBotName = (h: string) =>
     bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '');
   return (
@@ -278,6 +285,7 @@ export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'sto
         now={NOW}
         resolveBotName={resolveBotName}
         botForHandle={(h) => bots.find((b) => b.handle === h)}
+        onOpenLetters={() => {}}
         onOpenAllLetters={() => {}}
         onEditFriend={noopAsync}
         onRemoveFriend={noopAsync}

@@ -11320,6 +11320,8 @@
         "dealingLettersWithTime_other": "{{count}} letters · {{time}}",
         "dealingLetters_one": "{{count}} letter",
         "dealingLetters_other": "{{count}} letters",
+        "dealingNotArrived_one": "{{count}} letter has not arrived yet",
+        "dealingNotArrived_other": "{{count}} letters have not arrived yet",
         "addressLabel": "Address",
         "keyLabel": "Mail key",
         "keySince": "Unchanged since {{date}}",
