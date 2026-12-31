@@ -330,7 +330,7 @@ def test_live_redirect_status_observes_legacy_resume(claim_peer, monkeypatch):
     client = ui_server.app.test_client()
     start = _start(client).get_json()
     ident = start["claim_id"]
-    ret = client.get(f"/remote/claim/callback?claim_id={ident}&state={callback_proof(start)}", base_url="http://localhost")
+    ret = client.get(f"/remote/claim/callback?claim_id={ident}&state={callback_proof(start)}&return_token=" + "t" * 42 + "A", base_url="http://localhost")
     assert ret.status_code == 303
     flow = claims.redirect_claims._get(ident)
     with flow.lock:
