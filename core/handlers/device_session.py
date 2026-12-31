@@ -17,6 +17,7 @@ from core import async_timeouts
 from core import surface_v1 as wire
 from core.bots import bot_from_agent, bot_voice, voice_target_refusal
 from core.device_farewell import is_quiet_handoff
+from core.handlers import device_prompt_cache
 from core.handlers.device_chat import identifier
 from core.handlers.device_idle import QuietHours, quiet_settings, resolve_quiet_hours
 from core.handlers.device_voice_fallback import direct_reply, normalized_utterance
@@ -35,6 +36,10 @@ MAX_OPEN_FENCES = 128
 IDLE_WAIT_SECONDS = 5
 BADGE_CALIBRATION_SECONDS = 60
 LOCAL_ZONE_REFRESH_SECONDS = 60
+
+
+class _StalePrompt(ValueError):
+    """A prepared utterance no longer describes the current partner or pairing."""
 
 
 class _WriterBusy(Exception):
@@ -84,6 +89,9 @@ class Envelope:
     retried: bool = False
     requires_recent: bool = False
     daytime_chime: bool = False
+    prompt: device_prompt_cache.Prompt | None = None
+    prompt_ref: str | None = None
+    prompt_key: str | None = None
 
     @property
     def segments(self):
@@ -577,6 +585,7 @@ class DeviceSessions:
             async with async_timeouts.timeout(remaining):
                 return await self.recover(peer, conversation, rid, emit, explicit=explicit_recovery)
         reply = direct_reply(words)
+        envelope = None
         if reply is None:
             state, eligible = await self.submit(peer, conversation, rid, text, deadline=deadline)
             if not eligible:
@@ -593,17 +602,85 @@ class DeviceSessions:
                 return {"request_id": rid, "outcome": "silent"}
             else:
                 name = " ".join(conversation.display_name.split())
-                reply = self._copy("sessionHandoff", name=name)
+                envelope = self._fixed(rid, "sessionHandoff", name=name)
+                reply = envelope.parts[0]
                 if not name or len(reply) > 120 or len(list(sentences(reply))) != 1:
-                    reply = self._copy("sessionHandoffGeneric")
-        await self._speak(peer, conversation, Envelope(rid, None, (), (reply,)), emit)
+                    envelope = self._fixed(rid, "sessionHandoffGeneric")
+        await self._speak(peer, conversation, envelope or Envelope(rid, None, (), (reply,)), emit)
         return {"request_id": rid}
+
+    def _fixed(self, rid, kind, *, name=None, news=None):
+        language = self._language()
+        values = {"name": name} if name is not None else {}
+        reply = t("device." + kind, language, **values)
+        return Envelope(rid, None, (), (reply,), news=news, notify=news is not None,
+                        prompt=device_prompt_cache.Prompt(kind, language, name), prompt_ref=uuid4().hex)
+
+    async def _prompt_identity(self, peer, conversation, envelope):
+        from core.audio_asr import AudioAsrService
+
+        config = self.controller.config
+        runtime = await AudioAsrService(config).runtime_config(require_asr=False)
+        if runtime is None:
+            raise ValueError("voice_unavailable")
+
+        def read():
+            with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
+                prompt = envelope.prompt
+                if self._language() != prompt.language:
+                    raise _StalePrompt("speech_withheld")
+                if prompt.name is not None and " ".join(self._display_name(conn, binding).split()) != prompt.name:
+                    raise _StalePrompt("speech_withheld")
+                voice = bot_voice(conn, binding.bot)
+                scope = device_prompt_cache.scope(config, runtime)
+                return voice, device_prompt_cache.key_for(binding, prompt, envelope.parts[0], voice, scope)
+
+        identity = await asyncio.to_thread(read)
+        if (conversation.closed or conversation.envelope is not envelope or self.controller.config is not config
+                or (envelope.prompt_key is not None and envelope.prompt_key != identity[1])):
+            raise _StalePrompt("speech_withheld")
+        return identity, runtime
+
+    async def _prompt_current(self, peer, conversation, envelope):
+        if envelope.prompt_key is None:
+            return True
+        try:
+            await self._prompt_identity(peer, conversation, envelope)
+        except _StalePrompt:
+            return False
+        return True
+
+    async def prompt_speech(self, peer, reference, text):
+        from core.handlers.device_voice import cloud_audio
+
+        if not isinstance(reference, str):
+            raise ValueError("invalid_device_request")
+        with self._owners_lock:
+            match = next(((c, c.envelope) for c in self.conversations.values()
+                          if c.envelope and c.envelope.prompt_ref == reference), None)
+        if match is None:
+            raise ValueError("speech_withheld")
+        conversation, envelope = match
+        if envelope.phase != "prepared" or envelope.parts != (text,) or envelope.prompt is None:
+            raise ValueError("speech_withheld")
+        (voice, key), runtime = await self._prompt_identity(peer, conversation, envelope)
+        if envelope.phase != "prepared":
+            raise ValueError("speech_withheld")
+        envelope.prompt_key = key
+        payload = await cloud_audio(self.controller.config, "speech", text, voice=voice, prompt_key=key, runtime=runtime)
+        await self._prompt_identity(peer, conversation, envelope)
+        if envelope.phase != "prepared":
+            raise ValueError("speech_withheld")
+        return payload
 
     async def _speak(self, peer, conversation, envelope, emit):
         conversation.envelope = envelope
         for segment, part in zip(envelope.segments, envelope.parts):
             await self.check(peer, conversation)
-            await emit({"event": "sentence", "at_ns": time.monotonic_ns(), "segment_id": segment, "text": part})
+            event = {"event": "sentence", "at_ns": time.monotonic_ns(), "segment_id": segment, "text": part}
+            if envelope.prompt_ref:
+                event["prompt_ref"] = envelope.prompt_ref
+            await emit(event)
 
     async def recover(self, peer, conversation, rid, emit, *, explicit=False):
         outcome = None
@@ -621,7 +698,7 @@ class DeviceSessions:
                 return {"request_id": rid, "outcome": "silent"}
             else:
                 conversation.retry_cued = True
-                envelope = Envelope(rid, None, (), (self._copy("sessionNotHeard"),))
+                envelope = self._fixed(rid, "sessionNotHeard")
                 outcome = "not_heard"
         await self._speak(peer, conversation, envelope, emit)
         return {"request_id": rid, **({"outcome": outcome} if outcome else {})}
@@ -677,6 +754,8 @@ class DeviceSessions:
                 conversation.signal.set()
 
     async def _can_start_audio(self, peer, conversation, envelope):
+        if not await self._prompt_current(peer, conversation, envelope):
+            return False
         if envelope.notify:
             return await self.idle_validate(peer, conversation.id, envelope.request_id)
         if envelope.result is None:
@@ -899,23 +978,34 @@ class DeviceSessions:
             envelope = Envelope(rid, selected.request_id, selected.outputs, selected.parts, result=selected,
                                 notify=True, requires_recent=True)
         else:
-            envelope = self._completion_notice(conversation, rid, selected)
+            envelope = await self._completion_notice(peer, conversation, rid, selected)
+            if conversation.closed or not conversation.idle or conversation.envelope is not None:
+                raise ValueError("device_session_unavailable")
         conversation.envelope = envelope
         return {"count": len(results), "offer": self._offer_payload(envelope, opportunity)}
 
-    def _completion_notice(self, conversation, rid, selected):
+    async def _completion_notice(self, peer, conversation, rid, selected):
         from avibe_device.sentence import is_complete_sentence
 
-        name = " ".join((conversation.display_name or "").split())
-        notice = self._copy("sessionCompletedNotice", name=name)
-        if not name or len(notice) > 120 or len(list(sentences(notice))) != 1 or not is_complete_sentence(notice):
-            notice = self._copy("sessionCompletedNoticeGeneric")
-        return Envelope(rid, None, (), (notice,), news=selected, notify=True)
+        # The partner or localized default name can change while work runs.
+        def render():
+            with self._bound(peer, conversation.binding, conversation=conversation) as (conn, binding):
+                name = " ".join(self._display_name(conn, binding).split())
+                envelope = self._fixed(rid, "sessionCompletedNotice", name=name, news=selected)
+                notice = envelope.parts[0]
+                if not name or len(notice) > 120 or len(list(sentences(notice))) != 1 or not is_complete_sentence(notice):
+                    return self._fixed(rid, "sessionCompletedNoticeGeneric", news=selected)
+                return envelope
+
+        return await asyncio.to_thread(render)
 
     @staticmethod
     def _offer_payload(envelope, opportunity):
-        return {"notify_id": envelope.request_id, "kind": "result" if envelope.result else "notice",
-                "text": envelope.parts[0], "segment_ids": envelope.segments, "committed_ns": opportunity.committed_ns}
+        offer = {"notify_id": envelope.request_id, "kind": "result" if envelope.result else "notice",
+                 "text": envelope.parts[0], "segment_ids": envelope.segments, "committed_ns": opportunity.committed_ns}
+        if envelope.prompt_ref:
+            offer["prompt_ref"] = envelope.prompt_ref
+        return offer
 
     async def _current_offer(self, peer, cid, rid):
         conversation = self._conversation(cid)
@@ -955,9 +1045,14 @@ class DeviceSessions:
                 return {"valid": False}
             # The original daytime opportunity is still current and nothing
             # has gone to the board. Replace this preparation only once.
-            notice = self._completion_notice(conversation, rid, selected)
+            notice = await self._completion_notice(peer, conversation, rid, selected)
+            if (conversation.closed or not conversation.idle or conversation.envelope is not envelope
+                    or envelope.phase != "prepared" or envelope.request_id != rid):
+                return {"valid": False}
             conversation.envelope = notice
             return {"valid": False, "notice": self._offer_payload(notice, live)}
+        if not await self._prompt_current(peer, conversation, envelope):
+            return {"valid": False}
         # A still-recent fixed notice can cross into quiet hours; only
         # result content has the additional daytime chime restriction.
         envelope.daytime_chime = envelope.result is not None and day is not None

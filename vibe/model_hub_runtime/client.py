@@ -983,7 +983,7 @@ class EngineClient:
                     await session.close()
                     return cut(response.status)
                 if retry_after is None or response.status == 429:
-                    quota_reset_advice = _upstream_reset_advice(
+                    quota_reset_advice = observed_payload.quota_reset_advice or _upstream_reset_advice(
                         payload, observed_payload.error_envelope_paths or (("error",),),
                     )
                 if retry_after is None:
@@ -2674,7 +2674,7 @@ def _reduce_protocol_observation(
                 recovery_verified=observation.recovery_verified,
                 upstream_detail=upstream_detail,
             )
-        return _outcome(
+        outcome = _outcome(
             kind=RawOutcomeKind.HTTP_ERROR,
             source=source,
             model_id=model_id,
@@ -2706,6 +2706,13 @@ def _reduce_protocol_observation(
                 observation.error_message,
                 observation.error_code_candidates,
             ),
+        )
+        if observation.quota_reset_advice is None:
+            return outcome
+        # An error inside an accepted response has no header receipt: its reset counts from the frame that named it.
+        return replace(
+            outcome, quota_reset_advice=observation.quota_reset_advice,
+            response_received_at=observation.quota_observed_at or datetime.now(timezone.utc),
         )
     return _outcome(
         kind=RawOutcomeKind.PROTOCOL_ERROR,

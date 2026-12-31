@@ -967,7 +967,8 @@ def test_turn_card_leaves_the_offer_and_path_use_unchanged(instance, return_logs
 
 def test_turn_card_drops_only_invalid_slots_and_never_logs_free_text(return_logs):
     outcomes = (
-        "would_start", "setting_off", "system_off", "not_active", "not_running",
+        "would_start", "started", "create_failed", "already_starting",
+        "setting_off", "system_off", "not_active", "not_running",
         "other_instance", "not_confirmed", "no_turn", "already_shown", "no_push_registration",
     )
     lookups = ("none", "pending", "ok", "no_active_turn", "refused", "no_answer", "bad_answer")

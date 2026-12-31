@@ -3242,6 +3242,7 @@
           "dynamic_shell": "密钥由命令生成，无法读取。",
           "ambiguous_shell": "多个文件里的密钥不一致。",
           "unreadable": "没有读取这个文件的权限。",
+          "silent": "Avibe 现在读不到这个项目的文件夹。",
           "reference": "引用的变量找不到值。",
           "helper": "密钥由脚本生成，无法读取。",
           "token": "不支持这种登录令牌。",
@@ -7044,6 +7045,8 @@
     },
     "runsRow": "运行记录",
     "emptyWaiting": "现在没有在等的事。",
+    "emptyPaused": "没有暂停的。",
+    "emptyFinished": "没有已结束的。",
     "ownerFilter": {
       "chip": "仅看：{{name}}",
       "clear": "清除筛选"
@@ -7339,6 +7342,7 @@
     "forkedEmptyBody": "已从原话题复刻。这里从空白开始，原话题的上下文都保留着，直接接着聊就行。",
     "forkedFromPrefix": "复刻自",
     "forkedSource": "打开源话题",
+    "unanswered": "这条没有得到回答，原因在主对话里",
     "seen": "已送达",
     "reactionTimes": "{{emoji}} {{times}}",
     "react": {
@@ -7366,6 +7370,7 @@
     "thinking": "思考中…",
     "modelRecovery": {
       "engineMissing": "模型要用的组件还在下载，下载好以后会自动回复这条消息。",
+      "engineMissingLong": "下载比平时久，还在自动重试。可以检查一下网络，也可以先停止这条消息。",
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
       "waiting": "等待重试…",
@@ -7878,6 +7883,7 @@
       "sendDeferred": "暂时无法发送到当前任务，消息仍保留在队列中。",
       "attachmentsUnavailable": "部分附件已不可用，原消息仍保留在队列中。请重新上传附件后再发送。",
       "recall": "撤回到输入框",
+      "alreadySeen": "{{name}}已经看到了，无法撤回。",
       "remove": "移出队列",
       "unconfirmed": {
         "status": "未确认送达",
@@ -9409,6 +9415,8 @@
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
       "gatewayDownloadStopped": "下载没有成功，连上网以后会自动继续。",
+      "gatewayDownloadDiskFull": "磁盘空间不够，下载没有成功。腾出空间以后会自动继续。",
+      "gatewayDownloadFailedOther": "下载没有成功，会自动再试。",
       "cardKeyDetected": "检测到 API Key {{mask}}",
       "cardKeyAdded": "API Key {{mask}}",
       "cardImported": "已接入模型网关",
@@ -11329,6 +11337,8 @@
         "dealingLettersWithTime_other": "{{count}} 封信 · {{time}}",
         "dealingLetters_one": "{{count}} 封信",
         "dealingLetters_other": "{{count}} 封信",
+        "dealingNotArrived_one": "{{count}} 封还没送到",
+        "dealingNotArrived_other": "{{count}} 封还没送到",
         "loadFailed": "暂时读不到这位的信息，稍后再试。",
         "block": "拉黑",
         "blocking": "正在拉黑…",

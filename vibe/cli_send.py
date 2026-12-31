@@ -72,6 +72,7 @@ SENT_ECHO = "Sent as {address}/{number}{answering}."
 ROOM_REFUSALS = {
     "room_not_found": "there is no topic {address}.",
     "room_of_another": "{address} is a topic of {handle}, and only {handle} speaks there. To reach {handle}: vibe send {handle}",
+    "room_yourself": "{address} is you yourself, the letter would come back. Your chat with the user is {handle}.",
     "room_no_live_turn": "{handle} can speak only while a Turn of {handle} is running.",
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
@@ -282,6 +283,8 @@ def _room_refusal_text(
         return ROOM_REFUSALS["room_not_found"].format(address=addr)
     if code == "room_of_another":
         return ROOM_REFUSALS["room_of_another"].format(address=addr, handle=handle)
+    if code == "room_yourself":
+        return ROOM_REFUSALS[code].format(address=addr, handle=handle)
     if code in ("room_no_live_turn", "room_no_live_turn_generic"):
         if code == "room_no_live_turn" and handle:
             return ROOM_REFUSALS["room_no_live_turn"].format(handle=handle)

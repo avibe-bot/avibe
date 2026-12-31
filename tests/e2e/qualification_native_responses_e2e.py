@@ -8,10 +8,9 @@ with ``VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH`` pointing at the candidate engine
 under test, and fails closed if any case is skipped.
 
 Local developers invoking this file explicitly without
-``VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH`` see all 9 cases cleanly skip rather
-than fail. Native Responses stays default OFF everywhere: only cases exercising
-the opt-in path create ``enable-responses-continuation`` inside their per-test
-isolated state directory.
+``VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH`` see all cases cleanly skip rather
+than fail. Every managed engine serves this road; ``enabled=False`` stands for
+one that does not, as the engine of the Avibe before this one.
 """
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ from urllib.request import url2pathname
 from aiohttp import WSMsgType, web
 import pytest
 
-from config.paths import get_state_dir
 from core.agent_core.ai import openai_responses as response_adapter
 from core.agent_core.ai import responses_native
 from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
@@ -336,12 +334,8 @@ async def _native_harness(
     supervisor: EngineSupervisor | None = None
     client: OpenAIResponsesAdapter | None = None
     try:
-        marker = get_state_dir() / "enable-responses-continuation"
-        if marker.exists():
-            marker.unlink()
-        if enabled:
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.touch()
+        if not enabled:
+            monkeypatch.setattr(EngineSupervisor, "native_responses_enabled", False)
 
         store = EngineStateStore(tmp_path / "engine-state")
         primary = _source(PRIMARY_SRC, "Primary fixture")
@@ -367,7 +361,6 @@ async def _native_harness(
 
         service = _vibey_service(tmp_path, sources)
         supervisor = EngineSupervisor(installer=manager, state_store=store, process_factory=_spawn_engine)
-        assert supervisor.native_responses_opted_in is enabled
         adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
         service.adapter = adapter
         await service._ensure_engine_synced()
@@ -503,7 +496,7 @@ async def _run_turn(env, db, session_id: str, turn_id: str, history: tuple, *, b
 
 
 @pytest.mark.asyncio
-async def test_default_off_real_engine_two_turns_http_only(engine, tmp_path, monkeypatch) -> None:
+async def test_off_real_engine_two_turns_http_only(engine, tmp_path, monkeypatch) -> None:
     """With the opt-in marker absent, two turns stay on ordinary full-history HTTP with zero WS activity."""
     sid = "ses_native_e2e_off"
     async with _native_harness(tmp_path, monkeypatch, session_id=sid, enabled=False) as env:
@@ -707,10 +700,10 @@ async def test_on_real_engine_forgotten_parent_is_sent_again_in_full(engine, tmp
 
 
 @pytest.mark.asyncio
-async def test_on_real_engine_uncertain_truncated_frame_is_terminal_no_replay(
+async def test_on_real_engine_an_answer_that_broke_off_is_asked_for_again_over_http(
     engine, tmp_path, monkeypatch
 ) -> None:
-    """An answer that began on Turn 2 and then broke off mid-frame ends the Turn: no replay, no HTTP fallback."""
+    """An answer that began and broke off mid-frame is a dropped stream, as over HTTP: Vibey asks again, over HTTP."""
     sid = "ses_native_e2e_truncated"
     async with _native_harness(
         tmp_path, monkeypatch, session_id=sid, enabled=True, peer_mode="truncated_frame_on_2"
@@ -722,7 +715,7 @@ async def test_on_real_engine_uncertain_truncated_frame_is_terminal_no_replay(
 
         history += (r1.message, UserMessage((TextBlock("which marker?"),)))
         _hop2, obs2, _ev2, r2 = await _run_turn(env, engine, sid, "turn_trunc_1", history)
-        assert isinstance(r2, ProviderError) and not r2.retryable and not r2.continuable, (r2, env.record)
+        assert isinstance(r2, ProviderError) and r2.kind == "network" and r2.continuable, (r2, env.record)
 
         _assert_v2_ready(env.record, expected_count=1)
         provider = env.record["provider"]
@@ -737,12 +730,19 @@ async def test_on_real_engine_uncertain_truncated_frame_is_terminal_no_replay(
         assert [a["mode"] for a in obs2.attempts] == ["continue"]
         assert not env.record["ordinary"]
 
+        await settle(engine, env.router, "turn_trunc_1")
+        _hop3, obs3, _ev3, r3 = await _run_turn(env, engine, sid, "turn_trunc_2", history)
+        assert isinstance(r3, Done) and r3.message.content[0].text == "violet", (r3, env.record)
+        assert [p["kind"] for p in provider] == ["ws", "ws", "http"] and not provider[2]["has_parent"]
+        assert provider[2]["input"] == env.record["turns"][-1]["canonical_input"]
+        assert [a["mode"] for a in obs3.attempts] == ["direct_full"]
+
 
 @pytest.mark.asyncio
-async def test_on_real_engine_upstream_429_after_partial_text_is_terminal_and_preserves_partial(
+async def test_on_real_engine_upstream_429_after_partial_text_preserves_partial_and_may_go_on(
     engine, tmp_path, monkeypatch
 ) -> None:
-    """Upstream 429 response.failed after partial text surfaces terminal ProviderError with partial preserved."""
+    """A 429 after partial text keeps the text and, as inside an HTTP stream, lets Vibey go on elsewhere."""
     sid = "ses_native_e2e_429"
     async with _native_harness(
         tmp_path,
@@ -755,7 +755,7 @@ async def test_on_real_engine_upstream_429_after_partial_text_is_terminal_and_pr
         history = (UserMessage((TextBlock("remember violet"),)),)
         _hop, obs, _ev, result = await _run_turn(env, engine, sid, "turn_429_0", history)
         assert isinstance(result, ProviderError), result
-        assert not result.retryable and not result.continuable
+        assert not result.retryable and result.continuable
         assert result.status == 429
         assert result.message == "Upstream rate limit exceeded."
         assert "synthetic-upstream-secret-detail" not in result.message
@@ -783,6 +783,11 @@ async def test_on_real_engine_upstream_429_after_partial_text_is_terminal_and_pr
             }
         ]
         assert env.service._source(env.service.store.load(), PRIMARY_SRC).state_for(MODEL).status == "cooldown"
+
+        await settle(engine, env.router, "turn_429_0")
+        hop, _obs, _ev, result = await _run_turn(env, engine, sid, "turn_429_1", history)
+        assert isinstance(result, Done) and hop["source_id"] == BACKUP_SRC, (result, env.record)
+        assert [p["kind"] for p in provider] == ["ws", "http"]
 
 
 @pytest.mark.asyncio
