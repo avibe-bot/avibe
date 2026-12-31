@@ -361,6 +361,36 @@ export function createTopicListSource() {
     return whole;
   };
 
+  const fillOfflinePlaces = async (
+    mine: typeof list,
+    read: number,
+    places: readonly string[],
+    currentReader: string,
+  ): Promise<void> => {
+    try {
+      const stored = await listLocalStoreSessions({ excludeBots: true });
+      if (mine !== list || list.refused || getLocalSnapshotPrincipal() !== currentReader) return;
+      const fallbackByPlace = new Map<string, TopicRowData[]>();
+      for (const entry of stored) {
+        const placeKey = keyOf(entry.session.project_id ?? null);
+        const rows = fallbackByPlace.get(placeKey) ?? [];
+        rows.push(topicRowFromLocalStore(entry));
+        fallbackByPlace.set(placeKey, rows);
+      }
+      for (const key of places) {
+        if (list.state.groups[key]?.sessions || list.placeReads.has(key)) continue;
+        const rows = fallbackByPlace.get(key);
+        const canApply = list.reads.has(read) && !placeOvertaken(key, read) && !list.refusedPlaces.has(key);
+        const replayed = canApply && rows && rows.length > 0 ? replayOfflineRows(read, key, rows) : [];
+        if (replayed.length > 0) {
+          tell(paintTopicPage(key, { rows: replayed, more: false, total: replayed.length }));
+        }
+      }
+    } finally {
+      if (mine === list) endRead(read);
+    }
+  };
+
   const readListOnce = async (mine: typeof list) => {
     const open = [ROOT, ...await host.openProjects()];
     if (mine !== list) return;
@@ -375,6 +405,7 @@ export function createTopicListSource() {
     // This read answers whatever was waiting for one.
     clearDue();
     const read = beginRead();
+    let keepReadOpen = false;
     try {
       let answer: TopicListAnswer = await host.api().readTopicList(
         [...wanted].map(([key, length]) => ({ place: placeOfKey(key), length: Math.min(MOST_ROWS, length) })),
@@ -436,32 +467,20 @@ export function createTopicListSource() {
         host.listRead(errorMessage(error) ?? String(error));
         return;
       }
-      const fallbackByPlace = new Map<string, TopicRowData[]>();
-      const currentReader = getLocalSnapshotPrincipal();
-      if (!list.refused && currentReader) {
-        const stored = await listLocalStoreSessions({ excludeBots: true });
-        if (mine !== list || list.refused || getLocalSnapshotPrincipal() !== currentReader) return;
-        for (const entry of stored) {
-          const placeKey = keyOf(entry.session.project_id ?? null);
-          const rows = fallbackByPlace.get(placeKey) ?? [];
-          rows.push(topicRowFromLocalStore(entry));
-          fallbackByPlace.set(placeKey, rows);
-        }
-      }
       for (const key of open) {
-        if (list.state.groups[key]?.sessions) continue;
-        const rows = fallbackByPlace.get(key);
-        const canApply = list.reads.has(read) && !placeOvertaken(key, read) && !list.refusedPlaces.has(key);
-        const replayed = canApply && rows && rows.length > 0 ? replayOfflineRows(read, key, rows) : [];
-        if (replayed.length > 0) {
-          tell(paintTopicPage(key, { rows: replayed, more: false, total: replayed.length }));
-        } else {
-          tell(setGroupFlags(key, { loading: false, error: true }));
-        }
+        if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: false, error: true }));
       }
       host.listRead(errorMessage(error) ?? String(error));
+      const currentReader = getLocalSnapshotPrincipal();
+      if (!list.refused && currentReader) {
+        // Run the offline `localStore` fallback without keeping `listRead`
+        // active, so restored open projects can still issue their own page read
+        // when only the whole-list endpoint failed.
+        keepReadOpen = true;
+        void fillOfflinePlaces(mine, read, open, currentReader);
+      }
     } finally {
-      if (mine === list) endRead(read);
+      if (mine === list && !keepReadOpen) endRead(read);
     }
   };
 
