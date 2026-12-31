@@ -2195,6 +2195,114 @@ def test_direct_speech_receipt_and_prior_use_promoted_partner_handle(service, ho
         assert sid not in prior_word.ref
 
 
+@pytest.mark.parametrize(
+    ("control_state", "expected_mode"),
+    [("pending", None), ("waiting_terminal", "stop_only")],
+)
+def test_remove_bot_retires_interrupt_waiting_topic_delivery_and_unlinks_predecessor(
+    service, home, control_state, expected_mode,
+):
+    """Partner-topic deliveries in interrupt_waiting are retired on remove_bot so they cannot activate in the ordinary chat."""
+    from storage import message_deliveries, workbench_sessions_service
+    from storage.models import session_turns
+    from vibe.authorization import instance_owner_context
+
+    owner = instance_owner_context()
+    workdir = str(home / f"proj-iw-{control_state}")
+    (home / f"proj-iw-{control_state}").mkdir()
+    with service.engine.begin() as conn:
+        scope_id = _create_project(conn, f"proj-iw-{control_state}", f"IW {control_state}", workdir)
+        sid = _create_chat(conn, scope_id=scope_id, workdir=workdir, title="Interrupt waiting chat")["id"]
+
+    bot, _ = service.promote_chat(sid, display_name="InterruptBot", authorization_context=owner)
+    with service.engine.begin() as conn:
+        topic_id = workbench_sessions_service.create_partner_topic(
+            conn, agent_id=bot.agent.id, title="Topic Interrupt", project_id=None, opened_from=None,
+        )
+        initial = message_deliveries.enqueue_queued(
+            conn, scope_id=None, session_id=sid, text="first main turn", author_id="local", message_kind="original",
+        )
+        pred_turn_id = message_deliveries.new_turn_id()
+        claimed = message_deliveries.claim_start_batch(
+            conn, turn_id=pred_turn_id, session_id=sid, backend="vibey", dispatch_text="first main turn", deliveries=[initial],
+        )
+        assert claimed is not None
+        pred = message_deliveries.get_turn(conn, pred_turn_id)
+        assert pred is not None
+        assert message_deliveries.bind_native_start(
+            conn, pred_turn_id, expected_version=int(pred["version"]),
+            runtime_key="rt_iw", runtime_turn_id="rtt_iw", native_turn_id="nat_iw",
+        ) is not None
+        assert message_deliveries.materialize_start_acceptance(conn, turn_id=pred_turn_id, evidence={"kind": "test"})
+
+        # Seed a partner-topic replacement delivery in interrupt_waiting with its waiting successor Turn.
+        topic_did = f"topic:{topic_id}:msg_iw_1"
+        topic_del = message_deliveries.insert_delivery(
+            conn,
+            delivery_id=topic_did,
+            session_id=sid,
+            priority="p0",
+            state="queued",
+            snapshot=message_deliveries.message_snapshot(
+                scope_id=None, session_id=sid, platform="avibe", author="user", source="user",
+                text="interrupt from private topic", author_id="local", message_kind="original", room_id=topic_id,
+            ),
+            dispatch_text="interrupt from private topic",
+        )
+        succ_turn_id = message_deliveries.new_turn_id()
+        message_deliveries.insert_turn(
+            conn,
+            turn_id=succ_turn_id,
+            session_id=sid,
+            initial_delivery_id=topic_did,
+            state="waiting",
+            backend="vibey",
+            dispatch_text="interrupt from private topic",
+        )
+        assert message_deliveries.cas_delivery(
+            conn,
+            topic_did,
+            expected_version=int(topic_del["version"]),
+            expected_states=("queued",),
+            values={
+                "priority": "p0",
+                "state": "interrupt_waiting",
+                "turn_id": succ_turn_id,
+                "turn_role": "initial",
+                "turn_position": 0,
+            },
+        ) is not None
+        conn.execute(
+            update(session_turns)
+            .where(session_turns.c.id == pred_turn_id)
+            .values(
+                control_state=control_state,
+                control_mode="replace",
+                control_successor_delivery_id=topic_did,
+                control_successor_turn_id=succ_turn_id,
+            )
+        )
+
+    service.remove_bot(bot.handle, authorization_context=owner)
+
+    with service.engine.connect() as conn:
+        del_after = message_deliveries.get_delivery(conn, topic_did)
+        succ_after = message_deliveries.get_turn(conn, succ_turn_id)
+        pred_after = message_deliveries.get_turn(conn, pred_turn_id)
+        assert del_after is not None and del_after["state"] == "retired" and del_after["turn_id"] is None
+        assert succ_after is not None and succ_after["state"] == "terminal" and succ_after["terminal_outcome"] == "not_written"
+        assert message_deliveries.activate_waiting_successor(conn, turn=succ_after, delivery=del_after) is None
+        assert pred_after is not None
+        assert pred_after["control_successor_delivery_id"] is None
+        assert pred_after["control_successor_turn_id"] is None
+        assert pred_after["control_mode"] == expected_mode
+        if control_state == "pending":
+            assert pred_after["control_state"] is None
+        else:
+            assert pred_after["control_state"] == "waiting_terminal"
+
+
+
 
 
 

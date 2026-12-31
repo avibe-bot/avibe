@@ -58,6 +58,9 @@ to move under the reader:
   from the reader stops it where it is, and under reduced motion it is a cut.
 - Rows mounted after a chat opened on its skeleton appear at once instead of
   fading in from blank.
+- A chat opened from the Inbox draws the one message its card carries, then the
+  history above it. A reader who pulls up at once stays on the paragraph they
+  read, and the history waits while the transcript moves or a finger is on it.
 
 Chromium runs with iPhone 13 emulation and real touch input through CDP (drags
 and flings). Playwright's mobile WebKit takes no wheel or touch scrolling, so

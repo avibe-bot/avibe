@@ -54,6 +54,15 @@ const office = (lang: DraftLang, extra: Partial<Device> = {}): Device => ({
 const cutOff = (lang: DraftLang): Device[] => [computer(lang, { self: true }), iphone({ lastActiveAt: ago(12) }), office(lang, { lastActiveAt: ago(12) })];
 
 const damagedReach: Reach = { state: 'paused', host, damaged: true };
+const signInReach: Reach = { state: 'paused', host, damaged: true, damagedSignIn: { phase: 'idle' } };
+const signInOrgReach: Reach = { state: 'paused', host, damaged: true, organization: true, damagedSignIn: { phase: 'idle' } };
+const signInWaitingReach: Reach = {
+  state: 'paused',
+  host,
+  damaged: true,
+  damagedSignIn: { phase: 'waiting', userUrl: 'https://avibe.bot/connect/ABCD-1234' },
+};
+const healedReach: Reach = { state: 'on', host, account, tunnel: 'up', ms: 120, direct: true };
 
 const DESKTOP = { width: 1440, height: 760 };
 const PHONE = { width: 375, height: 900 };
@@ -78,11 +87,21 @@ function devicesFrame(
 }
 
 const deviceFrames = LANGS.flatMap((lang): FrameSpec[] => [
-  devicesFrame('card-damaged', '设置 · 设备 · 绑定信息损坏：重新绑定会换地址、旧地址可以试着领回、工作区和对话都在，给「去重新绑定」', DESKTOP, lang,
+  devicesFrame('card-damaged-sign-in', '设置 · 设备 · 绑定信息损坏（新路径）：红条给「重新登录」，下方小字清除绑定', DESKTOP, lang,
+    { reach: signInReach, devices: cutOff(lang) }),
+  devicesFrame('card-damaged-sign-in-phone', '绑定信息损坏（新路径） · 375 宽：重新登录按钮和小字清除入口依次排在文字下', PHONE, lang,
+    { reach: signInReach, devices: cutOff(lang) }),
+  devicesFrame('card-damaged-sign-in-org', '设置 · 设备 · 组织电脑绑定信息损坏（新路径）：提示由所有者重新登录', DESKTOP, lang,
+    { reach: signInOrgReach, devices: cutOff(lang) }),
+  devicesFrame('card-damaged-sign-in-waiting', '设置 · 设备 · 等待 avibe.bot 确认：显示等待状态、重新打开登录页和取消', DESKTOP, lang,
+    { reach: signInWaitingReach, devices: cutOff(lang) }),
+  devicesFrame('card-damaged-sign-in-health-reconnect', '设置 · 设备 · 重新登录完成且有健康连接：回到原地址平常页，下方一条重连健康提示', DESKTOP, lang,
+    { reach: healedReach, devices: [computer(lang, { self: true })], healthReconnectNotice: true }),
+  devicesFrame('card-damaged', '设置 · 设备 · 绑定信息损坏（旧路径回退 can_sign_in=false）：给「去重新绑定」', DESKTOP, lang,
     { reach: damagedReach, devices: cutOff(lang) }),
-  devicesFrame('card-damaged-phone', '绑定信息损坏 · 375 宽：按钮换到说明下面，和文字对齐', PHONE, lang,
+  devicesFrame('card-damaged-phone', '绑定信息损坏（旧路径回退） · 375 宽：按钮换到说明下面，和文字对齐', PHONE, lang,
     { reach: damagedReach, devices: cutOff(lang) }),
-  devicesFrame('card-damaged-org', '设置 · 设备 · 组织电脑绑定信息损坏：提示清除后请组织管理员重新绑定，工作区和对话都在', DESKTOP, lang,
+  devicesFrame('card-damaged-org', '设置 · 设备 · 组织电脑绑定信息损坏（旧路径回退）：不承诺旧地址，工作区和对话都在', DESKTOP, lang,
     { reach: { state: 'paused', host, damaged: true, organization: true }, devices: cutOff(lang) }),
 ]);
 
@@ -105,11 +124,51 @@ const connection: ConnectionPageViewProps = {
 
 const connectionFrames = LANGS.flatMap((lang): FrameSpec[] => [
   {
+    name: `connection-damaged-sign-in${suffix(lang)}`,
+    title: titled(lang, '连接方式 · 绑定信息损坏（新路径）：重新登录按钮与下方小字清除入口'),
+    width: 1440, height: 1300, status: 'shipped', themes: themes(lang), route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView
+        {...connection}
+        rebind={{ state: 'damaged', canSignIn: true }}
+        damagedSignIn={{ phase: 'idle' }}
+      />
+    )),
+  },
+  {
+    name: `connection-damaged-sign-in-waiting${suffix(lang)}`,
+    title: titled(lang, '连接方式 · 绑定信息损坏（新路径 · 等待确认）：显示等待状态、重新打开登录页和取消'),
+    width: 1440, height: 1300, status: 'shipped', themes: ['light'], route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView
+        {...connection}
+        rebind={{ state: 'damaged', canSignIn: true }}
+        damagedSignIn={{ phase: 'waiting', userUrl: 'https://avibe.bot/connect/ABCD-1234' }}
+      />
+    )),
+  },
+  {
     name: `connection-damaged${suffix(lang)}`,
     title: titled(lang, '连接方式 · 绑定信息损坏：就在这一页恢复，不用终端。按钮前先说清会变什么、什么都在，按钮是已上线的「作为一台新电脑重新绑定」'),
     width: 1440, height: 1300, status: 'shipped', themes: ['light'], route: `${route}/connection`,
     fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
     render: settingsPage('remote-access/connection', <ConnectionPageView {...connection} />),
+  },
+  {
+    name: `connection-damaged-confirm-sign-in${suffix(lang)}`,
+    title: titled(lang, '清除绑定确认（提供重新登录时）：说明清除后旧地址留在原账号，登录原账号可接回'),
+    width: 1440, height: 900, status: 'shipped', themes: themes(lang), route: `${route}/connection`,
+    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
+    render: settingsPage('remote-access/connection', (
+      <ConnectionPageView
+        {...connection}
+        rebind={{ state: 'damaged', canSignIn: true }}
+        damagedSignIn={{ phase: 'idle' }}
+        rebindDialog={{ kind: 'asNewLocal', healthConnected: true, damaged: true, canSignIn: true }}
+      />
+    )),
   },
   ...([false, true] as const).map((synced): FrameSpec => ({
     name: `connection-damaged-confirm${synced ? '-health' : ''}${suffix(lang)}`,
@@ -127,7 +186,7 @@ const connectionFrames = LANGS.flatMap((lang): FrameSpec[] => [
   })),
   {
     name: `connection-damaged-org${suffix(lang)}`,
-    title: titled(lang, '连接方式 · 组织电脑绑定信息损坏：按钮前改为请组织管理员重新绑定'),
+    title: titled(lang, '连接方式 · 组织电脑绑定信息损坏（旧路径回退）：不承诺旧地址，只说工作区和对话都在'),
     width: 1440, height: 1300, status: 'shipped', themes: ['light'], route: `${route}/connection`,
     fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
     render: settingsPage('remote-access/connection', (
@@ -135,21 +194,8 @@ const connectionFrames = LANGS.flatMap((lang): FrameSpec[] => [
     )),
   },
   {
-    name: `connection-damaged-confirm-org${suffix(lang)}`,
-    title: titled(lang, '连接方式 · 组织电脑确认弹窗：灰框改为清除以后请组织管理员再绑定一次这台电脑'),
-    width: 1440, height: 900, status: 'shipped', themes: themes(lang), route: `${route}/connection`,
-    fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
-    render: settingsPage('remote-access/connection', (
-      <ConnectionPageView
-        {...connection}
-        rebind={{ state: 'damaged', organization: true }}
-        rebindDialog={{ kind: 'asNewLocal', healthConnected: true, hasOpenMailbox: true, damaged: true, organization: true }}
-      />
-    )),
-  },
-  {
     name: `connection-damaged-cleared-org${suffix(lang)}`,
-    title: titled(lang, '连接方式 · 组织电脑清除完成弹窗：去掉名字框和开启按钮，只说请组织管理员再绑定一次，给「关闭」'),
+    title: titled(lang, '连接方式 · 组织电脑清除完成弹窗：只有标题、第一句和「关闭」'),
     width: 1440, height: 900, status: 'shipped', themes: themes(lang), route: `${route}/connection`,
     fixtures: settingsFixtures(damagedHealth, { copy: shipped(lang) }),
     render: settingsPage('remote-access/connection', (

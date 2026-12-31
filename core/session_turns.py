@@ -3930,6 +3930,51 @@ class SessionTurnManager:
         return True
 
     @classmethod
+    def retire_waiting_successor(
+        cls,
+        conn: Connection,
+        session_id: str,
+        delivery_id: str,
+        *,
+        reason: str,
+    ) -> bool:
+        """Retire an ``interrupt_waiting`` replacement Delivery under Turn-owner authority."""
+        delivery = delivery_store.get_delivery(conn, delivery_id)
+        if (
+            delivery is None
+            or delivery["session_id"] != session_id
+            or delivery["state"] != "interrupt_waiting"
+            or delivery_store.is_quota_row(delivery)
+        ):
+            return False
+        successor_turn_id = str(delivery.get("turn_id") or "")
+        if successor_turn_id:
+            successor = delivery_store.get_turn(conn, successor_turn_id)
+            if (
+                successor is None
+                or successor["session_id"] != session_id
+                or successor["initial_delivery_id"] != delivery_id
+                or delivery.get("turn_role") != "initial"
+                or successor["state"] != "waiting"
+            ):
+                return False
+            terminalized = cls._write_terminal_snapshot(
+                conn,
+                successor_turn_id,
+                outcome="not_written",
+                settled_by=reason,
+                evidence_kind=reason,
+            )
+            if not terminalized.get("changed"):
+                return False
+        return delivery_store.retire_waiting_successor(
+            conn,
+            session_id,
+            delivery_id,
+            reason=reason,
+        )
+
+    @classmethod
     def _retire_delivery_not_written(
         cls,
         conn: Connection,
