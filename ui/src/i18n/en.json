@@ -10642,6 +10642,14 @@
       "action": "Go to Bind again",
       "bodySupport": "{{host}} was not set from this computer; someone may have its device key. Contact <mail>{{email}}</mail>."
     },
+    "renewedElsewhere": {
+      "title": "The remote access key here is out of date",
+      "body": "This Avibe's key has been renewed, and the one here is the old one. There are two usual reasons: an earlier backup was restored here, or the same Avibe is also on another computer. Once remote access here disconnects, it cannot come back.",
+      "atComputer": "To go on using this computer, bind again here. If the copy on another computer was not made by you, bind again right away too: its remote access then stops.",
+      "fromElsewhere": "To go on using this one, go to the computer it runs on, open Connection under Devices, and bind again. If the copy on another computer was not made by you, do this right away too: its remote access then stops.",
+      "organization": "To go on using this one, the owner of this Avibe opens a terminal on the computer it runs on, runs vibe remote login, and binds it again. If the copy on another computer was not made by you, do this right away too: its remote access then stops.",
+      "rebindLine": "The remote access key here is out of date; once it disconnects it cannot come back. Bind again; if there is another copy, its remote access stops."
+    },
     "rebind": {
       "title": "Bind remote access again",
       "hint": "For when you suspect someone changed this computer's remote access: the old device key stops working.",
