@@ -108,6 +108,18 @@ chmod 755 "$HOME/.opencode/bin/opencode"
     )
 
 
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_native_codex_existing_target_refuses_before_download(native_case, monkeypatch, language):
+    target = native_case["home"] / ".local/bin/codex"
+    target.parent.mkdir(parents=True)
+    target.symlink_to("missing")
+    monkeypatch.setattr(api, "_configured_backend_language", lambda: language)
+    result = api._install_native_codex(str, mode="install", version=None)
+    assert not result["ok"] and result["code"] == "repair_path_conflict"
+    assert "Codex" in result["message"] and "OpenCode" not in result["message"]
+    assert target.is_symlink() and not native_case["network"].exists()
+
+
 def test_native_codex_windows_uses_only_process_policy_and_explicit_release(tmp_path, monkeypatch):
     target = tmp_path / "bin/codex.exe"
     guards = {"CODEX_INSTALL_DAEMON_ONLY", "CODEX_INSTALL_DEFER_SELECTION", "CODEX_INSTALL_IF_LATEST",
@@ -123,6 +135,20 @@ def test_native_codex_windows_uses_only_process_policy_and_explicit_release(tmp_
     assert guards.isdisjoint(kwargs["env"])
     assert kwargs["env"]["CODEX_RELEASE"] == kwargs["expected_version"] == "0.180.0"
     assert kwargs["expected_path"] == str(target)
+
+
+def test_native_codex_fresh_install_verifies_launcher_not_internal_layout(native_case):
+    case = native_case
+    launcher = case["home"] / ".local/bin/codex"
+    case["script"].write_text('''set -eu
+mkdir -p "$CODEX_INSTALL_DIR"
+printf '#!/bin/sh\\necho codex-cli 0.180.0\\n' > "$CODEX_INSTALL_DIR/codex"
+chmod +x "$CODEX_INSTALL_DIR/codex"
+''')
+    result = api._install_native_codex(str, mode="install", version="0.180.0")
+    assert result["ok"] and result["path"] == str(launcher), result
+    assert case["persist"] == [("codex", str(launcher))]
+    assert identify_repair_source("codex", str(launcher)) is None
 
 
 def test_native_codex_install_upgrade_and_repair_keep_the_vendor_launcher(native_case, monkeypatch):
@@ -162,7 +188,14 @@ ln -sf "$root/current/bin/codex" "$CODEX_INSTALL_DIR/codex"
     launcher.resolve().write_text("#!/bin/sh\nexit 1\n")
     assert api.install_agent("codex", version="0.182.0")["ok"]
     assert case["observations"][-1]["version"] == "0.182.0"
-    assert all(path == str(launcher) for _, path in case["persist"])
+    assert case["persist"] and all(path == str(launcher) for _, path in case["persist"])
+    # A successful vendor exit with a stale release must not certify the pin.
+    case["persist"].clear()
+    case["script"].write_text("exit 0\n")
+    mismatch = api.install_agent("codex", version="0.183.0")
+    assert not mismatch["ok"] and mismatch["code"] == "version_mismatch"
+    assert "Codex" in mismatch["message"] and "OpenCode" not in mismatch["message"]
+    assert not case["persist"]
 
 
 def old_cli(case, *, hang=False, misleading=False):

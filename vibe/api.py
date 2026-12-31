@@ -11559,7 +11559,9 @@ def _install_native_codex(truncate_output, *, mode: str, version: str | None) ->
 
     return _run_install_command(
         "codex", cmd, truncate_output, mode=mode, env=env, expected_path=str(target),
-        expected_version=version, readback_validator=standalone,
+        # A fresh install owns an initially empty destination. Only existing
+        # installations need to prove standalone provenance across updates.
+        expected_version=version, readback_validator=None if mode == "install" else standalone,
     )
 
 
@@ -12215,7 +12217,7 @@ def _run_install_command(
                     "ok": False,
                     "code": "version_mismatch",
                     "message": backend_t("cliHealth.versionMismatch", _configured_backend_language(),
-                                         expected=expected_label, actual=observed),
+                                         backend=display_name_for_backend(name), expected=expected_label, actual=observed),
                     "path": installed_path,
                     "output": output,
                     "detection": health,
