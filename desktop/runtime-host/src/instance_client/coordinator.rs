@@ -235,7 +235,7 @@ struct CredentialWrites {
 
 impl Coordinator {
     pub fn new(
-        state: ClientState,
+        mut state: ClientState,
         record: ConnectionRecord,
         store: ConnectionStore,
         transport: Arc<dyn Transport>,
@@ -243,6 +243,9 @@ impl Coordinator {
         passkeys: Arc<dyn Passkeys>,
         view: Arc<dyn ClientView>,
     ) -> Self {
+        if state.account.status == AccountStatus::SignedOut && record.account_id.is_some() {
+            state.account.restoring = true;
+        }
         let generation = Arc::new(AtomicU64::new(state.generation));
         let action_generation = Arc::new(AtomicU64::new(state.generation));
         let credential_ids = record.account_id.iter().cloned().collect();
@@ -325,6 +328,7 @@ impl Coordinator {
                 email: None,
                 gate: None,
                 methods: vec![],
+                restoring: false,
             };
             let forgotten = inner.record.account_id.take();
             if forgotten.is_some() {
@@ -589,6 +593,7 @@ impl Coordinator {
         }
         if !restoring {
             inner.restore_allowed = false;
+            inner.state.account.restoring = false;
         }
         let value = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         inner.state.generation = value;
@@ -910,6 +915,7 @@ impl Coordinator {
         }
         if !restoring {
             inner.restore_allowed = false;
+            inner.state.account.restoring = false;
         }
         Ok(())
     }
@@ -1504,6 +1510,7 @@ impl Coordinator {
                     email: None,
                     gate: None,
                     methods: vec![],
+                    restoring: false,
                 };
                 inner.state.catalog = CatalogState {
                     status: CatalogStatus::Idle,
@@ -1518,6 +1525,7 @@ impl Coordinator {
                     email: None,
                     gate: None,
                     methods: vec![],
+                    restoring: false,
                 };
             }
             if signing_out || matches!(action, ClientAction::ReturnLocal) {
@@ -1686,16 +1694,28 @@ impl Coordinator {
             }
             break result;
         };
-        if let Err(error) = &result {
-            if error.code != "stale_generation" {
-                let state = {
-                    let mut inner = self.inner.lock().expect("client state");
-                    inner.state.enrollment.error_code = Some(error.code.clone());
-                    inner.state.revision += 1;
-                    inner.state.clone()
-                };
-                self.view.changed(&state);
+        let publish = {
+            let mut inner = self.inner.lock().expect("client state");
+            let mut changed = false;
+            if inner.state.account.restoring {
+                inner.state.account.restoring = false;
+                changed = true;
             }
+            if let Err(error) = &result {
+                if error.code != "stale_generation" {
+                    inner.state.enrollment.error_code = Some(error.code.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                inner.state.revision += 1;
+                Some(inner.state.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(state) = publish {
+            self.view.changed(&state);
         }
         operation.settle(self.view.settle_retired().await.err());
         result

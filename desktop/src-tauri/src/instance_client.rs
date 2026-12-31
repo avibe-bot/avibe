@@ -856,11 +856,14 @@ pub struct NativeClientConfig {
 }
 pub fn attach(
     app: &AppHandle,
-    config: NativeClientConfig,
+    mut config: NativeClientConfig,
     transport: Arc<dyn Transport>,
     credentials: Arc<dyn Credentials>,
     passkeys: Arc<dyn Passkeys>,
 ) -> Arc<Coordinator> {
+    if config.state.account.status == AccountStatus::SignedOut && config.record.account_id.is_some() {
+        config.state.account.restoring = true;
+    }
     let view = Arc::new(NativeView {
         app: app.clone(),
         bundle: config.bundle,
