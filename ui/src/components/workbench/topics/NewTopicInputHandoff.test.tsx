@@ -201,6 +201,7 @@ describe('after the plus, typed letters, pastes, and files go into the new topic
     const draftPuts: Array<{ sessionId: string; text: string }> = [];
     const sentMessages: Array<{ sessionId: string; text: string }> = [];
     const uploadedAttachments: Array<{ sessionId: string }> = [];
+    const discardedEmptySessions: string[] = [];
     const createdPayloads: Array<Record<string, unknown>> = [];
     const sessionsById = new Map<string, WorkbenchSession>([['ses_old', oldSession]]);
     let createdSeq = 0;
@@ -271,6 +272,12 @@ describe('after the plus, typed letters, pastes, and files go into the new topic
         const sid = decodeURIComponent(attMatch[1]);
         uploadedAttachments.push({ sessionId: sid });
         return jsonRes({ token: 'tok_att', url: '/media/att', name: 'file.txt', mime: 'text/plain', size: 3, kind: 'file' });
+      }
+
+      const emptyMatch = url.match(/\/api\/sessions\/([^/?]+)\/empty/);
+      if (emptyMatch && (method === 'DELETE' || method === 'POST')) {
+        discardedEmptySessions.push(decodeURIComponent(emptyMatch[1]));
+        return jsonRes({ ok: true, deleted: true });
       }
 
       if (url.includes('/api/asr/status')) return jsonRes({ available: false });
@@ -397,6 +404,7 @@ describe('after the plus, typed letters, pastes, and files go into the new topic
       draftPuts,
       sentMessages,
       uploadedAttachments,
+      discardedEmptySessions,
       createdPayloads,
       onProjectCreated,
       editor: () => document.querySelector<HTMLElement>('[contenteditable="true"]'),
@@ -543,8 +551,49 @@ describe('after the plus, typed letters, pastes, and files go into the new topic
     expect(isKeyboardCarried()).toBe(false);
   });
 
-  it('preserves typed text and keeps the page usable on Escape before mount and when topic creation fails', async () => {
-    // 1. Escape before the new topic mounts: releases carrier, preserves text into the new topic.
+  it('saves buffered IME text onto the adopted session and keeps the topic when leaving after adoption clears the pending entry', async () => {
+    const h = mountShell({ holdNewRoute: true });
+    await waitFor(() => expect(h.editor()).toBeTruthy());
+    const oldEditor = h.editor()!;
+
+    fireEvent.click(document.querySelector('[data-topics-plus]')!);
+    const productFace = await waitFor(() => document.querySelector<HTMLElement>('[data-new-topic-with="product"]')!);
+    fireEvent.click(productFace);
+
+    const carrier = document.activeElement as HTMLTextAreaElement;
+    carrier.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+    carrier.value = '未提交草稿';
+
+    // Mount `/chat/__new_1`, then let POST /api/sessions resolve so ChatPage adopts `/chat/top_created_1`
+    // and calls `clearAdoptedSession('top_created_1')` while composition is still active.
+    h.release();
+    await waitFor(() => {
+      expect(h.router.state.location.pathname).toBe('/chat/top_created_1');
+      const nextEditor = h.editor();
+      expect(nextEditor).toBeTruthy();
+      expect(nextEditor).not.toBe(oldEditor);
+    });
+    expect(document.activeElement).toBe(carrier);
+    expect(isKeyboardCarried()).toBe(true);
+
+    // Browser Back arrives before compositionend: onAbandon must still save the draft to top_created_1
+    // and keep the leave effect from discarding top_created_1 as empty.
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      void h.router.navigate('/chat/ses_old');
+    });
+    await waitFor(() => {
+      expect(h.draftPuts).toContainEqual({ sessionId: 'top_created_1', text: '未提交草稿' });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    expect(isKeyboardCarried()).toBe(false);
+    expect(document.querySelector('[data-keyboard-carrier-shield="true"]')).toBeNull();
+    expect(h.discardedEmptySessions).not.toContain('top_created_1');
+  });
+
+  it('preserves typed text on Escape before mount and keeps the page usable', async () => {
     const h1 = mountShell({ holdNewRoute: true });
     await waitFor(() => expect(h1.editor()).toBeTruthy());
     const oldEditor1 = h1.editor()!;
@@ -568,9 +617,9 @@ describe('after the plus, typed letters, pastes, and files go into the new topic
       expect(nextEditor).not.toBe(oldEditor1);
       expect(visibleText(nextEditor)).toBe('saved across escape');
     });
-    h1.view.unmount();
+  });
 
-    // 2. Failed topic creation (500): text still lands in the new topic input alongside the error banner.
+  it('preserves typed text and drops the shield when topic creation fails', async () => {
     const h2 = mountShell({
       holdNewRoute: true,
       createSessionImpl: async () => jsonRes({ error: 'server exploded' }, 500),
