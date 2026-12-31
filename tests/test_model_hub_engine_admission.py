@@ -470,7 +470,9 @@ async def test_withdrawal_outcome_is_explicit_terminal_and_never_fallback(stream
     assert result.error_code == "engine_withdrawn"
     assert result.engine_release == "model-hub-engine-v8.0.63-2"
     decision = classify_outcome(result)
-    assert decision.action == "surface" and decision.error_code == "engine_withdrawn"
+    # What had begun was cut like any connection: nothing is sent again by the Hub, and the caller may go on from there.
+    assert decision.action == "surface" and decision.reason is None
+    assert decision.error_code == ("stream_interrupted" if stream_started else "engine_withdrawn")
 
 
 @pytest.mark.asyncio
