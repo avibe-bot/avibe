@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from config import paths
 from config.v2_config import V2Config
 from tests.test_pairing_recovery import pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
@@ -60,6 +61,17 @@ def test_one_link_one_yes_and_avibe_runs(terminal, service, monkeypatch, capsys,
     assert out.rstrip().endswith("open https://fixture.avibe.bot\nand sign in as actual@fixture.test.") and "another name" not in out
     assert len(terminal.prompts) == 1 and terminal.peer.decisions == ["owner-id"] and service.starts == 1
     assert _binding()[0] == "inst_A" and "pairing key" not in out.lower() and terminal.peer.key not in out
+
+
+def test_a_server_where_avibe_never_ran_has_no_settings_yet(terminal, service, capsys):
+    """Installed a minute ago: the page for servers says to sign in before the first start."""
+    paths.get_config_path().unlink()
+    terminal.answers = ["y"]
+
+    assert remote_login.run() == 0
+
+    out = capsys.readouterr().out
+    assert "Bound." in out and _binding()[0] == "inst_A" and service.starts == 1
 
 
 @pytest.mark.parametrize("answer", ["", "n", "yes please", EOFError, KeyboardInterrupt])

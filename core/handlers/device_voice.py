@@ -309,12 +309,14 @@ def _wav(data: bytes, *, input_audio: bool) -> None:
         raise ValueError("invalid_audio") from exc
 
 
-async def cloud_audio(config, action: str, value: str, *, voice: str | None = None, use: str | None = None) -> dict:
+async def cloud_audio(config, action: str, value: str, *, voice: str | None = None, use: str | None = None,
+                      mp3: bool = False) -> dict:
     """Host-only paired-instance proxy. No credentials or upstream bodies escape.
 
     ``voice`` is whose voice reads ``value`` aloud (``core.bots.bot_voice``); without one, or where the
     configured model has no such voice, the cloud's configured voice speaks. ``use`` says what the speech is for where
-    the cloud holds that to a share of the month's limit; one that does not know it ignores it.
+    the cloud holds that to a share of the month's limit; one that does not know it ignores it. ``mp3`` asks for speech as
+    MP3, which the answer's ``type`` then names; a cloud or a model that cannot give it answers with WAV as ever.
     """
     from core.audio_asr import AudioAsrService
 
@@ -345,6 +347,7 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
         "X-Vibe-Instance-Id": runtime.instance_id,
         "X-Vibe-Device-Secret": runtime.device_secret,
         **({"X-Avibe-Speech-Use": use} if use else {}),
+        **({"Accept": "audio/mpeg"} if mp3 else {}),
     }
     until = time.monotonic() + 60
 
@@ -371,10 +374,15 @@ async def cloud_audio(config, action: str, value: str, *, voice: str | None = No
                     if len(data) > MAX_AUDIO_BYTES:
                         raise ValueError("voice_response_too_large")
                 if action == "speech":
+                    spoken = {"audio": base64.b64encode(data).decode("ascii"), "first_audio_at_ns": first_audio_at_ns}
+                    if mp3 and response.content_type == "audio/mpeg":
+                        if not data.startswith((b"ID3", b"\xff")):
+                            raise ValueError("invalid_audio")
+                        return {**spoken, "type": "audio/mpeg"}
                     if response.content_type != "audio/wav":
                         raise ValueError("invalid_audio")
                     _wav(bytes(data), input_audio=False)
-                    return {"audio": base64.b64encode(data).decode("ascii"), "first_audio_at_ns": first_audio_at_ns}
+                    return spoken
                 payload = json.loads(data)
                 text = payload.get("text") if isinstance(payload, dict) else None
                 if not isinstance(text, str) or len(text) > 4000:

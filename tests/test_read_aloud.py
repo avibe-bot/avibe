@@ -142,14 +142,16 @@ def test_the_answer_to_the_regular_report_says_whether_it_is_offered(tmp_path, m
 @pytest.fixture
 async def cloud(monkeypatch):
     """avibe.bot, as far as speech goes. ``answers`` are the statuses it gives, the last one again and again."""
-    here = SimpleNamespace(asked=[], answers=[200], slow=0)
+    here = SimpleNamespace(asked=[], answers=[200], slow=0, spoken=(audio(), "audio/wav"), accepts=set())
     asked, answers = here.asked, here.answers
 
     async def speech(request):
         asked.append((await request.json(), request.headers.get("X-Avibe-Speech-Use")))
         await asyncio.sleep(here.slow)
         status = answers.pop(0) if len(answers) > 1 else answers[0]
-        return web.Response(body=audio(), content_type="audio/wav") if status == 200 else web.Response(status=status)
+        here.accepts.add(request.headers.get("Accept"))
+        body, kind = here.spoken
+        return web.Response(body=body, content_type=kind) if status == 200 else web.Response(status=status)
 
     app = web.Application()
     app.router.add_post("/v1/audio/speech", speech)
@@ -188,6 +190,24 @@ async def test_the_partner_reads_its_message_in_its_own_voice_piece_by_piece(tal
     assert spoken.replace(" ", "").endswith("就好。") and "问就好" not in spoken.replace(" ", "")
 
 
+@pytest.mark.parametrize("body, kind, answered", [
+    (b"ID3" + bytes(400), "audio/mpeg", (200, "audio/mpeg")),
+    (b"\xff\xf3\xc4\x00" + bytes(400), "audio/mpeg", (200, "audio/mpeg")),
+    (audio(), "audio/wav", (200, "audio/wav")),  # An older cloud, or a model without MP3.
+    (b"<html>", "audio/mpeg", (502, "application/json")),
+    (b"ID3", "text/html", (502, "application/json")),
+])
+async def test_a_piece_comes_as_mp3_where_the_cloud_can_give_it(talk, here, published, cloud, body, kind, answered):  # noqa: F811
+    engine, owner, wakes = talk
+    said = await _spoken(engine, owner, wakes, here)
+    cloud.spoken = (body, kind)
+    piece = await _aloud(owner, here, said["id"])
+    assert (piece.status_code, piece.headers["content-type"].split(";")[0]) == answered
+    if answered[0] == 200:
+        assert piece.content == body
+    assert cloud.accepts == {"audio/mpeg"}
+
+
 async def test_a_mark_without_a_name_is_not_said_and_the_voice_box_asks_as_before(talk, cloud):  # noqa: F811
     from core.handlers.device_voice import cloud_audio
 
@@ -197,7 +217,11 @@ async def test_a_mark_without_a_name_is_not_said_and_the_voice_box_asks_as_befor
     spoken = "".join(read_aloud.pieces(words))
     assert spoken.startswith("问就好，见") and not any(sign in spoken for sign in ("@", "#", "alice", "missing", "<"))
     await cloud_audio(SimpleNamespace(), "speech", "好。")
-    assert cloud.asked == [({"text": "好。"}, None)]
+    assert cloud.asked == [({"text": "好。"}, None)] and "audio/mpeg" not in cloud.accepts
+    # The voice box knows WAV alone: an MP3 it did not ask for is no answer.
+    cloud.spoken = (b"ID3" + bytes(400), "audio/mpeg")
+    with pytest.raises(ValueError, match="invalid_audio"):
+        await cloud_audio(SimpleNamespace(), "speech", "好。")
 
 
 async def test_only_who_may_write_here_may_have_a_partners_words_read(talk, here, published, cloud, management_http):  # noqa: F811

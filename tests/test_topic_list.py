@@ -1,5 +1,6 @@
 """Workbench placement, authorization and the one Inbox count."""
 from contextlib import contextmanager
+from datetime import datetime
 import json
 from types import SimpleNamespace
 
@@ -269,6 +270,25 @@ def test_visible_clock_across_turn_styles_and_live_reads(isolated_state):
         assert topic_list.read_row(conn, owner, sid)['row']['sorted_at'] == '2026-03-01'
     assert _event('inbox.session.updated', card)['sorted_at'] == '2026-03-01'
     assert _event('session.activity', {'session_id': sid, 'event': 'updated'})['sorted_at'] == '2026-03-01'
+
+
+def test_an_empty_chat_ranks_by_time_among_messages_of_its_second(isolated_state):
+    """The page reads the keys as times. In the server's order an empty chat must not stand before a later message."""
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    with db.begin() as conn:
+        project = _create(conn, isolated_state / 'p')
+        empty, exact, *spoken = [_chat(conn, project) for _ in range(11)]
+        conn.execute(agent_sessions.update().values(created_at='2026-12-30T18:32:33Z'))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == exact).values(created_at='2026-12-30T18:32:33.500000Z'))
+        for n, sid in enumerate(spoken):
+            mid = _answer(conn, sid, 'line')
+            conn.execute(messages.update().where(messages.c.id == mid).values(created_at=f'2026-12-30T18:32:33.8{n}5286Z'))
+        first = topic_list.snapshot(conn, owner, opened=[f"{project['id']}:8"])['open'][project['id']]
+        assert [row['id'] for row in first['rows']] == list(reversed(spoken))[:8]
+        rest = topic_list.snapshot(conn, owner, place=project['id'], cursor=first['next'])
+        assert [row['id'] for row in rest['rows']] == [spoken[0], exact, empty]
+        keys = [row['sorted_at'] for row in first['rows'] + rest['rows']]
+        assert keys == sorted(keys, key=datetime.fromisoformat, reverse=True)
 
 
 def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unread(isolated_state):

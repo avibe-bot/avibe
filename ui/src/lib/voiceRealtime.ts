@@ -135,6 +135,7 @@ export class VoiceRealtimeSession {
   private terminalError: unknown | null = null;
   private errorNotified = false;
   private pendingAudio: string[] = [];
+  private invalidateHandshakeToken: (() => void) | null = null;
   private tokenMs?: number;
   private wsOpenMs?: number;
   private readyMs?: number;
@@ -179,6 +180,10 @@ export class VoiceRealtimeSession {
       throw asError('realtime_aborted');
     }
     this.socket = socket;
+    this.invalidateHandshakeToken = () => {
+      this.invalidateHandshakeToken = null;
+      if (!this.aborted && !this.options.signal?.aborted) invalidate?.();
+    };
     let openReject: ((error: unknown) => void) | null = null;
     let readyReject: ((error: unknown) => void) | null = null;
     let openListener: ((event: unknown) => void) | null = null;
@@ -220,6 +225,7 @@ export class VoiceRealtimeSession {
       readyListener = (event: unknown) => {
         const message = parseVoiceRealtimeMessage((event as MessageEvent).data);
         if (!message || message.type !== 'ready') return;
+        this.invalidateHandshakeToken = null;
         if (readyListener) socket.removeEventListener('message', readyListener);
         readyListener = null;
         this.options.onReady?.();
@@ -257,9 +263,6 @@ export class VoiceRealtimeSession {
       this.readyMs = Math.max(0, Date.now() - startSentAt);
       this.flushPendingAudio();
     } catch (error) {
-      // A socket that never became ready may have been refused for its token: the next one
-      // (and the HTTP fallback) gets a fresh token instead of riding the same one again.
-      if (!this.aborted && !this.options.signal?.aborted) invalidate?.();
       this.fail(error);
       throw error;
     } finally {
@@ -349,6 +352,7 @@ export class VoiceRealtimeSession {
 
   abort(): void {
     this.aborted = true;
+    this.invalidateHandshakeToken = null;
     this.pendingAudio = [];
     this.socket?.close(1000, 'aborted');
     this.rejectFinal(asError('realtime_aborted'));
@@ -366,6 +370,10 @@ export class VoiceRealtimeSession {
     if (!firstFailure) {
       return this.terminalError instanceof Error ? this.terminalError : normalized;
     }
+    // A socket that never became ready may have been refused for its token: drop it synchronously
+    // BEFORE notifying `onError` so a mid-take reconnect mints a fresh token instead of retrying
+    // with the refused one.
+    this.invalidateHandshakeToken?.();
     if (!this.errorNotified) {
       this.errorNotified = true;
       this.options.onError?.(normalized);
