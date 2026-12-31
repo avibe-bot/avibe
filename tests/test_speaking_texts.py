@@ -418,6 +418,7 @@ def _prompt(backend):
 @pytest.mark.parametrize("backend", ["vibey", "codex", "opencode", "antigravity"])
 def test_on_windows_a_command_is_shown_as_a_powershell_takes_it(monkeypatch, backend):
     """The form a real Codex and a real OpenCode piped a Chinese answer with, whole, in both PowerShells (2026-12-31)."""
+    monkeypatch.setattr(speaking_texts, "os", SimpleNamespace(name="posix"))
     before = _prompt(backend)
     monkeypatch.setattr(speaking_texts, "os", SimpleNamespace(name="nt"))
     shown = _prompt(backend)
@@ -433,6 +434,7 @@ def test_on_windows_a_command_is_shown_as_a_powershell_takes_it(monkeypatch, bac
 
 
 def test_claude_code_has_a_bash_on_windows_too(monkeypatch):
+    monkeypatch.setattr(speaking_texts, "os", SimpleNamespace(name="posix"))
     before = _prompt("claude")
     monkeypatch.setattr(speaking_texts, "os", SimpleNamespace(name="nt"))
     assert _prompt("claude") == before and "<<'MSG_END'\nyour words\nMSG_END" in before["base-capabilities-body"]
