@@ -177,7 +177,9 @@ export const SilentProjectsNotice: React.FC<{
   const listKey = names.join('\n');
   const open = !single && expandedKey === listKey;
   const sentence = mode === 'scan'
-    ? t('settings.models.migration.blocked.silent')
+    ? single
+      ? t('settings.models.migration.blocked.silent')
+      : t('settings.models.migration.silentProjects.scanMany', { count: names.length })
     : single
       ? t('settings.models.migration.silentProjects.one', { name: names[0] })
       : t('settings.models.migration.silentProjects.many', { count: names.length });

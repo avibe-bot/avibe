@@ -3282,6 +3282,7 @@
         "silentProjects": {
           "one": "\"{{name}}\" didn't respond, so the keys in it weren't imported this time. They will be listed again once it is back.",
           "many": "{{count}} projects didn't respond, so the keys in them weren't imported this time. They will be listed again once they are back.",
+          "scanMany": "Avibe can't read the folders of {{count}} projects right now.",
           "show": "Show projects",
           "hide": "Hide projects"
         }

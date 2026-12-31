@@ -1273,7 +1273,7 @@ describe('MigrationDialog — silent projects left out', () => {
     const dialog = await screen.findByRole('dialog');
     await within(dialog).findByText('OpenAI');
     const notice = within(dialog).getByRole('status');
-    expect(within(notice).getByText("Avibe can't read this project's folder right now.")).toBeTruthy();
+    expect(within(notice).getByText("Avibe can't read the folders of 3 projects right now.")).toBeTruthy();
     const toggle = within(notice).getByRole('button', { name: 'Show projects' });
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(within(notice).queryByText('Archive')).toBeNull();
@@ -1284,9 +1284,9 @@ describe('MigrationDialog — silent projects left out', () => {
       expect(within(notice).getByText(name)).toBeTruthy();
     }
 
-    // Check zh copy before import as well.
+    // Check zh plural copy before import as well.
     await act(async () => { await i18n.changeLanguage('zh'); });
-    expect(within(notice).getByText('Avibe 现在读不到这个项目的文件夹。')).toBeTruthy();
+    expect(within(notice).getByText('Avibe 现在读不到 3 个项目的文件夹。')).toBeTruthy();
     expect(within(notice).getByRole('button', { name: '收起项目' })).toBeTruthy();
     await act(async () => { await i18n.changeLanguage('en'); });
 
@@ -1306,7 +1306,7 @@ describe('MigrationDialog — silent projects left out', () => {
       </I18nextProvider>,
     );
     const setupDialog = await screen.findByRole('dialog');
-    expect(within(setupDialog).queryByText("Avibe can't read this project's folder right now.")).toBeNull();
+    expect(within(setupDialog).queryByText("Avibe can't read the folders of 3 projects right now.")).toBeNull();
   });
 
   it('shows the neutral silent-project box instead of the empty message when nothing is importable', async () => {

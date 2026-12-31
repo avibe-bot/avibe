@@ -1880,6 +1880,7 @@
     "settings.models.migration.details",
     "settings.models.migration.silentProjects.one",
     "settings.models.migration.silentProjects.many",
+    "settings.models.migration.silentProjects.scanMany",
     "settings.models.migration.silentProjects.show",
     "settings.models.migration.silentProjects.hide",
     "settings.models.sourceDetail.gone",

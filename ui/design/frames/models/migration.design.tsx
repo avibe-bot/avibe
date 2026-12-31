@@ -76,6 +76,16 @@ const designFrames = frames([
     render: migration,
   },
   {
+    name: 'silent-before-three-open',
+    title: '迁移配置 · 导入前，3 个项目未回应（展开）',
+    width: 1000,
+    height: 820,
+    status: 'shipped',
+    fixtures: silentDialogFixtures(silentThree),
+    click: ['role=button[name="{t:settings.models.migration.silentProjects.show}"]'],
+    render: migration,
+  },
+  {
     name: 'silent-only',
     title: '迁移配置 · 无可导入项，1 个项目未回应',
     width: 1000,
