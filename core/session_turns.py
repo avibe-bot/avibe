@@ -1852,6 +1852,12 @@ class SessionTurnManager:
                 busy |= delivery_store.session_ids_with_live_turns(conn)
         return busy
 
+    def person_began_turn(self, turn_id: str) -> bool:
+        """For the Hub gateway, from a worker thread."""
+
+        with self._sqlite_engine().connect() as conn:
+            return delivery_store.person_began_turn(conn, turn_id)
+
     def model_hub_turn_id_for_task(
         self,
         task: Optional[asyncio.Task] = None,

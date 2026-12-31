@@ -53,7 +53,7 @@ from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER
 
 from .hosted_admission import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, PIN_UNAVAILABLE_CODE, THREAD_CALLS_HEADER, read_thread_calls, thread_mode
 from .hosted_turn import TurnHostedTools
-from .request import ModelHubRequest, VibeyStream, forwarded_caller_headers
+from .request import ModelHubRequest, OpeningTurn, VibeyStream, forwarded_caller_headers
 from .native_refusal import NativeRefusal, PendingFirstBind
 from .native_gateway import GRANT_HEADER, HANDBACK_HEADER, NativeGateway
 from .retry import RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE
@@ -177,6 +177,7 @@ def _codex_request_metadata(raw: str | None) -> dict | None:
 # from ``HopResolution.request_headers``: its credential answers for a route
 # that the session's later turns reuse, so ownership is named, never inferred.
 VIBEY_TURN_HEADER: Final = "x-avibe-turn-id"
+_WHO_ASKS_SECONDS: Final = 2.0
 # Process scopes of the per-run keys source filter hooks call models with (``hook_gateway_env``).
 HOOK_SCOPE_PREFIX: Final = "source-filter-hook:"
 
@@ -537,6 +538,8 @@ class ModelHubTurnGateway:
             if isinstance(service_writer, UsageWriter) and service_writer.ledger is self.usage
             else UsageWriter(self.usage)
         )
+        # Whether a person's message opened this Turn; the controller supplies it. Blocking, so off the loop.
+        self.person_began_turn: Callable[[str], bool] | None = None
         self._start_lock = asyncio.Lock()
         self._runner: web.AppRunner | None = None
         # Source filter hooks may call this gateway's models with a key minted for one run (``hook_gateway_env``).
@@ -1213,6 +1216,21 @@ class ModelHubTurnGateway:
                 for audit in execution.replay_audits:
                     audit.emit()
 
+    def _opening_turn(self, turn_id: str | None) -> OpeningTurn | None:
+        opened_at = self.correlation.turn_opened_at(turn_id)
+        if turn_id is None or opened_at is None or self.person_began_turn is None:
+            return None
+
+        async def began_by_person() -> bool:
+            # Without a quick answer nobody asked: the message ends as it would have without the question.
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(self.person_began_turn, turn_id), _WHO_ASKS_SECONDS)
+            except Exception:
+                logger.warning("Could not tell who began a Turn that waits for its quota", exc_info=True)
+                return False
+
+        return OpeningTurn(opened_at, began_by_person)
+
     async def _run_request_turn(
         self,
         request: web.Request,
@@ -1464,6 +1482,7 @@ class ModelHubTurnGateway:
                             if pin_source_id else None
                         ),
                         speed=self.correlation.turn_speed(terminalizer.turn_id),
+                        opening_turn=self._opening_turn(terminalizer.turn_id),
                     ),
                     stream=stream,
                     supply_channel="hub",
