@@ -73,8 +73,25 @@ def test_head_shaped_unversioned_database_preserves_pending_tracking(tmp_path):
 
 
 def test_scope_migration_0163_defaults_existing_rows_and_round_trips(tmp_path):
+    from pathlib import Path
+    from storage import migration_policy
+
+    migration_path = (
+        Path(__file__).resolve().parents[1]
+        / "storage"
+        / "alembic"
+        / "versions"
+        / "20261231_0163_live_activity_scope.py"
+    )
+    source = migration_path.read_text(encoding="utf-8")
+    assert migration_policy.startup_migration_problem(source) is None
+    assert migration_policy.classify_migration(migration_path).permitted == "additive"
+
     path = tmp_path / "state.sqlite"
     migrations.run_migrations(path, revision="20261230_0162")
+    script = migrations._script_directory(migrations.alembic_config(path))
+    epoch = migrations.declared_compatibility_epoch(script, {"20261230_0162"})
+    assert migrations.is_proven_additive_successor({"20261230_0162"}, {"20261231_0163"}, epoch, script=script)
     with sqlite3.connect(path) as conn:
         conn.execute(
             "INSERT INTO live_activity_trackings ("
@@ -86,14 +103,14 @@ def test_scope_migration_0163_defaults_existing_rows_and_round_trips(tmp_path):
         )
     migrations.run_migrations(path, revision="20261231_0163")
     with sqlite3.connect(path) as conn:
-        row = conn.execute("SELECT scope FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone()
-        assert row == ("turn",)
+        row = conn.execute("SELECT scope, quiet_since FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone()
+        assert row == ("turn", None)
     command.downgrade(migrations.alembic_config(path), "20261230_0162")
     with sqlite3.connect(path) as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(live_activity_trackings)")}
-        assert "scope" not in cols
+        assert "scope" not in cols and "quiet_since" not in cols
         assert conn.execute("SELECT activity_id FROM live_activity_trackings").fetchall() == [("act-1",)]
     migrations.run_migrations(path, revision="20261231_0163")
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT scope FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone() == ("turn",)
+        assert conn.execute("SELECT scope, quiet_since FROM live_activity_trackings WHERE activity_id = 'act-1'").fetchone() == ("turn", None)
 

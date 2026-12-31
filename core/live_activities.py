@@ -146,8 +146,6 @@ class LiveActivityService:
             if subscription is None:
                 store.stop(conn, activity_id, "registration_unavailable", now)
                 return None
-            from storage.workbench_sessions_service import get_session
-
             context = None
             if row["owner_user_key"] != "local":
                 from core.web_push_notifications import (
@@ -168,23 +166,43 @@ class LiveActivityService:
                     return None
                 context = decision.context
             try:
-                get_session(conn, row["session_id"], authorization_context=context)
+                store.authorize_session(conn, row["session_id"], authorization_context=context)
             except LookupError:
                 store.stop(conn, activity_id, "session_unavailable", now)
                 return None
-            state = store.snapshot(
-                conn,
-                row["session_id"],
-                now,
-                pending,
-                row["turn_id"],
-                scope=row["scope"],
-                started_at=row["started_at"],
-            )
+            if row["scope"] == "partner" and now >= row["expires_at"] - store.EXPIRY_END_LEAD_SECONDS:
+                # Just before ActivityKit's 8-hour ceiling, send a clean immediate-dismiss
+                # end push rather than going silent and leaving an outdated card for 4 more hours.
+                ended = max(row["started_at"], now)
+                state = {
+                    "turn_id": row["turn_id"],
+                    "phase": "done",
+                    "started_at": row["started_at"],
+                    "ended_at": ended,
+                    "confirmed_at": ended,
+                    "partner": True,
+                    "quiet_since": None,
+                }
+            else:
+                state = store.snapshot(
+                    conn,
+                    row["session_id"],
+                    now,
+                    pending,
+                    row["turn_id"],
+                    scope=row["scope"],
+                    started_at=row["started_at"],
+                    quiet_since=row["quiet_since"],
+                    existing_row=True,
+                    mutate_stretch=(row["scope"] == "partner"),
+                )
             queued = json.loads(row["pending_state"]) if row["pending_state"] else None
             if state is None:
                 store.stop(conn, activity_id, "turn_unavailable", now)
                 return None
+            if row["scope"] == "partner" and state.get("quiet_since") != row["quiet_since"]:
+                store.update(conn, activity_id, quiet_since=state.get("quiet_since"), updated_at=now)
+                row["quiet_since"] = state.get("quiet_since")
             replace = (
                 (queued is not None and queued["ended_at"] is None and queued["phase"] != state["phase"])
                 or (queued is None and row["last_phase"] != state["phase"])

@@ -285,3 +285,19 @@ A row is `tracking`, `ended`, or `stopped`. This table is the whole row lifecycl
 Amendment 1 adds: any in-conversation entry, hint, or toast; starting a Turn the person is not viewing when they leave; following a Turn into another conversation.
 
 push-to-start, frequent updates (`NSSupportsLiveActivitiesFrequentUpdates`), several Turns at once, approving on the Lock Screen, step counts, percentages or ETAs, following a session rename, and tracking Tasks, Watches, or PRs.
+
+## 7. Amendment 2 — Partner conversation cards (2026-12-31)
+
+A partner (Bot) conversation — both its main chat (`ses_<handle>`) and any of its topics (`top...`) — follows the partner's ongoing stretch of work rather than a single Turn:
+
+- **Authorization:** Viewing a partner topic through Project history alone never grants Live Activity reads, registration, or pushes. Partner Live Activity access requires partner management authority (`project_access_service.can_read_partner_topic`), enforced on HTTP reads/writes and before every publish (including pending retries).
+- **Discovery & stretch identity:**
+  - `GET /api/web-push/live-activities/turn?session_id=<room>&scope=partner` resolves `<room>` to the partner's visible `person` Session (`storage.rooms`), accepts `starting`/`active` Turns and runnable queued deliveries (excluding explicit-Retry holds), and returns a stable `turn_id` (`stretch:<id>`, persisted in `live_activity_partner_stretches`) with `partner: true`.
+  - The same `stretch:<id>` persists across queued input, Turn 1, and consecutive Turns until the partner really stops, so a card the user swiped away stays away for the whole stretch and returns only after a fresh stretch starts.
+  - Legacy callers omitting `scope=partner` receive only `active` real Turn IDs; temporary Agents keep `active`-only admission and single-Turn semantics unchanged.
+- **Registration & lifecycle (`scope: "partner"`):**
+  - `PUT /api/web-push/live-activities/<activity_id>` accepts optional `"scope": "partner"` (only for visible partners; omitted defaults to `"turn"` for legacy Apps and temporary Agents).
+  - **20-second quiet window:** Once a partner has neither a live Turn nor a runnable queued delivery, tracking records a durable `quiet_since` timestamp and stays `working` (zero extra pushes) for 20 full seconds across restarts; if work resumes within 20 s, `quiet_since` clears. After 20 s of quiet, tracking ends with the newest Turn's outcome (`done` -> `dismiss_at = ended_at`, immediate dismissal with no last card; `failed` / `stopped` -> `dismiss_at = ended_at + 3600`, 1-hour card). Exception: when the user explicitly pressed Stop (`person_stop`), tracking ends immediately (`phase: "stopped"`, `dismiss_at = ended_at + 3600`) and retires the stretch.
+  - **8-hour ceiling:** Within 60 s of `expires_at`, partner tracking sends a final `event: "end"`, `phase: "done"`, `dismiss_at = ended_at` push so an overnight card clears instead of sitting outdated for up to 4 more hours.
+- **Relay & client:** `avibe-bot-backend` requires no wire change (`dismiss_at == ended_at` already satisfies `started_at <= ended_at <= dismiss_at`, and partner faces stay phone-local inside `TurnActivityAttributes` within 3,400 B). The iOS device setting defaults on once (`avibe.liveActivities.enabled.v2`) for devices with active push notifications (`no_push_registration` still skips start because a card without a push registration cannot be ended remotely); any subsequent user toggle is final.
+

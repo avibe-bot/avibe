@@ -2848,6 +2848,7 @@ live_activity_trackings = Table(
         "activity_token", "status", "last_phase",
     )],
     Column("scope", String, nullable=False, server_default="turn"),
+    Column("quiet_since", Integer),
     Column("stop_reason", String),
     *[Column(name, Integer, nullable=False) for name in (
         "last_timestamp", "confirmed_at", "requested_at", "created_at", "updated_at", "expires_at", "started_at",
@@ -2859,4 +2860,13 @@ live_activity_trackings = Table(
     Column("retry_at", Integer, nullable=False, server_default="0"),
     Index("ix_live_activity_status", "status", "expires_at"),
     Index("ix_live_activity_registration", "push_registration_id", "status"),
+)
+
+live_activity_partner_stretches = Table(
+    "live_activity_partner_stretches",
+    metadata,
+    Column("session_id", String, primary_key=True),
+    Column("stretch_id", String, nullable=False),
+    Column("quiet_since", Integer),
+    Column("updated_at", Integer, nullable=False),
 )

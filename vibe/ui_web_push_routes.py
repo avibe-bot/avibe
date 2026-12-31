@@ -257,11 +257,13 @@ async def _live_activity_http(operation: str, activity_id: str = ""):
     from vibe import internal_client
 
     ui_server = _ui_server()
-    payload = (
-        {"session_id": request.args.get("session_id")}
-        if operation == "turn"
-        else ({} if operation == "get" else request.json)
-    )
+    if operation == "turn":
+        payload = {"session_id": request.args.get("session_id")}
+        scope = request.args.get("scope")
+        if scope is not None:
+            payload["scope"] = scope
+    else:
+        payload = {} if operation == "get" else request.json
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "invalid_request"}), 400
     if operation in {"turn", "put"} and not (
@@ -280,7 +282,7 @@ async def _live_activity_http(operation: str, activity_id: str = ""):
                     raise LookupError("not_found")
                 sid = row["session_id"]
             if sid:
-                workbench_sessions_service.get_session(conn, sid, authorization_context=context)
+                live_activity_service.authorize_session(conn, sid, authorization_context=context)
 
     try:
         await asyncio.to_thread(authorize)
