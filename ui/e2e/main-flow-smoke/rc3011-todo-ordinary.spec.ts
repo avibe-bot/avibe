@@ -36,7 +36,7 @@ test('RC11 #7260 to-do in an ordinary chat: owner, manager, viewer', async ({ br
       const role = who === 'manager' ? 'member' : 'viewer';
       await harness.controlPost('/__control/idp-role', { role, sub: `row5-${role}-sub`, email: `row5-${role}@example.test` });
     }
-    const context = await b.newContext({ ignoreHTTPSErrors: true, viewport: DESKTOP });
+    const context = await b.newContext({ ignoreHTTPSErrors: true, viewport: DESKTOP, locale: 'zh-CN' });
     egress.push(...(await installBrowserLoopbackGuard(context)));
     const page = await context.newPage();
     attachIssueTracker(page, issues[who]);

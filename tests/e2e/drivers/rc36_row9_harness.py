@@ -240,7 +240,9 @@ with eng.begin() as conn:
         },
     }, ensure_ascii=False))
 """
-    code, out, err = _run_in_instance(inst, [sys.executable, "-c", code_str], tag="seed_rc3011_todo")
+    py_bin = os.environ.get("AVIBE_CHILD_PYTHON") or sys.executable
+    wheel_prefix = "import os, sys\nos.chdir('/tmp')\nsys.path = [p for p in sys.path if '/work/avibe/avibe' not in p and p not in ('', '.')]\n"
+    code, out, err = _run_in_instance(inst, [py_bin, "-c", wheel_prefix + code_str.lstrip()], tag="seed_rc3011_todo")
     if code != 0:
         raise RuntimeError(f"seed_rc3011_todo failed: {err}")
     for line in reversed(out.splitlines()):
