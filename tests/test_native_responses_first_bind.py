@@ -26,10 +26,10 @@ from tests.test_native_responses_gateway import accept, claim, exchange, fixture
 from tests.test_vibey_agent import _Harness, engine  # noqa: F401
 
 
-def local_dispatch(engine, tmp_path):
+def local_dispatch(engine, project):
     sid, tid = "ses_first_bind", "turn_first_bind"
     with engine.begin() as conn:
-        scope = projects_service.create_project(conn, str(tmp_path))["scope_id"]
+        scope = projects_service.create_project(conn, str(project))["scope_id"]
         session = workbench_sessions_service.create_session(
             conn, scope_id=scope, session_id=sid, agent_backend="vibey", model="menu-alias",
         )
@@ -43,15 +43,15 @@ def local_dispatch(engine, tmp_path):
         )
     ctx = _build_session_context(sid)
     SessionTurnManager()._prepare_turn_dispatch(ctx, batch["turn"], batch["deliveries"])
-    req = AgentRequest(ctx, "remember violet", "remember violet", str(tmp_path), sid, sid, sid,
+    req = AgentRequest(ctx, "remember violet", "remember violet", str(project), sid, sid, sid,
                        vibe_agent_backend="vibey", vibe_agent_model="menu-alias")
     return sid, tid, delivery["id"], req
 
 
 @pytest.mark.usefixtures("the_old_way")
 @pytest.mark.asyncio
-async def test_new_local_session_first_bind_then_native_seed(engine, tmp_path, monkeypatch):
-    sid, tid, did, req = local_dispatch(engine, tmp_path)
+async def test_new_local_session_first_bind_then_native_seed(engine, tmp_path, tmp_project_folder, monkeypatch):
+    sid, tid, did, req = local_dispatch(engine, tmp_project_folder)
     async with fixture_hub(tmp_path, monkeypatch, mode="consumer") as hub:
         harness = _Harness(engine, tmp_path, "avibe", [], session_id=sid,
                            providers=lambda _: OpenAIResponsesAdapter(gateway=True))
@@ -82,8 +82,8 @@ async def test_new_local_session_first_bind_then_native_seed(engine, tmp_path, m
     ("identity", NativeRefusal.FIRST_BIND), ("no-bind", NativeRefusal.FIRST_BIND),
     ("not-accepted", NativeRefusal.WITNESS), ("generation", NativeRefusal.STALE_ROUTE),
 ])
-async def test_pending_admission_permits_only_the_original_self_bind(engine, tmp_path, monkeypatch, change, reason):
-    sid, tid, did, req = local_dispatch(engine, tmp_path)
+async def test_pending_admission_permits_only_the_original_self_bind(engine, tmp_path, tmp_project_folder, monkeypatch, change, reason):
+    sid, tid, did, req = local_dispatch(engine, tmp_project_folder)
     async with fixture_hub(tmp_path, monkeypatch) as hub:
         result = await resolve_model_hub_launch(hub.controller, "vibey", "menu-alias", context=req.context,
                                                 process_scope=f"vibey:{sid}", turn_id=tid)
@@ -127,8 +127,8 @@ async def test_grant_for_another_live_session_or_an_old_cut_never_dials(engine, 
 
 
 @pytest.mark.asyncio
-async def test_direct_full_records_the_first_refusal_of_its_own_resolve(engine, tmp_path, monkeypatch):
-    sid, tid, _, req = local_dispatch(engine, tmp_path)
+async def test_direct_full_records_the_first_refusal_of_its_own_resolve(engine, tmp_path, tmp_project_folder, monkeypatch):
+    sid, tid, _, req = local_dispatch(engine, tmp_project_folder)
     async with fixture_hub(tmp_path, monkeypatch) as hub:
         harness = _Harness(engine, tmp_path, "avibe", [], session_id=sid)
         harness.controller.model_hub_runtime = hub.controller.model_hub_runtime

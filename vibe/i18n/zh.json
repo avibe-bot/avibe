@@ -858,6 +858,7 @@
       "bot_main_avatar": "主伙伴始终使用 Vibey 吉祥物头像，不能更换。",
       "bot_hide_details_invalid": "「隐藏细节」只能是开或关。",
       "bot_voice_invalid": "没有这个声音。",
+      "bot_labels_invalid": "一个标签最多 16 个字，一张名片最多 20 个标签。",
       "bot_update_invalid": "这次伙伴更新无效。",
       "bot_main_unavailable": "主伙伴暂时不可用。"
     },

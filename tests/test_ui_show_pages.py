@@ -3616,6 +3616,60 @@ def test_private_show_page_does_not_spa_fallback_asset_or_reserved_misses(
     assert [call[1] for call in manager.calls] == [f"/sessions/ses123/app/{asset_path}"]
 
 
+@pytest.mark.parametrize("silent_file", ["app.js", "src/App.tsx"])
+@pytest.mark.asyncio
+async def test_silent_show_workspace_does_not_hold_other_pages(monkeypatch, tmp_path, silent_file):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    share = _create_show_page("ses123", "public")
+    _create_show_page_record("ses456", "private")  # First request seeds the workspace.
+    stalled = paths.get_show_page_dir("ses123") / silent_file
+    healthy = paths.get_show_page_dir("ses456")
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    returned = threading.Event()
+    loop_thread = threading.get_ident()
+    loop_io = []
+
+    def watch(probe):
+        def call(path, *args, **kwargs):
+            if path == stalled and not release.is_set():
+                # Report a loop regression directly rather than deadlocking the test.
+                loop.call_soon_threadsafe(entered.set)
+                if threading.get_ident() != loop_thread:
+                    release.wait(10)
+                    returned.set()
+            if threading.get_ident() == loop_thread and (path == stalled or path.is_relative_to(healthy)):
+                loop_io.append(path)
+            return probe(path, *args, **kwargs)
+        return call
+
+    for method in ("stat", "exists", "mkdir"):
+        monkeypatch.setattr(Path, method, watch(getattr(Path, method)))
+    manager = _FakeShowRuntimeManager(body=_RUNTIME_ENTRY)
+    set_show_runtime_manager_for_tests(manager)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:5123") as client:
+            blocked = asyncio.create_task(client.get(f"/p/{share}/app.js"))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                assert not loop_io
+                assert not blocked.done()
+                other = await asyncio.wait_for(client.get("/show/ses456/", headers={"Accept": "text/html"}), 5)
+                assert other.status_code == 200
+                assert b'"contentStamp"' in other.content
+                assert (await asyncio.wait_for(blocked, 5)).status_code == 404
+                assert not returned.is_set()
+                assert [call[1] for call in manager.calls] == ["/sessions/ses456/app/"]
+                assert not loop_io
+            finally:
+                release.set()
+                await asyncio.gather(blocked, return_exceptions=True)
+    finally:
+        set_show_runtime_manager_for_tests(None)
+
+
 def test_private_show_page_real_extensionless_asset_precedes_spa_fallback(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)

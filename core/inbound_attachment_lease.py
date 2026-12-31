@@ -100,6 +100,15 @@ class InboundAttachmentLease:
             state.records = records
             state.published = True
 
+    @property
+    def records(self) -> tuple[LeasedAttachmentRecord, ...]:
+        """Published identities for checking paths before media registration."""
+        state = self.__state
+        with state.lock:
+            if self.__released or not state.published:
+                raise RuntimeError("attachment lease is not active")
+            return state.records
+
     def verify_directory(self) -> None:
         """Verify that the retained directory still names the opened inode."""
 
@@ -108,6 +117,10 @@ class InboundAttachmentLease:
             if self.__released or state.references <= 0:
                 raise RuntimeError("attachment lease is no longer active")
             _verify_lease_directory_entry(state)
+            for record in state.records:
+                info = record.path.lstat()
+                if (info.st_dev, info.st_ino, info.st_size) != (record.device, record.inode, record.size):
+                    raise ValueError("Attachment changed before registration")
 
     def release(self) -> None:
         """Release this reference and remove unadopted files after the last user."""

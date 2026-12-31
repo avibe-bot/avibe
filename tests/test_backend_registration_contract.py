@@ -60,7 +60,7 @@ PYTHON_DECLARATIONS = {
     ("modules/agents/native_quota.py", "Tuple", frozenset({"claude", "codex"})): (1, "native_subset", "Typed native subscription refusals with per-launch sign-in evidence."),
     ("modules/agents/model_hub.py", "Set", frozenset({"codex", "opencode"})): (2, "native_subset", "Request-scoped native gateway attribution for Codex and OpenCode multiplexing."),
     ("core/services/skills.py", "Dict", NATIVE): (1, "native", "askill native CLI ids."),
-    ("storage/message_deliveries.py", "Set", frozenset({"vibey", "codex"})): (1, "agent_subset", "Backends with in-place continuation of an accepted Turn after restart."),
+    ("storage/message_deliveries.py", "Set", frozenset({"codex", "antigravity"})): (1, "agent_subset", "Backends with in-place continuation of an accepted Turn after restart."),
     ("core/session_turns.py", "Tuple", frozenset({"claude", "codex"})): (2, "native_subset", "Backends with exact local final-answer receipts at shutdown and recovery."),
     ("core/session_turns.py", "Set", frozenset({"claude", "codex", "antigravity", "vibey"})): (1, "agent_subset", "Runtimes whose accepted turns cannot survive a service restart (process-bound, including Avibe's in-process loop)."),
     ("core/vibe_agents.py", "Dict", NATIVE): (1, "native", "Native recommendations; Avibe uses its configured Hub catalog."),

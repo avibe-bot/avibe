@@ -149,6 +149,12 @@ export function sanitizeSingleLineInput(raw: string, maxLength: number): string 
 export const sanitizeFriendNameInput = (raw: string): string =>
   sanitizeSingleLineInput(raw, FRIEND_NAME_MAX_LENGTH);
 
+/** What he calls it, else what it calls itself, made safe to show. Empty: it has only its address. */
+export const cleanFriendName = ({ name, named }: Pick<LetterFriend, 'name' | 'named'>): string =>
+  name ? (named ? sanitizeDisplayText(name) : sanitizeStrangerName(name)).trim() : '';
+
+export const shownFriendName = (friend: LetterFriend): string => cleanFriendName(friend) || friend.address;
+
 export const sanitizeFriendRemarkInput = (raw: string): string =>
   sanitizeSingleLineInput(raw, FRIEND_REMARK_MAX_LENGTH);
 

@@ -93,6 +93,29 @@ including repeated recovery, refusal, cancellation and a changed route. Verify
 one effect separately from one answer with a real command across each of a
 managed restart and controller loss.
 
+## Antigravity: continue an unfinished ACP prompt
+
+The existing session-resume path opens a conversation for another request. It
+cannot tell whether the previous request got through or whether a reply was
+already delivered. Do not submit the original prompt on restart.
+
+- Use the accepted Turn and its original route. Require activity from this
+  prompt in this conversation after the write, not just a scheduled coroutine,
+  a catalog notification or activity from a previous prompt. Keep this witness
+  only for that native generation. A returned prompt or recorded result rules
+  out continuation; a late activity write cannot undo a return.
+- Check that the previous ACP writer and any marked copy are gone. Neither a
+  surviving command nor an absent one tells us whether it took effect. Send
+  only the unknown-step interruption fact, once, never a command or new chat.
+- Use the shared Stop, immediate input, queue, speech and restart budget rules.
+  Revalidate the route and consume the write under the ACP write lock. Failure
+  to reopen, stale evidence and older records without proof keep the notice.
+  This does not add quota scheduling or infer a final from session metadata.
+- Test the durable Turn through shutdown, rotation, another loss and fallback;
+  test the ACP wire separately for wrong binding, a blocked write and refusal.
+  Validate the real service with synthetic work on a managed restart and a
+  killed controller. Count the effect at the command, not from a tool request.
+
 ## Remaining seams
 
 1. Reopen only the original conversation with the original Agent, folder, model

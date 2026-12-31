@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import inspect
 import os
@@ -11,11 +12,13 @@ import secrets
 import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from config import paths
 from core.audio_asr import AUDIO_SIGNATURE_SAMPLE_BYTES, detect_audio_mime_from_sample
+from core.daemon_pool import DaemonPool
 from core.folder_health import FolderTimeout, read_folder
+from core.runtime_work import answer_caught_cancellation, land_step
 from core.inbound_attachment_lease import (
     InboundAttachmentLease,
     LeasedAttachmentRecord,
@@ -24,6 +27,20 @@ from core.inbound_attachment_lease import (
 )
 from modules.im.base import FileAttachment, FileDownloadResult, MessageContext
 from vibe.i18n import t as i18n_t
+
+
+# Streaming adapters write directly to the lease descriptor. Give each active
+# batch its own loop, never the controller's loop or its shared executor.
+_DOWNLOADS = DaemonPool(4, thread_name_prefix="im-download")
+_CLEANUP = DaemonPool(2, thread_name_prefix="im-release")
+
+
+async def finish_attachment_cleanup(operation: Callable[[], None]) -> None:
+    """Even a cancelled delivery must see its release or legacy unlink through."""
+    step, cancelled = await land_step(asyncio.wrap_future(_CLEANUP.submit(operation)))
+    if cancelled:
+        answer_caught_cancellation(step)
+    step.result()
 
 
 _MAX_FILENAME_BYTES = 200
@@ -55,16 +72,25 @@ class InboundAttachmentMaterializer:
         effective_home: Path | str | None = None,
         attachments_root: Path | str | None = None,
     ) -> None:
-        home = paths.get_vibe_remote_dir() if effective_home is None else effective_home
-        self._home = Path(os.path.abspath(os.path.expanduser(os.fspath(home))))
+        self._home = effective_home
+        self._attachments_root = attachments_root
+
+    def _storage(self) -> tuple[Path, tuple[str, ...]]:
+        home = self._home
+        attachments_root = self._attachments_root
+        if home is None:
+            home = paths.get_vibe_remote_dir()
+            if attachments_root is None:
+                attachments_root = paths.get_attachments_dir()
+        home = Path(os.path.abspath(os.path.expanduser(os.fspath(home))))
         # The anchor is trusted and resolved once; every component below it is
         # Avibe-owned and stays under a per-component no-follow walk.
-        anchor = paths.physical_home(self._home)
+        anchor = paths.physical_home(home)
         if attachments_root is None:
             owned_parts: tuple[str, ...] = ("attachments", "im")
         else:
             declared_root = Path(os.path.abspath(os.path.expanduser(os.fspath(attachments_root))))
-            relative_parts = _owned_parts_below(anchor, self._home, declared_root)
+            relative_parts = _owned_parts_below(anchor, home, declared_root)
             if relative_parts is None:
                 # A declared root outside the home is its own anchor, on the same
                 # rule as the home: the path reaching it is operator config, and
@@ -78,9 +104,7 @@ class InboundAttachmentMaterializer:
                 # component such as ``<home>/custom`` must not redirect leases out
                 # of the tree.
                 owned_parts = (*relative_parts, "im")
-        self._anchor = anchor
-        self._owned_parts = owned_parts
-        self._root = anchor.joinpath(*owned_parts)
+        return anchor, owned_parts
 
     async def materialize(
         self,
@@ -92,9 +116,29 @@ class InboundAttachmentMaterializer:
         max_concurrency: int = 1,
         language: str = "en",
     ) -> MaterializedAttachmentBatch:
-        root_fd = _open_or_create_private_directory(self._anchor, self._owned_parts)
+        caller = contextvars.copy_context()
+
+        def run():
+            return asyncio.run(self._materialize(
+                context, im_client, max_bytes, timeout_seconds, max_concurrency, language,
+            ))
+
+        # A read_folder deadline can detach a syscall. A write must land before
+        # anyone closes its descriptors, even if the caller was cancelled.
+        job = _DOWNLOADS.submit(lambda: caller.run(run))
+        step, cancelled = await land_step(asyncio.wrap_future(job), on_cancel=job.cancel)
+        if cancelled:
+            if not step.cancelled() and step.exception() is None:
+                await finish_attachment_cleanup(step.result().lease.release)
+            answer_caught_cancellation(step)
+        return step.result()
+
+    async def _materialize(self, context, im_client, max_bytes, timeout_seconds, max_concurrency, language):
+        anchor, owned_parts = self._storage()
+        root = anchor.joinpath(*owned_parts)
+        root_fd = _open_or_create_private_directory(anchor, owned_parts)
         lease_id = secrets.token_hex(16)
-        lease_dir = self._root / lease_id
+        lease_dir = root / lease_id
         lease_fd: int | None = None
         try:
             os.mkdir(lease_id, mode=0o700, dir_fd=root_fd)
@@ -106,7 +150,7 @@ class InboundAttachmentMaterializer:
             os.close(root_fd)
             raise
         lease = InboundAttachmentLease.create(
-            root=self._root,
+            root=root,
             directory=lease_dir,
             root_fd=root_fd,
             directory_fd=lease_fd,
@@ -134,9 +178,14 @@ class InboundAttachmentMaterializer:
                 )
 
         try:
+            # Do not release the shared directory while a sibling can still write.
             outcomes = await asyncio.gather(
-                *(acquire(index, attachment) for index, attachment in enumerate(candidates))
+                *(acquire(index, attachment) for index, attachment in enumerate(candidates)),
+                return_exceptions=True,
             )
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
             lease.verify_directory()
         except BaseException:
             lease.release()

@@ -858,6 +858,7 @@
       "bot_main_avatar": "The main Bot always shows the Vibey mascot; its avatar cannot be changed.",
       "bot_hide_details_invalid": "Hide details is either on or off.",
       "bot_voice_invalid": "This voice is not available.",
+      "bot_labels_invalid": "A label has at most 16 characters, and a card at most 20 labels.",
       "bot_update_invalid": "This Bot update is not valid.",
       "bot_main_unavailable": "The main Bot is not available right now."
     },

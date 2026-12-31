@@ -2685,18 +2685,29 @@ def show_page_payloads(
     ]
 
 
-def _write_default_runtime_files(page_dir: Path, session_id: str, *, language: str = "en") -> None:
-    app_path = page_dir / "src" / "App.tsx"
-    fresh_workspace = not app_path.exists()
+def _runtime_shell_files(session_id: str, *, fresh_workspace: bool) -> dict[str, str]:
     # Runtime-owned app shell + always-present workspace files. Each is written
     # once and skipped if it already exists, so an existing workspace keeps its
     # own copies (see the skip-if-exists loop below).
-    files: dict[str, str] = {
+    return {
         "index.html": _default_index_html(session_id),
         "src/main.tsx": _default_main_tsx(include_legacy_hash_redirect=fresh_workspace),
         "src/styles.css": _default_styles_css(),
         "api/health.ts": _default_api_health_ts(),
     }
+
+
+def show_page_runtime_ready(session_id: str) -> bool:
+    """The read-only case of ensure_show_page_dir; an existing App owns its own router."""
+    page_dir = show_page_dir(session_id)
+    return (page_dir / "src/App.tsx").exists() and all(
+        (page_dir / path).exists() for path in _runtime_shell_files(session_id, fresh_workspace=False)
+    )
+
+
+def _write_default_runtime_files(page_dir: Path, session_id: str, *, language: str = "en") -> None:
+    fresh_workspace = not (page_dir / "src/App.tsx").exists()
+    files = _runtime_shell_files(session_id, fresh_workspace=fresh_workspace)
     # Fresh-workspace starter. Only seed it into a FRESH workspace — one that does
     # not yet have its own ``src/App.tsx``. This keeps existing single-page
     # workspaces byte-for-byte unchanged (we never drop router/pages files next to

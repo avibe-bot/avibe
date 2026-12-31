@@ -10,7 +10,7 @@ import re
 
 from sqlalchemy import func, select
 
-from core import mail, mail_friends, mail_quiet
+from core import contact_labels, mail, mail_friends, mail_quiet
 from core.mail import MailError
 from core.mail_outside import NOBODY, domain_address, person
 from storage.models import mail_friend_work as work, mail_letters as letters, mail_peer_refs as refs
@@ -34,13 +34,13 @@ def _sound(scope, address: str):
         func.lower(c.from_addr) == address.lower(), func.json_extract(c.outside, "$.proof").in_(SOUND))
 
 
-def entry(row, dealings=(), proof=None) -> dict:
+def entry(row, dealings=(), proof=None, labels=None) -> dict:
     """In the shape of a friend, so that his list and his card are one. `outside` tells them apart."""
     data = json.loads(row.payload_json)
     return dict(id=row.id, avibe=data["address"].rpartition("@")[2], address=data["address"], name=data.get("nickname") or data.get("name"),
                 named=bool(data.get("nickname")), remark=data.get("remark"), since=row.created_at, state="friend",
                 added_by=dict(kind="owner", bot=None), key_changed=None, same_owner=None, key_since=None,
-                outside=dict(proof=proof), last=dealings[0]["last"] if dealings else None, **{"with": list(dealings)})
+                outside=dict(proof=proof), **(dict(labels=labels) if labels else {}), last=dealings[0]["last"] if dealings else None, **{"with": list(dealings)})
 
 
 def find(conn, scope, uid: str):
@@ -100,6 +100,7 @@ def edit(conn, row, data) -> None:
 def remove(conn, row) -> None:
     """His letters stay where they are; the next one is a stranger's again."""
     conn.execute(work.delete().where(work.c.id == row.id))
+    contact_labels.forget(conn, dict(backend_origin=row.backend_origin, local_instance_id=row.local_instance_id), slot=row.slot)
     mail_friends.changed(conn)
 
 
@@ -138,12 +139,12 @@ def listed(conn, scope, names) -> list[dict]:
     if not rows:
         return []
     shut = set(conn.scalars(select(work.c.slot).filter_by(**scope, kind="blocked")))
-    c, result = letters.c, []
+    c, result, labels = letters.c, [], contact_labels.of(conn, scope)
     for row in rows:
         if person(row.slot) in shut:
             continue
         mine = between(scope, row.slot).with_only_columns(c.to_bot, func.count(), func.max(c.date)).group_by(c.to_bot).order_by(func.max(c.date).desc())
         dealings = [dict(**_bot(names, bot), letters=count, last=last) for bot, count, last in conn.execute(mine)]
         newest = _sound(scope, row.slot).with_only_columns(func.json_extract(c.outside, "$.proof")).order_by(c.date.desc(), c.id.desc()).limit(1)
-        result.append(entry(row, dealings, conn.scalar(newest)))
+        result.append(entry(row, dealings, conn.scalar(newest), labels.get(row.slot)))
     return sorted(result, key=lambda item: (item["last"] or "", item["since"]), reverse=True)
